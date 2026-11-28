@@ -66,6 +66,7 @@ import {
   createMcpAuthMiddleware,
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
+import { checkEmbeddedToolPolicy, filterToolsListResponseForCaller } from './mcp-tool-policy.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
   Session,
@@ -2536,6 +2537,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
         ),
     },
     async ({ command, sessionId: requestedSessionId, workerId: requestedWorkerId, cwd, outputMode, timeoutSeconds }) => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'run_process', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       const self = resolveSelfIdentity(
         getMcpCallerIdentity(),
         { sessionId: requestedSessionId, workerId: requestedWorkerId },
@@ -2641,6 +2645,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       content: z.string().describe('Response content to send to the process'),
     },
     async ({ processId, content }) => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'write_process_response', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       try {
         const process = interactiveProcessManager.getProcess(processId);
         if (!process) {
@@ -2670,6 +2677,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       processId: z.string().describe('The process ID returned by run_process'),
     },
     async ({ processId }) => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'kill_process', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       try {
         const killed = interactiveProcessManager.killProcess(processId);
         if (!killed) {
@@ -2691,6 +2701,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'List all interactive processes. Use this after agent restart to rediscover running processes.',
     {},
     async () => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'list_processes', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       try {
         const processes = interactiveProcessManager.listProcesses();
         return textResult({ processes });
@@ -4279,7 +4292,19 @@ export function createMcpApp(deps: McpDependencies): Hono {
     // which has a slightly different Context type than the project's hono package.
     // The runtime Context objects are fully compatible; only the TypeScript types differ.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return await transport.handleRequest(c as any);
+    const res = await transport.handleRequest(c as any);
+    // UX-layer `tools/list` filter: removes the four
+    // blocked process-execution tools from a non-orchestrator embedded
+    // caller's view. Runs AFTER the real response is built, inside the
+    // same `mcpCallerStorage.run(...)` continuation `createMcpAuthMiddleware`
+    // established above, so `getMcpCallerIdentity()` resolves correctly
+    // here exactly as it does inside every tool handler. Not the security
+    // boundary -- `checkEmbeddedToolPolicy` inside each handler is.
+    // `handleRequest` can resolve `undefined` (it writes the response onto
+    // the context directly in some branches, e.g. a notification with no
+    // JSON-RPC reply) -- nothing to filter in that case.
+    if (!res) return res;
+    return await filterToolsListResponseForCaller(res, getMcpCallerIdentity(), sessionManager, repositoryManager);
   });
 
   return mcpApp;

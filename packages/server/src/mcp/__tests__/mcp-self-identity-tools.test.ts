@@ -502,7 +502,20 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
     {
       tool: 'run_process',
       kind: 'pair',
-      createCaller: () => createOwnedSession('quick', nextOsUid(), 'process-owner'),
+      // Issue #2324: `run_process` is now blocked for any embedded
+      // (token-presented) caller unless its OWN session is its
+      // repository's designated Orchestrator -- a `quick` session (no
+      // repository) can never satisfy that, which would make every call
+      // in this row refused by the new policy gate before
+      // `resolveSelfIdentity` ever runs. Use a `worktree` session and
+      // designate it, so this row keeps exercising self-identity
+      // resolution specifically; the policy gate itself has its own
+      // dedicated coverage in `embedded-tool-policy.test.ts`.
+      createCaller: async () => {
+        const ids = await createOwnedSession('worktree', nextOsUid(), 'process-owner', `wt-${randomUUID()}`);
+        await repositoryManager.addOrchestratorSession(TEST_REPO_ID, ids.sessionId);
+        return ids;
+      },
       buildArgs: () => ({ command: 'true' }),
       createMismatchTarget: async (ids) => {
         const sibling = await sessionManager.createWorker(ids.sessionId, { type: 'terminal' });
