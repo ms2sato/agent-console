@@ -19,9 +19,9 @@
  * an enumeration of instances that silently misses new instances (this is
  * exactly the gap this scope closes — shell scripts under `.claude/hooks`
  * and `.mjs` scripts under `scripts` were never scanned by the previous
- * extension list; `plugins/**` was added per Issue #2323 for the same
- * reason — the in-repo plugin's SKILL.md / plugin.json / marketplace.json
- * content is a public artifact with no other English-only gate).
+ * extension list; `plugins/**` was added for the same reason — an
+ * in-repo plugin's SKILL.md / plugin.json / marketplace.json content is
+ * a public artifact with no other English-only gate).
  * Binary / non-UTF-8 files are excluded by CONTENT (a fatal UTF-8 decode
  * failure in findViolationsInFile), never by an extension list — see
  * that function. Files whose non-Latin content is intentional data
