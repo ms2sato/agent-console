@@ -6,11 +6,33 @@
  */
 import type { Hono } from 'hono';
 
+/** The parsed JSON-RPC body of an `initialize` response. */
+export interface McpInitializeResult {
+  protocolVersion?: string;
+  capabilities?: unknown;
+  serverInfo?: { name: string; version: string };
+  instructions?: string;
+}
+
 /**
  * Initialize MCP session by sending the initialize request and
  * notifications/initialized. Returns the Mcp-Session-Id header value.
  */
 export async function initializeMcp(app: Hono, extraHeaders?: Record<string, string>): Promise<string> {
+  const { sessionId } = await initializeMcpWithResult(app, extraHeaders);
+  return sessionId;
+}
+
+/**
+ * Same handshake as `initializeMcp`, but also returns the FULL parsed
+ * `initialize` result body (e.g. `instructions`, `serverInfo`), not just the
+ * session id. Added for Issue #2318 (server `instructions`); `initializeMcp`
+ * above is kept as-is so its existing call sites are unaffected.
+ */
+export async function initializeMcpWithResult(
+  app: Hono,
+  extraHeaders?: Record<string, string>,
+): Promise<{ sessionId: string; result: McpInitializeResult }> {
   const res = await app.request('/mcp', {
     method: 'POST',
     headers: {
@@ -31,6 +53,7 @@ export async function initializeMcp(app: Hono, extraHeaders?: Record<string, str
   });
 
   const sessionId = res.headers.get('mcp-session-id') ?? '';
+  const body = (await res.json()) as { result?: McpInitializeResult };
 
   await app.request('/mcp', {
     method: 'POST',
@@ -46,7 +69,29 @@ export async function initializeMcp(app: Hono, extraHeaders?: Record<string, str
     }),
   });
 
-  return sessionId;
+  return { sessionId, result: body.result ?? {} };
+}
+
+/** A single tool entry as returned by `tools/list`. */
+export interface McpToolListEntry {
+  name: string;
+  description?: string;
+  inputSchema?: { properties?: Record<string, unknown> };
+}
+
+/** Call `tools/list` and return the parsed `result.tools` array. */
+export async function listTools(app: Hono, sessionId: string, id: number = 2): Promise<McpToolListEntry[]> {
+  const res = await app.request('/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream',
+      'Mcp-Session-Id': sessionId,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id }),
+  });
+  const body = (await res.json()) as { result?: { tools?: McpToolListEntry[] } };
+  return body.result?.tools ?? [];
 }
 
 /** Call an MCP tool and return the parsed JSON-RPC response. */

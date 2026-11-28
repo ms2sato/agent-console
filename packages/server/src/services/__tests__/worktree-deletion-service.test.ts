@@ -70,7 +70,9 @@ const {
 type MockSessionManagerMethods = {
   killSessionWorkers: ReturnType<typeof mock<(id: string) => Promise<void>>>;
   deleteSession: ReturnType<typeof mock<(id: string) => Promise<boolean>>>;
+  forceDeleteSession: ReturnType<typeof mock<(id: string) => Promise<boolean>>>;
   getAllSessions: ReturnType<typeof mock<() => Session[]>>;
+  getAllPausedSessions: ReturnType<typeof mock<() => Promise<Session[]>>>;
 };
 
 /**
@@ -88,11 +90,16 @@ function asMockSessionManager(
   return stub as SessionManager & MockSessionManagerMethods;
 }
 
-function createMockSessionManager(sessions: Session[] = []): SessionManager & MockSessionManagerMethods {
+function createMockSessionManager(
+  sessions: Session[] = [],
+  pausedSessions: Session[] = [],
+): SessionManager & MockSessionManagerMethods {
   return asMockSessionManager({
     killSessionWorkers: mock((_id: string) => Promise.resolve()),
     deleteSession: mock((_id: string) => Promise.resolve(true)),
+    forceDeleteSession: mock((_id: string) => Promise.resolve(true)),
     getAllSessions: mock(() => sessions),
+    getAllPausedSessions: mock(() => Promise.resolve(pausedSessions)),
   });
 }
 
@@ -100,13 +107,14 @@ function createMockSessionManager(sessions: Session[] = []): SessionManager & Mo
 
 function createMockDeps(overrides: {
   sessions?: Session[];
+  pausedSessions?: Session[];
   repo?: { name: string; path: string; cleanupCommand?: string | null };
   findOpenPullRequest?: DeleteWorktreeDeps['findOpenPullRequest'];
   getCurrentBranch?: DeleteWorktreeDeps['getCurrentBranch'];
 } = {}): DeleteWorktreeDeps & {
   sessionManager: ReturnType<typeof createMockSessionManager>;
 } {
-  const sessionManager = createMockSessionManager(overrides.sessions ?? []);
+  const sessionManager = createMockSessionManager(overrides.sessions ?? [], overrides.pausedSessions ?? []);
   return {
     worktreeService: mockWorktreeService,
     sessionManager,
@@ -1071,5 +1079,131 @@ describe('deleteWorktree', () => {
     expect(result.sessionIds).toEqual(['sess-1']);
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledTimes(1);
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-1');
+  });
+
+  // --- Paused sessions at the worktree path (Issue #2316) ---
+
+  describe('paused sessions at the worktree path (Issue #2316)', () => {
+    const PAUSED_WORKTREE_SESSION = buildWorktreeSession({
+      id: 'sess-paused',
+      repositoryName: 'my-repo',
+      worktreeId: 'feature-1',
+      locationPath: WORKTREE_PATH,
+      activationState: 'hibernated',
+      pausedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    it('a paused session at this path is force-deleted after a successful removal, and never killed', async () => {
+      const deps = createMockDeps({ sessions: [], pausedSessions: [PAUSED_WORKTREE_SESSION] });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.sessionIds).toEqual(['sess-paused']);
+      expect(deps.sessionManager.forceDeleteSession).toHaveBeenCalledWith('sess-paused');
+      expect(deps.sessionManager.deleteSession).not.toHaveBeenCalled();
+      expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
+    });
+
+    it('a paused main-worktree session at this path refuses the removal, and nothing is deleted', async () => {
+      const pausedMain = buildWorktreeSession({
+        id: 'sess-paused-main',
+        repositoryName: 'my-repo',
+        worktreeId: 'main',
+        locationPath: WORKTREE_PATH,
+        isMainWorktree: true,
+        activationState: 'hibernated',
+        pausedAt: '2026-01-01T00:00:00.000Z',
+      });
+      const deps = createMockDeps({ sessions: [], pausedSessions: [pausedMain] });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errorType).toBe('validation');
+      expect(result.error).toContain('Cannot remove the main worktree');
+      expect(mockRemoveWorktree).not.toHaveBeenCalled();
+      expect(deps.sessionManager.forceDeleteSession).not.toHaveBeenCalled();
+    });
+
+    it('when the worktree removal fails, the paused row is preserved for retry', async () => {
+      mockRemoveWorktree.mockImplementation(() =>
+        Promise.resolve({ success: false, error: 'dirty worktree' }),
+      );
+      const deps = createMockDeps({ sessions: [], pausedSessions: [PAUSED_WORKTREE_SESSION] });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(false);
+      expect(deps.sessionManager.forceDeleteSession).not.toHaveBeenCalled();
+    });
+
+    it('a live session and a paused session sharing the path are both deleted', async () => {
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        pausedSessions: [PAUSED_WORKTREE_SESSION],
+      });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.sessionIds).toEqual(['sess-1', 'sess-paused']);
+      expect(deps.sessionManager.deleteSession).toHaveBeenCalledWith('sess-1');
+      expect(deps.sessionManager.forceDeleteSession).toHaveBeenCalledWith('sess-paused');
+      // Only the live session's workers are killed.
+      expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledTimes(1);
+      expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-1');
+    });
+
+    it('getAllPausedSessions returning nothing for this path changes nothing (regression guard)', async () => {
+      const otherPathPaused = buildWorktreeSession({
+        id: 'sess-paused-elsewhere',
+        repositoryName: 'my-repo',
+        worktreeId: 'feature-2',
+        locationPath: OTHER_WORKTREE_PATH,
+        activationState: 'hibernated',
+        pausedAt: '2026-01-01T00:00:00.000Z',
+      });
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        pausedSessions: [otherPathPaused],
+      });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.sessionIds).toEqual(['sess-1']);
+      expect(deps.sessionManager.forceDeleteSession).not.toHaveBeenCalled();
+    });
+
+    it('orphan path: a paused session at this unregistered path is also force-deleted after cleanup', async () => {
+      const deps = createMockDeps({ sessions: [], pausedSessions: [PAUSED_WORKTREE_SESSION] });
+      (deps.repositoryManager as { getRepository: () => undefined }).getRepository = () => undefined;
+
+      const result = await deleteWorktree(
+        { repoId: 'unregistered-repo', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.sessionIds).toEqual(['sess-paused']);
+      expect(deps.sessionManager.forceDeleteSession).toHaveBeenCalledWith('sess-paused');
+      expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
+    });
   });
 });

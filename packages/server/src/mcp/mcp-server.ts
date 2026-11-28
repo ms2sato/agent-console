@@ -67,6 +67,7 @@ import {
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
 import { checkEmbeddedToolPolicy, filterToolsListResponseForCaller } from './mcp-tool-policy.js';
+import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
   Session,
@@ -632,10 +633,34 @@ export function createMcpApp(deps: McpDependencies): Hono {
   }
 
   /**
+   * Resolve a session by id: live first, then the paused row
+   * (`resolvePausedMessageTarget`). Does not fall back to an orphaned or
+   * otherwise-unreadable row -- that fallback is `resolvePauseResumeTarget`'s
+   * own, `resume_session`-only concern. Shared by `resolvePauseResumeTarget`
+   * (its live/paused branches) and by `close_session` / `remove_worktree`,
+   * which need to reach a paused session without resuming it.
+   */
+  async function resolveLiveOrPausedSession(
+    sessionId: string,
+  ): Promise<{ session: Session; isLive: boolean } | null> {
+    const liveSession = sessionManager.getSession(sessionId);
+    if (liveSession) {
+      return { session: liveSession, isLive: true };
+    }
+
+    const pausedTarget = await sessionManager.resolvePausedMessageTarget(sessionId);
+    if (pausedTarget) {
+      return { session: pausedTarget.session, isLive: false };
+    }
+
+    return null;
+  }
+
+  /**
    * Resolve a pause/resume target by id: live first, then paused
-   * (`resolvePausedMessageTarget`), and -- only when `allowOrphanedFallback`
-   * is set (resume_session only) -- a last fallback through
-   * `getPersistedSession` so an orphaned row can surface
+   * (via {@link resolveLiveOrPausedSession}), and -- only when
+   * `allowOrphanedFallback` is set (resume_session only) -- a last fallback
+   * through `getPersistedSession` so an orphaned row can surface
    * `SessionOrphanedError`'s message instead of a generic not-found.
    * `pause_session` does not take this fallback: an orphaned row and a
    * truly-unknown id both just produce "Session not found" for it.
@@ -644,17 +669,12 @@ export function createMcpApp(deps: McpDependencies): Hono {
     sessionId: string,
     opts: { allowOrphanedFallback: boolean },
   ): Promise<{ targetInfo: PauseResumeTarget; isLive: boolean; pausedAt?: string } | null> {
-    const liveTarget = sessionManager.getSession(sessionId);
-    if (liveTarget) {
-      return { targetInfo: toPauseResumeTarget(liveTarget), isLive: true };
-    }
-
-    const pausedTarget = await sessionManager.resolvePausedMessageTarget(sessionId);
-    if (pausedTarget) {
+    const resolved = await resolveLiveOrPausedSession(sessionId);
+    if (resolved) {
       return {
-        targetInfo: toPauseResumeTarget(pausedTarget.session),
-        isLive: false,
-        pausedAt: pausedTarget.session.pausedAt,
+        targetInfo: toPauseResumeTarget(resolved.session),
+        isLive: resolved.isLive,
+        pausedAt: resolved.isLive ? undefined : resolved.session.pausedAt,
       };
     }
 
@@ -730,10 +750,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
   // ---------- MCP Server setup ----------
 
-  const mcpServer = new McpServer({
-    name: 'agent-console',
-    version: '1.0.0',
-  });
+  const mcpServer = new McpServer(
+    {
+      name: 'agent-console',
+      version: '1.0.0',
+    },
+    { instructions: MCP_SERVER_INSTRUCTIONS },
+  );
 
   // ---------- Tool: list_agents ----------
 
@@ -1750,6 +1773,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'want to preserve the git worktree directory and branch. ' +
       'This tool closes a session and cleans up its workers; for worktree sessions, ' +
       'the worktree directory on disk is not removed. ' +
+      'Works on a paused session too, without resuming it. ' +
       'Under AGENT_CONSOLE_MCP_AUTH=enforce the caller may close only sessions it owns; ' +
       "the UI's End Session is not gated (owner decision 2026-10-14).",
     {
@@ -1757,10 +1781,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
     },
     async ({ sessionId }) => {
       try {
-        const session = sessionManager.getSession(sessionId);
-        if (!session) {
+        const resolved = await resolveLiveOrPausedSession(sessionId);
+        if (!resolved) {
           return errorResult(`Session not found: ${sessionId}`);
         }
+        const { session, isLive } = resolved;
 
         // An agent closes only its own sessions. The UI's End Session is
         // deliberately not gated (a team operation); this gate protects the
@@ -1773,7 +1798,14 @@ export function createMcpApp(deps: McpDependencies): Hono {
         );
         if (authError) return errorResult(authError.error);
 
-        const deleted = await sessionManager.deleteSession(sessionId);
+        // A paused session has no in-memory `deleteSession` path (it is not
+        // in `sessionManager`'s live session map); force-delete its
+        // persisted row instead, the same path REST's
+        // `DELETE /api/sessions/:id` uses. Nothing is resumed on either
+        // branch.
+        const deleted = isLive
+          ? await sessionManager.deleteSession(sessionId)
+          : await sessionManager.forceDeleteSession(sessionId);
         if (!deleted) {
           return errorResult(`Failed to delete session: ${sessionId}`);
         }
@@ -1975,7 +2007,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
   mcpServer.tool(
     'write_memo',
     'Write a Markdown memo for the current session. The memo is displayed in the UI and persists across conversations. ' +
-      'Use this to leave notes, status updates, or summaries that the user can see at a glance without scrolling through conversation history.',
+      'Use this to leave notes, status updates, or summaries that the user can see at a glance without scrolling through conversation history. ' +
+      'There is one memo per session: each call replaces the whole memo, it never appends. ' +
+      'The UI updates only through this tool -- editing the file at the returned path directly does not update it.',
     {
       sessionId: z.string().describe('The session ID to write the memo for'),
       content: z.string().refine(
@@ -2005,7 +2039,12 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
         const filePath = await sessionManager.writeMemo(sessionId, content);
         logger.info({ sessionId }, 'Memo written via MCP');
-        return textResult({ success: true, sessionId, filePath });
+        return textResult({
+          success: true,
+          sessionId,
+          filePath,
+          note: 'Editing this file directly will not update the UI; call write_memo again to replace the memo.',
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         logger.error({ err, sessionId }, 'write_memo failed');
@@ -2022,7 +2061,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'Remove a git worktree and its associated session. ' +
       'This runs the repository cleanup command (if configured), kills PTY processes, ' +
       'removes the worktree via git, and deletes the session. ' +
-      'If worktree removal fails, the session is preserved for retry.',
+      'If worktree removal fails, the session is preserved for retry. ' +
+      'Works on a paused session too, without resuming it.',
     {
       sessionId: z.string().describe(
         'The session ID of the worktree session to remove. ' +
@@ -2036,10 +2076,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
     async ({ sessionId, force }) => {
       try {
         // 1. Resolve session to get repoId and worktreePath (MCP-specific: receives sessionId)
-        const session = sessionManager.getSession(sessionId);
-        if (!session) {
+        const resolved = await resolveLiveOrPausedSession(sessionId);
+        if (!resolved) {
           return errorResult(`Session not found: ${sessionId}`);
         }
+        const { session } = resolved;
 
         if (session.type !== 'worktree') {
           return errorResult(
@@ -2936,7 +2977,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'create_html_artifact',
     'Upload an HTML document (optionally with inline JavaScript/CSS) and receive a URL to view it in a browser. ' +
       'Artifacts are stored per-user and persist until manually deleted. ' +
-      `Content is capped at ${MAX_ARTIFACT_CONTENT_BYTES} bytes (5 MiB), measured on the raw content string.`,
+      `Content is capped at ${MAX_ARTIFACT_CONTENT_BYTES} bytes (5 MiB), measured on the raw content string. ` +
+      'Use this when a human should look at a page or report, instead of writing an HTML file to disk and reporting its path.',
     {
       content: z.string().min(1, 'Content is required').describe(
         'The HTML document content (max 5 MiB, measured as raw UTF-8 bytes). Served byte-verbatim.',
@@ -3374,7 +3416,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
         '"session" (default): ends with this session. "global": survives it; not allowed for a question.',
       ),
       title: z.string().describe('One line (max 200 characters): the list is scanned by title.'),
-      body: z.string().describe('Markdown: context and recommendation for a question, the command or instructions for an action.'),
+      body: z.string().describe(
+        'Markdown: context and recommendation for a question, the command or instructions for an action. ' +
+          'A shell command meant for the human to run goes in a fenced code block tagged `terminal`; the in-session dialog renders it with a Run control.',
+      ),
       assigneeUsername: z.string().optional().describe('Optional username of the team member this item is for. Omitted: anyone on the team.'),
       supersedes: z.string().optional().describe('Optional id of an open item of this session that this item replaces.'),
       sessionId: z.string().optional().describe(
