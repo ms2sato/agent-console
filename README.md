@@ -281,7 +281,7 @@ This adds the MCP server to `~/.claude.json`. All Claude Code instances (includi
 
 ### Available MCP Tools
 
-The server sends usage instructions to every MCP client at `initialize`, describing which Agent Console feature (memo, TODO, artifact, timer/wakeup) fits which situation — see `packages/server/src/mcp/server-instructions.ts`.
+The server sends usage instructions to every MCP client at `initialize`, describing which Agent Console feature (memo, TODO, artifact, timer/wakeup) fits which situation — see `packages/server/src/mcp/server-instructions.ts`. The same guidance, written out in full with no length cap, ships as the `agent-console-usage` and `agent-console-delegate-lifecycle` Claude Code skills in the in-repo plugin at `plugins/agent-console-marketplace/`.
 
 #### Session Management
 

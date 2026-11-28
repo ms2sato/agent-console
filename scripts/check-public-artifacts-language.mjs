@@ -13,13 +13,15 @@
  * including Greek and Cyrillic.
  *
  * Scope: the target file set is root-based, not extension-based. Every
- * file under `docs/`, `.claude/`, `scripts/`, and the top-level
- * `CLAUDE.md` is scanned, regardless of extension. Roots are the
- * Language Policy's own subject and stay stable; an extension list is an
- * enumeration of instances that silently misses new instances (this is
+ * file under `docs/`, `.claude/`, `scripts/`, `plugins/`, and the
+ * top-level `CLAUDE.md` is scanned, regardless of extension. Roots are
+ * the Language Policy's own subject and stay stable; an extension list is
+ * an enumeration of instances that silently misses new instances (this is
  * exactly the gap this scope closes — shell scripts under `.claude/hooks`
  * and `.mjs` scripts under `scripts` were never scanned by the previous
- * extension list).
+ * extension list; `plugins/**` was added per Issue #2323 for the same
+ * reason — the in-repo plugin's SKILL.md / plugin.json / marketplace.json
+ * content is a public artifact with no other English-only gate).
  * Binary / non-UTF-8 files are excluded by CONTENT (a fatal UTF-8 decode
  * failure in findViolationsInFile), never by an extension list — see
  * that function. Files whose non-Latin content is intentional data
@@ -81,6 +83,7 @@ const DEFAULT_PATTERNS = [
   'docs/**',
   '.claude/**',
   'scripts/**',
+  'plugins/**',
 ];
 
 /**

@@ -682,6 +682,82 @@ describe('findDefaultFiles — live-tree scanned-file-count regression pin (R4, 
   });
 });
 
+describe('findDefaultFiles + runCheck — plugins/** root (Issue #2323)', () => {
+  // Mirrors the scripts/** addition this same DEFAULT_PATTERNS entry was
+  // modeled on (Issue #1491): discovery across nested directories and
+  // non-.md extensions, and that runCheck actually flags a violation
+  // found under the new root.
+  function makePluginsFixture() {
+    const root = mkdtempSync(join(tmpdir(), 'lang-check-plugins-'));
+    mkdirSync(join(root, 'plugins/agent-console-marketplace/.claude-plugin'), { recursive: true });
+    mkdirSync(
+      join(root, 'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin'),
+      { recursive: true },
+    );
+    mkdirSync(
+      join(root, 'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage'),
+      { recursive: true },
+    );
+    return root;
+  }
+
+  it('discovers marketplace.json, plugin.json, and a nested SKILL.md under plugins/**', async () => {
+    const root = makePluginsFixture();
+    try {
+      writeFileSync(
+        join(root, 'plugins/agent-console-marketplace/.claude-plugin/marketplace.json'),
+        '{}\n',
+      );
+      writeFileSync(
+        join(root, 'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin/plugin.json'),
+        '{}\n',
+      );
+      writeFileSync(
+        join(
+          root,
+          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+        ),
+        '# Clean English skill.\n',
+      );
+      // Outside plugins/** entirely — must NOT be included.
+      writeFileSync(join(root, 'package.json'), '{}');
+
+      const files = await findDefaultFiles({ cwd: root });
+      expect(files).toEqual([
+        'plugins/agent-console-marketplace/.claude-plugin/marketplace.json',
+        'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin/plugin.json',
+        'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runCheck flags a violation inside a SKILL.md under plugins/**', async () => {
+    const root = makePluginsFixture();
+    try {
+      writeFileSync(
+        join(
+          root,
+          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+        ),
+        '# 日本語の見出し\n',
+      );
+
+      const result = await runCheck({ cwd: root });
+      const offenders = new Set(result.violations.map((v) => v.file));
+      expect(offenders).toEqual(
+        new Set([
+          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+        ]),
+      );
+      expect(result.filesWithViolations).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('checkStdinText (pure function — stdin-mode core)', () => {
   it('returns no violations for empty input (vacuous truth boundary)', () => {
     const result = checkStdinText('');

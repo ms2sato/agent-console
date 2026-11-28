@@ -1,0 +1,6 @@
+{
+  "name": "agent-console-skills",
+  "version": "0.1.0",
+  "description": "Usage skills for agents running on AgentConsole.",
+  "author": { "name": "agent-console" }
+}
