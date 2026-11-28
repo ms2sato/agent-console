@@ -631,10 +631,34 @@ export function createMcpApp(deps: McpDependencies): Hono {
   }
 
   /**
+   * Resolve a session by id: live first, then the paused row
+   * (`resolvePausedMessageTarget`). Does not fall back to an orphaned or
+   * otherwise-unreadable row -- that fallback is `resolvePauseResumeTarget`'s
+   * own, `resume_session`-only concern. Shared by `resolvePauseResumeTarget`
+   * (its live/paused branches) and by `close_session` / `remove_worktree`,
+   * which need to reach a paused session without resuming it.
+   */
+  async function resolveLiveOrPausedSession(
+    sessionId: string,
+  ): Promise<{ session: Session; isLive: boolean } | null> {
+    const liveSession = sessionManager.getSession(sessionId);
+    if (liveSession) {
+      return { session: liveSession, isLive: true };
+    }
+
+    const pausedTarget = await sessionManager.resolvePausedMessageTarget(sessionId);
+    if (pausedTarget) {
+      return { session: pausedTarget.session, isLive: false };
+    }
+
+    return null;
+  }
+
+  /**
    * Resolve a pause/resume target by id: live first, then paused
-   * (`resolvePausedMessageTarget`), and -- only when `allowOrphanedFallback`
-   * is set (resume_session only) -- a last fallback through
-   * `getPersistedSession` so an orphaned row can surface
+   * (via {@link resolveLiveOrPausedSession}), and -- only when
+   * `allowOrphanedFallback` is set (resume_session only) -- a last fallback
+   * through `getPersistedSession` so an orphaned row can surface
    * `SessionOrphanedError`'s message instead of a generic not-found.
    * `pause_session` does not take this fallback: an orphaned row and a
    * truly-unknown id both just produce "Session not found" for it.
@@ -643,17 +667,12 @@ export function createMcpApp(deps: McpDependencies): Hono {
     sessionId: string,
     opts: { allowOrphanedFallback: boolean },
   ): Promise<{ targetInfo: PauseResumeTarget; isLive: boolean; pausedAt?: string } | null> {
-    const liveTarget = sessionManager.getSession(sessionId);
-    if (liveTarget) {
-      return { targetInfo: toPauseResumeTarget(liveTarget), isLive: true };
-    }
-
-    const pausedTarget = await sessionManager.resolvePausedMessageTarget(sessionId);
-    if (pausedTarget) {
+    const resolved = await resolveLiveOrPausedSession(sessionId);
+    if (resolved) {
       return {
-        targetInfo: toPauseResumeTarget(pausedTarget.session),
-        isLive: false,
-        pausedAt: pausedTarget.session.pausedAt,
+        targetInfo: toPauseResumeTarget(resolved.session),
+        isLive: resolved.isLive,
+        pausedAt: resolved.isLive ? undefined : resolved.session.pausedAt,
       };
     }
 
@@ -1749,6 +1768,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'want to preserve the git worktree directory and branch. ' +
       'This tool closes a session and cleans up its workers; for worktree sessions, ' +
       'the worktree directory on disk is not removed. ' +
+      'Works on a paused session too, without resuming it. ' +
       'Under AGENT_CONSOLE_MCP_AUTH=enforce the caller may close only sessions it owns; ' +
       "the UI's End Session is not gated (owner decision 2026-10-14).",
     {
@@ -1756,10 +1776,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
     },
     async ({ sessionId }) => {
       try {
-        const session = sessionManager.getSession(sessionId);
-        if (!session) {
+        const resolved = await resolveLiveOrPausedSession(sessionId);
+        if (!resolved) {
           return errorResult(`Session not found: ${sessionId}`);
         }
+        const { session, isLive } = resolved;
 
         // An agent closes only its own sessions. The UI's End Session is
         // deliberately not gated (a team operation); this gate protects the
@@ -1772,7 +1793,14 @@ export function createMcpApp(deps: McpDependencies): Hono {
         );
         if (authError) return errorResult(authError.error);
 
-        const deleted = await sessionManager.deleteSession(sessionId);
+        // A paused session has no in-memory `deleteSession` path (it is not
+        // in `sessionManager`'s live session map); force-delete its
+        // persisted row instead, the same path REST's
+        // `DELETE /api/sessions/:id` uses. Nothing is resumed on either
+        // branch.
+        const deleted = isLive
+          ? await sessionManager.deleteSession(sessionId)
+          : await sessionManager.forceDeleteSession(sessionId);
         if (!deleted) {
           return errorResult(`Failed to delete session: ${sessionId}`);
         }
@@ -2021,7 +2049,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'Remove a git worktree and its associated session. ' +
       'This runs the repository cleanup command (if configured), kills PTY processes, ' +
       'removes the worktree via git, and deletes the session. ' +
-      'If worktree removal fails, the session is preserved for retry.',
+      'If worktree removal fails, the session is preserved for retry. ' +
+      'Works on a paused session too, without resuming it.',
     {
       sessionId: z.string().describe(
         'The session ID of the worktree session to remove. ' +
@@ -2035,10 +2064,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
     async ({ sessionId, force }) => {
       try {
         // 1. Resolve session to get repoId and worktreePath (MCP-specific: receives sessionId)
-        const session = sessionManager.getSession(sessionId);
-        if (!session) {
+        const resolved = await resolveLiveOrPausedSession(sessionId);
+        if (!resolved) {
           return errorResult(`Session not found: ${sessionId}`);
         }
+        const { session } = resolved;
 
         if (session.type !== 'worktree') {
           return errorResult(

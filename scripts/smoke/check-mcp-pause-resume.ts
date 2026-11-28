@@ -47,6 +47,18 @@
  *   6. A second `resume_session` call from P returns `changed: false` (C
  *      is already active; `sessionManager.resumeSession` is not called a
  *      second time -- the tool's own idempotency check, not a race).
+ *   7. C is paused again, then `remove_worktree` is called on it with
+ *      `force: true` (Issue #2316): the call succeeds, C's `sessions` row
+ *      is gone (direct read-only SQLite read), C's worktree directory no
+ *      longer exists on disk, and `get_session_status` on C afterward
+ *      answers not found. `force: true` skips the open-PR precheck
+ *      entirely (`openPrCheck: 'skipped-force'`) -- the scratch repository
+ *      has no remote, so the precheck's `gh pr list` call could not run
+ *      anyway.
+ *   8. U is paused via the REST route (`POST /api/sessions/:id/pause`),
+ *      then `close_session` is called on it (Issue #2316): the row is
+ *      gone, and U's worktree directory on disk still exists (close_session
+ *      never touches the worktree).
  *
  * ============================================================================
  * WHAT IS REAL HERE
@@ -468,6 +480,34 @@ async function main(): Promise<void> {
       }
     }
 
+    /**
+     * Whether a `sessions` row still exists for `sessionId` (never bails --
+     * a missing row is an expected outcome in scenarios 7/8). Retries on
+     * `SQLITE_BUSY`: unlike the single-column reads elsewhere in this file
+     * (`readSessionRow` / `countDeferredRows`), this read runs immediately
+     * after `forceDeleteSession`'s multi-table cascading delete, which
+     * holds this (non-WAL) database's write lock slightly longer than a
+     * single-column update -- measured to occasionally race a fresh
+     * readonly connection's open.
+     */
+    async function sessionRowExists(sessionId: string): Promise<boolean> {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          try {
+            const row = sqliteHandle.query('SELECT id FROM sessions WHERE id = ?').get(sessionId);
+            return row !== null;
+          } finally {
+            sqliteHandle.close();
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (attempt >= 10 || !message.includes('database is locked')) throw err;
+          await Bun.sleep(100);
+        }
+      }
+    }
+
     function countDeferredRows(sessionId: string, workerId: string): number {
       const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
       try {
@@ -767,6 +807,61 @@ async function main(): Promise<void> {
     expect(!secondResumeRes.isError, 'SCENARIO 6: the second resume_session call still succeeds', JSON.stringify(secondResumeRes.data));
     const secondResumeData = secondResumeRes.data as { changed?: boolean };
     expect(secondResumeData.changed === false, 'SCENARIO 6: the second resume_session reports changed:false', JSON.stringify(secondResumeData));
+
+    // ===================================================================
+    // SCENARIO 7: remove_worktree reaches a paused session (Issue #2316):
+    // C is paused again, then removed with force:true -- the row and the
+    // worktree directory are both gone, without ever resuming C.
+    // ===================================================================
+    console.log('\n==> SCENARIO 7: remove_worktree on a paused session (force:true) removes both the worktree and the row');
+    const pauseAgainRes = await callMcpTool(baseUrl, mcpSessionId, 'pause_session', {
+      sessionId: sessionC.id,
+      fromSessionId: sessionP.id,
+    });
+    expect(!pauseAgainRes.isError, 'SCENARIO 7 (setup): pause_session on C succeeds again', JSON.stringify(pauseAgainRes.data));
+    const rowBeforeRemove = readSessionRow(sessionC.id);
+    expect(
+      rowBeforeRemove.paused_at !== null,
+      'SCENARIO 7 (positive control): C is paused before remove_worktree is called',
+      JSON.stringify(rowBeforeRemove),
+    );
+
+    const removeRes = await callMcpTool(baseUrl, mcpSessionId, 'remove_worktree', {
+      sessionId: sessionC.id,
+      force: true,
+    });
+    expect(!removeRes.isError, 'SCENARIO 7: remove_worktree on paused C succeeds', JSON.stringify(removeRes.data));
+    const removeData = removeRes.data as { removed?: boolean };
+    expect(removeData.removed === true, 'SCENARIO 7: remove_worktree reports removed:true', JSON.stringify(removeData));
+
+    expect(!(await sessionRowExists(sessionC.id)), 'SCENARIO 7: C\'s sessions row is gone', `sessionId=${sessionC.id}`);
+    expect(!existsSync(worktreeCDir), 'SCENARIO 7: C\'s worktree directory no longer exists on disk', worktreeCDir);
+
+    const statusAfterRemove = await callMcpTool(baseUrl, mcpSessionId, 'get_session_status', { sessionId: sessionC.id });
+    expect(statusAfterRemove.isError, 'SCENARIO 7: get_session_status on C afterward answers not found (isError)', JSON.stringify(statusAfterRemove.data));
+
+    // ===================================================================
+    // SCENARIO 8: close_session reaches a paused session (Issue #2316): U
+    // is paused via the REST route, then closed via MCP -- the row is
+    // gone, but the worktree directory is left untouched.
+    // ===================================================================
+    console.log('\n==> SCENARIO 8: close_session on a paused session deletes the row and keeps the worktree directory');
+    const restPauseRes = await fetch(`${baseUrl}/api/sessions/${sessionU.id}/pause`, { method: 'POST' });
+    expect(restPauseRes.ok, 'SCENARIO 8 (setup): REST POST /api/sessions/:id/pause on U succeeds', `status=${restPauseRes.status}`);
+    const rowBeforeClose = readSessionRow(sessionU.id);
+    expect(
+      rowBeforeClose.paused_at !== null,
+      'SCENARIO 8 (positive control): U is paused before close_session is called',
+      JSON.stringify(rowBeforeClose),
+    );
+
+    const closeRes = await callMcpTool(baseUrl, mcpSessionId, 'close_session', { sessionId: sessionU.id });
+    expect(!closeRes.isError, 'SCENARIO 8: close_session on paused U succeeds', JSON.stringify(closeRes.data));
+    const closeData = closeRes.data as { deleted?: boolean };
+    expect(closeData.deleted === true, 'SCENARIO 8: close_session reports deleted:true', JSON.stringify(closeData));
+
+    expect(!(await sessionRowExists(sessionU.id)), 'SCENARIO 8: U\'s sessions row is gone', `sessionId=${sessionU.id}`);
+    expect(existsSync(worktreeUDir), 'SCENARIO 8: U\'s worktree directory still exists on disk', worktreeUDir);
   } finally {
     if (proc) {
       proc.kill();

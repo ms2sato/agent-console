@@ -215,6 +215,19 @@ Rule 3's Orchestrator fallback exists because `parentSessionId` is fixed at crea
 
 **The resume digest's delivery is best effort.** A successful `resume_session` response (`changed: true`) confirms the session is active again; it does NOT confirm the deferred digest was delivered. The flush (see "Notifications addressed to a paused session's worker are deferred, not dropped" below) runs separately, after the response, and can fail after writing the read-more file and removing the deferred rows but before the PTY write actually succeeds -- in which case the entries are not lost (the read-more file is a superset, written first) but the worker never saw the digest text. The "send a message, then resume" ordering above is still correct; it just does not guarantee the message was seen.
 
+**`close_session` and `remove_worktree` reach a paused session too, without resuming it (Issue #2316).** Both tools resolve their target as: live session first, otherwise the paused row (`sessionManager.resolvePausedMessageTarget`) -- an orphaned or otherwise-unreadable row, and an unknown id, still answer `Session not found: <id>`. The ownership gate is unchanged (`checkCallerOwnsSession`, the ids above under "Ownership"); no relationship rule is added, since neither tool has one today. On a paused target, `close_session` calls `sessionManager.forceDeleteSession` (the same path REST's `DELETE /api/sessions/:id` uses) instead of `deleteSession`; `remove_worktree`'s underlying `deleteWorktree` service (`worktree-deletion-service.ts`) also collects the paused worktree sessions at the target path from `sessionManager.getAllPausedSessions()`, alongside the live ones from `getAllSessions()`, so a paused session is protected by the main-worktree check and cleaned up on a successful removal the same way a live one is. Neither tool ever resumes the session or starts a worker.
+
+| Target at call time | `close_session` | `remove_worktree` |
+|---|---|---|
+| live | unchanged | unchanged |
+| paused worktree session, caller owns it | row deleted through `forceDeleteSession`; worktree directory kept | worktree removed, row deleted |
+| paused, caller does not own it (`enforce`) | ownership error, row still paused | ownership error, worktree and row untouched |
+| paused, the session is the main worktree | row deleted | error `Cannot remove the main worktree...`, row still paused |
+| paused, removal fails (uncommitted changes, `force` false) | n/a | the service's error, row still paused |
+| paused and a live session share the path | n/a | both deleted |
+| no paused session at the path | n/a | unchanged; `getAllPausedSessions` returning `[]` changes nothing |
+| orphaned row, unknown id | `Session not found: <id>` | `Session not found: <id>` |
+
 #### Deprecate: Delete for Pause Intent
 
 The existing `DELETE /api/sessions/:id` remains for actual deletion, but UI should use "Pause" for the common case of freeing memory.
