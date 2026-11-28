@@ -7807,9 +7807,31 @@ describe('MCP Server Tools', () => {
         expect(response.result?.isError).toBeUndefined();
         expect(writeMemoSpy).toHaveBeenCalledTimes(1);
         expect(writeMemoSpy).toHaveBeenCalledWith(sessionId, 'my own memo');
+        const data = parseToolResult(response) as { success: boolean; sessionId: string; filePath: string; note: string };
+        expect(data.success).toBe(true);
+        expect(data.filePath).toBeTruthy();
+        expect(data.note).toContain('not update the UI');
       } finally {
         writeMemoSpy.mockRestore();
       }
+    });
+
+    it('description states the one-memo-per-session replace rule and that editing the file directly does not update the UI', async () => {
+      const listRes = await app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/event-stream',
+          'Mcp-Session-Id': mcpSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: nextId++ }),
+      });
+      const listBody = (await listRes.json()) as { result?: { tools?: Array<{ name: string; description?: string }> } };
+      const description = listBody.result?.tools?.find((t) => t.name === 'write_memo')?.description ?? '';
+
+      expect(description).toContain('one memo per session');
+      expect(description).toContain('replaces the whole memo');
+      expect(description).toContain('editing the file at the returned path directly does not update it');
     });
 
     it('off mode with no token proceeds as before (the gate adds nothing to a tokenless call)', async () => {

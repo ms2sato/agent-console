@@ -66,6 +66,7 @@ import {
   createMcpAuthMiddleware,
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
+import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
   Session,
@@ -729,10 +730,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
   // ---------- MCP Server setup ----------
 
-  const mcpServer = new McpServer({
-    name: 'agent-console',
-    version: '1.0.0',
-  });
+  const mcpServer = new McpServer(
+    {
+      name: 'agent-console',
+      version: '1.0.0',
+    },
+    { instructions: MCP_SERVER_INSTRUCTIONS },
+  );
 
   // ---------- Tool: list_agents ----------
 
@@ -1974,7 +1978,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
   mcpServer.tool(
     'write_memo',
     'Write a Markdown memo for the current session. The memo is displayed in the UI and persists across conversations. ' +
-      'Use this to leave notes, status updates, or summaries that the user can see at a glance without scrolling through conversation history.',
+      'Use this to leave notes, status updates, or summaries that the user can see at a glance without scrolling through conversation history. ' +
+      'There is one memo per session: each call replaces the whole memo, it never appends. ' +
+      'The UI updates only through this tool -- editing the file at the returned path directly does not update it.',
     {
       sessionId: z.string().describe('The session ID to write the memo for'),
       content: z.string().refine(
@@ -2004,7 +2010,12 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
         const filePath = await sessionManager.writeMemo(sessionId, content);
         logger.info({ sessionId }, 'Memo written via MCP');
-        return textResult({ success: true, sessionId, filePath });
+        return textResult({
+          success: true,
+          sessionId,
+          filePath,
+          note: 'Editing this file directly will not update the UI; call write_memo again to replace the memo.',
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         logger.error({ err, sessionId }, 'write_memo failed');
@@ -2923,7 +2934,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'create_html_artifact',
     'Upload an HTML document (optionally with inline JavaScript/CSS) and receive a URL to view it in a browser. ' +
       'Artifacts are stored per-user and persist until manually deleted. ' +
-      `Content is capped at ${MAX_ARTIFACT_CONTENT_BYTES} bytes (5 MiB), measured on the raw content string.`,
+      `Content is capped at ${MAX_ARTIFACT_CONTENT_BYTES} bytes (5 MiB), measured on the raw content string. ` +
+      'Use this when a human should look at a page or report, instead of writing an HTML file to disk and reporting its path.',
     {
       content: z.string().min(1, 'Content is required').describe(
         'The HTML document content (max 5 MiB, measured as raw UTF-8 bytes). Served byte-verbatim.',
@@ -3361,7 +3373,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
         '"session" (default): ends with this session. "global": survives it; not allowed for a question.',
       ),
       title: z.string().describe('One line (max 200 characters): the list is scanned by title.'),
-      body: z.string().describe('Markdown: context and recommendation for a question, the command or instructions for an action.'),
+      body: z.string().describe(
+        'Markdown: context and recommendation for a question, the command or instructions for an action. ' +
+          'A shell command meant for the human to run goes in a fenced code block tagged `terminal`; the in-session dialog renders it with a Run control.',
+      ),
       assigneeUsername: z.string().optional().describe('Optional username of the team member this item is for. Omitted: anyone on the team.'),
       supersedes: z.string().optional().describe('Optional id of an open item of this session that this item replaces.'),
       sessionId: z.string().optional().describe(
