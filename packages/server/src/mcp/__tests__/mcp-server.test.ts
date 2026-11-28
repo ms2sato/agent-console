@@ -4949,6 +4949,109 @@ describe('MCP Server Tools', () => {
       expect(response.result?.isError).toBe(true);
       expect(data.error).toContain('Session not found');
     });
+
+    // -----------------------------------------------------------------------
+    // Issue #2316: close_session reaches a paused session too, without
+    // resuming it (`checkCallerOwnsSession` + `forceDeleteSession`, never
+    // `resumeSession`).
+    // -----------------------------------------------------------------------
+    describe('paused session (Issue #2316)', () => {
+      async function pausedWorktreeSession(): Promise<{ sessionId: string }> {
+        await registerTestRepo();
+        vol.mkdirSync('/test/paused-close-wt', { recursive: true });
+        const session = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: '/test/paused-close-wt',
+            repositoryId: 'repo-1',
+            worktreeId: 'paused-close',
+            agentId: 'claude-code',
+          },
+          { createdBy: 'test-user-id' },
+        );
+        await sessionManager.pauseSession(session.id);
+        return { sessionId: session.id };
+      }
+
+      it('deletes the paused row without resuming it, and keeps the worktree directory', async () => {
+        const { sessionId } = await pausedWorktreeSession();
+        // Positive control: the row is actually paused before the call.
+        expect((await sessionManager.resolvePausedMessageTarget(sessionId))?.session.pausedAt).toBeDefined();
+
+        const resumeSpy = jest.spyOn(sessionManager, 'resumeSession');
+        try {
+          const response = await callTool(app, mcpSessionId, 'close_session', {
+            sessionId,
+          }, nextId++);
+          const data = parseToolResult(response) as { sessionId: string; deleted: boolean };
+
+          expect(response.result?.isError).toBeUndefined();
+          expect(data.deleted).toBe(true);
+          expect(resumeSpy).not.toHaveBeenCalled();
+          expect(await sessionManager.resolvePausedMessageTarget(sessionId)).toBeNull();
+          expect(vol.existsSync('/test/paused-close-wt')).toBe(true);
+        } finally {
+          resumeSpy.mockRestore();
+        }
+      });
+
+      it('is refused when the caller does not own the paused session (enforce)', async () => {
+        const { sessionId } = await pausedWorktreeSession();
+
+        const registry = new McpTokenRegistry();
+        const other = await userRepository.upsertByOsUid(9401, 'mallory', '/home/mallory');
+        const token = registry.mint({
+          sessionId: 'caller-session',
+          workerId: 'caller-worker',
+          userId: other.id,
+        });
+        await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry });
+
+        const resumeSpy = jest.spyOn(sessionManager, 'resumeSession');
+        try {
+          const response = await callTool(
+            app,
+            mcpSessionId,
+            'close_session',
+            { sessionId },
+            nextId++,
+            { Authorization: `Bearer ${token}` },
+          );
+          const data = parseToolResult(response) as { error: string };
+
+          expect(response.result?.isError).toBe(true);
+          expect(data.error).toContain('MCP caller identity mismatch');
+          expect(resumeSpy).not.toHaveBeenCalled();
+          expect((await sessionManager.resolvePausedMessageTarget(sessionId))?.session.pausedAt).toBeDefined();
+        } finally {
+          resumeSpy.mockRestore();
+        }
+      });
+
+      it('deletes a paused main-worktree session too (close_session has no main-worktree guard)', async () => {
+        await registerTestRepo();
+        const mainSession = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: '/test/repo',
+            repositoryId: 'repo-1',
+            worktreeId: 'main',
+            agentId: 'claude-code',
+          },
+          { createdBy: 'test-user-id' },
+        );
+        await sessionManager.pauseSession(mainSession.id);
+
+        const response = await callTool(app, mcpSessionId, 'close_session', {
+          sessionId: mainSession.id,
+        }, nextId++);
+        const data = parseToolResult(response) as { deleted: boolean };
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(data.deleted).toBe(true);
+        expect(await sessionManager.resolvePausedMessageTarget(mainSession.id)).toBeNull();
+      });
+    });
   });
 
   // ===========================================================================
@@ -5410,6 +5513,150 @@ describe('MCP Server Tools', () => {
         expect(data.error).toContain('MCP caller identity mismatch');
         expect(mockFindOpenPullRequest).not.toHaveBeenCalled();
         expect(sessionManager.getSession(session.id)).toBeDefined();
+      });
+    });
+
+    // -----------------------------------------------------------------------
+    // Issue #2316: remove_worktree reaches a paused worktree session too,
+    // without resuming it.
+    // -----------------------------------------------------------------------
+    describe('paused session (Issue #2316)', () => {
+      async function pausedWorktreeSession(): Promise<{ sessionId: string }> {
+        await setupForDeletion();
+        const session = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: WT_WORKTREE_PATH,
+            repositoryId: 'test-repo',
+            worktreeId: 'feature-branch',
+            agentId: 'claude-code',
+          },
+          { createdBy: 'test-user-id' },
+        );
+        await sessionManager.pauseSession(session.id);
+        return { sessionId: session.id };
+      }
+
+      it('removes the worktree and deletes the paused row, without resuming it', async () => {
+        const { sessionId } = await pausedWorktreeSession();
+        expect((await sessionManager.resolvePausedMessageTarget(sessionId))?.session.pausedAt).toBeDefined();
+
+        mockGit.removeWorktree.mockImplementation(async () => {});
+        const resumeSpy = jest.spyOn(sessionManager, 'resumeSession');
+        try {
+          const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+            sessionId,
+          }, nextId++);
+          const data = parseToolResult(response) as { removed: boolean };
+
+          expect(response.result?.isError).toBeUndefined();
+          expect(data.removed).toBe(true);
+          expect(resumeSpy).not.toHaveBeenCalled();
+          expect(await sessionManager.resolvePausedMessageTarget(sessionId)).toBeNull();
+        } finally {
+          resumeSpy.mockRestore();
+        }
+      });
+
+      it('is refused when the caller does not own the paused session (enforce), leaving the worktree and row untouched', async () => {
+        const { sessionId } = await pausedWorktreeSession();
+
+        const registry = new McpTokenRegistry();
+        const other = await userRepository.upsertByOsUid(9402, 'eve', '/home/eve');
+        const token = registry.mint({
+          sessionId: 'caller-session',
+          workerId: 'caller-worker',
+          userId: other.id,
+        });
+        await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry });
+
+        const response = await callTool(
+          app,
+          mcpSessionId,
+          'remove_worktree',
+          { sessionId },
+          nextId++,
+          { Authorization: `Bearer ${token}` },
+        );
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toContain('MCP caller identity mismatch');
+        expect(mockGit.removeWorktree).not.toHaveBeenCalled();
+        expect((await sessionManager.resolvePausedMessageTarget(sessionId))?.session.pausedAt).toBeDefined();
+      });
+
+      it('refuses removal of a paused main-worktree session, leaving the row paused', async () => {
+        await setupForDeletion();
+        const mainSession = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: WT_REPO_PATH,
+            repositoryId: 'test-repo',
+            worktreeId: 'main',
+            agentId: 'claude-code',
+          },
+          { createdBy: 'test-user-id' },
+        );
+        await sessionManager.pauseSession(mainSession.id);
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+          sessionId: mainSession.id,
+        }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toContain('Cannot remove the main worktree');
+        expect((await sessionManager.resolvePausedMessageTarget(mainSession.id))?.session.pausedAt).toBeDefined();
+      });
+
+      it('preserves the paused row when the worktree removal fails', async () => {
+        const { sessionId } = await pausedWorktreeSession();
+
+        mockGit.removeWorktree.mockImplementation(async () => {
+          throw new Error('Worktree has uncommitted changes');
+        });
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+          sessionId,
+        }, nextId++);
+
+        expect(response.result?.isError).toBe(true);
+        expect((await sessionManager.resolvePausedMessageTarget(sessionId))?.session.pausedAt).toBeDefined();
+      });
+
+      it('deletes both a live and a paused session sharing the same worktree path', async () => {
+        await setupForDeletion();
+        const liveSession = await sessionManager.createSession({
+          type: 'worktree',
+          locationPath: WT_WORKTREE_PATH,
+          repositoryId: 'test-repo',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        });
+        const pausedSession = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: WT_WORKTREE_PATH,
+            repositoryId: 'test-repo',
+            worktreeId: 'feature-branch-2',
+            agentId: 'claude-code',
+          },
+          { createdBy: 'test-user-id' },
+        );
+        await sessionManager.pauseSession(pausedSession.id);
+
+        mockGit.removeWorktree.mockImplementation(async () => {});
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+          sessionId: liveSession.id,
+        }, nextId++);
+        const data = parseToolResult(response) as { removed: boolean };
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(data.removed).toBe(true);
+        expect(sessionManager.getSession(liveSession.id)).toBeUndefined();
+        expect(await sessionManager.resolvePausedMessageTarget(pausedSession.id)).toBeNull();
       });
     });
   });

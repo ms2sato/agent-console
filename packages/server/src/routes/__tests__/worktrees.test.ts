@@ -1890,6 +1890,7 @@ describe('Worktrees API', () => {
 
       const mockSessionManager = asSessionManager({
         getAllSessions: () => [],
+        getAllPausedSessions: () => Promise.resolve([]),
         resolveWorktreeOwnerUsername: mock(() => Promise.resolve('shared1')),
         killSessionWorkers: mock(() => Promise.resolve()),
         deleteSession: mock(() => Promise.resolve(true)),
@@ -1967,6 +1968,7 @@ describe('Worktrees API', () => {
 
       const mockSessionManager = asSessionManager({
         getAllSessions: () => [],
+        getAllPausedSessions: () => Promise.resolve([]),
         resolveWorktreeOwnerUsername: mock(() => Promise.resolve(null)),
         killSessionWorkers: mock(() => Promise.resolve()),
         deleteSession: mock(() => Promise.resolve(true)),
@@ -2033,6 +2035,7 @@ describe('Worktrees API', () => {
             worktreeService: mockWorktreeService,
             sessionManager: asSessionManager({
               getAllSessions: () => [],
+              getAllPausedSessions: () => Promise.resolve([]),
               resolveWorktreeOwnerUsername: mock(() => Promise.resolve(null)),
             }),
             findOpenPullRequest: mockFindOpenPullRequest,
@@ -2066,6 +2069,7 @@ describe('Worktrees API', () => {
             worktreeService: mockWorktreeService,
             sessionManager: asSessionManager({
               getAllSessions: () => [],
+              getAllPausedSessions: () => Promise.resolve([]),
               resolveWorktreeOwnerUsername: mock(() => Promise.resolve(null)),
             }),
             findOpenPullRequest: mockFindOpenPullRequest,
@@ -2218,6 +2222,7 @@ describe('Worktrees API', () => {
 
         const mockSessionManager = asSessionManager({
           getAllSessions: () => [],
+          getAllPausedSessions: () => Promise.resolve([]),
           // No owning session for this orphaned path -> falls back to
           // authUser.username ('testuser'), matching this test's existing
           // removeOrphanedWorktree assertion below (Issue #1868).
@@ -2295,6 +2300,7 @@ describe('Worktrees API', () => {
         // change for this.
         const mockSessionManager = asSessionManager({
           getAllSessions: () => [],
+          getAllPausedSessions: () => Promise.resolve([]),
           resolveWorktreeOwnerUsername: mock(() => Promise.resolve('shared1')),
         });
 
