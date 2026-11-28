@@ -95,6 +95,7 @@
 import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createScratchGitRepo, type ScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
 import { seedIsolatedClaudeConfig, assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS } from './isolated-claude-config.js';
@@ -291,7 +292,19 @@ async function main(): Promise<void> {
   const scratchRoot = mkdtempSync(path.join(os.tmpdir(), 'agent-console-mcp-pause-resume-smoke-'));
   const disposableHome = path.join(scratchRoot, 'home');
   const worktreePDir = path.join(scratchRoot, 'worktree-p');
-  const worktreeCDir = path.join(scratchRoot, 'worktree-c');
+  // C's worktree, unlike P's and U's, is removed via `remove_worktree` in
+  // SCENARIO 7 (Issue #2316): `deleteWorktree`'s `validateWorktreePath`
+  // unconditionally (force:true does not bypass it) requires the worktree
+  // path to resolve under `getRepositoriesDir()` (`<AGENT_CONSOLE_HOME>/
+  // repositories`), so it must live under the disposable home rather than
+  // directly under the scratch root like P's and U's. The matching
+  // `worktrees` DB row inserted after repository registration below
+  // (`isWorktreeOf`'s other requirement) is what a real
+  // `delegate_to_worktree` / `POST /:id/worktrees` call would have created;
+  // this smoke uses the same manual-`git worktree add` + direct
+  // `POST /api/sessions` pattern as P and U, so it inserts that one row
+  // itself instead of switching C's whole creation path.
+  const worktreeCDir = path.join(disposableHome, 'repositories', 'smoke-repo', 'worktrees', 'wt-c');
   const worktreeUDir = path.join(scratchRoot, 'worktree-u');
   mkdirSync(disposableHome, { recursive: true });
   console.log(`==> scratch root: ${scratchRoot}`);
@@ -310,6 +323,7 @@ async function main(): Promise<void> {
     scratchRepo = await createScratchGitRepo({ parentDir: scratchRoot, name: 'repo-' });
     const repoDir = scratchRepo.dir;
     await git(['worktree', 'add', worktreePDir, '-b', 'smoke-branch-p'], repoDir);
+    mkdirSync(path.dirname(worktreeCDir), { recursive: true });
     await git(['worktree', 'add', worktreeCDir, '-b', 'smoke-branch-c'], repoDir);
     await git(['worktree', 'add', worktreeUDir, '-b', 'smoke-branch-u'], repoDir);
 
@@ -413,6 +427,33 @@ async function main(): Promise<void> {
     if (!registerRes.ok) bail(`Repository registration failed (status ${registerRes.status}): ${await registerRes.text()}`);
     const { repository } = (await registerRes.json()) as { repository: { id: string } };
     console.log(`==> repository registered: ${repository.id}`);
+
+    // C's `worktrees` DB row (see the `worktreeCDir` comment above): a real
+    // `delegate_to_worktree` / `POST /:id/worktrees` call inserts this row
+    // as part of creating the worktree; this smoke creates C's worktree
+    // manually (same pattern as P and U) and inserts the matching row
+    // itself so `WorktreeService.isWorktreeOf` -- the second half of
+    // `deleteWorktree`'s path validation, after the managed-directory
+    // boundary check -- finds it in SCENARIO 7. Retries on `SQLITE_BUSY`
+    // like `sessionRowExists` below: the disposable server may be mid-write
+    // to the same (non-WAL) database file at this point.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const writeHandle = new BunDatabase(dbPath);
+        try {
+          writeHandle
+            .query('INSERT INTO worktrees (id, repository_id, path, index_number, created_at) VALUES (?, ?, ?, ?, ?)')
+            .run(randomUUID(), repository.id, path.resolve(worktreeCDir), 1, new Date().toISOString());
+        } finally {
+          writeHandle.close();
+        }
+        break;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (attempt >= 10 || !message.includes('database is locked')) throw err;
+        await Bun.sleep(100);
+      }
+    }
 
     console.log('\n==> creating sessions P (parent), C (child delegate of P), U (unrelated)');
     const sessionP = await createSession(baseUrl, {
