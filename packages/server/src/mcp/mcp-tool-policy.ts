@@ -23,7 +23,18 @@
  * under `AUTH_MODE` off/warn presenting no bearer token) is entirely
  * unaffected by this policy, per the original design's "human-terminal-
  * worker default: current behavior". This policy only constrains a
- * VERIFIED embedded caller (a non-null `McpCallerIdentity`).
+ * VERIFIED embedded caller.
+ *
+ * "Verified" alone is not "embedded", though: in multi-user mode, a
+ * TERMINAL-agent PTY worker with a `createdByUserId` is ALSO minted a
+ * bearer token and presents it over `/mcp` (Phase 4 of MCP caller
+ * identity -- `WorkerManager`'s PTY-activation mint path, see
+ * `docs/glossary.md`'s "MCP Caller Token" entry). A non-null
+ * `McpCallerIdentity` can therefore belong to either kind of worker, and
+ * this policy must bind to the EMBEDDED-AGENT kind specifically, resolved
+ * by looking up the caller's own worker (`caller.sessionId` /
+ * `caller.workerId`) and checking its `type` -- never inferred from "a
+ * token was presented" alone.
  */
 import type { McpCallerIdentity } from './mcp-auth.js';
 
@@ -43,10 +54,17 @@ export const EMBEDDED_BLOCKED_TOOL_NAMES = [
 
 export type EmbeddedBlockedToolName = (typeof EMBEDDED_BLOCKED_TOOL_NAMES)[number];
 
+/** Minimal structural shape this module needs from a resolved `Worker`. */
+export interface EmbeddedToolPolicyWorker {
+  id: string;
+  type: string;
+}
+
 /** Minimal structural shape this module needs from a resolved `Session`. */
 export interface EmbeddedToolPolicySession {
   type: 'worktree' | 'quick';
   repositoryId?: string;
+  workers: EmbeddedToolPolicyWorker[];
 }
 
 /** Minimal structural shape this module needs from `SessionManager`. */
@@ -62,6 +80,23 @@ export interface EmbeddedToolPolicyRepository {
 /** Minimal structural shape this module needs from `RepositoryManager`. */
 export interface EmbeddedToolPolicyRepositoryManager {
   getRepository(repositoryId: string): EmbeddedToolPolicyRepository | undefined;
+}
+
+/**
+ * True iff `caller`'s OWN worker (resolved from its own session by
+ * `caller.workerId`) is an `embedded-agent` worker. False for a terminal
+ * (PTY) agent worker that happens to carry a bearer token too (multi-user
+ * Phase 4), and false when the caller's session or worker cannot be
+ * resolved (a worker that has since been removed from its session, e.g.
+ * mid-teardown) -- an unresolvable caller is never treated as embedded.
+ */
+export function isEmbeddedAgentCaller(
+  caller: McpCallerIdentity,
+  sessionManager: EmbeddedToolPolicySessionManager,
+): boolean {
+  const session = sessionManager.getSession(caller.sessionId);
+  const worker = session?.workers.find((w) => w.id === caller.workerId);
+  return worker?.type === 'embedded-agent';
 }
 
 /**
@@ -105,6 +140,11 @@ export function checkEmbeddedToolPolicy(
   if (!(EMBEDDED_BLOCKED_TOOL_NAMES as readonly string[]).includes(toolName)) {
     return null;
   }
+  if (!isEmbeddedAgentCaller(caller, sessionManager)) {
+    // A verified but non-embedded caller (a terminal-agent PTY worker's
+    // multi-user bearer token) is unaffected by this policy.
+    return null;
+  }
   if (isCallerDesignatedOrchestrator(caller, sessionManager, repositoryManager)) {
     return null;
   }
@@ -140,9 +180,10 @@ function filterToolsListEntry(entry: unknown): unknown {
 /**
  * UX-layer list-time filter: removes the four blocked
  * tool entries from a `/mcp` response's `tools/list` result, for a verified
- * embedded caller that is not its repository's designated Orchestrator.
- * Exempt callers (tokenless, or a designated-Orchestrator embedded caller)
- * get the response back unchanged, without reading its body at all.
+ * EMBEDDED-AGENT caller that is not its repository's designated
+ * Orchestrator. Exempt callers (tokenless, a verified terminal-agent
+ * worker, or a designated-Orchestrator embedded caller) get the response
+ * back unchanged, without reading its body at all.
  *
  * This is NOT the security boundary -- `checkEmbeddedToolPolicy` is. A tool
  * omitted here but reachable via `tools/call` would still be refused by the
@@ -161,7 +202,11 @@ export async function filterToolsListResponseForCaller(
   sessionManager: EmbeddedToolPolicySessionManager,
   repositoryManager: EmbeddedToolPolicyRepositoryManager,
 ): Promise<Response> {
-  if (!caller || isCallerDesignatedOrchestrator(caller, sessionManager, repositoryManager)) {
+  if (
+    !caller ||
+    !isEmbeddedAgentCaller(caller, sessionManager) ||
+    isCallerDesignatedOrchestrator(caller, sessionManager, repositoryManager)
+  ) {
     return res;
   }
 

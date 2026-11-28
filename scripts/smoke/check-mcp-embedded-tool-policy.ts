@@ -84,6 +84,7 @@ import {
   CLAUDE_AUTH_ENV_VARS,
 } from './isolated-claude-config.js';
 import { createScratchGitRepo, type ScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
+import type { AppContext } from '../../packages/server/src/app-context.js';
 
 class BailError extends Error {}
 function bail(message: string): never {
@@ -194,6 +195,15 @@ async function main(): Promise<void> {
 
   let scratchRepo: ScratchGitRepo | undefined;
   let server: ReturnType<typeof Bun.serve> | undefined;
+  // Hoisted so `finally` can tear down whatever got activated even when an
+  // earlier step throws (e.g. activating B, or a tools/call request)
+  // skips the try body's own teardown calls at the bottom entirely.
+  let ctx: AppContext | undefined;
+  let shutdownAppContextFn: ((context: AppContext) => Promise<void>) | undefined;
+  let sessionAId = '';
+  let workerAId = '';
+  let sessionBId = '';
+  let workerBId = '';
 
   try {
     // -----------------------------------------------------------------
@@ -244,7 +254,8 @@ async function main(): Promise<void> {
     const { deleteWorktree } = await import('../../packages/server/src/services/worktree-deletion-service.ts');
     const { CLAUDE_SDK_AGENT_ID } = await import('../../packages/server/src/services/embedded-agent-manager.ts');
 
-    const ctx = await createAppContext({ broadcastToApp: () => {} });
+    shutdownAppContextFn = shutdownAppContext;
+    ctx = await createAppContext({ broadcastToApp: () => {} });
 
     // Token-capture observation seam -- see header comment for why this
     // reads the registry's own mint() rather than sniffing a header off a
@@ -298,6 +309,8 @@ async function main(): Promise<void> {
     );
     const workerA = sessionA.workers.find((w) => w.type === 'embedded-agent');
     if (!workerA) bail('session A has no embedded-agent worker');
+    sessionAId = sessionA.id;
+    workerAId = workerA.id;
 
     const sessionB = await sm.createSession(
       { type: 'worktree', repositoryId: repo.id, worktreeId: 'smoke-branch-b', locationPath: worktreeBDir, embeddedAgentId: CLAUDE_SDK_AGENT_ID },
@@ -305,6 +318,8 @@ async function main(): Promise<void> {
     );
     const workerB = sessionB.workers.find((w) => w.type === 'embedded-agent');
     if (!workerB) bail('session B has no embedded-agent worker');
+    sessionBId = sessionB.id;
+    workerBId = workerB.id;
 
     console.log('==> activating worker A (never calls set_orchestrator_session)');
     await sm.activateEmbeddedAgentWorker(sessionA.id, workerA.id);
@@ -401,18 +416,29 @@ async function main(): Promise<void> {
 
     await driveProcessLifecycle('B (designated Orchestrator)', authB, sessionB.id, workerB.id);
     await driveProcessLifecycle('tokenless (unaffected)', undefined, sessionA.id, workerA.id);
-
-    console.log('\n==> deactivating workers');
-    await sm.deactivateEmbeddedAgentWorker(sessionA.id, workerA.id).catch((err) => {
-      console.warn('  cleanup: deactivate A failed (best-effort):', err);
-    });
-    await sm.deactivateEmbeddedAgentWorker(sessionB.id, workerB.id).catch((err) => {
-      console.warn('  cleanup: deactivate B failed (best-effort):', err);
-    });
-    await shutdownAppContext(ctx).catch((err) => {
-      console.warn('  cleanup: shutdownAppContext failed (best-effort):', err);
-    });
   } finally {
+    // Teardown runs here, not at the end of the `try` body above: an
+    // earlier throw (activating B, a tools/call request, a `bail(...)`)
+    // must still deactivate whichever worker(s) got activated and shut
+    // down the AppContext before the scratch root is removed below --
+    // each guarded by "if the id/context is set", each wrapped so a
+    // cleanup failure is caught and logged, never rethrown, never
+    // replacing the original error.
+    if (ctx && workerAId) {
+      await ctx.sessionManager.deactivateEmbeddedAgentWorker(sessionAId, workerAId).catch((err) => {
+        console.warn('  cleanup: deactivate A failed (best-effort):', err);
+      });
+    }
+    if (ctx && workerBId) {
+      await ctx.sessionManager.deactivateEmbeddedAgentWorker(sessionBId, workerBId).catch((err) => {
+        console.warn('  cleanup: deactivate B failed (best-effort):', err);
+      });
+    }
+    if (ctx && shutdownAppContextFn) {
+      await shutdownAppContextFn(ctx).catch((err) => {
+        console.warn('  cleanup: shutdownAppContext failed (best-effort):', err);
+      });
+    }
     if (server) server.stop(true);
     try {
       rmSync(scratchRoot, { recursive: true, force: true });

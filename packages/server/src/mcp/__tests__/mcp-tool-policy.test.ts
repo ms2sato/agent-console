@@ -10,6 +10,7 @@ import {
   EMBEDDED_BLOCKED_TOOL_NAMES,
   checkEmbeddedToolPolicy,
   isCallerDesignatedOrchestrator,
+  isEmbeddedAgentCaller,
   filterToolsListResponseForCaller,
   type EmbeddedToolPolicySessionManager,
   type EmbeddedToolPolicyRepositoryManager,
@@ -19,6 +20,11 @@ import {
 import type { McpCallerIdentity } from '../mcp-auth.js';
 
 const CALLER: McpCallerIdentity = { sessionId: 'session-1', workerId: 'worker-1', userId: 'user-1' };
+
+/** The caller's own worker, as an embedded-agent worker -- the shape most tests here assume. */
+const EMBEDDED_WORKER = { id: CALLER.workerId, type: 'embedded-agent' };
+/** The caller's own worker, as a terminal-agent (PTY) worker -- the regression shape: verified but not embedded. */
+const TERMINAL_WORKER = { id: CALLER.workerId, type: 'terminal' };
 
 function fakeManagers(opts: {
   sessions?: Record<string, EmbeddedToolPolicySession>;
@@ -32,6 +38,34 @@ function fakeManagers(opts: {
   };
 }
 
+describe('isEmbeddedAgentCaller', () => {
+  it('true when the caller\'s own worker is type "embedded-agent"', () => {
+    const { sessionManager } = fakeManagers({
+      sessions: { [CALLER.sessionId]: { type: 'quick', workers: [EMBEDDED_WORKER] } },
+    });
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(true);
+  });
+
+  it('false when the caller\'s own worker is type "terminal" (a verified, multi-user terminal-agent PTY worker)', () => {
+    const { sessionManager } = fakeManagers({
+      sessions: { [CALLER.sessionId]: { type: 'quick', workers: [TERMINAL_WORKER] } },
+    });
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
+  });
+
+  it('false when the caller\'s session cannot be resolved', () => {
+    const { sessionManager } = fakeManagers({});
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
+  });
+
+  it('false when the caller\'s session exists but has no worker with its workerId', () => {
+    const { sessionManager } = fakeManagers({
+      sessions: { [CALLER.sessionId]: { type: 'quick', workers: [{ id: 'some-other-worker', type: 'embedded-agent' }] } },
+    });
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
+  });
+});
+
 describe('isCallerDesignatedOrchestrator', () => {
   it('false when the caller has no session at all', () => {
     const { sessionManager, repositoryManager } = fakeManagers({});
@@ -40,21 +74,21 @@ describe('isCallerDesignatedOrchestrator', () => {
 
   it('false when the caller session is type "quick" (no repository)', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'quick' } },
+      sessions: { [CALLER.sessionId]: { type: 'quick', workers: [EMBEDDED_WORKER] } },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(false);
   });
 
   it('false when the caller session is "worktree" but has no repositoryId', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'worktree' } },
+      sessions: { [CALLER.sessionId]: { type: 'worktree', workers: [EMBEDDED_WORKER] } },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(false);
   });
 
   it('false when the repository exists but orchestratorSessionIds does not include the caller', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
       repositories: { 'repo-1': { orchestratorSessionIds: ['some-other-session'] } },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(false);
@@ -62,7 +96,7 @@ describe('isCallerDesignatedOrchestrator', () => {
 
   it('false when the repository has no orchestratorSessionIds field at all', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
       repositories: { 'repo-1': {} },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(false);
@@ -70,14 +104,14 @@ describe('isCallerDesignatedOrchestrator', () => {
 
   it('false when the repository itself cannot be resolved', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-missing' } },
+      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-missing', workers: [EMBEDDED_WORKER] } },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(false);
   });
 
   it('true when the repository\'s orchestratorSessionIds includes the caller\'s own session id', () => {
     const { sessionManager, repositoryManager } = fakeManagers({
-      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+      sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
       repositories: { 'repo-1': { orchestratorSessionIds: [CALLER.sessionId, 'another-session'] } },
     });
     expect(isCallerDesignatedOrchestrator(CALLER, sessionManager, repositoryManager)).toBe(true);
@@ -86,12 +120,19 @@ describe('isCallerDesignatedOrchestrator', () => {
 
 describe('checkEmbeddedToolPolicy', () => {
   const { sessionManager: nonOrchestratorSessionManager, repositoryManager: nonOrchestratorRepositoryManager } = fakeManagers({
-    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
     repositories: { 'repo-1': { orchestratorSessionIds: [] } },
   });
   const { sessionManager: orchestratorSessionManager, repositoryManager: orchestratorRepositoryManager } = fakeManagers({
-    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
     repositories: { 'repo-1': { orchestratorSessionIds: [CALLER.sessionId] } },
+  });
+  // Regression fixture: the caller is verified (a non-null McpCallerIdentity)
+  // but its own worker is a TERMINAL-agent PTY worker, not embedded-agent --
+  // the multi-user Phase 4 shape this policy must NOT block.
+  const { sessionManager: terminalSessionManager, repositoryManager: terminalRepositoryManager } = fakeManagers({
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [TERMINAL_WORKER] } },
+    repositories: { 'repo-1': { orchestratorSessionIds: [] } },
   });
 
   it('a null (tokenless) caller is always allowed, for every blocked tool name', () => {
@@ -120,16 +161,26 @@ describe('checkEmbeddedToolPolicy', () => {
       expect(checkEmbeddedToolPolicy(CALLER, toolName, orchestratorSessionManager, orchestratorRepositoryManager)).toBeNull();
     }
   });
+
+  it('a verified TERMINAL-agent worker (multi-user bearer token, not designated Orchestrator) is unaffected, for every blocked tool name -- the regression this policy must not introduce', () => {
+    for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+      expect(checkEmbeddedToolPolicy(CALLER, toolName, terminalSessionManager, terminalRepositoryManager)).toBeNull();
+    }
+  });
 });
 
 describe('filterToolsListResponseForCaller', () => {
   const { sessionManager: nonOrchestratorSessionManager, repositoryManager: nonOrchestratorRepositoryManager } = fakeManagers({
-    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
     repositories: { 'repo-1': { orchestratorSessionIds: [] } },
   });
   const { sessionManager: orchestratorSessionManager, repositoryManager: orchestratorRepositoryManager } = fakeManagers({
-    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1' } },
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [EMBEDDED_WORKER] } },
     repositories: { 'repo-1': { orchestratorSessionIds: [CALLER.sessionId] } },
+  });
+  const { sessionManager: terminalSessionManager, repositoryManager: terminalRepositoryManager } = fakeManagers({
+    sessions: { [CALLER.sessionId]: { type: 'worktree', repositoryId: 'repo-1', workers: [TERMINAL_WORKER] } },
+    repositories: { 'repo-1': { orchestratorSessionIds: [] } },
   });
 
   function toolsListResponse(names: string[]): Response {
@@ -152,6 +203,12 @@ describe('filterToolsListResponseForCaller', () => {
   it('a designated-orchestrator embedded caller gets the response back unchanged', async () => {
     const res = toolsListResponse(ALL_NAMES);
     const filtered = await filterToolsListResponseForCaller(res, CALLER, orchestratorSessionManager, orchestratorRepositoryManager);
+    expect(filtered).toBe(res);
+  });
+
+  it('a verified TERMINAL-agent worker (multi-user bearer token) gets the response back unchanged -- the regression this policy must not introduce', async () => {
+    const res = toolsListResponse(ALL_NAMES);
+    const filtered = await filterToolsListResponseForCaller(res, CALLER, terminalSessionManager, terminalRepositoryManager);
     expect(filtered).toBe(res);
   });
 

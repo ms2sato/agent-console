@@ -12,6 +12,12 @@
  *     `checkEmbeddedToolPolicy`, with its exact error text.
  * (c) a verified embedded caller whose OWN session IS its repository's
  *     designated Orchestrator -- succeeds exactly as before.
+ * (d) a verified TERMINAL-agent (PTY) caller -- a real minted bearer
+ *     token, exactly as multi-user mode mints one for a PTY worker with a
+ *     `createdByUserId` -- unaffected, exactly as (a). A caller being
+ *     verified (non-null) is NOT the same as a caller being embedded: the
+ *     policy gates on the caller's own worker TYPE, resolved fresh per
+ *     call, never on "a bearer token was presented" alone.
  *
  * Modeled on `orchestrator-session-designation.test.ts` (real
  * `SqliteSessionRepository` / `SqliteRepositoryRepository`, needed for the
@@ -57,6 +63,7 @@ import { deleteWorktree } from '../../services/worktree-deletion-service.js';
 import { initializeMcp, callTool, parseToolResult } from './mcp-protocol-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 import { EMBEDDED_BLOCKED_TOOL_NAMES } from '../mcp-tool-policy.js';
+import { CLAUDE_SDK_AGENT_ID } from '../../services/embedded-agent-manager.js';
 
 const TEST_CONFIG_DIR = '/test/config-2324-embedded-tool-policy';
 const TEST_REPO_PATH = '/test/repo-2324';
@@ -211,8 +218,35 @@ describe('embedded tool policy (Issue #2324)', () => {
     return osUidCounter++;
   }
 
-  /** A worktree session + its initial `agent`-type worker, owned by a fresh user. */
+  /**
+   * A worktree session whose initial worker is an `embedded-agent` worker
+   * (`CLAUDE_SDK_AGENT_ID`, a built-in definition, never activated by this
+   * file), owned by a fresh user. This is the "embedded caller" shape the
+   * policy actually gates on -- CodeRabbit's finding on the first version
+   * of this PR was that a verified caller was treated as "embedded"
+   * whenever a bearer token was presented, regardless of the caller's own
+   * worker TYPE; see `createTerminalWorktreeCaller` below for the sibling
+   * fixture that proves a verified TERMINAL-agent worker is unaffected.
+   */
   async function createWorktreeCaller(username: string): Promise<{ sessionId: string; workerId: string; userId: string }> {
+    const owner = await userRepository.upsertByOsUid(nextOsUid(), username, `/home/${username}`);
+    const session = await sessionManager.createSession(
+      { type: 'worktree', locationPath: os.tmpdir(), repositoryId: TEST_REPO_ID, worktreeId: `wt-${username}-${Date.now()}`, embeddedAgentId: CLAUDE_SDK_AGENT_ID },
+      { createdBy: owner.id },
+    );
+    const workerId = session.workers.find((w) => w.type === 'embedded-agent')!.id;
+    return { sessionId: session.id, workerId, userId: owner.id };
+  }
+
+  /**
+   * A worktree session whose initial worker is an ordinary `agent`
+   * (terminal, PTY-backed) worker, owned by a fresh user. In real
+   * multi-user deployments this worker kind ALSO gets minted an MCP
+   * bearer token (Phase 4 of MCP caller identity, `WorkerManager`'s PTY-
+   * activation mint path) -- so a verified caller whose own worker is this
+   * type must be unaffected by the embedded tool policy.
+   */
+  async function createTerminalWorktreeCaller(username: string): Promise<{ sessionId: string; workerId: string; userId: string }> {
     const owner = await userRepository.upsertByOsUid(nextOsUid(), username, `/home/${username}`);
     const session = await sessionManager.createSession(
       { type: 'worktree', locationPath: os.tmpdir(), repositoryId: TEST_REPO_ID, worktreeId: `wt-${username}-${Date.now()}`, agentId: 'claude-code' },
@@ -413,6 +447,35 @@ describe('embedded tool policy (Issue #2324)', () => {
 
       // After designation via the real tool: no longer filtered.
       expect(await listToolNames(authHeader(token))).toContain('run_process');
+    });
+  });
+
+  describe('verified TERMINAL-agent worker (regression: a bearer token alone does not make a caller "embedded")', () => {
+    it('keeps full access to all four tools despite presenting a real minted bearer token, and is never designated an Orchestrator', async () => {
+      const caller = await createTerminalWorktreeCaller('terminal-with-token');
+      const token = mintToken(caller);
+
+      const run = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(token));
+      expect(run.result?.isError).toBeUndefined();
+      const { processId } = parseToolResult(run) as { processId: string };
+
+      const write = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++, authHeader(token));
+      expect(write.result?.isError).toBeUndefined();
+
+      const list = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
+      expect(list.result?.isError).toBeUndefined();
+
+      const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
+      expect(kill.result?.isError).toBeUndefined();
+    });
+
+    it('sees all four blocked names in tools/list, despite presenting a real minted bearer token', async () => {
+      const caller = await createTerminalWorktreeCaller('terminal-with-token-list');
+      const token = mintToken(caller);
+      const names = await listToolNames(authHeader(token));
+      for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+        expect(names).toContain(toolName);
+      }
     });
   });
 });
