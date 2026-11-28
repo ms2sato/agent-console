@@ -84,11 +84,24 @@ export interface EmbeddedToolPolicyRepositoryManager {
 
 /**
  * True iff `caller`'s OWN worker (resolved from its own session by
- * `caller.workerId`) is an `embedded-agent` worker. False for a terminal
- * (PTY) agent worker that happens to carry a bearer token too (multi-user
- * Phase 4), and false when the caller's session or worker cannot be
- * resolved (a worker that has since been removed from its session, e.g.
- * mid-teardown) -- an unresolvable caller is never treated as embedded.
+ * `caller.workerId`) is an `embedded-agent` worker, OR that worker cannot
+ * be resolved at all. False only for a RESOLVED, non-embedded worker (a
+ * terminal/PTY agent worker that happens to carry a bearer token too,
+ * multi-user Phase 4).
+ *
+ * The unresolvable case is deliberately FAIL-CLOSED, not fail-open: a
+ * `/mcp` request resolves the caller identity, then (after awaiting
+ * `connectingPromise` and reading the body) dispatches into the tool
+ * handler, and the caller's own worker can be removed from its session in
+ * that window (a delete/teardown racing the request). Treating an
+ * unresolvable worker as "not embedded" would let a request from a
+ * worker that is mid-teardown bypass this policy entirely for that one
+ * in-flight call. Fail-closed accepts a narrow, harmless cost instead: an
+ * in-flight TERMINAL-agent request whose own worker was deleted in that
+ * same window is also refused by this policy -- refusing a request for a
+ * worker that no longer exists is not a real regression. Same posture as
+ * `mcp-auth.ts`'s "ownerless session... strict fail-closed" rule for
+ * `checkCallerOwnsSession`.
  */
 export function isEmbeddedAgentCaller(
   caller: McpCallerIdentity,
@@ -96,7 +109,10 @@ export function isEmbeddedAgentCaller(
 ): boolean {
   const session = sessionManager.getSession(caller.sessionId);
   const worker = session?.workers.find((w) => w.id === caller.workerId);
-  return worker?.type === 'embedded-agent';
+  if (!worker) {
+    return true;
+  }
+  return worker.type === 'embedded-agent';
 }
 
 /**

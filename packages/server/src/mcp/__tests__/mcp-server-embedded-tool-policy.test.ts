@@ -280,6 +280,7 @@ describe('embedded tool policy (Issue #2324)', () => {
     it('(a) tokenless: succeeds exactly as before (regression)', async () => {
       const { sessionId, workerId } = await createWorktreeCaller('tokenless-run');
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello', sessionId, workerId }, nextId++);
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
     });
@@ -297,6 +298,7 @@ describe('embedded tool policy (Issue #2324)', () => {
       await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
     });
@@ -309,6 +311,7 @@ describe('embedded tool policy (Issue #2324)', () => {
       const { processId } = parseToolResult(started) as { processId: string };
 
       const response = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++);
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ written: true, processId });
     });
@@ -343,6 +346,7 @@ describe('embedded tool policy (Issue #2324)', () => {
         nextId++,
         authHeader(token),
       );
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ written: true, processId });
     });
@@ -355,6 +359,7 @@ describe('embedded tool policy (Issue #2324)', () => {
       const { processId } = parseToolResult(started) as { processId: string };
 
       const response = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++);
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ killed: true });
     });
@@ -375,6 +380,7 @@ describe('embedded tool policy (Issue #2324)', () => {
       const { processId } = parseToolResult(started) as { processId: string };
 
       const response = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ killed: true });
     });
@@ -383,6 +389,7 @@ describe('embedded tool policy (Issue #2324)', () => {
   describe('list_processes', () => {
     it('(a) tokenless: succeeds exactly as before (regression)', async () => {
       const response = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++);
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ processes: [] });
     });
@@ -400,6 +407,7 @@ describe('embedded tool policy (Issue #2324)', () => {
       await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
       const response = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
+      expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ processes: [] });
     });
@@ -455,18 +463,36 @@ describe('embedded tool policy (Issue #2324)', () => {
       const caller = await createTerminalWorktreeCaller('terminal-with-token');
       const token = mintToken(caller);
 
+      // Each step below asserts THREE things, not just `isError` being
+      // falsy: `isError` alone is also falsy for a bare JSON-RPC `error`
+      // response (no `result` at all, e.g. a transport-level failure
+      // before the tool handler ever ran), so a passing "success" here
+      // must also show no top-level `error` field AND the actual
+      // successful payload shape -- the same pattern the embedded,
+      // designated-Orchestrator counterparts above pin via `toMatchObject`.
       const run = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(token));
+      expect(run.error).toBeUndefined();
       expect(run.result?.isError).toBeUndefined();
-      const { processId } = parseToolResult(run) as { processId: string };
+      const runData = parseToolResult(run) as { processId?: unknown };
+      expect(typeof runData.processId).toBe('string');
+      const processId = runData.processId as string;
 
       const write = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++, authHeader(token));
+      expect(write.error).toBeUndefined();
       expect(write.result?.isError).toBeUndefined();
+      expect(parseToolResult(write)).toMatchObject({ written: true, processId });
 
       const list = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
+      expect(list.error).toBeUndefined();
       expect(list.result?.isError).toBeUndefined();
+      const listData = parseToolResult(list) as { processes?: unknown };
+      expect(Array.isArray(listData.processes)).toBe(true);
+      expect(listData.processes).toContainEqual(expect.objectContaining({ id: processId }));
 
       const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
+      expect(kill.error).toBeUndefined();
       expect(kill.result?.isError).toBeUndefined();
+      expect(parseToolResult(kill)).toMatchObject({ killed: true });
     });
 
     it('sees all four blocked names in tools/list, despite presenting a real minted bearer token', async () => {

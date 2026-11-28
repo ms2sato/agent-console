@@ -53,16 +53,16 @@ describe('isEmbeddedAgentCaller', () => {
     expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
   });
 
-  it('false when the caller\'s session cannot be resolved', () => {
+  it('true (fail-closed) when the caller\'s session cannot be resolved', () => {
     const { sessionManager } = fakeManagers({});
-    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(true);
   });
 
-  it('false when the caller\'s session exists but has no worker with its workerId', () => {
+  it('true (fail-closed) when the caller\'s session exists but has no worker with its workerId -- an in-flight request racing its own worker\'s deletion must not bypass this policy', () => {
     const { sessionManager } = fakeManagers({
       sessions: { [CALLER.sessionId]: { type: 'quick', workers: [{ id: 'some-other-worker', type: 'embedded-agent' }] } },
     });
-    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(false);
+    expect(isEmbeddedAgentCaller(CALLER, sessionManager)).toBe(true);
   });
 });
 
@@ -167,6 +167,16 @@ describe('checkEmbeddedToolPolicy', () => {
       expect(checkEmbeddedToolPolicy(CALLER, toolName, terminalSessionManager, terminalRepositoryManager)).toBeNull();
     }
   });
+
+  it('a caller whose own worker cannot be resolved in its own session is refused (fail-closed), for every blocked tool name', () => {
+    const { sessionManager: unresolvableSessionManager, repositoryManager: unresolvableRepositoryManager } = fakeManagers({});
+    for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+      const result = checkEmbeddedToolPolicy(CALLER, toolName, unresolvableSessionManager, unresolvableRepositoryManager);
+      expect(result).toEqual({
+        error: `embedded callers may not call \`${toolName}\` unless designated as this repository's Orchestrator`,
+      });
+    }
+  });
 });
 
 describe('filterToolsListResponseForCaller', () => {
@@ -210,6 +220,14 @@ describe('filterToolsListResponseForCaller', () => {
     const res = toolsListResponse(ALL_NAMES);
     const filtered = await filterToolsListResponseForCaller(res, CALLER, terminalSessionManager, terminalRepositoryManager);
     expect(filtered).toBe(res);
+  });
+
+  it('a caller whose own worker cannot be resolved in its own session (fail-closed) has the four blocked names removed from result.tools', async () => {
+    const { sessionManager: unresolvableSessionManager, repositoryManager: unresolvableRepositoryManager } = fakeManagers({});
+    const res = toolsListResponse(ALL_NAMES);
+    const filtered = await filterToolsListResponseForCaller(res, CALLER, unresolvableSessionManager, unresolvableRepositoryManager);
+    const body = (await filtered.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(body.result.tools.map((t) => t.name)).toEqual(['list_sessions']);
   });
 
   it('a non-orchestrator embedded caller has the four blocked names removed from result.tools', async () => {
