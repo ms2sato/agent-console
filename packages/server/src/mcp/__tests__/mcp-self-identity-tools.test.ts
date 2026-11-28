@@ -510,7 +510,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
       // `resolveSelfIdentity` ever runs. Use a `worktree` session and
       // designate it, so this row keeps exercising self-identity
       // resolution specifically; the policy gate itself has its own
-      // dedicated coverage in `embedded-tool-policy.test.ts`.
+      // dedicated coverage in `mcp-server-embedded-tool-policy.test.ts`.
       createCaller: async () => {
         const ids = await createOwnedSession('worktree', nextOsUid(), 'process-owner', `wt-${randomUUID()}`);
         await repositoryManager.addOrchestratorSession(TEST_REPO_ID, ids.sessionId);

@@ -773,7 +773,7 @@ The two layers compose: under `enforce`, a tokenless request never reaches a too
 
 **Out of scope, explicitly.** Re-enabling `WebFetch`/`WebSearch`/`Task` on the SDK arm, or any change to `claude-sdk-builtin.ts`'s `enabledTools`, is a separate owner decision tracked independently of this hardening work. The blocked-tool list is a hardcoded server-side constant, not a per-deployment configurable (no DB migration).
 
-**Verification.** `packages/server/src/mcp/__tests__/mcp-tool-policy.test.ts` (pure unit tests against fake `sessionManager`/`repositoryManager`), `packages/server/src/mcp/__tests__/embedded-tool-policy.test.ts` (real `/mcp` JSON-RPC end to end, all three caller shapes -- tokenless, embedded non-orchestrator, embedded designated-Orchestrator -- across all four tools plus `tools/list`), and `scripts/smoke/check-mcp-embedded-tool-policy.ts` (shipping-path smoke: two real `claude-sdk` embedded-agent workers, real `sh -> bun -> claude` subprocess trees, zero billing by construction; registered in `.claude/rules/smoke-verification-server.md`).
+**Verification.** `packages/server/src/mcp/__tests__/mcp-tool-policy.test.ts` (pure unit tests against fake `sessionManager`/`repositoryManager`), `packages/server/src/mcp/__tests__/mcp-server-embedded-tool-policy.test.ts` (real `/mcp` JSON-RPC end to end, all three caller shapes -- tokenless, embedded non-orchestrator, embedded designated-Orchestrator -- across all four tools plus `tools/list`), and `scripts/smoke/check-mcp-embedded-tool-policy.ts` (shipping-path smoke: two real `claude-sdk` embedded-agent workers, real `sh -> bun -> claude` subprocess trees, zero billing by construction; registered in `.claude/rules/smoke-verification-server.md`).
 
 ## Provider adapter & tool-call normalization
 

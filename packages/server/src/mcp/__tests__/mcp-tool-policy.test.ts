@@ -3,7 +3,7 @@
  * `sessionManager` / `repositoryManager` objects satisfying the module's own
  * minimal structural interfaces. The real end-to-end wiring (the four tool
  * handlers' call-time check, and the `/mcp` route's list-time filter) is
- * exercised in `embedded-tool-policy.test.ts`.
+ * exercised in `mcp-server-embedded-tool-policy.test.ts`.
  */
 import { describe, it, expect } from 'bun:test';
 import {
