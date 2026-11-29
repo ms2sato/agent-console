@@ -49,6 +49,7 @@
  * detaches itself (own `setsid` or a double fork) before the snapshot escapes;
  * the orphan sweep (`orphan-process-sweeper.ts`) covers those.
  */
+import { randomBytes } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Subprocess, FileSink } from 'bun';
@@ -228,8 +229,7 @@ export function buildInnerCommand(
   return `${statements.join('; ')}; ${command}`;
 }
 
-/** First and last lines of a stdin preamble; both must be read for it to run. */
-const STDIN_PREAMBLE_BEGIN = '#ac-begin';
+/** Last line of a stdin preamble; the first is a per-call random marker. */
 const STDIN_PREAMBLE_END = '#ac-end';
 
 /** Exit code of the boot line when what it read is not the whole preamble. */
@@ -253,14 +253,23 @@ export interface StdinPreambleDelivery {
  * may over-read through buffering on some platforms and would eat the command's
  * input.
  *
- * Fail-closed: the boot line evaluates what it read only when it starts with
- * the begin marker line and ends exactly at the end marker; otherwise it exits
- * 70 without running anything. That covers a wrong count, a truncated preamble,
- * and something else (a login profile) having read part or all of stdin before
- * the boot line started. `echo .` keeps trailing newlines through the command
- * substitution, so reading extra newlines is also detected. One case cannot be
- * told from an exact read: a count that is too large when stdin ends right
- * after the preamble runs the command.
+ * Fail-closed: the boot line evaluates what it read only when all of these
+ * hold, and otherwise exits 70 without running anything:
+ *
+ * - it starts with this call's `beginMarker` line,
+ * - it ends with the end marker,
+ * - its byte count is exactly the preamble's (`wc -c`, plus one for the `.`).
+ *
+ * That covers a wrong count, a truncated preamble, and something else (a login
+ * profile) having read part or all of stdin before the boot line started.
+ * Markers and count are both needed. The count alone accepts a preamble whose
+ * front was read away when the command's own input makes up the length. Markers
+ * alone cannot tell a short or long read from a whole one when the text happens
+ * to start and end right. The begin marker is random per call, so no command
+ * text can supply it; a command that nevertheless contains it as a line is
+ * refused with a throw. `echo .` keeps trailing newlines in the capture, so the
+ * checks see exactly what was read (the count would also refuse a capture that
+ * had lost them).
  *
  * `cd` and `export` run inside the shell that runs the command, not before it
  * is started: an `env.PATH` applies to the command and not to finding that
@@ -270,20 +279,28 @@ export interface StdinPreambleDelivery {
  * does not run on a path where that content is never read.
  *
  * The boot line itself travels in argv through the login shell's re-parse (see
- * the module header). It must therefore stay one line and use only the braced
- * `${ac}` form: `{` is escaped there, while a bare `$name` would be expanded by
- * the login shell.
+ * the module header). It must therefore stay one line and use `$` only as
+ * `${ac}` and `$(`: `{` and `(` are escaped there, while a bare `$name` would be
+ * expanded by the login shell.
+ *
+ * `beginMarker` is a test seam; leave it to the default.
  */
 export function buildStdinPreambleDelivery(
   command: string,
   cwd: string | undefined,
   env: Record<string, string> | undefined,
+  beginMarker: string = `#ac-begin-${randomBytes(16).toString('hex')}`,
 ): StdinPreambleDelivery {
   const body = `exec sh -c ${shellEscape(buildInnerCommand(command, cwd, env))}`;
-  const text = `${STDIN_PREAMBLE_BEGIN}\n${body}\n${STDIN_PREAMBLE_END}`;
+  if (body.split('\n').includes(beginMarker)) {
+    throw new Error('Command contains a reserved delimiter line; not run');
+  }
+  const text = `${beginMarker}\n${body}\n${STDIN_PREAMBLE_END}`;
+  const length = Buffer.byteLength(text);
   const boot =
-    `ac=$(dd bs=1 count=${Buffer.byteLength(text)} 2>/dev/null; echo .); ` +
-    `case "\${ac}" in '${STDIN_PREAMBLE_BEGIN}'*'${STDIN_PREAMBLE_END}.') eval "\${ac%.}";; esac; ` +
+    `ac=$(dd bs=1 count=${length} 2>/dev/null; echo .); ` +
+    `case "\${ac}" in '${beginMarker}'*'${STDIN_PREAMBLE_END}.') ` +
+    `[ "$(printf %s "\${ac}" | wc -c)" -eq ${length + 1} ] && eval "\${ac%.}";; esac; ` +
     `exit ${STDIN_PREAMBLE_INCOMPLETE_EXIT_CODE}`;
   return { shellArgs: ['sh', '-c', boot], preamble: new TextEncoder().encode(text) };
 }

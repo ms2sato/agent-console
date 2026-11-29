@@ -155,6 +155,11 @@ function spawnedStdin(spawned: CapturedSpawn): Uint8Array {
   return (spawned.options as { stdin: Uint8Array }).stdin;
 }
 
+/** The per-call begin marker: the first line an elevated call put on stdin. */
+function spawnedBeginMarker(spawned: CapturedSpawn): string {
+  return new TextDecoder().decode(spawnedStdin(spawned)).split('\n', 1)[0]!;
+}
+
 const serverUsername = os.userInfo().username;
 const originalAuthMode = process.env.AUTH_MODE;
 
@@ -1088,7 +1093,9 @@ describe('privilege-elevation', () => {
     it('without caller stdin: stdin is exactly the preamble, so the command sees end-of-file', async () => {
       const spawned = await deliver();
 
-      const { shellArgs, preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
+      const { shellArgs, preamble } = buildStdinPreambleDelivery(
+        SECRETS.command, SECRETS.cwd, SECRETS.env, spawnedBeginMarker(spawned),
+      );
       expect(spawned.args).toEqual([...PREFIX, ...shellArgs]);
       expect(Buffer.from(spawnedStdin(spawned)).equals(Buffer.from(preamble))).toBe(true);
     });
@@ -1110,7 +1117,9 @@ describe('privilege-elevation', () => {
     ])('with caller stdin (%s): stdin is the preamble and then those bytes, and the count is the preamble byte length', async (_label, input, expectedTail) => {
       const spawned = await deliver(input);
 
-      const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
+      const { preamble } = buildStdinPreambleDelivery(
+        SECRETS.command, SECRETS.cwd, SECRETS.env, spawnedBeginMarker(spawned),
+      );
       const sent = Buffer.from(spawnedStdin(spawned));
       expect(sent.equals(Buffer.concat([preamble, expectedTail]))).toBe(true);
 
@@ -1121,19 +1130,38 @@ describe('privilege-elevation', () => {
     });
 
     it('the preamble is one quoted shell holding cwd, env and command, between the begin and end markers', () => {
-      const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
+      const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, '#marker');
 
       expect(new TextDecoder().decode(preamble)).toBe(
-        `#ac-begin\nexec sh -c ${elevationArgsShellEscape(buildInnerCommand(SECRETS.command, SECRETS.cwd, SECRETS.env))}\n#ac-end`,
+        `#marker\nexec sh -c ${elevationArgsShellEscape(buildInnerCommand(SECRETS.command, SECRETS.cwd, SECRETS.env))}\n#ac-end`,
       );
     });
 
+    it('uses a new random begin marker on every call', () => {
+      const markers = [0, 1].map(
+        () => new TextDecoder().decode(buildStdinPreambleDelivery('true', undefined, undefined).preamble).split('\n')[0],
+      );
+
+      expect(markers[0]).toMatch(/^#ac-begin-[0-9a-f]{32}$/);
+      expect(markers[1]).toMatch(/^#ac-begin-[0-9a-f]{32}$/);
+      expect(markers[0]).not.toBe(markers[1]);
+    });
+
+    it('refuses a command that contains the begin marker as a line', () => {
+      expect(() => buildStdinPreambleDelivery('echo a\n#marker\necho b', undefined, undefined, '#marker')).toThrow(
+        'reserved delimiter line',
+      );
+      // Only a whole line counts; the same text inside a line is fine.
+      expect(() => buildStdinPreambleDelivery('echo a\necho #marker\necho b', undefined, undefined, '#marker')).not.toThrow();
+    });
+
     it('the boot line is one line with no `$` form the login shell would expand', () => {
-      const { shellArgs } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
+      const { shellArgs, preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, '#marker');
       const boot = shellArgs[2];
 
       expect(boot).toContain('${ac}');
-      expect(boot).toContain("in '#ac-begin'*'#ac-end.')");
+      expect(boot).toContain("in '#marker'*'#ac-end.')");
+      expect(boot).toContain(`[ "$(printf %s "\${ac}" | wc -c)" -eq ${preamble.byteLength + 1} ]`);
       expect(boot).toContain('dd bs=1 count=');
       expect(boot).not.toContain('\n');
       // The login shell's re-join leaves only alphanumerics, `_`, `-` and `$` unescaped.
@@ -1164,7 +1192,7 @@ describe('privilege-elevation', () => {
         ['a large command whose first line reads stdin', LARGE_COMMAND, { exitCode: 0, stdout: '0\nafter\n' }],
         ['an unterminated quote', 'echo first\necho "open', { failed: true }],
         ['single quotes', `echo "it's" 'a  b'`, { exitCode: 0, stdout: "it's a  b\n" }],
-        ['lines equal to the markers', 'echo first\n#ac-end\n#ac-begin\necho last', { exitCode: 0, stdout: 'first\nlast\n' }],
+        ['lines that look like the markers', 'echo first\n#ac-end\n#ac-begin\necho last', { exitCode: 0, stdout: 'first\nlast\n' }],
       ] as Array<[string, string, { exitCode?: number; stdout?: string; failed?: boolean }]>)(
         'for %s',
         (_label, command, expected) => {

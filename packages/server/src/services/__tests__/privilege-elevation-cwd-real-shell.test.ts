@@ -158,9 +158,10 @@ describe('cwd guard in a real shell', () => {
  * check is `scripts/smoke/check-run-as-user-delivery.ts`.
  *
  * `EMULATED_DRAIN` additionally models a login profile that reads stdin before
- * the shell named in argv starts: everything, the first line, or every byte in
- * front of the first `exec sh -c` found in stdin. For the current preamble that
- * last one removes only the begin marker line.
+ * the shell named in argv starts: everything, the first line, every byte in
+ * front of the first `exec sh -c` found in stdin (for the current preamble,
+ * only the begin marker line), or every byte in front of a `#ac-begin` line
+ * that the command itself contains.
  */
 const EMULATED_LOGIN_SHELL = String.raw`
 const emulatedSpawn = (args, options) => {
@@ -169,12 +170,18 @@ const emulatedSpawn = (args, options) => {
     .map((arg) => arg.replace(/[^A-Za-z0-9_$-]/gu, '\\$&'))
     .join(' ');
   const home = process.env.EMULATED_HOME;
+  // A drain target that is not in stdin would drain nothing and pass for a run that was never tested.
+  const bytesBefore = (text) => {
+    const at = Buffer.from(options.stdin).indexOf(text);
+    if (at <= 0) throw new Error('drain target not found in stdin: ' + JSON.stringify(text));
+    return 'dd bs=1 count=' + at + ' of=/dev/null 2>/dev/null; ';
+  };
   const drain = {
     none: () => '',
     all: () => 'cat >/dev/null; ',
     'first-line': () => 'read -r _; ',
-    'to-command': () =>
-      'dd bs=1 count=' + Buffer.from(options.stdin).indexOf('exec sh -c') + ' of=/dev/null 2>/dev/null; ',
+    'to-command': () => bytesBefore('exec sh -c'),
+    'to-inner-line': () => bytesBefore('#ac-begin\nprintf'),
   }[process.env.EMULATED_DRAIN || 'none']();
   return Bun.spawn(['sh', '-c', drain + joined], {
     ...options,
@@ -194,7 +201,7 @@ interface DeliveredRun {
   drain?: Drain;
 }
 
-type Drain = 'none' | 'all' | 'first-line' | 'to-command';
+type Drain = 'none' | 'all' | 'first-line' | 'to-command' | 'to-inner-line';
 
 /** The real `runAsUser` on its elevated branch, in a child, behind the emulated login shell. */
 function runElevated(run: DeliveredRun): Promise<{ stdout: string; stderr: string; exitCode: number; cwdFailed: boolean }> {
@@ -312,12 +319,18 @@ describe('runAsUser elevated delivery through the login-shell re-join (emulated)
 
 interface BootRun {
   command: string;
-  /** Added to the byte count written into the boot line. */
+  /** Added to the preamble length wherever the boot line carries it: a wrong N. */
   countDelta?: number;
   /** Bytes cut off the end of the preamble. */
   cut?: number;
   callerStdin?: string;
   drain?: Drain;
+  /**
+   * Make the caller stdin exactly as long as what the drain removed and end it
+   * with the end marker, so the boot line reads the right number of bytes that
+   * end the right way and only their beginning is wrong.
+   */
+  refillDrain?: boolean;
 }
 
 /** The real `buildStdinPreambleDelivery`, optionally tampered with, behind the emulated login shell. */
@@ -327,11 +340,15 @@ function runBoot(run: BootRun): Promise<{ code: number; out: string; count: numb
       `import { buildStdinPreambleDelivery } from ${JSON.stringify(PRIVILEGE_ELEVATION_TS)};`,
       `process.env.EMULATED_HOME = process.argv[2];`,
       EMULATED_LOGIN_SHELL,
-      `const { command, countDelta = 0, cut = 0, callerStdin = '', drain = 'none' } = JSON.parse(process.argv[1]);`,
+      `let { command, countDelta = 0, cut = 0, callerStdin = '', drain = 'none', refillDrain } = JSON.parse(process.argv[1]);`,
       `process.env.EMULATED_DRAIN = drain;`,
       `const { shellArgs, preamble } = buildStdinPreambleDelivery(command, undefined, { PROBE: 'caf\\u00e9' });`,
       `const count = Number(/count=(\\d+)/.exec(shellArgs[2])[1]);`,
-      `const boot = shellArgs[2].replace('count=' + count, 'count=' + (count + countDelta));`,
+      `const boot = shellArgs[2]`,
+      `  .replace('count=' + count, 'count=' + (count + countDelta))`,
+      `  .replace(/-eq (\\d+)/, (_, n) => '-eq ' + (Number(n) + countDelta));`,
+      `const target = drain === 'to-inner-line' ? '#ac-begin\\nprintf' : 'exec sh -c';`,
+      `if (refillDrain) callerStdin = 'x'.repeat(Buffer.from(preamble).indexOf(target) - 7) + '#ac-end';`,
       `const stdin = Buffer.concat([preamble.subarray(0, preamble.length - cut), Buffer.from(callerStdin)]);`,
       `const proc = emulatedSpawn(['-i', shellArgs[0], shellArgs[1], boot], { stdin, stdout: 'pipe', stderr: 'pipe' });`,
       `const out = await new Response(proc.stdout).text();`,
@@ -342,22 +359,29 @@ function runBoot(run: BootRun): Promise<{ code: number; out: string; count: numb
   );
 }
 
-// Measured reach, by mutating `buildStdinPreambleDelivery`:
-// - dropping the begin-marker match fails the "drain first-line" and "drain
-//   to-command" cases below (through the builder and through runAsUser);
-// - dropping the end-marker match fails all seven refusal cases here;
-// - dropping `echo .` fails "one byte too large, caller stdin starting with
-//   newlines", "two bytes too large", "too large, ordinary caller stdin" and
-//   both truncation cases;
+// Measured reach, by mutating `buildStdinPreambleDelivery` (behaviour cases;
+// the boot-line text itself is also pinned in privilege-elevation.test.ts):
+// - dropping the count check fails only "one byte too large, nothing after a
+//   complete preamble";
+// - dropping both marker matches fails six refusal cases here, both "front
+//   drain that leaves something to read" cases and "with caller data that
+//   restores the length and the end marker" for the look-alike command;
+// - dropping only the begin-marker match fails the two "caller data that
+//   restores the length and the end marker" cases;
+// - dropping only the end-marker match fails six refusal cases here (the
+//   count-too-small, too-large-with-caller-data and truncated-then-caller ones);
+// - a fixed begin marker fails the look-alike command's "with caller data" case;
 // - counting with `.length` instead of bytes fails the positive control here
 //   and the binary-stdin case above, among others;
-// - a bare `$ac` in the boot line fails the positive control here and every
-//   delivery case above, with and without caller stdin.
+// - a bare `$ac` in the boot line, or caller bytes placed before the preamble,
+//   fails delivery cases above;
 // - putting `cd` / `export` back in front of the `exec sh -c` fails the two
-//   "env PATH applies to the command" cases.
+//   "env PATH applies to the command" cases;
+// - dropping `echo .` fails no behaviour case: the count already refuses what
+//   it guarded.
 //
-// "drain all" stays at exit 70 under each of those: an empty read never
-// matches. It guards against the check moving into stdin content.
+// "drain all" stays at exit 70 under each boot-line mutation: an empty read
+// never matches. It guards against the check moving into stdin content.
 describe('stdin preamble boot line is fail-closed', () => {
   let root: string;
   let marker: string;
@@ -376,11 +400,8 @@ describe('stdin preamble boot line is fail-closed', () => {
 
   const command = () => `touch '${marker}'; printf '%s|' "$PROBE"; cat`;
 
-  // The documented exception: both markers were read, so the content is whole and this is not truncation.
-  it('a count one byte too large with no caller bytes after a complete preamble runs the command', async () => {
-    const r = await runBoot({ command: command(), countDelta: 1 });
-    expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 0, out: 'caf\u00e9|', ran: true });
-    await rm(marker);
+  afterEach(async () => {
+    await rm(marker, { force: true });
   });
 
   it('positive control: the exact count runs the command, and caller stdin starts right after the preamble', async () => {
@@ -389,10 +410,10 @@ describe('stdin preamble boot line is fail-closed', () => {
     expect(r.out).toBe('café|\n\ncaller\n');
     expect(r.count).toBe(r.preambleBytes);
     expect(existsSync(marker)).toBe(true);
-    await rm(marker);
   });
 
   it.each([
+    ['a count one byte too large, nothing after a complete preamble', { countDelta: 1 }],
     ['a count one byte too small', { countDelta: -1, callerStdin: 'caller' }],
     ['a count far too small', { countDelta: -20, callerStdin: 'caller' }],
     ['a count one byte too large, caller stdin starting with newlines', { countDelta: 1, callerStdin: '\n\ncaller' }],
@@ -402,9 +423,7 @@ describe('stdin preamble boot line is fail-closed', () => {
     ['a truncated preamble followed by caller stdin', { cut: 3, callerStdin: 'caller' }],
   ] as Array<[string, Omit<BootRun, 'command'>]>)('%s: exit 70 and nothing runs', async (_label, tamper) => {
     const r = await runBoot({ command: command(), ...tamper });
-    expect(r.code).toBe(70);
-    expect(r.out).toBe('');
-    expect(existsSync(marker)).toBe(false);
+    expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 70, out: '', ran: false });
   });
 });
 
@@ -485,6 +504,36 @@ describe('a login profile that reads stdin before the argv shell starts', () => 
     it.each(['all', 'first-line', 'to-command'] as const)('drain %s: exit 70 and nothing runs', async (drain) => {
       const r = await runBoot({ command: command(), drain });
       expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 70, out: '', ran: false });
+    });
+  });
+
+  describe('a front drain that leaves something to read', () => {
+    it.each([
+      ['ordinary caller data behind it', { callerStdin: 'x'.repeat(200) }],
+      ['caller data that restores the length and the end marker', { refillDrain: true }],
+    ] as Array<[string, Omit<BootRun, 'command'>]>)('%s: exit 70 and nothing runs', async (_label, extra) => {
+      const r = await runBoot({ command: command(), drain: 'to-command', ...extra });
+      expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 70, out: '', ran: false });
+    });
+  });
+
+  describe('a command containing a line that looks like a begin marker, drained up to that line', () => {
+    const lookalike = '#ac-begin\nprintf ran\n#';
+
+    it('positive control: undrained, the command runs', async () => {
+      const r = await runElevated({ command: lookalike });
+      expect({ code: r.exitCode, out: r.stdout }).toEqual({ code: 0, out: 'ran' });
+    });
+
+    it('exit 70 and nothing runs', async () => {
+      const r = await runElevated({ command: lookalike, drain: 'to-inner-line' });
+      expect({ code: r.exitCode, out: r.stdout }).toEqual({ code: 70, out: '' });
+    });
+
+    // Length and end marker are both satisfied here; only the begin marker can refuse it.
+    it('with caller data that restores the length and the end marker: exit 70 and nothing runs', async () => {
+      const r = await runBoot({ command: lookalike, drain: 'to-inner-line', refillDrain: true });
+      expect({ code: r.code, out: r.out }).toEqual({ code: 70, out: '' });
     });
   });
 

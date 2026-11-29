@@ -3,7 +3,7 @@
  * put on stdin, so tests can assert on the cwd guard, the exports and the
  * command without repeating the framing.
  */
-const PREAMBLE = /^#ac-begin\nexec sh -c ('[\s\S]*')\n#ac-end$/;
+const PREAMBLE = /^#ac-begin-[0-9a-f]{32}\nexec sh -c ('[\s\S]*')\n#ac-end$/;
 
 /**
  * The inner shell's text with its quoting removed: the `cd` / `export`
