@@ -287,6 +287,22 @@ Code reading (`dist/sandbox/sandbox-manager.js`): `config`, the proxy servers an
 
 Commands and configuration for every row: function `q24()` in [Appendix: probe code](#appendix-probe-code), in the same order as the rows (`Q2.4(1)` to `Q2.4(6)`).
 
+Captured output of the first three rows (run 46246701455). `q4-a` and `q4-b` hold `content-A` and `content-B`, and each command is `cat q4-a q4-b; true`, so a denied file shows up as a `Permission denied` line and a missing line on stdout (the exit code is 0 because of `; true`):
+
+```text
+######## Q2.4(1) second initialize() without reset
+getConfig().filesystem.denyRead after initialize(A); initialize(B): ["/home/runner/q4-a"]
+wrap after both:  {"exitCode":0,"stdout":"content-B","stderr":"cat: /home/runner/q4-a: Permission denied"}
+
+######## Q2.4(2) in-flight command keeps the filesystem policy it was wrapped with
+second wrap (after updateConfig(B)): {"exitCode":0,"stdout":"content-A","stderr":"cat: /home/runner/q4-b: Permission denied"}
+first, in-flight (wrapped under A):  {"exitCode":0,"stdout":"content-B","stderr":"cat: /home/runner/q4-a: Permission denied"}
+
+######## Q2.4(3) per-call customConfig.filesystem, concurrent
+call with denyRead=A: {"exitCode":0,"stdout":"content-B","stderr":"cat: /home/runner/q4-a: Permission denied"}
+call with denyRead=B: {"exitCode":0,"stdout":"content-A","stderr":"cat: /home/runner/q4-b: Permission denied"}
+```
+
 Network controls without sandbox: both domains return 200. The per-call `srt` process also passes stdin through (`via-stdin`), and `SIGTERM` to it leaves no survivors. Cost: about 250 to 280 ms per command (mean of 5, `srt` started with `node`; 1 to 2 ms for plain `sh`).
 
 **The in-process library is a process-wide singleton for the network half** (the same hazard shape as the shared `RegisteredTool.enable()` flag discussed in [embedded-agent-worker.md](embedded-agent-worker.md#sandbox--tool-policy-hardening-ff-2)). The per-call process removes it.
