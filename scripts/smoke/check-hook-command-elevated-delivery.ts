@@ -185,5 +185,10 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main();
+  // A failure before `main`'s own `try` (a module that does not load) is also
+  // "could not run", not an assertion failure.
+  main().catch((err) => {
+    console.error(`COULD NOT RUN: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+    process.exit(2);
+  });
 }
