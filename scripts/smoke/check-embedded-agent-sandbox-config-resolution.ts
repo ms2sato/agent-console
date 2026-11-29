@@ -92,10 +92,13 @@ async function bounded<T>(promise: Promise<T>, what: string): Promise<T> {
 }
 
 /**
- * The elevated fixture tree (project + project-local + user layers), built as
- * a script for `sh -s` on stdin, owned by `<target-user>`. `root` is a path
- * this smoke generated (letters, digits, dashes), safe unquoted inside
- * single quotes.
+ * The elevated fixture tree (project + project-local + user layers), built
+ * as a multi-line script passed directly as `runAsUser`'s `command` (never
+ * `sh -s` on stdin -- see `.claude/rules/elevation-helpers.md`'s "Do not
+ * carry a script as `sh -s` on stdin" rule: that shape is not fail-closed
+ * against a login profile that reads stdin before the shell starts),
+ * owned by `<target-user>`. `root` is a path this smoke generated (letters,
+ * digits, dashes), safe unquoted inside single quotes.
  * @internal Exported for testing
  */
 export function buildElevatedFixtureScript(root: string): string {
@@ -270,8 +273,7 @@ async function main(): Promise<void> {
     console.log(`==> building the project/project-local/user layers as '${user}' through the elevated runner at ${root}`);
     const built = await runAsUser({
       username: user,
-      command: 'sh -s',
-      stdin: buildElevatedFixtureScript(root),
+      command: buildElevatedFixtureScript(root),
       cwd: '/',
       timeoutMs: FIXTURE_TIMEOUT_MS,
     });
