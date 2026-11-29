@@ -11,7 +11,7 @@
  *
  * Cases:
  *   - control:      `id -un` prints <target-user>, so the elevated branch ran
- *   - rejoin-rule:  canary for the rule both delivery forms rely on: the
+ *   - rejoin-rule:  canary for the rule the boot line relies on: the
  *                   elevation tool leaves only alphanumerics, `_`, `-` and `$`
  *                   unescaped (punctuation arrives intact, `$HOME` expands)
  *   - env:<v>:      an env value containing `$` / quotes arrives byte for byte,
@@ -129,6 +129,11 @@ async function main(): Promise<void> {
   const describe = (r: Awaited<ReturnType<typeof run>>): string =>
     `exit=${r.exitCode} stderr=${JSON.stringify(r.stderr.trim())}`;
 
+  // The stdout of a run that succeeded. A run that failed or timed out can have
+  // printed the right bytes, so its status is put in front of them.
+  const out = (r: Awaited<ReturnType<typeof run>>): string =>
+    r.exitCode === 0 && !r.timedOut ? r.stdout : `[exit=${r.exitCode} timedOut=${r.timedOut}] ${r.stdout}`;
+
   const control = await run('id -un');
   if (control.exitCode !== 0) {
     console.error(`COULD NOT RUN: elevation to '${targetUser}' failed: ${describe(control)}`);
@@ -166,26 +171,26 @@ async function main(): Promise<void> {
       const tail = stdin ?? '';
       for (const value of ENV_VALUES) {
         const r = await run('printenv PROBE; cat', { env: { PROBE: value }, stdin });
-        check(`${form} env ${JSON.stringify(value)}`, r.stdout, `${value}\n${tail}`, describe(r));
+        check(`${form} env ${JSON.stringify(value)}`, out(r), `${value}\n${tail}`, describe(r));
       }
       const r = await run('pwd; cat', { cwd: dir, stdin });
-      check(`${form} cwd`, r.stdout, `${dir}\n${tail}`, `${describe(r)} cwdFailed=${r.cwdFailed}`);
+      check(`${form} cwd`, out(r), `${dir}\n${tail}`, `${describe(r)} cwdFailed=${r.cwdFailed}`);
       const s = await run('x=set-inside\necho "$x"; cat', { stdin });
-      check(`${form} script`, s.stdout, `set-inside\n${tail}`, describe(s));
+      check(`${form} script`, out(s), `set-inside\n${tail}`, describe(s));
     }
 
     const template = `${dir}/$id.tsx`;
     const body = 'const a = `${b} $c`;\n';
     const wrote = await run(`cat > ${shellEscape(template)}`, { stdin: body });
     const listed = await run(`ls -A -- ${shellEscape(dir)}; cat -- ${shellEscape(template)}`);
-    check('template', listed.stdout, `$id.tsx\n${body}`, `write ${describe(wrote)}; read ${describe(listed)}`);
+    check('template', `${out(wrote)}${out(listed)}`, `$id.tsx\n${body}`, `write ${describe(wrote)}; read ${describe(listed)}`);
 
     const payload = new Uint8Array(1 << 20);
     for (let i = 0; i < payload.length; i += 65536) crypto.getRandomValues(payload.subarray(i, i + 65536));
     const sum = await run('sha256sum', { env: { PROBE: 'a$HOME-b' }, stdin: payload });
     check(
       'binary',
-      sum.stdout.split(' ')[0] ?? '',
+      out(sum).split(' ')[0] ?? '',
       new Bun.CryptoHasher('sha256').update(payload).digest('hex'),
       describe(sum),
     );

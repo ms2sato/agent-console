@@ -30,17 +30,12 @@
  * character except alphanumerics, `_`, `-` and `$` backslash-escaped, and
  * parsed again by the target user's login shell. Newlines are lost there and
  * `$name` is expanded even inside quotes, so `runAsUser` puts no cwd, env or
- * command text in argv; it delivers all three over stdin:
- *
- * - no `opts.stdin`: argv is `sh -s`, and stdin is a quoted-heredoc wrapper
- *   (`buildElevatedStdinScript`).
- * - with `opts.stdin`: argv is a fixed `sh -c <boot>` that reads an exact byte
- *   count of preamble from stdin, and the caller's bytes follow untouched
- *   (`buildStdinPreambleDelivery`).
- *
- * There are two forms because `sh -s` reads its script in blocks and would
- * swallow caller bytes appended after it. `spawnAsUser` still passes cwd, env
- * and command in argv (`buildSpawnArgs`), with the expansion described above.
+ * command text in argv. Its argv is a fixed `sh -c <boot>`; all three travel on
+ * stdin as a length-framed preamble, followed by `opts.stdin` untouched (or by
+ * nothing, so the command sees end-of-file). See
+ * `buildStdinPreambleDelivery`, including why the check that refuses a damaged
+ * preamble has to be in argv. `spawnAsUser` still passes cwd, env and command
+ * in argv (`buildSpawnArgs`), with the expansion described above.
  *
  * `runAsUser` timeout (`timeoutMs`): killing only the spawned wrapper would
  * leave the user-side tree (the login shell and its children) running and
@@ -54,7 +49,6 @@
  * detaches itself (own `setsid` or a double fork) before the snapshot escapes;
  * the orphan sweep (`orphan-process-sweeper.ts`) covers those.
  */
-import { randomBytes } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Subprocess, FileSink } from 'bun';
@@ -234,49 +228,11 @@ export function buildInnerCommand(
   return `${statements.join('; ')}; ${command}`;
 }
 
-/**
- * Build the stdin script that makes `sh -s` run `command` as `sh -c <command>`.
- *
- * The command is carried inside a quoted heredoc, which keeps its bytes literal,
- * is read into a shell variable, and is handed to an inner `sh -c`:
- *
- * - The command is a single argument of its own shell, so its text (unbalanced
- *   braces or quotes, an unterminated heredoc, a trailing backslash) cannot
- *   change the syntax of this wrapper.
- * - `exec ... </dev/null` gives the command an empty stdin, so a child that
- *   reads stdin cannot consume script text.
- *
- * Command substitution drops trailing newlines, so `sentinel` is written on its
- * own line after the command and removed again by the parameter expansion,
- * together with the one newline in front of it. Every newline that belongs to
- * the command survives. If capturing the command fails, `|| exit` stops the
- * script with that status instead of running an empty command successfully.
- *
- * Throws when a line of `command` equals `delimiter` (which would end the
- * heredoc early) or `sentinel`. Both defaults are unpredictable, independent of
- * each other, and new on every call.
- *
- * @internal Exported for testing.
- */
-export function buildElevatedStdinScript(
-  command: string,
-  delimiter: string = `AC_RUN_${randomBytes(16).toString('hex')}`,
-  sentinel: string = `AC_RUN_END_${randomBytes(16).toString('hex')}`,
-): string {
-  const lines = command.split('\n');
-  if (lines.includes(delimiter) || lines.includes(sentinel)) {
-    throw new Error('Command contains a reserved delimiter line; not run');
-  }
-  return (
-    `ac_script=$(cat <<'${delimiter}'\n${command}\n${sentinel}\n${delimiter}\n) || exit\n` +
-    `exec sh -c "\${ac_script%?${sentinel}}" </dev/null\n`
-  );
-}
-
-/** Last line of a stdin preamble; without it the preamble was not read whole. */
+/** First and last lines of a stdin preamble; both must be read for it to run. */
+const STDIN_PREAMBLE_BEGIN = '#ac-begin';
 const STDIN_PREAMBLE_END = '#ac-end';
 
-/** Exit code of the boot line when the preamble it read is not complete. */
+/** Exit code of the boot line when what it read is not the whole preamble. */
 const STDIN_PREAMBLE_INCOMPLETE_EXIT_CODE = 70;
 
 /** How to run a command elevated while its stdin stays available to the caller. */
@@ -297,12 +253,21 @@ export interface StdinPreambleDelivery {
  * may over-read through buffering on some platforms and would eat the command's
  * input.
  *
- * Fail-closed: the preamble ends with a marker line and is evaluated only when
- * the bytes read end exactly there. A truncated preamble or a wrong count exits
- * 70 without running anything. `echo .` keeps trailing newlines through the
- * command substitution, so reading extra newlines is also detected. One case
- * cannot be told from an exact read: a count that is too large when stdin ends
- * right after the preamble runs the command.
+ * Fail-closed: the boot line evaluates what it read only when it starts with
+ * the begin marker line and ends exactly at the end marker; otherwise it exits
+ * 70 without running anything. That covers a wrong count, a truncated preamble,
+ * and something else (a login profile) having read part or all of stdin before
+ * the boot line started. `echo .` keeps trailing newlines through the command
+ * substitution, so reading extra newlines is also detected. One case cannot be
+ * told from an exact read: a count that is too large when stdin ends right
+ * after the preamble runs the command.
+ *
+ * `cd` and `export` run inside the shell that runs the command, not before it
+ * is started: an `env.PATH` applies to the command and not to finding that
+ * shell. A failed `cd` still ends the call with CWD_FAILED_EXIT_CODE.
+ *
+ * The check lives in argv on purpose. A check placed inside the stdin content
+ * does not run on a path where that content is never read.
  *
  * The boot line itself travels in argv through the login shell's re-parse (see
  * the module header). It must therefore stay one line and use only the braced
@@ -314,10 +279,11 @@ export function buildStdinPreambleDelivery(
   cwd: string | undefined,
   env: Record<string, string> | undefined,
 ): StdinPreambleDelivery {
-  const text = `${buildInnerCommand(`exec sh -c ${shellEscape(command)}`, cwd, env)}\n${STDIN_PREAMBLE_END}`;
+  const body = `exec sh -c ${shellEscape(buildInnerCommand(command, cwd, env))}`;
+  const text = `${STDIN_PREAMBLE_BEGIN}\n${body}\n${STDIN_PREAMBLE_END}`;
   const boot =
     `ac=$(dd bs=1 count=${Buffer.byteLength(text)} 2>/dev/null; echo .); ` +
-    `case "\${ac}" in *'${STDIN_PREAMBLE_END}.') eval "\${ac%.}";; esac; ` +
+    `case "\${ac}" in '${STDIN_PREAMBLE_BEGIN}'*'${STDIN_PREAMBLE_END}.') eval "\${ac%.}";; esac; ` +
     `exit ${STDIN_PREAMBLE_INCOMPLETE_EXIT_CODE}`;
   return { shellArgs: ['sh', '-c', boot], preamble: new TextEncoder().encode(text) };
 }
@@ -363,26 +329,6 @@ function buildElevationPrefix(username: string, preserveEnv: readonly string[]):
   }
   args.push('-i');
   return args;
-}
-
-/**
- * Build `runAsUser`'s elevated invocation: the trailing argv and the stdin
- * bytes. See the module header for why there are two forms.
- */
-function buildElevatedRunDelivery(
-  command: string,
-  cwd: string | undefined,
-  env: Record<string, string> | undefined,
-  callerStdin: string | Uint8Array | undefined,
-): { shellArgs: string[]; stdin: Uint8Array } {
-  const encoder = new TextEncoder();
-  if (callerStdin === undefined) {
-    const script = buildElevatedStdinScript(buildInnerCommand(command, cwd, env));
-    return { shellArgs: ['sh', '-s'], stdin: encoder.encode(script) };
-  }
-  const { shellArgs, preamble } = buildStdinPreambleDelivery(command, cwd, env);
-  const callerBytes = typeof callerStdin === 'string' ? encoder.encode(callerStdin) : callerStdin;
-  return { shellArgs, stdin: Buffer.concat([preamble, callerBytes]) };
 }
 
 /**
@@ -558,9 +504,12 @@ export async function runAsUser(
     // cwd / env travel on stdin with the command (the login shell would reset
     // them anyway), so the outer spawn pins to a neutral cwd (see
     // SUDO_NEUTRAL_CWD) and does not forward `opts.env`.
-    const delivery = buildElevatedRunDelivery(opts.command, opts.cwd, opts.env, opts.stdin);
-    args = [...buildElevationPrefix(opts.username as string, preserveEnv), ...delivery.shellArgs];
-    spawnOptions.stdin = delivery.stdin;
+    const { shellArgs, preamble } = buildStdinPreambleDelivery(opts.command, opts.cwd, opts.env);
+    args = [...buildElevationPrefix(opts.username as string, preserveEnv), ...shellArgs];
+    // With no caller stdin the preamble is everything: the command sees EOF.
+    const callerStdin = opts.stdin ?? '';
+    const callerBytes = typeof callerStdin === 'string' ? new TextEncoder().encode(callerStdin) : callerStdin;
+    spawnOptions.stdin = Buffer.concat([preamble, callerBytes]);
     spawnOptions.cwd = SUDO_NEUTRAL_CWD;
   } else {
     // The outer shell is the one that runs the command, so cwd / env / stdin

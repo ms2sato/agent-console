@@ -20,9 +20,9 @@ import {
   type RunAsUserOpts,
   type RunAsUserResult,
   type SpawnFn,
-  buildElevatedStdinScript,
   buildStdinPreambleDelivery,
 } from '../privilege-elevation.js';
+import { readElevatedShellText } from '../../__tests__/utils/elevated-preamble.js';
 import { shellEscape as elevationArgsShellEscape, CWD_FAILED_SENTINEL } from '../elevation-args.js';
 
 interface CapturedSpawn {
@@ -151,19 +151,8 @@ function makeFakeSpawn(
   return fakeFn as SpawnFn;
 }
 
-// Groups: 1 = heredoc delimiter, 2 = script body, 3 = end sentinel.
-const HEREDOC_STDIN =
-  /^ac_script=\$\(cat <<'(AC_RUN_[0-9a-f]{32})'\n([\s\S]*)\n(AC_RUN_END_[0-9a-f]{32})\n\1\n\) \|\| exit\nexec sh -c "\$\{ac_script%\?\3\}" <\/dev\/null\n$/;
-
 function spawnedStdin(spawned: CapturedSpawn): Uint8Array {
   return (spawned.options as { stdin: Uint8Array }).stdin;
-}
-
-/** The shell text an elevated `runAsUser` call without caller stdin delivered. */
-function heredocBody(spawned: CapturedSpawn): string {
-  const match = HEREDOC_STDIN.exec(new TextDecoder().decode(spawnedStdin(spawned)));
-  expect(match).not.toBeNull();
-  return match![2];
 }
 
 const serverUsername = os.userInfo().username;
@@ -530,7 +519,8 @@ describe('privilege-elevation', () => {
         '--preserve-env=FORCE_COLOR',
         '-i',
         'sh',
-        '-s',
+        '-c',
+        expect.stringContaining('dd bs=1 count='),
       ]);
       expect(result.exitCode).toBe(0);
       expect(result.timedOut).toBe(false);
@@ -924,7 +914,8 @@ describe('privilege-elevation', () => {
         '--preserve-env=FORCE_COLOR,NO_COLOR',
         '-i',
         'sh',
-        '-s',
+        '-c',
+        expect.stringContaining('dd bs=1 count='),
       ]);
     });
 
@@ -949,7 +940,8 @@ describe('privilege-elevation', () => {
         targetUser,
         '-i',
         'sh',
-        '-s',
+        '-c',
+        expect.stringContaining('dd bs=1 count='),
       ]);
       expect(captured[0].args.some((a) => a.startsWith('--preserve-env'))).toBe(false);
     });
@@ -998,7 +990,7 @@ describe('privilege-elevation', () => {
       }
     });
 
-    it('elevated: writes cwd/env into the stdin script AND pins spawn cwd to / (does NOT forward opts.env)', async () => {
+    it('elevated: writes cwd/env into the stdin preamble AND pins spawn cwd to / (does NOT forward opts.env)', async () => {
       process.env.AUTH_MODE = 'multi-user';
       const targetUser = `${serverUsername}-someone-else`;
       const captured: CapturedSpawn[] = [];
@@ -1014,7 +1006,7 @@ describe('privilege-elevation', () => {
         fakeSpawn,
       );
 
-      expect(heredocBody(captured[0])).toBe(
+      expect(readElevatedShellText(spawnedStdin(captured[0]))).toBe(
         "cd '/work/here' || { echo 'agent-console: working directory /work/here is not available' >&2; exit 125; }; export GIT_TERMINAL_PROMPT='0'; git clone https://x",
       );
 
@@ -1093,14 +1085,15 @@ describe('privilege-elevation', () => {
       return captured[0];
     }
 
-    it('without caller stdin: argv is the fixed `sh -s` and everything is in the heredoc script', async () => {
+    it('without caller stdin: stdin is exactly the preamble, so the command sees end-of-file', async () => {
       const spawned = await deliver();
 
-      expect(spawned.args).toEqual([...PREFIX, 'sh', '-s']);
-      expect(heredocBody(spawned)).toBe(buildInnerCommand(SECRETS.command, SECRETS.cwd, SECRETS.env));
+      const { shellArgs, preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
+      expect(spawned.args).toEqual([...PREFIX, ...shellArgs]);
+      expect(Buffer.from(spawnedStdin(spawned)).equals(Buffer.from(preamble))).toBe(true);
     });
 
-    it('with caller stdin: argv carries only the boot line, with no cwd, env or command text', async () => {
+    it('argv carries only the boot line, with no cwd, env or command text', async () => {
       const spawned = await deliver('caller');
 
       expect(spawned.args.slice(0, -1)).toEqual([...PREFIX, 'sh', '-c']);
@@ -1127,11 +1120,11 @@ describe('privilege-elevation', () => {
       expect(count).toBeGreaterThan(new TextDecoder().decode(preamble).length);
     });
 
-    it('the preamble is the quoted command behind cwd and env, closed by the end marker', () => {
+    it('the preamble is one quoted shell holding cwd, env and command, between the begin and end markers', () => {
       const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env);
 
       expect(new TextDecoder().decode(preamble)).toBe(
-        `${buildInnerCommand(`exec sh -c ${elevationArgsShellEscape(SECRETS.command)}`, SECRETS.cwd, SECRETS.env)}\n#ac-end`,
+        `#ac-begin\nexec sh -c ${elevationArgsShellEscape(buildInnerCommand(SECRETS.command, SECRETS.cwd, SECRETS.env))}\n#ac-end`,
       );
     });
 
@@ -1140,46 +1133,18 @@ describe('privilege-elevation', () => {
       const boot = shellArgs[2];
 
       expect(boot).toContain('${ac}');
+      expect(boot).toContain("in '#ac-begin'*'#ac-end.')");
       expect(boot).toContain('dd bs=1 count=');
       expect(boot).not.toContain('\n');
       // The login shell's re-join leaves only alphanumerics, `_`, `-` and `$` unescaped.
       expect(boot).not.toMatch(/\$[A-Za-z0-9_$-]/);
     });
 
-    it('uses a new delimiter and a new, independent sentinel on every call', async () => {
-      const first = HEREDOC_STDIN.exec(new TextDecoder().decode(spawnedStdin(await deliver())))!;
-      const second = HEREDOC_STDIN.exec(new TextDecoder().decode(spawnedStdin(await deliver())))!;
-
-      expect(first[1]).not.toBe(second[1]);
-      expect(first[3]).not.toBe(second[3]);
-      expect(first[3].slice('AC_RUN_END_'.length)).not.toBe(first[1].slice('AC_RUN_'.length));
-    });
-
-    it.each(['DELIM', 'SENTINEL'])('refuses a command that contains %s as a line', (reserved) => {
-      expect(() => buildElevatedStdinScript(`echo a\n${reserved}\necho b`, 'DELIM', 'SENTINEL')).toThrow(
-        'reserved delimiter line',
-      );
-      // Only a whole line counts; the same text inside a line is fine.
-      expect(() => buildElevatedStdinScript(`echo ${reserved}`, 'DELIM', 'SENTINEL')).not.toThrow();
-    });
-
-    // The heredoc script must behave like `sh -c <command>`. These cases run it
-    // with a real shell; they guard the shape of the wrapper, not the login
-    // shell's re-parse.
-    //
-    // Measured reach, by replacing the wrapper in `buildElevatedStdinScript`:
-    // - the bare command as stdin fails "a large script whose first command
-    //   reads stdin";
-    // - a brace group with `</dev/null` fails "an unterminated heredoc",
-    //   "a trailing backslash", "a brace escape" and "an unterminated quote";
-    // - removing the sentinel (the command inline as `"$(cat <<...)"`) fails
-    //   "a trailing backslash followed by a newline";
-    // - removing `|| exit` fails "fails without running anything when the
-    //   command cannot be captured";
-    // - dropping only `</dev/null` fails nothing here (the outer shell has
-    //   already read the whole pipe); the exact-shape cases above catch it.
-    describe('heredoc script matches `sh -c <command>` when really executed', () => {
-      function execute(argv: string[], stdin: string | undefined) {
+    // The delivered command must behave like `sh -c <command>`. These cases run
+    // the boot line and preamble with a real shell, without the login shell's
+    // re-parse (the real-shell file covers that).
+    describe('the preamble runs a command as `sh -c <command>` would', () => {
+      function execute(argv: string[], stdin: Uint8Array | undefined) {
         const proc = Bun.spawnSync(argv, {
           cwd: '/',
           stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin),
@@ -1189,15 +1154,17 @@ describe('privilege-elevation', () => {
         return { exitCode: proc.exitCode, stdout: proc.stdout.toString() };
       }
 
-      const LARGE_SCRIPT = ['cat | wc -l', ...Array<string>(600).fill(': padding line'), 'echo after'].join('\n');
+      const LARGE_COMMAND = ['cat | wc -l', ...Array<string>(600).fill(': padding line'), 'echo after'].join('\n');
 
       it.each([
         ['an unterminated heredoc', 'echo first\ncat <<EOF\nbody', { exitCode: 0 }],
         ['a trailing backslash', 'echo first\necho a \\', { exitCode: 0 }],
         ['a trailing backslash followed by a newline', 'echo first\necho a \\\n', { exitCode: 0 }],
         ['a brace escape', 'echo first\n}\necho between\n{ :', { failed: true }],
-        ['a large script whose first command reads stdin', LARGE_SCRIPT, { exitCode: 0, stdout: '0\nafter\n' }],
+        ['a large command whose first line reads stdin', LARGE_COMMAND, { exitCode: 0, stdout: '0\nafter\n' }],
         ['an unterminated quote', 'echo first\necho "open', { failed: true }],
+        ['single quotes', `echo "it's" 'a  b'`, { exitCode: 0, stdout: "it's a  b\n" }],
+        ['lines equal to the markers', 'echo first\n#ac-end\n#ac-begin\necho last', { exitCode: 0, stdout: 'first\nlast\n' }],
       ] as Array<[string, string, { exitCode?: number; stdout?: string; failed?: boolean }]>)(
         'for %s',
         (_label, command, expected) => {
@@ -1208,20 +1175,13 @@ describe('privilege-elevation', () => {
           if (expected.stdout !== undefined) expect(baseline.stdout).toBe(expected.stdout);
           expect(baseline.stdout.length).toBeGreaterThan(0);
 
-          expect(execute(['sh', '-s'], buildElevatedStdinScript(command))).toEqual(baseline);
+          const { shellArgs, preamble } = buildStdinPreambleDelivery(command, undefined, undefined);
+          expect(execute(shellArgs, preamble)).toEqual(baseline);
         },
       );
 
-      it('fails without running anything when the command cannot be captured', () => {
-        // A shell function shadows `cat`, so only the capture fails and `sh` stays reachable.
-        const result = execute(['sh', '-s'], `cat() { return 1; }\n${buildElevatedStdinScript('echo ran')}`);
-
-        expect(result.exitCode).not.toBe(0);
-        expect(result.stdout).toBe('');
-      });
-
-      it('the large script exceeds 8KB', () => {
-        expect(Buffer.byteLength(LARGE_SCRIPT)).toBeGreaterThan(8 * 1024);
+      it('the large command exceeds 8KB', () => {
+        expect(Buffer.byteLength(LARGE_COMMAND)).toBeGreaterThan(8 * 1024);
       });
     });
   });

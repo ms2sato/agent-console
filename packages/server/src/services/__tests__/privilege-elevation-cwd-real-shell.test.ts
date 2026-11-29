@@ -11,7 +11,7 @@
  * because `privilege-elevation.js` and `elevation-args.js` may be replaced
  * process-globally by mocks in sibling test files.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -156,6 +156,11 @@ describe('cwd guard in a real shell', () => {
  * from a directory standing in for the target user's HOME, with a reset
  * environment, and forwards stdin. No user switch happens here; the real-host
  * check is `scripts/smoke/check-run-as-user-delivery.ts`.
+ *
+ * `EMULATED_DRAIN` additionally models a login profile that reads stdin before
+ * the shell named in argv starts: everything, the first line, or every byte in
+ * front of the first `exec sh -c` found in stdin. For the current preamble that
+ * last one removes only the begin marker line.
  */
 const EMULATED_LOGIN_SHELL = String.raw`
 const emulatedSpawn = (args, options) => {
@@ -164,7 +169,14 @@ const emulatedSpawn = (args, options) => {
     .map((arg) => arg.replace(/[^A-Za-z0-9_$-]/gu, '\\$&'))
     .join(' ');
   const home = process.env.EMULATED_HOME;
-  return Bun.spawn(['sh', '-c', joined], {
+  const drain = {
+    none: () => '',
+    all: () => 'cat >/dev/null; ',
+    'first-line': () => 'read -r _; ',
+    'to-command': () =>
+      'dd bs=1 count=' + Buffer.from(options.stdin).indexOf('exec sh -c') + ' of=/dev/null 2>/dev/null; ',
+  }[process.env.EMULATED_DRAIN || 'none']();
+  return Bun.spawn(['sh', '-c', drain + joined], {
     ...options,
     cwd: home,
     env: { PATH: process.env.PATH, HOME: home, USER: 'emulated-user' },
@@ -179,7 +191,10 @@ interface DeliveredRun {
   stdin?: string;
   /** Binary caller stdin, base64-encoded for the trip into the child. */
   stdinBase64?: string;
+  drain?: Drain;
 }
+
+type Drain = 'none' | 'all' | 'first-line' | 'to-command';
 
 /** The real `runAsUser` on its elevated branch, in a child, behind the emulated login shell. */
 function runElevated(run: DeliveredRun): Promise<{ stdout: string; stderr: string; exitCode: number; cwdFailed: boolean }> {
@@ -189,7 +204,8 @@ function runElevated(run: DeliveredRun): Promise<{ stdout: string; stderr: strin
       `process.env.AUTH_MODE = 'multi-user';`,
       `process.env.EMULATED_HOME = process.argv[2];`,
       EMULATED_LOGIN_SHELL,
-      `const { stdinBase64, ...run } = JSON.parse(process.argv[1]);`,
+      `const { stdinBase64, drain, ...run } = JSON.parse(process.argv[1]);`,
+      `process.env.EMULATED_DRAIN = drain ?? 'none';`,
       `if (stdinBase64 !== undefined) run.stdin = new Uint8Array(Buffer.from(stdinBase64, 'base64'));`,
     ].join('\n'),
     `await runAsUser({ username: 'agent-console-emulated-user', timeoutMs: 20000, ...run }, emulatedSpawn)`,
@@ -254,6 +270,11 @@ describe('runAsUser elevated delivery through the login-shell re-join (emulated)
         expect(r.cwdFailed).toBe(true);
       });
 
+      it('an env PATH applies to the command, not to finding the shell that runs it', async () => {
+        const r = await runElevated({ command: '/bin/echo "$PATH"; /bin/cat', env: { PATH: '/missing' }, stdin });
+        expect({ code: r.exitCode, out: r.stdout }).toEqual({ code: 0, out: `/missing\n${expectedTail}` });
+      });
+
       it('a multi-line command that sets a variable and reads it runs as written', async () => {
         const r = await runElevated({ command: `x=set-inside\nprintf '%s\\n' "$x"${tail}`, stdin });
         expect(r.stdout).toBe(`set-inside\n${expectedTail}`);
@@ -296,6 +317,7 @@ interface BootRun {
   /** Bytes cut off the end of the preamble. */
   cut?: number;
   callerStdin?: string;
+  drain?: Drain;
 }
 
 /** The real `buildStdinPreambleDelivery`, optionally tampered with, behind the emulated login shell. */
@@ -305,7 +327,8 @@ function runBoot(run: BootRun): Promise<{ code: number; out: string; count: numb
       `import { buildStdinPreambleDelivery } from ${JSON.stringify(PRIVILEGE_ELEVATION_TS)};`,
       `process.env.EMULATED_HOME = process.argv[2];`,
       EMULATED_LOGIN_SHELL,
-      `const { command, countDelta = 0, cut = 0, callerStdin = '' } = JSON.parse(process.argv[1]);`,
+      `const { command, countDelta = 0, cut = 0, callerStdin = '', drain = 'none' } = JSON.parse(process.argv[1]);`,
+      `process.env.EMULATED_DRAIN = drain;`,
       `const { shellArgs, preamble } = buildStdinPreambleDelivery(command, undefined, { PROBE: 'caf\\u00e9' });`,
       `const count = Number(/count=(\\d+)/.exec(shellArgs[2])[1]);`,
       `const boot = shellArgs[2].replace('count=' + count, 'count=' + (count + countDelta));`,
@@ -320,14 +343,21 @@ function runBoot(run: BootRun): Promise<{ code: number; out: string; count: numb
 }
 
 // Measured reach, by mutating `buildStdinPreambleDelivery`:
-// - evaluating without the end-marker match fails all seven refusal cases here;
+// - dropping the begin-marker match fails the "drain first-line" and "drain
+//   to-command" cases below (through the builder and through runAsUser);
+// - dropping the end-marker match fails all seven refusal cases here;
 // - dropping `echo .` fails "one byte too large, caller stdin starting with
 //   newlines", "two bytes too large", "too large, ordinary caller stdin" and
 //   both truncation cases;
 // - counting with `.length` instead of bytes fails the positive control here
 //   and the binary-stdin case above, among others;
 // - a bare `$ac` in the boot line fails the positive control here and every
-//   "with caller stdin" delivery case above.
+//   delivery case above, with and without caller stdin.
+// - putting `cd` / `export` back in front of the `exec sh -c` fails the two
+//   "env PATH applies to the command" cases.
+//
+// "drain all" stays at exit 70 under each of those: an empty read never
+// matches. It guards against the check moving into stdin content.
 describe('stdin preamble boot line is fail-closed', () => {
   let root: string;
   let marker: string;
@@ -345,6 +375,13 @@ describe('stdin preamble boot line is fail-closed', () => {
   });
 
   const command = () => `touch '${marker}'; printf '%s|' "$PROBE"; cat`;
+
+  // The documented exception: both markers were read, so the content is whole and this is not truncation.
+  it('a count one byte too large with no caller bytes after a complete preamble runs the command', async () => {
+    const r = await runBoot({ command: command(), countDelta: 1 });
+    expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 0, out: 'caf\u00e9|', ran: true });
+    await rm(marker);
+  });
 
   it('positive control: the exact count runs the command, and caller stdin starts right after the preamble', async () => {
     const r = await runBoot({ command: command(), callerStdin: '\n\ncaller\n' });
@@ -368,5 +405,106 @@ describe('stdin preamble boot line is fail-closed', () => {
     expect(r.code).toBe(70);
     expect(r.out).toBe('');
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+/**
+ * A script that is itself the stdin of `sh -s`, with its guard (`|| exit`)
+ * inside that stdin. Kept here as a fixture, not production code, to show why
+ * such a guard cannot fail closed: it is only evaluated if it is read.
+ */
+function stdinScriptShape(command: string): string {
+  return (
+    `ac_script=$(cat <<'AC_FIXTURE'\n${command}\nAC_FIXTURE_END\nAC_FIXTURE\n) || exit\n` +
+    `exec sh -c "\${ac_script%?AC_FIXTURE_END}" </dev/null\n`
+  );
+}
+
+/** Runs the fixture shape as `sh -s` behind the emulated login shell. */
+function runStdinScript(command: string, drain: Drain): Promise<{ code: number; out: string }> {
+  return evalInChild(
+    [
+      `process.env.EMULATED_HOME = process.argv[2];`,
+      `process.env.EMULATED_DRAIN = process.argv[3];`,
+      EMULATED_LOGIN_SHELL,
+      `const proc = emulatedSpawn(['-i', 'sh', '-s'], { stdin: Buffer.from(process.argv[1]), stdout: 'pipe', stderr: 'pipe' });`,
+      `const out = await new Response(proc.stdout).text();`,
+    ].join('\n'),
+    `{ code: await proc.exited, out }`,
+    [stdinScriptShape(command), emulatedHome, drain],
+    emulatedHome,
+  );
+}
+
+describe('a login profile that reads stdin before the argv shell starts', () => {
+  let root: string;
+  let marker: string;
+
+  beforeAll(async () => {
+    await assertRealFs('privilege-elevation-cwd-real-shell');
+    root = await mkdtemp(join(tmpdir(), 'drained-stdin-'));
+    emulatedHome = join(root, 'home');
+    await mkdir(emulatedHome);
+    marker = join(root, 'ran');
+  });
+
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(marker, { force: true });
+  });
+
+  const command = () => `touch '${marker}'; echo ran`;
+
+  describe('a guard placed inside stdin content (fixture): the hole', () => {
+    it('positive control: undrained, the command runs', async () => {
+      expect(await runStdinScript(command(), 'none')).toEqual({ code: 0, out: 'ran\n' });
+    });
+
+    it('stdin fully drained: exit 0 with nothing run', async () => {
+      expect(await runStdinScript(command(), 'all')).toEqual({ code: 0, out: '' });
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it('first line drained: the command line runs directly in the outer shell', async () => {
+      const r = await runStdinScript(command(), 'first-line');
+      expect(r.out).toBe('ran\n');
+      expect(existsSync(marker)).toBe(true);
+    });
+  });
+
+  describe('buildStdinPreambleDelivery, with no caller bytes after the preamble', () => {
+    it('positive control: undrained, the command runs', async () => {
+      const r = await runBoot({ command: command() });
+      expect(r.code).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+    });
+
+    it.each(['all', 'first-line', 'to-command'] as const)('drain %s: exit 70 and nothing runs', async (drain) => {
+      const r = await runBoot({ command: command(), drain });
+      expect({ code: r.code, out: r.out, ran: existsSync(marker) }).toEqual({ code: 70, out: '', ran: false });
+    });
+  });
+
+  describe('through runAsUser', () => {
+    for (const [form, stdin] of [['no stdin option', undefined], ['empty caller stdin', '']] as const) {
+      describe(form, () => {
+        const run = (drain: Drain) =>
+          runElevated({ command: command(), cwd: root, env: { PROBE: 'set' }, stdin, drain });
+
+        it('positive control: undrained, the command runs', async () => {
+          const r = await run('none');
+          expect(r.exitCode).toBe(0);
+          expect(existsSync(marker)).toBe(true);
+        });
+
+        it.each(['all', 'first-line', 'to-command'] as const)('drain %s: exit 70 and nothing runs', async (drain) => {
+          const r = await run(drain);
+          expect({ code: r.exitCode, out: r.stdout, ran: existsSync(marker) }).toEqual({ code: 70, out: '', ran: false });
+        });
+      });
+    }
   });
 });
