@@ -1,0 +1,12 @@
+{
+  "name": "agent-console-marketplace",
+  "owner": { "name": "agent-console" },
+  "description": "Skills for agents running on AgentConsole.",
+  "plugins": [
+    {
+      "name": "agent-console-skills",
+      "source": "./plugins/agent-console-skills",
+      "description": "Usage skills for agents running on AgentConsole."
+    }
+  ]
+}
