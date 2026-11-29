@@ -1669,6 +1669,13 @@ describe('SessionManager', () => {
       void _typeGuard;
     });
 
+    it('getEmbeddedAgentSandboxResolution returns null for a never-activated worker (facade delegation)', async () => {
+      const manager = await createManagerWithEmbedded(new Map([['stub-def', STUB_DEF]]));
+      const { workerId } = await createEmbeddedWorker(manager);
+
+      expect(manager.getEmbeddedAgentSandboxResolution(workerId)).toBeNull();
+    });
+
     it('activateEmbeddedAgentWorker rejects when the definition was deleted after creation', async () => {
       const defs = new Map([['stub-def', STUB_DEF]]);
       const manager = await createManagerWithEmbedded(defs);

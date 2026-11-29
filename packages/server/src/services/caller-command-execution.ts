@@ -29,7 +29,7 @@
  * is NOT replicated by `runAsUser`'s own non-elevated branch, so collapsing
  * the two branches would leak server env vars into hook commands.
  */
-import type { HookCommandResult } from '@agent-console/shared';
+import type { EmbeddedAgentSandboxResolution, HookCommandResult } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
@@ -66,6 +66,16 @@ export interface CallerCommandContext {
    * orchestrator status can change in between).
    */
   isDesignatedOrchestrator: boolean;
+  /**
+   * Resolved once at worker activation, cached on the worker's runtime
+   * state. `null` for every hook-command call site
+   * (`setupCommand`/`cleanupCommand`/`pauseCommand`/`resumeCommand`) and
+   * for any call with no live embedded worker in its call stack --
+   * hook-command sandboxing stays deferred to a later change, unchanged by
+   * this one. Not yet acted on anywhere (a later change acts on it; see
+   * `docs/design/asrt-task0-probe-findings.md`).
+   */
+  sandboxConfig: EmbeddedAgentSandboxResolution | null;
 }
 
 /**
@@ -79,7 +89,12 @@ export interface CallerCommandContext {
  * logged only in this PR).
  */
 export function unattributedHookCallerContext(): CallerCommandContext {
-  return { callerKind: 'terminal-agent', originSessionId: null, isDesignatedOrchestrator: false };
+  return {
+    callerKind: 'terminal-agent',
+    originSessionId: null,
+    isDesignatedOrchestrator: false,
+    sandboxConfig: null,
+  };
 }
 
 /**
@@ -96,7 +111,12 @@ export function hookCallerContextFromOriginSession(
   originSessionId: CallerCommandOriginSessionId,
 ): CallerCommandContext {
   if (originSessionId === null) return unattributedHookCallerContext();
-  return { callerKind: 'terminal-agent', originSessionId, isDesignatedOrchestrator: false };
+  return {
+    callerKind: 'terminal-agent',
+    originSessionId,
+    isDesignatedOrchestrator: false,
+    sandboxConfig: null,
+  };
 }
 
 /**

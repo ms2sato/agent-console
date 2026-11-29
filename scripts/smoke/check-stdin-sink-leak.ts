@@ -120,6 +120,7 @@ const SMOKE_CONTEXT: CallerCommandContext = {
   callerKind: 'tokenless',
   originSessionId: null,
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 if (process.platform !== 'linux') {

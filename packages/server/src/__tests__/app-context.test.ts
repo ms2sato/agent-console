@@ -52,6 +52,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
   originSessionId: 'test-session',
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 // These tests observe the process callbacks, so they opt out of the inline result window.

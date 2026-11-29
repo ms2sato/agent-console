@@ -59,6 +59,7 @@ import {
 } from '../provider-key-store.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { rootLogger } from '../../lib/logger.js';
+import { resolveEmbeddedAgentSandboxConfig } from '../embedded-agent-sandbox-config.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import type { WindowObservation } from '../embedded-agent-window-observations.js';
 
@@ -394,6 +395,8 @@ function setup(opts?: {
   resolveDisableClaudeAiConnectorsFn?: ReturnType<typeof mock>;
   /** Interrupted-turn parent notification: the result `deliverWorkerNotification` resolves to. Defaults to `{ ok: true }`. */
   deliverWorkerNotificationResult?: { ok: true } | { ok: false; error: string };
+  /** #2347 Layer 2 PR B: test seam override for the sandbox-policy resolver. Defaults to a fake that always resolves `{enabled:false,...}` without touching any real fs/elevation. */
+  resolveSandboxConfigFnOverride?: EmbeddedAgentWorkerServiceDeps['resolveSandboxConfigFn'];
 }): Harness {
   const definition = 'definition' in (opts ?? {}) ? opts!.definition : buildDefinition();
   const createdBy = opts && 'createdBy' in opts ? opts.createdBy : 'user-1';
@@ -514,6 +517,18 @@ function setup(opts?: {
     resolveDisableClaudeAiConnectors:
       (opts?.resolveDisableClaudeAiConnectorsFn as never) ??
       (async () => opts?.disableClaudeAiConnectors ?? false),
+    // #2347 Layer 2 PR B: a harness-local deterministic default (never the
+    // real `resolveEmbeddedAgentSandboxConfig`, which touches real fs /
+    // elevation) so every pre-existing test in this file -- none of which
+    // knows about the sandbox-config resolver -- stays hermetic.
+    resolveSandboxConfigFn:
+      opts?.resolveSandboxConfigFnOverride ??
+      (async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      })),
     mcpTokenRegistry: { mint: mint as never, revokeByWorker: revokeByWorker as never },
     mcpServerPermissionRepository: { listByScope: listByScope as never },
     workerOutputFileManager: opts?.realWorkerOutputFileManager ?? {
@@ -1617,6 +1632,189 @@ describe('EmbeddedAgentWorkerService.restartIfActive', () => {
     multi.incarnations[0].simulateExit(0);
 
     expect(await restartPromise).toBe('restarted');
+  });
+});
+
+describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 2 PR B)', () => {
+  it("activate() wraps a throwing resolveSandboxConfigFn: activation still succeeds and the cached resolution is 'unresolved'", async () => {
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('managed settings file: permission denied');
+      },
+    });
+
+    // Must not reject -- the resolver's own failure is caught at the call
+    // site and must never fail activation.
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(h.fake.captured.length).toBe(1);
+
+    const resolution = h.service.getEmbeddedAgentSandboxResolution(h.workerId);
+    expect(resolution).toEqual({
+      status: 'unresolved',
+      reason: 'managed settings file: permission denied',
+    });
+  });
+
+  it('activate() caches a successful resolution as status "resolved" with the returned config', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
+
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toEqual({
+      status: 'resolved',
+      config: resolvedConfig,
+    });
+  });
+
+  it('a worker with no live incarnation (never activated) resolves to null, not an error', () => {
+    const h = setup();
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toBeNull();
+  });
+
+  it('same-incarnation: a later settings change is NOT picked up without a fresh activation; a fresh activation DOES pick it up', async () => {
+    let currentConfig = {
+      enabled: false,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    let resolveCalls = 0;
+    const multi = makeFakeMultiActivationSpawn();
+    const h = setup({
+      spawnAsUserFnOverride: multi.fn,
+      resolveSandboxConfigFnOverride: async () => {
+        resolveCalls += 1;
+        return currentConfig;
+      },
+    });
+
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(resolveCalls).toBe(1);
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toEqual({
+      status: 'resolved',
+      config: currentConfig,
+    });
+
+    // Mutate what the "settings file" would now report, and call activate()
+    // again on the SAME, still-live incarnation. Per the worker's documented
+    // idempotent-no-op contract (see the "is an idempotent no-op when
+    // already activated" test above), this must be a complete no-op: the
+    // resolver is not called again, and the cached resolution is unchanged.
+    currentConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(resolveCalls).toBe(1);
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)?.status).toBe('resolved');
+    expect(
+      (h.service.getEmbeddedAgentSandboxResolution(h.workerId) as { status: 'resolved'; config: typeof currentConfig })
+        .config.enabled,
+    ).toBe(false);
+
+    // Deactivate (ending the incarnation) and activate afresh: THIS is the
+    // moment the now-changed config must be read.
+    const dp = h.service.deactivate(h.sessionId, h.workerId);
+    multi.incarnations[0].simulateExit(0);
+    await dp;
+
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(resolveCalls).toBe(2);
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toEqual({
+      status: 'resolved',
+      config: currentConfig,
+    });
+  });
+
+  it('integration: activate() drives the REAL resolveEmbeddedAgentSandboxConfig end-to-end; the cached resolution reflects a planted settings file', async () => {
+    // Real temp dir, real fs (this file's own convention -- see TEST_BASE_DIR
+    // above), never memfs: only `lookupOsUserFn` is faked (home-directory
+    // resolution), and `managedSettingsPath`/`managedSettingsDropInDir` are
+    // pointed at nonexistent paths under the same temp dir so the test is
+    // hermetic regardless of this host's real managed-settings content.
+    const homeDir = join(tmpdir(), `sandbox-config-it-${randomUUID()}`);
+    await mkdir(join(homeDir, '.claude'), { recursive: true });
+    const plantedSettingsPath = join(homeDir, '.claude', 'settings.json');
+    await writeFile(plantedSettingsPath, JSON.stringify({ sandbox: { enabled: true } }));
+    try {
+      const h = setup({
+        resolveSandboxConfigFnOverride: (opts) =>
+          resolveEmbeddedAgentSandboxConfig({
+            ...opts,
+            managedSettingsPath: join(homeDir, 'no-such-managed.json'),
+            managedSettingsDropInDir: join(homeDir, 'no-such-managed.d'),
+            lookupOsUserFn: async () => ({ uid: 1000, homeDir }),
+            // The default session's `locationPath` ('/test/worktree', see
+            // `buildInternalWorktreeSession`) does not exist on real disk.
+            // `resolveWorkingTreeRoot` no longer swallows that into `null`
+            // (it only catches the confirmed "not a git repository" case
+            // and re-throws everything else, including a spawn failure on
+            // a nonexistent cwd) -- this test's own focus is the settings-
+            // merge machinery, not git-root resolution, so the real
+            // `resolveWorkingTreeRoot` is bypassed here the same way the
+            // dedicated unit tests do.
+            resolveWorkingTreeRootFn: async () => null,
+          }),
+      });
+
+      await h.service.activate(h.sessionId, h.workerId);
+
+      const resolution = h.service.getEmbeddedAgentSandboxResolution(h.workerId);
+      expect(resolution?.status).toBe('resolved');
+      if (resolution?.status === 'resolved') {
+        expect(resolution.config.enabled).toBe(true);
+        expect(resolution.config.filesystem.denyWrite).toContain(plantedSettingsPath);
+      }
+    } finally {
+      await rm(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null during the async window between handleExit nulling worker.subprocess and the runtime map entry being deleted', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toEqual({
+      status: 'resolved',
+      config: resolvedConfig,
+    });
+
+    // handleExit nulls worker.subprocess, THEN awaits persistSession, THEN
+    // deletes the runtime map entry -- hold that middle await open so the
+    // test can observe the half-torn-down window where the map entry still
+    // exists but the incarnation is no longer live.
+    let releasePersist!: () => void;
+    const persistGate = new Promise<void>((resolve) => {
+      releasePersist = resolve;
+    });
+    h.deps.persistSession = (async () => {
+      await persistGate;
+    }) as never;
+
+    const dp = h.service.deactivate(h.sessionId, h.workerId);
+    h.fake.simulateExit(0);
+
+    await waitFor(() => h.worker.subprocess === null);
+    // Still inside persistSession's await -- the runtime map entry has not
+    // been deleted yet. The getter must not return the stale cached value.
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toBeNull();
+
+    releasePersist();
+    await dp;
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toBeNull();
   });
 });
 

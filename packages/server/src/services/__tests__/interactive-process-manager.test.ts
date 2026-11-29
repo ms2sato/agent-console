@@ -25,6 +25,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
   originSessionId: 'session-1',
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 // The suite below pins the routing contract (output and exit arrive through the

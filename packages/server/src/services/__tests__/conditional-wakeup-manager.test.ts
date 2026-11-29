@@ -1190,6 +1190,20 @@ describe('ConditionalWakeupManager', () => {
   describe('caller-context resolution (Issue #2333)', () => {
     let elevatedManager: ConditionalWakeupManager | undefined;
 
+    /**
+     * `resolveCallerContext` is private, in-memory only, with no other
+     * public surface -- same reach pattern as
+     * `embedded-agent-worker-service.test.ts`'s `getRuntimesForTest`
+     * (TS `private`, not `#private`, so bracket access is typed).
+     */
+    function resolveContextForTest(
+      manager: ConditionalWakeupManager,
+      sessionId: string,
+      workerId: string,
+    ): import('../caller-command-execution.js').CallerCommandContext {
+      return manager['resolveCallerContext'](sessionId, workerId);
+    }
+
     beforeEach(() => {
       jest.useFakeTimers();
     });
@@ -1236,6 +1250,9 @@ describe('ConditionalWakeupManager', () => {
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+      // The periodic recheck never resolves a sandbox config of its own --
+      // only run_process's MCP handler threads a resolved one.
+      expect(resolveContextForTest(elevatedManager, 'session-1', 'worker-1').sandboxConfig).toBeNull();
     });
 
     it('still spawns and completes when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
@@ -1266,6 +1283,12 @@ describe('ConditionalWakeupManager', () => {
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+      const context = resolveContextForTest(elevatedManager, 'session-1', 'worker-1');
+      expect(context.callerKind).toBe('embedded-agent');
+      expect(context.isDesignatedOrchestrator).toBe(true);
+      // The periodic recheck never resolves a sandbox config of its own --
+      // only run_process's MCP handler threads a resolved one.
+      expect(context.sandboxConfig).toBeNull();
     });
 
     it('still spawns and completes when sessionManager/repositoryManager are provided but resolve to nothing (unknown session)', async () => {
@@ -1290,6 +1313,9 @@ describe('ConditionalWakeupManager', () => {
 
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(
+        resolveContextForTest(elevatedManager, 'unknown-session', 'unknown-worker').sandboxConfig,
+      ).toBeNull();
     });
   });
 });

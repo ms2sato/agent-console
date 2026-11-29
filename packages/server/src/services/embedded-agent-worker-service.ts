@@ -43,6 +43,7 @@ import {
   type AgentActivityState,
   type ExitReason,
   type SdkResumeFailureReason,
+  type EmbeddedAgentSandboxResolution,
 } from '@agent-console/shared';
 import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-agent/src/system-prompt.js';
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
@@ -61,6 +62,7 @@ import { IdleEvictionTimers } from './embedded-agent-idle-eviction.js';
 import { resolveEffectiveContextWindow } from './embedded-agent-context-window.js';
 import { resolveEffectiveModelParams } from './embedded-agent-model-params.js';
 import { loadProviderKey, ProviderKeyStoreError, PROVIDER_KEY_STORE_UI_MESSAGES } from './provider-key-store.js';
+import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
 import {
   buildPtyNotificationText,
   buildReplyInstructions,
@@ -458,6 +460,13 @@ export interface EmbeddedAgentWorkerServiceDeps {
    */
   resolveDisableClaudeAiConnectors: (userId: string) => Promise<boolean>;
   /**
+   * Test seam for the sandbox-policy resolver. Defaults
+   * to the real `resolveEmbeddedAgentSandboxConfig`. Its own thrown error
+   * is caught at the call site in `runActivation` and cached as
+   * `{status: 'unresolved', reason}` -- never allowed to fail activation.
+   */
+  resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /**
    * Interrupted-turn parent notification (notifying a delegating parent session that a child worker's turn was interrupted):
    * delivers a structured PTY-notification-shaped params object to ANY
    * worker kind via SessionManager's single delivery seam
@@ -772,6 +781,17 @@ interface Runtime {
    * rollback, mirroring `worker.mcpServers`'s own reset there.
    */
   projectDiscovery: Map<string, { hash: string; decision: 'allowed' | 'pending' | 'rejected-reserved' | 'invalid' }> | null;
+  /**
+   * This incarnation's resolved Embedded Agent sandbox policy, read once
+   * at activation (see `resolveSandboxConfigFn`'s call site in
+   * `runActivation`) and cached for the incarnation's lifetime -- a
+   * settings file edited mid-incarnation takes effect only on the WORKER'S
+   * NEXT activation, never retroactively. `'unresolved'` (not null) when
+   * the resolver throws; the resolver's own failure never fails activation
+   * itself. Not yet acted on anywhere -- see
+   * `CallerCommandContext.sandboxConfig`'s doc comment.
+   */
+  sandboxConfig: EmbeddedAgentSandboxResolution;
 }
 
 // `RestoreInfo` moved to worker-types.ts (#1449 CI fix): defining it here and
@@ -868,6 +888,7 @@ export class EmbeddedAgentWorkerService {
   private readonly spawnAsUserFn: SpawnAsUserFn;
   private readonly ensureMemoryDirFn: EnsureMemoryDirFn;
   private readonly loadProviderKeyFn: typeof loadProviderKey;
+  private readonly resolveSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig;
   private readonly entryPath: string;
   private readonly bunPath: string;
   private readonly shutdownGraceMs: number;
@@ -875,6 +896,7 @@ export class EmbeddedAgentWorkerService {
 
   constructor(private readonly deps: EmbeddedAgentWorkerServiceDeps) {
     this.spawnAsUserFn = deps.spawnAsUserFn ?? spawnAsUser;
+    this.resolveSandboxConfigFn = deps.resolveSandboxConfigFn ?? resolveEmbeddedAgentSandboxConfig;
     this.ensureMemoryDirFn = deps.ensureMemoryDirFn ?? prepareMemoryDir;
     this.loadProviderKeyFn = deps.loadProviderKeyFn ?? loadProviderKey;
     this.entryPath = resolveConstructorEntryPath(deps.entryPath, serverConfig.EMBEDDED_AGENT_ENTRY_PATH);
@@ -961,6 +983,28 @@ export class EmbeddedAgentWorkerService {
     const runtime = this.runtimes.get(workerId);
     if (!runtime || runtime.restoreInfo === null) return null;
     return { epoch: runtime.ctx.worker.epoch, ...runtime.restoreInfo };
+  }
+
+  /**
+   * This worker's CURRENT live incarnation's resolved
+   * sandbox policy, or `null` when there is no live incarnation (never
+   * activated, or deactivated/exited) -- a legitimate "nothing to report"
+   * case, not an error. Consumed by `CallerCommandContext.sandboxConfig`'s
+   * `run_process` call site via `SessionManager.getEmbeddedAgentSandboxResolution`.
+   */
+  getEmbeddedAgentSandboxResolution(workerId: string): EmbeddedAgentSandboxResolution | null {
+    const runtime = this.runtimes.get(workerId);
+    // `runtime.ctx.worker.subprocess === null` also covers the async window
+    // between `handleExit` nulling `worker.subprocess` and the runtime map
+    // entry actually being deleted (it awaits `persistSession` in
+    // between) -- without this check, that window would return a stale/
+    // dead incarnation's cached policy instead of null, violating this
+    // field's own "null when there is no live incarnation" contract. Same
+    // liveness idiom already used elsewhere in this file (e.g. the
+    // `worker.subprocess === null` checks in `sendUserMessage` /
+    // `sendSystemNotification` / `cancelEmbeddedAgentTurn`).
+    if (!runtime || runtime.ctx.worker.subprocess === null) return null;
+    return runtime.sandboxConfig;
   }
 
   /**
@@ -1331,6 +1375,23 @@ export class EmbeddedAgentWorkerService {
       // <PORT>` in production, no `/mcp`) -- the terminal shape;
       // `init.mcp.baseUrl` keeps the full `/mcp` URL.
       const username = await this.deps.resolveSpawnUsername(session.createdBy);
+
+      // Resolve the Embedded Agent sandbox policy once per activation, from
+      // Claude Code's own `settings.json` hierarchy. Infrastructure only --
+      // nothing reads this resolution to change behavior (see
+      // `CallerCommandContext.sandboxConfig`'s doc comment). The resolver's
+      // own failure must never fail activation: cache 'unresolved' and log
+      // the reason instead.
+      let sandboxConfig: EmbeddedAgentSandboxResolution;
+      try {
+        const config = await this.resolveSandboxConfigFn({ username, projectPath: session.locationPath });
+        sandboxConfig = { status: 'resolved', config };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Unknown error';
+        logger.warn({ sessionId, workerId, err: error }, 'Failed to resolve embedded agent sandbox config');
+        sandboxConfig = { status: 'unresolved', reason };
+      }
+
       const agentConsoleEnv = buildAgentConsoleEnv({
         baseUrl: new URL(this.deps.getMcpBaseUrl()).origin,
         sessionId,
@@ -1529,6 +1590,7 @@ export class EmbeddedAgentWorkerService {
         pendingNotifications: [],
         stderrTail: '',
         projectDiscovery: null,
+        sandboxConfig,
       };
       this.runtimes.set(workerId, runtime);
 

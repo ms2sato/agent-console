@@ -14,6 +14,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
   originSessionId: 'session-1',
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 /**
@@ -95,7 +96,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
       });
       freshSpawnCallerCommand(
         { username: null, command: 'echo hi' },
-        { callerKind: 'embedded-agent', originSessionId: 'sess-42', isDesignatedOrchestrator: true },
+        { callerKind: 'embedded-agent', originSessionId: 'sess-42', isDesignatedOrchestrator: true, sandboxConfig: null },
         () => fakeResult,
       );
 
@@ -106,6 +107,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
         callerKind: 'embedded-agent',
         originSessionId: 'sess-42',
         isDesignatedOrchestrator: true,
+        sandboxConfig: null,
         command: 'echo hi',
       });
     } finally {
@@ -120,6 +122,7 @@ describe('unattributedHookCallerContext / hookCallerContextFromOriginSession (Is
       callerKind: 'terminal-agent',
       originSessionId: null,
       isDesignatedOrchestrator: false,
+      sandboxConfig: null,
     });
   });
 
@@ -132,6 +135,7 @@ describe('unattributedHookCallerContext / hookCallerContextFromOriginSession (Is
       callerKind: 'terminal-agent',
       originSessionId: 'parent-session-1',
       isDesignatedOrchestrator: false,
+      sandboxConfig: null,
     });
   });
 });
@@ -440,7 +444,12 @@ describe('runCallerHookCommand (Issue #2333)', () => {
             worktreePath: '/test/worktree',
             env: HOOK_ENV,
             requestUsername: 'alice-multiuser-test',
-            context: { callerKind: 'embedded-agent', originSessionId: 'sess-7', isDesignatedOrchestrator: false },
+            context: {
+              callerKind: 'embedded-agent',
+              originSessionId: 'sess-7',
+              isDesignatedOrchestrator: false,
+              sandboxConfig: null,
+            },
             runAsUserImpl,
           });
         });

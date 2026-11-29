@@ -6483,6 +6483,7 @@ describe('MCP Server Tools', () => {
           callerKind: 'tokenless',
           originSessionId: sessionId,
           isDesignatedOrchestrator: false,
+          sandboxConfig: null,
         });
         runProcessSpy.mockRestore();
       });

@@ -57,6 +57,7 @@
 #   - check-multiuser-pty-env.ts
 #   - check-kill-as-user.ts
 #   - check-file-viewer-elevated-read.ts
+#   - check-embedded-agent-sandbox-config-resolution.ts
 #   - check-login-shell-sentinel.ts
 #   - check-orphan-sweep.ts
 #   - check-delegated-ssh-auth-sock.ts
@@ -2000,6 +2001,10 @@ if [ "$SMOKES" -eq 1 ]; then
   run_smoke "check-multiuser-pty-env" "check-multiuser-pty-env.ts" alice
   run_smoke "check-kill-as-user" "check-kill-as-user.ts" --require-reaped alice
   run_smoke "check-file-viewer-elevated-read" "check-file-viewer-elevated-read.ts" alice
+  # Embedded Agent sandbox policy resolution: builds its own disposable
+  # managed/project/project-local/user settings fixture, reads the elevated
+  # layers through the real login shell, and merges all five files' markers.
+  run_smoke "check-embedded-agent-sandbox-config-resolution" "check-embedded-agent-sandbox-config-resolution.ts" alice
   run_smoke "check-login-shell-sentinel" "check-login-shell-sentinel.ts" --elevated alice
   run_smoke "check-orphan-sweep" "check-orphan-sweep.ts" alice
   run_smoke "check-delegated-ssh-auth-sock" "check-delegated-ssh-auth-sock.ts" alice

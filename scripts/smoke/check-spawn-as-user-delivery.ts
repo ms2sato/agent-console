@@ -42,6 +42,7 @@ const CONTEXT: CallerCommandContext = {
   callerKind: 'tokenless',
   originSessionId: null,
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 const TIMEOUT_MS = 20_000;

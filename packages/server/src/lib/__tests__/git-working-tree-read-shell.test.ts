@@ -11,11 +11,13 @@
  * many sibling test files.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
+import { createScratchGitRepo } from '../../__tests__/utils/scratch-git.js';
+import { resolveWorkingTreeRoot, GitError } from '../git.js';
 
 const GIT_TS = join(dirname(fileURLToPath(import.meta.url)), '..', 'git.ts');
 
@@ -186,5 +188,88 @@ describe('buildWorkingTreeReadCommand in a real shell', () => {
       expect(empty.out.trim()).toBe('0');
       expect(empty.out.slice(empty.out.indexOf('\n') + 1)).toBe('');
     });
+  });
+});
+
+/**
+ * `resolveWorkingTreeRoot` (`git rev-parse --show-toplevel`) needs a
+ * directory a real `git` subprocess can see, exactly like this file's
+ * `readWorkingTreeFile` shell tests above -- hence the same real-fs
+ * placement. Imported directly (no `inChild` indirection): none of this
+ * invocation's fixed file list (`package.json`'s second `bun test`
+ * invocation) imports `mock-git-helper.ts`, so `lib/git.js` is never
+ * replaced process-globally here, unlike the FIRST invocation this header's
+ * own warning is about.
+ *
+ * This test was first written as a `git.test.ts` addition (the first
+ * invocation's `gitSafe`-mocked-spawn home) and moved here after measuring
+ * the actual failure: `createScratchGitRepo`'s own `mkdir`/`mkdtemp`
+ * fixture directories landed in `mock-fs-helper.ts`'s memfs volume (installed
+ * by an unrelated sibling file sharing that process), while the real `git`
+ * subprocess it then spawned could only see the real disk -- producing a
+ * misleading `ENOENT: ... posix_spawn 'git'` (Bun attributes a nonexistent
+ * `cwd` to the program name, not the directory) rather than a cwd-not-found
+ * error naming the real cause.
+ */
+describe('resolveWorkingTreeRoot against a real git repository', () => {
+  it('returns the real git rev-parse --show-toplevel result for a path inside a git working tree', async () => {
+    await assertRealFs('resolveWorkingTreeRoot (toplevel)');
+    const parentDir = await mkdtemp(join(tmpdir(), 'resolve-working-tree-root-'));
+    try {
+      const repo = await createScratchGitRepo({ parentDir });
+      try {
+        const subDir = join(repo.dir, 'sub');
+        await mkdir(subDir);
+
+        const result = await resolveWorkingTreeRoot(subDir);
+
+        expect(result).not.toBeNull();
+        // Compare realpath'd forms: some platforms resolve a tmpdir through
+        // a symlink (e.g. macOS's /tmp -> /private/tmp), which would
+        // otherwise make a literal string comparison fail even though the
+        // directory is the same one git reported.
+        expect(await realpath(result!)).toBe(await realpath(repo.dir));
+      } finally {
+        await repo.cleanup();
+      }
+    } finally {
+      await rm(parentDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null for a path that is not inside any git working tree', async () => {
+    await assertRealFs('resolveWorkingTreeRoot (none)');
+    const parentDir = await mkdtemp(join(tmpdir(), 'resolve-working-tree-root-none-'));
+    try {
+      const result = await resolveWorkingTreeRoot(parentDir);
+      expect(result).toBeNull();
+    } finally {
+      await rm(parentDir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates (does not swallow into null) a git failure that is NOT the confirmed "not a git repository" case', async () => {
+    await assertRealFs('resolveWorkingTreeRoot (non-repo failure)');
+    // A bare repository is a directory git genuinely recognizes, but
+    // `rev-parse --show-toplevel` run against one fails with a DIFFERENT
+    // fatal message ("must be run in a work tree") than the "not a git
+    // repository" case this function's catch branch is scoped to -- proof
+    // that only the confirmed case is swallowed, everything else re-throws.
+    const bareDir = await mkdtemp(join(tmpdir(), 'resolve-working-tree-root-bare-'));
+    try {
+      const init = await runShell(['git', 'init', '--bare', '-q', '.'], bareDir);
+      if (init.code !== 0) throw new Error(`fixture setup failed: git init --bare: ${init.err}`);
+
+      let caught: unknown;
+      try {
+        await resolveWorkingTreeRoot(bareDir);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(GitError);
+      expect((caught as InstanceType<typeof GitError>).stderr).toContain('must be run in a work tree');
+    } finally {
+      await rm(bareDir, { recursive: true, force: true });
+    }
   });
 });
