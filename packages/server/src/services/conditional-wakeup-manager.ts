@@ -130,7 +130,14 @@ export class ConditionalWakeupManager {
       // No session/repository manager injected (e.g. a test construction
       // that omits them) -- conservative placeholder, not re-resolved.
       // Logged only; see caller-command-execution.ts.
-      return { callerKind: 'terminal-agent', originSessionId: sessionId, isDesignatedOrchestrator: false };
+      return {
+        callerKind: 'terminal-agent',
+        originSessionId: sessionId,
+        isDesignatedOrchestrator: false,
+        // Not resolved for the periodic recheck -- only `run_process`'s
+        // own MCP handler threads a resolved sandbox config.
+        sandboxConfig: null,
+      };
     }
     const pseudoCaller = { sessionId, workerId, userId: '' };
     const callerKind: CallerKind = isEmbeddedAgentCaller(pseudoCaller, this.sessionManager)
@@ -141,7 +148,9 @@ export class ConditionalWakeupManager {
       this.sessionManager,
       this.repositoryManager,
     );
-    return { callerKind, originSessionId: sessionId, isDesignatedOrchestrator };
+    // Not resolved for the periodic recheck -- only `run_process`'s own MCP
+    // handler threads a resolved sandbox config.
+    return { callerKind, originSessionId: sessionId, isDesignatedOrchestrator, sandboxConfig: null };
   }
 
   createWakeup(params: {

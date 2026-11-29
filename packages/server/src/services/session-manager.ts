@@ -14,6 +14,7 @@ import type {
   ExitReason,
   EmbeddedAgentAttachment,
   HookCommandResult,
+  EmbeddedAgentSandboxResolution,
 } from '@agent-console/shared';
 import {
   isPtyBackedWorker,
@@ -1123,6 +1124,15 @@ export class SessionManager {
     // silently drift -- and this method's value is spread onto the wire.
   ): (RestoreInfo & { epoch: number }) | null {
     return this.embeddedAgentWorkerService.getRestoreInfo(workerId);
+  }
+
+  /**
+   * This worker's current live incarnation's resolved
+   * Embedded Agent sandbox policy, or `null` when there is no live
+   * incarnation. See `EmbeddedAgentWorkerService.getEmbeddedAgentSandboxResolution`.
+   */
+  getEmbeddedAgentSandboxResolution(workerId: string): EmbeddedAgentSandboxResolution | null {
+    return this.embeddedAgentWorkerService.getEmbeddedAgentSandboxResolution(workerId);
   }
 
   /**

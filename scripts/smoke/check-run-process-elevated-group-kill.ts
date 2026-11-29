@@ -57,6 +57,7 @@ const SMOKE_CONTEXT: CallerCommandContext = {
   callerKind: 'tokenless',
   originSessionId: null,
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 const KILL_AS_USER_TIMEOUT_MS = 10_000;

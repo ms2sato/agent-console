@@ -274,6 +274,28 @@ export async function gitRefExists(
   return result !== null;
 }
 
+/**
+ * The top-level directory of the working tree containing `cwd` (`git
+ * rev-parse --show-toplevel`), or `null` when `cwd` is not inside a git
+ * working tree at all.
+ *
+ * Distinct from {@link resolveGitDir}'s common dir: for a LINKED worktree,
+ * `--git-common-dir` resolves to the main repository's shared `.git`
+ * directory, while this resolves to that worktree's OWN top-level
+ * directory. Needed wherever a caller must read a file from the git
+ * repository root rather than the session's own working directory -- a
+ * distinction that only matters when the working directory is NOT already
+ * the top level (e.g. a quick session rooted below a repository).
+ *
+ * @param requestUser - See {@link git}.
+ */
+export async function resolveWorkingTreeRoot(
+  cwd: string,
+  requestUser?: string | null,
+): Promise<string | null> {
+  return gitSafe(['rev-parse', '--show-toplevel'], cwd, requestUser);
+}
+
 // ============================================================
 // High-level Git Operations
 // ============================================================

@@ -2654,6 +2654,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
           isDesignatedOrchestrator: callerIdentity
             ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
             : false,
+          // Threaded for logging only, not yet acted on anywhere. Read from
+          // the worker's cached runtime-state resolution (set once at
+          // activation); null for every worker kind other than
+          // embedded-agent, and null when no live incarnation has resolved
+          // it yet.
+          sandboxConfig:
+            worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null,
         };
 
         const process = await interactiveProcessManager.runProcess({

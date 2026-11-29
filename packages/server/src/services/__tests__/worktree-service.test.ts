@@ -21,6 +21,7 @@ const TEST_CALLER_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
   originSessionId: 'test-session',
   isDesignatedOrchestrator: false,
+  sandboxConfig: null,
 };
 
 /**
