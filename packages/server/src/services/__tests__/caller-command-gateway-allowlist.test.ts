@@ -120,3 +120,90 @@ describe('caller-command gateway allowlist (Issue #2333)', () => {
     }
   });
 });
+
+// worktree-service.ts is allowlisted above for its OTHER, legitimately direct
+// `this._runAsUser(` calls (git worktree add/remove, safe.directory
+// bootstrap, template materialization). That file-level allowlisting means
+// the sweep above cannot see a *new* direct shell-spawn call reintroduced
+// specifically inside `executeHookCommand` -- the hook-command method that
+// was migrated to route through the gateway's `runCallerHookCommand()`. The
+// whole file already matches the allowlist regardless of what this one
+// method does, so a regression inside it would pass the test above silently.
+//
+// This describe block pins that one method's own body, independent of the
+// rest of the file.
+describe('WorktreeService.executeHookCommand method body stays on the gateway', () => {
+  const WORKTREE_SERVICE_PATH = path.join(SRC_ROOT, 'services', 'worktree-service.ts');
+
+  /**
+   * Extract the exact substring of a class method's body (the `{ ... }`
+   * block), so assertions can examine only that method rather than the
+   * whole file. The method's parameter list may itself contain object-type
+   * literals with braces (e.g. `vars: { worktreeNum: number; ... }`), so the
+   * body's opening brace is located AFTER the parameter list's own matching
+   * close paren, not by naively finding the first `{` after the method name.
+   */
+  function extractMethodBody(content: string, methodNeedle: string): string {
+    const nameIdx = content.indexOf(methodNeedle);
+    if (nameIdx === -1) {
+      throw new Error(`Method not found: ${methodNeedle}`);
+    }
+    const paramsOpenIdx = content.indexOf('(', nameIdx);
+    if (paramsOpenIdx === -1) {
+      throw new Error(`No parameter list found for: ${methodNeedle}`);
+    }
+
+    // Depth-count parens to find the parameter list's matching close paren.
+    let parenDepth = 0;
+    let paramsCloseIdx = -1;
+    for (let i = paramsOpenIdx; i < content.length; i++) {
+      if (content[i] === '(') parenDepth++;
+      else if (content[i] === ')') {
+        parenDepth--;
+        if (parenDepth === 0) {
+          paramsCloseIdx = i;
+          break;
+        }
+      }
+    }
+    if (paramsCloseIdx === -1) {
+      throw new Error(`Unbalanced parameter list for: ${methodNeedle}`);
+    }
+
+    // The method body's opening brace is the first `{` after the parameter
+    // list's close paren (skipping over the return-type annotation).
+    const bodyOpenIdx = content.indexOf('{', paramsCloseIdx);
+    if (bodyOpenIdx === -1) {
+      throw new Error(`No method body found for: ${methodNeedle}`);
+    }
+
+    // Depth-count braces from the body's opening brace to its match.
+    let braceDepth = 0;
+    for (let i = bodyOpenIdx; i < content.length; i++) {
+      if (content[i] === '{') braceDepth++;
+      else if (content[i] === '}') {
+        braceDepth--;
+        if (braceDepth === 0) {
+          return content.slice(bodyOpenIdx, i + 1);
+        }
+      }
+    }
+    throw new Error(`Unbalanced method body for: ${methodNeedle}`);
+  }
+
+  it('WorktreeService.executeHookCommand itself never calls a shell-spawn primitive directly -- it must delegate to runCallerHookCommand', async () => {
+    const content = await Bun.file(WORKTREE_SERVICE_PATH).text();
+    const body = extractMethodBody(content, 'async executeHookCommand(');
+
+    for (const pattern of PATTERNS) {
+      expect(
+        body.includes(pattern),
+        `executeHookCommand's own body contains "${pattern}" -- it must call runCallerHookCommand() instead of ` +
+          'spawning a shell directly. The surrounding file-level allowlist above does not protect this one method, ' +
+          "because the file is already allowlisted for its OTHER direct shell-spawn calls.",
+      ).toBe(false);
+    }
+
+    expect(body.includes('runCallerHookCommand(')).toBe(true);
+  });
+});

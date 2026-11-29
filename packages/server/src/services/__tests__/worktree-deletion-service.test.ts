@@ -4,7 +4,11 @@ import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
-import { unattributedHookCallerContext, type CallerCommandContext } from '../caller-command-execution.js';
+import {
+  unattributedHookCallerContext,
+  hookCallerContextFromOriginSession,
+  type CallerCommandContext,
+} from '../caller-command-execution.js';
 
 // Use the real repositories directory path to avoid mocking config.js
 // (Bun's mock.module is global and pollutes other test files)
@@ -1057,6 +1061,68 @@ describe('deleteWorktree', () => {
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
         unattributedHookCallerContext(),
         'alice',
+      );
+    });
+  });
+
+  // --- callerSessionId threading (Issue #2335, CodeRabbit finding on PR #2335) ---
+  //
+  // `remove_worktree` runs with a live MCP caller; the REST delete route and
+  // the async WORKTREE_DELETE job do not. The cleanup hook's caller-command
+  // context must reflect that distinction instead of always logging
+  // unattributed.
+
+  describe('callerSessionId threading (Issue #2335)', () => {
+    it('threads callerSessionId into the cleanup hook context when present', async () => {
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+      });
+
+      const result = await deleteWorktree(
+        {
+          repoId: 'repo-1',
+          worktreePath: WORKTREE_PATH,
+          force: false,
+          requestUsername: null,
+          callerSessionId: 'some-caller-session',
+        },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+        'echo cleanup',
+        WORKTREE_PATH,
+        { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
+        hookCallerContextFromOriginSession('some-caller-session'),
+        null,
+      );
+    });
+
+    it('falls back to the unattributed context when callerSessionId is omitted (REST delete / async job)', async () => {
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+      });
+
+      const result = await deleteWorktree(
+        {
+          repoId: 'repo-1',
+          worktreePath: WORKTREE_PATH,
+          force: false,
+          requestUsername: null,
+        },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+        'echo cleanup',
+        WORKTREE_PATH,
+        { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
+        unattributedHookCallerContext(),
+        null,
       );
     });
   });

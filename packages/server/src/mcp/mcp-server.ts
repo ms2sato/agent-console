@@ -2097,8 +2097,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
           );
         }
 
+        const callerIdentity = getMcpCallerIdentity();
         const authError = checkCallerOwnsSession(
-          getMcpCallerIdentity(),
+          callerIdentity,
           { sessionId, createdBy: session.createdBy },
           mcpAuthMode,
           { toolName: 'remove_worktree' },
@@ -2138,6 +2139,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             worktreePath: session.locationPath,
             force: force ?? false,
             requestUsername,
+            callerSessionId: callerIdentity?.sessionId,
           },
           { worktreeService, sessionManager, repositoryManager, findOpenPullRequest, getCurrentBranch },
         );
