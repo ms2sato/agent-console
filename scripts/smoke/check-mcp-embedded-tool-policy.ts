@@ -434,27 +434,33 @@ async function main(): Promise<void> {
     // ===================================================================
     async function driveProcessLifecycle(label: string, authHeader: string | undefined, sessionId: string, workerId: string): Promise<void> {
       console.log(`\n==> tools/call end-to-end for ${label}`);
-      // outputMode: 'message' on BOTH B and the tokenless caller: `cat` never
-      // gets a stdin EOF, so without this it stays running past
-      // run_process's own inline-completion window, and both A and B are
-      // `embedded-agent` workers -- so the default 'pty' mode would then
-      // deliver `cat`'s echoed "hi" (from write_process_response below) as a
-      // QUEUED CONVERSATION TURN to whichever worker owns the process. In
-      // this credential-stripped smoke that turn would hit a real auth
-      // failure inside the `claude` subprocess, which can fatal-and-replace
-      // the incarnation, minting a fresh MCP bearer token and invalidating
-      // `authB` mid-run (a real but rare, timing-dependent flake). 'message'
-      // routes the script's I/O through an inter-session message file
-      // instead, so no turn is ever queued and no incarnation is ever at
-      // risk of replacement -- applied to A's call too, even though the
-      // tokenless path below never depends on a token staying valid, since a
-      // mid-run fatal on A's incarnation could still disrupt the process it
-      // owns.
+      // `cat` never gets a stdin EOF, so it stays running past run_process's
+      // own inline-completion window, and both A and B are `embedded-agent`
+      // workers. The naive fix of setting outputMode: 'message' does NOT
+      // help here: `process-output-router.ts`'s `deliverProcessContent`
+      // routes a notification through `deliverWithRetry` in BOTH 'pty' and
+      // 'message' mode (the only difference is whether the full content or
+      // a short file-path summary is in that notification's text) -- for an
+      // embedded-agent worker, that notification is still delivered as a
+      // queued conversation turn either way, which in this
+      // credential-stripped smoke would hit a real auth failure inside the
+      // `claude` subprocess and could fatal-and-replace the incarnation,
+      // minting a fresh MCP bearer token and invalidating `authB` mid-run.
+      // The actual fix: feed `cat > /dev/null` instead of plain `cat`, so
+      // the write_process_response write below produces ZERO stdout bytes
+      // (discarded by the shell before this process's own stdout stream
+      // ever sees them) while the process stays alive exactly like plain
+      // `cat` (still blocked on stdin, so kill_process below still has a
+      // live process to terminate). `deliverProcessContent`'s very first
+      // check is `if (content.length === 0) { return; }`, BEFORE the
+      // outputMode branch -- so with zero-byte content, no notification of
+      // any kind is ever routed, in any outputMode, and the turn-queuing
+      // risk is closed rather than just relabeled.
       const started = await callMcpTool(
         mcpBaseUrl,
         mcpSessionId,
         'run_process',
-        { command: 'cat', outputMode: 'message', ...(authHeader ? {} : { sessionId, workerId }) },
+        { command: 'cat > /dev/null', ...(authHeader ? {} : { sessionId, workerId }) },
         authHeader,
       );
       expect(!started.isError, `run_process (${label}) succeeds (not refused by policy)`, JSON.stringify(started.data));
