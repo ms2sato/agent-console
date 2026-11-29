@@ -220,6 +220,28 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       expect(result.enabled).toBe(false);
     });
 
+    it('a permission error whose echoed pathname happens to contain "No such file" is NOT misclassified as absent -- it throws', async () => {
+      // Regression for the loose `/No such file/.test(stderr)` anchor: a
+      // bare substring match would have matched this stderr (the pathname
+      // itself contains "No such file") and silently returned null instead
+      // of surfacing the real permission failure.
+      process.env.AUTH_MODE = 'multi-user';
+      setupMemfs({});
+      await expect(
+        resolveEmbeddedAgentSandboxConfig({
+          username: 'other-user',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          resolveWorkingTreeRootFn: notAGitRepo,
+          runAsUserImpl: async () =>
+            runAsUserResult({
+              exitCode: 1,
+              stderr: 'cat: /weird/No such file/settings.json: Permission denied',
+            }),
+        }),
+      ).rejects.toThrow();
+    });
+
     it('a successful elevated read is parsed into the merged config', async () => {
       process.env.AUTH_MODE = 'multi-user';
       setupMemfs({});

@@ -82,10 +82,14 @@ async function readFileDirectOrNull(absPath: string): Promise<string | null> {
  * branch is modeled on `buildWorkingTreeReadCommand`'s shape -- a single
  * fixed-line `cat --` command, no multi-line shell, no unescaped
  * `$`-interpolation (`.claude/rules/elevation-helpers.md`) -- and the
- * ENOENT-vs-other-failure signal is the same one `readWorkingTreeFile`
- * uses: a non-zero exit whose stderr matches `/No such file/` is "genuinely
- * absent"; any other non-zero exit, or a timeout, is "exists but
- * unreadable, or the elevation mechanism itself failed" and throws.
+ * ENOENT-vs-other-failure signal is the same kind `readWorkingTreeFile`
+ * uses, anchored to GNU cat's exact message shape (`cat: <path>: No such
+ * file or directory`) rather than a bare substring match, so a path whose
+ * own pathname happens to contain that phrase cannot misclassify a genuine
+ * permission failure as absent: a non-zero exit whose stderr ends with
+ * `: No such file or directory` is "genuinely absent"; any other non-zero
+ * exit, or a timeout, is "exists but unreadable, or the elevation
+ * mechanism itself failed" and throws.
  *
  * @throws on any failure other than the file genuinely not existing.
  */
@@ -104,7 +108,11 @@ async function readAbsoluteFileAsUser(
     throw new Error(`read ${absPath} timed out after ${SETTINGS_READ_TIMEOUT_MS}ms`);
   }
   if (result.exitCode !== 0) {
-    if (/No such file/.test(result.stderr)) return null;
+    // Anchored to the END of the line (GNU cat's exact shape: `cat: <path>:
+    // No such file or directory`), not a bare substring match -- a path
+    // whose own pathname happens to contain "No such file" would otherwise
+    // make a genuine permission error on that path misclassify as absent.
+    if (/: No such file or directory\s*$/.test(result.stderr)) return null;
     throw new Error(`read ${absPath} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
   }
   return result.stdout;

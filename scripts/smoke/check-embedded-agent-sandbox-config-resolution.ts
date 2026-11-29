@@ -27,8 +27,12 @@
  *      path of every file actually read (the self-widening mitigation).
  *   3. One assertion with NO override: resolves against the REAL host's
  *      `/etc/claude-code/managed-settings.json` (whatever it is) and an
- *      empty disposable project directory, confirming it does not throw
- *      and resolves `enabled: false` when no layer sets it.
+ *      empty disposable project directory, confirming only that the call
+ *      does not throw (NOT a specific `enabled` value -- that is a
+ *      property of this host's current state, not of the code). A second,
+ *      separate assertion against a fully controlled fixture (every layer
+ *      -- managed, project, project-local, user -- genuinely absent) then
+ *      proves the `enabled: false` boundary value from a known state.
  *
  * Degenerate mode (`<target-user>` is the current user): `runAsUser`
  * bypasses elevation, so the cross-user boundary is NOT crossed, but this
@@ -134,6 +138,16 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
     'managed .d/ drop-in file marker reaches filesystem.denyRead',
     config.filesystem.denyRead,
   );
+  // README.txt (same directory, same valid-JSON shape, a DIFFERENT marker)
+  // must be excluded: proves the `.json`-only filter actually kept out a
+  // file that WOULD have parsed and taken effect if admitted, rather than
+  // being saved by tolerant-parse-failure handling (which an invalid-JSON
+  // fixture could not distinguish from a working filter).
+  expect(
+    !config.filesystem.denyRead.includes('/readme-txt-marker'),
+    'a non-.json drop-in entry (README.txt) is excluded by the extension filter, even though it is valid JSON',
+    config.filesystem.denyRead,
+  );
   expect(
     config.bashRules.allow.includes('project-shared-marker:*'),
     'project-shared (.claude/settings.json) marker reaches bashRules.allow',
@@ -177,10 +191,35 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
     username: user,
     projectPath: emptyProjectPath,
   });
+  // This asserts ONLY that the call doesn't throw -- NOT a specific value.
+  // `enabled` is a property of whatever this host's real managed/user
+  // settings happen to declare today, not a property of the code; a host
+  // where either genuinely sets `sandbox.enabled: true` would make a
+  // hard-coded `=== false` assertion here fail for a perfectly valid
+  // configuration. The "nothing sets it -> false" boundary value is
+  // asserted separately below, from a fully controlled fixture.
   expect(
-    noOverrideConfig.enabled === false,
-    'no override: resolves enabled:false against the real host managed-settings.json (no layer sets sandbox.enabled)',
-    noOverrideConfig.enabled,
+    typeof noOverrideConfig.enabled === 'boolean',
+    'no override: resolving against the real host managed-settings.json does not throw',
+    noOverrideConfig,
+  );
+
+  console.log('==> enabled:false boundary value, from a fully controlled (every layer genuinely absent) fixture');
+  const allAbsentConfig = await resolveEmbeddedAgentSandboxConfig({
+    username: user,
+    // Every path below is deliberately never created by this script, so
+    // every one of the four layers is genuinely absent (not merely
+    // defaulted or skipped) -- the boundary value this asserts is a
+    // property of the code, not of this host's current state.
+    projectPath: emptyProjectPath,
+    managedSettingsPath: path.join(managedRoot, 'empty-managed.json'),
+    managedSettingsDropInDir: path.join(managedRoot, 'empty-managed.d'),
+    lookupOsUserFn: async () => ({ uid: 0, homeDir: path.join(root, `empty-home-${randomUUID()}`) }),
+  });
+  expect(
+    allAbsentConfig.enabled === false,
+    'fully controlled fixture: resolves enabled:false when every layer is genuinely absent',
+    allAbsentConfig.enabled,
   );
 }
 
@@ -217,8 +256,16 @@ async function main(): Promise<void> {
       path.join(managedRoot, 'managed-settings.d', '10-dropin.json'),
       JSON.stringify({ permissions: { deny: ['Read(/managed-dropin-marker)'] } }),
     );
-    // A non-.json entry must be ignored by the extension filter.
-    await writeFile(path.join(managedRoot, 'managed-settings.d', 'README.txt'), 'not json, ignored');
+    // A non-.json entry must be ignored by the EXTENSION filter specifically
+    // -- not merely by tolerant-parse-failure handling. Invalid JSON here
+    // would prove nothing: a parse failure is swallowed either way, so a
+    // filter regression would be silently indistinguishable from the
+    // filter working. Valid, parseable JSON with its own unique marker
+    // means the only thing keeping it out is the `.json`-only check.
+    await writeFile(
+      path.join(managedRoot, 'managed-settings.d', 'README.txt'),
+      JSON.stringify({ permissions: { deny: ['Read(/readme-txt-marker)'] } }),
+    );
 
     console.log(`==> building the project/project-local/user layers as '${user}' through the elevated runner at ${root}`);
     const built = await runAsUser({

@@ -276,8 +276,9 @@ export async function gitRefExists(
 
 /**
  * The top-level directory of the working tree containing `cwd` (`git
- * rev-parse --show-toplevel`), or `null` when `cwd` is not inside a git
- * working tree at all.
+ * rev-parse --show-toplevel`), or `null` when `cwd` is CONFIRMED to be
+ * outside any git working tree (git's own `fatal: not a git repository`
+ * message).
  *
  * Distinct from {@link resolveGitDir}'s common dir: for a LINKED worktree,
  * `--git-common-dir` resolves to the main repository's shared `.git`
@@ -287,13 +288,31 @@ export async function gitRefExists(
  * distinction that only matters when the working directory is NOT already
  * the top level (e.g. a quick session rooted below a repository).
  *
+ * Deliberately NOT `gitSafe`-based: `gitSafe` maps EVERY failure (a
+ * timeout, an I/O error, a genuinely-not-a-repo directory) to `null`,
+ * which this function's only caller (`resolveEmbeddedAgentSandboxConfig`)
+ * treats as "fall back to `projectPath`" -- a transient git failure on a
+ * real repository would then silently read `.claude/settings.local.json`
+ * from the WRONG directory instead of surfacing as a thrown error the
+ * caller can cache as `unresolved`. Only the confirmed "not a git
+ * repository" case returns `null`; everything else re-throws.
+ *
+ * @throws GitError for any failure other than "confirmed not a git
+ *   repository" (timeout, I/O error, an unexpected git failure).
  * @param requestUser - See {@link git}.
  */
 export async function resolveWorkingTreeRoot(
   cwd: string,
   requestUser?: string | null,
 ): Promise<string | null> {
-  return gitSafe(['rev-parse', '--show-toplevel'], cwd, requestUser);
+  try {
+    return await git(['rev-parse', '--show-toplevel'], cwd, DEFAULT_GIT_TIMEOUT_MS, requestUser);
+  } catch (error) {
+    if (error instanceof GitError && /fatal: not a git repository/.test(error.stderr)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 // ============================================================

@@ -1752,6 +1752,16 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
             managedSettingsPath: join(homeDir, 'no-such-managed.json'),
             managedSettingsDropInDir: join(homeDir, 'no-such-managed.d'),
             lookupOsUserFn: async () => ({ uid: 1000, homeDir }),
+            // The default session's `locationPath` ('/test/worktree', see
+            // `buildInternalWorktreeSession`) does not exist on real disk.
+            // `resolveWorkingTreeRoot` no longer swallows that into `null`
+            // (it only catches the confirmed "not a git repository" case
+            // and re-throws everything else, including a spawn failure on
+            // a nonexistent cwd) -- this test's own focus is the settings-
+            // merge machinery, not git-root resolution, so the real
+            // `resolveWorkingTreeRoot` is bypassed here the same way the
+            // dedicated unit tests do.
+            resolveWorkingTreeRootFn: async () => null,
           }),
       });
 
@@ -1766,6 +1776,45 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
     } finally {
       await rm(homeDir, { recursive: true, force: true });
     }
+  });
+
+  it('returns null during the async window between handleExit nulling worker.subprocess and the runtime map entry being deleted', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toEqual({
+      status: 'resolved',
+      config: resolvedConfig,
+    });
+
+    // handleExit nulls worker.subprocess, THEN awaits persistSession, THEN
+    // deletes the runtime map entry -- hold that middle await open so the
+    // test can observe the half-torn-down window where the map entry still
+    // exists but the incarnation is no longer live.
+    let releasePersist!: () => void;
+    const persistGate = new Promise<void>((resolve) => {
+      releasePersist = resolve;
+    });
+    h.deps.persistSession = (async () => {
+      await persistGate;
+    }) as never;
+
+    const dp = h.service.deactivate(h.sessionId, h.workerId);
+    h.fake.simulateExit(0);
+
+    await waitFor(() => h.worker.subprocess === null);
+    // Still inside persistSession's await -- the runtime map entry has not
+    // been deleted yet. The getter must not return the stale cached value.
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toBeNull();
+
+    releasePersist();
+    await dp;
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toBeNull();
   });
 });
 

@@ -17,7 +17,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 import { createScratchGitRepo } from '../../__tests__/utils/scratch-git.js';
-import { resolveWorkingTreeRoot } from '../git.js';
+import { resolveWorkingTreeRoot, GitError } from '../git.js';
 
 const GIT_TS = join(dirname(fileURLToPath(import.meta.url)), '..', 'git.ts');
 
@@ -245,6 +245,31 @@ describe('resolveWorkingTreeRoot against a real git repository', () => {
       expect(result).toBeNull();
     } finally {
       await rm(parentDir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates (does not swallow into null) a git failure that is NOT the confirmed "not a git repository" case', async () => {
+    await assertRealFs('resolveWorkingTreeRoot (non-repo failure)');
+    // A bare repository is a directory git genuinely recognizes, but
+    // `rev-parse --show-toplevel` run against one fails with a DIFFERENT
+    // fatal message ("must be run in a work tree") than the "not a git
+    // repository" case this function's catch branch is scoped to -- proof
+    // that only the confirmed case is swallowed, everything else re-throws.
+    const bareDir = await mkdtemp(join(tmpdir(), 'resolve-working-tree-root-bare-'));
+    try {
+      const init = await runShell(['git', 'init', '--bare', '-q', '.'], bareDir);
+      if (init.code !== 0) throw new Error(`fixture setup failed: git init --bare: ${init.err}`);
+
+      let caught: unknown;
+      try {
+        await resolveWorkingTreeRoot(bareDir);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(GitError);
+      expect((caught as InstanceType<typeof GitError>).stderr).toContain('must be run in a work tree');
+    } finally {
+      await rm(bareDir, { recursive: true, force: true });
     }
   });
 });

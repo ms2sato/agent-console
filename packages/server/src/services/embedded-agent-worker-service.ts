@@ -994,7 +994,17 @@ export class EmbeddedAgentWorkerService {
    */
   getEmbeddedAgentSandboxResolution(workerId: string): EmbeddedAgentSandboxResolution | null {
     const runtime = this.runtimes.get(workerId);
-    return runtime ? runtime.sandboxConfig : null;
+    // `runtime.ctx.worker.subprocess === null` also covers the async window
+    // between `handleExit` nulling `worker.subprocess` and the runtime map
+    // entry actually being deleted (it awaits `persistSession` in
+    // between) -- without this check, that window would return a stale/
+    // dead incarnation's cached policy instead of null, violating this
+    // field's own "null when there is no live incarnation" contract. Same
+    // liveness idiom already used elsewhere in this file (e.g. the
+    // `worker.subprocess === null` checks in `sendUserMessage` /
+    // `sendSystemNotification` / `cancelEmbeddedAgentTurn`).
+    if (!runtime || runtime.ctx.worker.subprocess === null) return null;
+    return runtime.sandboxConfig;
   }
 
   /**
