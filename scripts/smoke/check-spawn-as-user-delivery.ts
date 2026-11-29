@@ -43,6 +43,7 @@ const CONTEXT: CallerCommandContext = {
   originSessionId: null,
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 const TIMEOUT_MS = 20_000;

@@ -58,6 +58,7 @@ const SMOKE_CONTEXT: CallerCommandContext = {
   originSessionId: null,
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 const KILL_AS_USER_TIMEOUT_MS = 10_000;

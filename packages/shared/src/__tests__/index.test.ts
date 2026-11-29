@@ -367,4 +367,21 @@ describe('shared index exports', () => {
     const merged = mod.mergeClaudeSettingsLayers([layer], []);
     expect(merged.enabled).toBe(true);
   });
+
+  it('should re-export matchBashRules and checkBashPermission (Bash permission gate)', async () => {
+    const mod = await import('../index.js');
+
+    // Runtime function exports from utils/bash-permission-matcher.js --
+    // verify they are actually reachable (and callable) through the public
+    // package entry point, not just present in the source file.
+    expect(typeof mod.matchBashRules).toBe('function');
+    expect(typeof mod.checkBashPermission).toBe('function');
+
+    const rules = { deny: ['rm -rf /tmp/x'], ask: [], allow: [] };
+    expect(mod.matchBashRules('rm -rf /tmp/x', rules)).toEqual([
+      { pattern: 'rm -rf /tmp/x', mode: 'deny', subcommand: 'rm -rf /tmp/x' },
+    ]);
+    expect(mod.checkBashPermission('rm -rf /tmp/x', rules).decision).toBe('blocked');
+    expect(mod.checkBashPermission('echo hi', rules).decision).toBe('pass');
+  });
 });
