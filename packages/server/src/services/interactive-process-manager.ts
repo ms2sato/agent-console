@@ -8,6 +8,7 @@ import {
   killProcessGroupAsUser,
   type SpawnAsUserFn,
 } from './privilege-elevation.js';
+import { spawnCallerCommand, type CallerCommandContext } from './caller-command-execution.js';
 import { buildAgentConsoleEnv } from './agent-console-env.js';
 import { serverConfig } from '../lib/server-config.js';
 import { MESSAGE_CHUNK_TARGET_BYTES } from './process-output-router.js';
@@ -226,8 +227,10 @@ export class InteractiveProcessManager {
      * inline result.
      */
     inlineWindowMs?: number;
+    /** Caller-command provenance, logged only. */
+    context: CallerCommandContext;
   }): Promise<InteractiveProcessInfo> {
-    const { sessionId, workerId, command, cwd, requestUser } = params;
+    const { sessionId, workerId, command, cwd, requestUser, context } = params;
     const timeoutSeconds = params.timeoutSeconds ?? DEFAULT_PROCESS_TIMEOUT_SECONDS;
     const outputMode: InteractiveProcessOutputMode = params.outputMode ?? 'pty';
 
@@ -271,22 +274,27 @@ export class InteractiveProcessManager {
       timeoutSeconds,
     };
 
-    // Route the spawn through `spawnAsUser` so multi-user mode elevates the
+    // Route the spawn through the caller-command gateway,
+    // which in turn calls `spawnAsUser` so multi-user mode elevates the
     // child to the requesting user. When `requestUser` is null/undefined or
     // `AUTH_MODE !== 'multi-user'`, the helper bypasses elevation and spawns
-    // `sh -c command` directly -- byte-identical to the prior raw
-    // `Bun.spawn(['sh', '-c', command], { ... })` invocation.
-    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = this.spawnAsUserFn({
-      username: requestUser ?? null,
-      command,
-      cwd,
-      // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
-      // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
-      // what the orphan-process sweep matches on. Nothing else about the
-      // child's environment changes.
-      env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
-      newProcessGroup: true,
-    });
+    // `sh -c command` directly -- byte-identical to the prior raw direct
+    // shell-spawn invocation this call site used before the gateway existed.
+    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = spawnCallerCommand(
+      {
+        username: requestUser ?? null,
+        command,
+        cwd,
+        // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
+        // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
+        // what the orphan-process sweep matches on. Nothing else about the
+        // child's environment changes.
+        env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
+        newProcessGroup: true,
+      },
+      context,
+      this.spawnAsUserFn,
+    );
 
     // Track stream completion so the exit handler can wait for all output to flush.
     const streamsDone = Promise.all([

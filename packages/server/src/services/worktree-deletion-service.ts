@@ -5,6 +5,7 @@ import { getRepositoriesDir } from '../lib/config.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
 import type { WorktreeService } from './worktree-service.js';
+import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 
 /** Narrow subset of WorktreeService methods needed by the deletion service. */
 type DeleteWorktreeServiceDeps = Pick<
@@ -80,6 +81,7 @@ async function executeCleanupCommandIfConfigured(
   repoId: string,
   worktreePath: string,
   requestUsername: string | null | undefined,
+  callerSessionId: string | null | undefined,
 ): Promise<HookCommandResult | undefined> {
   if (!repo.cleanupCommand) return undefined;
 
@@ -97,6 +99,11 @@ async function executeCleanupCommandIfConfigured(
       branch: targetWorktree.branch,
       repo: resolveRepoTemplateName(repo.path),
     },
+    // `callerSessionId` carries the MCP caller's own session id when one is
+    // live in the call stack (`remove_worktree`); falls back to the
+    // unattributed placeholder for call sites with no live caller
+    // (REST-triggered delete / async delete job).
+    hookCallerContextFromOriginSession(callerSessionId ?? null),
     requestUsername,
   );
 }
@@ -328,6 +335,13 @@ export interface DeleteWorktreeParams {
    * bypass `sudo` and the existing direct-spawn behaviour is preserved.
    */
   requestUsername?: string | null;
+  /**
+   * The MCP caller's own session id (caller-command provenance, logged
+   * only), when one is known. Set by `remove_worktree`, which has a live
+   * MCP caller; left unset by the REST delete route and the async
+   * `WORKTREE_DELETE` job, which have none.
+   */
+  callerSessionId?: string;
 }
 
 /**
@@ -345,7 +359,7 @@ export async function deleteWorktree(
   params: DeleteWorktreeParams,
   deps: DeleteWorktreeDeps,
 ): Promise<DeleteWorktreeResult> {
-  const { repoId, worktreePath, force, requestUsername } = params;
+  const { repoId, worktreePath, force, requestUsername, callerSessionId } = params;
   const { worktreeService, sessionManager, repositoryManager, findOpenPullRequest, getCurrentBranch } = deps;
 
   // 1. Look up repository.
@@ -446,6 +460,7 @@ export async function deleteWorktree(
       repoId,
       worktreePath,
       requestUsername,
+      callerSessionId,
     );
 
     // 6b. Kill PTY processes to release directory handles (await exit before worktree remove)

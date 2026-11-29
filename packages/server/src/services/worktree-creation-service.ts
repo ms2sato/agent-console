@@ -18,6 +18,7 @@ type CreateWorktreeServiceDeps = Pick<
 import { fetchRemote, GitError } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
+import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 
 const logger = createLogger('worktree-creation-service');
 
@@ -236,6 +237,10 @@ export async function createWorktreeWithSession(
           branch: worktree.branch,
           repo: resolveRepoTemplateName(repoPath),
         },
+        // The parent/originating session, when one exists (delegate_to_worktree's
+        // MCP caller); REST-triggered creation has no parent session, which
+        // resolves to the unattributed placeholder.
+        hookCallerContextFromOriginSession(context?.parentSessionId ?? null),
         requestUsername,
       );
     }

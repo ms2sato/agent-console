@@ -66,7 +66,13 @@ import {
   createMcpAuthMiddleware,
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
-import { checkEmbeddedToolPolicy, filterToolsListResponseForCaller } from './mcp-tool-policy.js';
+import {
+  checkEmbeddedToolPolicy,
+  filterToolsListResponseForCaller,
+  isEmbeddedAgentCaller,
+  isCallerDesignatedOrchestrator,
+} from './mcp-tool-policy.js';
+import type { CallerCommandContext } from '../services/caller-command-execution.js';
 import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
@@ -1878,7 +1884,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           return errorResult('Quick sessions cannot be paused');
         }
 
-        const outcome = await sessionManager.pauseSession(sessionId);
+        const outcome = await sessionManager.pauseSession(sessionId, callerSessionId);
         if (!outcome.paused) {
           return errorResult(`Failed to pause session: ${sessionId}`);
         }
@@ -1980,7 +1986,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
 
         try {
-          const outcome = await sessionManager.resumeSession(sessionId);
+          const outcome = await sessionManager.resumeSession(sessionId, callerSessionId);
           if (!outcome) {
             return errorResult(`Failed to resume session: ${sessionId}`);
           }
@@ -2091,8 +2097,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
           );
         }
 
+        const callerIdentity = getMcpCallerIdentity();
         const authError = checkCallerOwnsSession(
-          getMcpCallerIdentity(),
+          callerIdentity,
           { sessionId, createdBy: session.createdBy },
           mcpAuthMode,
           { toolName: 'remove_worktree' },
@@ -2132,6 +2139,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             worktreePath: session.locationPath,
             force: force ?? false,
             requestUsername,
+            callerSessionId: callerIdentity?.sessionId,
           },
           { worktreeService, sessionManager, repositoryManager, findOpenPullRequest, getCurrentBranch },
         );
@@ -2632,6 +2640,22 @@ export function createMcpApp(deps: McpDependencies): Hono {
           { toolName: 'run_process', sessionId },
         );
 
+        // Caller-command provenance, threaded into the
+        // gateway for logging only -- it does not change behavior here.
+        const callerIdentity = getMcpCallerIdentity();
+        const context: CallerCommandContext = {
+          callerKind:
+            callerIdentity === null
+              ? 'tokenless'
+              : isEmbeddedAgentCaller(callerIdentity, sessionManager)
+                ? 'embedded-agent'
+                : 'terminal-agent',
+          originSessionId: sessionId,
+          isDesignatedOrchestrator: callerIdentity
+            ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
+            : false,
+        };
+
         const process = await interactiveProcessManager.runProcess({
           sessionId,
           workerId,
@@ -2640,6 +2664,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           outputMode,
           requestUser: requestUsername,
           timeoutSeconds,
+          context,
         });
         const started = {
           processId: process.id,

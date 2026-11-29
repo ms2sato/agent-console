@@ -481,10 +481,16 @@ describe('MCP Server Tools', () => {
       mcpAuthMode?: McpAuthMode;
       mcpTokenRegistry?: McpTokenRegistry;
       broadcastToApp?: (msg: AppServerMessage) => void;
+      /**
+       * Test-only override of the injected `deleteWorktree` dependency
+       * (e.g. a spy wrapping the real implementation, Issue #2335). Defaults
+       * to the real production function.
+       */
+      deleteWorktree?: typeof deleteWorktree;
     },
   ): Promise<void> {
     const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: testEmbeddedAgentManagerStub });
-    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry });
+    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree: authOpts?.deleteWorktree ?? deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry });
     app = new Hono();
     app.route('', mcpApp);
 
@@ -5517,6 +5523,54 @@ describe('MCP Server Tools', () => {
     });
 
     // -----------------------------------------------------------------------
+    // Issue #2335 (CodeRabbit finding): remove_worktree has a live MCP
+    // caller, so the cleanup hook's caller-command context must carry that
+    // caller's own session id instead of always logging unattributed.
+    // -----------------------------------------------------------------------
+    describe('callerSessionId threading (Issue #2335)', () => {
+      it("passes the real MCP caller's own session id to deleteWorktree's callerSessionId param", async () => {
+        await setupForDeletion();
+        const dave = await userRepository.upsertByOsUid(9401, 'dave', '/home/dave');
+        const session = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: WT_WORKTREE_PATH,
+            repositoryId: 'test-repo',
+            worktreeId: 'feature-branch',
+            agentId: 'claude-code',
+          },
+          { createdBy: dave.id },
+        );
+
+        mockGit.removeWorktree.mockImplementation(async () => {});
+
+        const deleteWorktreeSpy = mock((...args: Parameters<typeof deleteWorktree>) => deleteWorktree(...args));
+
+        const registry = new McpTokenRegistry();
+        const token = registry.mint({
+          sessionId: 'caller-session-dave',
+          workerId: 'caller-worker-dave',
+          userId: dave.id,
+        });
+        await remountMcpApp({ mcpTokenRegistry: registry, deleteWorktree: deleteWorktreeSpy });
+
+        const response = await callTool(
+          app,
+          mcpSessionId,
+          'remove_worktree',
+          { sessionId: session.id },
+          nextId++,
+          { Authorization: `Bearer ${token}` },
+        );
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(deleteWorktreeSpy).toHaveBeenCalledTimes(1);
+        const [params] = deleteWorktreeSpy.mock.calls[0];
+        expect(params.callerSessionId).toBe('caller-session-dave');
+      });
+    });
+
+    // -----------------------------------------------------------------------
     // Issue #2316: remove_worktree reaches a paused worktree session too,
     // without resuming it.
     // -----------------------------------------------------------------------
@@ -6406,6 +6460,31 @@ describe('MCP Server Tools', () => {
         expect(data.sessionId).toBe(sessionId);
         expect(data.workerId).toBe(workerId);
         expect(data.command).toBe('echo hello');
+      });
+
+      // Issue #2333: run_process builds a CallerCommandContext and threads
+      // it to InteractiveProcessManager.runProcess. This test's caller is
+      // tokenless (callTool sends no bearer token in this file's fixture),
+      // so callerKind must resolve to 'tokenless' and isDesignatedOrchestrator
+      // to false; originSessionId is the resolved (self) session id.
+      it('threads a tokenless CallerCommandContext to InteractiveProcessManager.runProcess', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
+
+        await callTool(app, mcpSessionId, 'run_process', {
+          command: 'echo hello',
+          sessionId,
+          workerId,
+        }, nextId++);
+
+        expect(runProcessSpy).toHaveBeenCalledTimes(1);
+        const params = runProcessSpy.mock.calls[0]![0];
+        expect(params.context).toEqual({
+          callerKind: 'tokenless',
+          originSessionId: sessionId,
+          isDesignatedOrchestrator: false,
+        });
+        runProcessSpy.mockRestore();
       });
 
       it('returns the output and exit code in the result for a command that finishes inside the window', async () => {

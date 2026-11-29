@@ -13,11 +13,24 @@ import type {
   SpawnAsUserOpts,
 } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
+import type { CallerCommandContext } from '../caller-command-execution.js';
+
+/**
+ * Shared caller-command context for `runProcess` tests (Issue #2333). The
+ * gateway only logs `context`; it has no bearing on the elevated/
+ * non-elevated branching or any assertion in this file, so a single fixed
+ * value is spread into every call site's params.
+ */
+const TEST_CONTEXT: CallerCommandContext = {
+  callerKind: 'terminal-agent',
+  originSessionId: 'session-1',
+  isDesignatedOrchestrator: false,
+};
 
 // The suite below pins the routing contract (output and exit arrive through the
 // callbacks), so its processes opt out of the inline window; the inline window
 // has its own describe at the end of the file.
-const NO_INLINE = { inlineWindowMs: 0 } as const;
+const NO_INLINE = { inlineWindowMs: 0, context: TEST_CONTEXT } as const;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -1843,7 +1856,7 @@ describe('InteractiveProcessManager', () => {
   });
 
   describe('inline result window', () => {
-    const target = { sessionId: 'session-1', workerId: 'worker-1' } as const;
+    const target = { sessionId: 'session-1', workerId: 'worker-1', context: TEST_CONTEXT } as const;
 
     it('(a) a process that exits inside the window resolves inline and routes nothing', async () => {
       const info = await manager.runProcess({ ...target, command: 'echo hi' });
@@ -1973,6 +1986,7 @@ describe('InteractiveProcessManager', () => {
           sessionId: 'session-1',
           workerId: 'worker-1',
           command: 'echo a; sleep 1; echo b',
+          context: TEST_CONTEXT,
           inlineWindowMs,
         });
         await waitFor(() => calls.includes('exit'));

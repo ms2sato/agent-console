@@ -50,6 +50,14 @@ import {
   type SpawnAsUserFn,
 } from '../../packages/server/src/services/privilege-elevation.js';
 import { InteractiveProcessManager } from '../../packages/server/src/services/interactive-process-manager.js';
+import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.js';
+
+/** No real MCP caller in this smoke; context is logged only (Issue #2333). */
+const SMOKE_CONTEXT: CallerCommandContext = {
+  callerKind: 'tokenless',
+  originSessionId: null,
+  isDesignatedOrchestrator: false,
+};
 
 const KILL_AS_USER_TIMEOUT_MS = 10_000;
 const PHASE_TIMEOUT_MS = 20_000;
@@ -189,6 +197,7 @@ async function main(): Promise<void> {
       command: 'echo $$; sleep 300 & echo $!; wait',
       requestUser: targetUsername,
       timeoutSeconds: 120,
+      context: SMOKE_CONTEXT,
     });
     const pids = await waitFor(() => parseTwoPids(output), 'shell and grandchild pid output');
     sleepPid = pids.sleepPid;

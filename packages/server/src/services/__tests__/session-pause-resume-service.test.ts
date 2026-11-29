@@ -563,10 +563,32 @@ describe('SessionPauseResumeService', () => {
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: true, output: 'stopped' } });
       expect(runSessionHookCommand).toHaveBeenCalledTimes(1);
-      expect(runSessionHookCommand).toHaveBeenCalledWith('pause', session, 'hook-user');
+      expect(runSessionHookCommand).toHaveBeenCalledWith('pause', session, 'hook-user', undefined);
       expect(deps.resolveSpawnUsername).toHaveBeenCalledWith('owner-1', deps.userRepository);
       expect(log.slice(0, 2).sort()).toEqual(['deactivate-done', 'kill-done']);
       expect(log.slice(2)).toEqual(['hook', 'save']);
+    });
+
+    // Issue #2333: the caller's own session id, when provided to
+    // pauseSession, threads through to runSessionHookCommand as
+    // provenance for the hook-command context (logged only).
+    it('threads a provided callerSessionId to runSessionHookCommand', async () => {
+      const session = buildInternalWorktreeSession([buildInternalAgentWorker({ id: 'w1' })]);
+      const runSessionHookCommand = mock(async () => ({ success: true }));
+      const deps = createMockDeps({
+        getSession: () => session,
+        runSessionHookCommand,
+      });
+      const service = new SessionPauseResumeService(deps);
+
+      await service.pauseSession('session-1', 'caller-session-9');
+
+      expect(runSessionHookCommand).toHaveBeenCalledWith(
+        'pause',
+        session,
+        expect.anything(),
+        'caller-session-9',
+      );
     });
 
     it('still pauses and returns the result when the pause command fails', async () => {
@@ -637,9 +659,25 @@ describe('SessionPauseResumeService', () => {
 
       expect(result?.resumeCommandResult).toEqual({ success: true, output: 'started' });
       expect(runSessionHookCommand).toHaveBeenCalledTimes(1);
-      expect(runSessionHookCommand.mock.calls[0]).toEqual(['resume', expect.anything(), 'hook-user']);
+      expect(runSessionHookCommand.mock.calls[0]).toEqual(['resume', expect.anything(), 'hook-user', undefined]);
       expect(deps.resolveSpawnUsername).toHaveBeenCalledWith('owner-1', deps.userRepository);
       expect(log).toEqual(['hook', 'setSession', 'activate']);
+    });
+
+    // Issue #2333: the caller's own session id, when provided to
+    // resumeSession, threads through to runSessionHookCommand.
+    it('threads a provided callerSessionId to runSessionHookCommand', async () => {
+      const base = buildResumeDeps();
+      const runSessionHookCommand = mock(async (..._args: unknown[]) => ({ success: true, output: 'started' }));
+      const deps = buildResumeDeps({
+        workerManager: base.workerManager,
+        runSessionHookCommand,
+      });
+      const service = new SessionPauseResumeService(deps);
+
+      await service.resumeSession('session-1', true, 'caller-session-9');
+
+      expect(runSessionHookCommand.mock.calls[0]).toEqual(['resume', expect.anything(), expect.anything(), 'caller-session-9']);
     });
 
     it('does not run the resume command when runResumeCommand is false, and still activates the workers', async () => {

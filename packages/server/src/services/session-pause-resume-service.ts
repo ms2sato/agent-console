@@ -110,11 +110,14 @@ export interface SessionPauseResumeDeps {
    * Run the repository's pause or resume command for a worktree session as
    * `username`. Resolves `undefined` when there is nothing to run (no command
    * configured, unknown repository, or a non-worktree session).
+   * `callerSessionId` is the MCP caller's session id (caller-command
+   * provenance, logged only), when one is known.
    */
   runSessionHookCommand: (
     kind: 'pause' | 'resume',
     session: InternalSession,
     username: string,
+    callerSessionId?: string,
   ) => Promise<HookCommandResult | undefined>;
   /**
    * Append the restore-boundary marker to a revived PTY worker's output
@@ -142,7 +145,7 @@ export class SessionPauseResumeService {
    * @returns `paused: true` if the session was paused (with the pause command's
    *   result when one ran), `paused: false` if not found or is a quick session
    */
-  async pauseSession(id: string): Promise<PauseSessionOutcome> {
+  async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
     const session = this.deps.getSession(id);
     if (!session) {
       logger.warn({ sessionId: id }, 'Cannot pause session: not found in memory');
@@ -187,7 +190,7 @@ export class SessionPauseResumeService {
 
       // Workers are down: run the repository's pause command. It never blocks the
       // pause; a failure travels back to the caller in the result.
-      const pauseCommandResult = await this.runHookCommand('pause', session);
+      const pauseCommandResult = await this.runHookCommand('pause', session, callerSessionId);
 
       // Clean up notification state (throttle timers, debounce timers)
       this.deps.notificationManager?.cleanupSession(id);
@@ -249,7 +252,11 @@ export class SessionPauseResumeService {
    * @returns The resumed session (with the resume command's result when one ran),
    *   or null if not found in database or activation fails
    */
-  async resumeSession(id: string, runResumeCommand = true): Promise<ResumeSessionOutcome | null> {
+  async resumeSession(
+    id: string,
+    runResumeCommand = true,
+    callerSessionId?: string,
+  ): Promise<ResumeSessionOutcome | null> {
     // Check if session is already active in memory
     const existingSession = this.deps.getSession(id);
     if (existingSession) {
@@ -266,7 +273,7 @@ export class SessionPauseResumeService {
     this.resumingSessionIds.add(id);
 
     try {
-      return await this.resumeSessionInternal(id, runResumeCommand);
+      return await this.resumeSessionInternal(id, runResumeCommand, callerSessionId);
     } finally {
       this.resumingSessionIds.delete(id);
     }
@@ -275,7 +282,11 @@ export class SessionPauseResumeService {
   /**
    * Internal implementation of resumeSession, called after concurrency guard.
    */
-  private async resumeSessionInternal(id: string, runResumeCommand: boolean): Promise<ResumeSessionOutcome | null> {
+  private async resumeSessionInternal(
+    id: string,
+    runResumeCommand: boolean,
+    callerSessionId?: string,
+  ): Promise<ResumeSessionOutcome | null> {
     // Load from database
     const persisted = await this.deps.sessionRepository.findById(id);
     if (!persisted) {
@@ -345,7 +356,7 @@ export class SessionPauseResumeService {
       );
     }
     const resumeCommandResult = runResumeCommand
-      ? await this.runHookCommand('resume', internalSession)
+      ? await this.runHookCommand('resume', internalSession, callerSessionId)
       : undefined;
 
     // Add to sessions Map
@@ -543,12 +554,13 @@ export class SessionPauseResumeService {
   private async runHookCommand(
     kind: 'pause' | 'resume',
     session: InternalSession,
+    callerSessionId?: string,
   ): Promise<HookCommandResult | undefined> {
     // Only worktree sessions belong to a repository, so only they have a command.
     if (session.type !== 'worktree') return undefined;
     try {
       const username = await this.deps.resolveSpawnUsername(session.createdBy, this.deps.userRepository);
-      return await this.deps.runSessionHookCommand(kind, session, username);
+      return await this.deps.runSessionHookCommand(kind, session, username, callerSessionId);
     } catch (err) {
       logger.warn({ sessionId: session.id, kind, err }, 'Session hook command could not be run');
       return { success: false, error: err instanceof Error ? err.message : 'Unknown error' };

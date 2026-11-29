@@ -113,6 +113,14 @@
 import './_env.js';
 import { InteractiveProcessManager } from '../../packages/server/src/services/interactive-process-manager.js';
 import { spawnAsUser, type SpawnAsUserResult } from '../../packages/server/src/services/privilege-elevation.js';
+import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.js';
+
+/** No real MCP caller in this smoke; context is logged only (Issue #2333). */
+const SMOKE_CONTEXT: CallerCommandContext = {
+  callerKind: 'tokenless',
+  originSessionId: null,
+  isDesignatedOrchestrator: false,
+};
 
 if (process.platform !== 'linux') {
   console.error('This smoke depends on /proc (Linux-only). Skipping on', process.platform);
@@ -190,6 +198,7 @@ async function selfCheckAndWarmUp(manager: InteractiveProcessManager, earlyBasel
     sessionId: 'stdin-leak-smoke-selfcheck',
     workerId: 'w',
     command: IMMORTAL_COMMAND,
+    context: SMOKE_CONTEXT,
   });
   const count = countPipeFds();
   manager.killProcess(info.id);
@@ -210,6 +219,7 @@ async function runCycle(manager: InteractiveProcessManager): Promise<void> {
     sessionId: 'stdin-leak-smoke',
     workerId: 'w',
     command: IMMORTAL_COMMAND,
+    context: SMOKE_CONTEXT,
   });
   const killed = manager.killProcess(info.id);
   if (!killed) {

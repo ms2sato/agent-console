@@ -28,6 +28,7 @@ import { CLAUDE_CODE_AGENT_ID } from '../../services/agent-manager.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
 import { SharedAccountRegistry } from '../../services/shared-account-registry.js';
 import type { AuthUser } from '@agent-console/shared';
+import type { CallerCommandContext } from '../../services/caller-command-execution.js';
 import { JobQueue, type JobHandler } from '../../jobs/index.js';
 import { registerWorktreeDeleteJobHandler } from '../../jobs/worktree-delete-job-handler.js';
 import { createDatabaseForTest } from '../../database/connection.js';
@@ -1875,6 +1876,7 @@ describe('Worktrees API', () => {
           command: string,
           worktreePath: string,
           vars: { worktreeNum: number; branch: string; repo: string },
+          context: CallerCommandContext,
           requestUsername?: string | null,
         ) => Promise<HookCommandResult>
       >(async () => ({ success: true }));
@@ -1932,7 +1934,7 @@ describe('Worktrees API', () => {
       expect(mockRemoveWorktree.mock.calls[0]?.[3]).toBe('shared1');
 
       expect(mockExecuteHookCommand).toHaveBeenCalledTimes(1);
-      expect(mockExecuteHookCommand.mock.calls[0]?.[3]).toBe('shared1');
+      expect(mockExecuteHookCommand.mock.calls[0]?.[4]).toBe('shared1');
     });
 
     it('(b) falls back to the requester when no session owns the path (Issue #1868)', async () => {
@@ -1953,6 +1955,7 @@ describe('Worktrees API', () => {
           command: string,
           worktreePath: string,
           vars: { worktreeNum: number; branch: string; repo: string },
+          context: CallerCommandContext,
           requestUsername?: string | null,
         ) => Promise<HookCommandResult>
       >(async () => ({ success: true }));
@@ -2010,7 +2013,7 @@ describe('Worktrees API', () => {
       expect(mockRemoveWorktree.mock.calls[0]?.[3]).toBe(TEST_AUTH_USER.username);
 
       expect(mockExecuteHookCommand).toHaveBeenCalledTimes(1);
-      expect(mockExecuteHookCommand.mock.calls[0]?.[3]).toBe(TEST_AUTH_USER.username);
+      expect(mockExecuteHookCommand.mock.calls[0]?.[4]).toBe(TEST_AUTH_USER.username);
     });
 
     // =======================================================================

@@ -9,6 +9,11 @@ import {
   EmptyRepositoryError,
   EMPTY_REPOSITORY_ERROR_MESSAGE,
 } from '../worktree-service.js';
+import {
+  unattributedHookCallerContext,
+  hookCallerContextFromOriginSession,
+  type CallerCommandContext,
+} from '../caller-command-execution.js';
 // --- Mock worktreeService (now passed as parameter, no mock.module needed) ---
 
 const mockVerifyRepoAccessible = mock<(repoPath: string) => Promise<void>>(() =>
@@ -39,6 +44,7 @@ const mockExecuteHookCommand = mock<
     cmd: string,
     cwd: string,
     vars: Record<string, unknown>,
+    context: CallerCommandContext,
     requestUsername?: string | null,
   ) => Promise<HookCommandResult>
 >(() => Promise.resolve({ success: true }));
@@ -527,6 +533,7 @@ describe('createWorktreeWithSession', () => {
       'npm install',
       CREATED_PATH,
       { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
+      unattributedHookCallerContext(),
       'alice',
     );
   });
@@ -545,6 +552,32 @@ describe('createWorktreeWithSession', () => {
       'npm install',
       CREATED_PATH,
       { worktreeNum: 2, branch: 'feature-new', repo: 'checkout-dir' },
+      unattributedHookCallerContext(),
+      undefined,
+    );
+  });
+
+  // Issue #2333 (Architect correction): setupCommand's hook-caller context
+  // threads the REAL delegate_to_worktree caller session through
+  // `context.parentSessionId`, not the unattributed placeholder, when one
+  // is present on the request.
+  it('threads the parent session id into the setup hook context when present', async () => {
+    const sm = createMockSessionManager();
+    await createWorktreeWithSession(
+      {
+        ...DEFAULT_PARAMS,
+        setupCommand: 'npm install',
+        context: { parentSessionId: 'parent-session-99' },
+      },
+      sm,
+      mockWorktreeService,
+    );
+
+    expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+      'npm install',
+      CREATED_PATH,
+      { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
+      hookCallerContextFromOriginSession('parent-session-99'),
       undefined,
     );
   });

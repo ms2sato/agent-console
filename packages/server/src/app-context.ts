@@ -580,7 +580,10 @@ export async function createAppContext(
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
   });
 
-  // 6.6.2. Create conditional wakeup manager (in-memory, volatile)
+  // 6.6.2. Create conditional wakeup manager (in-memory, volatile). Wires
+  // sessionManager/repositoryManager so each periodic check
+  // can re-resolve the calling session's caller-command context (embedded
+  // vs. terminal, designated-Orchestrator status) at check time.
   const conditionalWakeupManager = new ConditionalWakeupManagerClass((wakeup) => {
     const message = (wakeup as any).notificationMessage ||
       (wakeup.status === 'completed_true' ? wakeup.onTrueMessage :
@@ -616,7 +619,7 @@ export async function createAppContext(
           'Failed to deliver conditional wakeup notification',
         );
       });
-  });
+  }, undefined, sessionManager, repositoryManager);
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
   sessionManager.setConditionalWakeupCleanupCallback((sessionId) => {
@@ -1091,8 +1094,15 @@ export async function createTestContext(
     timerManager.deleteTimersBySession(sessionId);
   });
 
-  // Create conditional wakeup manager (no-op callback for tests)
-  const conditionalWakeupManager = new ConditionalWakeupManagerClass(() => {});
+  // Create conditional wakeup manager (no-op callback for tests). Wires
+  // sessionManager/repositoryManager the same way the
+  // production path above does.
+  const conditionalWakeupManager = new ConditionalWakeupManagerClass(
+    () => {},
+    undefined,
+    sessionManager,
+    repositoryManager,
+  );
   sessionManager.registerPauseParticipant('timer', {
     suspend: (sessionId) => timerManager.suspendTimersBySession(sessionId),
     resume: (sessionId) => timerManager.resumeTimersBySession(sessionId),

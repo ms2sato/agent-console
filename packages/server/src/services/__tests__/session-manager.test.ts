@@ -34,6 +34,10 @@ import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { isInternalPtyWorker } from '../worker-types.js';
 import { EmbeddedMessageDeliveryError } from '../embedded-agent-worker-service.js';
 import { composeEmbeddedAgentDeliveryText } from '../session-manager.js';
+import {
+  unattributedHookCallerContext,
+  hookCallerContextFromOriginSession,
+} from '../caller-command-execution.js';
 import { buildPtyNotificationText, type PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { McpServerPermissionRow } from '../../repositories/mcp-server-permission-repository.js';
 import type { McpPermissionScope } from '../../lib/mcp-server-permissions.js';
@@ -7328,6 +7332,29 @@ describe('SessionManager', () => {
         'docker compose stop',
         '/test/path',
         hookVars,
+        unattributedHookCallerContext(),
+        os.userInfo().username,
+        serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
+      );
+    });
+
+    // Issue #2333 (Architect correction): the pause/resume caller's own
+    // session id, when known, threads into the hook-command context as
+    // `originSessionId` rather than the unattributed placeholder.
+    it('pause threads the calling session id into the hook context when provided', async () => {
+      const executeHookCommand = mock(async () => ({ success: true, output: 'stopped\n' }));
+      const { manager, session } = await setup({
+        info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
+        executeHookCommand,
+      });
+
+      await manager.pauseSession(session.id, 'caller-session-1');
+
+      expect(executeHookCommand).toHaveBeenCalledWith(
+        'docker compose stop',
+        '/test/path',
+        hookVars,
+        hookCallerContextFromOriginSession('caller-session-1'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
@@ -7351,6 +7378,28 @@ describe('SessionManager', () => {
         'docker compose start',
         '/test/path',
         hookVars,
+        unattributedHookCallerContext(),
+        os.userInfo().username,
+        serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
+      ]);
+    });
+
+    it('resume threads the calling session id into the hook context when provided', async () => {
+      const executeHookCommand = mock(async (..._args: unknown[]) => ({ success: true }));
+      const { manager, session } = await setup({
+        info: () => ({ ...baseInfo, resumeCommand: 'docker compose start' }),
+        executeHookCommand,
+      });
+      await manager.pauseSession(session.id);
+      executeHookCommand.mockClear();
+
+      await manager.resumeSession(session.id, 'caller-session-2');
+
+      expect(executeHookCommand.mock.calls[0]).toEqual([
+        'docker compose start',
+        '/test/path',
+        hookVars,
+        hookCallerContextFromOriginSession('caller-session-2'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);

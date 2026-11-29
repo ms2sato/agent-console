@@ -23,6 +23,7 @@ import { serverConfig } from '../lib/server-config.js';
 import type { TerminalPtySpawnRequest } from '../services/user-mode.js';
 import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mock-pty.js';
 import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
+import type { CallerCommandContext } from '../services/caller-command-execution.js';
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -45,8 +46,16 @@ async function waitForCondition(
   }
 }
 
+// Caller-command context is logged only (Issue #2333); it has no bearing on
+// any assertion in this file.
+const TEST_CONTEXT: CallerCommandContext = {
+  callerKind: 'terminal-agent',
+  originSessionId: 'test-session',
+  isDesignatedOrchestrator: false,
+};
+
 // These tests observe the process callbacks, so they opt out of the inline result window.
-const NO_INLINE = { inlineWindowMs: 0 } as const;
+const NO_INLINE = { inlineWindowMs: 0, context: TEST_CONTEXT } as const;
 
 describe('resolveSharedAccountEnvVarWarnings (shared-accounts Release 2 boot warnings)', () => {
   it('returns no warnings when the env var is unset, regardless of registry state', () => {

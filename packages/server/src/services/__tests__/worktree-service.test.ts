@@ -9,6 +9,19 @@ import type { WorktreeRepository, WorktreeRecord } from '../../repositories/work
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import { WORKTREE_ADD_PERMISSION_HINT_HEADER } from '../../lib/git-error-hints.js';
 import { rootLogger } from '../../lib/logger.js';
+import type { CallerCommandContext } from '../caller-command-execution.js';
+
+/**
+ * Shared caller-command context for `executeHookCommand` tests (Issue
+ * #2333). The gateway only logs `context`; it has no bearing on the
+ * elevated/non-elevated branching or any assertion in this file, so a
+ * single fixed value is used throughout.
+ */
+const TEST_CALLER_CONTEXT: CallerCommandContext = {
+  callerKind: 'terminal-agent',
+  originSessionId: 'test-session',
+  isDesignatedOrchestrator: false,
+};
 
 /**
  * Capture-and-respond fake for `runAsUser`. The worktree-service routes
@@ -2828,7 +2841,8 @@ detached
         await service.executeHookCommand(
           'echo {{WORKTREE_NUM}}',
           '/test/worktree',
-          { worktreeNum: 5, branch: 'feature-1', repo: 'my-repo' }
+          { worktreeNum: 5, branch: 'feature-1', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2843,7 +2857,8 @@ detached
         await service.executeHookCommand(
           'git checkout {{BRANCH}}',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'feature/my-branch', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'feature/my-branch', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2858,7 +2873,8 @@ detached
         await service.executeHookCommand(
           'echo Working on {{REPO}}',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'awesome-project' }
+          { worktreeNum: 1, branch: 'main', repo: 'awesome-project' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2873,7 +2889,8 @@ detached
         await service.executeHookCommand(
           'cd {{WORKTREE_PATH}} && ls',
           '/home/user/worktrees/wt-001',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2888,7 +2905,8 @@ detached
         await service.executeHookCommand(
           'echo "WT {{WORKTREE_NUM}} for {{REPO}} on {{BRANCH}} at {{WORKTREE_PATH}}"',
           '/worktrees/wt-003',
-          { worktreeNum: 3, branch: 'fix/bug-123', repo: 'test-repo' }
+          { worktreeNum: 3, branch: 'fix/bug-123', repo: 'test-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2905,7 +2923,8 @@ detached
         await service.executeHookCommand(
           'export PORT={{WORKTREE_NUM + 3000}}',
           '/test/worktree',
-          { worktreeNum: 5, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 5, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2920,7 +2939,8 @@ detached
         await service.executeHookCommand(
           'echo {{WORKTREE_NUM - 2}}',
           '/test/worktree',
-          { worktreeNum: 10, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 10, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2935,7 +2955,8 @@ detached
         await service.executeHookCommand(
           'echo {{WORKTREE_NUM * 100}}',
           '/test/worktree',
-          { worktreeNum: 3, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 3, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2950,7 +2971,8 @@ detached
         await service.executeHookCommand(
           'echo {{WORKTREE_NUM / 3}}',
           '/test/worktree',
-          { worktreeNum: 10, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 10, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2966,7 +2988,8 @@ detached
         await service.executeHookCommand(
           'export PORT={{WORKTREE_NUM   +   8080}}',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -2983,7 +3006,8 @@ detached
         const result = await service.executeHookCommand(
           'echo "hello"',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(true);
@@ -2999,7 +3023,8 @@ detached
         const result = await service.executeHookCommand(
           'silent-command',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(true);
@@ -3017,7 +3042,8 @@ detached
         const result = await service.executeHookCommand(
           'invalid-command',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(false);
@@ -3033,7 +3059,8 @@ detached
         const result = await service.executeHookCommand(
           'nonexistent-command',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(false);
@@ -3048,7 +3075,8 @@ detached
         const result = await service.executeHookCommand(
           'protected-command',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(false);
@@ -3065,7 +3093,8 @@ detached
         await service.executeHookCommand(
           'echo $WORKTREE_NUM',
           '/test/worktree',
-          { worktreeNum: 42, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 42, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3081,7 +3110,8 @@ detached
         await service.executeHookCommand(
           'echo $BRANCH',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'feature/new-feature', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'feature/new-feature', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3097,7 +3127,8 @@ detached
         await service.executeHookCommand(
           'echo $REPO',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'test-repository' }
+          { worktreeNum: 1, branch: 'main', repo: 'test-repository' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3113,7 +3144,8 @@ detached
         await service.executeHookCommand(
           'echo $WORKTREE_PATH',
           '/home/user/worktrees/wt-005',
-          { worktreeNum: 5, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 5, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3129,7 +3161,8 @@ detached
         await service.executeHookCommand(
           'echo $PATH',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3148,7 +3181,8 @@ detached
         await service.executeHookCommand(
           'pwd',
           '/home/user/worktrees/wt-001',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3163,7 +3197,8 @@ detached
         await service.executeHookCommand(
           'npm install && npm run build',
           '/test/worktree',
-          { worktreeNum: 1, branch: 'main', repo: 'my-repo' }
+          { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(spawnCalls.length).toBe(1);
@@ -3206,6 +3241,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
         );
 
         expect(result.success).toBe(true);
@@ -3226,6 +3262,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
           null,
         );
 
@@ -3250,6 +3287,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3276,6 +3314,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 7, branch: 'feature/x', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3312,6 +3351,7 @@ detached
           'export PORT={{WORKTREE_NUM + 3000}} && echo {{REPO}}',
           '/wt',
           { worktreeNum: 5, branch: 'feature/a', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3340,6 +3380,7 @@ detached
           'cmd',
           '/wt',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3367,6 +3408,7 @@ detached
           'cmd',
           '/wt',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3394,6 +3436,7 @@ detached
           'cmd',
           '/wt',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3430,6 +3473,7 @@ detached
           'sleep 5',
           '/tmp',
           { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+          TEST_CALLER_CONTEXT,
           null,
           100,
         );
@@ -3473,6 +3517,7 @@ detached
             'hang',
             '/test/worktree',
             { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+            TEST_CALLER_CONTEXT,
             null,
             50,
           );
@@ -3557,6 +3602,7 @@ detached
             `sh -c 'sleep ${token} & sleep ${token}; true # hook-grandchild-${crypto.randomUUID()}'`,
             '/tmp',
             { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+            TEST_CALLER_CONTEXT,
             null,
             200,
           );
@@ -3586,6 +3632,7 @@ detached
             `sh -c 'trap "" TERM; sleep ${token} # hook-grandchild-${crypto.randomUUID()}'`,
             '/tmp',
             { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+            TEST_CALLER_CONTEXT,
             null,
             200,
           );
@@ -3620,6 +3667,7 @@ detached
             'echo done',
             '/test/worktree',
             { worktreeNum: 1, branch: 'main', repo: 'my-repo' },
+            TEST_CALLER_CONTEXT,
           );
           expect(result.success).toBe(true);
         } finally {
@@ -3641,6 +3689,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
           1234,
         );
@@ -3661,6 +3710,7 @@ detached
           'echo hello',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 
@@ -3687,6 +3737,7 @@ detached
           'sleep 100',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
           500,
         );
@@ -3712,6 +3763,7 @@ detached
           'sleep 300 &',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
           200,
         );
@@ -3740,6 +3792,7 @@ detached
           'echo hi',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
           5000,
         );
@@ -3747,53 +3800,21 @@ detached
         expect(result).toEqual({ success: false, error: 'working directory not available' });
       });
 
-      // The service logger is a child created at import time, so the spy on
-      // `rootLogger.child` must be installed before the fresh module import.
-      async function lateSettleWarnsFor(settleAfterMs: number, timeoutMs: number): Promise<unknown[][]> {
-        process.env.AUTH_MODE = 'multi-user';
-        const warns: unknown[][] = [];
-        const original = rootLogger.child.bind(rootLogger);
-        const childSpy = spyOn(rootLogger, 'child').mockImplementation(((bindings: { service?: string }) => {
-          if (bindings?.service !== 'worktree-service') return original(bindings);
-          return new Proxy({} as Record<string, unknown>, {
-            get: (_t, prop) => {
-              if (prop === 'warn') return (...args: unknown[]) => warns.push(args);
-              return () => {};
-            },
-          });
-        }) as unknown as typeof rootLogger.child);
-        try {
-          runAsUserMock.responder.fn = async () => {
-            await new Promise((resolve) => setTimeout(resolve, settleAfterMs));
-            return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
-          };
-          const WorktreeService = await getWorktreeService();
-          const service = new WorktreeService({
-            worktreeRepository: mockRepo,
-            runAsUserImpl: runAsUserMock.runAsUserImpl,
-          });
-          await service.executeHookCommand(
-            'echo hi',
-            '/test/worktree',
-            { worktreeNum: 1, branch: 'main', repo: 'r' },
-            'alice-multiuser-test',
-            timeoutMs,
-          );
-          // Let a late settle (if any) run its handler.
-          await new Promise((resolve) => setTimeout(resolve, settleAfterMs + 100));
-        } finally {
-          childSpy.mockRestore();
-        }
-        return warns.filter((args) => String(args[1]).includes('finished after its deadline'));
-      }
-
-      it('elevated branch logs no late-settle warn when the command settles inside the deadline', async () => {
-        expect(await lateSettleWarnsFor(10, 2000)).toHaveLength(0);
-      });
-
-      it('elevated branch logs exactly one late-settle warn when the command settles after the deadline', async () => {
-        expect(await lateSettleWarnsFor(300, 100)).toHaveLength(1);
-      });
+      // The "late-settle warn" regression (a command that settles after its
+      // own deadline still gets its eventual exit journaled) moved to
+      // `caller-command-execution.test.ts` (Issue #2333): the warn is now
+      // emitted by that module's own child logger, reached from here only
+      // through `WorktreeService.executeHookCommand`'s bare (non-dynamic)
+      // import of the gateway -- which this file's `getWorktreeService()`
+      // cache-busting trick cannot freshen (it re-evaluates `worktree-
+      // service.js` itself, but a bare sub-import it reaches resolves to
+      // whatever instance of that module is ALREADY cached process-wide,
+      // from the first time any file reached it). Measured: the spy-based
+      // capture here passed when this test ran in isolation (no earlier
+      // test in this same file had yet forced that first resolution) and
+      // failed when the full file ran (an earlier test already had). The
+      // gateway's own test file can freshen itself directly, since there is
+      // no intermediate layer for it to reach through.
 
       it('elevated branch without a time box still waits for runAsUser', async () => {
         process.env.AUTH_MODE = 'multi-user';
@@ -3811,6 +3832,7 @@ detached
           'echo late',
           '/test/worktree',
           { worktreeNum: 1, branch: 'main', repo: 'r' },
+          TEST_CALLER_CONTEXT,
           'alice-multiuser-test',
         );
 

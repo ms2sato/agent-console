@@ -60,6 +60,7 @@ import { createWorktreeWithSession } from '@agent-console/server/src/services/wo
 import { CLAUDE_CODE_AGENT_ID } from '@agent-console/server/src/services/agent-manager';
 import { getRepositoriesDir } from '@agent-console/server/src/lib/config';
 import type { Worktree } from '@agent-console/shared';
+import type { CallerCommandContext } from '@agent-console/server/src/services/caller-command-execution';
 
 const TEST_REPO_PATH = '/test/repo-1868';
 
@@ -78,6 +79,7 @@ describe('Client-Server Boundary: DELETE worktree route resolves the owner, not 
       command: string,
       worktreePath: string,
       vars: { worktreeNum: number; branch: string; repo: string },
+      context: CallerCommandContext,
       requestUsername?: string | null,
     ) => Promise<{ success: boolean; output?: string; error?: string }>
   >(async () => ({ success: true }));
@@ -279,7 +281,7 @@ describe('Client-Server Boundary: DELETE worktree route resolves the owner, not 
     expect(mockRemoveWorktree).toHaveBeenCalledTimes(1);
     expect(mockRemoveWorktree.mock.calls[0]?.[3]).toBe('shared1');
     expect(mockExecuteHookCommand).toHaveBeenCalledTimes(1);
-    expect(mockExecuteHookCommand.mock.calls[0]?.[3]).toBe('shared1');
+    expect(mockExecuteHookCommand.mock.calls[0]?.[4]).toBe('shared1');
     expect(ctx.sessionManager.getSession(sessionId!)).toBeUndefined();
   });
 
@@ -299,6 +301,6 @@ describe('Client-Server Boundary: DELETE worktree route resolves the owner, not 
     expect(mockRemoveWorktree).toHaveBeenCalledTimes(1);
     expect(mockRemoveWorktree.mock.calls[0]?.[3]).toBe(requesterUsername);
     expect(mockExecuteHookCommand).toHaveBeenCalledTimes(1);
-    expect(mockExecuteHookCommand.mock.calls[0]?.[3]).toBe(requesterUsername);
+    expect(mockExecuteHookCommand.mock.calls[0]?.[4]).toBe(requesterUsername);
   });
 });
