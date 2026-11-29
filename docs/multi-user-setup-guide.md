@@ -1897,10 +1897,11 @@ What it verifies:
   the gate does to a tokenless call, not a configured string echoed back.
 - Negative: neither the MCP bearer token nor the provider API key appear in
   `/proc/<pid>/cmdline` or `/proc/<pid>/environ` of the elevated subprocess,
-  with an "actually executed" guard so a silently-skipped check (process
-  already exited, `/proc` unreadable) reports as a failure, not a pass. Neither
-  may appear in the cmdline of any descendant of that subprocess either, where
-  the delivered command runs.
+  with an "actually executed" guard: an unread `cmdline` (process already
+  exited, `/proc` unreadable) reports as a failure, not a pass; `environ` is
+  searched when it can be read. Neither may appear in the cmdline of any
+  descendant of that subprocess either, where the delivered command runs, and a
+  live descendant whose cmdline cannot be read fails the run.
 - (Issue #1694) Positive: scanning `/proc/*/environ` AS THE TARGET USER
   (through the real `runAsUser`, since another user's `environ` is EACCES
   for the server process) with the orphan sweep's exact match semantics

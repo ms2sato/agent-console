@@ -1265,18 +1265,34 @@ async function main(): Promise<void> {
       // argv checks below read the cmdlines of its DESCENDANTS, where the
       // delivered command runs. Collected once, after `ready`.
       const descendantArgvs: string[][] = [];
+      // Descendants still running whose cmdline could not be read: the checks
+      // below never saw them. One that exited (or is a zombie) holds no argv.
+      const uninspectedPids: number[] = [];
       if (pid !== undefined) {
         for (const descendantPid of await listDescendantPids(pid)) {
           const content = await Bun.file(`/proc/${descendantPid}/cmdline`)
             .text()
             .catch(() => '');
           const argv = content.split('\0').filter((arg) => arg !== '');
-          if (argv.length > 0) descendantArgvs.push(argv);
+          if (argv.length > 0) {
+            descendantArgvs.push(argv);
+            continue;
+          }
+          const stat = await Bun.file(`/proc/${descendantPid}/stat`)
+            .text()
+            .catch(() => '');
+          const state = stat.slice(stat.lastIndexOf(')') + 2).charAt(0);
+          if (state !== '' && state !== 'Z' && state !== 'X') uninspectedPids.push(descendantPid);
         }
       }
       // Positive control for every check over this list: an empty walk would
       // make the negative ones pass without inspecting anything.
       expect(descendantArgvs.length > 0, 'at least one descendant cmdline of the spawned wrapper was read');
+      expect(
+        uninspectedPids.length === 0,
+        'every live descendant cmdline of the spawned wrapper was read',
+        `unreadable live pids=${uninspectedPids.join(',')}`,
+      );
 
       // --- When EMBEDDED_AGENT_ENTRY_PATH is configured, the process tree
       // whose activation reached `ready` above (same run, same activation)
@@ -1315,7 +1331,7 @@ async function main(): Promise<void> {
           expect(false, `${secret.label} negative /proc check actually ran`, 'no captured value to check against');
           continue;
         }
-        let procAssertionRan = false;
+        let cmdlineRead = false;
         let leaked = false;
         if (pid !== undefined) {
           for (const procFile of ['cmdline', 'environ']) {
@@ -1323,17 +1339,18 @@ async function main(): Promise<void> {
             if (await file.exists()) {
               const content = await file.text().catch(() => null);
               if (content !== null) {
-                procAssertionRan = true;
+                if (procFile === 'cmdline') cmdlineRead = true;
                 if (content.includes(secret.value)) leaked = true;
               }
             }
           }
         }
         // A silently-skipped check (process already exited, unknown pid,
-        // unreadable /proc) is a FAILURE, not a pass -- distinct from the
-        // Linux-only graceful skip above.
+        // unreadable cmdline) is a FAILURE, not a pass -- distinct from the
+        // Linux-only graceful skip above. `environ` is searched when it can be
+        // read: another user's process may not expose it to this one.
         expect(
-          procAssertionRan,
+          cmdlineRead,
           `${secret.label} negative /proc check actually ran (not silently skipped)`,
         );
         expect(!leaked, `${secret.label} does NOT appear in /proc/${pid}/cmdline or /environ`);
