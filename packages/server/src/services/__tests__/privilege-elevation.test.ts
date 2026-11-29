@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as os from 'node:os';
 import type { FileSink } from 'bun';
-import type { FakeFileSink } from '../../__tests__/utils/fake-spawn-as-user.js';
 import {
   runAsUser,
   rmRecursiveAsUser,
@@ -19,6 +18,7 @@ import {
   isMultiUserAuthMode,
   type RunAsUserOpts,
   type RunAsUserResult,
+  type SpawnAsUserOpts,
   type SpawnFn,
   buildStdinPreambleDelivery,
 } from '../privilege-elevation.js';
@@ -1244,15 +1244,32 @@ describe('privilege-elevation', () => {
      * `spawnAsUser` does NOT await `proc.exited` (lifecycle belongs to the
      * caller), so we keep it simple: a recorded argv/options pair and a
      * FakeFileSink stub for `stdin` so consumers can call `.write()`/
-     * `.flush()`/`.end()` without touching a real subprocess.
+     * `.flush()`/`.end()` without touching a real subprocess. `sink` records
+     * every `write` / `flush` in order and can replace what they return.
      */
-    function makeFakeSpawnForSpawnAsUser(captured: CapturedSpawn[]): SpawnFn {
+    interface FakeSinkBehaviour {
+      calls?: SinkCall[];
+      write?: () => number | Promise<number>;
+      flush?: () => number | Promise<number>;
+    }
+
+    type SinkCall = { op: 'write'; bytes: Uint8Array } | { op: 'flush' };
+
+    function makeFakeSpawnForSpawnAsUser(captured: CapturedSpawn[], sink: FakeSinkBehaviour = {}): SpawnFn {
       const fakeFn: FakeSpawnFn = (args, options) => {
         captured.push({ args, options });
-        const stdinStub: FakeFileSink = {
-          write: () => 0,
+        // At runtime Bun's sink may hand back a promise from `write` too,
+        // although its type says `number`.
+        const stdinStub = {
+          write: (chunk: Uint8Array) => {
+            sink.calls?.push({ op: 'write', bytes: new Uint8Array(chunk) });
+            return sink.write ? sink.write() : 0;
+          },
           end: () => 0,
-          flush: () => Promise.resolve(0),
+          flush: () => {
+            sink.calls?.push({ op: 'flush' });
+            return sink.flush ? sink.flush() : Promise.resolve(0);
+          },
         };
         // The fake never resolves `exited` (no caller awaits it) and never
         // emits stream bytes -- only the spawn-time argv / options shape and
@@ -1311,7 +1328,7 @@ describe('privilege-elevation', () => {
         '-i',
         'sh',
         '-c',
-        'whoami',
+        expect.stringContaining('dd bs=1 count='),
       ]);
       expect(result.elevated).toBe(true);
     });
@@ -1368,33 +1385,145 @@ describe('privilege-elevation', () => {
       expect(result.ownsProcessGroup).toBe(false);
     });
 
-    it('newProcessGroup on the elevated branch wraps the command in setsid and reports elevatedGroup, not detached', () => {
+    /** Spawns elevated and returns the argv, the sink calls and the delivered shell text. */
+    function spawnElevated(opts: Omit<SpawnAsUserOpts, 'username'>) {
       process.env.AUTH_MODE = 'multi-user';
       const targetUser = `${serverUsername}-someone-else`;
       const captured: CapturedSpawn[] = [];
-      const result = spawnAsUser(
-        { username: targetUser, command: "echo 'hi' && sleep 1", cwd: '/work', newProcessGroup: true },
-        makeFakeSpawnForSpawnAsUser(captured),
-      );
-      expect(result.elevated).toBe(true);
-      expect(result.elevatedGroup).toBe(true);
-      expect(result.ownsProcessGroup).toBe(false);
-      expect(captured[0].options?.detached).toBeUndefined();
-      // cd runs first in the login shell, then the exec replaces it with setsid.
-      expect(captured[0].args.at(-1)).toBe(
-        `cd '/work' || { echo 'agent-console: working directory /work is not available' >&2; exit 125; }; exec setsid sh -c 'echo '\\''hi'\\'' && sleep 1'`,
-      );
-    });
+      const calls: SinkCall[] = [];
+      const result = spawnAsUser({ username: targetUser, ...opts }, makeFakeSpawnForSpawnAsUser(captured, { calls }));
+      // Copied synchronously: whatever is here was written before the return.
+      const atReturn = [...calls];
+      const first = atReturn[0];
+      const preambleBytes = (): Uint8Array => {
+        if (first?.op !== 'write') throw new Error('no preamble was written before spawnAsUser returned');
+        return first.bytes;
+      };
+      return {
+        result,
+        targetUser,
+        spawned: captured[0],
+        calls,
+        atReturn,
+        preambleBytes,
+        beginMarker: () => new TextDecoder().decode(preambleBytes()).split('\n', 1)[0]!,
+        shellText: () => readElevatedShellText(preambleBytes()),
+      };
+    }
 
-    it('elevated spawn without newProcessGroup keeps the command unwrapped and elevatedGroup false', () => {
-      process.env.AUTH_MODE = 'multi-user';
-      const captured: CapturedSpawn[] = [];
-      const result = spawnAsUser(
-        { username: `${serverUsername}-someone-else`, command: 'whoami' },
-        makeFakeSpawnForSpawnAsUser(captured),
-      );
-      expect(captured[0].args.at(-1)).toBe('whoami');
-      expect(result.elevatedGroup).toBe(false);
+    // Measured reach in this file, by mutating `spawnAsUser`'s elevated
+    // branch. Names: [argv] "argv is the elevation prefix and the boot line...",
+    // [writes] "writes exactly the preamble and flushes it before returning",
+    // [nothing-more] "writes nothing more on its own after returning",
+    // [setsid] "newProcessGroup puts the setsid wrapper inside the preamble...",
+    // [unwrapped] "without newProcessGroup the command is delivered unwrapped...",
+    // [rej-write] / [rej-flush] "a rejecting write / flush promise is handled...",
+    // [direct] "the direct branch writes nothing to stdin", and outside this
+    // describe [default] "...elevates and preserves FORCE_COLOR by default",
+    // [baseEnv] "elevated: ignores baseEnv...", [cwd-env] "elevated: delivers
+    // cwd/env with the command on stdin...".
+    // - dropping the preamble write fails [argv] [writes] [nothing-more]
+    //   [setsid] [unwrapped] [rej-write] [rej-flush] [baseEnv] [cwd-env];
+    // - putting the command back in argv with no preamble fails those nine and
+    //   [default];
+    // - removing the setsid wrapper fails [setsid]; so does putting `setsid`
+    //   in argv in front of the boot line;
+    // - writing the preamble in a microtask after the return fails [argv]
+    //   [writes] [nothing-more] [setsid] [unwrapped] [baseEnv] [cwd-env];
+    // - not catching a returned promise fails [rej-write] [rej-flush];
+    // - dropping the flush fails [writes] [nothing-more] [rej-write]
+    //   [rej-flush];
+    // - also writing on the direct branch fails [direct].
+    describe('elevated delivery', () => {
+      const SECRETS = {
+        command: 'echo command-marker "$HOME"\necho second-line',
+        cwd: '/cwd-marker/$id',
+        env: { PROBE: 'env-marker-$USER' },
+      };
+
+      it('argv is the elevation prefix and the boot line, with no cwd, env or command text', () => {
+        const run = spawnElevated(SECRETS);
+        const { shellArgs } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, run.beginMarker());
+
+        expect(run.spawned.args).toEqual([
+          'sudo', '-u', run.targetUser, '--preserve-env=FORCE_COLOR', '-i', ...shellArgs,
+        ]);
+        for (const text of ['command-marker', 'cwd-marker', 'env-marker', 'PROBE']) {
+          expect(run.spawned.args.join(' ')).not.toContain(text);
+        }
+      });
+
+      it('writes exactly the preamble and flushes it before returning', () => {
+        const run = spawnElevated(SECRETS);
+        const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, run.beginMarker());
+
+        expect(run.atReturn.map((call) => call.op)).toEqual(['write', 'flush']);
+        expect(Buffer.from(run.preambleBytes()).equals(Buffer.from(preamble))).toBe(true);
+      });
+
+      it('writes nothing more on its own after returning', async () => {
+        const run = spawnElevated(SECRETS);
+        await Bun.sleep(0);
+
+        expect(run.calls).toHaveLength(2);
+        expect(run.calls).toEqual(run.atReturn);
+      });
+
+      it('newProcessGroup puts the setsid wrapper inside the preamble, after cd and export, and reports elevatedGroup, not detached', () => {
+        const run = spawnElevated({
+          command: "echo 'hi' && sleep 1",
+          cwd: '/work',
+          env: { A: '1' },
+          newProcessGroup: true,
+        });
+
+        expect(run.shellText()).toBe(
+          "cd '/work' || { echo 'agent-console: working directory /work is not available' >&2; exit 125; }; export A='1'; exec setsid sh -c 'echo '\\''hi'\\'' && sleep 1'",
+        );
+        expect(run.spawned.args.join(' ')).not.toContain('setsid');
+        expect(run.result.elevatedGroup).toBe(true);
+        expect(run.result.ownsProcessGroup).toBe(false);
+        expect(run.spawned.options?.detached).toBeUndefined();
+      });
+
+      it('without newProcessGroup the command is delivered unwrapped and elevatedGroup is false', () => {
+        const run = spawnElevated({ command: 'whoami' });
+
+        expect(run.shellText()).toBe('whoami');
+        expect(run.result.elevatedGroup).toBe(false);
+      });
+
+      it.each(['write', 'flush'] as const)('a rejecting %s promise is handled, and the spawn still returns', async (op) => {
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+          process.env.AUTH_MODE = 'multi-user';
+          const calls: SinkCall[] = [];
+          const result = spawnAsUser(
+            { username: `${serverUsername}-someone-else`, command: 'whoami' },
+            makeFakeSpawnForSpawnAsUser([], { calls, [op]: () => Promise.reject(new Error(`EPIPE from ${op}`)) }),
+          );
+          await Bun.sleep(10);
+
+          expect(result.elevated).toBe(true);
+          expect(calls.map((call) => call.op)).toEqual(['write', 'flush']);
+          expect(unhandled).toEqual([]);
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+        }
+      });
+
+      it('the direct branch writes nothing to stdin', () => {
+        process.env.AUTH_MODE = 'none';
+        const calls: SinkCall[] = [];
+        spawnAsUser(
+          { username: 'alice', command: 'cat', cwd: '/tmp', env: { A: '1' }, newProcessGroup: true },
+          makeFakeSpawnForSpawnAsUser([], { calls }),
+        );
+
+        expect(calls).toEqual([]);
+      });
     });
 
     it('newProcessGroup on the direct branch never wraps the command and reports elevatedGroup false', () => {
@@ -1531,57 +1660,36 @@ describe('privilege-elevation', () => {
       expect('env' in opts).toBe(false);
     });
 
-    it('elevated: ignores baseEnv (login-shell reset is the clean base) and exports env inside the inner command', () => {
-      // Reach: forwarding baseEnv into buildInnerCommand's export list fails
-      // here (SHOULD_NOT_EXPORT appears in the argv); setting
-      // spawnOptions.env on the elevated branch fails here.
-      process.env.AUTH_MODE = 'multi-user';
-      const targetUser = `${serverUsername}-someone-else`;
-      const captured: CapturedSpawn[] = [];
-      const fakeSpawn = makeFakeSpawnForSpawnAsUser(captured);
+    it('elevated: ignores baseEnv (login-shell reset is the clean base) and exports env inside the delivered shell text', () => {
+      // Measured reach: forwarding baseEnv into the export list fails this
+      // test only; setting spawnOptions.env on the elevated branch fails this
+      // test and "elevated: delivers cwd/env with the command on stdin AND
+      // pins spawn cwd to /".
+      const run = spawnElevated({
+        command: 'bun loop.ts',
+        cwd: '/work/here',
+        baseEnv: { SHOULD_NOT_EXPORT: 'x' },
+        env: { AGENT_CONSOLE_SESSION_ID: 'sess-1', AGENT_CONSOLE_WORKER_ID: 'work-1' },
+      });
 
-      spawnAsUser(
-        {
-          username: targetUser,
-          command: 'bun loop.ts',
-          cwd: '/work/here',
-          baseEnv: { SHOULD_NOT_EXPORT: 'x' },
-          env: { AGENT_CONSOLE_SESSION_ID: 'sess-1', AGENT_CONSOLE_WORKER_ID: 'work-1' },
-        },
-        fakeSpawn,
-      );
-
-      const innerCommand = captured[0].args[captured[0].args.length - 1];
-      expect(innerCommand).toBe(
+      expect(run.shellText()).toBe(
         "cd '/work/here' || { echo 'agent-console: working directory /work/here is not available' >&2; exit 125; }; export AGENT_CONSOLE_SESSION_ID='sess-1' AGENT_CONSOLE_WORKER_ID='work-1'; bun loop.ts",
       );
-      expect(innerCommand).not.toContain('SHOULD_NOT_EXPORT');
-      const opts = captured[0].options as { env?: Record<string, string> };
+      const opts = run.spawned.options as { env?: Record<string, string> };
       expect(opts.env).toBeUndefined();
     });
 
-    it('elevated: interpolates cwd/env into the inner command AND pins spawn cwd to /', () => {
-      process.env.AUTH_MODE = 'multi-user';
-      const targetUser = `${serverUsername}-someone-else`;
-      const captured: CapturedSpawn[] = [];
-      const fakeSpawn = makeFakeSpawnForSpawnAsUser(captured);
+    it('elevated: delivers cwd/env with the command on stdin AND pins spawn cwd to /', () => {
+      const run = spawnElevated({
+        command: 'git clone https://x',
+        cwd: '/work/here',
+        env: { GIT_TERMINAL_PROMPT: '0' },
+      });
 
-      spawnAsUser(
-        {
-          username: targetUser,
-          command: 'git clone https://x',
-          cwd: '/work/here',
-          env: { GIT_TERMINAL_PROMPT: '0' },
-        },
-        fakeSpawn,
-      );
-
-      const innerCommand = captured[0].args[captured[0].args.length - 1];
-      expect(innerCommand).toBe(
+      expect(run.shellText()).toBe(
         "cd '/work/here' || { echo 'agent-console: working directory /work/here is not available' >&2; exit 125; }; export GIT_TERMINAL_PROMPT='0'; git clone https://x",
       );
-
-      const opts = captured[0].options as {
+      const opts = run.spawned.options as {
         cwd?: string;
         env?: Record<string, string>;
       };

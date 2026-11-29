@@ -9,7 +9,7 @@ paths:
 
 **Two sibling rules load alongside this one and are worth naming here, because neither is reachable from anywhere else.** Both used to load in every session and are now path-scoped, so a reader who never opens them will not stumble across them the way an always-loaded rule is stumbled across. Their scopes overlap this package but are not identical — check each file's own front matter rather than assuming they load together:
 
-- [`elevation-helpers.md`](./elevation-helpers.md) (`packages/server/**`, `scripts/**`) — the contract for `privilege-elevation.ts`'s `runAsUser` / `spawnAsUser` / `rmRecursiveAsUser` family, and the reciprocal obligations a consumer inherits (closing stdin, and what `spawnAsUser` still cannot carry in a command).
+- [`elevation-helpers.md`](./elevation-helpers.md) (`packages/server/**`, `scripts/**`) — the contract for `privilege-elevation.ts`'s `runAsUser` / `spawnAsUser` / `rmRecursiveAsUser` family, and the reciprocal obligations a consumer inherits (closing stdin, and why a command never travels in the elevation argv).
 - [`os-environment-coupling.md`](./os-environment-coupling.md) (`packages/server/**`, `scripts/**`, `docker/**`, `.github/workflows/**`) — when a change touches privilege elevation, file ownership, systemd, PAM, or login-shell init, unit tests cannot establish correctness and a real-machine smoke is mandatory. The two extra patterns are deliberate: a workflow file or a container definition can break an OS coupling without any server source changing.
 
 ## Directory Structure

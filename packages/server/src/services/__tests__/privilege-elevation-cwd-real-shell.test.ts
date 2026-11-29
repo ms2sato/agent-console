@@ -377,8 +377,18 @@ function runBoot(run: BootRun): Promise<{ code: number; out: string; count: numb
 //   fails delivery cases above;
 // - putting `cd` / `export` back in front of the `exec sh -c` fails the two
 //   "env PATH applies to the command" cases;
-// - dropping `echo .` fails no behaviour case: the count already refuses what
-//   it guarded.
+// - dropping only `echo .` (the `.` stays in the case pattern, the count and
+//   the eval) refuses a whole, untruncated read with exit 70, because the
+//   pattern requires the trailing `.`. It fails every case that expects the
+//   command to run, among them "positive control: the exact count runs the
+//   command, and caller stdin starts right after the preamble" and the
+//   `spawnAsUser` "positive control" below;
+// - dropping `echo .` consistently (case pattern, count and eval rewritten
+//   with it) fails no behaviour case, only the boot-line text pin "the boot
+//   line is one line with no `$` form the login shell would expand" in
+//   privilege-elevation.test.ts. The preamble has no trailing newline, so
+//   `$()` strips nothing from a whole read, and the count already refuses a
+//   read that lost trailing newlines.
 //
 // "drain all" stays at exit 70 under each boot-line mutation: an empty read
 // never matches. It guards against the check moving into stdin content.
@@ -556,4 +566,122 @@ describe('a login profile that reads stdin before the argv shell starts', () => 
       });
     }
   });
+});
+
+interface SpawnedRun {
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  newProcessGroup?: boolean;
+  /** Written to the returned sink: the first before any await, each later one a while after. */
+  writes?: string[];
+}
+
+/** The real `spawnAsUser` on its elevated branch, in a child, behind the emulated login shell. */
+function spawnElevated(run: SpawnedRun): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return evalInChild(
+    [
+      `import { spawnAsUser } from ${JSON.stringify(PRIVILEGE_ELEVATION_TS)};`,
+      `process.env.AUTH_MODE = 'multi-user';`,
+      `process.env.EMULATED_HOME = process.argv[2];`,
+      EMULATED_LOGIN_SHELL,
+      `const { writes = [], ...opts } = JSON.parse(process.argv[1]);`,
+      `const { subprocess, stdin } = spawnAsUser({ username: 'agent-console-emulated-user', ...opts }, emulatedSpawn);`,
+      // No await between the return and the first write: the caller's earliest possible write.
+      `for (const [index, chunk] of writes.entries()) {`,
+      `  if (index > 0) await Bun.sleep(100);`,
+      `  stdin.write(chunk);`,
+      `  await stdin.flush();`,
+      `}`,
+      `await stdin.end();`,
+      `const [stdout, stderr] = await Promise.all([new Response(subprocess.stdout).text(), new Response(subprocess.stderr).text()]);`,
+    ].join('\n'),
+    `{ stdout, stderr, exitCode: await subprocess.exited }`,
+    [JSON.stringify(run), emulatedHome],
+    emulatedHome,
+  );
+}
+
+// Measured reach in this describe, by mutating `spawnAsUser`'s elevated branch.
+// Names: [control] "positive control: the command runs...", [multi] "a
+// multi-line command runs as written", [var] "a variable assigned and read...",
+// [for] "a for loop...", [env-HOME] / [env-b] / [env-quoted] the three "env
+// value ... arrives byte for byte" cases, [cwd] "a cwd with `$` in its name...",
+// [bytes] "bytes the caller writes after the return...", [group]
+// "newProcessGroup: the shell running the command leads its own group...".
+// - dropping the preamble write fails all of [control] [multi] [var] [for]
+//   [env-HOME] [env-b] [env-quoted] [cwd] [bytes] [group];
+// - writing the preamble in a microtask after the return fails those same ten;
+// - putting the command back in argv with no preamble fails [multi] [var]
+//   [for] [env-HOME] [env-b] [env-quoted] [cwd] [group];
+// - removing the setsid wrapper fails [group];
+// - `setsid` in argv in front of the boot line instead fails nothing here (the
+//   `exec` chain keeps the group leader's pid); privilege-elevation.test.ts
+//   pins the placement;
+// - dropping the flush, or not catching a returned promise, fails nothing here.
+describe('spawnAsUser elevated delivery through the login-shell re-join (emulated)', () => {
+  let root: string;
+  let dollarDir: string;
+
+  beforeAll(async () => {
+    await assertRealFs('privilege-elevation-cwd-real-shell');
+    root = await mkdtemp(join(tmpdir(), 'spawned-delivery-'));
+    emulatedHome = join(root, 'home');
+    dollarDir = join(root, 'd$USER ${HOME}');
+    await mkdir(emulatedHome);
+    await mkdir(dollarDir);
+  });
+
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true });
+  });
+
+  it('positive control: the command runs behind the emulated login shell, in its HOME', async () => {
+    const r = await spawnElevated({ command: 'pwd' });
+    expect(r).toEqual({ stdout: `${emulatedHome}\n`, stderr: '', exitCode: 0 });
+  });
+
+  it.each([
+    ['a multi-line command', 'echo first\necho second', 'first\nsecond\n'],
+    ['a variable assigned and read', `x=set-inside\nprintf '%s\\n' "$x"`, 'set-inside\n'],
+    ['a for loop', 'for i in a b\ndo\n  echo "item $i"\ndone', 'item a\nitem b\n'],
+  ])('%s runs as written', async (_label, command, stdout) => {
+    const r = await spawnElevated({ command });
+    expect(r).toEqual({ stdout, stderr: '', exitCode: 0 });
+  });
+
+  it.each(['a$HOME-b', 'feat/a$b', `it's "quoted" $USER`])('env value %j arrives byte for byte', async (value) => {
+    const r = await spawnElevated({ command: 'printenv PROBE', env: { PROBE: value } });
+    expect(r).toEqual({ stdout: `${value}\n`, stderr: '', exitCode: 0 });
+  });
+
+  it('a cwd with `$` in its name is entered as named', async () => {
+    const r = await spawnElevated({ command: 'pwd', cwd: dollarDir });
+    expect(r).toEqual({ stdout: `${dollarDir}\n`, stderr: '', exitCode: 0 });
+  });
+
+  it('bytes the caller writes after the return, over two turns, arrive right after the preamble', async () => {
+    const r = await spawnElevated({ command: 'cat', writes: ['\nfirst $x\n', 'second\n'] });
+    expect(r).toEqual({ stdout: '\nfirst $x\nsecond\n', stderr: '', exitCode: 0 });
+  });
+
+  // `setsid` is a Linux (util-linux) program.
+  it.skipIf(Bun.which('setsid') === null)(
+    'newProcessGroup: the shell running the command leads its own group, and still reads the caller bytes',
+    async () => {
+      const probe = `echo "$$ $(ps -o pgid= -p $$ | tr -d ' ')"\ncat`;
+      const grouped = await spawnElevated({ command: probe, newProcessGroup: true, writes: ['caller\n'] });
+      const control = await spawnElevated({ command: probe, writes: ['caller\n'] });
+
+      const [ids, ...rest] = grouped.stdout.split('\n');
+      const [pid, pgid] = ids!.split(' ');
+      expect(pid).toMatch(/^\d+$/);
+      expect(pgid).toBe(pid);
+      expect(rest.join('\n')).toBe('caller\n');
+      // Control: without the option the same probe does not lead a group.
+      const [controlPid, controlPgid] = control.stdout.split('\n')[0]!.split(' ');
+      expect(controlPgid).toMatch(/^\d+$/);
+      expect(controlPgid).not.toBe(controlPid);
+    },
+  );
 });

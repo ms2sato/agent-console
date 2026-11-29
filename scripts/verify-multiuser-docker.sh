@@ -68,6 +68,7 @@
 #   - check-shared-account-binding.ts (alice + bob)
 #   - check-hook-command-elevated-delivery.ts
 #   - check-run-as-user-delivery.ts
+#   - check-spawn-as-user-delivery.ts
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -2040,6 +2041,9 @@ if [ "$SMOKES" -eq 1 ]; then
   # Env, cwd, command and caller stdin through runAsUser's elevated branch; also
   # the canary for the login shell's argument re-escaping rule.
   run_smoke "check-run-as-user-delivery" "check-run-as-user-delivery.ts" alice
+  # The same delivery on spawnAsUser's long-lived path: run_process (interactive
+  # stdin) and the conditional-wakeup shape (stdin closed at once).
+  run_smoke "check-spawn-as-user-delivery" "check-spawn-as-user-delivery.ts" alice
 
   echo
   echo "=== smoke summary (exit codes) ==="
