@@ -122,8 +122,7 @@ export function buildDirectoryListingCommand(absDir: string): string {
  * make a missing root or leaf a failure on every `realpath` (GNU's default
  * tolerates a missing last component).
  * Both arguments are ABSOLUTE. The command holds no shell variable and no `$`
- * at all: the elevated login shell expands `$` before the inner `sh -c` runs
- * (`.claude/rules/elevation-helpers.md`), so a variable would arrive empty.
+ * at all.
  * @internal Exported for testing
  */
 export function buildRealpathCommand(absRoot: string, absTarget: string): string {

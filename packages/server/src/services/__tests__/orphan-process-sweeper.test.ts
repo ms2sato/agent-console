@@ -107,14 +107,10 @@ describe('sweepOrphanProcesses (unit, injected runAsUserImpl fake)', () => {
   });
 
   it('delivers the multi-line sweep script via stdin, with command fixed to the single-line "sh -s" (never embeds the script in argv/command)', async () => {
-    // Regression test: the elevated `sudo -u <user> --preserve-env=... -i sh
-    // -c <command>` path re-joins its trailing argv into a single command
-    // line for the target login shell, collapsing embedded newlines in a
-    // multi-line `command` string -- this broke `for ... do ... done` on a
-    // real dogfood host (observed: `sh: 1: Syntax error: "do" unexpected`).
-    // `command` must therefore stay single-line ("sh -s", which reads its
-    // script from stdin); the actual multi-line script travels over
-    // `stdin`, a channel immune to the argv-join.
+    // `command` stays the single-line `sh -s`, which reads its script from
+    // stdin, and the multi-line script travels over `stdin`. This pins the
+    // caller's own delivery shape; how `runAsUser` carries both across the
+    // elevation boundary is pinned in privilege-elevation's tests.
     const calls: Array<Parameters<typeof runAsUser>[0]> = [];
     const fake: typeof runAsUser = async (opts) => {
       calls.push(opts);

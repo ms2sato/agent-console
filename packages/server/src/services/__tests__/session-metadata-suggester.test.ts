@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterAll, afterEach } from 'bun:test';
+import { readElevatedShellText } from '../../__tests__/utils/elevated-preamble.js';
 import * as os from 'node:os';
 import type { AgentDefinition } from '@agent-console/shared';
 import { mockGit } from '../../__tests__/utils/mock-git-helper.js';
@@ -488,22 +489,22 @@ describe('session-metadata-suggester', () => {
 
       expect(result.error).toBeUndefined();
       expect(spawnCalls.length).toBe(1);
-      // Elevated argv: ['sudo', '-u', <user>, '--preserve-env=FORCE_COLOR', '-i', 'sh', '-c', <inner>]
+      // Elevated argv ends in `-i sh -c <boot>`; the shell text arrives on stdin.
       const args = spawnCalls[0].args;
       expect(args[0]).toBe('sudo');
       expect(args[1]).toBe('-u');
       expect(args[2]).toBe(targetUser);
       expect(args[3]).toBe('--preserve-env=FORCE_COLOR');
       expect(args[4]).toBe('-i');
-      expect(args[5]).toBe('sh');
-      expect(args[6]).toBe('-c');
+      expect(args.slice(5, 7)).toEqual(['sh', '-c']);
+      expect(args).toHaveLength(8);
       // `sudo -i` resets env + chdirs to target HOME, so cwd / env MUST be
-      // interpolated into the inner command. The inner shell should contain
+      // written into the shell text. The inner shell should contain
       // the cd to the repo path, the env exports (`export K=v; <command>`
       // carrying TERM=dumb), and the agent command. After Issue #851, the
       // prompt is embedded directly into the agent command via shellEscape
       // (single-quoted literal), not exported as __AGENT_PROMPT__.
-      const inner = args[7];
+      const inner = readElevatedShellText(spawnCalls[0].options.stdin as Uint8Array);
       expect(inner).toContain("cd '/repo'");
       expect(inner).toMatch(/export\b[^;]*\bTERM='dumb'/);
       expect(inner).not.toContain('__AGENT_PROMPT__');

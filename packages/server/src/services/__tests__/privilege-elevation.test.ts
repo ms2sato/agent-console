@@ -20,7 +20,9 @@ import {
   type RunAsUserOpts,
   type RunAsUserResult,
   type SpawnFn,
+  buildStdinPreambleDelivery,
 } from '../privilege-elevation.js';
+import { readElevatedShellText } from '../../__tests__/utils/elevated-preamble.js';
 import { shellEscape as elevationArgsShellEscape, CWD_FAILED_SENTINEL } from '../elevation-args.js';
 
 interface CapturedSpawn {
@@ -147,6 +149,15 @@ function makeFakeSpawn(
   // the helper only consumes the FakeProc subset and the cast happens once
   // at the fake's boundary.
   return fakeFn as SpawnFn;
+}
+
+function spawnedStdin(spawned: CapturedSpawn): Uint8Array {
+  return (spawned.options as { stdin: Uint8Array }).stdin;
+}
+
+/** The per-call begin marker: the first line an elevated call put on stdin. */
+function spawnedBeginMarker(spawned: CapturedSpawn): string {
+  return new TextDecoder().decode(spawnedStdin(spawned)).split('\n', 1)[0]!;
 }
 
 const serverUsername = os.userInfo().username;
@@ -514,7 +525,7 @@ describe('privilege-elevation', () => {
         '-i',
         'sh',
         '-c',
-        'whoami',
+        expect.stringContaining('dd bs=1 count='),
       ]);
       expect(result.exitCode).toBe(0);
       expect(result.timedOut).toBe(false);
@@ -909,7 +920,7 @@ describe('privilege-elevation', () => {
         '-i',
         'sh',
         '-c',
-        'env',
+        expect.stringContaining('dd bs=1 count='),
       ]);
     });
 
@@ -935,7 +946,7 @@ describe('privilege-elevation', () => {
         '-i',
         'sh',
         '-c',
-        'env',
+        expect.stringContaining('dd bs=1 count='),
       ]);
       expect(captured[0].args.some((a) => a.startsWith('--preserve-env'))).toBe(false);
     });
@@ -984,11 +995,7 @@ describe('privilege-elevation', () => {
       }
     });
 
-    it('elevated: interpolates cwd/env into the inner command AND pins spawn cwd to / (does NOT forward opts.env)', async () => {
-      // This is the regression the CodeRabbit MAJOR finding exposed: the
-      // prior implementation silently dropped opts.cwd / opts.env because
-      // `sudo -i` resets the environment and chdirs to the target HOME. The
-      // fix is to embed them in the inner shell command.
+    it('elevated: writes cwd/env into the stdin preamble AND pins spawn cwd to / (does NOT forward opts.env)', async () => {
       process.env.AUTH_MODE = 'multi-user';
       const targetUser = `${serverUsername}-someone-else`;
       const captured: CapturedSpawn[] = [];
@@ -1004,14 +1011,12 @@ describe('privilege-elevation', () => {
         fakeSpawn,
       );
 
-      // The cwd/env MUST appear inside the inner shell command, not be lost.
-      const innerCommand = captured[0].args[captured[0].args.length - 1];
-      expect(innerCommand).toBe(
+      expect(readElevatedShellText(spawnedStdin(captured[0]))).toBe(
         "cd '/work/here' || { echo 'agent-console: working directory /work/here is not available' >&2; exit 125; }; export GIT_TERMINAL_PROMPT='0'; git clone https://x",
       );
 
       // Outer spawn options: cwd pinned to neutral '/', env NOT forwarded
-      // (would be reset by `sudo -i` and only adds noise to the spawn).
+      // (would be reset by the login shell and only adds noise to the spawn).
       const opts = captured[0].options as { cwd?: string; env?: Record<string, string> };
       expect(opts.cwd).toBe('/');
       expect(opts.env).toBeUndefined();
@@ -1065,6 +1070,147 @@ describe('privilege-elevation', () => {
 
       const opts = captured[0].options as { stdin?: unknown };
       expect(opts.stdin).toBeUndefined();
+    });
+  });
+
+  describe('runAsUser elevated delivery', () => {
+    const targetUser = `${serverUsername}-someone-else`;
+    const SECRETS = {
+      command: 'echo command-marker "$HOME"\necho second-line',
+      cwd: '/cwd-marker/$id',
+      env: { PROBE: 'env-marker-café-\u{1F600}-$USER' },
+    };
+    const PREFIX = ['sudo', '-u', targetUser, '--preserve-env=FORCE_COLOR', '-i'];
+
+    async function deliver(stdin?: string | Uint8Array): Promise<CapturedSpawn> {
+      process.env.AUTH_MODE = 'multi-user';
+      const captured: CapturedSpawn[] = [];
+      await runAsUser({ username: targetUser, ...SECRETS, stdin }, makeFakeSpawn(captured));
+      expect(captured).toHaveLength(1);
+      return captured[0];
+    }
+
+    it('without caller stdin: stdin is exactly the preamble, so the command sees end-of-file', async () => {
+      const spawned = await deliver();
+
+      const { shellArgs, preamble } = buildStdinPreambleDelivery(
+        SECRETS.command, SECRETS.cwd, SECRETS.env, spawnedBeginMarker(spawned),
+      );
+      expect(spawned.args).toEqual([...PREFIX, ...shellArgs]);
+      expect(Buffer.from(spawnedStdin(spawned)).equals(Buffer.from(preamble))).toBe(true);
+    });
+
+    it('argv carries only the boot line, with no cwd, env or command text', async () => {
+      const spawned = await deliver('caller');
+
+      expect(spawned.args.slice(0, -1)).toEqual([...PREFIX, 'sh', '-c']);
+      const boot = spawned.args.at(-1)!;
+      for (const marker of ['command-marker', 'cwd-marker', 'env-marker', 'PROBE']) {
+        expect(boot).not.toContain(marker);
+      }
+    });
+
+    it.each([
+      ['a string', 'caller-é\n', new TextEncoder().encode('caller-é\n')],
+      ['binary bytes', new Uint8Array([0x0a, 0x00, 0xff, 0x80, 0x0a]), new Uint8Array([0x0a, 0x00, 0xff, 0x80, 0x0a])],
+      ['an empty string', '', new Uint8Array()],
+    ])('with caller stdin (%s): stdin is the preamble and then those bytes, and the count is the preamble byte length', async (_label, input, expectedTail) => {
+      const spawned = await deliver(input);
+
+      const { preamble } = buildStdinPreambleDelivery(
+        SECRETS.command, SECRETS.cwd, SECRETS.env, spawnedBeginMarker(spawned),
+      );
+      const sent = Buffer.from(spawnedStdin(spawned));
+      expect(sent.equals(Buffer.concat([preamble, expectedTail]))).toBe(true);
+
+      const count = Number(/ count=(\d+) /.exec(spawned.args.at(-1)!)![1]);
+      expect(count).toBe(preamble.byteLength);
+      // Bytes, not UTF-16 code units: the non-ASCII env value makes them differ.
+      expect(count).toBeGreaterThan(new TextDecoder().decode(preamble).length);
+    });
+
+    it('the preamble is one quoted shell holding cwd, env and command, between the begin and end markers', () => {
+      const { preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, '#marker');
+
+      expect(new TextDecoder().decode(preamble)).toBe(
+        `#marker\nexec sh -c ${elevationArgsShellEscape(buildInnerCommand(SECRETS.command, SECRETS.cwd, SECRETS.env))}\n#ac-end`,
+      );
+    });
+
+    it('uses a new random begin marker on every call', () => {
+      const markers = [0, 1].map(
+        () => new TextDecoder().decode(buildStdinPreambleDelivery('true', undefined, undefined).preamble).split('\n')[0],
+      );
+
+      expect(markers[0]).toMatch(/^#ac-begin-[0-9a-f]{32}$/);
+      expect(markers[1]).toMatch(/^#ac-begin-[0-9a-f]{32}$/);
+      expect(markers[0]).not.toBe(markers[1]);
+    });
+
+    it('refuses a command that contains the begin marker as a line', () => {
+      expect(() => buildStdinPreambleDelivery('echo a\n#marker\necho b', undefined, undefined, '#marker')).toThrow(
+        'reserved delimiter line',
+      );
+      // Only a whole line counts; the same text inside a line is fine.
+      expect(() => buildStdinPreambleDelivery('echo a\necho #marker\necho b', undefined, undefined, '#marker')).not.toThrow();
+    });
+
+    it('the boot line is one line with no `$` form the login shell would expand', () => {
+      const { shellArgs, preamble } = buildStdinPreambleDelivery(SECRETS.command, SECRETS.cwd, SECRETS.env, '#marker');
+      const boot = shellArgs[2];
+
+      expect(boot).toContain('${ac}');
+      expect(boot).toContain("in '#marker'*'#ac-end.')");
+      expect(boot).toContain(`[ "$(printf %s "\${ac}" | wc -c)" -eq ${preamble.byteLength + 1} ]`);
+      expect(boot).toContain('dd bs=1 count=');
+      expect(boot).not.toContain('\n');
+      // The login shell's re-join leaves only alphanumerics, `_`, `-` and `$` unescaped.
+      expect(boot).not.toMatch(/\$[A-Za-z0-9_$-]/);
+    });
+
+    // The delivered command must behave like `sh -c <command>`. These cases run
+    // the boot line and preamble with a real shell, without the login shell's
+    // re-parse (the real-shell file covers that).
+    describe('the preamble runs a command as `sh -c <command>` would', () => {
+      function execute(argv: string[], stdin: Uint8Array | undefined) {
+        const proc = Bun.spawnSync(argv, {
+          cwd: '/',
+          stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin),
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        return { exitCode: proc.exitCode, stdout: proc.stdout.toString() };
+      }
+
+      const LARGE_COMMAND = ['cat | wc -l', ...Array<string>(600).fill(': padding line'), 'echo after'].join('\n');
+
+      it.each([
+        ['an unterminated heredoc', 'echo first\ncat <<EOF\nbody', { exitCode: 0 }],
+        ['a trailing backslash', 'echo first\necho a \\', { exitCode: 0 }],
+        ['a trailing backslash followed by a newline', 'echo first\necho a \\\n', { exitCode: 0 }],
+        ['a brace escape', 'echo first\n}\necho between\n{ :', { failed: true }],
+        ['a large command whose first line reads stdin', LARGE_COMMAND, { exitCode: 0, stdout: '0\nafter\n' }],
+        ['an unterminated quote', 'echo first\necho "open', { failed: true }],
+        ['single quotes', `echo "it's" 'a  b'`, { exitCode: 0, stdout: "it's a  b\n" }],
+        ['lines that look like the markers', 'echo first\n#ac-end\n#ac-begin\necho last', { exitCode: 0, stdout: 'first\nlast\n' }],
+      ] as Array<[string, string, { exitCode?: number; stdout?: string; failed?: boolean }]>)(
+        'for %s',
+        (_label, command, expected) => {
+          const baseline = execute(['sh', '-c', command], undefined);
+          // Pin the baseline itself, so a vacuous match cannot pass.
+          if (expected.failed) expect(baseline.exitCode).not.toBe(0);
+          if (expected.exitCode !== undefined) expect(baseline.exitCode).toBe(expected.exitCode);
+          if (expected.stdout !== undefined) expect(baseline.stdout).toBe(expected.stdout);
+          expect(baseline.stdout.length).toBeGreaterThan(0);
+
+          const { shellArgs, preamble } = buildStdinPreambleDelivery(command, undefined, undefined);
+          expect(execute(shellArgs, preamble)).toEqual(baseline);
+        },
+      );
+
+      it('the large command exceeds 8KB', () => {
+        expect(Buffer.byteLength(LARGE_COMMAND)).toBeGreaterThan(8 * 1024);
+      });
     });
   });
 

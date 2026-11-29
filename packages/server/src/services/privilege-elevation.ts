@@ -5,13 +5,13 @@
  * Semantics:
  * - `AUTH_MODE === 'multi-user'` AND `username` is set AND `username` differs
  *   from the server-process user -> elevate via `sudo -u <user>
- *   --preserve-env=... -i sh -c <innerCommand>`. Because `sudo -i` resets the
+ *   --preserve-env=... -i <shell argv>`. Because `sudo -i` resets the
  *   environment and chdirs to the target user's HOME, `cwd` and `env` cannot
- *   travel through the outer spawn options; they MUST be interpolated into
- *   `innerCommand` itself (`cd <cwd> || exit 125; export KEY=val ...;
- *   <command>`). A failed `cd` stops the shell with CWD_FAILED_EXIT_CODE
- *   before the command runs. The PTY worker builds the same shape in
- *   `elevation-args.ts`.
+ *   travel through the outer spawn options; they MUST be written into the
+ *   shell text itself (`cd <cwd> || exit 125; export KEY=val ...;
+ *   <command>`, built by `buildInnerCommand`). A failed `cd` stops the shell
+ *   with CWD_FAILED_EXIT_CODE before the command runs. The PTY worker builds
+ *   the same shape in `elevation-args.ts`.
  * - Otherwise (single-user mode, no username, or same-user) -> invoke
  *   `['sh', '-c', command]` directly with no elevation. In that branch `cwd`
  *   and `env` are passed via spawn options (the outer shell is not reset).
@@ -24,7 +24,18 @@
  * `[]` means no preservation flags are emitted. `preserveEnv` only governs
  * which OUTER env vars the elevated shell inherits via the `--preserve-env`
  * flag; the per-call `opts.env` map is delivered separately via `export`
- * statements inside the inner command.
+ * statements in the shell text.
+ *
+ * Elevated delivery: the arguments after `-i` are joined into one string, every
+ * character except alphanumerics, `_`, `-` and `$` backslash-escaped, and
+ * parsed again by the target user's login shell. Newlines are lost there and
+ * `$name` is expanded even inside quotes, so `runAsUser` puts no cwd, env or
+ * command text in argv. Its argv is a fixed `sh -c <boot>`; all three travel on
+ * stdin as a length-framed preamble, followed by `opts.stdin` untouched (or by
+ * nothing, so the command sees end-of-file). See
+ * `buildStdinPreambleDelivery`, including why the check that refuses a damaged
+ * preamble has to be in argv. `spawnAsUser` still passes cwd, env and command
+ * in argv (`buildSpawnArgs`), with the expansion described above.
  *
  * `runAsUser` timeout (`timeoutMs`): killing only the spawned wrapper would
  * leave the user-side tree (the login shell and its children) running and
@@ -38,6 +49,7 @@
  * detaches itself (own `setsid` or a double fork) before the snapshot escapes;
  * the orphan sweep (`orphan-process-sweeper.ts`) covers those.
  */
+import { randomBytes } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Subprocess, FileSink } from 'bun';
@@ -95,7 +107,10 @@ export interface RunAsUserOpts {
    * regardless of this value.
    */
   username: string | null | undefined;
-  /** Shell command (passed verbatim to `sh -c`). */
+  /**
+   * Shell command, run as `sh -c <command>` would run it. May be multi-line and
+   * use `$` on both the elevated and the non-elevated branch.
+   */
   command: string;
   cwd?: string;
   env?: Record<string, string>;
@@ -111,7 +126,8 @@ export interface RunAsUserOpts {
    * sink that reads stdin (e.g. `sh -c 'cat > <dst>'` to materialize a file
    * as the target user, see worktree-service.ts template materialization).
    * String values are encoded as UTF-8; pass a `Uint8Array` for binary
-   * content. When omitted, stdin is left as the default (inherit / no pipe).
+   * content. The command receives exactly these bytes. When omitted, the
+   * command has no input to read.
    */
   stdin?: string | Uint8Array;
 }
@@ -175,7 +191,7 @@ export function deriveCwdFailed(outcome: {
 
 /**
  * Build the `cd <cwd> || { echo ... >&2; exit 125; }; export K=v ...; <command>`
- * inner shell string used when elevation is in play. Returns `command` unchanged when there is
+ * shell string used when elevation is in play. Returns `command` unchanged when there is
  * nothing to prepend. Keys that do not match POSIX env-var naming are
  * silently dropped (with a warn log) to prevent shell injection via crafted
  * key names.
@@ -213,6 +229,82 @@ export function buildInnerCommand(
   return `${statements.join('; ')}; ${command}`;
 }
 
+/** Last line of a stdin preamble; the first is a per-call random marker. */
+const STDIN_PREAMBLE_END = '#ac-end';
+
+/** Exit code of the boot line when what it read is not the whole preamble. */
+const STDIN_PREAMBLE_INCOMPLETE_EXIT_CODE = 70;
+
+/** How to run a command elevated while its stdin stays available to the caller. */
+export interface StdinPreambleDelivery {
+  /** The trailing argv after `-i`. Carries a byte count and no caller data. */
+  shellArgs: ['sh', '-c', string];
+  /** Must be the first bytes on the child's stdin; the command's own input follows. */
+  preamble: Uint8Array;
+}
+
+/**
+ * Deliver cwd, env and command as a length-framed preamble on stdin, leaving the
+ * rest of stdin to the command. Write `preamble` first, then the command's own
+ * input (at once, or over time for a long-lived child), with nothing between.
+ *
+ * The boot line reads exactly `preamble.byteLength` bytes with `dd bs=1`: one
+ * byte per read call, so it cannot take any of the bytes that follow. `head -c`
+ * may over-read through buffering on some platforms and would eat the command's
+ * input.
+ *
+ * Fail-closed: the boot line evaluates what it read only when all of these
+ * hold, and otherwise exits 70 without running anything:
+ *
+ * - it starts with this call's `beginMarker` line,
+ * - it ends with the end marker,
+ * - its byte count is exactly the preamble's (`wc -c`, plus one for the `.`).
+ *
+ * That covers a wrong count, a truncated preamble, and something else (a login
+ * profile) having read part or all of stdin before the boot line started.
+ * Markers and count are both needed. The count alone accepts a preamble whose
+ * front was read away when the command's own input makes up the length. Markers
+ * alone cannot tell a short or long read from a whole one when the text happens
+ * to start and end right. The begin marker is random per call, so no command
+ * text can supply it; a command that nevertheless contains it as a line is
+ * refused with a throw. `echo .` keeps trailing newlines in the capture, so the
+ * checks see exactly what was read (the count would also refuse a capture that
+ * had lost them).
+ *
+ * `cd` and `export` run inside the shell that runs the command, not before it
+ * is started: an `env.PATH` applies to the command and not to finding that
+ * shell. A failed `cd` still ends the call with CWD_FAILED_EXIT_CODE.
+ *
+ * The check lives in argv on purpose. A check placed inside the stdin content
+ * does not run on a path where that content is never read.
+ *
+ * The boot line itself travels in argv through the login shell's re-parse (see
+ * the module header). It must therefore stay one line and use `$` only as
+ * `${ac}` and `$(`: `{` and `(` are escaped there, while a bare `$name` would be
+ * expanded by the login shell.
+ *
+ * `beginMarker` is a test seam; leave it to the default.
+ */
+export function buildStdinPreambleDelivery(
+  command: string,
+  cwd: string | undefined,
+  env: Record<string, string> | undefined,
+  beginMarker: string = `#ac-begin-${randomBytes(16).toString('hex')}`,
+): StdinPreambleDelivery {
+  const body = `exec sh -c ${shellEscape(buildInnerCommand(command, cwd, env))}`;
+  if (body.split('\n').includes(beginMarker)) {
+    throw new Error('Command contains a reserved delimiter line; not run');
+  }
+  const text = `${beginMarker}\n${body}\n${STDIN_PREAMBLE_END}`;
+  const length = Buffer.byteLength(text);
+  const boot =
+    `ac=$(dd bs=1 count=${length} 2>/dev/null; echo .); ` +
+    `case "\${ac}" in '${beginMarker}'*'${STDIN_PREAMBLE_END}.') ` +
+    `[ "$(printf %s "\${ac}" | wc -c)" -eq ${length + 1} ] && eval "\${ac%.}";; esac; ` +
+    `exit ${STDIN_PREAMBLE_INCOMPLETE_EXIT_CODE}`;
+  return { shellArgs: ['sh', '-c', boot], preamble: new TextEncoder().encode(text) };
+}
+
 /**
  * Call-time read of AUTH_MODE for the spawn / elevation path. Deliberately NOT
  * `serverConfig.AUTH_MODE` (validated once at module load, used by boot-time
@@ -244,6 +336,16 @@ export function shouldElevateForUser(
     username.length > 0 &&
     username !== serverUsername
   );
+}
+
+/** The elevation argv up to and including `-i`; the shell argv follows it. */
+function buildElevationPrefix(username: string, preserveEnv: readonly string[]): string[] {
+  const args = ['sudo', '-u', username];
+  if (preserveEnv.length > 0) {
+    args.push(`--preserve-env=${preserveEnv.join(',')}`);
+  }
+  args.push('-i');
+  return args;
 }
 
 /**
@@ -288,11 +390,7 @@ export function buildSpawnArgs(
     ? `exec setsid sh -c ${shellEscape(command)}`
     : command;
   const innerCommand = buildInnerCommand(groupedCommand, cwd, env);
-  const args: string[] = ['sudo', '-u', username];
-  if (preserveEnv.length > 0) {
-    args.push(`--preserve-env=${preserveEnv.join(',')}`);
-  }
-  args.push('-i', 'sh', '-c', innerCommand);
+  const args = [...buildElevationPrefix(username, preserveEnv), 'sh', '-c', innerCommand];
   return { args, elevated: true };
 }
 
@@ -412,40 +510,32 @@ export async function runAsUser(
   const preserveEnv = opts.preserveEnv ?? [...DEFAULT_PRESERVE_ENV];
   const serverUsername = os.userInfo().username;
 
-  const { args, elevated } = buildSpawnArgs(
-    opts.username,
-    opts.command,
-    preserveEnv,
-    serverUsername,
-    isMultiUserAuthMode(),
-    opts.cwd,
-    opts.env,
-  );
+  const elevated = shouldElevateForUser(opts.username);
 
-  // When elevated: cwd / env were embedded into the inner command. The outer
-  // spawn pins to a neutral cwd (see SUDO_NEUTRAL_CWD docs) and does not
-  // forward `opts.env` (it would be reset by `sudo -i` anyway and could only
-  // confuse readers of the spawn options).
-  //
-  // When NOT elevated: the outer shell is the one that runs the command, so
-  // cwd / env flow through spawn options as usual.
   const spawnOptions: Parameters<typeof Bun.spawn>[1] = {
     stdout: 'pipe',
     stderr: 'pipe',
   };
-  if (opts.stdin !== undefined) {
-    // Caller provided stdin bytes -- normalize string to UTF-8 and hand
-    // Bun.spawn the Uint8Array. Bun's `stdin` option accepts Uint8Array,
-    // Blob, ReadableStream, etc.; Uint8Array is the simplest contract.
-    const stdinBytes =
-      typeof opts.stdin === 'string'
-        ? new TextEncoder().encode(opts.stdin)
-        : opts.stdin;
-    spawnOptions.stdin = stdinBytes;
-  }
+  let args: string[];
   if (elevated) {
+    // cwd / env travel on stdin with the command (the login shell would reset
+    // them anyway), so the outer spawn pins to a neutral cwd (see
+    // SUDO_NEUTRAL_CWD) and does not forward `opts.env`.
+    const { shellArgs, preamble } = buildStdinPreambleDelivery(opts.command, opts.cwd, opts.env);
+    args = [...buildElevationPrefix(opts.username as string, preserveEnv), ...shellArgs];
+    // With no caller stdin the preamble is everything: the command sees EOF.
+    const callerStdin = opts.stdin ?? '';
+    const callerBytes = typeof callerStdin === 'string' ? new TextEncoder().encode(callerStdin) : callerStdin;
+    spawnOptions.stdin = Buffer.concat([preamble, callerBytes]);
     spawnOptions.cwd = SUDO_NEUTRAL_CWD;
   } else {
+    // The outer shell is the one that runs the command, so cwd / env / stdin
+    // flow through spawn options.
+    args = ['sh', '-c', opts.command];
+    if (opts.stdin !== undefined) {
+      // Bun's `stdin` option takes a Uint8Array; strings are UTF-8 encoded.
+      spawnOptions.stdin = typeof opts.stdin === 'string' ? new TextEncoder().encode(opts.stdin) : opts.stdin;
+    }
     if (opts.cwd !== undefined) {
       spawnOptions.cwd = opts.cwd;
     }
@@ -720,9 +810,8 @@ export async function discoverElevatedPgid(
   }
   const impl = opts.runAsUserImpl ?? runAsUser;
   const w = wrapperPid;
-  // Delivered over stdin (`sh -s`), not as the elevated command line: the
-  // target login shell re-joins and re-parses argv, which expands the loop's
-  // `$c` / `$g` / `$(...)` before the inner shell ever sees them.
+  // The probe is fed to `sh -s` on stdin. `runAsUser` keeps it, like any
+  // command, off the elevated argv.
   const script =
     `for c in $(pgrep -P ${w}) $(for x in $(pgrep -P ${w}); do pgrep -P $x; done); do\n` +
     '  g=$(ps -o pgid= -p $c | tr -d " ")\n' +
@@ -890,13 +979,10 @@ export type SpawnAsUserFn = (opts: SpawnAsUserOpts) => SpawnAsUserResult;
  * Use {@link runAsUser} when the caller wants a one-shot exec with optional
  * stdin bytes and a fixed timeout.
  *
- * Outer pipe-through-sudo behaviour is identical to the elevated stdin path
- * already in production at `worktree-service.ts:597-602`
- * (`makeUserOwnedTemplateSink.writeFile`), which feeds bytes through
- * `sudo -u <user> --preserve-env=FORCE_COLOR -i sh -c 'cat > <dst>'` via
- * `runAsUser`'s `opts.stdin`. The argv shape and the elevated/non-elevated
- * cwd / env decisions are produced by the same {@link buildSpawnArgs} pure
- * function, so unit tests on `buildSpawnArgs` cover both helpers.
+ * The argv comes from {@link buildSpawnArgs}. On the elevated branch cwd, env
+ * and command are therefore arguments of the login shell, which re-parses them:
+ * newlines are lost and `$name` is expanded there, even inside quotes. This
+ * differs from {@link runAsUser}, which delivers them over stdin.
  *
  * Lifecycle is fully the caller's responsibility -- no timeout, no auto-kill.
  */

@@ -54,11 +54,9 @@
  *     reports that as an assertion failure (exit 1), not an environment
  *     problem. Degenerate same-user mode runs the same assertions on the
  *     direct branch (signals sent from the server process).
- *     The command goes via `sh -s` with the script on stdin, NOT as `command`:
- *     the elevated login shell re-parses argv, so `$!` would be expanded early
- *     (empty) before the inner shell runs. See
- *     `.claude/rules/elevation-helpers.md` line 204 ("The same login shell also
- *     expands `$` before the inner `sh -c` runs"). Do not revert it.
+ *     The command goes via `sh -s` with the script on stdin. `runAsUser`
+ *     keeps both off the elevated argv, so `$!` reaches the shell that runs
+ *     the script.
  *   - Cleanup verification: `killAsUser` resolves normally on a non-zero
  *     exit code or a timeout (it does not reject), so the best-effort
  *     cleanup pass inspects the result's `timedOut`/`exitCode` explicitly
@@ -379,11 +377,9 @@ async function waitUntilGoneByEsrch(pid: number, timeoutMs: number): Promise<boo
 }
 
 /**
- * `runAsUser` timeout tree-kill case. The command is delivered over stdin
- * (`sh -s`) because it uses `$!`, which the elevated login shell would
- * otherwise expand before the inner shell runs (`elevation-helpers.md`). The
- * grandchild pid is also written to a pid file in /tmp so cleanup still finds
- * it when the call under test hangs.
+ * `runAsUser` timeout tree-kill case. The command is a script delivered over
+ * stdin (`sh -s`). The grandchild pid is also written to a pid file in /tmp so
+ * cleanup still finds it when the call under test hangs.
  */
 async function checkTimeoutKillsTree(username: string, degenerate: boolean, requireReaped: boolean): Promise<void> {
   const token = randomUUID();

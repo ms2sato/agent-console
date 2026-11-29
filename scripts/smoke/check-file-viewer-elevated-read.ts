@@ -88,8 +88,7 @@ export const EXPECTED_ROOT_ENTRIES: FileTreeEntry[] = [
 ];
 
 /**
- * The fixture, as a script for `sh -s` on stdin (never `command`: the elevated
- * login shell re-parses argv, which would expand `$` and collapse newlines).
+ * The fixture, as a script for `sh -s` on stdin.
  * `dir` is a path this smoke generated (letters, digits, dashes), so it is
  * safe unquoted inside single quotes.
  * @internal Exported for testing

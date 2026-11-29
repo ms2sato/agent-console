@@ -67,6 +67,7 @@
 #   - check-run-process-elevated-group-kill.ts (default arm + --expect-leak polarity arm, Issue #1953)
 #   - check-shared-account-binding.ts (alice + bob)
 #   - check-hook-command-elevated-delivery.ts
+#   - check-run-as-user-delivery.ts
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -2036,6 +2037,9 @@ if [ "$SMOKES" -eq 1 ]; then
   # Repository hook commands on the elevated path: newlines, shell variables
   # and a stdin-reading command survive the elevated login shell.
   run_smoke "check-hook-command-elevated-delivery" "check-hook-command-elevated-delivery.ts" alice
+  # Env, cwd, command and caller stdin through runAsUser's elevated branch; also
+  # the canary for the login shell's argument re-escaping rule.
+  run_smoke "check-run-as-user-delivery" "check-run-as-user-delivery.ts" alice
 
   echo
   echo "=== smoke summary (exit codes) ==="
