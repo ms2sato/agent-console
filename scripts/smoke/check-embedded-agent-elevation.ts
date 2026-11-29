@@ -1278,11 +1278,15 @@ async function main(): Promise<void> {
             descendantArgvs.push(argv);
             continue;
           }
-          const stat = await Bun.file(`/proc/${descendantPid}/stat`)
+          // Only a confirmed exit or a zombie is dropped; a state that cannot
+          // be determined counts as a live process that was not inspected.
+          const gone = await Bun.file(`/proc/${descendantPid}/stat`)
             .text()
-            .catch(() => '');
-          const state = stat.slice(stat.lastIndexOf(')') + 2).charAt(0);
-          if (state !== '' && state !== 'Z' && state !== 'X') uninspectedPids.push(descendantPid);
+            .then(
+              (stat) => ['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2).charAt(0)),
+              (err: NodeJS.ErrnoException) => err.code === 'ENOENT' || err.code === 'ESRCH',
+            );
+          if (!gone) uninspectedPids.push(descendantPid);
         }
       }
       // Positive control for every check over this list: an empty walk would
