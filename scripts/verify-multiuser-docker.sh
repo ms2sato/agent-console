@@ -48,7 +48,7 @@
 #      directory left, same name cloneable again). Numbered 11b so that nothing
 #      else is renumbered.
 #
-# --smokes additionally runs eight real-host smoke scripts
+# --smokes additionally runs these real-host smoke scripts
 # (scripts/smoke/*.ts) inside the verification container, as the service
 # user (agentconsole), against target user alice, using the workspace copy
 # docker/Dockerfile bakes at /workspace (the smokes import production
@@ -65,6 +65,8 @@
 #   - check-embedded-agent-elevation.ts --turn (ONLY with --elevation-turn; BILLABLE, Issue #1675)
 #   - check-embedded-agent-bash-env.ts
 #   - check-run-process-elevated-group-kill.ts (default arm + --expect-leak polarity arm, Issue #1953)
+#   - check-shared-account-binding.ts (alice + bob)
+#   - check-hook-command-elevated-delivery.ts
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -2031,6 +2033,9 @@ if [ "$SMOKES" -eq 1 ]; then
   # of agent-console-users -- see the scratch-repo chmod rationale in the
   # smoke's own header).
   run_smoke "check-shared-account-binding" "check-shared-account-binding.ts" alice bob
+  # Repository hook commands on the elevated path: newlines, shell variables
+  # and a stdin-reading command survive the elevated login shell.
+  run_smoke "check-hook-command-elevated-delivery" "check-hook-command-elevated-delivery.ts" alice
 
   echo
   echo "=== smoke summary (exit codes) ==="
