@@ -1,8 +1,8 @@
 /**
  * Pure unit tests for `mcp-tool-policy.ts`: no HTTP, no transport, fake
  * `sessionManager` / `repositoryManager` objects satisfying the module's own
- * minimal structural interfaces. The real end-to-end wiring (the four tool
- * handlers' call-time check, and the `/mcp` route's list-time filter) is
+ * minimal structural interfaces. The real end-to-end wiring (the blocked
+ * tools' handlers' call-time check, and the `/mcp` route's list-time filter) is
  * exercised in `mcp-server-embedded-tool-policy.test.ts`.
  */
 import { describe, it, expect } from 'bun:test';
@@ -222,7 +222,7 @@ describe('filterToolsListResponseForCaller', () => {
     expect(filtered).toBe(res);
   });
 
-  it('a caller whose own worker cannot be resolved in its own session (fail-closed) has the four blocked names removed from result.tools', async () => {
+  it('a caller whose own worker cannot be resolved in its own session (fail-closed) has the blocked names removed from result.tools', async () => {
     const { sessionManager: unresolvableSessionManager, repositoryManager: unresolvableRepositoryManager } = fakeManagers({});
     const res = toolsListResponse(ALL_NAMES);
     const filtered = await filterToolsListResponseForCaller(res, CALLER, unresolvableSessionManager, unresolvableRepositoryManager);
@@ -230,7 +230,7 @@ describe('filterToolsListResponseForCaller', () => {
     expect(body.result.tools.map((t) => t.name)).toEqual(['list_sessions']);
   });
 
-  it('a non-orchestrator embedded caller has the four blocked names removed from result.tools', async () => {
+  it('a non-orchestrator embedded caller has the blocked names removed from result.tools', async () => {
     const res = toolsListResponse(ALL_NAMES);
     const filtered = await filterToolsListResponseForCaller(
       res,

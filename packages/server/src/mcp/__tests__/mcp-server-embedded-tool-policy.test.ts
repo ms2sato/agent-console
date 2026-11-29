@@ -1,6 +1,7 @@
 /**
  * End-to-end tests for Issue #2324's embedded tool policy: `run_process` /
- * `write_process_response` / `kill_process` / `list_processes`, over the
+ * `write_process_response` / `kill_process` / `list_processes` /
+ * `create_conditional_wakeup` / `update_repository`, over the
  * REAL `createMcpApp` handler chain (real MCP JSON-RPC transport via
  * `callTool` / raw `tools/list` requests), for three caller shapes:
  *
@@ -92,6 +93,7 @@ describe('embedded tool policy (Issue #2324)', () => {
   let worktreeService: WorktreeService;
   let agentDirectory: AgentDirectory;
   let interactiveProcessManager: InteractiveProcessManager;
+  let conditionalWakeupManager: ConditionalWakeupManager;
   let registry: McpTokenRegistry;
   let osUidCounter = 50000;
 
@@ -107,13 +109,14 @@ describe('embedded tool policy (Issue #2324)', () => {
       undefined,
       INLINE_WINDOW_MS,
     );
+    conditionalWakeupManager = new ConditionalWakeupManager(() => {});
     const mcpApp = createMcpApp({
       sessionManager,
       repositoryManager,
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager,
       interactiveProcessManager,
       worktreeService,
       annotationService: new AnnotationService(),
@@ -204,6 +207,7 @@ describe('embedded tool policy (Issue #2324)', () => {
 
   afterEach(async () => {
     interactiveProcessManager.disposeAll();
+    conditionalWakeupManager.disposeAll();
     await testJobQueue.stop();
     await closeDatabase();
     cleanupMemfs();
@@ -413,15 +417,122 @@ describe('embedded tool policy (Issue #2324)', () => {
     });
   });
 
+  describe('create_conditional_wakeup', () => {
+    it('(a) tokenless: succeeds exactly as before (regression)', async () => {
+      const { sessionId, workerId } = await createWorktreeCaller('tokenless-wakeup');
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { sessionId, workerId, intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const { wakeupId } = parseToolResult(response) as { wakeupId?: unknown };
+      expect(typeof wakeupId).toBe('string');
+
+      const deleteResponse = await callTool(app, mcpSessionId, 'delete_conditional_wakeup', { wakeupId }, nextId++);
+      expect(deleteResponse.error).toBeUndefined();
+      expect(deleteResponse.result?.isError).toBeUndefined();
+      expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
+    });
+
+    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
+      const caller = await createWorktreeCaller('non-orch-wakeup');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.result?.isError).toBe(true);
+      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('create_conditional_wakeup'));
+    });
+
+    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
+      const caller = await createWorktreeCaller('orch-wakeup');
+      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const { wakeupId } = parseToolResult(response) as { wakeupId?: unknown };
+      expect(typeof wakeupId).toBe('string');
+
+      const deleteResponse = await callTool(app, mcpSessionId, 'delete_conditional_wakeup', { wakeupId }, nextId++, authHeader(token));
+      expect(deleteResponse.error).toBeUndefined();
+      expect(deleteResponse.result?.isError).toBeUndefined();
+      expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
+    });
+  });
+
+  describe('update_repository', () => {
+    it('(a) tokenless: succeeds exactly as before (regression)', async () => {
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'update_repository',
+        { repositoryId: TEST_REPO_ID, description: 'tokenless-update' },
+        nextId++,
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ repository: { id: TEST_REPO_ID, description: 'tokenless-update' } });
+    });
+
+    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
+      const caller = await createWorktreeCaller('non-orch-update-repo');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'update_repository',
+        { repositoryId: TEST_REPO_ID, description: 'blocked' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.result?.isError).toBe(true);
+      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('update_repository'));
+    });
+
+    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
+      const caller = await createWorktreeCaller('orch-update-repo');
+      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'update_repository',
+        { repositoryId: TEST_REPO_ID, description: 'allowed' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ repository: { id: TEST_REPO_ID, description: 'allowed' } });
+    });
+  });
+
   describe('tools/list filtering (A4)', () => {
-    it('(a) tokenless: all four blocked names are present (unaffected)', async () => {
+    it('(a) tokenless: all six blocked names are present (unaffected)', async () => {
       const names = await listToolNames();
       for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
         expect(names).toContain(toolName);
       }
     });
 
-    it('(b) embedded, not designated Orchestrator: all four blocked names are absent', async () => {
+    it('(b) embedded, not designated Orchestrator: all six blocked names are absent', async () => {
       const caller = await createWorktreeCaller('non-orch-list-tools');
       const token = mintToken(caller);
       const names = await listToolNames(authHeader(token));
@@ -429,11 +540,11 @@ describe('embedded tool policy (Issue #2324)', () => {
         expect(names).not.toContain(toolName);
       }
       // A non-blocked tool is still advertised -- the filter removes exactly
-      // the four names, not the whole list.
+      // the six names, not the whole list.
       expect(names).toContain('list_sessions');
     });
 
-    it('(c) embedded, designated Orchestrator: all four blocked names are present', async () => {
+    it('(c) embedded, designated Orchestrator: all six blocked names are present', async () => {
       const caller = await createWorktreeCaller('orch-list-tools');
       await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
@@ -459,7 +570,7 @@ describe('embedded tool policy (Issue #2324)', () => {
   });
 
   describe('verified TERMINAL-agent worker (regression: a bearer token alone does not make a caller "embedded")', () => {
-    it('keeps full access to all four tools despite presenting a real minted bearer token, and is never designated an Orchestrator', async () => {
+    it('keeps full access to all six tools despite presenting a real minted bearer token, and is never designated an Orchestrator', async () => {
       const caller = await createTerminalWorktreeCaller('terminal-with-token');
       const token = mintToken(caller);
 
@@ -493,9 +604,47 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(kill.error).toBeUndefined();
       expect(kill.result?.isError).toBeUndefined();
       expect(parseToolResult(kill)).toMatchObject({ killed: true });
+
+      const wakeup = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { sessionId: caller.sessionId, workerId: caller.workerId, intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(wakeup.error).toBeUndefined();
+      expect(wakeup.result?.isError).toBeUndefined();
+      const wakeupData = parseToolResult(wakeup) as { wakeupId?: unknown };
+      expect(typeof wakeupData.wakeupId).toBe('string');
+      const deleteWakeup = await callTool(
+        app,
+        mcpSessionId,
+        'delete_conditional_wakeup',
+        { wakeupId: wakeupData.wakeupId },
+        nextId++,
+        authHeader(token),
+      );
+      expect(deleteWakeup.error).toBeUndefined();
+      expect(deleteWakeup.result?.isError).toBeUndefined();
+      expect(parseToolResult(deleteWakeup)).toMatchObject({ deleted: true });
+
+      const updateRepo = await callTool(
+        app,
+        mcpSessionId,
+        'update_repository',
+        { repositoryId: TEST_REPO_ID, description: 'updated by terminal caller' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(updateRepo.error).toBeUndefined();
+      expect(updateRepo.result?.isError).toBeUndefined();
+      expect(parseToolResult(updateRepo)).toMatchObject({
+        repository: { id: TEST_REPO_ID, description: 'updated by terminal caller' },
+      });
     });
 
-    it('sees all four blocked names in tools/list, despite presenting a real minted bearer token', async () => {
+    it('sees all six blocked names in tools/list, despite presenting a real minted bearer token', async () => {
       const caller = await createTerminalWorktreeCaller('terminal-with-token-list');
       const token = mintToken(caller);
       const names = await listToolNames(authHeader(token));

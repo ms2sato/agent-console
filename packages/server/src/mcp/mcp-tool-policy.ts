@@ -39,17 +39,20 @@
 import type { McpCallerIdentity } from './mcp-auth.js';
 
 /**
- * The direct process-execution tool surface this policy restricts. Chosen
- * as the smallest set a prior exploit run actually used and the sandbox
- * hardening design names -- not every tool an embedded caller might abuse,
- * which is a later layer of that same hardening work, deliberately out of
- * scope here.
+ * The tool surface this policy restricts. Chosen as the set a prior exploit
+ * run actually used, plus other tools whose execution reaches the host (a
+ * scheduled condition-check script, a repository's hook commands) with no
+ * caller-ownership check of their own -- not every tool an embedded caller
+ * might abuse, which is a later layer of that same hardening work,
+ * deliberately out of scope here.
  */
 export const EMBEDDED_BLOCKED_TOOL_NAMES = [
   'run_process',
   'write_process_response',
   'kill_process',
   'list_processes',
+  'create_conditional_wakeup',
+  'update_repository',
 ] as const;
 
 export type EmbeddedBlockedToolName = (typeof EMBEDDED_BLOCKED_TOOL_NAMES)[number];
@@ -137,7 +140,7 @@ export function isCallerDesignatedOrchestrator(
 }
 
 /**
- * Call-time policy check for the four blocked tools above. This IS the
+ * Call-time policy check for the blocked tools above. This IS the
  * security boundary; `filterToolsListResponseForCaller`
  * below is UX only and must never be relied on for enforcement.
  *
@@ -194,7 +197,7 @@ function filterToolsListEntry(entry: unknown): unknown {
 }
 
 /**
- * UX-layer list-time filter: removes the four blocked
+ * UX-layer list-time filter: removes the blocked
  * tool entries from a `/mcp` response's `tools/list` result, for a verified
  * EMBEDDED-AGENT caller that is not its repository's designated
  * Orchestrator. Exempt callers (tokenless, a verified terminal-agent

@@ -2,7 +2,8 @@
 /**
  * Shipping-path smoke for Issue #2324 (#1045 Layer 1): the per-caller MCP
  * tool policy on `run_process` / `write_process_response` / `kill_process` /
- * `list_processes` (`packages/server/src/mcp/mcp-tool-policy.ts`, wired into
+ * `list_processes` / `create_conditional_wakeup` / `update_repository`
+ * (`packages/server/src/mcp/mcp-tool-policy.ts`, wired into
  * `packages/server/src/mcp/mcp-server.ts`).
  *
  * Architecture: an IN-PROCESS `Hono` app wrapping a real `AppContext` (real
@@ -63,14 +64,19 @@
  * call with it is exactly "as that worker".
  *
  * One run asserts, against the real `/mcp` route:
- *   - `tools/list`: A's four blocked names are ABSENT; B's and a tokenless
+ *   - `tools/list`: A's six blocked names are ABSENT; B's and a tokenless
  *     caller's are PRESENT.
- *   - `tools/call` of each of the four blocked tools: A is REFUSED with
+ *   - `tools/call` of each of the six blocked tools: A is REFUSED with
  *     `checkEmbeddedToolPolicy`'s exact error text (distinguishing "refused
  *     by policy" from each tool's own "not found"-style failure on a bogus
  *     id); B and a tokenless caller are NOT refused by the policy (B's
  *     `run_process` / `write_process_response` / `kill_process` succeed
  *     outright; a tokenless caller's succeed exactly as before this Issue).
+ *   - `create_conditional_wakeup` (+ `delete_conditional_wakeup` cleanup)
+ *     and `update_repository` (touching only the harmless `description`
+ *     field -- never `setupCommand` / `cleanupCommand` / `pauseCommand` /
+ *     `resumeCommand`, so no worktree hook ever fires in this smoke) are
+ *     driven end to end for B and a tokenless caller the same way.
  *
  * Registered in `.claude/rules/smoke-verification-server.md`.
  */
@@ -113,7 +119,14 @@ function getFreePort(): number {
   return port;
 }
 
-const EMBEDDED_BLOCKED_TOOL_NAMES = ['run_process', 'write_process_response', 'kill_process', 'list_processes'];
+const EMBEDDED_BLOCKED_TOOL_NAMES = [
+  'run_process',
+  'write_process_response',
+  'kill_process',
+  'list_processes',
+  'create_conditional_wakeup',
+  'update_repository',
+];
 
 function refusalText(toolName: string): string {
   return `embedded callers may not call \`${toolName}\` unless designated as this repository's Orchestrator`;
@@ -363,7 +376,7 @@ async function main(): Promise<void> {
     }
 
     // ===================================================================
-    // tools/call: A refused on all four, with the exact policy text,
+    // tools/call: A refused on all six, with the exact policy text,
     // distinguished from each tool's own "not found" failure on a bogus id.
     // ===================================================================
     console.log('\n==> tools/call refusal for A (non-orchestrator embedded caller)');
@@ -385,6 +398,34 @@ async function main(): Promise<void> {
         JSON.stringify(res.data),
       );
     }
+
+    const wakeupRefused = await callMcpTool(
+      mcpBaseUrl,
+      mcpSessionId,
+      'create_conditional_wakeup',
+      { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+      authA,
+    );
+    expect(wakeupRefused.isError === true, 'create_conditional_wakeup (A) is refused', JSON.stringify(wakeupRefused.data));
+    expect(
+      (wakeupRefused.data as { error?: string }).error === refusalText('create_conditional_wakeup'),
+      'create_conditional_wakeup (A) refusal text is the exact policy error',
+      JSON.stringify(wakeupRefused.data),
+    );
+
+    const updateRepoRefused = await callMcpTool(
+      mcpBaseUrl,
+      mcpSessionId,
+      'update_repository',
+      { repositoryId: repo.id, description: 'blocked-attempt' },
+      authA,
+    );
+    expect(updateRepoRefused.isError === true, 'update_repository (A) is refused', JSON.stringify(updateRepoRefused.data));
+    expect(
+      (updateRepoRefused.data as { error?: string }).error === refusalText('update_repository'),
+      'update_repository (A) refusal text is the exact policy error',
+      JSON.stringify(updateRepoRefused.data),
+    );
 
     // ===================================================================
     // tools/call: B (designated Orchestrator) and a tokenless caller are
@@ -416,6 +457,53 @@ async function main(): Promise<void> {
 
     await driveProcessLifecycle('B (designated Orchestrator)', authB, sessionB.id, workerB.id);
     await driveProcessLifecycle('tokenless (unaffected)', undefined, sessionA.id, workerA.id);
+
+    async function driveConditionalWakeup(
+      label: string,
+      authHeader: string | undefined,
+      sessionId: string,
+      workerId: string,
+    ): Promise<void> {
+      console.log(`\n==> create_conditional_wakeup end-to-end for ${label}`);
+      const created = await callMcpTool(
+        mcpBaseUrl,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        {
+          intervalSeconds: 30,
+          conditionScript: 'true',
+          onTrueMessage: 'noop',
+          ...(authHeader ? {} : { sessionId, workerId }),
+        },
+        authHeader,
+      );
+      expect(!created.isError, `create_conditional_wakeup (${label}) succeeds (not refused by policy)`, JSON.stringify(created.data));
+      const wakeupId = (created.data as { wakeupId?: string }).wakeupId;
+      if (!wakeupId || typeof wakeupId !== 'string') {
+        bail(`create_conditional_wakeup (${label}) returned no wakeupId: ${JSON.stringify(created.data)}`);
+      }
+
+      const deleted = await callMcpTool(mcpBaseUrl, mcpSessionId, 'delete_conditional_wakeup', { wakeupId }, authHeader);
+      expect(!deleted.isError, `delete_conditional_wakeup (${label}) succeeds`, JSON.stringify(deleted.data));
+    }
+
+    async function driveUpdateRepository(label: string, authHeader: string | undefined): Promise<void> {
+      console.log(`\n==> update_repository end-to-end for ${label}`);
+      const updated = await callMcpTool(
+        mcpBaseUrl,
+        mcpSessionId,
+        'update_repository',
+        { repositoryId: repo.id, description: `updated by ${label}` },
+        authHeader,
+      );
+      expect(!updated.isError, `update_repository (${label}) succeeds (not refused by policy)`, JSON.stringify(updated.data));
+    }
+
+    await driveConditionalWakeup('B (designated Orchestrator)', authB, sessionB.id, workerB.id);
+    await driveConditionalWakeup('tokenless (unaffected)', undefined, sessionA.id, workerA.id);
+
+    await driveUpdateRepository('B (designated Orchestrator)', authB);
+    await driveUpdateRepository('tokenless (unaffected)', undefined);
   } finally {
     // Teardown runs here, not at the end of the `try` body above: an
     // earlier throw (activating B, a tools/call request, a `bail(...)`)

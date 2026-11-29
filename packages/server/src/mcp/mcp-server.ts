@@ -844,6 +844,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       defaultAgentId: z.string().nullish().describe('Default agent ID for worktree creation. Empty string or null clears the value.'),
     },
     async ({ repositoryId, name, setupCommand, cleanupCommand, pauseCommand, resumeCommand, envVars, description, defaultAgentId }) => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'update_repository', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       try {
         const updates: RepositoryUpdates = {};
         if (name !== undefined) {
@@ -2395,6 +2398,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       timeoutSeconds,
       onTimeoutMessage,
     }) => {
+      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'create_conditional_wakeup', sessionManager, repositoryManager);
+      if (policyError) return errorResult(policyError.error);
+
       const self = resolveSelfIdentity(
         getMcpCallerIdentity(),
         { sessionId: requestedSessionId, workerId: requestedWorkerId },
