@@ -204,12 +204,15 @@ This is safe for the non-elevated (or bypassed-elevation, e.g. `username` equals
 **`sh -s`'s stdin is inherited by the script's own commands.** A command in the script that reads stdin (`cat`, `ssh`, `read`) consumes whatever part of the script the shell has not read yet; the rest silently never runs and the exit code can be 0. A small script the shell buffers in one read hides this. The plain `stdin: <script>` shape is therefore only correct for a script **the server itself composes** and that contains no stdin-reading command (check every command when you add one). A script whose content the server does not control (a caller-supplied or user-configured command) must use this wrapper, which keeps `command: 'sh -s'`:
 
 ```ts
-const delimiter = `AC_HOOK_${randomBytes(16).toString('hex')}`; // per call; fail if a script line equals it
-const stdin = `exec sh -c "$(cat <<'${delimiter}'\n${script}\n${delimiter}\n)" </dev/null\n`;
+const delimiter = `AC_HOOK_${randomBytes(16).toString('hex')}`; // both per call;
+const sentinel = `AC_HOOK_END_${randomBytes(16).toString('hex')}`; // fail if a script line equals either
+const stdin =
+  `ac_hook_script=$(cat <<'${delimiter}'\n${script}\n${sentinel}\n${delimiter}\n) || exit\n` +
+  `exec sh -c "\${ac_hook_script%?${sentinel}}" </dev/null\n`;
 await runAsUser({ username, command: 'sh -s', stdin });
 ```
 
-The outer shell reads the whole script into the argument of an inner `sh -c` before anything runs, and the inner shell's stdin is `/dev/null`, so the script behaves as under `sh -c <script>`. The one difference is that `$(...)` drops trailing newlines. A brace group (`{ ... } </dev/null`) is not a substitute: the script text can close the group and change the outer syntax, and an unterminated heredoc or a trailing backslash swallows the closing brace. The implementation is `buildElevatedHookStdin` in `packages/server/src/services/caller-command-execution.ts`.
+The outer shell reads the whole script into a variable before anything runs, hands it to an inner `sh -c` as one argument, and gives that shell `/dev/null` as stdin, so the script behaves as under `sh -c <script>`. The sentinel line keeps the script's trailing newlines (`$(...)` would drop them), and `|| exit` fails the call when the capture itself fails instead of running an empty script and exiting 0. A brace group (`{ ... } </dev/null`) is not a substitute: the script text can close the group and change the outer syntax, and an unterminated heredoc or a trailing backslash swallows the closing brace. The implementation is `buildElevatedHookStdin` in `packages/server/src/services/caller-command-execution.ts`.
 
 **Worked example**: `packages/server/src/services/orphan-process-sweeper.ts`'s `sweepOrphanProcesses` composes a multi-line POSIX `sh` script (`buildSweepScript`) to scan+match+kill orphan processes in one elevated invocation. The Issue #1197 Part B owner smoke on a real multi-user host caught the argv-join collapsing the script's `for` loop; the fix switched `command` from the raw multi-line script to `'sh -s'` with the script delivered via `stdin`, with no change to the script's own content.
 

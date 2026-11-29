@@ -479,7 +479,9 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       return calls[0]!;
     }
 
-    const WRAPPED_STDIN = /^exec sh -c "\$\(cat <<'(AC_HOOK_[0-9a-f]{32})'\n([\s\S]*)\n\1\n\)" <\/dev\/null\n$/;
+    // Groups: 1 = heredoc delimiter, 2 = command, 3 = end sentinel.
+    const WRAPPED_STDIN =
+      /^ac_hook_script=\$\(cat <<'(AC_HOOK_[0-9a-f]{32})'\n([\s\S]*)\n(AC_HOOK_END_[0-9a-f]{32})\n\1\n\) \|\| exit\nexec sh -c "\$\{ac_hook_script%\?\3\}" <\/dev\/null\n$/;
 
     it.each([
       ['a multi-line command', 'echo line-one\necho line-two'],
@@ -493,19 +495,23 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       expect(match![2]).toBe(command);
     });
 
-    it('uses a different heredoc delimiter on every call', async () => {
+    it('uses a new delimiter and a new, independent sentinel on every call', async () => {
       const first = WRAPPED_STDIN.exec(String((await captureElevatedOpts('echo hi')).stdin));
       const second = WRAPPED_STDIN.exec(String((await captureElevatedOpts('echo hi')).stdin));
 
       expect(first).not.toBeNull();
       expect(second).not.toBeNull();
       expect(first![1]).not.toBe(second![1]);
+      expect(first![3]).not.toBe(second![3]);
+      expect(first![3]!.slice('AC_HOOK_END_'.length)).not.toBe(first![1]!.slice('AC_HOOK_'.length));
     });
 
-    it('refuses a command that contains the delimiter as a line', () => {
-      expect(() => buildElevatedHookStdin('echo a\nDELIM\necho b', 'DELIM')).toThrow('heredoc delimiter');
-      // Only a whole line ends a heredoc; the same text inside a line is fine.
-      expect(() => buildElevatedHookStdin('echo DELIM', 'DELIM')).not.toThrow();
+    it.each(['DELIM', 'SENTINEL'])('refuses a command that contains %s as a line', (reserved) => {
+      expect(() => buildElevatedHookStdin(`echo a\n${reserved}\necho b`, 'DELIM', 'SENTINEL')).toThrow(
+        'reserved delimiter line',
+      );
+      // Only a whole line counts; the same text inside a line is fine.
+      expect(() => buildElevatedHookStdin(`echo ${reserved}`, 'DELIM', 'SENTINEL')).not.toThrow();
     });
 
     // The delivered script must behave like the non-elevated branch's
@@ -518,6 +524,10 @@ describe('runCallerHookCommand (Issue #2333)', () => {
     //   reads stdin";
     // - a brace group with `</dev/null` fails "an unterminated heredoc",
     //   "a trailing backslash", "a brace escape" and "an unterminated quote";
+    // - removing the sentinel (the command inline as `"$(cat <<...)"`) fails
+    //   "a trailing backslash followed by a newline";
+    // - removing `|| exit` fails "fails without running anything when the
+    //   command cannot be captured";
     // - dropping only `</dev/null` fails nothing here (the outer shell has
     //   already read the whole pipe); the exact-shape cases above catch it.
     describe('delivered script matches `sh -c <command>` when really executed', () => {
@@ -536,6 +546,7 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       it.each([
         ['an unterminated heredoc', 'echo first\ncat <<EOF\nbody', { exitCode: 0 }],
         ['a trailing backslash', 'echo first\necho a \\', { exitCode: 0 }],
+        ['a trailing backslash followed by a newline', 'echo first\necho a \\\n', { exitCode: 0 }],
         ['a brace escape', 'echo first\n}\necho between\n{ :', { failed: true }],
         ['a large script whose first command reads stdin', LARGE_SCRIPT, { exitCode: 0, stdout: '0\nafter\n' }],
         ['an unterminated quote', 'echo first\necho "open', { failed: true }],
@@ -555,6 +566,16 @@ describe('runCallerHookCommand (Issue #2333)', () => {
           expect(delivered).toEqual(baseline);
         },
       );
+
+      it('fails without running anything when the command cannot be captured', () => {
+        // A shell function shadows `cat`, so only the capture fails and `sh` stays reachable.
+        const script = `cat() { return 1; }\n${buildElevatedHookStdin('echo ran')}`;
+
+        const result = execute(['sh', '-s'], script);
+
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stdout).toBe('');
+      });
 
       it('the large script exceeds 8KB', () => {
         expect(Buffer.byteLength(LARGE_SCRIPT)).toBeGreaterThan(8 * 1024);

@@ -149,7 +149,8 @@ function hookTimeoutMessage(timeoutMs: number | undefined): string {
  * The elevation login shell joins and re-parses its command-line arguments, so
  * a caller's command cannot travel there: newlines collapse and `$` expands too
  * early. Here the command is carried inside a quoted heredoc, which keeps its
- * bytes literal, and is handed to an inner `sh -c`:
+ * bytes literal, is read into a shell variable, and is handed to an inner
+ * `sh -c`:
  *
  * - The command is a single argument of its own shell, so its text (unbalanced
  *   braces or quotes, an unterminated heredoc, a trailing backslash) cannot
@@ -157,23 +158,31 @@ function hookTimeoutMessage(timeoutMs: number | undefined): string {
  * - `exec ... </dev/null` gives the command an empty stdin, so a child that
  *   reads stdin cannot consume script text.
  *
- * One difference from `sh -c <command>`: command substitution drops the
- * command's trailing newlines. That is visible only when the command ends in an
- * unterminated heredoc or in a backslash followed by a newline.
+ * Command substitution drops trailing newlines, so `sentinel` is written on its
+ * own line after the command and removed again by the parameter expansion,
+ * together with the one newline in front of it. Every newline that belongs to
+ * the command survives. If capturing the command fails, `|| exit` stops the
+ * script with that status instead of running an empty command successfully.
  *
- * Throws when a line of `command` equals `delimiter`, which would end the
- * heredoc early. The default delimiter is unpredictable and new on every call.
+ * Throws when a line of `command` equals `delimiter` (which would end the
+ * heredoc early) or `sentinel`. Both defaults are unpredictable, independent of
+ * each other, and new on every call.
  *
  * @internal Exported for testing.
  */
 export function buildElevatedHookStdin(
   command: string,
   delimiter: string = `AC_HOOK_${randomBytes(16).toString('hex')}`,
+  sentinel: string = `AC_HOOK_END_${randomBytes(16).toString('hex')}`,
 ): string {
-  if (command.split('\n').includes(delimiter)) {
-    throw new Error('Hook command contains the heredoc delimiter line; not run');
+  const lines = command.split('\n');
+  if (lines.includes(delimiter) || lines.includes(sentinel)) {
+    throw new Error('Hook command contains a reserved delimiter line; not run');
   }
-  return `exec sh -c "$(cat <<'${delimiter}'\n${command}\n${delimiter}\n)" </dev/null\n`;
+  return (
+    `ac_hook_script=$(cat <<'${delimiter}'\n${command}\n${sentinel}\n${delimiter}\n) || exit\n` +
+    `exec sh -c "\${ac_hook_script%?${sentinel}}" </dev/null\n`
+  );
 }
 
 /**
