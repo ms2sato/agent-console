@@ -10,6 +10,8 @@ paths:
   - "packages/server/src/routes/artifacts.ts"
   - "packages/server/src/routes/artifacts-viewer.ts"
   - "packages/server/src/mcp/mcp-server.ts"
+  - "packages/server/src/mcp/mcp-tool-policy.ts"
+  - "scripts/smoke/check-mcp-embedded-tool-policy.ts"
   - "packages/server/src/routes/webhooks.ts"
   - "packages/server/src/services/inbound/**"
   - "packages/server/src/services/repository-manager.ts"
@@ -137,6 +139,22 @@ This is not a sibling-test requirement, so it is not part of the `preflight-chec
 **Prerequisites:** `git`, and a `claude` binary resolvable on `PATH` (the fixture spawns three real interactive `claude-code-builtin` PTYs, even though -- per the fail-closed check above -- the run never authenticates or bills).
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with `bun`, `git`, and a `claude` binary on `PATH`) — free and deterministic, no `claude` CLI turn, no provider key.
+
+## Additional Verification: MCP Embedded Tool Policy Shipping-Path E2E
+
+PRs touching `checkEmbeddedToolPolicy` / `isCallerDesignatedOrchestrator` / `filterToolsListResponseForCaller` in `packages/server/src/mcp/mcp-tool-policy.ts`, the `run_process` / `write_process_response` / `kill_process` / `list_processes` / `create_conditional_wakeup` / `update_repository` tool handlers in `packages/server/src/mcp/mcp-server.ts`, or the `.all('/mcp', ...)` route's `tools/list` filter in that same file, must run `bun scripts/smoke/check-mcp-embedded-tool-policy.ts` locally before pushing (Issue #2324, #1045 Layer 1).
+
+Architecture: an IN-PROCESS `Hono` app wrapping a real `AppContext` (real SQLite under a disposable `AGENT_CONSOLE_HOME`) and the real `createMcpApp` -- modeled on `check-fatal-incarnation-replacement.ts`, not a spawned `bun src/index.ts` child process. The real subprocess here is each embedded-agent worker's own `sh -> bun -> claude` tree, spawned via the real, unmocked `spawnAsUser`/activation path. It drives two real `claude-sdk` embedded-agent workers (`CLAUDE_SDK_AGENT_ID`) in two real worktree sessions against one real disposable git repository (`createScratchGitRepo` + real `git worktree add`): worker A (ordinary, never calls `set_orchestrator_session`) and worker B, designated as its repository's Orchestrator through a REAL `/mcp` `tools/call` of `set_orchestrator_session` using B's own captured bearer token (sessionId omitted, self-resolved).
+
+**FREE AND DETERMINISTIC -- no turn is ever sent to either worker.** Per `sdk-engine.ts`'s own header comment (confirmed by reading the module, not merely assumed), `query()` establishes the live SDK session -- and therefore the real `claude` CLI subprocess -- exactly once, at construction, but no provider request is made until a message is actually pushed onto the SDK's own `AsyncIterable` streaming-input queue; activation alone spawns the process tree without billing. **Fails closed independently of that premise**, the same `isolated-claude-config.ts` discipline as `check-mcp-pause-resume.ts`: every Claude Code / Anthropic auth-related environment variable is stripped from this script's own `process.env` before either worker is activated (the embedded-agent spawn's `baseEnv` is derived from this process's env at spawn time), and an isolated, credential-free `CLAUDE_CONFIG_DIR` is seeded and asserted via `assertNoClaudeAuth` before the `AppContext` -- and therefore any spawn -- exists.
+
+**Token capture is a deliberate, documented divergence from `check-embedded-agent-elevation.ts`'s header-sniffing middleware**: this script wraps `ctx.mcpTokenRegistry.mint` to record every minted identity's token (the same "observation seam, not a behaviour change" pattern `check-fatal-incarnation-replacement.ts` already uses), rather than sniffing a header off a request the worker might make on its own -- since no turn is ever sent, nothing guarantees the worker's own loop makes any unprompted `/mcp` call for a middleware to observe.
+
+One run asserts, against the real `/mcp` route: `tools/list` omits the six blocked tool names for A (non-orchestrator) and includes them for B (designated Orchestrator) and for a tokenless caller (regression, unaffected); `tools/call` of each of the six blocked tools refuses A with `checkEmbeddedToolPolicy`'s exact error text (distinguished from each tool's own "not found"-style failure on a bogus id, by checking the error text itself); the full `run_process` -> `write_process_response` -> `list_processes` -> `kill_process` lifecycle succeeds end to end for both B and a tokenless caller; and `create_conditional_wakeup` (+ `delete_conditional_wakeup` cleanup) and `update_repository` (touching only the harmless `description` field) are each driven end to end for B and a tokenless caller the same way.
+
+This is not a sibling-test requirement, so it is not part of the `preflight-check.js` coverage patterns in `test-trigger.md`. It is a manual gate, never a CI job.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with `bun` and `git`) — free and deterministic, no `claude` CLI turn, no provider key.
 
 ## Backfilled sections (Issue #1637)
 
