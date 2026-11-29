@@ -682,76 +682,71 @@ describe('findDefaultFiles — live-tree scanned-file-count regression pin (R4, 
   });
 });
 
-describe('findDefaultFiles + runCheck — plugins/** root (Issue #2323)', () => {
+describe('findDefaultFiles + runCheck — plugins/** and repo-root .claude-plugin/** (Issue #2323)', () => {
   // Mirrors the scripts/** addition this same DEFAULT_PATTERNS entry was
   // modeled on (Issue #1491): discovery across nested directories and
   // non-.md extensions, and that runCheck actually flags a violation
-  // found under the new root.
+  // found under either root. The marketplace manifest lives at the repo
+  // root's `.claude-plugin/` (Option C layout); the plugin itself lives
+  // under `plugins/agent-console-skills/`.
   function makePluginsFixture() {
     const root = mkdtempSync(join(tmpdir(), 'lang-check-plugins-'));
-    mkdirSync(join(root, 'plugins/agent-console-marketplace/.claude-plugin'), { recursive: true });
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true });
+    mkdirSync(join(root, 'plugins/agent-console-skills/.claude-plugin'), { recursive: true });
     mkdirSync(
-      join(root, 'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin'),
-      { recursive: true },
-    );
-    mkdirSync(
-      join(root, 'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage'),
+      join(root, 'plugins/agent-console-skills/skills/agent-console-usage'),
       { recursive: true },
     );
     return root;
   }
 
-  it('discovers marketplace.json, plugin.json, and a nested SKILL.md under plugins/**', async () => {
+  it('discovers marketplace.json under .claude-plugin/**, plugin.json and a nested SKILL.md under plugins/**', async () => {
     const root = makePluginsFixture();
     try {
+      writeFileSync(join(root, '.claude-plugin/marketplace.json'), '{}\n');
       writeFileSync(
-        join(root, 'plugins/agent-console-marketplace/.claude-plugin/marketplace.json'),
+        join(root, 'plugins/agent-console-skills/.claude-plugin/plugin.json'),
         '{}\n',
       );
       writeFileSync(
-        join(root, 'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin/plugin.json'),
-        '{}\n',
-      );
-      writeFileSync(
-        join(
-          root,
-          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
-        ),
+        join(root, 'plugins/agent-console-skills/skills/agent-console-usage/SKILL.md'),
         '# Clean English skill.\n',
       );
-      // Outside plugins/** entirely — must NOT be included.
+      // Outside plugins/** and .claude-plugin/** entirely — must NOT be included.
       writeFileSync(join(root, 'package.json'), '{}');
 
       const files = await findDefaultFiles({ cwd: root });
       expect(files).toEqual([
-        'plugins/agent-console-marketplace/.claude-plugin/marketplace.json',
-        'plugins/agent-console-marketplace/agent-console-skills/.claude-plugin/plugin.json',
-        'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+        '.claude-plugin/marketplace.json',
+        'plugins/agent-console-skills/.claude-plugin/plugin.json',
+        'plugins/agent-console-skills/skills/agent-console-usage/SKILL.md',
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('runCheck flags a violation inside a SKILL.md under plugins/**', async () => {
+  it('runCheck flags a violation inside a SKILL.md under plugins/** and inside marketplace.json under .claude-plugin/**', async () => {
     const root = makePluginsFixture();
     try {
       writeFileSync(
-        join(
-          root,
-          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
-        ),
+        join(root, 'plugins/agent-console-skills/skills/agent-console-usage/SKILL.md'),
         '# 日本語の見出し\n',
+      );
+      writeFileSync(
+        join(root, '.claude-plugin/marketplace.json'),
+        '{ "description": "日本語の説明" }\n',
       );
 
       const result = await runCheck({ cwd: root });
       const offenders = new Set(result.violations.map((v) => v.file));
       expect(offenders).toEqual(
         new Set([
-          'plugins/agent-console-marketplace/agent-console-skills/skills/agent-console-usage/SKILL.md',
+          'plugins/agent-console-skills/skills/agent-console-usage/SKILL.md',
+          '.claude-plugin/marketplace.json',
         ]),
       );
-      expect(result.filesWithViolations).toBe(1);
+      expect(result.filesWithViolations).toBe(2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

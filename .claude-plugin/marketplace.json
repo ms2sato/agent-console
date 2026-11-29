@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "agent-console-skills",
-      "source": "./agent-console-skills",
+      "source": "./plugins/agent-console-skills",
       "description": "Usage skills for agents running on AgentConsole."
     }
   ]
