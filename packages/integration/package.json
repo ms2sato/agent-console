@@ -15,7 +15,7 @@
     "@agent-console/embedded-agent": "*",
     "@agent-console/server": "*",
     "@agent-console/shared": "*",
-    "@happy-dom/global-registrator": "^20.0.11",
+    "@happy-dom/global-registrator": "^21.0.4",
     "@testing-library/react": "^16.3.1",
     "@testing-library/user-event": "^14.6.1",
     "@types/bun": "^1.1.14",
