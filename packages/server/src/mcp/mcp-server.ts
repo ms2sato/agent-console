@@ -4344,8 +4344,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
     // The runtime Context objects are fully compatible; only the TypeScript types differ.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const res = await transport.handleRequest(c as any);
-    // UX-layer `tools/list` filter: removes the four
-    // blocked process-execution tools from a non-orchestrator embedded
+    // UX-layer `tools/list` filter: removes the six
+    // blocked tools from a non-orchestrator embedded
     // caller's view. Runs AFTER the real response is built, inside the
     // same `mcpCallerStorage.run(...)` continuation `createMcpAuthMiddleware`
     // established above, so `getMcpCallerIdentity()` resolves correctly
