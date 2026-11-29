@@ -1898,7 +1898,9 @@ What it verifies:
 - Negative: neither the MCP bearer token nor the provider API key appear in
   `/proc/<pid>/cmdline` or `/proc/<pid>/environ` of the elevated subprocess,
   with an "actually executed" guard so a silently-skipped check (process
-  already exited, `/proc` unreadable) reports as a failure, not a pass.
+  already exited, `/proc` unreadable) reports as a failure, not a pass. Neither
+  may appear in the cmdline of any descendant of that subprocess either, where
+  the delivered command runs.
 - (Issue #1694) Positive: scanning `/proc/*/environ` AS THE TARGET USER
   (through the real `runAsUser`, since another user's `environ` is EACCES
   for the server process) with the orphan sweep's exact match semantics
@@ -1937,10 +1939,12 @@ What it verifies:
 - (Issue #1668, OPT-IN — set `EMBEDDED_AGENT_ENTRY_PATH` before invoking to
   exercise it, since this smoke's default checkout has no
   `dist/embedded-agent.js` sibling) When configured, a positive
-  `/proc/<pid>/cmdline` assertion — PAIRED in the same run with the `ready`
-  assertion above (same activation, same pid, no separate re-run) — confirms
-  the real elevated subprocess both received the configured path as its
-  spawn argv AND actually executed it to a working init handshake as the
+  `/proc/<pid>/cmdline` assertion over the descendants of the spawned wrapper
+  (the wrapper's own argv holds only a fixed boot line, because the command
+  travels on stdin) — PAIRED in the same run with the `ready` assertion above
+  (same activation, no separate re-run) — confirms the real elevated
+  subprocess both received the configured path as an argv element AND
+  actually executed it to a working init handshake as the
   second OS user. This closes the gap the smoke's own header comment
   documents: without this pairing, `resolveEmbeddedAgentEntryPath()`'s
   `'bundle'` branch (the one a real bundled production deploy takes) is

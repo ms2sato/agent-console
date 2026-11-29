@@ -1289,7 +1289,8 @@ async function main(): Promise<void> {
         const seen = JSON.stringify(descendantArgvs);
         expect(
           descendantArgvs.some((argv) => argv.includes(configuredEntryPath)),
-          'a descendant of the spawned wrapper runs the configured EMBEDDED_AGENT_ENTRY_PATH (short-circuit reached the actual spawn)',
+          // The tier-3 driver greps this label's leading text.
+          'the real elevated subprocess was spawned with the configured EMBEDDED_AGENT_ENTRY_PATH (a descendant of the wrapper runs it)',
           `configured='${configuredEntryPath}'; descendant argvs=${seen}`,
         );
         expect(
