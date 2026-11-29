@@ -22,6 +22,7 @@ const TEST_CALLER_CONTEXT: CallerCommandContext = {
   originSessionId: 'test-session',
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 /**

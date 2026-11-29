@@ -27,7 +27,8 @@
  * pattern, `mcpAuthMode: 'off'` so tokenless and tokened calls coexist in
  * the same harness).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 import { Hono } from 'hono';
 import * as os from 'os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
@@ -305,6 +306,52 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+    });
+
+    // Issue #2348 (Layer 2 PR B2): the CallerCommandContext.sandboxConfig /
+    // bashRules split's embedded-agent-caller half (pre-pr-completeness.md
+    // Q11's "handler-level test" item). The terminal-agent-caller half of
+    // the same split is pinned in `mcp-server.test.ts` (that file's
+    // `JsonSessionRepository` fixture cannot satisfy the designation FK
+    // this case needs, which is exactly why it lives here instead).
+    it('(e) embedded, designated Orchestrator, with a cached sandbox resolution: sandboxConfig equals it, bashRules stays null', async () => {
+      const caller = await createWorktreeCaller('sandbox-run');
+      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
+      const token = mintToken(caller);
+
+      // The cached resolution a real activation would have set; spied
+      // directly (same public accessor the handler reads) rather than
+      // waiting on a real embedded-agent activation. The sentinel deny
+      // pattern inside it must NOT reach `context.bashRules` -- that field
+      // stays null for an embedded caller regardless of what its own
+      // sandboxConfig carries.
+      const cachedResolution: EmbeddedAgentSandboxResolution = {
+        status: 'resolved',
+        config: {
+          enabled: false,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: ['should-not-leak-into-terminal-bashRules'], allow: [], ask: [] },
+        },
+      };
+      const resolutionSpy = spyOn(sessionManager, 'getEmbeddedAgentSandboxResolution').mockImplementation(
+        (workerId: string) => (workerId === caller.workerId ? cachedResolution : null),
+      );
+      const runProcessSpy = spyOn(interactiveProcessManager, 'runProcess');
+      try {
+        const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+        expect(response.error).toBeUndefined();
+        expect(response.result?.isError).toBeUndefined();
+
+        expect(runProcessSpy).toHaveBeenCalledTimes(1);
+        const params = runProcessSpy.mock.calls[0]![0];
+        expect(params.context.callerKind).toBe('embedded-agent');
+        expect(params.context.sandboxConfig).toEqual(cachedResolution);
+        expect(params.context.bashRules).toBeNull();
+      } finally {
+        runProcessSpy.mockRestore();
+        resolutionSpy.mockRestore();
+      }
     });
   });
 

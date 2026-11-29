@@ -52,11 +52,12 @@ import {
 import { toWireBookmark } from '../lib/bookmark-wire.js';
 import { emitTodosUpdated } from '../lib/todo-triggers.js';
 import { serverConfig } from '../lib/server-config.js';
-import { resolveRequestUsername } from '../services/resolve-spawn-username.js';
+import { resolveRequestUsername, resolveSpawnUsername } from '../services/resolve-spawn-username.js';
 import {
   EmbeddedAgentActivationError,
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
+import { resolveEmbeddedAgentSandboxConfig } from '../services/embedded-agent-sandbox-config.js';
 import {
   McpTokenRegistry,
   resolveMcpAuthMode,
@@ -72,7 +73,11 @@ import {
   isEmbeddedAgentCaller,
   isCallerDesignatedOrchestrator,
 } from './mcp-tool-policy.js';
-import type { CallerCommandContext } from '../services/caller-command-execution.js';
+import {
+  BashPermissionDeniedError,
+  type CallerCommandContext,
+  type CallerKind,
+} from '../services/caller-command-execution.js';
 import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
@@ -111,6 +116,15 @@ const logger = createLogger('mcp');
  * `backoffFactor` 2) stay allowed.
  */
 const RUN_PROCESS_WAKEUP_REFUSAL_BELOW_SECONDS = 120;
+
+/**
+ * Bound for the `command` field logged at the Bash permission gate's
+ * rejection point (`bash-permission-rule-blocked`). Same local-constant +
+ * `.slice(0, N)` convention as `embedded-agent-worker-service.ts`'s
+ * `STDERR_LOG_CAP` -- there is no shared truncation helper in this
+ * codebase.
+ */
+const COMMAND_LOG_TRUNCATION_LENGTH = 500;
 
 // ---------- Response helpers ----------
 
@@ -546,6 +560,14 @@ export interface McpDependencies {
    * Defaults to resolveMcpAuthMode() (env resolution; default `warn`).
    */
   mcpAuthMode?: McpAuthMode;
+  /**
+   * Test seam: injected `resolveEmbeddedAgentSandboxConfig` (the #2347
+   * settings.json resolver `run_process`'s Bash permission gate reads
+   * `bashRules` from). Defaults to the real implementation. Lets a test
+   * plant a deny/ask/allow rule set without a real settings.json file or
+   * real elevation.
+   */
+  resolveEmbeddedAgentSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
 }
 
 // ---------- Factory ----------
@@ -580,6 +602,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
   // canonical source as the `serverConfig.AUTH_MODE` check two lines below.
   const mcpTokenRegistry = deps.mcpTokenRegistry ?? new McpTokenRegistry();
   const mcpAuthMode = deps.mcpAuthMode ?? resolveMcpAuthMode(undefined, serverConfig.AUTH_MODE);
+  const resolveEmbeddedAgentSandboxConfigFn =
+    deps.resolveEmbeddedAgentSandboxConfigFn ?? resolveEmbeddedAgentSandboxConfig;
   if (serverConfig.AUTH_MODE === 'multi-user' && mcpAuthMode === 'warn') {
     logger.info('MCP caller identity running in warn mode for AUTH_MODE=multi-user (the default for every auth mode since PR #1109; opt into stricter checking via AGENT_CONSOLE_MCP_AUTH=enforce; enforce-by-default is not planned -- see closed Issue #1107 for the prerequisites) (docs/design/embedded-agent-worker.md § "MCP caller identity")');
   }
@@ -2603,6 +2627,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
       if (!self.ok) return errorResult(self.error);
       const { sessionId, workerId } = self;
 
+      // Hoisted so the catch block below can log which caller kind was
+      // blocked (set once `callerKind` is known, inside the try).
+      let callerKindForLog: CallerKind | undefined;
+
       try {
         const session = sessionManager.getSession(sessionId);
         if (!session) {
@@ -2640,16 +2668,49 @@ export function createMcpApp(deps: McpDependencies): Hono {
           { toolName: 'run_process', sessionId },
         );
 
-        // Caller-command provenance, threaded into the
-        // gateway for logging only -- it does not change behavior here.
+        // Caller-command provenance, threaded into the gateway. `sandboxConfig`
+        // is logging only (not yet acted on anywhere); `bashRules` is read by
+        // `spawnCallerCommand`'s Bash permission gate below -- a best-effort
+        // string guard, NOT a security boundary.
         const callerIdentity = getMcpCallerIdentity();
+        const callerKind: CallerKind =
+          callerIdentity === null
+            ? 'tokenless'
+            : isEmbeddedAgentCaller(callerIdentity, sessionManager)
+              ? 'embedded-agent'
+              : 'terminal-agent';
+        callerKindForLog = callerKind;
+
+        // Resolved per-call (not cached): terminal workers have no
+        // activation-lifecycle hook analogous to
+        // `EmbeddedAgentWorkerService.activate()` to cache against. Only for
+        // a terminal-agent caller -- an embedded caller is already refused
+        // this tool entirely by `checkEmbeddedToolPolicy` above, and a
+        // tokenless caller has no identity to resolve a settings.json
+        // hierarchy from (explicit, accepted gap -- see the Issue). The
+        // resolver's own failure must never fail this call: log and degrade
+        // to empty rules, same discipline as
+        // `EmbeddedAgentWorkerService.activate`'s `sandboxConfig` resolution.
+        let bashRules: { deny: string[]; ask: string[]; allow: string[] } | null = null;
+        if (callerKind === 'terminal-agent') {
+          try {
+            const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
+            const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
+              username: spawnUsername,
+              projectPath: cwd ?? session.locationPath,
+            });
+            bashRules = resolvedSandboxConfig.bashRules;
+          } catch (error) {
+            logger.warn(
+              { sessionId, workerId, err: error },
+              'Failed to resolve Bash permission rules for run_process; proceeding without rules',
+            );
+            bashRules = { deny: [], ask: [], allow: [] };
+          }
+        }
+
         const context: CallerCommandContext = {
-          callerKind:
-            callerIdentity === null
-              ? 'tokenless'
-              : isEmbeddedAgentCaller(callerIdentity, sessionManager)
-                ? 'embedded-agent'
-                : 'terminal-agent',
+          callerKind,
           originSessionId: sessionId,
           isDesignatedOrchestrator: callerIdentity
             ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
@@ -2661,6 +2722,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           // it yet.
           sandboxConfig:
             worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null,
+          bashRules,
         };
 
         const process = await interactiveProcessManager.runProcess({
@@ -2705,6 +2767,29 @@ export function createMcpApp(deps: McpDependencies): Hono {
           note: `Still running: ${PROCESS_WAKES_ITSELF}`,
         });
       } catch (err) {
+        // Best-effort Bash permission guard rejection -- a policy decision,
+        // not a system failure: logged at `info`, and returned as a
+        // structured `{success:false,error}` tool result rather than an
+        // MCP-protocol-level error (`errorResult`), same convention as
+        // `pauseCommandResult`/`resumeCommandResult`'s embedded
+        // `HookCommandResult` shape elsewhere in this file.
+        if (err instanceof BashPermissionDeniedError) {
+          const { matchedRule } = err;
+          logger.info(
+            {
+              event: 'bash-permission-rule-blocked',
+              sessionId,
+              workerId,
+              callerKind: callerKindForLog,
+              matchedPattern: matchedRule.pattern,
+              matchedMode: matchedRule.mode,
+              matchedSubcommand: matchedRule.subcommand,
+              command: command.slice(0, COMMAND_LOG_TRUNCATION_LENGTH),
+            },
+            'run_process blocked by caller Bash permission rule',
+          );
+          return textResult({ success: false, error: err.message });
+        }
         const message = err instanceof Error ? err.message : 'Unknown error';
         logger.error({ err, sessionId, workerId }, 'run_process failed');
         return errorResult(message);

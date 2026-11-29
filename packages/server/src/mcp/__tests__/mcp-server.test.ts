@@ -35,7 +35,7 @@ import { AnnotationService } from '../../services/annotation-service.js';
 import { InterSessionMessageService } from '../../services/inter-session-message-service.js';
 import { PROCESS_WAKES_ITSELF, TIMER_REFUSED_PROCESS_RUNNING } from '../../services/process-output-router.js';
 import { SingleUserMode } from '../../services/user-mode.js';
-import { createMcpApp } from '../mcp-server.js';
+import { createMcpApp, type McpDependencies } from '../mcp-server.js';
 import { McpTokenRegistry, type McpAuthMode } from '../mcp-auth.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { rootLogger } from '../../lib/logger.js';
@@ -43,7 +43,12 @@ import { createWorktreeWithSession } from '../../services/worktree-creation-serv
 import { deleteWorktree, _getDeletionsInProgress } from '../../services/worktree-deletion-service.js';
 import type { SuggestSessionMetadataFn } from '../../services/session-metadata-suggester.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
-import type { AgentDirectoryEntry, EmbeddedAgentDefinition, AppServerMessage, InteractiveProcessInfo } from '@agent-console/shared';
+import type {
+  AgentDirectoryEntry,
+  EmbeddedAgentDefinition,
+  AppServerMessage,
+  InteractiveProcessInfo,
+} from '@agent-console/shared';
 import type { PersistedWorker } from '../../repositories/persisted-types.js';
 import type {
   DeferredWorkerNotificationRecord,
@@ -487,10 +492,17 @@ describe('MCP Server Tools', () => {
        * to the real production function.
        */
       deleteWorktree?: typeof deleteWorktree;
+      /**
+       * Test seam (Issue #2348): injected `resolveEmbeddedAgentSandboxConfig`
+       * override, letting a test plant a Bash permission rule set for
+       * `run_process`'s terminal-agent gate without a real settings.json
+       * file or real elevation. Defaults to the real implementation.
+       */
+      resolveEmbeddedAgentSandboxConfigFn?: McpDependencies['resolveEmbeddedAgentSandboxConfigFn'];
     },
   ): Promise<void> {
     const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: testEmbeddedAgentManagerStub });
-    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree: authOpts?.deleteWorktree ?? deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry });
+    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree: authOpts?.deleteWorktree ?? deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry, resolveEmbeddedAgentSandboxConfigFn: authOpts?.resolveEmbeddedAgentSandboxConfigFn });
     app = new Hono();
     app.route('', mcpApp);
 
@@ -6484,8 +6496,158 @@ describe('MCP Server Tools', () => {
           originSessionId: sessionId,
           isDesignatedOrchestrator: false,
           sandboxConfig: null,
+          bashRules: null,
         });
         runProcessSpy.mockRestore();
+      });
+
+      // Issue #2348 (Layer 2 PR B2): the handler now reads/populates two
+      // caller-kind-dependent fields on the CallerCommandContext it builds --
+      // `sandboxConfig` (embedded-agent caller, cached at worker activation)
+      // and `bashRules` (terminal-agent caller, resolved per-call). The
+      // embedded-agent-caller half of this pin lives in
+      // `mcp-server-embedded-tool-policy.test.ts` instead of here: this
+      // file's `SessionManager` uses `JsonSessionRepository` (see the
+      // `set_orchestrator_session / clear_orchestrator_session` describe's
+      // own header comment above), so `repository_orchestrator_sessions`'s
+      // real FK to `sessions.id` can never be satisfied here -- an embedded
+      // caller can never become its repository's designated Orchestrator in
+      // THIS file's fixture, and `run_process` refuses every embedded
+      // caller that is not one (#2324). The sibling file's `SessionManager`
+      // is backed by `SqliteSessionRepository` specifically to satisfy that
+      // FK (see its own header comment), so the designation half of this
+      // split test is pinned there instead, next to the real designation.
+      describe('CallerCommandContext sandboxConfig / bashRules split by caller kind', () => {
+        it('terminal-agent caller -> bashRules is populated (even if empty) and sandboxConfig stays null', async () => {
+          const alice = await userRepository.upsertByOsUid(93480, 'alice-2348', '/home/alice-2348');
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async () => ({
+              enabled: false,
+              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              network: { allowedDomains: [], deniedDomains: [] },
+              bashRules: { deny: [], allow: [], ask: [] },
+            }),
+          });
+
+          const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
+          try {
+            const response = await callTool(
+              app,
+              mcpSessionId,
+              'run_process',
+              { command: 'echo hi', sessionId: session.id, workerId },
+              nextId++,
+              { Authorization: `Bearer ${token}` },
+            );
+            expect(response.result?.isError).toBeUndefined();
+
+            expect(runProcessSpy).toHaveBeenCalledTimes(1);
+            const params = runProcessSpy.mock.calls[0]![0];
+            expect(params.context.callerKind).toBe('terminal-agent');
+            expect(params.context.sandboxConfig).toBeNull();
+            expect(params.context.bashRules).toEqual({ deny: [], allow: [], ask: [] });
+          } finally {
+            runProcessSpy.mockRestore();
+          }
+        });
+      });
+
+      describe('Bash permission gate (Issue #2348)', () => {
+        it('a terminal-agent caller with a planted deny rule gets the structured rejection response', async () => {
+          const alice = await userRepository.upsertByOsUid(93481, 'alice-2348-deny', '/home/alice-2348-deny');
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async () => ({
+              enabled: false,
+              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              network: { allowedDomains: [], deniedDomains: [] },
+              bashRules: { deny: ['rm -rf /tmp/x'], allow: [], ask: [] },
+            }),
+          });
+
+          const response = await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            { command: 'rm -rf /tmp/x', sessionId: session.id, workerId },
+            nextId++,
+            { Authorization: `Bearer ${token}` },
+          );
+
+          // Structured {success:false, error}, NOT an MCP-protocol-level
+          // error (`errorResult`'s `isError: true`) -- a policy decision,
+          // not a tool failure. The spawn-never-invoked assertion for this
+          // gate lives at the unit layer
+          // (caller-command-execution.test.ts's "Bash permission gate"
+          // describe), which already proves `spawnAsUserImpl` is never
+          // called on a block.
+          expect(response.result?.isError).toBeUndefined();
+          const data = parseToolResult(response) as { success: boolean; error: string };
+          expect(data.success).toBe(false);
+          expect(data.error).toContain('rm -rf /tmp/x');
+          expect(data.error).toContain('deny');
+        });
+
+        it('the same caller with no matching rule succeeds normally', async () => {
+          const alice = await userRepository.upsertByOsUid(93482, 'alice-2348-pass', '/home/alice-2348-pass');
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async () => ({
+              enabled: false,
+              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              network: { allowedDomains: [], deniedDomains: [] },
+              bashRules: { deny: ['rm -rf /tmp/x'], allow: [], ask: [] },
+            }),
+          });
+
+          const response = await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            { command: 'echo totally-unrelated', sessionId: session.id, workerId },
+            nextId++,
+            { Authorization: `Bearer ${token}` },
+          );
+
+          expect(response.result?.isError).toBeUndefined();
+          const data = parseToolResult(response) as { command: string };
+          expect(data.command).toBe('echo totally-unrelated');
+        });
+
+        // An embedded caller that is not its repository's designated
+        // Orchestrator is unaffected by this PR -- it is already refused by
+        // the existing #2324 `checkEmbeddedToolPolicy` gate before this
+        // tool's handler body (and so before any of this PR's code) ever
+        // runs. Already covered by
+        // `mcp-server-embedded-tool-policy.test.ts`'s
+        // `describe('run_process')` -> "(b) embedded, not designated
+        // Orchestrator: refused with the exact policy error" -- not
+        // duplicated here.
       });
 
       it('returns the output and exit code in the result for a command that finishes inside the window', async () => {

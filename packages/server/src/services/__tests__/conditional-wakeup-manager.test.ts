@@ -1250,9 +1250,13 @@ describe('ConditionalWakeupManager', () => {
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
-      // The periodic recheck never resolves a sandbox config of its own --
-      // only run_process's MCP handler threads a resolved one.
-      expect(resolveContextForTest(elevatedManager, 'session-1', 'worker-1').sandboxConfig).toBeNull();
+      // The periodic recheck never resolves a sandbox config or Bash
+      // permission rules of its own -- only run_process's MCP handler
+      // threads either (Issue #2348 defers this call site to #2334,
+      // same as sandboxConfig).
+      const context = resolveContextForTest(elevatedManager, 'session-1', 'worker-1');
+      expect(context.sandboxConfig).toBeNull();
+      expect(context.bashRules).toBeNull();
     });
 
     it('still spawns and completes when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
@@ -1286,9 +1290,11 @@ describe('ConditionalWakeupManager', () => {
       const context = resolveContextForTest(elevatedManager, 'session-1', 'worker-1');
       expect(context.callerKind).toBe('embedded-agent');
       expect(context.isDesignatedOrchestrator).toBe(true);
-      // The periodic recheck never resolves a sandbox config of its own --
-      // only run_process's MCP handler threads a resolved one.
+      // The periodic recheck never resolves a sandbox config or Bash
+      // permission rules of its own -- only run_process's MCP handler
+      // threads either (Issue #2348 defers this call site to #2334).
       expect(context.sandboxConfig).toBeNull();
+      expect(context.bashRules).toBeNull();
     });
 
     it('still spawns and completes when sessionManager/repositoryManager are provided but resolve to nothing (unknown session)', async () => {
@@ -1313,9 +1319,9 @@ describe('ConditionalWakeupManager', () => {
 
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(
-        resolveContextForTest(elevatedManager, 'unknown-session', 'unknown-worker').sandboxConfig,
-      ).toBeNull();
+      const context = resolveContextForTest(elevatedManager, 'unknown-session', 'unknown-worker');
+      expect(context.sandboxConfig).toBeNull();
+      expect(context.bashRules).toBeNull();
     });
   });
 });

@@ -29,7 +29,12 @@
  * is NOT replicated by `runAsUser`'s own non-elevated branch, so collapsing
  * the two branches would leak server env vars into hook commands.
  */
-import type { EmbeddedAgentSandboxResolution, HookCommandResult } from '@agent-console/shared';
+import {
+  checkBashPermission,
+  type BashRuleMatch,
+  type EmbeddedAgentSandboxResolution,
+  type HookCommandResult,
+} from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
@@ -76,6 +81,36 @@ export interface CallerCommandContext {
    * `docs/design/asrt-task0-probe-findings.md`).
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
+  /**
+   * Resolved per-call (terminal-agent caller only, see Layer 2 PR B2's
+   * `run_process` handler) from the SAME settings.json hierarchy #2347
+   * reads. `null` for every other caller kind and for every hook-command /
+   * `create_conditional_wakeup` call site (deferred to #2334, unchanged by
+   * this PR). When non-null, `spawnCallerCommand` runs `checkBashPermission`
+   * before spawning. Best-effort string guard, NOT a security boundary --
+   * see `@agent-console/shared`'s `bash-permission-matcher.ts` header.
+   */
+  bashRules: { deny: string[]; ask: string[]; allow: string[] } | null;
+}
+
+/**
+ * Thrown by `spawnCallerCommand` when `context.bashRules` is non-null and
+ * `checkBashPermission` decides `blocked`, BEFORE the underlying
+ * `spawnAsUserImpl` primitive is invoked. Carries the rule that matched so
+ * the caller (the `run_process` MCP handler) can report it. This is a
+ * best-effort string-matching guard, NOT a security boundary -- see
+ * `@agent-console/shared`'s `bash-permission-matcher.ts` header comment.
+ */
+export class BashPermissionDeniedError extends Error {
+  readonly matchedRule: BashRuleMatch;
+
+  constructor(matchedRule: BashRuleMatch) {
+    super(
+      `Blocked by this agent's Bash permission rule "${matchedRule.pattern}" (${matchedRule.mode}). Matched subcommand: "${matchedRule.subcommand}"`,
+    );
+    this.name = 'BashPermissionDeniedError';
+    this.matchedRule = matchedRule;
+  }
 }
 
 /**
@@ -94,6 +129,7 @@ export function unattributedHookCallerContext(): CallerCommandContext {
     originSessionId: null,
     isDesignatedOrchestrator: false,
     sandboxConfig: null,
+    bashRules: null,
   };
 }
 
@@ -116,13 +152,21 @@ export function hookCallerContextFromOriginSession(
     originSessionId,
     isDesignatedOrchestrator: false,
     sandboxConfig: null,
+    bashRules: null,
   };
 }
 
 /**
  * Gateway for the long-lived-subprocess shape (`run_process` /
  * `create_conditional_wakeup`'s periodic recheck). A pure pass-through to
- * `spawnAsUserImpl`; `context` is logged only.
+ * `spawnAsUserImpl` for every caller with `context.bashRules === null`
+ * (`create_conditional_wakeup`'s periodic recheck, and every `run_process`
+ * caller other than a terminal-agent -- see `CallerCommandContext.bashRules`'s
+ * doc comment). When `context.bashRules` is non-null, runs
+ * `checkBashPermission` against `opts.command` first and throws
+ * `BashPermissionDeniedError` BEFORE calling `spawnAsUserImpl` on a
+ * `blocked` decision -- the success-path return shape is otherwise
+ * unchanged. `context` is logged either way.
  */
 export function spawnCallerCommand(
   opts: SpawnAsUserOpts,
@@ -130,6 +174,12 @@ export function spawnCallerCommand(
   spawnAsUserImpl: SpawnAsUserFn = spawnAsUser,
 ): SpawnAsUserResult {
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
+  if (context.bashRules !== null) {
+    const result = checkBashPermission(opts.command, context.bashRules);
+    if (result.decision === 'blocked' && result.matchedRule) {
+      throw new BashPermissionDeniedError(result.matchedRule);
+    }
+  }
   return spawnAsUserImpl(opts);
 }
 
