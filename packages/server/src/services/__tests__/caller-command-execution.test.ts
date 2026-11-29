@@ -2,6 +2,7 @@ import { describe, it, expect, spyOn } from 'bun:test';
 import {
   spawnCallerCommand,
   runCallerHookCommand,
+  buildElevatedHookStdin,
   unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
   type CallerCommandContext,
@@ -455,6 +456,101 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       } finally {
         logs.restore();
       }
+    });
+
+    /** Runs the elevated branch with a capturing runAsUser and returns the opts it received. */
+    async function captureElevatedOpts(command: string): Promise<RunAsUserOpts> {
+      const calls: RunAsUserOpts[] = [];
+      const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
+        calls.push(opts);
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+      await withMultiUser(async () => {
+        await runCallerHookCommand({
+          command,
+          worktreePath: '/test/worktree',
+          env: HOOK_ENV,
+          requestUsername: 'alice-multiuser-test',
+          context: TEST_CONTEXT,
+          runAsUserImpl,
+        });
+      });
+      expect(calls).toHaveLength(1);
+      return calls[0]!;
+    }
+
+    const WRAPPED_STDIN = /^exec sh -c "\$\(cat <<'(AC_HOOK_[0-9a-f]{32})'\n([\s\S]*)\n\1\n\)" <\/dev\/null\n$/;
+
+    it.each([
+      ['a multi-line command', 'echo line-one\necho line-two'],
+      ['a command that assigns and reads a variable', 'x=assigned; echo "x=$x"'],
+    ])('delivers %s over stdin, not on the command line', async (_label, command) => {
+      const opts = await captureElevatedOpts(command);
+
+      expect(opts.command).toBe('sh -s');
+      const match = WRAPPED_STDIN.exec(String(opts.stdin));
+      expect(match).not.toBeNull();
+      expect(match![2]).toBe(command);
+    });
+
+    it('uses a different heredoc delimiter on every call', async () => {
+      const first = WRAPPED_STDIN.exec(String((await captureElevatedOpts('echo hi')).stdin));
+      const second = WRAPPED_STDIN.exec(String((await captureElevatedOpts('echo hi')).stdin));
+
+      expect(first).not.toBeNull();
+      expect(second).not.toBeNull();
+      expect(first![1]).not.toBe(second![1]);
+    });
+
+    it('refuses a command that contains the delimiter as a line', () => {
+      expect(() => buildElevatedHookStdin('echo a\nDELIM\necho b', 'DELIM')).toThrow('heredoc delimiter');
+      // Only a whole line ends a heredoc; the same text inside a line is fine.
+      expect(() => buildElevatedHookStdin('echo DELIM', 'DELIM')).not.toThrow();
+    });
+
+    // The delivered script must behave like the non-elevated branch's
+    // `sh -c <command>`. These cases also pass when the command is passed
+    // directly as `command`: they guard the shape of the stdin wrapper, not the
+    // login shell's re-parsing, which only a real user switch reproduces.
+    describe('delivered script matches `sh -c <command>` when really executed', () => {
+      function execute(argv: string[], stdin: string | Uint8Array | undefined) {
+        const proc = Bun.spawnSync(argv, {
+          cwd: '/',
+          stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin),
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        return { exitCode: proc.exitCode, stdout: proc.stdout.toString() };
+      }
+
+      const LARGE_SCRIPT = ['cat | wc -l', ...Array<string>(600).fill(': padding line'), 'echo after'].join('\n');
+
+      it.each([
+        ['an unterminated heredoc', 'echo first\ncat <<EOF\nbody', { exitCode: 0 }],
+        ['a trailing backslash', 'echo first\necho a \\', { exitCode: 0 }],
+        ['a brace escape', 'echo first\n}\necho between\n{ :', { failed: true }],
+        ['a large script whose first command reads stdin', LARGE_SCRIPT, { exitCode: 0, stdout: '0\nafter\n' }],
+        ['an unterminated quote', 'echo first\necho "open', { failed: true }],
+      ] as Array<[string, string, { exitCode?: number; stdout?: string; failed?: boolean }]>)(
+        'for %s',
+        async (_label, command, expected) => {
+          const baseline = execute(['sh', '-c', command], undefined);
+          // Pin the baseline itself, so a vacuous match cannot pass.
+          if (expected.failed) expect(baseline.exitCode).not.toBe(0);
+          if (expected.exitCode !== undefined) expect(baseline.exitCode).toBe(expected.exitCode);
+          if (expected.stdout !== undefined) expect(baseline.stdout).toBe(expected.stdout);
+          expect(baseline.stdout.length).toBeGreaterThan(0);
+
+          const opts = await captureElevatedOpts(command);
+          const delivered = execute(['sh', '-c', opts.command], opts.stdin);
+
+          expect(delivered).toEqual(baseline);
+        },
+      );
+
+      it('the large script exceeds 8KB', () => {
+        expect(Buffer.byteLength(LARGE_SCRIPT)).toBeGreaterThan(8 * 1024);
+      });
     });
   });
 

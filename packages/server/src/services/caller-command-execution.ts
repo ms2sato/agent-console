@@ -29,6 +29,7 @@
  * is NOT replicated by `runAsUser`'s own non-elevated branch, so collapsing
  * the two branches would leak server env vars into hook commands.
  */
+import { randomBytes } from 'node:crypto';
 import type { HookCommandResult } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
@@ -143,6 +144,39 @@ function hookTimeoutMessage(timeoutMs: number | undefined): string {
 }
 
 /**
+ * Build the stdin script that makes `sh -s` run `command` as `sh -c <command>`.
+ *
+ * The elevation login shell joins and re-parses its command-line arguments, so
+ * a caller's command cannot travel there: newlines collapse and `$` expands too
+ * early. Here the command is carried inside a quoted heredoc, which keeps its
+ * bytes literal, and is handed to an inner `sh -c`:
+ *
+ * - The command is a single argument of its own shell, so its text (unbalanced
+ *   braces or quotes, an unterminated heredoc, a trailing backslash) cannot
+ *   change the syntax of this wrapper.
+ * - `exec ... </dev/null` gives the command an empty stdin, so a child that
+ *   reads stdin cannot consume script text.
+ *
+ * One difference from `sh -c <command>`: command substitution drops the
+ * command's trailing newlines. That is visible only when the command ends in an
+ * unterminated heredoc or in a backslash followed by a newline.
+ *
+ * Throws when a line of `command` equals `delimiter`, which would end the
+ * heredoc early. The default delimiter is unpredictable and new on every call.
+ *
+ * @internal Exported for testing.
+ */
+export function buildElevatedHookStdin(
+  command: string,
+  delimiter: string = `AC_HOOK_${randomBytes(16).toString('hex')}`,
+): string {
+  if (command.split('\n').includes(delimiter)) {
+    throw new Error('Hook command contains the heredoc delimiter line; not run');
+  }
+  return `exec sh -c "$(cat <<'${delimiter}'\n${command}\n${delimiter}\n)" </dev/null\n`;
+}
+
+/**
  * Gateway for the run-to-completion shape (`update_repository`'s
  * `setupCommand` / `cleanupCommand` / `pauseCommand` / `resumeCommand`,
  * executed via `WorktreeService.executeHookCommand`'s thin wrapper).
@@ -159,6 +193,10 @@ function hookTimeoutMessage(timeoutMs: number | undefined): string {
  * mechanism). The branch is gated at this caller (per
  * `.claude/rules/elevation-helpers.md` strict-thin-wrapper contract) rather
  * than threading the filter through `runAsUser`.
+ *
+ * The elevated branch passes the fixed command `sh -s` and delivers the hook
+ * command over stdin; `buildElevatedHookStdin` describes how that relates to the
+ * non-elevated `sh -c <command>`.
  *
  * `runAsUser` enforces its own timeout, but after killing the shell it still
  * waits for the pipes to close, which a grandchild can hold open; the
@@ -193,7 +231,8 @@ export async function runCallerHookCommand(opts: {
     try {
       const elevated = runAsUserImpl({
         username: requestUsername!,
-        command: substitutedCommand,
+        command: 'sh -s',
+        stdin: buildElevatedHookStdin(substitutedCommand),
         cwd: worktreePath,
         env: hookEnv,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),

@@ -237,6 +237,8 @@ service user (`agentconsole`), against target user `alice`:
   line is logged; both arms in one run is the measurement that the 401 above is
   the gate's, not the environment's)
 - `check-embedded-agent-bash-env.ts`
+- `check-hook-command-elevated-delivery.ts` (repository hook commands keep
+  newlines and shell variables on the elevated path)
 
 `--elevation-turn` (requires `--smokes`) additionally runs
 `check-embedded-agent-elevation.ts --turn`: **billable, one real provider turn as

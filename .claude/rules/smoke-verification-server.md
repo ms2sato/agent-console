@@ -45,6 +45,8 @@ paths:
   - "packages/server/src/services/file-viewer-service.ts"
   - "packages/server/src/lib/git.ts"
   - "scripts/smoke/check-orphan-sweep.ts"
+  - "scripts/smoke/check-hook-command-elevated-delivery.ts"
+  - "packages/server/src/services/caller-command-execution.ts"
   - "scripts/smoke/check-login-shell-sentinel.ts"
   - "scripts/smoke/check-exit-127-diagnostic.ts"
   - "scripts/smoke/probe-pty-exit-observation.ts"
@@ -231,6 +233,14 @@ Passing the current process user as `<target-user>` runs the degenerate direct b
 PRs touching `spawnAsUser` in `packages/server/src/services/privilege-elevation.ts` or `sweepOrphanProcesses` in `packages/server/src/services/orphan-process-sweeper.ts` must run `bun scripts/smoke/check-orphan-sweep.ts <target-user>` locally before pushing (Issue #1197 Part B). It drives the real production helpers against real long-lived processes spawned as `<target-user>` with an `AGENT_CONSOLE_SESSION_ID` marker, and asserts the real elevated sweep command actually reaps them by that marker.
 
 Requires elevation privilege for `<target-user>`; passing the current process user as `<target-user>` runs in a degraded mode that skips the real `sudo` boundary.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run).
+
+## Additional Verification: Elevated Hook Command Multi-line/Variable Delivery Smoke
+
+PRs touching `runCallerHookCommand`'s elevated branch or `buildElevatedHookStdin` in `packages/server/src/services/caller-command-execution.ts`, or `buildSpawnArgs` / `buildInnerCommand` / `runAsUser` in `packages/server/src/services/privilege-elevation.ts`, must run `bun scripts/smoke/check-hook-command-elevated-delivery.ts <target-user>` in the verification container before merging. It sets a real `Repository.setupCommand`, creates a real worktree through `createWorktreeWithSession` as `<target-user>`, and reads the hook result: a two-line command prints both lines, a command that assigns and reads a variable prints its value, `$BRANCH` is readable, a stdin-reading command in a script larger than the shell's read buffer sees EOF and the following lines still run, and `id -un` prints `<target-user>` (proof that the elevated branch ran). Only a real switch to another OS user reproduces the defect, so `<target-user>` equal to the invoking user exits 2.
+
+Requires elevation privilege for `<target-user>`; it appends the scratch repository to that user's global `safe.directory` list. Free, no `claude` CLI, no provider key.
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run).
 

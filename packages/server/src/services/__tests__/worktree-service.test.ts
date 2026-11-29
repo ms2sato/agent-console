@@ -3328,7 +3328,8 @@ detached
         const call = runAsUserMock.calls[0];
         expect(call.username).toBe('alice-multiuser-test');
         expect(call.cwd).toBe('/test/worktree');
-        expect(call.command).toBe('echo hello');
+        expect(call.command).toBe('sh -s');
+        expect(String(call.stdin)).toContain('\necho hello\n');
         // The four hook variables are threaded through opts.env so
         // runAsUser embeds them via `export K=v` inside the elevated shell.
         expect(call.env).toEqual({
@@ -3356,9 +3357,8 @@ detached
         );
 
         expect(runAsUserMock.calls.length).toBe(1);
-        expect(runAsUserMock.calls[0].command).toBe(
-          'export PORT=3005 && echo my-repo',
-        );
+        expect(runAsUserMock.calls[0].command).toBe('sh -s');
+        expect(String(runAsUserMock.calls[0].stdin)).toContain('\nexport PORT=3005 && echo my-repo\n');
       });
 
       it('multi-user mode surfaces non-zero exit from runAsUser as failed result', async () => {
