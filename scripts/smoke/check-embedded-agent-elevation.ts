@@ -22,9 +22,10 @@
  *     proves instead is that the checkout's OWN resolution (package, not
  *     source-tree fallback) is what a dev/CI environment actually exercises
  *     end-to-end, including the elevation and MCP handshake below.
- *   - The REAL `sudo -u <target-user> ... -i sh -c '<bunPath> <entry>'`
- *     elevation argv, spawned by the REAL `spawnAsUser`, against a REAL
- *     second OS user, using the configured `EMBEDDED_AGENT_BUN_PATH` (Issue
+ *   - The REAL `sudo -u <target-user> ... -i sh -c <boot>` elevation argv,
+ *     with `<bunPath> <entry>` delivered over stdin, spawned by the REAL
+ *     `spawnAsUser`, against a REAL second OS user, using the configured
+ *     `EMBEDDED_AGENT_BUN_PATH` (Issue
  *     #1221 -- resolving `bun` by bare PATH-only name inside a non-interactive,
  *     non-bash elevated shell does not find a user-local `~/.bun/bin/bun`).
  *   - (Issue #1222) When `EMBEDDED_AGENT_BUN_PATH` is configured to an
@@ -79,7 +80,8 @@
  *     endpoint, which would only read back a configured string.
  *   - Negative secret assertions against the REAL `/proc/<pid>/cmdline` and
  *     `/proc/<pid>/environ` of the elevated subprocess: neither the MCP
- *     bearer token nor the provider API key must appear in either file.
+ *     bearer token nor the provider API key must appear in either file, nor
+ *     in the cmdline of any descendant of that subprocess.
  *   - (Issue #1694) A POSITIVE identity assertion in the same run: scanning
  *     `/proc/*\/environ` AS THE TARGET USER via the real `runAsUser` with
  *     the orphan sweep's exact match semantics (`grep -Fxz`), at least one
@@ -91,58 +93,21 @@
  *   - Closing the bundle-sibling gap documented above (OPT-IN, via the
  *     `EMBEDDED_AGENT_ENTRY_PATH` env var, since this smoke's default
  *     checkout has no `dist/embedded-agent.js` sibling to exercise): when
- *     set, a positive `/proc/<pid>/cmdline` assertion, PAIRED in the SAME
- *     run with the `ready` assertion above (same activation, same pid, no
- *     separate re-run). NEITHER half alone is the proof:
- *       - The cmdline match shows the SERVER composed the configured entry
- *         path into the elevated command -- it does NOT by itself show the
- *         elevated user could actually open that file, which is #1668's
- *         actual defect (a world-unreadable path composed into argv would
- *         still show up in cmdline and still fail to run).
+ *     set, a DESCENDANT of the spawned wrapper must carry the configured
+ *     path as an argv element, PAIRED in the SAME run with the `ready`
+ *     assertion above (same activation). NEITHER half alone is the proof:
+ *       - The argv match shows the SERVER composed the configured entry
+ *         path into the delivered command -- it does NOT by itself show the
+ *         elevated user could actually open that file (a world-unreadable
+ *         path would still show up in argv and still fail to run).
  *       - The paired `ready` assertion is what proves the child process
  *         actually executed that entry to a working init handshake as the
  *         second OS user.
- *     Only both together prove the short-circuit reached a real, executable
- *     spawn -- a cmdline match with no completed handshake, or a completed
- *     handshake with no cmdline match, are both insufficient on their own.
- *
- *     The pid this reads is `spawnAsUser`'s own `['sh', '-c', command]`
- *     process (`buildSpawnArgs` in privilege-elevation.ts) -- in the
- *     non-elevated (degenerate, same-user) branch this `sh` does NOT exec
- *     into `bun`; it stays alive as a shell that forked `bun <entry>` as a
- *     CHILD process and sits in `wait4()` for it (confirmed via
- *     `ps -o pid,ppid,stat,args --ppid <pid>` on a quiet host: the `sh`'s
- *     own STAT stayed `S` for the worker's whole activation, with a
- *     separate-pid `bun <entry>` child alongside it). Reading the wrapper's
- *     OWN pid is deliberate, not a wrapper-vs-child mismatch: `sh -c`'s
- *     argv already embeds the full `'bun' '<entry>'` string verbatim
- *     (`shellEscape`d), so the wrapper's cmdline is sufficient proof of
- *     composition (the first half above) on its own, and it is the pid
- *     `internalWorker.subprocess.pid` actually exposes.
- *
- *     The read itself happens IMMEDIATELY after activation via a single
- *     `Bun.file(...).text()` call, not later alongside the negative /proc
- *     checks below and not via a preceding `.exists()` probe or an external
- *     `ps` invocation. OBSERVATION, mechanism not identified: on a quiet
- *     host the wrapper pid's `cmdline` is stable and reads correctly at any
- *     point during the activation (confirmed via `ps` snapshots taken both
- *     immediately after spawn and again after `ready`, byte-identical).
- *     Under this host's OWN sustained swap-exhaustion load, a SINGLE fast
- *     `.text()` read on that SAME live, non-zombie pid returned the correct
- *     content in 5/5 repeated runs, while adding ANY extra round trip to the
- *     same read -- a preceding `.exists()` stat() call, or replacing the
- *     read with an external `ps -p <pid>` subprocess spawn -- returned EMPTY
- *     content or "no such process" in 5/5 repeated runs, for the SAME pid,
- *     in the SAME run, with the process confirmed alive a moment later by
- *     the very next single-read check. WHY the extra round trip changes the
- *     result is not established here (an empty `/proc/<pid>/cmdline` read
- *     for a live, non-zombie, non-exiting task is not a documented outcome
- *     this comment can explain with confidence -- see `.claude/rules/
- *     os-environment-coupling.md`'s "don't trust 'should work' reasoning
- *     about OS behavior": a wrong mechanism stated confidently is worse than
- *     an unexplained repro). What IS established, by the repro counts above,
- *     is that the single immediate-post-spawn read is robust to whatever
- *     this is, regardless of cause. Opt in with either:
+ *     The wrapper's own argv is not read for this: the elevated delivery puts
+ *     the command on stdin, so that argv holds only the fixed boot line
+ *     (`buildStdinPreambleDelivery`). The descendant walk must find at least
+ *     one readable cmdline, or the run fails; the secret negative checks are
+ *     repeated over the same list. Opt in with either:
  *       # against a real build's bundle sibling:
  *       bun run build
  *       EMBEDDED_AGENT_ENTRY_PATH="$(pwd)/dist/embedded-agent.js" \
@@ -559,6 +524,7 @@ async function main(): Promise<void> {
   );
   const { api } = await import('../../packages/server/src/routes/api.js');
   const { createMcpApp } = await import('../../packages/server/src/mcp/mcp-server.js');
+  const { listDescendantPids } = await import('../../packages/server/src/lib/process-tree.js');
   const { resolveEmbeddedAgentEntryPath } = await import(
     '../../packages/server/src/services/embedded-agent-worker-service.js'
   );
@@ -1094,41 +1060,6 @@ async function main(): Promise<void> {
     console.log(`  spawnAsUser target username: ${targetUsername} (elevated: ${!degenerate})`);
     await ctx.sessionManager.activateEmbeddedAgentWorker(sessionId, workerId);
 
-    // --- Capture the EMBEDDED_AGENT_ENTRY_PATH short-circuit's argv proof via
-    // a SINGLE fast `.text()` read, IMMEDIATELY after spawn, not later
-    // alongside the negative /proc checks and not preceded by a separate
-    // `.exists()` probe. The pid read here is `spawnAsUser`'s own
-    // `sh -c '...'` wrapper (non-elevated branch never execs; it forks the
-    // real `bun <entry>` as a child and waits on it), whose OWN argv already
-    // embeds the full escaped command -- see the header comment's "closing
-    // the bundle-sibling gap" section for the full `ps`-verified process-tree
-    // evidence and why a two-step read or an external `ps` invocation
-    // intermittently returns empty/not-found for this SAME live pid under
-    // this host's sustained memory pressure (5/5 repro each way; mechanism
-    // not identified -- see header comment), while one direct read does not.
-    // Reading here instead of after `ready` still pairs this fact (the
-    // SERVER composed the configured path into argv) with the ready
-    // assertion below IN THE SAME RUN, for the SAME pid, which is what
-    // proves the child actually executed that entry -- neither half alone
-    // is the proof (see header comment), and pairing them does not depend
-    // on which of the two is observed first, only that both hold for the
-    // one activation under test.
-    let earlyEntryPathCmdline: { ran: boolean; content: string } | undefined;
-    if (configuredEntryPath) {
-      const earlyWorker = ctx.sessionManager.getWorker(sessionId, workerId);
-      const earlyPid =
-        earlyWorker && earlyWorker.type === 'embedded-agent' ? earlyWorker.subprocess?.pid : undefined;
-      if (earlyPid !== undefined) {
-        let content: string | undefined;
-        try {
-          content = await Bun.file(`/proc/${earlyPid}/cmdline`).text();
-        } catch {
-          content = undefined;
-        }
-        earlyEntryPathCmdline = { ran: content !== undefined, content: content ?? '' };
-      }
-    }
-
     // --- Poll the replayed NDJSON history for `ready` (or a loud failure). ---
     // Uses the lightweight `parseStreamEventLine` structural check (see its
     // doc comment) rather than full valibot schema validation.
@@ -1330,35 +1261,64 @@ async function main(): Promise<void> {
           : undefined;
       expect(pid !== undefined, 'subprocess pid is known while activated');
 
-      // --- Positive assertion, closing the "bundle-sibling branch is
-      // structurally out of reach" gap documented in this file's header
-      // comment: when EMBEDDED_AGENT_ENTRY_PATH is configured, the SAME
-      // real elevated subprocess whose activation JUST reached `ready`
-      // above (`expect(sawReady, ...)`, same run, same pid, no separate
-      // re-activation) must have been spawned with that configured path as
-      // its argv, not resolveEmbeddedAgentEntryPath()'s own 'package'-branch
-      // result from Assertion 1. This is deliberately NOT a standalone
-      // string-plumbing check: pairing it with `sawReady` in the same run
-      // proves the elevated target user both RECEIVED the configured path
-      // AND actually executed it all the way to a working init handshake --
-      // a cmdline match alone would still pass even if the elevated user
-      // could not read the file at all (the exact failure this fix exists
-      // for), since spawnAsUser's argv is set before the OS ever attempts to
-      // open the file. Skipped (not failed) when EMBEDDED_AGENT_ENTRY_PATH is
-      // unset -- see the header comment's "closing the bundle-sibling gap"
-      // section for how to opt in.
-      if (configuredEntryPath && earlyEntryPathCmdline !== undefined) {
+      // The wrapper's argv holds only the delivery's fixed boot line, so both
+      // argv checks below read the cmdlines of its DESCENDANTS, where the
+      // delivered command runs. Collected once, after `ready`.
+      const descendantArgvs: string[][] = [];
+      // Descendants still running whose cmdline could not be read: the checks
+      // below never saw them. One that exited (or is a zombie) holds no argv.
+      const uninspectedPids: number[] = [];
+      if (pid !== undefined) {
+        for (const descendantPid of await listDescendantPids(pid)) {
+          const content = await Bun.file(`/proc/${descendantPid}/cmdline`)
+            .text()
+            .catch(() => '');
+          const argv = content.split('\0').filter((arg) => arg !== '');
+          if (argv.length > 0) {
+            descendantArgvs.push(argv);
+            continue;
+          }
+          // Only a confirmed exit or a zombie is dropped; a state that cannot
+          // be determined counts as a live process that was not inspected.
+          const gone = await Bun.file(`/proc/${descendantPid}/stat`)
+            .text()
+            .then(
+              (stat) => ['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2).charAt(0)),
+              (err: NodeJS.ErrnoException) => err.code === 'ENOENT' || err.code === 'ESRCH',
+            );
+          if (!gone) uninspectedPids.push(descendantPid);
+        }
+      }
+      // Positive control for every check over this list: an empty walk would
+      // make the negative ones pass without inspecting anything.
+      expect(descendantArgvs.length > 0, 'at least one descendant cmdline of the spawned wrapper was read');
+      expect(
+        uninspectedPids.length === 0,
+        'every live descendant cmdline of the spawned wrapper was read',
+        `unreadable live pids=${uninspectedPids.join(',')}`,
+      );
+
+      // --- When EMBEDDED_AGENT_ENTRY_PATH is configured, the process tree
+      // whose activation reached `ready` above (same run, same activation)
+      // must contain a process with that path as one of its argv elements,
+      // and none carrying resolveEmbeddedAgentEntryPath()'s own
+      // 'package'-branch result from Assertion 1. Paired with `sawReady`: the
+      // target user both received the configured path and executed it to a
+      // working init handshake. Skipped (not failed) when unset.
+      if (configuredEntryPath) {
+        const seen = JSON.stringify(descendantArgvs);
         expect(
-          earlyEntryPathCmdline.ran,
-          'EMBEDDED_AGENT_ENTRY_PATH short-circuit /proc/<pid>/cmdline check actually ran (not silently skipped)',
+          descendantArgvs.some((argv) => argv.includes(configuredEntryPath)),
+          // The tier-3 driver greps this label's leading text.
+          'the real elevated subprocess was spawned with the configured EMBEDDED_AGENT_ENTRY_PATH (a descendant of the wrapper runs it)',
+          `configured='${configuredEntryPath}'; descendant argvs=${seen}`,
         );
         expect(
-          earlyEntryPathCmdline.content.includes(configuredEntryPath),
-          'the real elevated subprocess was spawned with the configured EMBEDDED_AGENT_ENTRY_PATH as its argv (short-circuit reached the actual spawn)',
-          `configured='${configuredEntryPath}'; resolver's own package-branch path was '${resolution.path}' (must NOT be what was actually spawned when the short-circuit works); captured cmdline='${earlyEntryPathCmdline.content}'`,
+          descendantArgvs.length > 0 &&
+            !descendantArgvs.some((argv) => argv.join(' ').includes(resolution.path)),
+          "no descendant carries the resolver's own package-branch entry path",
+          `package-branch path='${resolution.path}'; descendant argvs=${seen}`,
         );
-      } else if (configuredEntryPath) {
-        expect(false, 'EMBEDDED_AGENT_ENTRY_PATH short-circuit /proc/<pid>/cmdline check actually ran (not silently skipped)', 'pid unknown at spawn time');
       } else {
         console.log(
           '  skipped: EMBEDDED_AGENT_ENTRY_PATH unset -- no configured short-circuit path to verify against argv.',
@@ -1375,7 +1335,7 @@ async function main(): Promise<void> {
           expect(false, `${secret.label} negative /proc check actually ran`, 'no captured value to check against');
           continue;
         }
-        let procAssertionRan = false;
+        let cmdlineRead = false;
         let leaked = false;
         if (pid !== undefined) {
           for (const procFile of ['cmdline', 'environ']) {
@@ -1383,20 +1343,25 @@ async function main(): Promise<void> {
             if (await file.exists()) {
               const content = await file.text().catch(() => null);
               if (content !== null) {
-                procAssertionRan = true;
+                if (procFile === 'cmdline') cmdlineRead = true;
                 if (content.includes(secret.value)) leaked = true;
               }
             }
           }
         }
         // A silently-skipped check (process already exited, unknown pid,
-        // unreadable /proc) is a FAILURE, not a pass -- distinct from the
-        // Linux-only graceful skip above.
+        // unreadable cmdline) is a FAILURE, not a pass -- distinct from the
+        // Linux-only graceful skip above. `environ` is searched when it can be
+        // read: another user's process may not expose it to this one.
         expect(
-          procAssertionRan,
+          cmdlineRead,
           `${secret.label} negative /proc check actually ran (not silently skipped)`,
         );
         expect(!leaked, `${secret.label} does NOT appear in /proc/${pid}/cmdline or /environ`);
+        expect(
+          descendantArgvs.length > 0 && !descendantArgvs.some((argv) => argv.join(' ').includes(secret.value!)),
+          `${secret.label} does NOT appear in any of ${descendantArgvs.length} descendant cmdline(s)`,
+        );
       }
 
       // --- Issue #1694 POSITIVE identity assertion: some live process in

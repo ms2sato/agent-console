@@ -29,13 +29,13 @@
  * Elevated delivery: the arguments after `-i` are joined into one string, every
  * character except alphanumerics, `_`, `-` and `$` backslash-escaped, and
  * parsed again by the target user's login shell. Newlines are lost there and
- * `$name` is expanded even inside quotes, so `runAsUser` puts no cwd, env or
- * command text in argv. Its argv is a fixed `sh -c <boot>`; all three travel on
- * stdin as a length-framed preamble, followed by `opts.stdin` untouched (or by
- * nothing, so the command sees end-of-file). See
- * `buildStdinPreambleDelivery`, including why the check that refuses a damaged
- * preamble has to be in argv. `spawnAsUser` still passes cwd, env and command
- * in argv (`buildSpawnArgs`), with the expansion described above.
+ * `$name` is expanded even inside quotes, so `runAsUser` and `spawnAsUser` put
+ * no cwd, env or command text in argv. Their argv is a fixed `sh -c <boot>`;
+ * all three travel on stdin as a length-framed preamble. `runAsUser` follows it
+ * with `opts.stdin` untouched (or with nothing, so the command sees
+ * end-of-file); `spawnAsUser` writes it first and leaves the sink to the
+ * caller. See `buildStdinPreambleDelivery`, including why the check that
+ * refuses a damaged preamble has to be in argv.
  *
  * `runAsUser` timeout (`timeoutMs`): killing only the spawned wrapper would
  * leave the user-side tree (the login shell and its children) running and
@@ -349,8 +349,11 @@ function buildElevationPrefix(username: string, preserveEnv: readonly string[]):
 }
 
 /**
- * Build the argv that will actually be spawned. Pure function so tests can
- * assert the shape without spawning a real process.
+ * Build an argv that carries the command itself, for the timeout path's `kill`
+ * command. On the elevated branch the login shell re-parses it (see the module
+ * header), so it is only fit for a single-line command with no `$name` in it,
+ * cwd or env. Pure function so tests can assert the shape without spawning a
+ * real process.
  * @internal Exported for testing.
  */
 export function buildSpawnArgs(
@@ -361,7 +364,6 @@ export function buildSpawnArgs(
   multiUser: boolean,
   cwd: string | undefined,
   env: Record<string, string> | undefined,
-  newProcessGroup = false,
 ): { args: string[]; elevated: boolean } {
   const shouldElevate =
     multiUser &&
@@ -376,20 +378,8 @@ export function buildSpawnArgs(
   }
 
   // Elevated branch: `sudo -i` resets env and chdirs to target HOME, so cwd
-  // and env MUST be interpolated into the inner command. Mirror of the
-  // export shape user-mode.ts's elevated PTY path builds via
-  // `buildElevationArgs`.
-  //
-  // When the caller wants its own process group, the group leader is created
-  // INSIDE the elevated login shell (as the target user) by replacing that
-  // shell with `setsid sh -c <command>`: the held wrapper PID stays a
-  // different process in the server's own group, so the group cannot be
-  // created from outside. `cd` / `export` from buildInnerCommand still run
-  // first, in the login shell, before the exec.
-  const groupedCommand = newProcessGroup
-    ? `exec setsid sh -c ${shellEscape(command)}`
-    : command;
-  const innerCommand = buildInnerCommand(groupedCommand, cwd, env);
+  // and env MUST be interpolated into the inner command.
+  const innerCommand = buildInnerCommand(command, cwd, env);
   const args = [...buildElevationPrefix(username, preserveEnv), 'sh', '-c', innerCommand];
   return { args, elevated: true };
 }
@@ -884,7 +874,10 @@ export interface SpawnAsUserOpts {
    * bypass elevation.
    */
   username: string | null | undefined;
-  /** Shell command (passed verbatim to `sh -c`). */
+  /**
+   * Shell command, run as `sh -c <command>` would run it. May be multi-line and
+   * use `$` on both the elevated and the non-elevated branch.
+   */
   command: string;
   cwd?: string;
   env?: Record<string, string>;
@@ -897,7 +890,7 @@ export interface SpawnAsUserOpts {
    * inherit the server's own `AGENT_CONSOLE_*` identity or server-only
    * config. Ignored on the elevated branch: the login-shell reset performed
    * by the elevation helper is already a clean base there, and `env` is
-   * exported inside the inner command instead.
+   * exported by the delivered shell text instead.
    */
   baseEnv?: Record<string, string>;
   /**
@@ -915,9 +908,11 @@ export interface SpawnAsUserOpts {
    * Non-elevated branch: the server spawns the child detached and signals the
    * tree with `process.kill(-pid, sig)`.
    *
-   * Elevated branch: the command is replaced by `exec setsid sh -c
-   * <command>` inside the elevated login shell, so the leader is created as
-   * the target user. The server cannot signal that group itself; the caller
+   * Elevated branch: the delivered command is replaced by `exec setsid sh -c
+   * <command>`, run after the `cd` / `export` of the preamble's shell, so the
+   * leader is created as the target user. The held wrapper PID stays in the
+   * server's own group, so the group cannot be created from outside. The
+   * server cannot signal that group itself either; the caller
    * discovers its id with `discoverElevatedPgid` and signals it with
    * `killProcessGroupAsUser`. `SpawnAsUserResult.elevatedGroup` reports it.
    */
@@ -966,6 +961,22 @@ export interface SpawnAsUserResult {
 export type SpawnAsUserFn = (opts: SpawnAsUserOpts) => SpawnAsUserResult;
 
 /**
+ * A `FileSink`'s `write` / `flush` may return a promise (`write` too, despite
+ * its declared type). With a large preamble and a child that has already exited
+ * it rejects with EPIPE, which would otherwise be an unhandled rejection.
+ */
+function observeStdinPreambleWrite(
+  result: number | Promise<number>,
+  username: string | null | undefined,
+): void {
+  if (result instanceof Promise) {
+    result.catch((err: unknown) => {
+      logger.warn({ err, username: username ?? null }, 'spawnAsUser: writing the stdin preamble failed');
+    });
+  }
+}
+
+/**
  * Long-lived counterpart to {@link runAsUser}. Spawns `command` as
  * `opts.username` (elevating via `sudo` when necessary) and returns the live
  * `Subprocess` plus its `stdin` `FileSink` so callers can write over time
@@ -979,10 +990,13 @@ export type SpawnAsUserFn = (opts: SpawnAsUserOpts) => SpawnAsUserResult;
  * Use {@link runAsUser} when the caller wants a one-shot exec with optional
  * stdin bytes and a fixed timeout.
  *
- * The argv comes from {@link buildSpawnArgs}. On the elevated branch cwd, env
- * and command are therefore arguments of the login shell, which re-parses them:
- * newlines are lost and `$name` is expanded there, even inside quotes. This
- * differs from {@link runAsUser}, which delivers them over stdin.
+ * On the elevated branch cwd, env and command are delivered over stdin, as in
+ * {@link runAsUser} ({@link buildStdinPreambleDelivery}): the preamble is
+ * written to the sink before this function returns, so whatever the caller
+ * writes afterwards reaches the command with nothing in between. A caller that
+ * feeds nothing still has to `end()` the sink. If the preamble does not arrive
+ * whole (for example the child has already exited), nothing runs and the exit
+ * code carries the failure.
  *
  * Lifecycle is fully the caller's responsibility -- no timeout, no auto-kill.
  */
@@ -991,37 +1005,33 @@ export function spawnAsUser(
   spawn: SpawnFn = Bun.spawn,
 ): SpawnAsUserResult {
   const preserveEnv = opts.preserveEnv ?? [...DEFAULT_PRESERVE_ENV];
-  const serverUsername = os.userInfo().username;
+  const elevated = shouldElevateForUser(opts.username);
 
-  const { args, elevated } = buildSpawnArgs(
-    opts.username,
-    opts.command,
-    preserveEnv,
-    serverUsername,
-    isMultiUserAuthMode(),
-    opts.cwd,
-    opts.env,
-    opts.newProcessGroup === true,
-  );
-
-  // Spawn options mirror `runAsUser`'s elevated / non-elevated branches:
-  // - Elevated: cwd / env are embedded into the inner shell command, the
-  //   outer spawn pins to SUDO_NEUTRAL_CWD and does not forward `opts.env`
-  //   (it would be reset by `sudo -i` anyway).
-  // - Non-elevated: cwd / env flow through spawn options as usual; `opts.env`
-  //   is layered over `opts.baseEnv` (default `process.env`) because
-  //   `Bun.spawn`'s `env` option REPLACES (not merges) the child
-  //   environment. When neither is given the option is left unset and the
-  //   child inherits `process.env` exactly as before.
   const spawnOptions: Parameters<typeof Bun.spawn>[1] = {
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
   };
   const ownsProcessGroup = !elevated && opts.newProcessGroup === true;
+  let args: string[];
+  let preamble: Uint8Array | undefined;
   if (elevated) {
+    // cwd / env travel on stdin with the command (the login shell would reset
+    // them anyway), so the outer spawn pins to SUDO_NEUTRAL_CWD and does not
+    // forward `opts.env`.
+    const command = opts.newProcessGroup
+      ? `exec setsid sh -c ${shellEscape(opts.command)}`
+      : opts.command;
+    const delivery = buildStdinPreambleDelivery(command, opts.cwd, opts.env);
+    args = [...buildElevationPrefix(opts.username as string, preserveEnv), ...delivery.shellArgs];
+    preamble = delivery.preamble;
     spawnOptions.cwd = SUDO_NEUTRAL_CWD;
   } else {
+    // cwd / env flow through spawn options; `opts.env` is layered over
+    // `opts.baseEnv` (default `process.env`) because `Bun.spawn`'s `env`
+    // option REPLACES (not merges) the child environment. When neither is
+    // given the option is left unset and the child inherits `process.env`.
+    args = ['sh', '-c', opts.command];
     if (ownsProcessGroup) {
       spawnOptions.detached = true;
     }
@@ -1043,6 +1053,12 @@ export function spawnAsUser(
     'pipe',
     'pipe'
   >;
+
+  // Before returning, so no caller write can get in front of it.
+  if (preamble !== undefined) {
+    observeStdinPreambleWrite(subprocess.stdin.write(preamble), opts.username);
+    observeStdinPreambleWrite(subprocess.stdin.flush(), opts.username);
+  }
 
   logger.info(
     { username: opts.username ?? null, elevated },
