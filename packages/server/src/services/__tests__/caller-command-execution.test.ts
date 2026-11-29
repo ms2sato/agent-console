@@ -512,6 +512,14 @@ describe('runCallerHookCommand (Issue #2333)', () => {
     // `sh -c <command>`. These cases also pass when the command is passed
     // directly as `command`: they guard the shape of the stdin wrapper, not the
     // login shell's re-parsing, which only a real user switch reproduces.
+    //
+    // Measured reach, by replacing the wrapper in `buildElevatedHookStdin`:
+    // - the bare command as stdin fails "a large script whose first command
+    //   reads stdin";
+    // - a brace group with `</dev/null` fails "an unterminated heredoc",
+    //   "a trailing backslash", "a brace escape" and "an unterminated quote";
+    // - dropping only `</dev/null` fails nothing here (the outer shell has
+    //   already read the whole pipe); the exact-shape cases above catch it.
     describe('delivered script matches `sh -c <command>` when really executed', () => {
       function execute(argv: string[], stdin: string | Uint8Array | undefined) {
         const proc = Bun.spawnSync(argv, {
