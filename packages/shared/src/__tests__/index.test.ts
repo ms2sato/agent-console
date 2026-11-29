@@ -353,4 +353,18 @@ describe('shared index exports', () => {
     expect(mod.TODO_STATUSES).toContain('withdrawn');
     expect(mod.TodoSchema).toBeDefined();
   });
+
+  it('should re-export parseClaudeSettingsLayer and mergeClaudeSettingsLayers (embedded-agent sandbox settings)', async () => {
+    const mod = await import('../index.js');
+
+    // Runtime function exports from utils/embedded-agent-sandbox-settings.js
+    // -- verify they are actually reachable (and callable) through the
+    // public package entry point, not just present in the source file.
+    expect(typeof mod.parseClaudeSettingsLayer).toBe('function');
+    expect(typeof mod.mergeClaudeSettingsLayers).toBe('function');
+
+    const layer = mod.parseClaudeSettingsLayer('{"sandbox":{"enabled":true}}');
+    const merged = mod.mergeClaudeSettingsLayers([layer], []);
+    expect(merged.enabled).toBe(true);
+  });
 });
