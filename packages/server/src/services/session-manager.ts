@@ -107,6 +107,7 @@ import {
   type ResumeSessionOutcome,
 } from './session-pause-resume-service.js';
 import type { WorktreeService } from './worktree-service.js';
+import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 import { SessionConverterService, type SharedAccountLookup } from './session-converter-service.js';
 import { NULL_USERNAME_LOOKUP, type UsernameLookup, UsernameLookupService } from './username-lookup.js';
 import type { RepositoryLookup, RepositoryEnvLookup } from './repository-lookup-types.js';
@@ -824,7 +825,8 @@ export class SessionManager {
       flushDeferredNotifications: (id, pausedAt) => this.flushDeferredNotifications(id, pausedAt),
       getServerPid,
       hasSessionHookCommand: (kind, session) => this.configuredHookCommand(kind, session) !== undefined,
-      runSessionHookCommand: (kind, session, username) => this.runSessionHookCommand(kind, session, username),
+      runSessionHookCommand: (kind, session, username, callerSessionId) =>
+        this.runSessionHookCommand(kind, session, username, callerSessionId),
       appendRestoreBoundaryMarker: (worker, sessionId, resolver, restoredAt) =>
         this.workerManager.appendRestoreBoundaryMarker(worker, sessionId, resolver, restoredAt),
     });
@@ -2144,7 +2146,7 @@ export class SessionManager {
    * Pause a session: kill all PTY workers, remove from memory, preserve persistence.
    * Delegates to SessionPauseResumeService.
    */
-  async pauseSession(id: string): Promise<PauseSessionOutcome> {
+  async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
     // A second pause joins the one in flight: same outcome, no second hook run.
     const inFlight = this.pausing.get(id);
     if (inFlight) return inFlight;
@@ -2164,7 +2166,7 @@ export class SessionManager {
     this.pausing.set(id, joinable);
 
     try {
-      const outcome = await this.sessionPauseResumeService.pauseSession(id);
+      const outcome = await this.sessionPauseResumeService.pauseSession(id, callerSessionId);
       resolveOutcome(outcome);
       return outcome;
     } catch (err) {
@@ -2193,14 +2195,14 @@ export class SessionManager {
    * Resume a paused session: load from DB, create in-memory session, restore workers.
    * Delegates to SessionPauseResumeService.
    */
-  async resumeSession(id: string): Promise<ResumeSessionOutcome | null> {
+  async resumeSession(id: string, callerSessionId?: string): Promise<ResumeSessionOutcome | null> {
     // Prime username cache from the persisted row BEFORE the delegate runs,
     // so the public Session returned by resume already carries
     // createdByUsername. The fetch is cheap; the delegate will fetch again
     // internally for its own bookkeeping.
     const persisted = await this.sessionRepository.findById(id);
     if (persisted) await this.primeUsernameCache(persisted.createdBy);
-    return this.sessionPauseResumeService.resumeSession(id);
+    return this.sessionPauseResumeService.resumeSession(id, true, callerSessionId);
   }
 
   /**
@@ -2596,6 +2598,7 @@ export class SessionManager {
     kind: 'pause' | 'resume',
     session: InternalSession,
     username: string,
+    callerSessionId?: string,
   ): Promise<HookCommandResult | undefined> {
     if (session.type !== 'worktree' || !this.executeHookCommand) return undefined;
     const configured = this.configuredHookCommand(kind, session);
@@ -2609,6 +2612,11 @@ export class SessionManager {
         command,
         session.locationPath,
         { worktreeNum, branch, repo },
+        // No persisted origin-session tracking for update_repository's hook
+        // fields yet (pending Architect ruling) -- the pause /
+        // resume caller session id is known at CALL time, though, so it is
+        // threaded through as provenance; logged only.
+        hookCallerContextFromOriginSession(callerSessionId ?? null),
         username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );

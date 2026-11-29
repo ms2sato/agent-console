@@ -651,8 +651,8 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
         worktreeRepository: { records: [] } as never,
         runAsUserImpl: () => new Promise(() => {}),
       });
-      const boundedHook = mock<ExecuteHookCommand>((command, worktreePath, vars) =>
-        worktreeService.executeHookCommand(command, worktreePath, vars, 'alice-multiuser-test', 200),
+      const boundedHook = mock<ExecuteHookCommand>((command, worktreePath, vars, context) =>
+        worktreeService.executeHookCommand(command, worktreePath, vars, context, 'alice-multiuser-test', 200),
       );
       const { manager } = await setup(boundedHook);
       const session = await createSession(manager);

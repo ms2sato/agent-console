@@ -4,6 +4,7 @@ import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
+import { unattributedHookCallerContext, type CallerCommandContext } from '../caller-command-execution.js';
 
 // Use the real repositories directory path to avoid mocking config.js
 // (Bun's mock.module is global and pollutes other test files)
@@ -30,6 +31,7 @@ const mockExecuteHookCommand = mock<
     cmd: string,
     cwd: string,
     vars: Record<string, unknown>,
+    context: CallerCommandContext,
     requestUsername?: string | null,
   ) => Promise<HookCommandResult>
 >(() => Promise.resolve({ success: true }));
@@ -1053,6 +1055,7 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
+        unattributedHookCallerContext(),
         'alice',
       );
     });

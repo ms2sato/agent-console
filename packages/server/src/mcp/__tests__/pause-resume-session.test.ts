@@ -266,6 +266,9 @@ describe('pause_session / resume_session (MCP tools)', () => {
       expect(data.changed).toBe(true);
       expect(data.pausedAt).toBeTruthy();
       expect(spy).toHaveBeenCalledTimes(1);
+      // Issue #2333: the caller's own session id threads through as the
+      // hook-command context's provenance.
+      expect(spy.mock.calls[0]).toEqual([child.sessionId, parent.sessionId]);
       spy.mockRestore();
 
       expect(sessionManager.getSession(child.sessionId)).toBeUndefined();
@@ -451,6 +454,9 @@ describe('pause_session / resume_session (MCP tools)', () => {
       expect(data.changed).toBe(true);
       expect(Array.isArray(data.workers)).toBe(true);
       expect(spy).toHaveBeenCalledTimes(1);
+      // Issue #2333: the caller's own session id threads through as the
+      // hook-command context's provenance.
+      expect(spy.mock.calls[0]).toEqual([child.sessionId, parent.sessionId]);
       spy.mockRestore();
 
       expect(sessionManager.getSession(child.sessionId)).not.toBeUndefined();

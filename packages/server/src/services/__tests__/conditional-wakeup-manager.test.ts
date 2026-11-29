@@ -10,6 +10,24 @@ import type {
   SpawnAsUserOpts,
 } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
+import type {
+  EmbeddedToolPolicySessionManager,
+  EmbeddedToolPolicyRepositoryManager,
+  EmbeddedToolPolicySession,
+  EmbeddedToolPolicyRepository,
+} from '../../mcp/mcp-tool-policy.js';
+
+function fakePolicyManagers(opts: {
+  sessions?: Record<string, EmbeddedToolPolicySession>;
+  repositories?: Record<string, EmbeddedToolPolicyRepository>;
+}): { sessionManager: EmbeddedToolPolicySessionManager; repositoryManager: EmbeddedToolPolicyRepositoryManager } {
+  const sessions = opts.sessions ?? {};
+  const repositories = opts.repositories ?? {};
+  return {
+    sessionManager: { getSession: (id) => sessions[id] },
+    repositoryManager: { getRepository: (id) => repositories[id] },
+  };
+}
 
 describe('ConditionalWakeupManager', () => {
   let manager: ConditionalWakeupManager;
@@ -1162,6 +1180,116 @@ describe('ConditionalWakeupManager', () => {
       const call = onWakeup.mock.calls[0][0];
       expect(call.onTrueMessage).toBe('PR ready');
       expect(call.status).toBe('completed_true');
+    });
+  });
+
+  // Issue #2333: the caller-command gateway's `context` is logged only, but
+  // the manager's own `resolveCallerContext` (re-run on every check, not
+  // cached from createWakeup time) must integrate without breaking the
+  // existing spawn call -- in either shape (deps present vs. absent).
+  describe('caller-context resolution (Issue #2333)', () => {
+    let elevatedManager: ConditionalWakeupManager | undefined;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      elevatedManager?.disposeAll();
+      elevatedManager = undefined;
+      jest.useRealTimers();
+    });
+
+    async function runOneCheck(m: ConditionalWakeupManager, sessionId: string, workerId: string): Promise<void> {
+      m.createWakeup({
+        sessionId,
+        workerId,
+        intervalSeconds: 30,
+        conditionScript: 'exit 0',
+        onTrueMessage: 'Done',
+      });
+      jest.advanceTimersByTime(30000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    it('still spawns and completes when sessionManager/repositoryManager are omitted (fallback placeholder)', async () => {
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: {
+            exited: Promise.resolve(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+            stdout: new ReadableStream({ start: (c) => c.close() }),
+            stderr: new ReadableStream({ start: (c) => c.close() }),
+            kill: () => {},
+          },
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(onWakeup, fn);
+
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+
+      expect(captured).toHaveLength(1);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+    });
+
+    it('still spawns and completes when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': { type: 'worktree', repositoryId: 'repo-1', workers: [{ id: 'worker-1', type: 'embedded-agent' }] },
+        },
+        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+      });
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: {
+            exited: Promise.resolve(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+            stdout: new ReadableStream({ start: (c) => c.close() }),
+            stderr: new ReadableStream({ start: (c) => c.close() }),
+            kill: () => {},
+          },
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(onWakeup, fn, sessionManager, repositoryManager);
+
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+
+      expect(captured).toHaveLength(1);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+    });
+
+    it('still spawns and completes when sessionManager/repositoryManager are provided but resolve to nothing (unknown session)', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({});
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: {
+            exited: Promise.resolve(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+            stdout: new ReadableStream({ start: (c) => c.close() }),
+            stderr: new ReadableStream({ start: (c) => c.close() }),
+            kill: () => {},
+          },
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(onWakeup, fn, sessionManager, repositoryManager);
+
+      await runOneCheck(elevatedManager, 'unknown-session', 'unknown-worker');
+
+      expect(captured).toHaveLength(1);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
     });
   });
 });

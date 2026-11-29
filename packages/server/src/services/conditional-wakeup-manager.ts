@@ -1,6 +1,17 @@
 import type { ConditionalWakeupInfo } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { spawnAsUser, type SpawnAsUserFn } from './privilege-elevation.js';
+import {
+  spawnCallerCommand,
+  type CallerCommandContext,
+  type CallerKind,
+} from './caller-command-execution.js';
+import {
+  isEmbeddedAgentCaller,
+  isCallerDesignatedOrchestrator,
+  type EmbeddedToolPolicySessionManager,
+  type EmbeddedToolPolicyRepositoryManager,
+} from '../mcp/mcp-tool-policy.js';
 
 const logger = createLogger('conditional-wakeup-manager');
 
@@ -84,13 +95,53 @@ export class ConditionalWakeupManager {
    * testability; defaults to the production import.
    */
   private spawnAsUserFn: SpawnAsUserFn;
+  /**
+   * Optional caller-identity resolvers, re-consulted on every
+   * `checkCondition` call rather than cached from `createWakeup` time --
+   * orchestrator status can change between when a wakeup was created and
+   * when it next fires. Undefined in tests / callers that don't need
+   * accurate caller-context resolution; `resolveCallerContext` falls back to
+   * a conservative placeholder in that case.
+   */
+  private sessionManager?: EmbeddedToolPolicySessionManager;
+  private repositoryManager?: EmbeddedToolPolicyRepositoryManager;
 
   constructor(
     onWakeup: (wakeup: ConditionalWakeupInfo) => void,
     spawnAsUserFn: SpawnAsUserFn = spawnAsUser,
+    sessionManager?: EmbeddedToolPolicySessionManager,
+    repositoryManager?: EmbeddedToolPolicyRepositoryManager,
   ) {
     this.onWakeup = onWakeup;
     this.spawnAsUserFn = spawnAsUserFn;
+    this.sessionManager = sessionManager;
+    this.repositoryManager = repositoryManager;
+  }
+
+  /**
+   * Resolve this wakeup's caller-command context at CHECK time (not
+   * creation time). `userId` is irrelevant to `isEmbeddedAgentCaller` /
+   * `isCallerDesignatedOrchestrator` (both resolve purely from
+   * `sessionId`/`workerId`) and is never read by either, so an empty string
+   * placeholder is safe here.
+   */
+  private resolveCallerContext(sessionId: string, workerId: string): CallerCommandContext {
+    if (!this.sessionManager || !this.repositoryManager) {
+      // No session/repository manager injected (e.g. a test construction
+      // that omits them) -- conservative placeholder, not re-resolved.
+      // Logged only; see caller-command-execution.ts.
+      return { callerKind: 'terminal-agent', originSessionId: sessionId, isDesignatedOrchestrator: false };
+    }
+    const pseudoCaller = { sessionId, workerId, userId: '' };
+    const callerKind: CallerKind = isEmbeddedAgentCaller(pseudoCaller, this.sessionManager)
+      ? 'embedded-agent'
+      : 'terminal-agent';
+    const isDesignatedOrchestrator = isCallerDesignatedOrchestrator(
+      pseudoCaller,
+      this.sessionManager,
+      this.repositoryManager,
+    );
+    return { callerKind, originSessionId: sessionId, isDesignatedOrchestrator };
   }
 
   createWakeup(params: {
@@ -334,14 +385,20 @@ export class ConditionalWakeupManager {
         stored.currentProcess.kill();
       }
 
-      // Route the condition-script spawn through `spawnAsUser` so multi-user
-      // mode elevates the child to the requesting OS user. When
+      // Route the condition-script spawn through the caller-command gateway
+      // which in turn calls `spawnAsUser` so multi-user mode
+      // elevates the child to the requesting OS user. When
       // `requestUsername` is null/undefined or `AUTH_MODE !== 'multi-user'`,
       // the helper bypasses elevation and spawns `sh -c <script>` directly.
-      const { subprocess, stdin } = this.spawnAsUserFn({
-        username: stored.requestUsername ?? null,
-        command: stored.info.conditionScript,
-      });
+      const context = this.resolveCallerContext(stored.info.sessionId, stored.info.workerId);
+      const { subprocess, stdin } = spawnCallerCommand(
+        {
+          username: stored.requestUsername ?? null,
+          command: stored.info.conditionScript,
+        },
+        context,
+        this.spawnAsUserFn,
+      );
 
       // Close stdin immediately so condition scripts that read from it
       // (e.g. `read`, an interactive prompt, a stray `sudo` password

@@ -6408,6 +6408,31 @@ describe('MCP Server Tools', () => {
         expect(data.command).toBe('echo hello');
       });
 
+      // Issue #2333: run_process builds a CallerCommandContext and threads
+      // it to InteractiveProcessManager.runProcess. This test's caller is
+      // tokenless (callTool sends no bearer token in this file's fixture),
+      // so callerKind must resolve to 'tokenless' and isDesignatedOrchestrator
+      // to false; originSessionId is the resolved (self) session id.
+      it('threads a tokenless CallerCommandContext to InteractiveProcessManager.runProcess', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
+
+        await callTool(app, mcpSessionId, 'run_process', {
+          command: 'echo hello',
+          sessionId,
+          workerId,
+        }, nextId++);
+
+        expect(runProcessSpy).toHaveBeenCalledTimes(1);
+        const params = runProcessSpy.mock.calls[0]![0];
+        expect(params.context).toEqual({
+          callerKind: 'tokenless',
+          originSessionId: sessionId,
+          isDesignatedOrchestrator: false,
+        });
+        runProcessSpy.mockRestore();
+      });
+
       it('returns the output and exit code in the result for a command that finishes inside the window', async () => {
         const { sessionId, workerId } = await createSessionWithWorker();
 

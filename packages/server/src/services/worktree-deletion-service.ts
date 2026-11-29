@@ -5,6 +5,7 @@ import { getRepositoriesDir } from '../lib/config.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
 import type { WorktreeService } from './worktree-service.js';
+import { unattributedHookCallerContext } from './caller-command-execution.js';
 
 /** Narrow subset of WorktreeService methods needed by the deletion service. */
 type DeleteWorktreeServiceDeps = Pick<
@@ -97,6 +98,9 @@ async function executeCleanupCommandIfConfigured(
       branch: targetWorktree.branch,
       repo: resolveRepoTemplateName(repo.path),
     },
+    // No live caller in this call stack (REST-triggered delete / async
+    // delete job).
+    unattributedHookCallerContext(),
     requestUsername,
   );
 }
