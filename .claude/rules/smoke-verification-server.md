@@ -46,6 +46,7 @@ paths:
   - "packages/server/src/lib/git.ts"
   - "scripts/smoke/check-orphan-sweep.ts"
   - "scripts/smoke/check-hook-command-elevated-delivery.ts"
+  - "scripts/smoke/check-run-as-user-delivery.ts"
   - "packages/server/src/services/caller-command-execution.ts"
   - "scripts/smoke/check-login-shell-sentinel.ts"
   - "scripts/smoke/check-exit-127-diagnostic.ts"
@@ -236,9 +237,17 @@ Requires elevation privilege for `<target-user>`; passing the current process us
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run).
 
+## Additional Verification: Elevated `runAsUser` Delivery Smoke
+
+PRs touching `runAsUser`'s elevated branch, `buildInnerCommand`, `buildElevatedStdinScript` or `buildStdinPreambleDelivery` in `packages/server/src/services/privilege-elevation.ts` must run `bun scripts/smoke/check-run-as-user-delivery.ts <target-user>` in the verification container before merging; it also runs on every `--smokes` run. It passes env values containing `$` and quotes, and a cwd whose name contains `$`, through a real switch to `<target-user>` (without and with caller stdin) and requires them byte for byte, with `id -un` as proof that the elevated branch ran; it also writes a `$id.tsx` path from caller stdin, passes 1 MiB of binary stdin with its sha256 intact, and converses line by line with a long-lived child behind `buildStdinPreambleDelivery`. It is also the canary for the login shell's re-escaping rule that `buildStdinPreambleDelivery`'s boot line depends on. `<target-user>` equal to the invoking user exits 2.
+
+Requires elevation privilege for `<target-user>`. Free, no `claude` CLI, no provider key.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run).
+
 ## Additional Verification: Elevated Hook Command Multi-line/Variable Delivery Smoke
 
-PRs touching `runCallerHookCommand`'s elevated branch or `buildElevatedHookStdin` in `packages/server/src/services/caller-command-execution.ts`, or `buildSpawnArgs` / `buildInnerCommand` / `runAsUser` in `packages/server/src/services/privilege-elevation.ts`, must run `bun scripts/smoke/check-hook-command-elevated-delivery.ts <target-user>` in the verification container before merging. It sets a real `Repository.setupCommand`, creates a real worktree through `createWorktreeWithSession` as `<target-user>`, and reads the hook result: a two-line command prints both lines, a command that assigns and reads a variable prints its value, `$BRANCH` is readable, a stdin-reading command in a script larger than the shell's read buffer sees EOF and the following lines still run, and `id -un` prints `<target-user>` (proof that the elevated branch ran). Only a real switch to another OS user reproduces the defect, so `<target-user>` equal to the invoking user exits 2.
+PRs touching `runCallerHookCommand`'s elevated branch in `packages/server/src/services/caller-command-execution.ts`, or `buildSpawnArgs` / `buildInnerCommand` / `buildElevatedStdinScript` / `runAsUser` in `packages/server/src/services/privilege-elevation.ts`, must run `bun scripts/smoke/check-hook-command-elevated-delivery.ts <target-user>` in the verification container before merging. It sets a real `Repository.setupCommand`, creates a real worktree through `createWorktreeWithSession` as `<target-user>`, and reads the hook result: a two-line command prints both lines, a command that assigns and reads a variable prints its value, `$BRANCH` is readable, a stdin-reading command in a script larger than the shell's read buffer sees EOF and the following lines still run, and `id -un` prints `<target-user>` (proof that the elevated branch ran). Only a real switch to another OS user reproduces the defect, so `<target-user>` equal to the invoking user exits 2.
 
 Requires elevation privilege for `<target-user>`; it appends the scratch repository to that user's global `safe.directory` list. Free, no `claude` CLI, no provider key.
 

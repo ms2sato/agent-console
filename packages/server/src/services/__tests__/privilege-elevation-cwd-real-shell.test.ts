@@ -12,7 +12,7 @@
  * process-globally by mocks in sibling test files.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -35,9 +35,9 @@ async function runShell(cmd: string[], cwd: string): Promise<{ code: number; out
 }
 
 /** Evaluates `expression` (JSON-serialisable result) in a fresh bun child. */
-async function evalInChild<T>(imports: string, expression: string, args: string[]): Promise<T> {
+async function evalInChild<T>(imports: string, expression: string, args: string[], cwd = workDir): Promise<T> {
   const script = `${imports}\nconsole.log(JSON.stringify(${expression}));`;
-  const r = await runShell(['bun', '-e', script, ...args], workDir);
+  const r = await runShell(['bun', '-e', script, ...args], cwd);
   if (r.code !== 0) throw new Error(`child failed (${r.code}): ${r.err}`);
   return JSON.parse(r.out.trim().split('\n').pop()!) as T;
 }
@@ -145,5 +145,228 @@ describe('cwd guard in a real shell', () => {
       expect(r.out).toContain('truecolor');
       await rm(sentinel);
     });
+  });
+});
+
+/**
+ * EMULATION of what the elevation tool does to the arguments after `-i`: it
+ * joins them with spaces, backslash-escaping every character except
+ * alphanumerics, `_`, `-` and `$`, and the target login shell parses that one
+ * string. The injected `spawn` below runs the joined string with a real `sh -c`
+ * from a directory standing in for the target user's HOME, with a reset
+ * environment, and forwards stdin. No user switch happens here; the real-host
+ * check is `scripts/smoke/check-run-as-user-delivery.ts`.
+ */
+const EMULATED_LOGIN_SHELL = String.raw`
+const emulatedSpawn = (args, options) => {
+  const joined = args
+    .slice(args.indexOf('-i') + 1)
+    .map((arg) => arg.replace(/[^A-Za-z0-9_$-]/gu, '\\$&'))
+    .join(' ');
+  const home = process.env.EMULATED_HOME;
+  return Bun.spawn(['sh', '-c', joined], {
+    ...options,
+    cwd: home,
+    env: { PATH: process.env.PATH, HOME: home, USER: 'emulated-user' },
+  });
+};
+`;
+
+interface DeliveredRun {
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  /** Binary caller stdin, base64-encoded for the trip into the child. */
+  stdinBase64?: string;
+}
+
+/** The real `runAsUser` on its elevated branch, in a child, behind the emulated login shell. */
+function runElevated(run: DeliveredRun): Promise<{ stdout: string; stderr: string; exitCode: number; cwdFailed: boolean }> {
+  return evalInChild(
+    [
+      `import { runAsUser } from ${JSON.stringify(PRIVILEGE_ELEVATION_TS)};`,
+      `process.env.AUTH_MODE = 'multi-user';`,
+      `process.env.EMULATED_HOME = process.argv[2];`,
+      EMULATED_LOGIN_SHELL,
+      `const { stdinBase64, ...run } = JSON.parse(process.argv[1]);`,
+      `if (stdinBase64 !== undefined) run.stdin = new Uint8Array(Buffer.from(stdinBase64, 'base64'));`,
+    ].join('\n'),
+    `await runAsUser({ username: 'agent-console-emulated-user', timeoutMs: 20000, ...run }, emulatedSpawn)`,
+    [JSON.stringify(run), emulatedHome],
+    emulatedHome,
+  );
+}
+
+/** Values the login shell would rewrite if they travelled in its arguments. */
+const DOLLAR_VALUES = ['a$HOME-b', 'feat/a$b', "it's $USER", '$(id -un)', '${HOME}'];
+
+let emulatedHome: string;
+
+describe('runAsUser elevated delivery through the login-shell re-join (emulated)', () => {
+  let root: string;
+  let dollarDir: string;
+
+  beforeAll(async () => {
+    await assertRealFs('privilege-elevation-cwd-real-shell');
+    root = await mkdtemp(join(tmpdir(), 'elevated-delivery-'));
+    emulatedHome = join(root, 'home');
+    dollarDir = join(root, 'd$USER ${HOME} $(id -un)');
+    await mkdir(emulatedHome);
+    await mkdir(dollarDir);
+  });
+
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true });
+  });
+
+  for (const form of ['without caller stdin', 'with caller stdin'] as const) {
+    describe(form, () => {
+      const withStdin = form === 'with caller stdin';
+      const stdin = withStdin ? 'from-caller' : undefined;
+      const tail = withStdin ? '; cat' : '';
+      const expectedTail = withStdin ? 'from-caller' : '';
+
+      it('control: the command runs behind the emulated login shell, in its HOME', async () => {
+        const r = await runElevated({ command: `pwd${tail}`, stdin });
+        expect(r.stderr).toBe('');
+        expect(r.stdout).toBe(`${emulatedHome}\n${expectedTail}`);
+      });
+
+      for (const value of DOLLAR_VALUES) {
+        it(`env value ${JSON.stringify(value)} arrives byte for byte`, async () => {
+          const r = await runElevated({ command: `printenv PROBE${tail}`, env: { PROBE: value }, stdin });
+          expect(r.stdout).toBe(`${value}\n${expectedTail}`);
+          expect(r.exitCode).toBe(0);
+        });
+      }
+
+      it('a cwd with `$` in its name is entered as named', async () => {
+        const r = await runElevated({ command: `pwd${tail}`, cwd: dollarDir, stdin });
+        expect(r.stdout).toBe(`${dollarDir}\n${expectedTail}`);
+        expect(r.cwdFailed).toBe(false);
+      });
+
+      it('a missing cwd still reports cwdFailed and the command does not run', async () => {
+        const r = await runElevated({ command: 'echo ran', cwd: join(root, 'gone'), stdin });
+        expect(r.stdout).toBe('');
+        expect(r.exitCode).toBe(125);
+        expect(r.cwdFailed).toBe(true);
+      });
+
+      it('a multi-line command that sets a variable and reads it runs as written', async () => {
+        const r = await runElevated({ command: `x=set-inside\nprintf '%s\\n' "$x"${tail}`, stdin });
+        expect(r.stdout).toBe(`set-inside\n${expectedTail}`);
+      });
+    });
+  }
+
+  it('writes to a `$id.tsx` path under that name, with caller stdin', async () => {
+    const target = join(root, '$id.tsx');
+    const r = await runElevated({ command: `cat > '${target}'`, stdin: 'route-body\n' });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(target, 'utf8')).toBe('route-body\n');
+  });
+
+  it('writes to a `$id.tsx` path under that name, without caller stdin', async () => {
+    const target = join(root, '$name.tsx');
+    const r = await runElevated({ command: `printf route > '${target}'` });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(target, 'utf8')).toBe('route');
+  });
+
+  it('binary caller stdin starting with newlines passes through untouched, behind non-ASCII env values', async () => {
+    const payload = Buffer.from([0x0a, 0x0a, 0x00, 0xff, 0x24, 0x80, 0x0d, 0x0a, 0x0a]);
+    const target = join(root, 'binary');
+    const r = await runElevated({
+      command: `printenv PROBE; cat > '${target}'`,
+      env: { PROBE: 'café ☃ \u{1F600} $HOME' },
+      stdinBase64: payload.toString('base64'),
+    });
+    expect(r.stdout).toBe('café ☃ \u{1F600} $HOME\n');
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(target).equals(payload)).toBe(true);
+  });
+});
+
+interface BootRun {
+  command: string;
+  /** Added to the byte count written into the boot line. */
+  countDelta?: number;
+  /** Bytes cut off the end of the preamble. */
+  cut?: number;
+  callerStdin?: string;
+}
+
+/** The real `buildStdinPreambleDelivery`, optionally tampered with, behind the emulated login shell. */
+function runBoot(run: BootRun): Promise<{ code: number; out: string; count: number; preambleBytes: number }> {
+  return evalInChild(
+    [
+      `import { buildStdinPreambleDelivery } from ${JSON.stringify(PRIVILEGE_ELEVATION_TS)};`,
+      `process.env.EMULATED_HOME = process.argv[2];`,
+      EMULATED_LOGIN_SHELL,
+      `const { command, countDelta = 0, cut = 0, callerStdin = '' } = JSON.parse(process.argv[1]);`,
+      `const { shellArgs, preamble } = buildStdinPreambleDelivery(command, undefined, { PROBE: 'caf\\u00e9' });`,
+      `const count = Number(/count=(\\d+)/.exec(shellArgs[2])[1]);`,
+      `const boot = shellArgs[2].replace('count=' + count, 'count=' + (count + countDelta));`,
+      `const stdin = Buffer.concat([preamble.subarray(0, preamble.length - cut), Buffer.from(callerStdin)]);`,
+      `const proc = emulatedSpawn(['-i', shellArgs[0], shellArgs[1], boot], { stdin, stdout: 'pipe', stderr: 'pipe' });`,
+      `const out = await new Response(proc.stdout).text();`,
+    ].join('\n'),
+    `{ code: await proc.exited, out, count, preambleBytes: preamble.length }`,
+    [JSON.stringify(run), emulatedHome],
+    emulatedHome,
+  );
+}
+
+// Measured reach, by mutating `buildStdinPreambleDelivery`:
+// - evaluating without the end-marker match fails all seven refusal cases here;
+// - dropping `echo .` fails "one byte too large, caller stdin starting with
+//   newlines", "two bytes too large", "too large, ordinary caller stdin" and
+//   both truncation cases;
+// - counting with `.length` instead of bytes fails the positive control here
+//   and the binary-stdin case above, among others;
+// - a bare `$ac` in the boot line fails the positive control here and every
+//   "with caller stdin" delivery case above.
+describe('stdin preamble boot line is fail-closed', () => {
+  let root: string;
+  let marker: string;
+
+  beforeAll(async () => {
+    await assertRealFs('privilege-elevation-cwd-real-shell');
+    root = await mkdtemp(join(tmpdir(), 'preamble-boot-'));
+    emulatedHome = join(root, 'home');
+    await mkdir(emulatedHome);
+    marker = join(root, 'ran');
+  });
+
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true });
+  });
+
+  const command = () => `touch '${marker}'; printf '%s|' "$PROBE"; cat`;
+
+  it('positive control: the exact count runs the command, and caller stdin starts right after the preamble', async () => {
+    const r = await runBoot({ command: command(), callerStdin: '\n\ncaller\n' });
+    expect(r.code).toBe(0);
+    expect(r.out).toBe('café|\n\ncaller\n');
+    expect(r.count).toBe(r.preambleBytes);
+    expect(existsSync(marker)).toBe(true);
+    await rm(marker);
+  });
+
+  it.each([
+    ['a count one byte too small', { countDelta: -1, callerStdin: 'caller' }],
+    ['a count far too small', { countDelta: -20, callerStdin: 'caller' }],
+    ['a count one byte too large, caller stdin starting with newlines', { countDelta: 1, callerStdin: '\n\ncaller' }],
+    ['a count two bytes too large, caller stdin being only newlines', { countDelta: 2, callerStdin: '\n\n\n' }],
+    ['a count too large, ordinary caller stdin', { countDelta: 3, callerStdin: 'caller' }],
+    ['a truncated preamble with nothing after it', { cut: 3 }],
+    ['a truncated preamble followed by caller stdin', { cut: 3, callerStdin: 'caller' }],
+  ] as Array<[string, Omit<BootRun, 'command'>]>)('%s: exit 70 and nothing runs', async (_label, tamper) => {
+    const r = await runBoot({ command: command(), ...tamper });
+    expect(r.code).toBe(70);
+    expect(r.out).toBe('');
+    expect(existsSync(marker)).toBe(false);
   });
 });

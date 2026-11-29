@@ -562,18 +562,15 @@ export class RepositoryCloneService {
     }
     this.transition(state, CLONE_JOB_STATUS.CLONING);
 
-    // Build the clone command (see `buildCloneCommand`). The outer `runAsUser` decides whether to
-    // wrap the command in `sudo -i sh -c ...` based on AUTH_MODE +
-    // requestUser. cwd is set to the parent so the clone has a writable
-    // ambient directory even when the elevated shell could not chdir.
+    // Build the clone command (see `buildCloneCommand`). The outer `runAsUser`
+    // decides whether to elevate based on AUTH_MODE + requestUser. cwd is set to
+    // the parent so the clone has a writable ambient directory.
     const command = buildCloneCommand({ url, targetDir, bare: request.bare });
 
     let result: Awaited<ReturnType<RunAsUserFn>>;
     try {
-      // The chain goes over stdin to `sh -s`, not as `command`: the elevated
-      // login shell expands `$` and collapses newlines before the inner
-      // `sh -c` runs (see the multi-line section of the elevation rule), which
-      // would empty the chain's own `origin_refs` variable.
+      // The chain is fed to `sh -s` on stdin. `runAsUser` keeps it, like any
+      // command, off the elevated argv, so its `$origin_refs` survives.
       result = await this.runAsUser({
         username: request.requestUser,
         command: 'sh -s',
