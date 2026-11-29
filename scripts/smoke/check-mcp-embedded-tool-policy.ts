@@ -434,11 +434,27 @@ async function main(): Promise<void> {
     // ===================================================================
     async function driveProcessLifecycle(label: string, authHeader: string | undefined, sessionId: string, workerId: string): Promise<void> {
       console.log(`\n==> tools/call end-to-end for ${label}`);
+      // outputMode: 'message' on BOTH B and the tokenless caller: `cat` never
+      // gets a stdin EOF, so without this it stays running past
+      // run_process's own inline-completion window, and both A and B are
+      // `embedded-agent` workers -- so the default 'pty' mode would then
+      // deliver `cat`'s echoed "hi" (from write_process_response below) as a
+      // QUEUED CONVERSATION TURN to whichever worker owns the process. In
+      // this credential-stripped smoke that turn would hit a real auth
+      // failure inside the `claude` subprocess, which can fatal-and-replace
+      // the incarnation, minting a fresh MCP bearer token and invalidating
+      // `authB` mid-run (a real but rare, timing-dependent flake). 'message'
+      // routes the script's I/O through an inter-session message file
+      // instead, so no turn is ever queued and no incarnation is ever at
+      // risk of replacement -- applied to A's call too, even though the
+      // tokenless path below never depends on a token staying valid, since a
+      // mid-run fatal on A's incarnation could still disrupt the process it
+      // owns.
       const started = await callMcpTool(
         mcpBaseUrl,
         mcpSessionId,
         'run_process',
-        { command: 'cat', ...(authHeader ? {} : { sessionId, workerId }) },
+        { command: 'cat', outputMode: 'message', ...(authHeader ? {} : { sessionId, workerId }) },
         authHeader,
       );
       expect(!started.isError, `run_process (${label}) succeeds (not refused by policy)`, JSON.stringify(started.data));
