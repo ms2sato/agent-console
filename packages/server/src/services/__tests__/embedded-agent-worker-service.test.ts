@@ -1751,17 +1751,14 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
             ...opts,
             managedSettingsPath: join(homeDir, 'no-such-managed.json'),
             managedSettingsDropInDir: join(homeDir, 'no-such-managed.d'),
-            lookupOsUserFn: async () => ({ uid: 1000, homeDir }),
             // The default session's `locationPath` ('/test/worktree', see
             // `buildInternalWorktreeSession`) does not exist on real disk.
-            // `resolveWorkingTreeRoot` no longer swallows that into `null`
-            // (it only catches the confirmed "not a git repository" case
-            // and re-throws everything else, including a spawn failure on
-            // a nonexistent cwd) -- this test's own focus is the settings-
-            // merge machinery, not git-root resolution, so the real
-            // `resolveWorkingTreeRoot` is bypassed here the same way the
-            // dedicated unit tests do.
-            resolveWorkingTreeRootFn: async () => null,
+            // Since Issue #2360, the project-local / project-shared layers
+            // are read directly from `projectPath` (no git-root resolution,
+            // no subprocess spawn), so a nonexistent `projectPath` simply
+            // ENOENTs into "absent" like any other missing settings file --
+            // nothing special to bypass here anymore.
+            lookupOsUserFn: async () => ({ uid: 1000, homeDir }),
           }),
       });
 

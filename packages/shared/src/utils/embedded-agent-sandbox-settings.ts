@@ -109,10 +109,10 @@ export interface RulePathAnchors {
    * - **project-shared** layer (`.claude/settings.json`): the PROJECT ROOT --
    *   one level ABOVE the `.claude/` folder that physically holds the file,
    *   not `.claude/` itself.
-   * - **project-local** layer (`.claude/settings.local.json`): the git
-   *   repository root (same `.claude/`-parent rule as project-shared,
-   *   rooted via `resolveWorkingTreeRoot` instead of `projectPath` when the
-   *   two differ).
+   * - **project-local** layer (`.claude/settings.local.json`): `projectPath`
+   *   itself (the SAME `.claude/`-parent rule and the SAME anchor as
+   *   project-shared -- both layers are read from `projectPath` directly,
+   *   with no git-root resolution involved).
    * - **managed** layer (base file and its `.d/*.json` drop-ins): NOT
    *   measured (would require writing to `/etc/claude-code` on a real
    *   host). Assumed by analogy with the project-shared rule above --

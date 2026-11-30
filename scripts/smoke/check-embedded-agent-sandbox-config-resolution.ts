@@ -5,9 +5,9 @@
  * #2347 Layer 2 PR B).
  *
  * Why it exists: unit tests cover the resolver's logic entirely through
- * injected seams (`runAsUserImpl`, `lookupOsUserFn`, `resolveWorkingTreeRootFn`)
- * -- none of them send a real settings-file read through the elevated login
- * shell (`.claude/rules/elevation-helpers.md`'s single fixed-line `cat --`
+ * injected seams (`runAsUserImpl`, `lookupOsUserFn`) -- none of them send a
+ * real settings-file read through the elevated login shell
+ * (`.claude/rules/elevation-helpers.md`'s single fixed-line `cat --`
  * pattern), which re-parses the inner command exactly like
  * `readWorkingTreeFile`'s elevated branch. This smoke drives the REAL,
  * unmocked `resolveEmbeddedAgentSandboxConfig` against a real second OS
