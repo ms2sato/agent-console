@@ -6559,6 +6559,51 @@ describe('MCP Server Tools', () => {
             runProcessSpy.mockRestore();
           }
         });
+
+        // CodeRabbit (PR #2351): the settings.json resolution must always
+        // use the caller's OWN session directory, never a `cwd` the caller
+        // happens to pass for execution -- otherwise a deny rule that lives
+        // only in the session's project silently drops out of this
+        // resolution the moment a `cwd` override is given, even though the
+        // command still runs as that same caller.
+        it("resolves bashRules from the session's own locationPath, not an overridden cwd", async () => {
+          const alice = await userRepository.upsertByOsUid(93483, 'alice-2348-cwd', '/home/alice-2348-cwd');
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          const seenProjectPaths: string[] = [];
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async ({ projectPath }) => {
+              seenProjectPaths.push(projectPath);
+              return {
+                enabled: false,
+                filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+                network: { allowedDomains: [], deniedDomains: [] },
+                bashRules: { deny: [], allow: [], ask: [] },
+              };
+            },
+          });
+
+          await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            // cwd deliberately differs from the session's own locationPath
+            // (os.tmpdir()); the resolver must still be called with the
+            // session's directory, not this override.
+            { command: 'echo hi', sessionId: session.id, workerId, cwd: '/some/other/directory' },
+            nextId++,
+            { Authorization: `Bearer ${token}` },
+          );
+
+          expect(seenProjectPaths).toEqual([session.locationPath]);
+        });
       });
 
       describe('Bash permission gate (Issue #2348)', () => {

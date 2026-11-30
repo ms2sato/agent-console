@@ -114,7 +114,7 @@
 import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 // `@agent-console/shared` is not resolvable as a bare specifier from a
 // root-level script (only workspace packages get a `node_modules/
 // @agent-console/shared` symlink from `bun install`) -- imported here by its
@@ -331,6 +331,16 @@ async function main(): Promise<void> {
     process.env.AGENT_CONSOLE_HOME = disposableHome;
 
     scratchRoot = await mkdtemp(path.join(os.tmpdir(), 'ac-2348-bash-gate-smoke-'));
+    // `mkdtemp` creates this directory mode 0700 (owner-only). A real
+    // `<target-user>` that differs from the invoking user cannot traverse
+    // it at all, however permissive `repoDir`'s own descendants are made
+    // below -- a `chmod -R` on the repository never reaches this shared
+    // ancestor. Traverse-only (CodeRabbit, PR #2351): the `+x` bit lets any
+    // user `cd` through by name; it grants no read/write and does not
+    // expose `claudeConfigDir`'s own contents, which keep whatever
+    // (private) mode `seedIsolatedClaudeConfig` gives them below. Harmless
+    // in degenerate (same-user) mode.
+    await chmod(scratchRoot, 0o711);
     const claudeConfigDir = path.join(scratchRoot, 'claude-config');
     const embeddedWorktreePath = path.join(scratchRoot, 'worktree-embedded');
     console.log(`==> scratch root: ${scratchRoot}`);

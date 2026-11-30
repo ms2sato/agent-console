@@ -51,6 +51,17 @@ function stripSafeWrappers(subcommand: string): string {
  * character inside a simple quoted string ("a && b") does not cause a false
  * split. Backslash-escaped quotes, heredocs, here-strings and ANSI-C quoting
  * are NOT tracked (see the "Known limitations" comment on `matchBashRules`).
+ *
+ * A balanced `$(...)`, backtick `` `...` ``, or bare `(...)` group is copied
+ * into the current subcommand WHOLE, never split into pieces -- an operator
+ * character inside one (`$(printf x; npm run build)`) must not be mistaken
+ * for a top-level split point, or the fragments it produces would have
+ * unbalanced parentheses and `extractNestedGroups` could never recover the
+ * nested command for deny/ask matching (the exact bypass this preserves
+ * against). An UNTERMINATED group (no matching close) falls through to the
+ * ordinary per-character scan below, same as `extractNestedGroups`' own
+ * "skip and continue" handling of the identical case.
+ *
  * Returns trimmed, non-empty subcommands only.
  */
 function splitTopLevel(text: string): string[] {
@@ -84,6 +95,30 @@ function splitTopLevel(text: string): string[] {
       current += ch;
       i++;
       continue;
+    }
+    if (ch === '$' && text[i + 1] === '(') {
+      const end = findMatchingParen(text, i + 2);
+      if (end !== -1) {
+        current += text.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end !== -1) {
+        current += text.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === '(') {
+      const end = findMatchingParen(text, i + 1);
+      if (end !== -1) {
+        current += text.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
     }
     const two = text.slice(i, i + 2);
     if (two === '&&' || two === '||' || two === '|&') {

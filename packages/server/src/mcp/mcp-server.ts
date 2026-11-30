@@ -2695,9 +2695,16 @@ export function createMcpApp(deps: McpDependencies): Hono {
         if (callerKind === 'terminal-agent') {
           try {
             const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
+            // Always the CALLER's own session directory, never the
+            // (optionally overridden) execution `cwd` -- the caller's own
+            // project settings.json must still apply when `cwd` points
+            // elsewhere: a deny rule that lives only in the session's
+            // project would otherwise silently drop out of this resolution
+            // the moment a caller passes a `cwd` override, even though the
+            // command still runs as that same caller.
             const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
               username: spawnUsername,
-              projectPath: cwd ?? session.locationPath,
+              projectPath: session.locationPath,
             });
             bashRules = resolvedSandboxConfig.bashRules;
           } catch (error) {

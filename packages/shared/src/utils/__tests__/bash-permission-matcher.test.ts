@@ -160,6 +160,43 @@ describe('matchBashRules: recursion depth cap', () => {
     const result = matchBashRules(command, { deny: [], ask: [], allow: ['npm install'] });
     expect(result).toEqual([]);
   });
+
+  // CodeRabbit (PR #2351): an operator character INSIDE a nested $(...) /
+  // `...` / (...) group must not be mistaken for a top-level split point.
+  // Before the fix, `splitTopLevel` split on the `;` inside the
+  // substitution, producing two fragments with unbalanced parentheses
+  // ("echo $(printf x" and " npm run build)"); extractNestedGroups could
+  // not recover an unbalanced group, so the deny rule never saw the nested
+  // command at all and the gate passed it through unblocked.
+  test('an operator inside $(...) does not split the group -- the nested command is still matched', () => {
+    const result = checkBashPermission('echo $(printf x; npm run build)', {
+      deny: ['npm run build:*'],
+      ask: [],
+      allow: [],
+    });
+    expect(result.decision).toBe('blocked');
+    expect(result.matchedRule).toEqual({ pattern: 'npm run build:*', mode: 'deny', subcommand: 'npm run build' });
+  });
+
+  test('an operator inside a bare (...) subshell does not split the group -- the nested command is still matched', () => {
+    const result = checkBashPermission('(printf x; npm run build)', {
+      deny: ['npm run build:*'],
+      ask: [],
+      allow: [],
+    });
+    expect(result.decision).toBe('blocked');
+    expect(result.matchedRule).toEqual({ pattern: 'npm run build:*', mode: 'deny', subcommand: 'npm run build' });
+  });
+
+  test('an operator inside a backtick group does not split the group -- the nested command is still matched', () => {
+    const result = checkBashPermission('echo `printf x; npm run build`', {
+      deny: ['npm run build:*'],
+      ask: [],
+      allow: [],
+    });
+    expect(result.decision).toBe('blocked');
+    expect(result.matchedRule).toEqual({ pattern: 'npm run build:*', mode: 'deny', subcommand: 'npm run build' });
+  });
 });
 
 describe('matchBashRules: split operators', () => {
