@@ -85,17 +85,32 @@ import './_env.js';
  * exercises both `true` and `false` inputs directly.
  *
  * Usage:
- *   bun scripts/smoke/check-asrt-docker-socket-and-git-protection.ts [<target-user>]
+ *   bun scripts/smoke/check-asrt-docker-socket-and-git-protection.ts [<target-user>] [--i-understand-this-writes-to-targetuser-global-gitconfig]
  *
  * `<target-user>` is optional; omitted (or equal to the invoking OS user)
  * runs in degenerate same-user mode, which still exercises a real `srt`
  * process for every assertion below, except the actual cross-user
  * elevation boundary.
  *
+ * CROSS-USER CONSENT (CodeRabbit review, Issue #2353 Finding 2): a real
+ * cross-user run (`<target-user>` differs from the invoking user) needs
+ * `<target-user>`'s global git config to trust this fixture's paths (git's
+ * `safe.directory`, see the "Safe-directory bootstrap" comment below for
+ * why). `<target-user>` is an operator-supplied argument this script has no
+ * way to verify is a disposable test account rather than a real one, so
+ * `os-environment-coupling.md` Discipline 2 (no unilateral modification of
+ * another account's config without EXPLICIT PER-ACTION OPERATOR CONSENT)
+ * applies. This script never writes to that config without the
+ * `--i-understand-this-writes-to-targetuser-global-gitconfig` flag; omitting
+ * it on a cross-user run exits 2 with that explanation instead of writing
+ * anything. The entries are still removed again in the `finally` block
+ * either way (see the cleanup comment there) -- the flag gates the WRITE,
+ * not the cleanup of a write that already happened.
+ *
  * Exit codes: 0 all assertions passed (or the container precheck above
- * triggered a SKIP); 1 an assertion failed; 2 bad usage, or the smoke
- * could not run at all (e.g. `bwrap` unresolvable on PATH, ASRT not
- * installed).
+ * triggered a SKIP); 1 an assertion failed; 2 bad usage (including missing
+ * cross-user consent above), or the smoke could not run at all (e.g.
+ * `bwrap` unresolvable on PATH, ASRT not installed).
  *
  * Registered in `.claude/rules/smoke-verification-server.md`.
  */
@@ -264,12 +279,23 @@ function singleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Required on a cross-user run before the "Safe-directory bootstrap" block
+ * below writes into `<target-user>`'s global git config. See this file's
+ * module header, "CROSS-USER CONSENT", for why: this script cannot verify
+ * `<target-user>` is a disposable test account, so it defaults to requiring
+ * this explicit opt-in rather than writing unconditionally.
+ */
+const CONSENT_FLAG = '--i-understand-this-writes-to-targetuser-global-gitconfig';
+
 async function main(): Promise<void> {
   // Ad-hoc invocation inherits cwd from the caller; neutralize before any
   // elevated spawn (same convention as every sibling elevation smoke).
   process.chdir('/');
 
-  const targetUserArg = process.argv[2];
+  const rawArgs = process.argv.slice(2);
+  const consentGiven = rawArgs.includes(CONSENT_FLAG);
+  const targetUserArg = rawArgs.find((arg) => arg !== CONSENT_FLAG);
 
   console.log(
     '==> probing unprivileged user-namespace capability (bwrap --unshare-user) -- Task 0 Q1 / owner' +
@@ -312,6 +338,19 @@ async function main(): Promise<void> {
     // module-load time, but set it up front anyway, matching every sibling
     // elevation smoke's convention) is evaluated.
     process.env.AUTH_MODE = 'multi-user';
+
+    // Fail fast, before any fixture is created, on a cross-user run that
+    // has not given the explicit consent the "Safe-directory bootstrap"
+    // block below needs -- see this file's module header, "CROSS-USER
+    // CONSENT", and `os-environment-coupling.md` Discipline 2.
+    if (!degenerate && !consentGiven) {
+      bail(
+        `cross-user run targets '${targetUser}', a real OS account this script cannot verify is a` +
+          ' disposable test account. Writing safe.directory entries into its global git config' +
+          ' requires explicit per-action operator consent (os-environment-coupling.md Discipline 2) --' +
+          ` rerun with the ${CONSENT_FLAG} flag only if '${targetUser}' is a disposable test account.`,
+      );
+    }
 
     disposableHome = await mkdtemp(path.join(os.tmpdir(), 'ac-2353-asrt-smoke-home-'));
     // `mkdtemp` creates this directory mode 0700. `writeSandboxConfigFile`
@@ -605,11 +644,29 @@ async function main(): Promise<void> {
     // git's ownership check never fires for same-user access (the same
     // reasoning CodeRabbit's own finding text gives).
     //
+    // CROSS-USER CONSENT (CodeRabbit review, Issue #2353 Finding 2): even
+    // in a real cross-user run, `targetUser` is an operator-supplied
+    // argument this script cannot verify is a disposable test account, so
+    // this block only runs once `main()`'s own `!degenerate && !consentGiven`
+    // guard (above, right after `AUTH_MODE` is set) has already let the run
+    // proceed -- i.e. by the time this line is reached, `consentGiven` is
+    // already known true whenever `!degenerate`. A fixture-local
+    // alternative (writing the trust entries into a throwaway config and
+    // pointing a `GIT_CONFIG_GLOBAL` override at it, the way
+    // `createScratchGitRepo` does for the same-user case) was considered
+    // first and rejected as mechanically unavailable for THIS specific
+    // call: the ownership check runs inside `resolveSandboxGitDirs`'s call
+    // to `git()` (`lib/git.ts`), whose elevated branch (`gitExec`) builds
+    // its `runAsUser({ username, command, cwd, timeoutMs })` call with no
+    // `env` field at all -- there is no passthrough to inject
+    // `GIT_CONFIG_GLOBAL` through without changing `git()`'s own signature
+    // purely to serve this smoke, which is out of scope here. Explicit
+    // consent is therefore the only option left, not a default first
+    // choice.
+    //
     // NOT VERIFIED AGAINST A REAL CROSS-UID CONDITION: this delegate's
-    // sandbox has no `sudo` and no second real OS user (the same
-    // constraint `probe-asrt-proxy-token-cross-user.ts`'s module header
-    // discloses for the proxy-token question), so this mechanism is
-    // reasoned from git's documented `safe.directory` semantics
+    // sandbox has no `sudo` and no second real OS user, so this mechanism
+    // is reasoned from git's documented `safe.directory` semantics
     // (`man git-config`) and this codebase's own, already-shipped
     // precedent, not from an executed reproduction. The entries this run
     // adds are removed again in the top-level `finally` block below, so a
@@ -788,12 +845,48 @@ async function main(): Promise<void> {
     }
   } finally {
     if (safeDirectoryRunAsUser && safeDirectoryPaths.length > 0) {
+      // Per-path, not `|| true`-blanketed (CodeRabbit review, Issue #2353
+      // Finding 3): `|| true` (the previous shape) forced the WHOLE
+      // command's exit code to 0 unconditionally, so a genuine removal
+      // failure (e.g. git cannot lock `targetUser`'s config file) was
+      // indistinguishable from "already absent" and never reached this
+      // warning -- the smoke could report overall success while its
+      // safe.directory entries stayed behind in a real account's config.
+      // Exit code 5 is git's own documented "tried to unset a key that
+      // does not exist" (`man git-config` EXIT STATUS) -- the expected,
+      // benign outcome when an earlier step never got far enough to add a
+      // given path, or a previous run's cleanup already removed it. Any
+      // OTHER non-zero exit is a real failure and is surfaced via a
+      // distinct `UNSET_FAILED:<path>:<code>` marker on stderr, since the
+      // combined command's own aggregate exit code can't otherwise say
+      // which of the three per-path unsets failed.
       const unsetCommand = safeDirectoryPaths
-        .map((p) => `git config --global --unset-all safe.directory ${singleQuote(p)} || true`)
-        .join(' && ');
-      await safeDirectoryRunAsUser({ username: targetUser, command: unsetCommand, timeoutMs: 15_000 }).catch((err) => {
+        .map((p) => {
+          const quoted = singleQuote(p);
+          return (
+            `git config --global --unset-all safe.directory ${quoted}; code=$?; ` +
+            `if [ "$code" -ne 0 ] && [ "$code" -ne 5 ]; then echo "UNSET_FAILED:${quoted}:$code" >&2; fi`
+          );
+        })
+        .join('; ');
+      try {
+        const unsetResult = await safeDirectoryRunAsUser({
+          username: targetUser,
+          command: unsetCommand,
+          timeoutMs: 15_000,
+        });
+        if (unsetResult.timedOut) {
+          console.warn(`  cleanup: timed out removing safe.directory entries for '${targetUser}'`);
+        } else if (/UNSET_FAILED:/.test(unsetResult.stderr)) {
+          console.warn(
+            `  cleanup: failed to remove some safe.directory entries for '${targetUser}': ${unsetResult.stderr.trim()}`,
+          );
+        }
+      } catch (err) {
+        // Cleanup must not throw (`.claude/rules/backend.md`): warn and
+        // move on to the remaining cleanup steps below.
         console.warn(`  cleanup: failed to remove safe.directory entries for '${targetUser}': ${String(err)}`);
-      });
+      }
     }
     if (fixtureRoot) {
       await rm(fixtureRoot, { recursive: true, force: true }).catch((err) => {

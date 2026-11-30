@@ -674,6 +674,65 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
   });
 
   it(
+    'gitImpl throws a confirmed "not a git repository" GitError (cwd is not inside any git working ' +
+      'tree at all) -> falls back to the synthetic <cwd>/.git for BOTH anchors, SUCCEEDS, and ' +
+      'spawnAsUserImpl IS called (nothing to protect)',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        return toSpawnAsUserResult({
+          subprocess: fakeSubprocessWithResolvedExit(),
+          stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        });
+      };
+      // Realistic shape git actually produces for a cwd with no repository
+      // at all, matching the fixture other tests in this codebase use for
+      // this exact message (worktree-service.test.ts, worktree-removal.test.ts).
+      const notAGitRepositoryGitImpl = (async () => {
+        throw new GitError(
+          'git rev-parse failed: fatal: not a git repository (or any of the parent directories): .git',
+          128,
+          'fatal: not a git repository (or any of the parent directories): .git',
+        );
+      }) as GitFn;
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig,
+      };
+
+      const result = await spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: notAGitRepositoryGitImpl },
+      );
+
+      // The command actually runs -- a cwd that is not a git repository at
+      // all has nothing for Overlay 2 to protect, so this must not be
+      // mistaken for a fail-closed case (contrast with the dubious-ownership
+      // test immediately below, which must reject instead).
+      expect(spawnCalls).toHaveLength(1);
+      const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+      const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+      // Both anchors fall back to the same synthetic `<cwd>/.git` -- the
+      // identical shape `buildAsrtSandboxConfig` produces for a plain clone
+      // (gitCommonDir === gitDir), so no git-specific overlay protection
+      // beyond the generic synthetic path is added.
+      const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
+        cwd: '/some/worktree',
+        homeDir: homedir(),
+        gitCommonDir: '/some/worktree/.git',
+        gitDir: '/some/worktree/.git',
+      });
+      expect(written).toEqual(expectedConfig);
+
+      await result.subprocess.exited;
+    },
+  );
+
+  it(
     'gitImpl throws a non-"not a git repository" GitError (e.g. dubious ownership under a real ' +
       'cross-user run) -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file ' +
       '(CodeRabbit review, linked-worktree smoke extension)',

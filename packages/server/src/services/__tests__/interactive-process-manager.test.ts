@@ -891,6 +891,129 @@ describe('InteractiveProcessManager', () => {
     });
   });
 
+  // CodeRabbit review on Issue #2353 (PR #2354): a session deletion or
+  // manager disposal that lands WHILE `await spawnCallerCommand` is still
+  // pending used to go unnoticed -- `deleteProcessesBySession` and
+  // `disposeAll` only ever iterate `this.processes`, and the newly spawned
+  // process is not inserted there until after the await resolves. Without
+  // the fix, the process below would be registered for a session that no
+  // longer exists (or into a disposed manager) and left running until its
+  // own `timeoutSeconds` timer, rather than being stopped immediately.
+  describe('runProcess (CodeRabbit review on #2353: session deleted / manager disposed during pending spawn)', () => {
+    function makeControllableSpawn(delayMs: number): {
+      fn: SpawnAsUserFn;
+      killSignals: number[];
+      endCalls: { count: number };
+    } {
+      const killSignals: number[] = [];
+      const endCalls = { count: 0 };
+      const stdin: FakeFileSink = {
+        write: () => 0,
+        end: () => {
+          endCalls.count++;
+          return 0;
+        },
+        flush: () => Promise.resolve(0),
+      };
+      const subprocess: FakeSubprocess = {
+        exited: new Promise(() => {}), // never resolves in these tests
+        stdin,
+        stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+        stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+        kill: (signal?: number) => {
+          killSignals.push(signal ?? 15);
+        },
+      };
+      const fn = (() => {
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            resolve(toSpawnAsUserResult({ subprocess, stdin }));
+          }, delayMs);
+        });
+      }) as unknown as SpawnAsUserFn;
+      return { fn, killSignals, endCalls };
+    }
+
+    it('stops the process, closes its stdin, releases the reservation, and rejects runProcess when the session is deleted while the spawn is still pending', async () => {
+      const SPAWN_DELAY_MS = 100;
+      const fake = makeControllableSpawn(SPAWN_DELAY_MS);
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        fake.fn,
+      );
+
+      const runPromise = elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'sleep 60',
+        inlineWindowMs: 0,
+        context: TEST_CONTEXT,
+      });
+
+      // The reservation step in `runProcess` runs synchronously before its
+      // first `await`, so by this point the slot is already reserved and
+      // the spawn is still pending (it resolves no earlier than
+      // SPAWN_DELAY_MS from now).
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(1);
+
+      // Nothing is registered yet, so there is nothing for
+      // `deleteProcessesBySession` to find in `this.processes` -- this is
+      // exactly the gap the fix closes.
+      const deletedCount = elevatedManager.deleteProcessesBySession('session-1');
+      expect(deletedCount).toBe(0);
+
+      await expect(runPromise).rejects.toThrow(/session-1/);
+
+      // The process was stopped through the same signalling path
+      // `deleteProcessesBySession` uses for an already-tracked process.
+      expect(fake.killSignals).toContain(15);
+      // Its stdin was closed at teardown.
+      expect(fake.endCalls.count).toBeGreaterThan(0);
+      // The reservation no longer counts toward the per-session limit.
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(0);
+      // And it was never registered as a tracked process.
+      expect(elevatedManager.listProcesses('session-1')).toEqual([]);
+
+      elevatedManager.disposeAll();
+    });
+
+    it('stops the process, closes its stdin, and rejects runProcess when the manager is disposed while the spawn is still pending', async () => {
+      const SPAWN_DELAY_MS = 100;
+      const fake = makeControllableSpawn(SPAWN_DELAY_MS);
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        fake.fn,
+      );
+
+      const runPromise = elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'sleep 60',
+        inlineWindowMs: 0,
+        context: TEST_CONTEXT,
+      });
+
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(1);
+
+      // Dispose the whole manager (e.g. server shutdown) while the spawn
+      // is still pending -- `disposeAll`'s loop over `this.processes` sees
+      // nothing either.
+      elevatedManager.disposeAll();
+
+      await expect(runPromise).rejects.toThrow(/session-1/);
+
+      expect(fake.killSignals).toContain(15);
+      expect(fake.endCalls.count).toBeGreaterThan(0);
+      expect(elevatedManager.listProcesses('session-1')).toEqual([]);
+    });
+  });
+
   describe('timeoutSeconds', () => {
     async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
       const deadline = Date.now() + ms;
