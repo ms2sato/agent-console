@@ -15,6 +15,7 @@ import {
   parseClaudeSettingsLayer,
   type EmbeddedAgentSandboxConfig,
   type ParsedSettingsLayer,
+  type RulePathAnchors,
 } from '@agent-console/shared';
 import { resolveWorkingTreeRoot } from '../lib/git.js';
 import { isErrnoException } from '../lib/type-guards.js';
@@ -212,34 +213,57 @@ export async function resolveEmbeddedAgentSandboxConfig(
   const readPaths: string[] = [];
   const layers: ParsedSettingsLayer[] = [];
 
+  // Project-local settings are read from the git repository ROOT, not
+  // necessarily projectPath itself (see this function's doc comment).
+  const requestUserForGit = shouldElevateForUser(username) ? username : null;
+  const gitRoot = (await resolveWorkingTreeRootFn(projectPath, requestUserForGit)) ?? projectPath;
+  const homeDir = await resolveHomeDir(username, lookupOsUserFn);
+
+  // `homeDir` (the `~/path` anchor) and `cwd` (the bare-`path` anchor) are
+  // the SAME value for every layer below -- only `slashAnchorDir` (the
+  // `/path` anchor) varies per layer. See `RulePathAnchors`'s doc comment
+  // for what each layer's `slashAnchorDir` is measured (or, for the managed
+  // layer, assumed by analogy) to be.
+  const anchorsFor = (slashAnchorDir: string): RulePathAnchors => ({ slashAnchorDir, homeDir, cwd: projectPath });
+
   // Managed layer: host-global, read directly via fs, never elevated.
+  // `slashAnchorDir` is NOT measured for this layer (would require writing
+  // to /etc/claude-code on a real host) -- assumed, by analogy with the
+  // project-shared layer's measured rule, to be the directory that is the
+  // PARENT of whichever special subfolder the file sits in: the managed
+  // base file's own directory, and the parent of `managed-settings.d` for
+  // every drop-in. Both resolve to the same directory in practice.
   const managedRaw = await readFileDirectOrNull(managedSettingsPath);
   if (managedRaw !== null) readPaths.push(managedSettingsPath);
-  layers.push(parseClaudeSettingsLayer(managedRaw));
+  layers.push(parseClaudeSettingsLayer(managedRaw, anchorsFor(path.dirname(managedSettingsPath))));
 
+  const dropInAnchors = anchorsFor(path.dirname(managedSettingsDropInDir));
   const dropInNames = await listManagedDropIns(managedSettingsDropInDir);
   for (const name of dropInNames) {
     const dropInPath = path.join(managedSettingsDropInDir, name);
     const raw = await readFileDirectOrNull(dropInPath);
     if (raw !== null) readPaths.push(dropInPath);
-    layers.push(parseClaudeSettingsLayer(raw));
+    layers.push(parseClaudeSettingsLayer(raw, dropInAnchors));
   }
-
-  // Project-local settings are read from the git repository ROOT, not
-  // necessarily projectPath itself (see this function's doc comment).
-  const requestUserForGit = shouldElevateForUser(username) ? username : null;
-  const gitRoot = (await resolveWorkingTreeRootFn(projectPath, requestUserForGit)) ?? projectPath;
-
-  const homeDir = await resolveHomeDir(username, lookupOsUserFn);
 
   const projectLocalPath = path.join(gitRoot, '.claude', 'settings.local.json');
   const projectSharedPath = path.join(projectPath, '.claude', 'settings.json');
   const userSettingsPath = path.join(homeDir, '.claude', 'settings.json');
 
-  for (const absPath of [projectLocalPath, projectSharedPath, userSettingsPath]) {
+  // Measured: a project-shaped layer's `/path` anchor is the
+  // PARENT of its `.claude/` folder (`gitRoot` / `projectPath`), not the
+  // `.claude/` folder itself; the user layer's anchor IS the folder the
+  // settings file itself sits in (`path.dirname(userSettingsPath)`, i.e.
+  // `homeDir + '/.claude'`) -- the two layers are NOT symmetric.
+  const pathsAndAnchors: Array<[absPath: string, anchors: RulePathAnchors]> = [
+    [projectLocalPath, anchorsFor(gitRoot)],
+    [projectSharedPath, anchorsFor(projectPath)],
+    [userSettingsPath, anchorsFor(path.dirname(userSettingsPath))],
+  ];
+  for (const [absPath, anchors] of pathsAndAnchors) {
     const raw = await readAbsoluteFileAsUser(absPath, username, runAsUserImpl);
     if (raw !== null) readPaths.push(absPath);
-    layers.push(parseClaudeSettingsLayer(raw));
+    layers.push(parseClaudeSettingsLayer(raw, anchors));
   }
 
   // `layers` is already highest-precedence first: managed tier (base, then

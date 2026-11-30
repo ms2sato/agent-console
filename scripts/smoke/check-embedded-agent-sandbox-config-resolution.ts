@@ -25,6 +25,16 @@
  *      tree and asserts every one of the five layers' markers reached the
  *      merged result, AND that `filesystem.denyWrite` carries the absolute
  *      path of every file actually read (the self-widening mitigation).
+ *   2b. Asserts the Read/Edit permission-rule path anchor resolution
+ *       (the thing most likely to be wrong is the SERVER-side construction
+ *       of each layer's `slashAnchorDir`, not the parser itself -- that
+ *       construction only runs through a real-fs resolver, so a unit test
+ *       with injected seams cannot exercise it): a `/anchor-rel-marker`
+ *       deny rule planted in BOTH the user and the project-shared layer
+ *       must resolve to two DIFFERENT absolute paths (user: the directory
+ *       the settings file itself sits in; project: the parent of `.claude/`
+ *       -- NOT the same directory), plus one `//abs`, one `~/x` and one
+ *       bare `x` rule planted in the project-shared layer.
  *   3. One assertion with NO override: resolves against the REAL host's
  *      `/etc/claude-code/managed-settings.json` (whatever it is) and an
  *      empty disposable project directory, confirming only that the call
@@ -92,6 +102,16 @@ async function bounded<T>(promise: Promise<T>, what: string): Promise<T> {
 }
 
 /**
+ * The absolute path a `//<this>` rule in the fixture's project-shared layer
+ * denies -- derived purely from `root`, so the fixture script and the
+ * assertions below always agree on it without threading an extra value.
+ * @internal Exported for testing
+ */
+export function anchorAbsMarkerPath(root: string): string {
+  return `${root}/abs-marker-target`;
+}
+
+/**
  * The elevated fixture tree (project + project-local + user layers), built
  * as a multi-line script passed directly as `runAsUser`'s `command` (never
  * `sh -s` on stdin -- see `.claude/rules/elevation-helpers.md`'s "Do not
@@ -99,15 +119,35 @@ async function bounded<T>(promise: Promise<T>, what: string): Promise<T> {
  * against a login profile that reads stdin before the shell starts),
  * owned by `<target-user>`. `root` is a path this smoke generated (letters,
  * digits, dashes), safe unquoted inside single quotes.
+ *
+ * The SAME literal rule text `Read(/anchor-rel-marker)` is planted in both
+ * the user layer's and the project-shared layer's settings.json -- the
+ * point of the fixture is that one literal pattern must resolve to two
+ * DIFFERENT absolute paths, per each layer's own `slashAnchorDir`.
  * @internal Exported for testing
  */
 export function buildElevatedFixtureScript(root: string): string {
+  const projectSharedSettings = JSON.stringify({
+    permissions: {
+      allow: ['Bash(project-shared-marker:*)'],
+      deny: [
+        'Read(/anchor-rel-marker)',
+        `Read(/${anchorAbsMarkerPath(root)})`,
+        'Read(~/anchor-home-marker)',
+        'Read(anchor-bare-marker)',
+      ],
+    },
+  });
+  const userSettings = JSON.stringify({
+    sandbox: { enabled: true, network: { allowedDomains: ['user-layer-marker.example'] } },
+    permissions: { deny: ['Read(/anchor-rel-marker)'] },
+  });
   return [
     'set -e',
     `mkdir -p '${root}/project/.claude' '${root}/.claude' '${root}/empty-project'`,
-    `printf '%s' '{"permissions":{"allow":["Bash(project-shared-marker:*)"]}}' > '${root}/project/.claude/settings.json'`,
+    `printf '%s' '${projectSharedSettings}' > '${root}/project/.claude/settings.json'`,
     `printf '%s' '{"permissions":{"allow":["Bash(project-local-marker:*)"]}}' > '${root}/project/.claude/settings.local.json'`,
-    `printf '%s' '{"sandbox":{"enabled":true,"network":{"allowedDomains":["user-layer-marker.example"]}}}' > '${root}/.claude/settings.json'`,
+    `printf '%s' '${userSettings}' > '${root}/.claude/settings.json'`,
     '',
   ].join('\n');
 }
@@ -165,6 +205,49 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
     config.network.allowedDomains.includes('user-layer-marker.example'),
     'user layer (~/.claude/settings.json) marker reaches network.allowedDomains',
     config.network.allowedDomains,
+  );
+
+  // 2b. Rule-path anchor resolution. The SAME literal `/anchor-rel-marker`
+  // rule lives in both the user and project-shared layers; each must
+  // resolve to its OWN layer's anchor, not to the same (or an unanchored)
+  // path. This is the case most likely to regress: the server-side
+  // construction of `slashAnchorDir` per layer, not the parser.
+  const projectRelPath = path.join(projectPath, 'anchor-rel-marker');
+  const userRelPath = path.join(root, '.claude', 'anchor-rel-marker');
+  expect(
+    config.filesystem.denyRead.includes(projectRelPath),
+    "project-shared layer's /anchor-rel-marker resolves to the PROJECT ROOT (parent of .claude/), not .claude/ itself",
+    config.filesystem.denyRead,
+  );
+  expect(
+    config.filesystem.denyRead.includes(userRelPath),
+    "user layer's /anchor-rel-marker resolves to the directory its OWN settings.json sits in",
+    config.filesystem.denyRead,
+  );
+  expect(
+    projectRelPath !== userRelPath,
+    'the two /anchor-rel-marker resolutions above are genuinely different paths (the layers are NOT symmetric)',
+    { projectRelPath, userRelPath },
+  );
+  expect(
+    !config.filesystem.denyRead.includes('/anchor-rel-marker'),
+    'neither layer leaves /anchor-rel-marker unanchored (the pre-fix collapse-to-literal behavior)',
+    config.filesystem.denyRead,
+  );
+  expect(
+    config.filesystem.denyRead.includes(anchorAbsMarkerPath(root)),
+    '//abs resolves to the literal absolute path',
+    config.filesystem.denyRead,
+  );
+  expect(
+    config.filesystem.denyRead.includes(path.join(root, 'anchor-home-marker')),
+    '~/x resolves against the home directory',
+    config.filesystem.denyRead,
+  );
+  expect(
+    config.filesystem.denyRead.includes(path.join(projectPath, 'anchor-bare-marker')),
+    'bare x resolves against the process cwd (projectPath)',
+    config.filesystem.denyRead,
   );
 
   const expectedDenyWrite = [
@@ -257,7 +340,10 @@ async function main(): Promise<void> {
     );
     await writeFile(
       path.join(managedRoot, 'managed-settings.d', '10-dropin.json'),
-      JSON.stringify({ permissions: { deny: ['Read(/managed-dropin-marker)'] } }),
+      // Double-slash: a literal absolute path, independent of the managed
+      // layer's own (unmeasured, assumed-by-analogy) slashAnchorDir -- this
+      // assertion is about drop-in merge order, not anchor resolution.
+      JSON.stringify({ permissions: { deny: ['Read(//managed-dropin-marker)'] } }),
     );
     // A non-.json entry must be ignored by the EXTENSION filter specifically
     // -- not merely by tolerant-parse-failure handling. Invalid JSON here
@@ -265,9 +351,15 @@ async function main(): Promise<void> {
     // filter regression would be silently indistinguishable from the
     // filter working. Valid, parseable JSON with its own unique marker
     // means the only thing keeping it out is the `.json`-only check.
+    //
+    // Double-slash: the negative assertion below checks for the LITERAL
+    // `/readme-txt-marker`. A single-slash rule here would resolve through
+    // this layer's `slashAnchorDir` (`${managedRoot}`, not `/`) if the
+    // filter ever admitted this file, so the assertion would stay green on
+    // that regression too -- a control that cannot fail is not a control.
     await writeFile(
       path.join(managedRoot, 'managed-settings.d', 'README.txt'),
-      JSON.stringify({ permissions: { deny: ['Read(/readme-txt-marker)'] } }),
+      JSON.stringify({ permissions: { deny: ['Read(//readme-txt-marker)'] } }),
     );
 
     console.log(`==> building the project/project-local/user layers as '${user}' through the elevated runner at ${root}`);

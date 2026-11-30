@@ -3,6 +3,7 @@ import {
   mergeClaudeSettingsLayers,
   parseClaudeSettingsLayer,
   type ParsedSettingsLayer,
+  type RulePathAnchors,
 } from '../embedded-agent-sandbox-settings.js';
 
 function emptyLayer(): ParsedSettingsLayer {
@@ -13,29 +14,44 @@ function emptyLayer(): ParsedSettingsLayer {
   };
 }
 
+/** A representative project-shaped layer's anchors (e.g. project-shared or project-local): `slashAnchorDir` is the project root, NOT `.claude/` (measured, Issue #2350). */
+const PROJECT_ANCHORS: RulePathAnchors = {
+  slashAnchorDir: '/home/dev/project',
+  homeDir: '/home/dev',
+  cwd: '/home/dev/project',
+};
+
+/** A representative user-shaped layer's anchors: `slashAnchorDir` IS the directory the settings file itself sits in (measured, Issue #2350). */
+const USER_ANCHORS: RulePathAnchors = {
+  slashAnchorDir: '/home/dev/.claude',
+  homeDir: '/home/dev',
+  cwd: '/home/dev/project',
+};
+
 describe('parseClaudeSettingsLayer', () => {
   test('null (file absent) returns an all-empty layer', () => {
-    expect(parseClaudeSettingsLayer(null)).toEqual(emptyLayer());
+    expect(parseClaudeSettingsLayer(null, PROJECT_ANCHORS)).toEqual(emptyLayer());
   });
 
   test('whole-file-skip: unparseable JSON returns an all-empty layer, never throws', () => {
-    expect(parseClaudeSettingsLayer('{ not json')).toEqual(emptyLayer());
+    expect(parseClaudeSettingsLayer('{ not json', PROJECT_ANCHORS)).toEqual(emptyLayer());
   });
 
   test('a non-object JSON value (e.g. an array or a bare number) returns an all-empty layer', () => {
-    expect(parseClaudeSettingsLayer('42')).toEqual(emptyLayer());
-    expect(parseClaudeSettingsLayer('[1,2,3]')).toEqual(emptyLayer());
+    expect(parseClaudeSettingsLayer('42', PROJECT_ANCHORS)).toEqual(emptyLayer());
+    expect(parseClaudeSettingsLayer('[1,2,3]', PROJECT_ANCHORS)).toEqual(emptyLayer());
   });
 
   test('parses sandbox.enabled and sandbox.failIfUnavailable', () => {
     const layer = parseClaudeSettingsLayer(
       JSON.stringify({ sandbox: { enabled: true, failIfUnavailable: true } }),
+      PROJECT_ANCHORS,
     );
     expect(layer.sandboxEnabled).toBe(true);
     expect(layer.sandboxFailIfUnavailable).toBe(true);
   });
 
-  test('parses sandbox.filesystem and sandbox.network arrays', () => {
+  test('parses sandbox.filesystem and sandbox.network arrays (literal, not rule-path-resolved)', () => {
     const layer = parseClaudeSettingsLayer(
       JSON.stringify({
         sandbox: {
@@ -48,6 +64,7 @@ describe('parseClaudeSettingsLayer', () => {
           network: { allowedDomains: ['example.com'], deniedDomains: ['evil.example'] },
         },
       }),
+      PROJECT_ANCHORS,
     );
     expect(layer.filesystem).toEqual({
       denyRead: ['/etc/shadow'],
@@ -66,6 +83,7 @@ describe('parseClaudeSettingsLayer', () => {
       JSON.stringify({
         sandbox: { filesystem: { denyRead: ['/etc/shadow', 42, null, '/etc/passwd'] } },
       }),
+      PROJECT_ANCHORS,
     );
     expect(layer.filesystem.denyRead).toEqual(['/etc/shadow', '/etc/passwd']);
   });
@@ -73,7 +91,8 @@ describe('parseClaudeSettingsLayer', () => {
   describe('permission-rule translation table', () => {
     test('permissions.deny Read(<path>) -> filesystem.denyRead', () => {
       const layer = parseClaudeSettingsLayer(
-        JSON.stringify({ permissions: { deny: ['Read(/secret/file)'] } }),
+        JSON.stringify({ permissions: { deny: ['Read(//secret/file)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.filesystem.denyRead).toEqual(['/secret/file']);
       expect(layer.filesystem.denyWrite).toEqual([]);
@@ -81,14 +100,16 @@ describe('parseClaudeSettingsLayer', () => {
 
     test('permissions.allow Read(<path>) -> filesystem.allowRead', () => {
       const layer = parseClaudeSettingsLayer(
-        JSON.stringify({ permissions: { allow: ['Read(/ok/file)'] } }),
+        JSON.stringify({ permissions: { allow: ['Read(//ok/file)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.filesystem.allowRead).toEqual(['/ok/file']);
     });
 
     test('permissions.deny Edit(<path>) -> filesystem.denyRead AND filesystem.denyWrite', () => {
       const layer = parseClaudeSettingsLayer(
-        JSON.stringify({ permissions: { deny: ['Edit(/secret/file)'] } }),
+        JSON.stringify({ permissions: { deny: ['Edit(//secret/file)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.filesystem.denyRead).toEqual(['/secret/file']);
       expect(layer.filesystem.denyWrite).toEqual(['/secret/file']);
@@ -96,7 +117,8 @@ describe('parseClaudeSettingsLayer', () => {
 
     test('permissions.allow Edit(<path>) -> filesystem.allowWrite', () => {
       const layer = parseClaudeSettingsLayer(
-        JSON.stringify({ permissions: { allow: ['Edit(/ok/file)'] } }),
+        JSON.stringify({ permissions: { allow: ['Edit(//ok/file)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.filesystem.allowWrite).toEqual(['/ok/file']);
       expect(layer.filesystem.allowRead).toEqual([]);
@@ -105,6 +127,7 @@ describe('parseClaudeSettingsLayer', () => {
     test('permissions.deny WebFetch(domain:<d>) -> network.deniedDomains', () => {
       const layer = parseClaudeSettingsLayer(
         JSON.stringify({ permissions: { deny: ['WebFetch(domain:evil.example)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.network.deniedDomains).toEqual(['evil.example']);
     });
@@ -112,6 +135,7 @@ describe('parseClaudeSettingsLayer', () => {
     test('permissions.allow WebFetch(domain:<d>) -> network.allowedDomains', () => {
       const layer = parseClaudeSettingsLayer(
         JSON.stringify({ permissions: { allow: ['WebFetch(domain:example.com)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.network.allowedDomains).toEqual(['example.com']);
     });
@@ -123,6 +147,7 @@ describe('parseClaudeSettingsLayer', () => {
             allow: ['WebFetch(*)'],
           },
         }),
+        PROJECT_ANCHORS,
       );
       expect(layer).toEqual(emptyLayer());
     });
@@ -135,6 +160,7 @@ describe('parseClaudeSettingsLayer', () => {
             deny: ['Bash(rm:*)'],
           },
         }),
+        PROJECT_ANCHORS,
       );
       expect(layer.bashRules.deny).toEqual(['rm:*']);
       expect(layer.bashRules.allow).toEqual(['ls:*']);
@@ -145,7 +171,8 @@ describe('parseClaudeSettingsLayer', () => {
   describe('bashRules boundary values', () => {
     test('no layer contains any Bash(...) entry anywhere -> bashRules is all-empty', () => {
       const layer = parseClaudeSettingsLayer(
-        JSON.stringify({ permissions: { allow: ['Read(/ok)'], deny: ['Edit(/secret)'] } }),
+        JSON.stringify({ permissions: { allow: ['Read(//ok)'], deny: ['Edit(//secret)'] } }),
+        PROJECT_ANCHORS,
       );
       expect(layer.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
@@ -159,16 +186,87 @@ describe('parseClaudeSettingsLayer', () => {
             ask: ['Bash(curl:*)'],
           },
         }),
+        PROJECT_ANCHORS,
       );
       expect(layer.bashRules).toEqual({ deny: ['rm:*'], allow: ['ls:*'], ask: ['curl:*'] });
     });
   });
 
-  test('path-literal gotcha: Read(/abs/path) and Read(//abs/path) parse to the same denyRead entry', () => {
-    const single = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/abs/path)'] } }));
-    const double = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(//abs/path)'] } }));
-    expect(single.filesystem.denyRead).toEqual(['/abs/path']);
-    expect(double.filesystem.denyRead).toEqual(['/abs/path']);
+  describe('rule-path anchor resolution (Issue #2350, measured against the installed claude binary -- see resolveRulePath\'s doc comment)', () => {
+    test('//abs resolves to the literal absolute path, independent of the anchors passed in', () => {
+      const viaProject = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(//abs/path)'] } }), PROJECT_ANCHORS);
+      const viaUser = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(//abs/path)'] } }), USER_ANCHORS);
+      expect(viaProject.filesystem.denyRead).toEqual(['/abs/path']);
+      expect(viaUser.filesystem.denyRead).toEqual(['/abs/path']);
+    });
+
+    test('/rel resolves against slashAnchorDir -- project anchor is the project root, NOT .claude/', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/secrets/file)'] } }), PROJECT_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secrets/file']);
+    });
+
+    test('/rel resolves against slashAnchorDir -- user anchor is the settings file\'s own directory', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/secrets/file)'] } }), USER_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/.claude/secrets/file']);
+    });
+
+    test('~/x resolves against homeDir, the same for every layer', () => {
+      const viaProject = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(~/secret)'] } }), PROJECT_ANCHORS);
+      const viaUser = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(~/secret)'] } }), USER_ANCHORS);
+      expect(viaProject.filesystem.denyRead).toEqual(['/home/dev/secret']);
+      expect(viaUser.filesystem.denyRead).toEqual(['/home/dev/secret']);
+    });
+
+    test('bare x resolves against cwd, the same for every layer', () => {
+      const viaProject = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(secret)'] } }), PROJECT_ANCHORS);
+      const viaUser = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(secret)'] } }), USER_ANCHORS);
+      expect(viaProject.filesystem.denyRead).toEqual(['/home/dev/project/secret']);
+      expect(viaUser.filesystem.denyRead).toEqual(['/home/dev/project/secret']);
+    });
+
+    test('bare ./x resolves identically to bare x (the leading ./ is stripped)', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(./secret)'] } }), PROJECT_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secret']);
+    });
+
+    test('Edit(<path>) resolves through the same anchor logic as Read(<path>)', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Edit(/secrets/file)'] } }), PROJECT_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secrets/file']);
+      expect(layer.filesystem.denyWrite).toEqual(['/home/dev/project/secrets/file']);
+    });
+
+    test('boundary: an empty pattern (Read()) does not even match the rule regex -- ignored, not fatal', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read()'] } }), PROJECT_ANCHORS);
+      expect(layer).toEqual(emptyLayer());
+    });
+
+    test('boundary: a lone "//" with no further path denies nothing (measured: the real engine treats it as inert, not as "deny /")', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(//)'] } }), PROJECT_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual([]);
+    });
+
+    test('boundary: a glob suffix is carried through unchanged after the anchor is resolved', () => {
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/secrets/**)'] } }), PROJECT_ANCHORS);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secrets/**']);
+    });
+
+    test('a trailing slash on slashAnchorDir does not produce a doubled slash', () => {
+      const trailingSlashAnchors: RulePathAnchors = { ...PROJECT_ANCHORS, slashAnchorDir: '/home/dev/project/' };
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/secrets/file)'] } }), trailingSlashAnchors);
+      expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secrets/file']);
+    });
+
+    test('a root slashAnchorDir ("/") with an empty suffix (Read(/)) resolves to the root directory itself, not an empty string', () => {
+      const rootAnchors: RulePathAnchors = { ...PROJECT_ANCHORS, slashAnchorDir: '/' };
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/)'] } }), rootAnchors);
+      expect(layer.filesystem.denyRead).toEqual(['/']);
+    });
+
+    test('a root slashAnchorDir ("/") with a nonempty suffix still resolves correctly (no doubled slash)', () => {
+      const rootAnchors: RulePathAnchors = { ...PROJECT_ANCHORS, slashAnchorDir: '/' };
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/x)'] } }), rootAnchors);
+      expect(layer.filesystem.denyRead).toEqual(['/x']);
+    });
   });
 });
 
@@ -206,8 +304,8 @@ describe('mergeClaudeSettingsLayers (boundary values, Issue #2347 section 2)', (
   });
 
   test("a layer's raw JSON is syntactically invalid -> whole-file-skip, sibling layers still contribute", () => {
-    const broken = parseClaudeSettingsLayer('{ not json');
-    const sibling = parseClaudeSettingsLayer(JSON.stringify({ sandbox: { enabled: true } }));
+    const broken = parseClaudeSettingsLayer('{ not json', PROJECT_ANCHORS);
+    const sibling = parseClaudeSettingsLayer(JSON.stringify({ sandbox: { enabled: true } }), PROJECT_ANCHORS);
     const result = mergeClaudeSettingsLayers([broken, sibling], []);
     expect(result.enabled).toBe(true);
   });

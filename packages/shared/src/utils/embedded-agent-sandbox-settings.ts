@@ -90,23 +90,105 @@ function pushStrings(target: string[], value: unknown): void {
 }
 
 /**
- * Collapses a leading run of slashes to exactly one.
- *
- * Path-literal gotcha: a real Claude Code rule can be
- * written `Read(//abs/path)` with a double leading slash. The ASRT probe
- * (`docs/design/asrt-task0-probe-findings.md`, the `deny: ["Read(//abs/path)"]`
- * measurement) confirms the DOUBLE-slash form is what was actually tested
- * against a running Claude Code instance and found to deny access -- the
- * single-slash form `Read(/abs/path)` is assumed equivalent by this
- * normalization but is UNTESTED in production. If a future measurement shows
- * the two forms are NOT equivalent (e.g. a single leading slash means
- * "anchored to the settings file's directory" rather than "absolute
- * filesystem path", a common gitignore-style convention), this normalization
- * is wrong and both parse paths need to diverge -- file a follow-up Issue at
- * that point rather than assuming this comment is still accurate.
+ * The anchor directories a `Read(<path>)` / `Edit(<path>)` permission-rule
+ * path resolves against, for ONE settings layer. Measured against the
+ * installed `claude` binary (see the methodology note on
+ * {@link resolveRulePath}). `homeDir` and `cwd` are the SAME value for every
+ * layer in one `mergeClaudeSettingsLayers` call (home-relative and bare
+ * forms resolve independently of which settings file a rule came from);
+ * only `slashAnchorDir` varies per layer.
  */
-function normalizeRulePathSlashes(rawPath: string): string {
-  return rawPath.replace(/^\/+/, '/');
+export interface RulePathAnchors {
+  /**
+   * Anchor for a single-leading-slash `/path` rule in THIS layer. Measured
+   * to be asymmetric across layers -- NOT uniformly "the directory
+   * containing this layer's settings.json":
+   *
+   * - **user** layer: the directory the user settings.json file itself sits
+   *   in (`$HOME/.claude`, or `$CLAUDE_CONFIG_DIR` when overridden).
+   * - **project-shared** layer (`.claude/settings.json`): the PROJECT ROOT --
+   *   one level ABOVE the `.claude/` folder that physically holds the file,
+   *   not `.claude/` itself.
+   * - **project-local** layer (`.claude/settings.local.json`): the git
+   *   repository root (same `.claude/`-parent rule as project-shared,
+   *   rooted via `resolveWorkingTreeRoot` instead of `projectPath` when the
+   *   two differ).
+   * - **managed** layer (base file and its `.d/*.json` drop-ins): NOT
+   *   measured (would require writing to `/etc/claude-code` on a real
+   *   host). Assumed by analogy with the project-shared rule above --
+   *   `/etc/claude-code`, the parent of the `managed-settings.d` folder, for
+   *   both the base file and every drop-in. Revisit if a future measurement
+   *   contradicts this.
+   */
+  slashAnchorDir: string;
+  /** Anchor for `~/path` and bare `~`: the effective OS user's home directory. */
+  homeDir: string;
+  /** Anchor for a bare `path` (no leading `/`, `//`, or `~`), including a `./path` form: the process's cwd at invocation time. */
+  cwd: string;
+}
+
+/**
+ * Joins an absolute `dir` with a `rest` that may carry a leading `./`
+ * (stripped, so `./x` and `x` resolve identically). POSIX-only: this
+ * module's resolved paths are consumed by Linux-only infrastructure, and
+ * `node:path` is deliberately not imported here (this module is also
+ * bundled for the browser client).
+ *
+ * `dir === '/'` with an empty `rest` is the one case where stripping the
+ * trailing slash before re-joining would otherwise produce `''` instead of
+ * the root directory itself -- guarded explicitly rather than relying on
+ * the general join to happen to produce `/`.
+ */
+function joinUnderAnchor(dir: string, rest: string): string {
+  const base = dir.endsWith('/') ? dir.slice(0, -1) : dir;
+  const trimmed = rest.startsWith('./') ? rest.slice(2) : rest;
+  if (trimmed === '') return base === '' ? '/' : base;
+  return `${base}/${trimmed}`;
+}
+
+/**
+ * Resolves one `Read(<path>)` / `Edit(<path>)` rule's path argument to an
+ * absolute filesystem path, per the anchor each of the four forms uses.
+ *
+ * **Methodology.** Measured against the installed `claude`
+ * binary (2.1.332) driven as a real subprocess -- never the SDK -- with
+ * `ANTHROPIC_BASE_URL` pointed at a local scripted stub (zero billing, no
+ * real credential) and `CLAUDE_CONFIG_DIR` / `HOME` pointed at disposable
+ * directories. `--setting-sources user|project|local` isolated one layer at
+ * a time; a Read-tool call's `permission_decision` (accept/reject) was the
+ * observable, always alongside a non-denied control file read in the same
+ * run. Measured four times: `CLAUDE_CONFIG_DIR` overridden away from
+ * `$HOME`, the real default `$HOME/.claude` location, the project-shared
+ * layer, and the project-local layer (`.claude/settings.local.json` via
+ * `--setting-sources local`).
+ *
+ * - `//<abspath>`: the absolute filesystem path itself, literal -- strip
+ *   exactly one leading slash. A lone `//` (nothing after it) denies
+ *   NOTHING against the real engine; mirrored here by returning `null`
+ *   (the rule contributes no entry) rather than resolving to `/`, which
+ *   would (incorrectly) deny everything.
+ * - `/<path>`: {@link RulePathAnchors.slashAnchorDir} + `<path>`.
+ * - `~/<path>` (or bare `~`): {@link RulePathAnchors.homeDir} + `<path>`.
+ * - bare `<path>` (including a `./path` form): {@link RulePathAnchors.cwd} +
+ *   `<path>`.
+ *
+ * Not reproduced here: the real engine additionally matches a bare pattern
+ * RECURSIVELY at any depth under its cwd anchor (confirmed: a nested
+ * `.claude/marker.txt` one level under cwd was ALSO denied by a bare
+ * `marker.txt` rule). This resolver returns exactly one literal path, not a
+ * recursive glob -- the downstream consumer of `filesystem.denyRead` /
+ * `denyWrite` (ASRT) takes literal paths, and recursive-match emulation is
+ * out of this module's scope.
+ */
+function resolveRulePath(rawPath: string, anchors: RulePathAnchors): string | null {
+  if (rawPath.startsWith('//')) {
+    const absPath = rawPath.slice(1);
+    return absPath === '' || absPath === '/' ? null : absPath;
+  }
+  if (rawPath === '~') return anchors.homeDir;
+  if (rawPath.startsWith('~/')) return joinUnderAnchor(anchors.homeDir, rawPath.slice(2));
+  if (rawPath.startsWith('/')) return joinUnderAnchor(anchors.slashAnchorDir, rawPath.slice(1));
+  return joinUnderAnchor(anchors.cwd, rawPath);
 }
 
 const READ_RULE = /^Read\((.+)\)$/;
@@ -136,7 +218,12 @@ const BASH_RULE = /^Bash\((.+)\)$/;
  * ignored -- deliberately permissive parsing, matching the documented
  * "individual invalid entry is skipped" behavior.
  */
-function applyPermissionRule(layer: ParsedSettingsLayer, kind: 'allow' | 'deny' | 'ask', rule: string): void {
+function applyPermissionRule(
+  layer: ParsedSettingsLayer,
+  kind: 'allow' | 'deny' | 'ask',
+  rule: string,
+  anchors: RulePathAnchors,
+): void {
   const bashMatch = BASH_RULE.exec(rule);
   if (bashMatch) {
     const pattern = bashMatch[1];
@@ -150,14 +237,16 @@ function applyPermissionRule(layer: ParsedSettingsLayer, kind: 'allow' | 'deny' 
 
   const readMatch = READ_RULE.exec(rule);
   if (readMatch) {
-    const path = normalizeRulePathSlashes(readMatch[1]);
+    const path = resolveRulePath(readMatch[1], anchors);
+    if (path === null) return;
     if (kind === 'deny') layer.filesystem.denyRead.push(path);
     else layer.filesystem.allowRead.push(path);
     return;
   }
   const editMatch = EDIT_RULE.exec(rule);
   if (editMatch) {
-    const path = normalizeRulePathSlashes(editMatch[1]);
+    const path = resolveRulePath(editMatch[1], anchors);
+    if (path === null) return;
     if (kind === 'deny') {
       layer.filesystem.denyRead.push(path);
       layer.filesystem.denyWrite.push(path);
@@ -176,10 +265,15 @@ function applyPermissionRule(layer: ParsedSettingsLayer, kind: 'allow' | 'deny' 
   // Unrecognized rule form: deliberately ignored, not fatal.
 }
 
-function applyPermissionRules(layer: ParsedSettingsLayer, kind: 'allow' | 'deny' | 'ask', value: unknown): void {
+function applyPermissionRules(
+  layer: ParsedSettingsLayer,
+  kind: 'allow' | 'deny' | 'ask',
+  value: unknown,
+  anchors: RulePathAnchors,
+): void {
   if (!Array.isArray(value)) return;
   for (const entry of value) {
-    if (typeof entry === 'string') applyPermissionRule(layer, kind, entry);
+    if (typeof entry === 'string') applyPermissionRule(layer, kind, entry, anchors);
   }
 }
 
@@ -190,8 +284,14 @@ function applyPermissionRules(layer: ParsedSettingsLayer, kind: 'allow' | 'deny'
  * block and the `permissions.allow` / `permissions.deny` arrays. An
  * individual malformed entry inside either is skipped, not fatal. Never
  * throws.
+ *
+ * `anchors` is this layer's {@link RulePathAnchors} -- required, since every
+ * `Read(<path>)` / `Edit(<path>)` permission-rule path is resolved to an
+ * absolute path at parse time (see {@link resolveRulePath}'s doc comment for
+ * the measured per-form, per-layer resolution rules). The caller picks
+ * `slashAnchorDir` per layer and `homeDir` / `cwd` once per resolution call.
  */
-export function parseClaudeSettingsLayer(rawJson: string | null): ParsedSettingsLayer {
+export function parseClaudeSettingsLayer(rawJson: string | null, anchors: RulePathAnchors): ParsedSettingsLayer {
   const layer = emptyLayer();
   if (rawJson === null) return layer;
 
@@ -232,9 +332,9 @@ export function parseClaudeSettingsLayer(rawJson: string | null): ParsedSettings
   const permissions = obj.permissions;
   if (typeof permissions === 'object' && permissions !== null) {
     const p = permissions as Record<string, unknown>;
-    applyPermissionRules(layer, 'allow', p.allow);
-    applyPermissionRules(layer, 'deny', p.deny);
-    applyPermissionRules(layer, 'ask', p.ask);
+    applyPermissionRules(layer, 'allow', p.allow, anchors);
+    applyPermissionRules(layer, 'deny', p.deny, anchors);
+    applyPermissionRules(layer, 'ask', p.ask, anchors);
   }
 
   return layer;

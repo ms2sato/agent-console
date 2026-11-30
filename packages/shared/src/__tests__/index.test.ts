@@ -363,7 +363,11 @@ describe('shared index exports', () => {
     expect(typeof mod.parseClaudeSettingsLayer).toBe('function');
     expect(typeof mod.mergeClaudeSettingsLayers).toBe('function');
 
-    const layer = mod.parseClaudeSettingsLayer('{"sandbox":{"enabled":true}}');
+    const layer = mod.parseClaudeSettingsLayer('{"sandbox":{"enabled":true}}', {
+      slashAnchorDir: '/project',
+      homeDir: '/home/user',
+      cwd: '/project',
+    });
     const merged = mod.mergeClaudeSettingsLayers([layer], []);
     expect(merged.enabled).toBe(true);
   });
