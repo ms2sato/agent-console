@@ -20,7 +20,6 @@ import {
   type ParsedSettingsLayer,
   type RulePathAnchors,
 } from '@agent-console/shared';
-import { resolveWorkingTreeRoot } from '../lib/git.js';
 import { isErrnoException } from '../lib/type-guards.js';
 import { createLogger } from '../lib/logger.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
@@ -30,8 +29,6 @@ const logger = createLogger('embedded-agent-sandbox-config');
 
 /** Test seam type for the injected `runAsUser` implementation. */
 type RunAsUserFn = typeof runAsUser;
-/** Test seam type for the injected `resolveWorkingTreeRoot` implementation. */
-type ResolveWorkingTreeRootFn = typeof resolveWorkingTreeRoot;
 
 export const DEFAULT_MANAGED_SETTINGS_PATH = '/etc/claude-code/managed-settings.json';
 export const DEFAULT_MANAGED_SETTINGS_DROPIN_DIR = '/etc/claude-code/managed-settings.d';
@@ -53,18 +50,6 @@ export interface ResolveEmbeddedAgentSandboxConfigOpts {
   runAsUserImpl?: RunAsUserFn;
   /** Test seam: injected OS-user lookup (home directory resolution). Defaults to the real implementation. */
   lookupOsUserFn?: LookupOsUserFn;
-  /**
-   * Test seam: injected `resolveWorkingTreeRoot` (the git-root resolution
-   * for the project-local layer). Defaults to the real implementation.
-   * Letting a unit test fake "this projectPath's repo root is a different
-   * directory" keeps the git-root-distinct-from-projectPath LOGIC testable
-   * under memfs, without spawning a real `git` subprocess against a real
-   * directory tree -- the real `git rev-parse --show-toplevel` behavior is
-   * covered by `scripts/smoke/check-embedded-agent-sandbox-config-resolution.ts`
-   * instead (`.claude/rules/os-environment-coupling.md` Discipline 1: unit
-   * tests assert shape, the smoke proves the real OS behavior).
-   */
-  resolveWorkingTreeRootFn?: ResolveWorkingTreeRootFn;
 }
 
 /** Reads `absPath` directly via `fs`. ENOENT -> `null` (genuinely absent); any other error (EACCES, etc.) -> throws. */
@@ -217,9 +202,9 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
  * Resolves the Embedded Agent sandbox policy for one worker activation.
  *
  * Reads four layers (highest precedence first): managed (+ its `.d/*.json`
- * drop-ins), project-local (`.claude/settings.local.json`, resolved from the
- * git repository ROOT -- see below), shared project (`.claude/settings.json`,
- * resolved from `projectPath` directly), and user (`~/.claude/settings.json`
+ * drop-ins), project-local (`.claude/settings.local.json`, resolved from
+ * `projectPath` directly -- see below), shared project (`.claude/settings.json`,
+ * also resolved from `projectPath` directly), and user (`~/.claude/settings.json`
  * of `username`'s home directory). Calls the shared module's
  * `parseClaudeSettingsLayer` + `mergeClaudeSettingsLayers`, and THROWS on any
  * fail-closed condition below -- the caller is responsible for catching this
@@ -244,14 +229,16 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
  *   `cat --` pattern `lib/git.ts`'s `readWorkingTreeFile` uses (see
  *   `readAbsoluteFileAsUser`'s doc comment for why it isn't literally the
  *   same function).
- * - **Project-local git-root nuance**: `.claude/settings.local.json` is
- *   resolved from the git repository ROOT of `projectPath` (via the new
- *   `resolveWorkingTreeRoot`, `git rev-parse --show-toplevel`) -- which for
- *   a quick session rooted below a repository's top level can differ from
- *   `projectPath` itself. When `projectPath` is not inside a git working
- *   tree at all (a quick session with no git repo), this falls back to
- *   `projectPath` unchanged. The shared project `.claude/settings.json` is
- *   always resolved from `projectPath` directly, per the Issue's spec.
+ * - **Project-local layer, resolved from `projectPath` (the session cwd),
+ *   not the git root.** Measured against the installed Claude Code CLI: with
+ *   `settingSources: ['local']`, the CLI reads `.claude/settings.local.json`
+ *   from its OWN cwd and does not walk up to the git repository root -- the
+ *   same is true of `settingSources: ['project']` for the shared project
+ *   layer (already matching this resolver). The two sources diverge only
+ *   when `projectPath` (a quick session's cwd) sits below the git root;
+ *   this resolver reads both the project-local and the shared project layer
+ *   from `projectPath` directly, with no git-root resolution at all (no
+ *   `git` subprocess is spawned for this).
  *
  * **Self-widening mitigation (owner-accepted 2026-11-30)**: after merging,
  * the absolute path of every settings file this call ACTUALLY SUCCEEDED in
@@ -280,16 +267,11 @@ export async function resolveEmbeddedAgentSandboxConfig(
     managedSettingsDropInDir = DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
     runAsUserImpl = runAsUser,
     lookupOsUserFn = lookupOsUser,
-    resolveWorkingTreeRootFn = resolveWorkingTreeRoot,
   } = opts;
 
   const readPaths: string[] = [];
   const layers: ParsedSettingsLayer[] = [];
 
-  // Project-local settings are read from the git repository ROOT, not
-  // necessarily projectPath itself (see this function's doc comment).
-  const requestUserForGit = shouldElevateForUser(username) ? username : null;
-  const gitRoot = (await resolveWorkingTreeRootFn(projectPath, requestUserForGit)) ?? projectPath;
   const homeDir = await resolveHomeDir(username, lookupOsUserFn);
 
   // `homeDir` (the `~/path` anchor) and `cwd` (the bare-`path` anchor) are
@@ -323,17 +305,19 @@ export async function resolveEmbeddedAgentSandboxConfig(
     relativeManagedRuleHits.push(...collectRelativeManagedRules(raw, dropInPath));
   }
 
-  const projectLocalPath = path.join(gitRoot, '.claude', 'settings.local.json');
+  const projectLocalPath = path.join(projectPath, '.claude', 'settings.local.json');
   const projectSharedPath = path.join(projectPath, '.claude', 'settings.json');
   const userSettingsPath = path.join(homeDir, '.claude', 'settings.json');
 
-  // Measured: a project-shaped layer's `/path` anchor is the
-  // PARENT of its `.claude/` folder (`gitRoot` / `projectPath`), not the
-  // `.claude/` folder itself; the user layer's anchor IS the folder the
-  // settings file itself sits in (`path.dirname(userSettingsPath)`, i.e.
-  // `homeDir + '/.claude'`) -- the two layers are NOT symmetric.
+  // Measured: a project-shaped layer's `/path` anchor is the PARENT of its
+  // `.claude/` folder (`projectPath`), not the `.claude/` folder itself --
+  // the anchor follows the file that was actually read, so project-local
+  // and project-shared share the same anchor now that both are read from
+  // `projectPath`. The user layer's anchor IS the folder the settings file
+  // itself sits in (`path.dirname(userSettingsPath)`, i.e.
+  // `homeDir + '/.claude'`) -- that layer is NOT symmetric with the other two.
   const pathsAndAnchors: Array<[absPath: string, anchors: RulePathAnchors]> = [
-    [projectLocalPath, anchorsFor(gitRoot)],
+    [projectLocalPath, anchorsFor(projectPath)],
     [projectSharedPath, anchorsFor(projectPath)],
     [userSettingsPath, anchorsFor(path.dirname(userSettingsPath))],
   ];

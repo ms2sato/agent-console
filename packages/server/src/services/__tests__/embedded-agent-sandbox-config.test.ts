@@ -1,10 +1,10 @@
 /**
  * Unit tests for `resolveEmbeddedAgentSandboxConfig` (Issue #2347, Layer 2
- * PR B). Everything runs through the module's own test seams
- * (`runAsUserImpl`, `lookupOsUserFn`, `resolveWorkingTreeRootFn`) plus
- * memfs for the direct (non-elevated) `fs` reads -- nothing here spawns a
- * real `sudo` or a real `git` subprocess. The real elevated-read and
- * real-git-root behaviors are covered by
+ * PR B; project-local/project-shared anchoring fixed to read from
+ * `projectPath` by Issue #2360). Everything runs through the module's own
+ * test seams (`runAsUserImpl`, `lookupOsUserFn`) plus memfs for the direct
+ * (non-elevated) `fs` reads -- nothing here spawns a real `sudo` subprocess.
+ * The real elevated-read behavior is covered by
  * `scripts/smoke/check-embedded-agent-sandbox-config-resolution.ts`
  * (`.claude/rules/os-environment-coupling.md` Discipline 1).
  */
@@ -32,11 +32,6 @@ async function failingRunAsUser(): Promise<RunAsUserResult> {
 
 function fakeLookupOsUser(homeDir: string): (username: string) => Promise<OsUserInfo | null> {
   return async () => ({ uid: 1234, homeDir });
-}
-
-/** Never inside a git working tree -- the project-local layer falls back to `projectPath`. */
-async function notAGitRepo(): Promise<string | null> {
-  return null;
 }
 
 /**
@@ -96,7 +91,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -115,7 +109,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: failingRunAsUser,
         }),
       ).rejects.toThrow();
@@ -132,7 +125,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(true);
@@ -146,7 +138,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -160,7 +151,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -173,13 +163,12 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: failingRunAsUser,
         }),
       ).rejects.toThrow();
     });
 
-    it('the shared project .claude/settings.json is resolved from projectPath directly, not the git root', async () => {
+    it('the shared project .claude/settings.json is resolved from projectPath directly, not a parent directory', async () => {
       setupMemfs({
         '/repo-root/.claude/settings.json': JSON.stringify({ permissions: { allow: ['Bash(from-root:*)'] } }),
         '/repo-root/sub/dir/.claude/settings.json': JSON.stringify({
@@ -190,38 +179,34 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: async () => '/repo-root',
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.bashRules.allow).toEqual(['from-project-path:*']);
     });
 
-    it('project-local settings.local.json is resolved from the git root, not projectPath, when they differ', async () => {
+    // Regression test for Issue #2360: the resolver used to read this layer
+    // from the git repository ROOT (via `resolveWorkingTreeRoot`), which
+    // for a quick session rooted below the repository's top level diverges
+    // from `projectPath` -- and from what the installed Claude Code CLI
+    // itself reads (`settingSources: ['local']` reads from its own cwd,
+    // never walking up to the git root; measured against the installed CLI
+    // on 2026-11-30, Issue #2359). Confirmed to FAIL against the
+    // pre-#2360 code (which read `/repo-root/.claude/settings.local.json`
+    // and resolved `from-root:*` instead) before the fix landed.
+    it('project-local settings.local.json is resolved from projectPath (the session cwd), not a parent git root, when they differ (Issue #2360)', async () => {
       setupMemfs({
-        '/repo-root/.claude/settings.local.json': JSON.stringify({ sandbox: { enabled: true } }),
+        '/repo-root/.claude/settings.local.json': JSON.stringify({ permissions: { allow: ['Bash(from-root:*)'] } }),
+        '/repo-root/sub/dir/.claude/settings.local.json': JSON.stringify({
+          permissions: { allow: ['Bash(from-project-path:*)'] },
+        }),
       });
       const result = await resolveEmbeddedAgentSandboxConfig({
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: async () => '/repo-root',
         runAsUserImpl: failingRunAsUser,
       });
-      expect(result.enabled).toBe(true);
-    });
-
-    it('when projectPath is not inside a git working tree, project-local falls back to projectPath itself', async () => {
-      setupMemfs({
-        '/project/.claude/settings.local.json': JSON.stringify({ sandbox: { enabled: true } }),
-      });
-      const result = await resolveEmbeddedAgentSandboxConfig({
-        username: 'alice',
-        projectPath: '/project',
-        lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
-        runAsUserImpl: failingRunAsUser,
-      });
-      expect(result.enabled).toBe(true);
+      expect(result.bashRules.allow).toEqual(['from-project-path:*']);
     });
   });
 
@@ -234,7 +219,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: async (opts) => {
           calls.push(opts);
           return runAsUserResult({ exitCode: 1, stderr: 'cat: file: No such file or directory' });
@@ -251,7 +235,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: async () =>
           runAsUserResult({ exitCode: 1, stderr: 'cat: /x: No such file or directory' }),
       });
@@ -270,7 +253,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: async () =>
             runAsUserResult({
               exitCode: 1,
@@ -287,7 +269,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: async () =>
           runAsUserResult({ exitCode: 0, stdout: JSON.stringify({ sandbox: { enabled: true } }) }),
       });
@@ -302,7 +283,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: async () => runAsUserResult({ exitCode: 1, stderr: 'cat: Permission denied' }),
         }),
       ).rejects.toThrow();
@@ -316,7 +296,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: async () => runAsUserResult({ timedOut: true, exitCode: 137 }),
         }),
       ).rejects.toThrow();
@@ -334,7 +313,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(new Set(result.filesystem.denyWrite)).toEqual(
@@ -348,7 +326,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyWrite).toEqual([]);
@@ -370,7 +347,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
@@ -385,7 +361,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
@@ -399,7 +374,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual([`${HOME}/.claude/anchor-x`]);
@@ -413,24 +387,24 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: notAGitRepo,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/project/anchor-x']);
     });
 
-    it('project-local layer: anchors to the git repository ROOT, not projectPath, when they differ', async () => {
+    it('project-local layer: anchors to projectPath (the PARENT of .claude/), the SAME directory as the project-shared layer (Issue #2360)', async () => {
       setupMemfs({
-        '/repo-root/.claude/settings.local.json': JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+        '/repo-root/sub/dir/.claude/settings.local.json': JSON.stringify({
+          permissions: { deny: ['Read(/anchor-x)'] },
+        }),
       });
       const result = await resolveEmbeddedAgentSandboxConfig({
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
-        resolveWorkingTreeRootFn: async () => '/repo-root',
         runAsUserImpl: failingRunAsUser,
       });
-      expect(result.filesystem.denyRead).toEqual(['/repo-root/anchor-x']);
+      expect(result.filesystem.denyRead).toEqual(['/repo-root/sub/dir/anchor-x']);
     });
   });
 
@@ -446,7 +420,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>
@@ -474,7 +447,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>
@@ -500,7 +472,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
-          resolveWorkingTreeRootFn: notAGitRepo,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>

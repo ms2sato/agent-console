@@ -201,10 +201,10 @@ async function resolveSandboxHomeDir(
  * THE TARGET USER (the same elevation condition {@link resolveSandboxHomeDir}
  * uses), for Overlay 2's anchors (`buildAsrtSandboxConfig`'s `gitCommonDir`
  * / `gitDir` parameters). Uses `git rev-parse --git-common-dir` /
- * `--git-dir` (the real primitive `resolveWorkingTreeRoot` in `lib/git.ts`
- * already uses for the sibling `--show-toplevel` case) rather than
- * hand-parsing the `.git` file's `gitdir:` line -- git's own resolution
- * already handles both the plain-clone and linked-worktree cases correctly.
+ * `--git-dir` (the same elevated `git()` helper in `lib/git.ts` this
+ * module's own callers already go through) rather than hand-parsing the
+ * `.git` file's `gitdir:` line -- git's own resolution already handles
+ * both the plain-clone and linked-worktree cases correctly.
  * `path.resolve(cwd, ...)` is a defensive normalization in case a future
  * git version ever returns a relative path (this repository's git version
  * returns an absolute path for both, measured).
