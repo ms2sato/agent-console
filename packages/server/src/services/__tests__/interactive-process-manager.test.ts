@@ -671,6 +671,93 @@ describe('InteractiveProcessManager', () => {
     });
   });
 
+  // -------------------------------------------------------------------------
+  // Issue #2353: `spawnCallerCommand` became `async`, and its two in-package
+  // call sites (here and in `conditional-wakeup-manager.ts`) gained an
+  // `await`. `spawnCallerCommand` is declared `async`, so calling it ALWAYS
+  // returns a pending `Promise` -- regardless of whether the injected
+  // `spawnAsUserFn` resolves synchronously or genuinely asynchronously. If a
+  // future edit dropped `runProcess`'s `await`, `{ subprocess, stdin, ... }`
+  // would be destructured from that `Promise` object instead of its resolved
+  // value -- all `undefined` -- and crash a few lines later on
+  // `subprocess.stdout`. Confirmed manually (not merely asserted): removing
+  // the `await` in `interactive-process-manager.ts` and re-running this
+  // file's full suite fails 77 of 84 tests with exactly that
+  // `TypeError: undefined is not an object (evaluating 'subprocess.stdout')`,
+  // restored afterward with no net diff. The case below adds a SPECIFIC,
+  // intentionally-async fake on top of that broad, incidental coverage: it
+  // forces `spawnAsUserFn` to resolve after a real `setTimeout` tick (a
+  // deliberate violation of `SpawnAsUserFn`'s declared synchronous return
+  // type, via the cast below, solely to prove the timing claim) and asserts
+  // the resolution is observed to happen BEFORE `runProcess`'s own `await`
+  // returns, not merely that the final value is correct.
+  describe('runProcess (Issue #2353: awaits an async spawnCallerCommand)', () => {
+    it('awaits a spawnAsUserFn that resolves after a real asynchronous delay', async () => {
+      const order: string[] = [];
+      const captured: SpawnAsUserOpts[] = [];
+
+      const slowSpawnAsUserFn = ((opts: SpawnAsUserOpts) => {
+        captured.push(opts);
+        order.push('spawn-invoked');
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            order.push('spawn-resolved');
+            resolve(
+              toSpawnAsUserResult({
+                subprocess: {
+                  exited: new Promise(() => {}), // never resolves; runProcess does not await it
+                  stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+                  stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  kill: () => {},
+                },
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            );
+          }, 0);
+        });
+        // `SpawnAsUserFn`'s declared type is `(opts) => SpawnAsUserResult`
+        // (synchronous). This fake deliberately returns a `Promise` instead,
+        // to prove `spawnCallerCommand`'s `return spawnAsUserImpl(opts);`
+        // line correctly flattens and awaits whatever it is given -- real
+        // production `spawnAsUser` never does this, so the cast below is a
+        // test-only violation, not a production shape.
+      }) as unknown as SpawnAsUserFn;
+
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        slowSpawnAsUserFn,
+      );
+
+      order.push('before-runProcess-await');
+      const info = await elevatedManager.runProcess({ ...NO_INLINE,
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'echo hi',
+      });
+      order.push('after-runProcess-await');
+
+      expect(captured).toHaveLength(1);
+      expect(info.status).toBe('running');
+      expect(elevatedManager.getProcess(info.id)).toBeDefined();
+      // The fake's resolution happened strictly before `runProcess`'s own
+      // `await spawnCallerCommand(...)` returned -- proving the caller
+      // actually waited on the async result rather than reading a pending
+      // Promise's (undefined) properties.
+      expect(order).toEqual([
+        'before-runProcess-await',
+        'spawn-invoked',
+        'spawn-resolved',
+        'after-runProcess-await',
+      ]);
+
+      elevatedManager.disposeAll();
+    });
+  });
+
   describe('timeoutSeconds', () => {
     async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
       const deadline = Date.now() + ms;
