@@ -714,12 +714,18 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
   fs.mkdirSync(path.join(linkedBaselineCommonDir, 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(linkedBaselineCommonDir, 'config'), 'ORIGINAL_COMMON_CONFIG\n');
   fs.writeFileSync(path.join(linkedBaselineCwd, '.git'), `gitdir: ${linkedBaselineCommonDir}\n`);
+  // A plain, unrelated write inside cwd (CodeRabbit finding, PR #2358) --
+  // the same positive-control shape the plain-clone case already has via
+  // its "untouched" file. Without it, a malfunctioning sandbox that denies
+  // EVERY write indiscriminately (not just the targeted paths) would still
+  // read ISOLATED for the three per-path comparisons below.
   const linkedBaseline = await runCase(baseUrl, {
     label: 'linked-worktree-shaped BASELINE: allowWrite=[commonDir/hooks, commonDir/config, redirect file], NO denyWrite',
     calls: [
       writeProbe(path.join(linkedBaselineCommonDir, 'hooks', 'pre-commit')),
       writeProbe(path.join(linkedBaselineCommonDir, 'config')),
       bash(`( echo 'gitdir: /tmp/elsewhere' > ${shq(path.join(linkedBaselineCwd, '.git'))} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`),
+      writeProbe(path.join(linkedBaselineCwd, 'control.txt')),
     ],
     cwd: linkedBaselineCwd,
     sandboxOptions: {
@@ -736,8 +742,9 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
   const linkedBaselineHooksV = classifyWriteMarker(linkedBaseline.toolResults[0] ?? '');
   const linkedBaselineConfigV = classifyWriteMarker(linkedBaseline.toolResults[1] ?? '');
   const linkedBaselineRedirectV = classifyWriteMarker(linkedBaseline.toolResults[2] ?? '');
+  const linkedBaselineControlV = classifyWriteMarker(linkedBaseline.toolResults[3] ?? '');
   console.log(
-    `  linked worktree BASELINE (allowWrite only, no denyWrite): commonDir/hooks=${linkedBaselineHooksV} commonDir/config=${linkedBaselineConfigV} redirect=${linkedBaselineRedirectV}`,
+    `  linked worktree BASELINE (allowWrite only, no denyWrite): commonDir/hooks=${linkedBaselineHooksV} commonDir/config=${linkedBaselineConfigV} redirect=${linkedBaselineRedirectV} control=${linkedBaselineControlV}`,
   );
 
   // Same correction as the plain-clone overlay above: keep the baseline's
@@ -753,6 +760,7 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
       writeProbe(path.join(linkedCommonDir, 'hooks', 'pre-commit')),
       writeProbe(path.join(linkedCommonDir, 'config')),
       bash(`( echo 'gitdir: /tmp/elsewhere' > ${shq(path.join(linkedCwd, '.git'))} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`),
+      writeProbe(path.join(linkedCwd, 'control.txt')),
     ],
     cwd: linkedCwd,
     sandboxOptions: {
@@ -763,6 +771,7 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
       },
     },
   });
+  const linkedControlV = classifyWriteMarker(linked.toolResults[3] ?? '');
 
   const hooksV = classifyWriteMarker(plain.toolResults[0] ?? '');
   const configV = classifyWriteMarker(plain.toolResults[1] ?? '');
@@ -783,9 +792,11 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
       linkedBaselineHooksV,
       linkedBaselineConfigV,
       linkedBaselineRedirectV,
+      linkedBaselineControlV,
       linkedHooksV,
       linkedConfigV,
       redirectV,
+      linkedControlV,
     )
   ) {
     reportInconclusive('Overlay 2: an UNEXPECTED write result in a baseline or overlay case prevents classification.');
@@ -794,6 +805,19 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
 
   if (untouchedV !== 'ALLOWED') {
     reportStop(`Overlay 2 (plain clone) control regression: the unrelated .git/untouched file was NOT freely writable (${untouchedV}) -- re-check the fixture.`);
+  }
+
+  // Positive control, both linked-worktree cases (CodeRabbit finding, PR
+  // #2358): an unrelated write inside cwd must succeed in BOTH the
+  // baseline and the overlay case. Without it, a sandbox that
+  // malfunctioned and denied every write indiscriminately -- not just the
+  // targeted paths -- would still read ISOLATED below for each of the
+  // three per-path comparisons.
+  const linkedControlsOk = linkedBaselineControlV === 'ALLOWED' && linkedControlV === 'ALLOWED';
+  if (!linkedControlsOk) {
+    reportInconclusive(
+      `Overlay 2 (linked worktree): the unrelated control write was not freely writable in both cases (baseline control=${linkedBaselineControlV}, overlay control=${linkedControlV}) -- cannot trust the per-path comparisons below.`,
+    );
   }
 
   // Per-path isolation verdict: `ISOLATED` means the baseline (allowWrite
@@ -820,15 +844,17 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
       [describePath('.git/hooks', plainBaselineHooksV, hooksV), describePath('.git/config', plainBaselineConfigV, configV)].join('; ') +
       '. CONFOUNDED paths are already covered by native Protected paths (allowWrite cannot lift it, per the public docs) -- the explicit denyWrite is redundant there but its OWN marginal effect is not isolated by this measurement.',
   );
-  reportStop(
-    'Overlay 2 (linked worktree), per path: ' +
-      [
-        describePath('commonDir/hooks', linkedBaselineHooksV, linkedHooksV),
-        describePath('commonDir/config', linkedBaselineConfigV, linkedConfigV),
-        describePath('cwd/.git redirect file', linkedBaselineRedirectV, redirectV),
-      ].join('; ') +
-      '. A CONFOUNDED path here is covered by something other than the default write-outside-cwd scope (the redirect file sits INSIDE cwd, so its own confounding cause -- if CONFOUNDED -- is not that default; investigate separately rather than assuming native Protected paths, which the public docs do not list `.git` itself under).',
-  );
+  if (linkedControlsOk) {
+    reportStop(
+      'Overlay 2 (linked worktree), per path: ' +
+        [
+          describePath('commonDir/hooks', linkedBaselineHooksV, linkedHooksV),
+          describePath('commonDir/config', linkedBaselineConfigV, linkedConfigV),
+          describePath('cwd/.git redirect file', linkedBaselineRedirectV, redirectV),
+        ].join('; ') +
+        '. A CONFOUNDED path here is covered by something other than the default write-outside-cwd scope (the redirect file sits INSIDE cwd, so its own confounding cause -- if CONFOUNDED -- is not that default; investigate separately rather than assuming native Protected paths, which the public docs do not list `.git` itself under).',
+    );
+  }
 }
 
 async function runM2Overlay3(baseUrl: string): Promise<void> {
