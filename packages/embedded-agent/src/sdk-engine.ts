@@ -32,6 +32,7 @@ import {
   type SDKControlGetContextUsageResponse,
   type SDKMessage,
   type SDKUserMessage,
+  type SandboxSettings,
   type SpawnedProcess,
   type SpawnOptions,
   type SyncHookJSONOutput,
@@ -476,6 +477,16 @@ export interface SdkEngineDeps {
    * skips discovery entirely in that case).
    */
   agents: Record<string, AgentDefinition>;
+  /**
+   * Layer 2 PR D2 (#2359): the already-built `Options.sandbox` value, or
+   * `undefined` when the resolved policy is disabled or unresolved. Built by
+   * the CALLER (`main.ts`, via `buildSandboxOptions` in
+   * `sandbox-options-builder.ts`) BEFORE `createSdkEngine` is called -- this
+   * class does no git resolution and no async work for this, only consumes
+   * the value synchronously in `buildOptions()`, matching every other dep on
+   * this interface.
+   */
+  sandboxOptions?: SandboxSettings;
 }
 
 /**
@@ -867,6 +878,16 @@ export class SdkEngine implements ClaudeSdkEngine {
       // it an MCP-only wall mutually exclusive with this design; §4.5 D-E's
       // detector (`handleSystemInit`) is the wall instead.
       settingSources: ['user', 'local'],
+      // Layer 2 PR D2 (#2359): the OS-level sandbox for this engine's own
+      // `Bash` tool, built by `main.ts` (via `buildSandboxOptions` in
+      // `sandbox-options-builder.ts`) BEFORE `createSdkEngine` is called --
+      // this class does no git resolution and no async work itself, only
+      // consumes the already-built value synchronously here. Omitted
+      // entirely (never an explicit `sandbox: undefined` key) when the
+      // resolved policy is disabled or unresolved, so `Options.sandbox`'s
+      // absence-means-no-wrap contract (D1 Measurement 1/2) is unchanged for
+      // that case.
+      ...(this.deps.sandboxOptions !== undefined ? { sandbox: this.deps.sandboxOptions } : {}),
       // §4.5's "Subagents" discovery rule: declared ONLY when `Task` is
       // enabled -- an omitted key here (never `agents: {}`) for a definition
       // that never enabled `Task` at all, mirroring how `tools:` above only

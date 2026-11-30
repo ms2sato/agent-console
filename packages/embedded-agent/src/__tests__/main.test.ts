@@ -158,6 +158,10 @@ function makeFactories(overrides: Partial<LoopFactories> = {}): LoopFactories {
     discoverProjectMcpServers: async () => ({ servers: [] }),
     readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
     discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
+    // Layer 2 PR D2 (#2359): default to "no sandbox" so the vast majority of
+    // tests, which are not about sandboxing at all, leave `Options.sandbox`
+    // unset -- the dedicated describe block below overrides this explicitly.
+    buildSandboxOptions: async () => undefined,
     ...overrides,
   };
 }
@@ -680,6 +684,7 @@ describe('runLoop — image attachment threading (#1571)', () => {
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -922,6 +927,7 @@ describe('runLoop — reasoningEffort/effort threading (agent-surface.md Ruling 
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1090,6 +1096,7 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5', apiKey: 'sk-leaked' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1107,6 +1114,7 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1139,6 +1147,40 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
     expect(result.success).toBe(false);
   });
 
+  it('rejects a claude-sdk init command missing sandboxConfig (Layer 2 PR D2, #2359 -- required, never "treat absence as disabled")', () => {
+    const command = {
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'claude-sdk',
+      allowedProjectMcpServers: [],
+      disableClaudeAiConnectors: false,
+      // sandboxConfig deliberately omitted.
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { model: 'claude-sonnet-5' },
+      context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
+      maxToolIterations: 5,
+    };
+    const result = v.safeParse(EmbeddedAgentCommandSchema, command);
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects an openai-api init command carrying sandboxConfig (no representable analogue on that arm)', () => {
+    const command = {
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'openai-api',
+      sandboxConfig: null,
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' },
+      context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
+      maxToolIterations: 5,
+    };
+    const result = v.safeParse(EmbeddedAgentCommandSchema, command);
+    expect(result.success).toBe(false);
+  });
+
   it('rejects an openai-api init command carrying disableClaudeAiConnectors (no representable analogue on that arm)', () => {
     const command = {
       v: 1,
@@ -1146,6 +1188,7 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
       compaction: { auto: false },
       engine: 'openai-api',
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1168,6 +1211,7 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1199,6 +1243,7 @@ describe('runLoop — the retired handoff command (#1401)', () => {
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1268,6 +1313,7 @@ describe('runLoop — the `compact` command (Slash commands, console-handled arm
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1345,6 +1391,7 @@ describe('runLoop — shutdown dispose (Phase 4, #1683 decision 5)', () => {
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1383,6 +1430,7 @@ describe('runLoop — claude-sdk engine: instructions via loadInstructions (Issu
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -1507,6 +1555,7 @@ describe('runLoop — claude-sdk engine: CLAUDE.md chain-layer delivery (Issue #
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd },
@@ -1588,6 +1637,7 @@ describe('runLoop — claude-sdk resume pre-flight (R1)', () => {
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' },
@@ -1615,6 +1665,7 @@ describe('runLoop — claude-sdk resume pre-flight (R1)', () => {
         engine: 'claude-sdk',
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
         provider: { model: 'claude-sonnet-5' },
       }).success,
     ).toBe(true);
@@ -2393,6 +2444,7 @@ describe('runLoop — set-model-params dispatch (agent-surface.md Phase 3)', () 
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -2466,6 +2518,7 @@ describe('runLoop — claude-sdk engine: MCP/agents discovery wiring (epic #1636
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -2658,6 +2711,7 @@ describe('runLoop — set-mcp-servers dispatch (epic #1636 Phase 5 PR-2, Archite
       engine: 'claude-sdk',
       allowedProjectMcpServers: [],
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
@@ -2789,6 +2843,7 @@ describe('runLoop — memory layer: memoryDir at every loader call site, memoryR
         engine: 'claude-sdk',
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
         mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
         provider: { model: 'claude-sonnet-5' },
         context: { sessionId: 's', workerId: 'w', cwd, memoryDir },
@@ -2916,6 +2971,76 @@ describe('runLoop — memory layer: memoryDir at every loader call site, memoryR
     const toolResult = events.find((e) => e.type === 'tool-result');
     expect(toolResult).toMatchObject({ ok: true });
     await expect(readFile(target, 'utf-8')).resolves.toBe('# Memory Index\n');
+  });
+});
+
+describe('runLoop — claude-sdk engine: sandboxOptions wiring (Layer 2 PR D2, #2359)', () => {
+  const claudeSdkInitCommand = (sandboxConfig: unknown = null) =>
+    JSON.stringify({
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'claude-sdk',
+      allowedProjectMcpServers: [],
+      disableClaudeAiConnectors: false,
+      sandboxConfig,
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { model: 'claude-sonnet-5' },
+      context: { sessionId: 's', workerId: 'w', cwd: '/tmp/sandbox-wiring' },
+      maxToolIterations: 5,
+    });
+
+  it('calls factories.buildSandboxOptions with (init.sandboxConfig, init.context.cwd), and null threads into createSdkEngine as sandboxOptions: undefined', async () => {
+    let buildSandboxOptionsCalls: Array<[unknown, string]> = [];
+    let capturedDeps: SdkEngineDeps | undefined;
+    const factories = makeFactories({
+      buildSandboxOptions: async (config, cwd) => {
+        buildSandboxOptionsCalls.push([config, cwd]);
+        return undefined;
+      },
+      createSdkEngine: (deps) => {
+        capturedDeps = deps;
+        return new NoopEngine();
+      },
+    });
+    const { io } = makeIo([claudeSdkInitCommand(null)]);
+
+    expect(await runLoop(io, factories)).toBe(0);
+    expect(buildSandboxOptionsCalls).toEqual([[null, '/tmp/sandbox-wiring']]);
+    expect(capturedDeps?.sandboxOptions).toBeUndefined();
+  });
+
+  it('a non-null init.sandboxConfig is passed to buildSandboxOptions, and its built result threads into createSdkEngine as sandboxOptions', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const builtSandboxOptions = {
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+    };
+    let buildSandboxOptionsCalls: Array<[unknown, string]> = [];
+    let capturedDeps: SdkEngineDeps | undefined;
+    const factories = makeFactories({
+      buildSandboxOptions: async (config, cwd) => {
+        buildSandboxOptionsCalls.push([config, cwd]);
+        return builtSandboxOptions;
+      },
+      createSdkEngine: (deps) => {
+        capturedDeps = deps;
+        return new NoopEngine();
+      },
+    });
+    const { io } = makeIo([claudeSdkInitCommand(resolvedConfig)]);
+
+    expect(await runLoop(io, factories)).toBe(0);
+    expect(buildSandboxOptionsCalls).toEqual([[resolvedConfig, '/tmp/sandbox-wiring']]);
+    expect(capturedDeps?.sandboxOptions).toEqual(builtSandboxOptions);
   });
 });
 

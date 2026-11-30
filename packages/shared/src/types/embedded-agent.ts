@@ -13,6 +13,7 @@
 
 import type { EffortLevel } from '@anthropic-ai/claude-agent-sdk';
 
+import type { EmbeddedAgentSandboxConfig } from '../utils/embedded-agent-sandbox-settings.js';
 import type { PtyNotificationKind } from './system-events.js';
 import type { ExitReason } from './worker.js';
 
@@ -457,6 +458,24 @@ export type EmbeddedAgentCommand =
        * `packages/server/src/services/resolve-disable-claude-ai-connectors.ts`.
        */
       disableClaudeAiConnectors: boolean;
+      /**
+       * Layer 2 PR D2 (#2359): the resolved, all-layer-merged
+       * {@link EmbeddedAgentSandboxConfig}, or `null` when the sandbox is
+       * disabled or its resolution failed (`EmbeddedAgentSandboxResolution`'s
+       * `'unresolved'` status, or `status: 'resolved', config.enabled:
+       * false`). REQUIRED, never omitted -- the server ALWAYS computes this
+       * (reusing the SAME `resolveEmbeddedAgentSandboxConfig` call PR C's
+       * gateway already makes), so an absent field would be a server
+       * regression, not "treat as disabled". Only `filesystem`/`network`
+       * reach the subprocess this way -- `bashRules` is unrelated to this
+       * mechanism (a different gate entirely), and `homeDir`/`gitCommonDir`/
+       * `gitDir` are resolved LOCALLY inside the subprocess, which already
+       * runs as the correct OS user for its whole life (see
+       * `sandbox-options-builder.ts`'s doc comment) -- sending them from the
+       * server would be resolving them in the wrong process, the exact bug
+       * PR C's Overlay 3 correction fixed for the gateway.
+       */
+      sandboxConfig: EmbeddedAgentSandboxConfig | null;
     })
   | {
       v: 1;

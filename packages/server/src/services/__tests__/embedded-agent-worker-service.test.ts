@@ -5650,6 +5650,60 @@ describe('EmbeddedAgentWorkerService — disableClaudeAiConnectors composition (
   });
 });
 
+describe('EmbeddedAgentWorkerService — sandboxConfig wire composition (Layer 2 PR D2, #2359)', () => {
+  it('unresolved resolution -> sandboxConfig: null on the claude-sdk init command', async () => {
+    const h = setup({
+      definition: SDK_DEFINITION,
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('simulated resolution failure');
+      },
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.engine).toBe('claude-sdk');
+    expect(first.sandboxConfig).toBeNull();
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)?.status).toBe('unresolved');
+  });
+
+  it('resolved but disabled -> sandboxConfig: null on the claude-sdk init command', async () => {
+    const resolvedConfig = {
+      enabled: false,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const h = setup({ definition: SDK_DEFINITION, resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.sandboxConfig).toBeNull();
+  });
+
+  it('resolved and enabled -> sandboxConfig carries the exact config object on the claude-sdk init command', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: ['/deny'] },
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      bashRules: { deny: ['rm *'], allow: [], ask: [] },
+    };
+    const h = setup({ definition: SDK_DEFINITION, resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.sandboxConfig).toEqual(resolvedConfig);
+  });
+
+  it('never sends sandboxConfig on an openai-api init command', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.engine).toBe('openai-api');
+    expect('sandboxConfig' in first).toBe(false);
+  });
+});
+
 describe('EmbeddedAgentWorkerService — mcp-servers-discovered event handling', () => {
   it('populates worker.mcpServers from the discovered event, merges in a deny-row override, and persists', async () => {
     const h = setup({

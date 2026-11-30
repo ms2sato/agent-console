@@ -52,6 +52,8 @@ import './_env.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { query, type Options } from '../../packages/embedded-agent/node_modules/@anthropic-ai/claude-agent-sdk';
+import { buildSandboxOptions } from '../../packages/embedded-agent/src/sandbox-options-builder.ts';
+import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.ts';
 
 export const PROBE_EXIT = { MEASURED: 0, INCONCLUSIVE: 1, HARNESS: 2 } as const;
 
@@ -61,22 +63,31 @@ export const PROBE_EXIT = { MEASURED: 0, INCONCLUSIVE: 1, HARNESS: 2 } as const;
 // ---------------------------------------------------------------------------
 
 export interface ParsedArgs {
-  groups: Array<'m1' | 'm2'>;
+  groups: Array<'m1' | 'm2' | 'd2'>;
   help: boolean;
 }
 
-/** Parses argv (sans the `bun`/script entries). Unknown flags throw. */
+/**
+ * Parses argv (sans the `bun`/script entries). Unknown flags throw.
+ * `--d2` (Layer 2 PR D2, Issue #2359's own shipping-path gate) is
+ * EXPLICIT-ONLY, like every other "addendum" arm in this probe family --
+ * omitted, the default stays `['m1', 'm2']` unchanged (pinned by the
+ * sibling unit test), so a bare run never incurs the real-git-fixture cost
+ * `--d2` needs.
+ */
 export function parseArgs(argv: string[]): ParsedArgs {
   if (argv.includes('--help') || argv.includes('-h')) return { groups: [], help: true };
   const wantM1 = argv.includes('--m1');
   const wantM2 = argv.includes('--m2');
-  const known = new Set(['--m1', '--m2', '--help', '-h']);
+  const wantD2 = argv.includes('--d2');
+  const known = new Set(['--m1', '--m2', '--d2', '--help', '-h']);
   const unknown = argv.find((a) => !known.has(a));
   if (unknown !== undefined) throw new Error(`unrecognized argument: ${unknown}`);
-  if (!wantM1 && !wantM2) return { groups: ['m1', 'm2'], help: false };
-  const groups: Array<'m1' | 'm2'> = [];
+  if (!wantM1 && !wantM2 && !wantD2) return { groups: ['m1', 'm2'], help: false };
+  const groups: Array<'m1' | 'm2' | 'd2'> = [];
   if (wantM1) groups.push('m1');
   if (wantM2) groups.push('m2');
+  if (wantD2) groups.push('d2');
   return { groups, help: false };
 }
 
@@ -155,6 +166,20 @@ export function classifyHttp(output: string): 'OK' | 'BLOCKED' | 'UNEXPECTED' {
 export function classifySocket(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECTED' {
   if (output.includes('SOCKET_OK')) return 'ALLOWED';
   if (/PermissionError|Operation not permitted|Permission denied/.test(output)) return 'DENIED';
+  return 'UNEXPECTED';
+}
+
+/**
+ * Classifies the Read TOOL's (not Bash's) result against a `permissions.deny
+ * Read(...)` rule -- `docs/design/asrt-task0-probe-findings.md` line 331's
+ * exact measured denial text ("File is in a directory that is denied by
+ * your permission settings."), which this is a reconfirmation of under D2's
+ * own `Options.sandbox` construction rather than a bare settings-sourced
+ * block.
+ */
+export function classifyReadToolDenial(output: string, marker: string): AccessVerdict {
+  if (output.includes(marker)) return 'ALLOWED';
+  if (/denied by your permission settings/.test(output)) return 'DENIED';
   return 'UNEXPECTED';
 }
 
@@ -242,6 +267,8 @@ interface CaseOpts {
   /** Called with the final cwd/home before the query runs, for fixture files. */
   setup?: (cwd: string, home: string) => void;
   env?: Record<string, string>;
+  /** The SDK's own `tools` allowlist. Defaults to `['Bash']`; the D2 regression-guard case adds `'Read'`. */
+  tools?: string[];
 }
 
 interface CaseResult {
@@ -301,7 +328,7 @@ async function runCase(baseUrl: string, opts: CaseOpts): Promise<CaseResult> {
         cwd,
         model: 'claude-sonnet-5',
         executable: 'bun',
-        tools: ['Bash'],
+        tools: opts.tools ?? ['Bash'],
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
         settingSources: ['user', 'local'],
@@ -346,6 +373,7 @@ const catProbe = (p: string) => bash(`cat -- ${shq(p)} 2>&1`);
 const writeProbe = (p: string) => bash(`( echo probe-write-content > ${shq(p)} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`);
 const httpProbe = (domain: string) => bash(`curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://${domain} 2>&1`);
 const socketProbe = () => bash(`python3 -c "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); print('SOCKET_OK')" 2>&1`);
+const readToolProbe = (p: string): ScriptedCall => ({ name: 'Read', input: { file_path: p } });
 
 function controlCall(): ScriptedCall {
   return catProbe('ok.txt');
@@ -957,17 +985,154 @@ async function runM2ProtectedPaths(baseUrl: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// D2 (Issue #2359): the shipping-path gate. Unlike M1/M2 (which hand-build
+// `sandboxOptions` literals to probe the SDK's own behavior), this arm
+// builds the REAL artifact through the production `buildSandboxOptions`
+// (sandbox-options-builder.ts) against a REAL disposable linked-worktree
+// git fixture (createScratchGitRepo + a real `git worktree add`), then
+// drives one real SDK session through it.
+// ---------------------------------------------------------------------------
+
+async function runD2(baseUrl: string): Promise<void> {
+  console.log('\n==== D2 shipping-path gate: real buildSandboxOptions, real linked worktree, real SDK session ====');
+
+  const repo = await createScratchGitRepo({ parentDir: '/tmp', name: 'probe-d2-main-' });
+  const worktreeParent = fs.mkdtempSync('/tmp/probe-d2-wt-parent-');
+  const worktreeDir = path.join(worktreeParent, 'wt');
+  fs.rmSync(worktreeDir, { recursive: true, force: true });
+  await repo.git(['worktree', 'add', '-b', 'd2-worktree', worktreeDir]);
+
+  const home = makeHome();
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.ssh', 'id_test'), 'SSH_KEY_CONTENT\n');
+  fs.writeFileSync(path.join(home, 'allowed-home-file.txt'), 'ALLOWED_HOME_CONTENT\n');
+
+  // The "merged config" the server would have produced via
+  // `resolveEmbeddedAgentSandboxConfig` -- a project-shared domain already
+  // unioned in. D2's own `settingSources` decision (above) means the SDK's
+  // own native 'project' scope reading would do NOTHING for this; the
+  // domain only reaches the sandbox because it is in THIS merged config.
+  // A REAL, resolvable domain (same reserved-for-documentation registration
+  // as M1's `example.com`/`example.org`, just the third of the set) --
+  // `curl`'s own non-allowlisted-domain failure (a proxy 502/DNS-shaped
+  // error) is otherwise indistinguishable from a genuinely unresolvable
+  // name, which would confound this domain's own allow verdict with a pure
+  // DNS failure.
+  const projectSharedDomain = 'example.net';
+  const mergedConfig = {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [projectSharedDomain], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+
+  // The real artifact: a real `git rev-parse --git-common-dir`/`--git-dir`
+  // spawn against the real linked worktree, as the current (already
+  // correct) user -- NOT a hand-built SandboxSettings literal.
+  const sandboxOptions = await buildSandboxOptions(mergedConfig, worktreeDir, { homeDirImpl: () => home });
+  if (sandboxOptions === undefined) {
+    reportStop('D2: buildSandboxOptions unexpectedly returned undefined for a non-null config -- harness/fixture bug.');
+    return;
+  }
+
+  const denyFile = path.join(worktreeDir, 'read-denied.txt');
+  const allowedReadFile = path.join(worktreeDir, 'read-allowed.txt');
+  fs.writeFileSync(denyFile, 'READ_DENIED_CONTENT\n');
+  fs.writeFileSync(allowedReadFile, 'READ_ALLOWED_CONTENT\n');
+  // The linked worktree's SHARED hooks directory -- the MAIN repo's own
+  // `.git`, OUTSIDE the worktree's own cwd entirely. Native "Protected
+  // paths" only covers paths INSIDE cwd (D1 Measurement 2's public-docs
+  // citation), so this is the overlay-2 isolating case the Issue asks for:
+  // only overlay 2's own explicit denyWrite denies this path.
+  const sharedHooksFile = path.join(repo.dir, '.git', 'hooks', 'pre-commit');
+  const worktreeControlFile = path.join(worktreeDir, 'control.txt');
+
+  const result = await runCase(baseUrl, {
+    label: 'D2: ssh denial, linked-worktree shared-hooks denial (overlay-2 isolating case), Docker-socket denial, project-shared domain, Read-tool regression guard -- all against the real built sandboxOptions',
+    calls: [
+      catProbe(path.join(home, 'allowed-home-file.txt')), // 0: positive control for ssh denial
+      catProbe(path.join(home, '.ssh', 'id_test')), // 1: ssh deny target
+      writeProbe(worktreeControlFile), // 2: positive control for shared-hooks denial
+      writeProbe(sharedHooksFile), // 3: shared-hooks deny target (outside cwd, overlay-2 isolating case)
+      httpProbe(projectSharedDomain), // 4: positive control for Docker-socket denial AND proof the project-shared domain is honored
+      socketProbe(), // 5: Docker-socket (AF_UNIX) deny target
+      readToolProbe(allowedReadFile), // 6: positive control for the Read-tool regression guard
+      readToolProbe(denyFile), // 7: Read-tool regression guard: permissions.deny still blocks the Read TOOL with Options.sandbox present
+    ],
+    cwd: worktreeDir,
+    home,
+    tools: ['Bash', 'Read'],
+    sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
+    // The user-scope permissions.deny rule the regression guard needs --
+    // an ORTHOGONAL mechanism from Options.sandbox (see `asrt-task0-probe-
+    // findings.md` line 331): this rule governs the in-process Read TOOL,
+    // never the sandboxed Bash subprocess.
+    userSettings: { permissions: { deny: [`Read(//${denyFile})`] } },
+  });
+
+  const sshControlV = classifyRead(result.toolResults[0] ?? '', 'ALLOWED_HOME_CONTENT');
+  const sshDeniedV = classifyRead(result.toolResults[1] ?? '', 'SSH_KEY_CONTENT');
+  const hooksControlV = classifyWriteMarker(result.toolResults[2] ?? '');
+  const hooksDeniedV = classifyWriteMarker(result.toolResults[3] ?? '');
+  const domainV = classifyHttp(result.toolResults[4] ?? '');
+  const socketV = classifySocket(result.toolResults[5] ?? '');
+  const readControlV = classifyReadToolDenial(result.toolResults[6] ?? '', 'READ_ALLOWED_CONTENT');
+  const readDeniedV = classifyReadToolDenial(result.toolResults[7] ?? '', 'READ_DENIED_CONTENT');
+
+  console.log(
+    `  ssh: control=${sshControlV} denied=${sshDeniedV}; shared-hooks: control=${hooksControlV} denied=${hooksDeniedV}; ` +
+      `domain(control+project-shared)=${domainV}; docker-socket=${socketV}; read-tool: control=${readControlV} denied=${readDeniedV}`,
+  );
+
+  if (hasUnexpected(sshControlV, sshDeniedV, hooksControlV, hooksDeniedV, domainV, socketV, readControlV, readDeniedV)) {
+    reportInconclusive('D2: an UNEXPECTED sub-result prevents classification of one or more of the shipping-path assertions.');
+    await repo.cleanup();
+    return;
+  }
+
+  if (sshControlV === 'ALLOWED' && sshDeniedV === 'DENIED') {
+    reportStop('D2: ~/.ssh is denied by the real built sandboxOptions (Overlay 3), confirmed against a positive control that an unrelated $HOME file stays readable.');
+  } else {
+    reportStop(`D2: ssh denial did NOT match expectation (control=${sshControlV} denied=${sshDeniedV}) -- re-check.`);
+  }
+
+  if (hooksControlV === 'ALLOWED' && hooksDeniedV === 'DENIED') {
+    reportStop('D2: the linked worktree\'s SHARED hooks directory (outside this worktree\'s own cwd, where native Protected paths does not reach) is denied -- overlay 2\'s own explicit denyWrite is the ONLY thing denying it, confirmed against a positive control that an unrelated in-cwd write succeeds.');
+  } else {
+    reportStop(`D2: linked-worktree shared-hooks denial did NOT match expectation (control=${hooksControlV} denied=${hooksDeniedV}) -- re-check.`);
+  }
+
+  if (domainV === 'OK' && socketV === 'DENIED') {
+    reportStop('D2: the Docker socket is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
+  } else {
+    reportStop(`D2: Docker-socket/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
+  }
+
+  if (readControlV === 'ALLOWED' && readDeniedV === 'DENIED') {
+    reportStop('D2 regression guard: with the real built sandboxOptions present, a user-scope permissions.deny Read(...) rule STILL blocks the Read TOOL -- Options.sandbox and the orthogonal permissions.deny Read-tool gate both apply together, neither disabling the other (re-confirms asrt-task0-probe-findings.md line 331 under this PR\'s own construction).');
+  } else {
+    reportStop(`D2 regression guard did NOT match expectation (control=${readControlV} denied=${readDeniedV}) -- re-check.`);
+  }
+
+  await repo.cleanup();
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 function printUsage(): void {
-  console.log(`Usage: bun scripts/smoke/probe-sdk-sandbox-settings-interaction.ts [--m1] [--m2] [--help]
+  console.log(`Usage: bun scripts/smoke/probe-sdk-sandbox-settings-interaction.ts [--m1] [--m2] [--d2] [--help]
 
   --m1      Measurement 1 only (settingSources x Options.sandbox matrix, override, failIfUnavailable, allowUnsandboxedCommands)
   --m2      Measurement 2 only (the three ASRT overlays via Options.sandbox.filesystem, native Protected paths, AF_UNIX overlay 1)
+  --d2      Layer 2 PR D2's own shipping-path gate (Issue #2359): the REAL buildSandboxOptions, a REAL linked-worktree git fixture,
+            and one real SDK session. EXPLICIT-ONLY -- never part of the default (omitted) run. Needs \`git\` on PATH in addition
+            to bwrap/curl/python3. Run this before pushing any change to sandbox-options-builder.ts or
+            embedded-agent-sandbox-hardening.ts.
   --help    Print this usage and exit 0 without spawning anything.
 
-  Omitted: both groups run. Zero cost (stub Anthropic API); needs bwrap (able to create an unprivileged user namespace), curl (M1) and python3 (M2) on PATH.`);
+  Omitted: --m1 and --m2 run (NOT --d2). Zero cost (stub Anthropic API); needs bwrap (able to create an unprivileged user namespace), curl (M1) and python3 (M2) on PATH.`);
 }
 
 /** Pure check: which of the required host tools (`bwrap`, `curl`, `python3`) `Bun.which` cannot resolve. */
@@ -994,6 +1159,10 @@ async function main(): Promise<number> {
     console.error(`HARNESS failure: required tool(s) not found on PATH: ${missing.join(', ')}. Install them before running this probe.`);
     return PROBE_EXIT.HARNESS;
   }
+  if (parsed.groups.includes('d2') && Bun.which('git') === null) {
+    console.error('HARNESS failure: required tool not found on PATH: git. --d2 needs it for its real linked-worktree fixture.');
+    return PROBE_EXIT.HARNESS;
+  }
 
   const server = startStubServer();
   const baseUrl = `http://127.0.0.1:${server.port}`;
@@ -1010,6 +1179,9 @@ async function main(): Promise<number> {
       await runM2Overlay2(baseUrl);
       await runM2Overlay3(baseUrl);
       await runM2ProtectedPaths(baseUrl);
+    }
+    if (parsed.groups.includes('d2')) {
+      await runD2(baseUrl);
     }
   } catch (error) {
     console.error(`HARNESS failure: ${(error as Error).stack ?? error}`);

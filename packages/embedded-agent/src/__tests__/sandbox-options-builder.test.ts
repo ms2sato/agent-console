@@ -1,0 +1,156 @@
+import { describe, it, expect, afterEach } from 'bun:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as path from 'node:path';
+import { buildSandboxOptions, SandboxGitResolutionError } from '../sandbox-options-builder.js';
+import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+
+const dirs: string[] = [];
+
+async function mkTmp(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (dirs.length > 0) {
+    const dir = dirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * This test's own `git init`/`commit`/`worktree add` setup calls must never
+ * inherit the operator's real `~/.gitconfig` (per `testing.md`'s "Scratch
+ * Git Repositories" section -- a host with commit signing enabled would
+ * otherwise fail the setup commit before the code under test is ever
+ * reached). `createScratchGitRepo` lives in `packages/server/src/__tests__/`
+ * and is not reachable from this package: a cross-package import from
+ * `packages/embedded-agent/src` into `packages/server/src` fails
+ * TypeScript's TS6059 (outside this package's own `tsconfig.json`
+ * `rootDir`), confirmed by attempting it directly rather than assumed.
+ * This is the documented inline fallback, allowlisted in
+ * `scripts/smoke/__tests__/scratch-git-hermeticity.test.ts`.
+ */
+async function isolatedGitEnv(): Promise<Record<string, string>> {
+  const configDir = await mkTmp('sandbox-options-gitconfig-');
+  const configPath = path.join(configDir, 'gitconfig');
+  await writeFile(configPath, '[user]\n\tname = test\n\temail = test@example.com\n');
+  return {
+    ...(process.env as Record<string, string>),
+    GIT_CONFIG_GLOBAL: configPath,
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+}
+
+function emptyConfig(): EmbeddedAgentSandboxConfig {
+  return {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+}
+
+const HOME = '/home/sandbox-test-user';
+
+describe('buildSandboxOptions', () => {
+  it('returns undefined and attempts no git resolution when config is null', async () => {
+    let gitCalled = false;
+    const result = await buildSandboxOptions(null, '/does/not/matter', {
+      homeDirImpl: () => HOME,
+      gitRevParseImpl: async () => {
+        gitCalled = true;
+        return '';
+      },
+    });
+    expect(result).toBeUndefined();
+    expect(gitCalled).toBe(false);
+  });
+
+  it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands regardless of input, and never sets allowAllUnixSockets', async () => {
+    const dir = await mkTmp('sandbox-options-plain-');
+    const env = await isolatedGitEnv();
+    const init = Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+    expect(init.exitCode).toBe(0);
+
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });
+    expect(result).toBeDefined();
+    expect(result!.enabled).toBe(true);
+    expect(result!.failIfUnavailable).toBe(true);
+    expect(result!.allowUnsandboxedCommands).toBe(false);
+    expect(result!.network && 'allowAllUnixSockets' in result!.network).toBe(false);
+  });
+
+  it('a plain clone gets home overlays but no git-redirect-file overlay', async () => {
+    const dir = await mkTmp('sandbox-options-plain-clone-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });
+    expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.claude.json'));
+    expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.ssh'));
+    // Plain clone: gitDir === <cwd>/.git, so the redirect-file overlay must
+    // be absent (denying it would deny the real objects/refs directory).
+    expect(result!.filesystem?.denyWrite).not.toContain(path.join(dir, '.git'));
+    // But the real git-common-dir overlay paths ARE present.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'hooks'));
+    expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'config'));
+  });
+
+  it('a linked worktree gets the gitdir-redirect-file overlay denied, and its shared hooks/config live in the MAIN repo dir', async () => {
+    const mainDir = await mkTmp('sandbox-options-main-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
+    // A commit is required before `git worktree add` can create a new branch worktree.
+    const commit = Bun.spawnSync(['git', 'commit', '--allow-empty', '-m', 'init'], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    expect(commit.exitCode).toBe(0);
+    const worktreeDir = await mkTmp('sandbox-options-worktree-');
+    await rm(worktreeDir, { recursive: true, force: true });
+    dirs.pop();
+    const add = Bun.spawnSync(['git', 'worktree', 'add', '-b', 'wt-branch', worktreeDir], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    dirs.push(worktreeDir);
+    expect(add.exitCode).toBe(0);
+
+    const result = await buildSandboxOptions(emptyConfig(), worktreeDir, { homeDirImpl: () => HOME });
+    // The redirect file IS denied for a linked worktree.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(worktreeDir, '.git'));
+    // The shared hooks/config live under the MAIN repo's .git, not the worktree's own.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
+    expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+  });
+
+  it('"not a git repository" results in no git overlay at all, but home overlays still apply, and the function does not throw', async () => {
+    const dir = await mkTmp('sandbox-options-no-git-');
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });
+    expect(result).toBeDefined();
+    expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.claude.json'));
+    expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.ssh'));
+    // No git-related paths should appear.
+    expect(result!.filesystem?.denyWrite ?? []).toEqual([]);
+  });
+
+  it('a git failure that is NOT "not a git repository" throws', async () => {
+    const dir = await mkTmp('sandbox-options-git-failure-');
+    await expect(
+      buildSandboxOptions(emptyConfig(), dir, {
+        homeDirImpl: () => HOME,
+        gitRevParseImpl: async () => {
+          throw new SandboxGitResolutionError('git rev-parse failed (exit 128): some other fatal error');
+        },
+      }),
+    ).rejects.toThrow(SandboxGitResolutionError);
+  });
+});

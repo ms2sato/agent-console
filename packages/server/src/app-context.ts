@@ -19,6 +19,7 @@ import type { UserRepository } from './repositories/user-repository.js';
 import type { SessionManager, WorkerReadinessConfig } from './services/session-manager.js';
 import type { runAsUser, SpawnAsUserFn } from './services/privilege-elevation.js';
 import type { EnsureMemoryDirFn } from './lib/memory-dir.js';
+import type { resolveEmbeddedAgentSandboxConfig } from './services/embedded-agent-sandbox-config.js';
 import type { RepositoryManager } from './services/repository-manager.js';
 import type { NotificationManager } from './services/notifications/notification-manager.js';
 import type { AgentManager } from './services/agent-manager.js';
@@ -884,6 +885,14 @@ export interface CreateTestContextOptions {
    */
   ensureMemoryDirFn?: EnsureMemoryDirFn;
   /**
+   * Test seam for `EmbeddedAgentWorkerService`'s per-activation sandbox
+   * policy resolution (Layer 2 PR D2 / #2359's integration test). Threaded
+   * straight through to `SessionManager.create()`'s own
+   * `resolveSandboxConfigFn` seam. Test-context override only -- there is no
+   * `createAppContext` (production) counterpart.
+   */
+  resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /**
    * Test seam for the agent-worker readiness gate the resume digest waits on
    * (`SessionManager`'s `readiness` option); `undefined` keeps the production
    * constants. Test-context override only.
@@ -1018,6 +1027,7 @@ export async function createTestContext(
     assertSpawnCwdFn: overrides?.assertSpawnCwdFn,
     spawnAsUserFn: overrides?.spawnAsUserFn,
     ensureMemoryDirFn: overrides?.ensureMemoryDirFn,
+    resolveSandboxConfigFn: overrides?.resolveSandboxConfigFn,
     ...(overrides?.readiness ? { readiness: overrides.readiness } : {}),
     notificationManager,
     annotationService,
