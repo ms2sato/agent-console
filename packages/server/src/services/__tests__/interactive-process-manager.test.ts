@@ -900,7 +900,7 @@ describe('InteractiveProcessManager', () => {
   // longer exists (or into a disposed manager) and left running until its
   // own `timeoutSeconds` timer, rather than being stopped immediately.
   describe('runProcess (CodeRabbit review on #2353: session deleted / manager disposed during pending spawn)', () => {
-    function makeControllableSpawn(delayMs: number): {
+    function makeControllableSpawn(): {
       fn: SpawnAsUserFn;
       killSignals: number[];
       endCalls: { count: number };
@@ -924,19 +924,12 @@ describe('InteractiveProcessManager', () => {
           killSignals.push(signal ?? 15);
         },
       };
-      const fn = (() => {
-        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
-          setTimeout(() => {
-            resolve(toSpawnAsUserResult({ subprocess, stdin }));
-          }, delayMs);
-        });
-      }) as unknown as SpawnAsUserFn;
+      const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin });
       return { fn, killSignals, endCalls };
     }
 
     it('stops the process, closes its stdin, releases the reservation, and rejects runProcess when the session is deleted while the spawn is still pending', async () => {
-      const SPAWN_DELAY_MS = 100;
-      const fake = makeControllableSpawn(SPAWN_DELAY_MS);
+      const fake = makeControllableSpawn();
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
@@ -955,8 +948,8 @@ describe('InteractiveProcessManager', () => {
 
       // The reservation step in `runProcess` runs synchronously before its
       // first `await`, so by this point the slot is already reserved and
-      // the spawn is still pending (it resolves no earlier than
-      // SPAWN_DELAY_MS from now).
+      // the spawn is still pending -- its own promise microtask has not
+      // settled yet, even though `fake.fn` itself resolves synchronously.
       expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(1);
 
       // Nothing is registered yet, so there is nothing for
@@ -981,8 +974,7 @@ describe('InteractiveProcessManager', () => {
     });
 
     it('stops the process, closes its stdin, and rejects runProcess when the manager is disposed while the spawn is still pending', async () => {
-      const SPAWN_DELAY_MS = 100;
-      const fake = makeControllableSpawn(SPAWN_DELAY_MS);
+      const fake = makeControllableSpawn();
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
