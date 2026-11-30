@@ -23,6 +23,8 @@ paths:
   - "scripts/smoke/probe-sdk-h2-transport-settle.ts"
   - "scripts/smoke/probe-sdk-h2-transport-settle-negative-control.ts"
   - "scripts/smoke/fixtures/stdio-echo-mcp-server.ts"
+  - "scripts/smoke/probe-sdk-sandbox-settings-interaction.ts"
+  - "docs/design/embedded-agent-os-sandbox.md"
 ---
 
 # Smoke Verification: SDK premise probes
@@ -254,4 +256,22 @@ Before relying on any claim about whether calling `Query.getContextUsage()` imme
 Both require a real, authenticated `claude` CLI session and `bun install` already run so `@anthropic-ai/claude-agent-sdk` resolves to the version under test. Both are manual re-verification tools, run by hand on SDK bumps, never a CI job.
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 4 (billable; dogfood host only -- permanent residue).
+
+## Additional Verification: SDK `Options.sandbox`/`settingSources` Interaction Probe
+
+Before implementing Layer 2 PR D2 (`claude-sdk`'s `Options.sandbox`, Issue [#2357](https://github.com/ms2sato/agent-console/issues/2357)), or before relying on any claim about whether `Options.sandbox` or a `settingSources`-loaded `sandbox` settings block actually confines the SDK's own `Bash` tool, which of `Options.sandbox.filesystem.{denyRead,denyWrite}` / `network.{allowedDomains,deniedDomains,allowAllUnixSockets}` are live (as opposed to merely declared in the type), or what Claude Code's native "Protected paths" feature denies on this SDK build, run `bun scripts/smoke/probe-sdk-sandbox-settings-interaction.ts` (zero cost, no CLI login needed -- see below). This is the Task 0 measurement probe for D2; its findings are recorded in `docs/design/embedded-agent-os-sandbox.md`'s "Layer 2 PR D1" section.
+
+**ZERO COST, unlike every sibling probe in this file: the model is a local scripted stub Anthropic API** (`ANTHROPIC_BASE_URL` pointed at an in-process `Bun.serve` SSE server, a fake `ANTHROPIC_API_KEY`), the same technique Issue #2350 used (recorded in `docs/design/asrt-task0-probe-findings.md`'s Q3 section, whose throwaway `.probe2336/q3-claude.ts` script this probe promotes into a registered one). What is REAL: the installed `@anthropic-ai/claude-agent-sdk` package, the bundled `claude` CLI binary it spawns, that CLI's own `Bash` tool, and its sandbox (`bwrap` on the host). Every case uses a disposable, per-case `HOME` and `CLAUDE_CONFIG_DIR` -- the real operator `~/.claude` is never read or written.
+
+**Two arms (`--m1` / `--m2`; omitted = both).** `--m1`: the `settingSources` x `Options.sandbox` presence matrix (8 cells: `Options.sandbox` / project-shared `.claude/settings.json` / user `settings.json`, each present or absent, under production's fixed `settingSources: ['user', 'local']`), the override/merge case (conflicting `allowedDomains` from `Options.sandbox` vs a settings-sourced block), `failIfUnavailable` with `bwrap` made unresolvable via a PATH farm, and `allowUnsandboxedCommands: false` against a model-requested `dangerouslyDisableSandbox` escape (with a same-run positive control that the escape otherwise works). `--m2`: whether each of PR C's three ASRT hardening overlays (`buildAsrtSandboxConfig`) is expressible via `Options.sandbox.filesystem`, the default read/write scope with no explicit `filesystem` config at all, the Overlay-1 AF_UNIX-socket question, and Claude Code's native "Protected paths" set measured directly (`.claude/settings.json`, `.mcp.json`, `.git/hooks`, `.git/config` denied; `CLAUDE.md` NOT denied, confirmed against the public docs' four Protected-paths groups, which never list it).
+
+**Needs a real `bwrap` on `PATH` able to create an unprivileged user namespace** (`bwrap --unshare-user`) -- per `docs/design/asrt-task0-probe-findings.md` Task 0 Q1, this fails inside an unprivileged container even with no other privilege required, so this probe is NOT expected to produce a real reading inside the `agent-console-multiuser-verify` tier-2 container; run it on a real host instead, the same constraint `check-asrt-docker-socket-and-git-protection.ts` documents for ASRT's own sandbox. **Also needs `curl` on `PATH`** (M1's network-allowlist probes) **and `python3`** (M2 Overlay 1's AF_UNIX socket probe) -- `main()` checks all three before spawning anything and exits HARNESS, naming whichever is missing, rather than failing mid-run (CodeRabbit finding, PR #2358).
+
+Two properties of the script that matter when re-running it:
+
+- **Free (stub API); no `claude` CLI login needed.** The host dependencies are `bwrap` (plus a working unprivileged user namespace), `curl`, and `python3`.
+- **`--help` is free** and prints usage before spawning anything.
+- **Exit codes** as in this file's shared header (a `STOP:` finding is a MEASUREMENT and still exits 0). The pure helpers (argument parsing, access-verdict classifiers for read/write/HTTP/socket probes) are pinned by `scripts/smoke/__tests__/probe-sdk-sandbox-settings-interaction.test.ts`, which imports them directly and never runs the real `query()`/`bwrap` measurement.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with `bun` and a `bwrap` able to create an unprivileged user namespace).
 
