@@ -125,6 +125,46 @@ function fakeSubprocessWithResolvedExit(): FakeSubprocess {
   };
 }
 
+/**
+ * Like {@link fakeSubprocessWithResolvedExit}, but `exited` REJECTS -- used
+ * by the "subprocess exited REJECTS" test below, which pins that
+ * `spawnCallerCommand`'s `result.subprocess.exited.finally(...)` cleanup
+ * (`caller-command-execution.ts`) runs on a rejection just as it does on a
+ * resolution, per `docs/design/embedded-agent-os-sandbox.md`.
+ *
+ * `.finally()`'s own derived promise (not `exited` itself) is what's
+ * actually unhandled here: production calls `.finally(cb)` on `exited` and
+ * discards the promise `.finally()` returns, and that discarded promise
+ * independently rejects with the same reason. No reference the TEST holds
+ * to `exited` -- awaiting it, `.catch()`-ing it -- reaches that separate,
+ * production-internal promise, so it is flagged as an unhandled rejection
+ * (confirmed empirically: `bun:test` fails the test on it) regardless of
+ * what the test does with `exited` on its own. The fix wraps this ONE
+ * promise instance's `.finally` so every derived promise it ever produces
+ * (including production's) is also quietly caught -- production's
+ * observable behavior (the cleanup callback still runs before the subprocess
+ * promise settles) is unchanged; only the bookkeeping of "does something,
+ * somewhere, catch this derived promise" differs.
+ */
+function fakeSubprocessWithRejectedExit(error: Error): FakeSubprocess {
+  const exited = Promise.reject<number>(error);
+  const originalFinally = exited.finally.bind(exited);
+  (exited as unknown as { finally: typeof exited.finally }).finally = ((
+    onFinally?: (() => void) | undefined | null,
+  ) => {
+    const derived = originalFinally(onFinally);
+    derived.catch(() => {});
+    return derived;
+  }) as typeof exited.finally;
+  return {
+    exited,
+    stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    stdout: new ReadableStream(),
+    stderr: new ReadableStream(),
+    kill: (() => {}) as FakeSubprocess['kill'],
+  };
+}
+
 /** A fully-populated resolved sandbox resolution, for the ASRT wrap tests. Return type is narrowed to `status: 'resolved'` (rather than the full `EmbeddedAgentSandboxResolution` union) so callers can read `.config` without re-narrowing. */
 function resolvedSandboxConfig(overrides: {
   enabled: boolean;
@@ -269,6 +309,45 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(fs.existsSync(configFilePath)).toBe(false);
   });
+
+  it(
+    'sandboxConfig resolved + enabled:true, subprocess exited REJECTS -> config file is still deleted ' +
+      '(Issue #2353 design doc: finally covers failure too)',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        return toSpawnAsUserResult({
+          subprocess: fakeSubprocessWithRejectedExit(new Error('child process crashed')),
+          stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        });
+      };
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig,
+      };
+
+      const result = await spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: plainCloneGitImpl('/some/worktree') },
+      );
+
+      expect(spawnCalls).toHaveLength(1);
+      const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+      expect(fs.existsSync(configFilePath)).toBe(true);
+
+      // `.finally()` runs on a REJECTING `exited` exactly as it does on a
+      // resolving one -- await it through a `.catch()` so the rejection
+      // itself doesn't propagate into this test, then flush the same
+      // microtask the resolved-exit test above waits for.
+      await result.subprocess.exited.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fs.existsSync(configFilePath)).toBe(false);
+    },
+  );
 
   it('sandboxConfig resolved + enabled:false -> passes the command through unchanged, writes no config file', async () => {
     const spawnCalls: SpawnAsUserOpts[] = [];
