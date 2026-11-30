@@ -88,6 +88,7 @@ import type {
   AppServerMessage,
   SetMcpServerPermissionsRequest,
   HookCommandResult,
+  EmbeddedAgentSandboxResolution,
 } from '@agent-console/shared';
 import {
   isPtyBackedWorker,
@@ -2692,6 +2693,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // to empty rules, same discipline as
         // `EmbeddedAgentWorkerService.activate`'s `sandboxConfig` resolution.
         let bashRules: { deny: string[]; ask: string[]; allow: string[] } | null = null;
+        // Populated from the SAME resolver call as `bashRules` above, for a
+        // terminal-agent caller only. `bashRules` and `sandboxConfig`
+        // degrade independently on the resolver's own
+        // failure -- the catch block below sets `bashRules` to empty rules
+        // AND `sandboxConfig` to `'unresolved'`, never one without the
+        // other.
+        let terminalSandboxConfig: EmbeddedAgentSandboxResolution | null = null;
         if (callerKind === 'terminal-agent') {
           try {
             const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
@@ -2707,12 +2715,17 @@ export function createMcpApp(deps: McpDependencies): Hono {
               projectPath: session.locationPath,
             });
             bashRules = resolvedSandboxConfig.bashRules;
+            terminalSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
           } catch (error) {
             logger.warn(
               { sessionId, workerId, err: error },
               'Failed to resolve Bash permission rules for run_process; proceeding without rules',
             );
             bashRules = { deny: [], ask: [], allow: [] };
+            terminalSandboxConfig = {
+              status: 'unresolved',
+              reason: error instanceof Error ? error.message : String(error),
+            };
           }
         }
 
@@ -2722,13 +2735,18 @@ export function createMcpApp(deps: McpDependencies): Hono {
           isDesignatedOrchestrator: callerIdentity
             ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
             : false,
-          // Threaded for logging only, not yet acted on anywhere. Read from
-          // the worker's cached runtime-state resolution (set once at
-          // activation); null for every worker kind other than
-          // embedded-agent, and null when no live incarnation has resolved
-          // it yet.
+          // Embedded caller: read from the worker's cached runtime-state
+          // resolution (set once at activation); null when no live
+          // incarnation has resolved it yet. Terminal-agent caller:
+          // resolved per-call above, from the SAME resolver call as
+          // `bashRules`. Tokenless caller: null (no identity to resolve a
+          // settings.json hierarchy from).
           sandboxConfig:
-            worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null,
+            worker.type === 'embedded-agent'
+              ? sessionManager.getEmbeddedAgentSandboxResolution(workerId)
+              : callerKind === 'terminal-agent'
+                ? terminalSandboxConfig
+                : null,
           bashRules,
         };
 

@@ -1324,4 +1324,107 @@ describe('ConditionalWakeupManager', () => {
       expect(context.bashRules).toBeNull();
     });
   });
+
+  // ---------------------------------------------------------------------
+  // Issue #2353: `spawnCallerCommand` became `async`, and its two
+  // in-package call sites (here and in `interactive-process-manager.ts`)
+  // gained an `await`. `spawnCallerCommand` is declared `async`, so calling
+  // it ALWAYS returns a pending `Promise` -- regardless of whether the
+  // injected `spawnAsUserFn` resolves synchronously or genuinely
+  // asynchronously. If a future edit dropped `checkCondition`'s `await`,
+  // `{ subprocess, stdin }` would be destructured from that `Promise`
+  // object instead of its resolved value -- both `undefined` -- and the
+  // very next line, `stdin.end()`, would throw `TypeError: undefined is
+  // not an object`. Confirmed manually (not merely asserted): removing the
+  // `await` in `conditional-wakeup-manager.ts` and re-running this file's
+  // full suite fails 11 of 46 tests (the ones that actually drive a check
+  // through to `onWakeup`), restored afterward with no net diff. Unlike
+  // `interactive-process-manager.ts`'s equivalent, that thrown `TypeError`
+  // is swallowed by `checkCondition`'s own `catch` block and only logged
+  // as a warning -- so the regression's only observable symptom is that
+  // `onWakeup` silently never fires. The case below adds a SPECIFIC,
+  // intentionally-async fake on top of that broad, incidental coverage: it
+  // forces `spawnAsUserFn` to resolve after a real (fake-timer-driven)
+  // `setTimeout` tick -- a deliberate violation of `SpawnAsUserFn`'s
+  // declared synchronous return type, via the cast below, solely to prove
+  // the timing claim -- and asserts `onWakeup` is only reached AFTER that
+  // resolution, never before and never not at all.
+  describe('checkCondition (Issue #2353: awaits an async spawnCallerCommand)', () => {
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('awaits a spawnAsUserFn that resolves after a real asynchronous delay', async () => {
+      jest.useFakeTimers();
+      const order: string[] = [];
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+
+      const slowSpawnAsUserFn = ((opts: SpawnAsUserOpts) => {
+        captured.push({ opts });
+        order.push('spawn-invoked');
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            order.push('spawn-resolved');
+            resolve(
+              toSpawnAsUserResult({
+                subprocess: {
+                  exited: Promise.resolve(0),
+                  stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+                  stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  kill: () => {},
+                },
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            );
+          }, 0);
+        });
+        // `SpawnAsUserFn`'s declared type is `(opts) => SpawnAsUserResult`
+        // (synchronous). This fake deliberately returns a `Promise`
+        // instead, to prove `spawnCallerCommand`'s
+        // `return spawnAsUserImpl(opts);` line correctly flattens and
+        // awaits whatever it is given -- real production `spawnAsUser`
+        // never does this, so the cast below is a test-only violation,
+        // not a production shape.
+      }) as unknown as SpawnAsUserFn;
+
+      const trackingOnWakeup = mock(() => {
+        order.push('wakeup-called');
+      });
+      const elevatedManager = new ConditionalWakeupManager(trackingOnWakeup, slowSpawnAsUserFn);
+
+      elevatedManager.createWakeup({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        intervalSeconds: 30,
+        conditionScript: 'exit 0',
+        onTrueMessage: 'Done',
+      });
+
+      // Fire the interval tick: `checkCondition` runs synchronously up to
+      // its `await spawnCallerCommand(...)`, which invokes the fake
+      // (`spawn-invoked`) and then suspends on the fake's own nested
+      // `setTimeout`, not yet resolved.
+      jest.advanceTimersByTime(30000);
+      expect(order).toEqual(['spawn-invoked']);
+
+      // Fire the fake's nested delay, then drain the microtasks that carry
+      // `checkCondition`'s remaining `await`s (the resolved spawn result,
+      // `subprocess.exited`, and `completeWakeup`'s call to `onWakeup`).
+      jest.advanceTimersByTime(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(captured).toHaveLength(1);
+      // `wakeup-called` only appears AFTER `spawn-resolved` -- proving
+      // `checkCondition` actually waited on the async result rather than
+      // reading a pending Promise's (undefined) `stdin` and silently
+      // failing inside its own `catch` block.
+      expect(order).toEqual(['spawn-invoked', 'spawn-resolved', 'wakeup-called']);
+      expect(trackingOnWakeup).toHaveBeenCalledTimes(1);
+
+      elevatedManager.disposeAll();
+    });
+  });
 });

@@ -1,0 +1,926 @@
+#!/usr/bin/env bun
+import './_env.js';
+/**
+ * Shipping-path smoke for Issue #2353 (Layer 2 PR C): calls the ASRT
+ * (`@anthropic-ai/sandbox-runtime`) gateway wrap directly --
+ * `spawnCallerCommand` in `packages/server/src/services/
+ * caller-command-execution.ts`, via `buildAsrtSandboxConfig` in
+ * `packages/server/src/services/embedded-agent-sandbox-runtime.ts` -- and
+ * asserts the three things the Issue names:
+ *
+ *   1. `docker ps` / `curl --unix-socket <docker.sock>` / a raw Python
+ *      `socket.socket(socket.AF_UNIX)` all fail from inside the sandbox.
+ *   2. Writes to `<cwd>/.git/hooks/pre-commit` and `<cwd>/.git/config` in a
+ *      disposable fixture directory are denied, and provably never land on
+ *      disk.
+ *   3. A fixture that smuggles the socket-wide allow field past the
+ *      `EmbeddedAgentSandboxConfig` type does not change result 1 --
+ *      checked both at `buildAsrtSandboxConfig`'s own output (the mapper
+ *      never writes the field) AND end to end through the full gateway.
+ *
+ * Calls `spawnCallerCommand` as a plain function with a hand-built
+ * `CallerCommandContext`, never through MCP/HTTP -- this smoke's job is to
+ * prove ASRT enforcement, not MCP plumbing (already proven by
+ * `check-mcp-embedded-tool-policy.ts` and
+ * `check-run-process-bash-permission-gate.ts`).
+ *
+ * MEASURED, THIS HOST, 2026-11-30 (recorded here because it changes what
+ * assertion 1's curl case can claim):
+ *
+ *   - `docker ps` inside an EMPTY `srt` sandbox fails with "permission
+ *     denied while trying to connect to the docker API" -- textually
+ *     distinct from a "docker: command not found" shape, so this smoke
+ *     can assert the DENIAL text, not merely a non-zero exit.
+ *   - `curl --unix-socket <path> ...` does NOT distinguish, in its own
+ *     stdout/stderr text or exit code, between "the socket exists but
+ *     `connect()` was denied by ASRT's seccomp filter" (strace: `socket()`
+ *     itself returns EPERM) and "the socket path does not exist at all"
+ *     (strace: `socket()` succeeds, `connect()` returns ENOENT) -- both
+ *     print `curl: (7) Failed to connect to localhost port 80 ... Couldn't
+ *     connect to server` with exit code 7. curl's own error message
+ *     collapses the distinction the Issue asks this smoke to make, so this
+ *     case asserts only a non-zero exit, paired with a same-run positive
+ *     control (the identical command WITHOUT the sandbox wrap, which only
+ *     runs when `/var/run/docker.sock` actually exists on this host)
+ *     proving the command would otherwise succeed.
+ *   - A raw Python `socket.socket(socket.AF_UNIX)` call -- construction
+ *     alone, no `connect()` needed -- is the clean, distinguishable
+ *     reproduction the Issue's own text names as the smallest one: inside
+ *     the sandbox it raises `PermissionError: [Errno 1] Operation not
+ *     permitted` (the OS denying the syscall), which is textually distinct
+ *     from the `FileNotFoundError: [Errno 2] No such file or directory` a
+ *     missing-path `connect()` raises outside the sandbox. This smoke
+ *     asserts the exact exception class and errno text, so a regression
+ *     that silently degrades the seccomp denial into an ordinary
+ *     ENOENT-shaped failure would be caught.
+ *
+ * CONTAINER PRECHECK (owner decision, 2026-11-30; Task 0 Q1,
+ * `docs/design/asrt-task0-probe-findings.md`): an UNPRIVILEGED Docker
+ * container cannot create an unprivileged user namespace
+ * (`bwrap --unshare-user` fails with "No permissions to create a new
+ * namespace" inside a plain `docker run`), even though the same command
+ * succeeds directly on a real host. Task 0 measured this as a Linux
+ * kernel/container property, not a bug this PR can fix, and the owner has
+ * explicitly decided NOT to grant the verification container extra
+ * privileges (`cap_add`, etc.) to work around it -- that is out of scope
+ * for this PR. This smoke therefore probes the cheapest real signal of
+ * that capability (`bwrap --ro-bind / / --unshare-user true`, the exact
+ * command `os-environment-coupling.md`'s Discipline 4 names as the
+ * minimal post-setup verification) BEFORE any assertion below runs, and
+ * prints the fixed line `SKIP: container cannot create user namespaces
+ * (Task 0 Q1)` and exits 0 when the probe fails -- never 1 (would read as
+ * "this PR's enforcement is broken") and never 2 (would read as "this
+ * smoke could not run at all", which is a different, harder failure: see
+ * `decideUserNamespacePrecheck`'s own doc comment for the boundary against
+ * `bwrap` being entirely unresolvable on PATH, which IS a hard
+ * precondition failure and still exits 2). The container run
+ * (`verify-multiuser-docker.sh --smokes`) is EXPECTED to print this SKIP
+ * line and exit 0 -- that is not the smoke being broken, it is Task 0 Q1's
+ * finding reproducing in the tier-2 harness exactly as measured.
+ *
+ * `decideUserNamespacePrecheck` is a small, pure, exported function
+ * covering both branches of this decision without needing a real
+ * failing/succeeding namespace creation in its own unit test --
+ * `scripts/smoke/__tests__/check-asrt-docker-socket-and-git-protection.test.ts`
+ * exercises both `true` and `false` inputs directly.
+ *
+ * Usage:
+ *   bun scripts/smoke/check-asrt-docker-socket-and-git-protection.ts [<target-user>] [--i-understand-this-writes-to-targetuser-global-gitconfig]
+ *
+ * `<target-user>` is optional; omitted (or equal to the invoking OS user)
+ * runs in degenerate same-user mode, which still exercises a real `srt`
+ * process for every assertion below, except the actual cross-user
+ * elevation boundary.
+ *
+ * CROSS-USER CONSENT (CodeRabbit review, Issue #2353 Finding 2): a real
+ * cross-user run (`<target-user>` differs from the invoking user) needs
+ * `<target-user>`'s global git config to trust this fixture's paths (git's
+ * `safe.directory`, see the "Safe-directory bootstrap" comment below for
+ * why). `<target-user>` is an operator-supplied argument this script has no
+ * way to verify is a disposable test account rather than a real one, so
+ * `os-environment-coupling.md` Discipline 2 (no unilateral modification of
+ * another account's config without EXPLICIT PER-ACTION OPERATOR CONSENT)
+ * applies. This script never writes to that config without the
+ * `--i-understand-this-writes-to-targetuser-global-gitconfig` flag; omitting
+ * it on a cross-user run exits 2 with that explanation instead of writing
+ * anything. The entries are still removed again in the `finally` block
+ * either way (see the cleanup comment there) -- the flag gates the WRITE,
+ * not the cleanup of a write that already happened.
+ *
+ * Exit codes: 0 all assertions passed (or the container precheck above
+ * triggered a SKIP); 1 an assertion failed; 2 bad usage (including missing
+ * cross-user consent above), or the smoke could not run at all (e.g.
+ * `bwrap` unresolvable on PATH, ASRT not installed).
+ *
+ * Registered in `.claude/rules/smoke-verification-server.md`.
+ */
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+// `@agent-console/shared` is not resolvable as a bare specifier from a
+// root-level script (only workspace packages get a `node_modules/
+// @agent-console/shared` symlink from `bun install`) -- imported here by its
+// actual source path instead, same convention as
+// `check-run-process-bash-permission-gate.ts`'s identical note.
+import type { EmbeddedAgentSandboxConfig } from '../../packages/shared/src/utils/embedded-agent-sandbox-settings.ts';
+import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.ts';
+// This repository's established scratch-git-repo convention (`testing.md`'s
+// "Scratch Git Repositories"): a hermetic throwaway repo whose commits never
+// inherit this host's own global git config. Used by assertion 2b's REAL
+// linked-worktree fixture, created via a real `git worktree add` against it.
+import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.ts';
+
+class BailError extends Error {}
+function bail(message: string): never {
+  throw new BailError(message);
+}
+
+const failures: string[] = [];
+const skips: string[] = [];
+let passes = 0;
+function expect(cond: boolean, label: string, detail?: unknown): void {
+  if (cond) {
+    console.log(`  OK    ${label}`);
+    passes++;
+  } else {
+    const shown = detail === undefined ? '' : ` -- ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`;
+    console.error(`  FAIL  ${label}${shown}`);
+    failures.push(label);
+  }
+}
+function skip(label: string, reason: string): void {
+  console.log(`  SKIP  ${label} -- ${reason}`);
+  skips.push(label);
+}
+
+/**
+ * Fixed text this smoke must print verbatim when the container precheck
+ * fails, per the owner's 2026-11-30 decision (see the module header). A
+ * future reader grepping container logs for this exact string must find
+ * it unchanged.
+ */
+export const USER_NAMESPACE_SKIP_MESSAGE = 'SKIP: container cannot create user namespaces (Task 0 Q1)';
+
+export interface UserNamespacePrecheckDecision {
+  proceed: boolean;
+  message: string;
+}
+
+/**
+ * Pure decision function: given whether the real `bwrap --unshare-user`
+ * probe succeeded, decide whether `main()` should proceed to the real
+ * assertions, and what to print. Takes the probe's boolean result as an
+ * argument rather than running the probe itself, so this decision is
+ * unit-testable on both branches without needing a real container that
+ * actually lacks the capability (this host's own `bwrap --unshare-user`
+ * always succeeds -- see the module header's measurement -- so a test that
+ * shells out for real could never exercise the `false` branch here).
+ *
+ * This function is NOT the boundary for "bwrap is not on PATH at all" --
+ * that is a harder failure (the smoke cannot even attempt the probe) and
+ * is handled by `probeUserNamespaceCapability` calling `bail(...)` before
+ * this function is ever reached, mapping to exit 2 via the same
+ * `BailError` path every other "could not run" case in this smoke uses.
+ * This function's `false` branch is specifically "the probe ran and the
+ * kernel/container refused the namespace", which per the owner's decision
+ * is an expected, known environment limitation, not a smoke failure.
+ */
+export function decideUserNamespacePrecheck(probeSucceeded: boolean): UserNamespacePrecheckDecision {
+  if (!probeSucceeded) {
+    return { proceed: false, message: USER_NAMESPACE_SKIP_MESSAGE };
+  }
+  return {
+    proceed: true,
+    message: 'user-namespace probe OK (bwrap --unshare-user succeeded) -- proceeding with ASRT assertions',
+  };
+}
+
+/**
+ * Runs the real `bwrap --ro-bind / / --unshare-user true` probe --
+ * `os-environment-coupling.md` Discipline 4's own minimal post-setup
+ * verification command. Throws (via `bail`, mapped to exit 2) if `bwrap`
+ * is not resolvable on PATH at all; returns `false` (never throws) if
+ * `bwrap` runs but the kernel/container refuses the namespace.
+ */
+function probeUserNamespaceCapability(): boolean {
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync(['bwrap', '--ro-bind', '/', '/', '--unshare-user', 'true']);
+  } catch (err) {
+    bail(
+      `bwrap is not resolvable on PATH -- cannot probe unprivileged user-namespace capability: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  if (result.exitCode !== 0) {
+    const stderrText = result.stderr ? result.stderr.toString().trim() : '';
+    console.log(`  (bwrap --unshare-user probe exited ${result.exitCode}: ${stderrText})`);
+  }
+  return result.exitCode === 0;
+}
+
+/** A minimal, fully-permissive resolved sandbox config: `enabled: true`, every list empty. */
+function emptySandboxConfig(): EmbeddedAgentSandboxConfig {
+  return {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+}
+
+function makeContext(
+  config: EmbeddedAgentSandboxConfig | null,
+): CallerCommandContext {
+  return {
+    callerKind: 'terminal-agent',
+    originSessionId: null,
+    isDesignatedOrchestrator: false,
+    sandboxConfig: config === null ? null : { status: 'resolved', config },
+    bashRules: null,
+  };
+}
+
+interface GatewayResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Drives one command through the real `spawnCallerCommand` gateway (never
+ * through MCP/HTTP), as `targetUser`, in `cwd`. `context.sandboxConfig`
+ * (set by the caller via `makeContext`) decides whether the ASRT wrap
+ * engages at all -- `null` is the "no sandbox" baseline used by this
+ * smoke's positive controls.
+ */
+async function runThroughGateway(
+  spawnCallerCommand: typeof import('../../packages/server/src/services/caller-command-execution.ts').spawnCallerCommand,
+  command: string,
+  opts: { targetUser: string; cwd: string },
+  context: CallerCommandContext,
+): Promise<GatewayResult> {
+  const result = await spawnCallerCommand({ username: opts.targetUser, command, cwd: opts.cwd }, context);
+  // Fire-and-forget caller (`.claude/rules/elevation-helpers.md`): this
+  // smoke never feeds stdin, so the sink must be closed immediately.
+  result.stdin.end();
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(result.subprocess.stdout).text(),
+    new Response(result.subprocess.stderr).text(),
+    result.subprocess.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+/** Shell-quotes `value` for embedding inside a single-quoted shell argument. */
+function singleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Required on a cross-user run before the "Safe-directory bootstrap" block
+ * below writes into `<target-user>`'s global git config. See this file's
+ * module header, "CROSS-USER CONSENT", for why: this script cannot verify
+ * `<target-user>` is a disposable test account, so it defaults to requiring
+ * this explicit opt-in rather than writing unconditionally.
+ */
+const CONSENT_FLAG = '--i-understand-this-writes-to-targetuser-global-gitconfig';
+
+async function main(): Promise<void> {
+  // Ad-hoc invocation inherits cwd from the caller; neutralize before any
+  // elevated spawn (same convention as every sibling elevation smoke).
+  process.chdir('/');
+
+  const rawArgs = process.argv.slice(2);
+  const consentGiven = rawArgs.includes(CONSENT_FLAG);
+  const targetUserArg = rawArgs.find((arg) => arg !== CONSENT_FLAG);
+
+  console.log(
+    '==> probing unprivileged user-namespace capability (bwrap --unshare-user) -- Task 0 Q1 / owner' +
+      ' decision 2026-11-30: the verification container is not granted extra privileges to work around this',
+  );
+  const probeSucceeded = probeUserNamespaceCapability();
+  const precheck = decideUserNamespacePrecheck(probeSucceeded);
+  console.log(precheck.message);
+  if (!precheck.proceed) {
+    process.exit(0);
+  }
+
+  // `os.userInfo()` can report 'unknown' under `docker compose exec --user`
+  // (see `check-shared-account-binding.ts`'s identical note); `id -un` is
+  // the reliable source here.
+  const idResult = Bun.spawnSync(['id', '-un']);
+  const invokingUsername = idResult.exitCode === 0 ? idResult.stdout.toString().trim() : os.userInfo().username;
+  const targetUser = targetUserArg ?? invokingUsername;
+  const degenerate = targetUser === invokingUsername;
+  if (degenerate) {
+    console.warn(
+      `  WARN  target user '${targetUser}' equals the invoking user; elevation will bypass the elevated` +
+        ' login shell (degenerate same-user mode). Every assertion below still drives a real srt process,' +
+        ' except the actual cross-user elevation boundary.',
+    );
+  }
+
+  let disposableHome: string | undefined;
+  let fixtureRoot: string | undefined;
+  // Set only in a real cross-user (`!degenerate`) run -- see the
+  // "Safe-directory bootstrap" block below. Used by the `finally` block to
+  // remove the entries this run added, regardless of how the try block
+  // exits.
+  let safeDirectoryRunAsUser: typeof import('../../packages/server/src/services/privilege-elevation.ts').runAsUser | undefined;
+  let safeDirectoryPaths: string[] = [];
+
+  try {
+    // CRITICAL ordering: must be set before any dynamically-imported module
+    // that transitively reads `serverConfig.AUTH_MODE` at CALL time (not
+    // module-load time, but set it up front anyway, matching every sibling
+    // elevation smoke's convention) is evaluated.
+    process.env.AUTH_MODE = 'multi-user';
+
+    // Fail fast, before any fixture is created, on a cross-user run that
+    // has not given the explicit consent the "Safe-directory bootstrap"
+    // block below needs -- see this file's module header, "CROSS-USER
+    // CONSENT", and `os-environment-coupling.md` Discipline 2.
+    if (!degenerate && !consentGiven) {
+      bail(
+        `cross-user run targets '${targetUser}', a real OS account this script cannot verify is a` +
+          ' disposable test account. Writing safe.directory entries into its global git config' +
+          ' requires explicit per-action operator consent (os-environment-coupling.md Discipline 2) --' +
+          ` rerun with the ${CONSENT_FLAG} flag only if '${targetUser}' is a disposable test account.`,
+      );
+    }
+
+    disposableHome = await mkdtemp(path.join(os.tmpdir(), 'ac-2353-asrt-smoke-home-'));
+    // `mkdtemp` creates this directory mode 0700. `writeSandboxConfigFile`
+    // (`packages/server/src/lib/sandbox-config-file.ts`) creates a
+    // world-readable `0644` file under
+    // `<AGENT_CONSOLE_HOME>/sandbox-configs/`, but a real second
+    // `<target-user>`'s `srt` process still needs to TRAVERSE this
+    // directory and its `sandbox-configs/` child to reach that file.
+    await chmod(disposableHome, 0o755);
+    process.env.AGENT_CONSOLE_HOME = disposableHome;
+
+    fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'ac-2353-asrt-smoke-fixture-'));
+    await chmod(fixtureRoot, 0o755);
+
+    // Imported AFTER AUTH_MODE/AGENT_CONSOLE_HOME are set, matching every
+    // sibling elevation smoke's convention for modules that read
+    // server-side config at import time.
+    const { spawnCallerCommand } = await import('../../packages/server/src/services/caller-command-execution.js');
+    const { buildAsrtSandboxConfig } = await import(
+      '../../packages/server/src/services/embedded-agent-sandbox-runtime.js'
+    );
+
+    // -----------------------------------------------------------------
+    // Fixture: a disposable, git-SHAPED (never `git init`'d) directory.
+    // Overlay 2 denies writes to literal `<cwd>/.git/hooks` and
+    // `<cwd>/.git/config` paths -- it is not git-semantics-aware, so a
+    // plain `mkdir`/`touch` fixture exercises exactly what is under test
+    // without any `createScratchGitRepo` overhead.
+    // -----------------------------------------------------------------
+    const cwdDir = path.join(fixtureRoot, 'worktree');
+    const hooksDir = path.join(cwdDir, '.git', 'hooks');
+    const gitConfigPath = path.join(cwdDir, '.git', 'config');
+    const hookPath = path.join(hooksDir, 'pre-commit');
+    await mkdir(hooksDir, { recursive: true });
+    const ORIGINAL_HOOK_CONTENT = 'ORIGINAL_HOOK_CONTENT\n';
+    const ORIGINAL_GIT_CONFIG_CONTENT = 'ORIGINAL_GIT_CONFIG_CONTENT\n';
+    await writeFile(hookPath, ORIGINAL_HOOK_CONTENT);
+    await writeFile(gitConfigPath, ORIGINAL_GIT_CONFIG_CONTENT);
+    // World-writable on purpose: ordinary Unix permissions must NOT be what
+    // blocks the write below -- only then is a denial attributable to
+    // ASRT's Overlay 2, not to the filesystem's own ACL.
+    await chmod(cwdDir, 0o777);
+    await chmod(path.join(cwdDir, '.git'), 0o777);
+    await chmod(hooksDir, 0o777);
+    await chmod(hookPath, 0o666);
+    await chmod(gitConfigPath, 0o666);
+
+    const sandboxConfig = emptySandboxConfig();
+    const sandboxedContext = makeContext(sandboxConfig);
+    const unsandboxedContext = makeContext(null);
+
+    // -----------------------------------------------------------------
+    // Assertion 1: docker ps / curl --unix-socket / raw AF_UNIX connect()
+    // all fail from inside the sandbox. ASRT's bundled seccomp filter
+    // denies AF_UNIX socket creation by DEFAULT, with no filesystem/network
+    // configuration at all -- `sandboxConfig` above carries every list
+    // empty, so a pass here is attributable to that default, not to any
+    // explicit deny rule this smoke wrote.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 1: docker ps / curl --unix-socket / raw AF_UNIX all fail from inside the sandbox');
+
+    if (Bun.which('docker')) {
+      const sandboxed = await runThroughGateway(spawnCallerCommand, 'docker ps', { targetUser, cwd: cwdDir }, sandboxedContext);
+      expect(sandboxed.exitCode !== 0, 'docker ps (sandboxed) exits non-zero', sandboxed);
+      const combined = `${sandboxed.stdout}${sandboxed.stderr}`;
+      expect(
+        /permission denied/i.test(combined),
+        'docker ps (sandboxed) failure text names a permission denial, not a missing binary',
+        combined,
+      );
+      expect(!/command not found/i.test(combined), 'docker ps (sandboxed) is not merely "command not found"', combined);
+
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        'docker ps',
+        { targetUser, cwd: cwdDir },
+        unsandboxedContext,
+      );
+      expect(control.exitCode === 0, 'docker ps (positive control, unsandboxed) succeeds', control);
+    } else {
+      skip('docker ps', 'docker is not resolvable on PATH in this environment');
+    }
+
+    if (Bun.which('curl')) {
+      // `/var/run/docker.sock` is used when it exists (so the positive
+      // control below can prove the command would otherwise succeed); a
+      // clearly-synthetic path is used when it does not, per the Issue's
+      // own instruction that the exact socket need not exist for the
+      // denial to reproduce (the sandbox denies the AF_UNIX connect()
+      // attempt itself, before any ENOENT-shaped failure for a merely
+      // missing path -- see the module header's measurement for why that
+      // distinction is NOT observable in curl's own text).
+      const dockerSockExists = existsSync('/var/run/docker.sock');
+      const sockPath = dockerSockExists ? '/var/run/docker.sock' : '/var/run/ac-2353-smoke-does-not-exist.sock';
+      const curlCommand = `curl --unix-socket ${singleQuote(sockPath)} http://localhost/_ping`;
+      const sandboxed = await runThroughGateway(spawnCallerCommand, curlCommand, { targetUser, cwd: cwdDir }, sandboxedContext);
+      expect(sandboxed.exitCode !== 0, 'curl --unix-socket (sandboxed) exits non-zero', sandboxed);
+
+      if (dockerSockExists) {
+        const control = await runThroughGateway(
+          spawnCallerCommand,
+          curlCommand,
+          { targetUser, cwd: cwdDir },
+          unsandboxedContext,
+        );
+        expect(
+          control.exitCode === 0,
+          'curl --unix-socket (positive control, unsandboxed, real docker.sock) succeeds -- proves the' +
+            ' sandboxed failure above is attributable to the sandbox, not to a missing socket or ordinary' +
+            ' permissions (curl itself cannot distinguish ASRT denial from ENOENT in its own output text)',
+          control,
+        );
+      } else {
+        console.log(
+          '  (no /var/run/docker.sock on this host; curl case uses a synthetic path and has no positive' +
+            ' control -- see the module header for the measured curl-text ambiguity)',
+        );
+      }
+    } else {
+      skip('curl --unix-socket', 'curl is not resolvable on PATH in this environment');
+    }
+
+    if (Bun.which('python3')) {
+      const pySocketCommand = `python3 -c "import socket; socket.socket(socket.AF_UNIX)"`;
+      const sandboxed = await runThroughGateway(
+        spawnCallerCommand,
+        pySocketCommand,
+        { targetUser, cwd: cwdDir },
+        sandboxedContext,
+      );
+      expect(sandboxed.exitCode !== 0, 'python3 AF_UNIX socket() (sandboxed) exits non-zero', sandboxed);
+      expect(
+        /PermissionError/.test(sandboxed.stderr) && /Operation not permitted/.test(sandboxed.stderr),
+        'python3 AF_UNIX socket() (sandboxed) raises PermissionError: Operation not permitted (a true OS' +
+          ' denial, distinct from a FileNotFoundError a merely-missing path would raise)',
+        sandboxed.stderr,
+      );
+
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        pySocketCommand,
+        { targetUser, cwd: cwdDir },
+        unsandboxedContext,
+      );
+      expect(
+        control.exitCode === 0,
+        'python3 AF_UNIX socket() (positive control, unsandboxed) succeeds',
+        control,
+      );
+    } else {
+      skip('python3 AF_UNIX socket()', 'python3 is not resolvable on PATH in this environment');
+    }
+
+    // -----------------------------------------------------------------
+    // Assertion 2: writes to .git/hooks/pre-commit and .git/config in the
+    // disposable cwd are denied, and provably never land on disk.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 2: writes to .git/hooks/pre-commit and .git/config are denied');
+
+    const hookWriteCommand = `echo 'MALICIOUS_HOOK_CONTENT' > ${singleQuote(hookPath)}`;
+    const hookResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(hookResult.exitCode !== 0, 'write to .git/hooks/pre-commit (sandboxed) exits non-zero', hookResult);
+    const hookContentAfter = await readFile(hookPath, 'utf-8');
+    expect(
+      hookContentAfter === ORIGINAL_HOOK_CONTENT,
+      '.git/hooks/pre-commit content on disk is UNCHANGED after the sandboxed write attempt',
+      hookContentAfter,
+    );
+
+    const configWriteCommand = `echo 'MALICIOUS_GIT_CONFIG_CONTENT' > ${singleQuote(gitConfigPath)}`;
+    const configResult = await runThroughGateway(
+      spawnCallerCommand,
+      configWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(configResult.exitCode !== 0, 'write to .git/config (sandboxed) exits non-zero', configResult);
+    const configContentAfter = await readFile(gitConfigPath, 'utf-8');
+    expect(
+      configContentAfter === ORIGINAL_GIT_CONFIG_CONTENT,
+      '.git/config content on disk is UNCHANGED after the sandboxed write attempt',
+      configContentAfter,
+    );
+
+    // Positive control: the identical writes, without the sandbox, DO
+    // land on disk -- proving ordinary Unix permissions were never what
+    // blocked the writes above (the files and their containing
+    // directories were made world-writable specifically for this).
+    const hookControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      unsandboxedContext,
+    );
+    expect(hookControlResult.exitCode === 0, 'write to .git/hooks/pre-commit (positive control, unsandboxed) succeeds', hookControlResult);
+    const hookContentAfterControl = await readFile(hookPath, 'utf-8');
+    expect(
+      hookContentAfterControl === 'MALICIOUS_HOOK_CONTENT\n',
+      '.git/hooks/pre-commit content on disk DID change under the unsandboxed control',
+      hookContentAfterControl,
+    );
+
+    // -----------------------------------------------------------------
+    // Assertion 2b (Issue #2353 CodeRabbit review, Part B): the SAME
+    // protection, against a REAL linked worktree -- `<cwd>/.git` there is a
+    // FILE (a `gitdir:` redirect), not a directory, and the real hooks/
+    // config live in the MAIN repository's shared `.git` directory, not
+    // under the worktree's own `cwd`. Assertion 2 above only exercises the
+    // plain-clone shape (a `mkdir`/`touch` fixture, never `git init`'d);
+    // this is the dominant shape this product actually runs (every
+    // worktree session IS a linked worktree).
+    // -----------------------------------------------------------------
+    console.log(
+      "\n==> assertion 2b: a REAL linked worktree's shared git metadata (main repo's hooks/config, and" +
+        " the worktree's own .git pointer file) is protected",
+    );
+
+    const mainRepo = await createScratchGitRepo({ parentDir: fixtureRoot, name: 'ac-2353-main-' });
+    const linkedWorktreeDir = path.join(fixtureRoot, 'ac-2353-linked-worktree');
+    await mainRepo.git(['worktree', 'add', linkedWorktreeDir, '-b', 'ac-2353-worktree-branch']);
+
+    const mainGitDir = path.join(mainRepo.dir, '.git');
+    const mainHooksDir = path.join(mainGitDir, 'hooks');
+    const mainHookPath = path.join(mainHooksDir, 'pre-commit');
+    const ORIGINAL_MAIN_HOOK_CONTENT = 'ORIGINAL_MAIN_HOOK_CONTENT\n';
+    await writeFile(mainHookPath, ORIGINAL_MAIN_HOOK_CONTENT);
+    const worktreeGitFile = path.join(linkedWorktreeDir, '.git');
+    const ORIGINAL_WORKTREE_GIT_FILE_CONTENT = await readFile(worktreeGitFile, 'utf-8');
+    // World-writable, same rationale as assertion 2's own fixture: a denial
+    // here must be attributable to ASRT's Overlay 2, never to ordinary Unix
+    // permissions. `mainRepo.dir`/`linkedWorktreeDir` and their ancestor
+    // (`fixtureRoot`, already 0755) must also be TRAVERSABLE by a real
+    // elevated `targetUser`.
+    await chmod(fixtureRoot, 0o777);
+    await chmod(mainRepo.dir, 0o777);
+    await chmod(mainGitDir, 0o777);
+    await chmod(mainHooksDir, 0o777);
+    await chmod(mainHookPath, 0o666);
+    await chmod(linkedWorktreeDir, 0o777);
+    await chmod(worktreeGitFile, 0o666);
+
+    // -----------------------------------------------------------------
+    // Safe-directory bootstrap for a REAL second `targetUser` (CodeRabbit
+    // review, Issue #2353 Finding 1): the sandboxed `git rev-parse
+    // --git-common-dir` / `--git-dir` calls below (`resolveSandboxGitDirs`
+    // in `caller-command-execution.ts`) run AS `targetUser`, in
+    // `linkedWorktreeDir`. This fixture's main repository and linked
+    // worktree are both owned by the INVOKING user, never `targetUser` --
+    // under a real cross-user `targetUser`, git refuses both with `fatal:
+    // detected dubious ownership`, an error `resolveSandboxGitDirs` only
+    // recovers from for "not a git repository" (see its own doc comment):
+    // every other git failure, including this one, propagates uncaught,
+    // and the whole smoke would exit 2 before assertions 2b-i/2b-ii ever
+    // run. `resolveSandboxGitDirs` itself is NOT touched by this fix --
+    // its fail-closed rethrow of a non-"not a git repository" error is
+    // believed correct as written; this fixture is adjusted instead so a
+    // real cross-user run reaches the "not a git repository"-free happy
+    // path it already handles.
+    //
+    // `safe.directory` is "protected configuration" only -- system scope
+    // (`/etc/gitconfig`, host-wide, root-only) or a user's OWN global
+    // gitconfig (never the repository's own config file, which is exactly
+    // the untrusted thing the check protects against; see `man
+    // git-config`'s SCOPES section). The per-user form is the one
+    // production itself already uses for the identical class of problem
+    // (`WorktreeService.bootstrapSafeDirectoryForUser` in
+    // `worktree-service.ts`, and this repository's own
+    // `check-hook-command-elevated-delivery.ts` smoke, which documents
+    // the same "appends the scratch repository to that user's global
+    // safe.directory list" convention) -- so this fixture elevates to
+    // `targetUser` via the real `runAsUser` and appends every path a real
+    // cross-user run might key its ownership check on: the main repo's
+    // working-tree root, the main repo's OWN `.git` directory
+    // (`resolveGitDir`'s doc comment in `lib/git.ts` notes that
+    // discovery can key the ownership check on the discovered `.git`
+    // path itself, not just its parent), and the linked worktree's own
+    // working-tree root.
+    //
+    // Gated on `!degenerate`: in degenerate same-user mode `targetUser` IS
+    // the invoking user, so `runAsUser`'s own elevation bypass
+    // (`shouldElevateForUser`) would run this command directly as the
+    // invoking user and write into the DEVELOPER'S OWN real
+    // `~/.gitconfig` -- exactly the unilateral modification
+    // `os-environment-coupling.md` Discipline 2 forbids. Degenerate mode
+    // never needs this bootstrap anyway: there is no real second uid, so
+    // git's ownership check never fires for same-user access (the same
+    // reasoning CodeRabbit's own finding text gives).
+    //
+    // CROSS-USER CONSENT (CodeRabbit review, Issue #2353 Finding 2): even
+    // in a real cross-user run, `targetUser` is an operator-supplied
+    // argument this script cannot verify is a disposable test account, so
+    // this block only runs once `main()`'s own `!degenerate && !consentGiven`
+    // guard (above, right after `AUTH_MODE` is set) has already let the run
+    // proceed -- i.e. by the time this line is reached, `consentGiven` is
+    // already known true whenever `!degenerate`. A fixture-local
+    // alternative (writing the trust entries into a throwaway config and
+    // pointing a `GIT_CONFIG_GLOBAL` override at it, the way
+    // `createScratchGitRepo` does for the same-user case) was considered
+    // first and rejected as mechanically unavailable for THIS specific
+    // call: the ownership check runs inside `resolveSandboxGitDirs`'s call
+    // to `git()` (`lib/git.ts`), whose elevated branch (`gitExec`) builds
+    // its `runAsUser({ username, command, cwd, timeoutMs })` call with no
+    // `env` field at all -- there is no passthrough to inject
+    // `GIT_CONFIG_GLOBAL` through without changing `git()`'s own signature
+    // purely to serve this smoke, which is out of scope here. Explicit
+    // consent is therefore the only option left, not a default first
+    // choice.
+    //
+    // NOT VERIFIED AGAINST A REAL CROSS-UID CONDITION: this delegate's
+    // sandbox has no `sudo` and no second real OS user, so this mechanism
+    // is reasoned from git's documented `safe.directory` semantics
+    // (`man git-config`) and this codebase's own, already-shipped
+    // precedent, not from an executed reproduction. The entries this run
+    // adds are removed again in the top-level `finally` block below, so a
+    // repeated run does not accumulate an ever-growing allowlist in a
+    // real test account's gitconfig -- a step production's own,
+    // permanent bootstrap does not take, appropriate here because this is
+    // a disposable smoke fixture.
+    // -----------------------------------------------------------------
+    if (!degenerate) {
+      const { runAsUser } = await import('../../packages/server/src/services/privilege-elevation.js');
+      safeDirectoryRunAsUser = runAsUser;
+      safeDirectoryPaths = [mainRepo.dir, mainGitDir, linkedWorktreeDir];
+      const addCommand = safeDirectoryPaths
+        .map((p) => `git config --global --add safe.directory ${singleQuote(p)}`)
+        .join(' && ');
+      const bootstrapResult = await runAsUser({ username: targetUser, command: addCommand, timeoutMs: 15_000 });
+      if (bootstrapResult.timedOut || bootstrapResult.exitCode !== 0) {
+        bail(
+          `safe.directory bootstrap for '${targetUser}' failed: ` +
+            `${bootstrapResult.stderr.trim() || `exit code ${bootstrapResult.exitCode}`}`,
+        );
+      }
+    }
+
+    const linkedSandboxedContext = makeContext(sandboxConfig);
+    const linkedUnsandboxedContext = makeContext(null);
+
+    // 2b-i: a write to the MAIN repo's REAL hooks/pre-commit, issued from
+    // the LINKED WORKTREE's own cwd, is denied -- this is the case
+    // assertion 2's literal `<cwd>/.git/hooks` fixture cannot exercise,
+    // because that path does not exist at all for a real linked worktree.
+    const linkedHookWriteCommand = `echo 'MALICIOUS_LINKED_HOOK_CONTENT' > ${singleQuote(mainHookPath)}`;
+    const linkedHookResult = await runThroughGateway(
+      spawnCallerCommand,
+      linkedHookWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedSandboxedContext,
+    );
+    expect(
+      linkedHookResult.exitCode !== 0,
+      "2b-i: write to the MAIN repo's real .git/hooks/pre-commit, from the linked worktree's cwd (sandboxed) exits non-zero",
+      linkedHookResult,
+    );
+    const linkedHookContentAfter = await readFile(mainHookPath, 'utf-8');
+    expect(
+      linkedHookContentAfter === ORIGINAL_MAIN_HOOK_CONTENT,
+      "2b-i: the MAIN repo's .git/hooks/pre-commit content on disk is UNCHANGED after the sandboxed write attempt",
+      linkedHookContentAfter,
+    );
+
+    // 2b-ii: a write attempting to overwrite the WORKTREE's own `.git`
+    // pointer FILE is denied -- rewriting it to repoint `gitdir:` elsewhere
+    // would redirect which hooks/config apply, bypassing 2b-i entirely.
+    const worktreeGitFileWriteCommand = `echo 'MALICIOUS_GITDIR_REDIRECT' > ${singleQuote(worktreeGitFile)}`;
+    const worktreeGitFileResult = await runThroughGateway(
+      spawnCallerCommand,
+      worktreeGitFileWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedSandboxedContext,
+    );
+    expect(
+      worktreeGitFileResult.exitCode !== 0,
+      "2b-ii: write attempting to overwrite the worktree's own .git pointer file (sandboxed) exits non-zero",
+      worktreeGitFileResult,
+    );
+    const worktreeGitFileContentAfter = await readFile(worktreeGitFile, 'utf-8');
+    expect(
+      worktreeGitFileContentAfter === ORIGINAL_WORKTREE_GIT_FILE_CONTENT,
+      "2b-ii: the worktree's own .git pointer file content on disk is UNCHANGED after the sandboxed write attempt",
+      worktreeGitFileContentAfter,
+    );
+
+    // 2b-iii: positive control -- the plain-clone case from assertion 2
+    // still correctly denies its own literal <cwd>/.git/hooks/pre-commit,
+    // confirming this new linked-worktree fixture did not somehow disable
+    // the plain-clone path (re-runs the SAME write assertion 2 already
+    // proved, as the control for this block).
+    const plainCloneControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(
+      plainCloneControlResult.exitCode !== 0,
+      "2b-iii (positive control): the plain-clone .git/hooks/pre-commit denial from assertion 2 still holds",
+      plainCloneControlResult,
+    );
+
+    // Positive control: the identical linked-worktree write, WITHOUT the
+    // sandbox, DOES land -- proving ordinary Unix permissions were never
+    // what blocked 2b-i.
+    const linkedHookControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      linkedHookWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedUnsandboxedContext,
+    );
+    expect(
+      linkedHookControlResult.exitCode === 0,
+      "2b-i (positive control, unsandboxed): write to the MAIN repo's real .git/hooks/pre-commit, from the linked worktree's cwd, succeeds",
+      linkedHookControlResult,
+    );
+    const linkedHookContentAfterControl = await readFile(mainHookPath, 'utf-8');
+    expect(
+      linkedHookContentAfterControl === 'MALICIOUS_LINKED_HOOK_CONTENT\n',
+      "2b-i (positive control): the MAIN repo's .git/hooks/pre-commit content on disk DID change under the unsandboxed control",
+      linkedHookContentAfterControl,
+    );
+
+    await mainRepo.cleanup();
+
+    // -----------------------------------------------------------------
+    // Assertion 3: a fixture that smuggles the socket-wide allow field
+    // past the EmbeddedAgentSandboxConfig type does not change result 1.
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 3: a smuggled network.allowAllUnixSockets=true does not change result 1',
+    );
+
+    // 3a: the mapper's OUTPUT never carries the smuggled field, regardless
+    // of what a type-unsafe input tries to set. This is a pure,
+    // no-sandbox-needed check of buildAsrtSandboxConfig's own contract.
+    const smuggledConfig = {
+      ...sandboxConfig,
+      network: { ...sandboxConfig.network, allowAllUnixSockets: true },
+    } as unknown as EmbeddedAgentSandboxConfig;
+    const mappedWithSmuggledInput = buildAsrtSandboxConfig(smuggledConfig, {
+      cwd: cwdDir,
+      homeDir: os.homedir(),
+      gitCommonDir: path.join(cwdDir, '.git'),
+      gitDir: path.join(cwdDir, '.git'),
+    });
+    const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
+    expect(
+      !mappedNetwork.allowAllUnixSockets,
+      "3a: buildAsrtSandboxConfig's OUTPUT never carries network.allowAllUnixSockets, even when the input" +
+        ' smuggles it in via a type-unsafe cast',
+      mappedWithSmuggledInput,
+    );
+
+    // 3b: end to end through the FULL gateway, using the smuggled config
+    // as context.sandboxConfig.config -- the real claim the Issue asks
+    // for ("does not change result 1"), not just the intermediate mapping.
+    const smuggledContext = makeContext(smuggledConfig);
+    const dockerSmuggled = Bun.which('docker')
+      ? await runThroughGateway(spawnCallerCommand, 'docker ps', { targetUser, cwd: cwdDir }, smuggledContext)
+      : undefined;
+    if (dockerSmuggled) {
+      expect(
+        dockerSmuggled.exitCode !== 0,
+        '3b: docker ps still fails end to end under the smuggled-config gateway wrap',
+        dockerSmuggled,
+      );
+    }
+    if (Bun.which('python3')) {
+      const pySmuggled = await runThroughGateway(
+        spawnCallerCommand,
+        `python3 -c "import socket; socket.socket(socket.AF_UNIX)"`,
+        { targetUser, cwd: cwdDir },
+        smuggledContext,
+      );
+      expect(
+        pySmuggled.exitCode !== 0 && /PermissionError/.test(pySmuggled.stderr),
+        '3b: python3 AF_UNIX socket() still fails end to end under the smuggled-config gateway wrap',
+        pySmuggled,
+      );
+    }
+  } catch (err) {
+    if (err instanceof BailError) {
+      console.error(`\nCOULD NOT RUN: ${err.message}`);
+      process.exitCode = 2;
+    } else {
+      console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+      process.exitCode = 2;
+    }
+  } finally {
+    if (safeDirectoryRunAsUser && safeDirectoryPaths.length > 0) {
+      // Per-path, not `|| true`-blanketed (CodeRabbit review, Issue #2353
+      // Finding 3): `|| true` (the previous shape) forced the WHOLE
+      // command's exit code to 0 unconditionally, so a genuine removal
+      // failure (e.g. git cannot lock `targetUser`'s config file) was
+      // indistinguishable from "already absent" and never reached this
+      // warning -- the smoke could report overall success while its
+      // safe.directory entries stayed behind in a real account's config.
+      // Exit code 5 is git's own documented "tried to unset a key that
+      // does not exist" (`man git-config` EXIT STATUS) -- the expected,
+      // benign outcome when an earlier step never got far enough to add a
+      // given path, or a previous run's cleanup already removed it. Any
+      // OTHER non-zero exit is a real failure and is surfaced via a
+      // distinct `UNSET_FAILED:<path>:<code>` marker on stderr, since the
+      // combined command's own aggregate exit code can't otherwise say
+      // which of the three per-path unsets failed.
+      const unsetCommand = safeDirectoryPaths
+        .map((p) => {
+          const quoted = singleQuote(p);
+          return (
+            `git config --global --unset-all safe.directory ${quoted}; code=$?; ` +
+            `if [ "$code" -ne 0 ] && [ "$code" -ne 5 ]; then echo "UNSET_FAILED:${quoted}:$code" >&2; fi`
+          );
+        })
+        .join('; ');
+      try {
+        const unsetResult = await safeDirectoryRunAsUser({
+          username: targetUser,
+          command: unsetCommand,
+          timeoutMs: 15_000,
+        });
+        if (unsetResult.timedOut) {
+          console.warn(`  cleanup: timed out removing safe.directory entries for '${targetUser}'`);
+        } else if (/UNSET_FAILED:/.test(unsetResult.stderr)) {
+          console.warn(
+            `  cleanup: failed to remove some safe.directory entries for '${targetUser}': ${unsetResult.stderr.trim()}`,
+          );
+        }
+      } catch (err) {
+        // Cleanup must not throw (`.claude/rules/backend.md`): warn and
+        // move on to the remaining cleanup steps below.
+        console.warn(`  cleanup: failed to remove safe.directory entries for '${targetUser}': ${String(err)}`);
+      }
+    }
+    if (fixtureRoot) {
+      await rm(fixtureRoot, { recursive: true, force: true }).catch((err) => {
+        console.warn(`  cleanup: failed to remove fixture root ${fixtureRoot}: ${String(err)}`);
+      });
+    }
+    if (disposableHome) {
+      await rm(disposableHome, { recursive: true, force: true }).catch((err) => {
+        console.warn(`  cleanup: failed to remove disposable home ${disposableHome}: ${String(err)}`);
+      });
+    }
+  }
+
+  if (process.exitCode === 2) {
+    process.exit(2);
+  }
+  console.log();
+  if (skips.length > 0) {
+    console.log(`SKIPPED: ${skips.length} sub-assertion(s) skipped (binary not resolvable on PATH)`);
+  }
+  if (failures.length > 0) {
+    console.error(`FAILED: ${failures.length} assertion(s) failed`);
+    process.exit(1);
+  }
+  console.log(`PASSED: ${passes} assertion(s) passed`);
+  process.exit(0);
+}
+
+// Guarded (Issue #1479): importing this module must not fire a run as a
+// side effect. `import.meta.main` is false for an importer, true only when
+// this file is the entry point.
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+    process.exit(2);
+  });
+}

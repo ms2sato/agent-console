@@ -1,4 +1,6 @@
-import { describe, it, expect, spyOn } from 'bun:test';
+import { describe, it, expect, spyOn, beforeEach, afterEach } from 'bun:test';
+import * as fs from 'fs';
+import { homedir } from 'node:os';
 import {
   spawnCallerCommand,
   runCallerHookCommand,
@@ -6,10 +8,54 @@ import {
   hookCallerContextFromOriginSession,
   BashPermissionDeniedError,
   type CallerCommandContext,
+  type SpawnCallerCommandDeps,
 } from '../caller-command-execution.js';
-import type { RunAsUserOpts, RunAsUserResult, SpawnAsUserOpts } from '../privilege-elevation.js';
+import type { RunAsUserOpts, RunAsUserResult, SpawnAsUserOpts, SpawnAsUserResult } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { rootLogger } from '../../lib/logger.js';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { getConfigDir } from '../../lib/config.js';
+import { GitError } from '../../lib/git.js';
+import { serverConfig } from '../../lib/server-config.js';
+import { buildAsrtSandboxConfig } from '../embedded-agent-sandbox-runtime.js';
+import type { OsUserInfo } from '../os-user-lookup.js';
+import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
+
+/** The type of `lib/git.ts`'s exported `git` function, via a type-only module query (no runtime import needed). */
+type GitFn = typeof import('../../lib/git.js').git;
+
+/**
+ * A `deps.gitImpl` test seam returning fixed `git rev-parse --git-common-dir`
+ * / `--git-dir` responses, never spawning a real `git` process -- Overlay
+ * 2's real-git resolution behavior is proven separately by
+ * `check-asrt-docker-socket-and-git-protection.ts` (the smoke) and by this
+ * file's dedicated "git-directory resolution" tests below, which exercise
+ * `resolveSandboxGitDirs`'s shape through this same seam with deliberately
+ * DIFFERENT common-dir/git-dir fixture values.
+ */
+function fakeGitImpl(dirs: { gitCommonDir: string; gitDir: string }): GitFn {
+  return (async (args: string[]) => {
+    if (args[0] === 'rev-parse' && args[1] === '--git-common-dir') return dirs.gitCommonDir;
+    if (args[0] === 'rev-parse' && args[1] === '--git-dir') return dirs.gitDir;
+    throw new Error(`fakeGitImpl: unexpected git args ${JSON.stringify(args)}`);
+  }) as GitFn;
+}
+
+/** The plain (non-worktree) clone shape: the common dir and the git dir are the SAME path, `<cwd>/.git`. */
+function plainCloneGitImpl(cwd: string): GitFn {
+  const dir = `${cwd}/.git`;
+  return fakeGitImpl({ gitCommonDir: dir, gitDir: dir });
+}
+
+/** Toggles `AUTH_MODE=multi-user` for the duration of `fn`, restoring the previous value afterward. */
+function withMultiUser<T>(fn: () => Promise<T>): Promise<T> {
+  const originalAuthMode = process.env.AUTH_MODE;
+  process.env.AUTH_MODE = 'multi-user';
+  return fn().finally(() => {
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
+  });
+}
 
 const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
@@ -68,8 +114,95 @@ function fakeSubprocess(): FakeSubprocess {
   };
 }
 
+/** Like {@link fakeSubprocess}, but `exited` resolves immediately (exit code 0) -- used by the ASRT sandbox-wrap tests below, which assert config-file cleanup after the subprocess exits. */
+function fakeSubprocessWithResolvedExit(): FakeSubprocess {
+  return {
+    exited: Promise.resolve(0),
+    stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    stdout: new ReadableStream(),
+    stderr: new ReadableStream(),
+    kill: (() => {}) as FakeSubprocess['kill'],
+  };
+}
+
+/**
+ * Like {@link fakeSubprocessWithResolvedExit}, but `exited` is a DEFERRED
+ * promise that only rejects once the test calls the returned
+ * `rejectExited(error)` -- used by the "subprocess exited REJECTS" test
+ * below, which pins that `spawnCallerCommand`'s
+ * `result.subprocess.exited.finally(...)` cleanup
+ * (`caller-command-execution.ts`) runs on a rejection just as it does on a
+ * resolution, per `docs/design/embedded-agent-os-sandbox.md`.
+ *
+ * Deferring the rejection (rather than building an already-rejected
+ * `Promise.reject(error)` up front, as an earlier revision did) is load-
+ * bearing: it lets the test assert the config file is STILL present while
+ * `exited` is genuinely pending, which an already-settled promise cannot
+ * do -- by the time the test could check anything, the rejection (and
+ * whatever `.finally()` callback it triggers) would already have happened,
+ * so that version of the test could not distinguish "cleanup correctly
+ * waits for the subprocess to end" from "cleanup runs eagerly right after
+ * spawn, regardless of `exited`" (CodeRabbit review on PR #2354).
+ *
+ * `.finally()`'s own derived promise (not `exited` itself) is what's
+ * actually unhandled here: production calls `.finally(cb)` on `exited` and
+ * discards the promise `.finally()` returns, and that discarded promise
+ * independently rejects with the same reason. No reference the TEST holds
+ * to `exited` -- awaiting it, `.catch()`-ing it -- reaches that separate,
+ * production-internal promise, so it is flagged as an unhandled rejection
+ * (confirmed empirically: `bun:test` fails the test on it) regardless of
+ * what the test does with `exited` on its own. The fix wraps this ONE
+ * promise instance's `.finally` so every derived promise it ever produces
+ * (including production's) is also quietly caught -- production's
+ * observable behavior (the cleanup callback still runs before the subprocess
+ * promise settles) is unchanged; only the bookkeeping of "does something,
+ * somewhere, catch this derived promise" differs.
+ */
+function fakeSubprocessWithDeferredRejectedExit(): {
+  subprocess: FakeSubprocess;
+  rejectExited: (error: Error) => void;
+} {
+  let rejectFn!: (error: Error) => void;
+  const exited = new Promise<number>((_resolve, reject) => {
+    rejectFn = reject;
+  });
+  const originalFinally = exited.finally.bind(exited);
+  (exited as unknown as { finally: typeof exited.finally }).finally = ((
+    onFinally?: (() => void) | undefined | null,
+  ) => {
+    const derived = originalFinally(onFinally);
+    derived.catch(() => {});
+    return derived;
+  }) as typeof exited.finally;
+  return {
+    subprocess: {
+      exited,
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      stdout: new ReadableStream(),
+      stderr: new ReadableStream(),
+      kill: (() => {}) as FakeSubprocess['kill'],
+    },
+    rejectExited: (error: Error) => rejectFn(error),
+  };
+}
+
+/** A fully-populated resolved sandbox resolution, for the ASRT wrap tests. Return type is narrowed to `status: 'resolved'` (rather than the full `EmbeddedAgentSandboxResolution` union) so callers can read `.config` without re-narrowing. */
+function resolvedSandboxConfig(overrides: {
+  enabled: boolean;
+}): Extract<EmbeddedAgentSandboxResolution, { status: 'resolved' }> {
+  return {
+    status: 'resolved',
+    config: {
+      enabled: overrides.enabled,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    },
+  };
+}
+
 describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
-  it('context.bashRules: null -> unchanged behavior (spawn mock IS invoked, no new code path)', () => {
+  it('context.bashRules: null -> unchanged behavior (spawn mock IS invoked, no new code path)', async () => {
     const fakeResult = toSpawnAsUserResult({
       subprocess: fakeSubprocess(),
       stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
@@ -80,7 +213,7 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       return fakeResult;
     };
 
-    const result = spawnCallerCommand(
+    const result = await spawnCallerCommand(
       { username: null, command: 'rm -rf /tmp/x' },
       TEST_CONTEXT, // bashRules: null
       spawnAsUserImpl,
@@ -90,7 +223,7 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
     expect(result).toBe(fakeResult);
   });
 
-  it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', () => {
+  it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', async () => {
     const spawnCalls: SpawnAsUserOpts[] = [];
     const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
       spawnCalls.push(opts);
@@ -101,13 +234,13 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] },
     };
 
-    expect(() =>
+    await expect(
       spawnCallerCommand({ username: null, command: 'rm -rf /tmp/x' }, context, spawnAsUserImpl),
-    ).toThrow(BashPermissionDeniedError);
+    ).rejects.toThrow(BashPermissionDeniedError);
     expect(spawnCalls).toHaveLength(0);
   });
 
-  it('context.bashRules non-null + no match -> passes through to spawnAsUserImpl', () => {
+  it('context.bashRules non-null + no match -> passes through to spawnAsUserImpl', async () => {
     const fakeResult = toSpawnAsUserResult({
       subprocess: fakeSubprocess(),
       stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
@@ -122,15 +255,645 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] },
     };
 
-    const result = spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
 
     expect(spawnCalls).toHaveLength(1);
     expect(result).toBe(fakeResult);
   });
 });
 
+describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+
+  beforeEach(() => {
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  /** Extracts the `--settings '<path>'` argument from a wrapped command string. */
+  function extractSettingsPath(wrappedCommand: string): string {
+    const match = /--settings '([^']*)'/.exec(wrappedCommand);
+    if (!match) throw new Error(`no --settings flag found in: ${wrappedCommand}`);
+    return match[1]!;
+  }
+
+  it('sandboxConfig resolved + enabled:true -> wraps the command with --settings and the fixed CLI path, writes the config file, and deletes it after the subprocess exits', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocessWithResolvedExit(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig,
+    };
+
+    const result = await spawnCallerCommand(
+      { username: null, command: 'echo hi', cwd: '/some/worktree' },
+      context,
+      spawnAsUserImpl,
+      { gitImpl: plainCloneGitImpl('/some/worktree') },
+    );
+
+    expect(spawnCalls).toHaveLength(1);
+    const wrappedCommand = spawnCalls[0]!.command;
+    expect(wrappedCommand).toContain('--settings');
+    expect(wrappedCommand).toContain(' -c ');
+    expect(wrappedCommand).toContain("'echo hi'");
+
+    const configFilePath = extractSettingsPath(wrappedCommand);
+    expect(configFilePath.startsWith(`${CONFIG_DIR_ROOT}/sandbox-configs/`)).toBe(true);
+    const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+    // username is null (no elevation ever engages) -- the home-directory
+    // anchor is this process's OWN home, matching the non-elevated branch
+    // of resolveSandboxHomeDir; see the dedicated "home directory
+    // resolution" describe block below for the elevated case.
+    const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
+      cwd: '/some/worktree',
+      homeDir: homedir(),
+      gitCommonDir: '/some/worktree/.git',
+      gitDir: '/some/worktree/.git',
+    });
+    expect(written).toEqual(expectedConfig);
+
+    // The cleanup is attached to the returned subprocess's `exited` promise
+    // via `.finally()`, not run synchronously -- wait for that microtask to
+    // settle before asserting the file is gone.
+    await result.subprocess.exited;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fs.existsSync(configFilePath)).toBe(false);
+  });
+
+  it(
+    'sandboxConfig resolved + enabled:true, subprocess exited REJECTS -> config file is still deleted ' +
+      '(Issue #2353 design doc: finally covers failure too)',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const { subprocess, rejectExited } = fakeSubprocessWithDeferredRejectedExit();
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        return toSpawnAsUserResult({
+          subprocess,
+          stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        });
+      };
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig,
+      };
+
+      const result = await spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: plainCloneGitImpl('/some/worktree') },
+      );
+
+      expect(spawnCalls).toHaveLength(1);
+      const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+      expect(fs.existsSync(configFilePath)).toBe(true);
+
+      // `exited` is still genuinely pending here -- nothing has rejected it
+      // yet. Flushing a microtask tick and re-checking proves cleanup is
+      // gated on `exited` settling rather than firing eagerly right after
+      // spawn (the gap CodeRabbit's review flagged in an earlier revision,
+      // where `exited` was already-rejected and this distinction could not
+      // be observed).
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fs.existsSync(configFilePath)).toBe(true);
+
+      // Now trigger the rejection. `.finally()` runs on a REJECTING `exited`
+      // exactly as it does on a resolving one -- await it through a
+      // `.catch()` so the rejection itself doesn't propagate into this test,
+      // then flush the same microtask the resolved-exit test above waits for.
+      rejectExited(new Error('child process crashed'));
+      await result.subprocess.exited.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fs.existsSync(configFilePath)).toBe(false);
+    },
+  );
+
+  it('sandboxConfig resolved + enabled:false -> passes the command through unchanged, writes no config file', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: false }),
+    };
+
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+
+  it("sandboxConfig {status:'unresolved'} -> passes the command through unchanged", async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: { status: 'unresolved', reason: 'settings.json read failed' },
+    };
+
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+
+  it(
+    'resolveAsrtCliPath throws (e.g. ASRT_CLI_PATH absent in a bundled production ' +
+      'deploy, Issue #2353 follow-up) -> rejects, never calls spawnAsUserImpl ' +
+      '(fail-closed, not fail-open), and leaves NO config file on disk',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        throw new Error('spawnAsUserImpl must not be called when resolveAsrtCliPath throws');
+      };
+      const resolveAsrtCliPathThatThrows = () => {
+        throw new Error(
+          "Cannot find package '@anthropic-ai/sandbox-runtime' imported from <dist dir> (simulated bundled-production failure)",
+        );
+      };
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+      const deps: SpawnCallerCommandDeps = {
+        resolveAsrtCliPathImpl: resolveAsrtCliPathThatThrows,
+        gitImpl: plainCloneGitImpl('/some/worktree'),
+      };
+
+      await expect(
+        spawnCallerCommand(
+          { username: null, command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          deps,
+        ),
+      ).rejects.toThrow("Cannot find package '@anthropic-ai/sandbox-runtime'");
+
+      // The command genuinely never ran -- this is the assertion that
+      // distinguishes fail-closed from fail-open. A fail-open bug would
+      // still call spawnAsUserImpl (with the unwrapped, unsandboxed
+      // command); this asserts it is never called at all.
+      expect(spawnCalls).toHaveLength(0);
+
+      // Fixed (Issue #2353 CodeRabbit review, caller-command-execution.ts:219):
+      // `resolveAsrtCliPathImpl()` now runs BEFORE `writeSandboxConfigFile`,
+      // so a throw here leaves NO file behind at all -- the
+      // `sandbox-configs` directory is never even created. This replaces
+      // this test's previous "known residue" expectation (one file left on
+      // disk), which was true before this reordering fix.
+      expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    },
+  );
+
+  it('spawnAsUserImpl throws after the config file is already written -> deletes the file before rethrowing (Issue #2353 CodeRabbit review)', async () => {
+    const spawnAsUserImpl = (): SpawnAsUserResult => {
+      throw new Error('spawnAsUserImpl boom');
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    };
+
+    await expect(
+      spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: plainCloneGitImpl('/some/worktree') },
+      ),
+    ).rejects.toThrow('spawnAsUserImpl boom');
+
+    // Unlike the resolveAsrtCliPath-throws case above, the config file WAS
+    // written (both path resolutions succeeded) before spawnAsUserImpl
+    // threw -- the fix is the inner try/catch deleting it before
+    // rethrowing, rather than leaking it until the process restarts.
+    const sandboxConfigsDir = `${CONFIG_DIR_ROOT}/sandbox-configs`;
+    const filesAfter = fs.existsSync(sandboxConfigsDir) ? fs.readdirSync(sandboxConfigsDir) : [];
+    expect(filesAfter).toHaveLength(0);
+  });
+
+  it('shell-escapes ASRT_BUN_PATH and the resolved CLI path in the wrapped command (Issue #2353 CodeRabbit review)', async () => {
+    const originalAsrtBunPath = serverConfig.ASRT_BUN_PATH;
+    (serverConfig as { ASRT_BUN_PATH: string }).ASRT_BUN_PATH = '/weird path/with space/bun';
+    try {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        return toSpawnAsUserResult({
+          subprocess: fakeSubprocessWithResolvedExit(),
+          stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        });
+      };
+      const resolveAsrtCliPathWithSpace = () => ({
+        path: "/weird path/with 'quote'/dist/cli.js",
+        source: 'env' as const,
+      });
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+
+      await spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { resolveAsrtCliPathImpl: resolveAsrtCliPathWithSpace, gitImpl: plainCloneGitImpl('/some/worktree') },
+      );
+
+      expect(spawnCalls).toHaveLength(1);
+      const wrappedCommand = spawnCalls[0]!.command;
+      // Both paths must be shell-quoted so the embedded space (and, for the
+      // CLI path, the embedded single quote) do not split the command or
+      // run extra shell text -- shellEscape's own quoting convention
+      // (single-quote the whole value, '\'' for an embedded quote).
+      expect(wrappedCommand).toContain("exec '/weird path/with space/bun'");
+      expect(wrappedCommand).toContain("'/weird path/with '\\''quote'\\''/dist/cli.js'");
+    } finally {
+      (serverConfig as { ASRT_BUN_PATH: string }).ASRT_BUN_PATH = originalAsrtBunPath;
+    }
+  });
+
+  it('sandboxConfig null -> passes the command through unchanged (today\'s default)', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+
+    const result = await spawnCallerCommand(
+      { username: null, command: 'echo hi' },
+      TEST_CONTEXT, // sandboxConfig: null
+      spawnAsUserImpl,
+    );
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+});
+
+describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2353 CodeRabbit review)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+
+  beforeEach(() => {
+    // Two of this block's tests toggle AUTH_MODE=multi-user via
+    // withMultiUser(), under which getConfigDir() reads process.env.AUTH_MODE
+    // dynamically and resolves to `/var/lib/agent-console` instead of
+    // CONFIG_DIR_ROOT (computed once, above, under the non-multi-user
+    // default) -- seed both so writeSandboxConfigFile's trusted-dir check
+    // finds a real root either way.
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '', '/var/lib/agent-console/.keep': '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  /** Extracts the `--settings '<path>'` argument from a wrapped command string. */
+  function extractSettingsPath(wrappedCommand: string): string {
+    const match = /--settings '([^']*)'/.exec(wrappedCommand);
+    if (!match) throw new Error(`no --settings flag found in: ${wrappedCommand}`);
+    return match[1]!;
+  }
+
+  it('same-user (no elevation) -> resolves to THIS process\'s real os.homedir(), pinned explicitly, without calling lookupOsUserFn', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocessWithResolvedExit(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const lookupOsUserCalls: string[] = [];
+    const lookupOsUserImpl = async (username: string): Promise<OsUserInfo | null> => {
+      lookupOsUserCalls.push(username);
+      return { uid: 0, homeDir: '/should-never-be-used' };
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    };
+
+    await spawnCallerCommand(
+      { username: null, command: 'echo hi', cwd: '/some/worktree' },
+      context,
+      spawnAsUserImpl,
+      { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
+    );
+
+    expect(lookupOsUserCalls).toHaveLength(0);
+    const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+    const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+    expect(written.filesystem.denyRead).toContain(`${homedir()}/.claude.json`);
+    expect(written.filesystem.denyRead).toContain(`${homedir()}/.ssh`);
+  });
+
+  it('elevated + successful lookupOsUser -> resolves to the TARGET user\'s home, not the server\'s own', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocessWithResolvedExit(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const targetHomeDir = '/home/alice-multiuser-test';
+    const lookupOsUserImpl = async (username: string): Promise<OsUserInfo | null> => {
+      expect(username).toBe('alice-multiuser-test');
+      return { uid: 4242, homeDir: targetHomeDir };
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    };
+
+    // Read the written config file INSIDE the withMultiUser callback,
+    // immediately after spawnCallerCommand resolves -- withMultiUser's own
+    // async wrapping adds enough extra microtask ticks that, read from
+    // outside it, the `.finally()`-scheduled cleanup (attached to the
+    // already-resolved `subprocess.exited`) can run first and delete the
+    // file before this test ever reads it.
+    const written = await withMultiUser(async () => {
+      await spawnCallerCommand(
+        { username: 'alice-multiuser-test', command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
+      );
+      const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+      return JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+    });
+
+    expect(written.filesystem.denyRead).toContain(`${targetHomeDir}/.claude.json`);
+    expect(written.filesystem.denyRead).toContain(`${targetHomeDir}/.ssh`);
+    // The bug this fixes: it must NOT be the gateway/server process's own
+    // home (what `os.homedir()` would have returned on the elevated branch
+    // before this fix).
+    expect(written.filesystem.denyRead).not.toContain(`${homedir()}/.claude.json`);
+    expect(written.filesystem.denyRead).not.toContain(`${homedir()}/.ssh`);
+  });
+
+  it('elevated + lookupOsUser returns null -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      throw new Error('spawnAsUserImpl must not be called when the home directory cannot be resolved');
+    };
+    const lookupOsUserImpl = async (): Promise<OsUserInfo | null> => null;
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    };
+
+    await withMultiUser(async () => {
+      await expect(
+        spawnCallerCommand(
+          { username: 'alice-multiuser-test', command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
+        ),
+      ).rejects.toThrow("Could not resolve home directory for OS user 'alice-multiuser-test'");
+
+      // Check the config root INSIDE the withMultiUser callback, while
+      // AUTH_MODE is still 'multi-user' -- getConfigDir() resolves
+      // dynamically off process.env.AUTH_MODE, so a value captured before
+      // entering the callback (or the describe-level CONFIG_DIR_ROOT, which
+      // is computed under the non-multi-user default) would check the
+      // single-user root instead of the root the code under test actually
+      // wrote under.
+      expect(fs.existsSync(`${getConfigDir()}/sandbox-configs`)).toBe(false);
+    });
+
+    expect(spawnCalls).toHaveLength(0);
+  });
+});
+
+describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #2353 CodeRabbit review)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+
+  beforeEach(() => {
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  /** Extracts the `--settings '<path>'` argument from a wrapped command string. */
+  function extractSettingsPath(wrappedCommand: string): string {
+    const match = /--settings '([^']*)'/.exec(wrappedCommand);
+    if (!match) throw new Error(`no --settings flag found in: ${wrappedCommand}`);
+    return match[1]!;
+  }
+
+  interface WrittenSandboxConfig {
+    filesystem: { denyRead: string[]; denyWrite: string[] };
+  }
+
+  async function runWithGitDirs(dirs: { gitCommonDir: string; gitDir: string }): Promise<WrittenSandboxConfig> {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocessWithResolvedExit(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    };
+    await spawnCallerCommand(
+      { username: null, command: 'echo hi', cwd: '/some/worktree' },
+      context,
+      spawnAsUserImpl,
+      { gitImpl: fakeGitImpl(dirs) },
+    );
+    const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+    return JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+  }
+
+  it('plain clone (gitCommonDir === gitDir === <cwd>/.git) -> denies the common-dir hooks/config/config.worktree, never the whole <cwd>/.git directory', async () => {
+    const written = await runWithGitDirs({
+      gitCommonDir: '/some/worktree/.git',
+      gitDir: '/some/worktree/.git',
+    });
+    expect(written.filesystem.denyWrite).toContain('/some/worktree/.git/hooks');
+    expect(written.filesystem.denyWrite).toContain('/some/worktree/.git/config');
+    expect(written.filesystem.denyWrite).toContain('/some/worktree/.git/config.worktree');
+    // Denying the whole directory would block every legitimate write under
+    // it (git's own objects/refs/index) -- must never appear as its own
+    // entry for a plain clone.
+    expect(written.filesystem.denyWrite).not.toContain('/some/worktree/.git');
+  });
+
+  it('linked worktree (gitDir differs from <cwd>/.git) -> denies the MAIN repo\'s shared hooks/config, the per-worktree config.worktree, AND the <cwd>/.git pointer file', async () => {
+    const written = await runWithGitDirs({
+      gitCommonDir: '/some/main-repo/.git',
+      gitDir: '/some/main-repo/.git/worktrees/fixture-worktree',
+    });
+    expect(written.filesystem.denyWrite).toContain('/some/main-repo/.git/hooks');
+    expect(written.filesystem.denyWrite).toContain('/some/main-repo/.git/config');
+    expect(written.filesystem.denyWrite).toContain('/some/main-repo/.git/worktrees/fixture-worktree/config.worktree');
+    // The worktree-pointer FILE itself must also be denied -- rewriting it
+    // to repoint `gitdir:` elsewhere would redirect which hooks/config
+    // apply, bypassing the three denies above entirely.
+    expect(written.filesystem.denyWrite).toContain('/some/worktree/.git');
+    // The literal (non-existent, for a linked worktree) <cwd>/.git/hooks
+    // and <cwd>/.git/config paths a pre-fix revision of this overlay
+    // computed must NOT appear.
+    expect(written.filesystem.denyWrite).not.toContain('/some/worktree/.git/hooks');
+    expect(written.filesystem.denyWrite).not.toContain('/some/worktree/.git/config');
+  });
+
+  it(
+    'gitImpl throws a confirmed "not a git repository" GitError (cwd is not inside any git working ' +
+      'tree at all) -> falls back to the synthetic <cwd>/.git for BOTH anchors, SUCCEEDS, and ' +
+      'spawnAsUserImpl IS called (nothing to protect)',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        return toSpawnAsUserResult({
+          subprocess: fakeSubprocessWithResolvedExit(),
+          stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        });
+      };
+      // Realistic shape git actually produces for a cwd with no repository
+      // at all, matching the fixture other tests in this codebase use for
+      // this exact message (worktree-service.test.ts, worktree-removal.test.ts).
+      const notAGitRepositoryGitImpl = (async () => {
+        throw new GitError(
+          'git rev-parse failed: fatal: not a git repository (or any of the parent directories): .git',
+          128,
+          'fatal: not a git repository (or any of the parent directories): .git',
+        );
+      }) as GitFn;
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig,
+      };
+
+      const result = await spawnCallerCommand(
+        { username: null, command: 'echo hi', cwd: '/some/worktree' },
+        context,
+        spawnAsUserImpl,
+        { gitImpl: notAGitRepositoryGitImpl },
+      );
+
+      // The command actually runs -- a cwd that is not a git repository at
+      // all has nothing for Overlay 2 to protect, so this must not be
+      // mistaken for a fail-closed case (contrast with the dubious-ownership
+      // test immediately below, which must reject instead).
+      expect(spawnCalls).toHaveLength(1);
+      const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
+      const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+      // Both anchors fall back to the same synthetic `<cwd>/.git` -- the
+      // identical shape `buildAsrtSandboxConfig` produces for a plain clone
+      // (gitCommonDir === gitDir), so no git-specific overlay protection
+      // beyond the generic synthetic path is added.
+      const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
+        cwd: '/some/worktree',
+        homeDir: homedir(),
+        gitCommonDir: '/some/worktree/.git',
+        gitDir: '/some/worktree/.git',
+      });
+      expect(written).toEqual(expectedConfig);
+
+      await result.subprocess.exited;
+    },
+  );
+
+  it(
+    'gitImpl throws a non-"not a git repository" GitError (e.g. dubious ownership under a real ' +
+      'cross-user run) -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file ' +
+      '(CodeRabbit review, linked-worktree smoke extension)',
+    async () => {
+      // `resolveSandboxGitDirs`'s catch block distinguishes exactly two cases:
+      // the confirmed "not a git repository" shape (synthetic `<cwd>/.git`
+      // fallback -- nothing to protect) and every other git failure. A
+      // "dubious ownership" rejection -- git's real refusal shape when a
+      // repository's uid differs from the running user's, exactly what a
+      // cross-user `run_process`/elevated call can hit -- must NOT be
+      // mistaken for the first case: silently wrapping without the git
+      // overlay here would drop `.git` protection. It must propagate and
+      // make `spawnCallerCommand` reject before `spawnAsUserImpl` is ever
+      // called -- fail-closed, never fail-open, same shape as this file's
+      // `resolveAsrtCliPath`-throws and Overlay-3 `lookupOsUser`-returns-null
+      // tests above.
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        throw new Error('spawnAsUserImpl must not be called when git-directory resolution fails closed');
+      };
+      const dubiousOwnershipGitImpl = (async () => {
+        throw new GitError(
+          "git rev-parse failed: fatal: detected dubious ownership in repository at '/some/worktree'",
+          128,
+          "fatal: detected dubious ownership in repository at '/some/worktree'",
+        );
+      }) as GitFn;
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+
+      await expect(
+        spawnCallerCommand(
+          { username: null, command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          { gitImpl: dubiousOwnershipGitImpl },
+        ),
+      ).rejects.toThrow(/detected dubious ownership/);
+
+      expect(spawnCalls).toHaveLength(0);
+      expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    },
+  );
+});
+
 describe('spawnCallerCommand (Issue #2333)', () => {
-  it('passes opts through to spawnAsUserImpl unchanged (no mutation)', () => {
+  it('passes opts through to spawnAsUserImpl unchanged (no mutation)', async () => {
     const opts: SpawnAsUserOpts = { username: 'alice', command: 'echo hi', cwd: '/tmp', newProcessGroup: true };
     const captured: SpawnAsUserOpts[] = [];
     const fakeResult = toSpawnAsUserResult({
@@ -142,7 +905,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
       return fakeResult;
     };
 
-    const result = spawnCallerCommand(opts, TEST_CONTEXT, spawnAsUserImpl);
+    const result = await spawnCallerCommand(opts, TEST_CONTEXT, spawnAsUserImpl);
 
     expect(captured).toEqual([opts]);
     expect(captured[0]).toBe(opts); // same reference -- no copy/mutation
@@ -157,7 +920,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
         subprocess: fakeSubprocess(),
         stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
       });
-      freshSpawnCallerCommand(
+      await freshSpawnCallerCommand(
         { username: null, command: 'echo hi' },
         {
           callerKind: 'embedded-agent',

@@ -6501,10 +6501,12 @@ describe('MCP Server Tools', () => {
         runProcessSpy.mockRestore();
       });
 
-      // Issue #2348 (Layer 2 PR B2): the handler now reads/populates two
-      // caller-kind-dependent fields on the CallerCommandContext it builds --
-      // `sandboxConfig` (embedded-agent caller, cached at worker activation)
-      // and `bashRules` (terminal-agent caller, resolved per-call). The
+      // Issue #2348 (Layer 2 PR B2) / #2353 (Layer 2 PR C): the handler reads/
+      // populates two caller-kind-dependent fields on the CallerCommandContext
+      // it builds -- `sandboxConfig` (embedded-agent caller: cached at worker
+      // activation; terminal-agent caller: resolved per-call, from the SAME
+      // resolver call as `bashRules`, since #2353) and `bashRules`
+      // (terminal-agent caller, resolved per-call). The
       // embedded-agent-caller half of this pin lives in
       // `mcp-server-embedded-tool-policy.test.ts` instead of here: this
       // file's `SessionManager` uses `JsonSessionRepository` (see the
@@ -6518,7 +6520,7 @@ describe('MCP Server Tools', () => {
       // FK (see its own header comment), so the designation half of this
       // split test is pinned there instead, next to the real designation.
       describe('CallerCommandContext sandboxConfig / bashRules split by caller kind', () => {
-        it('terminal-agent caller -> bashRules is populated (even if empty) and sandboxConfig stays null', async () => {
+        it('terminal-agent caller -> bashRules is populated (even if empty) and sandboxConfig is resolved from the same call', async () => {
           const alice = await userRepository.upsertByOsUid(93480, 'alice-2348', '/home/alice-2348');
           const session = await sessionManager.createSession(
             { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
@@ -6553,7 +6555,15 @@ describe('MCP Server Tools', () => {
             expect(runProcessSpy).toHaveBeenCalledTimes(1);
             const params = runProcessSpy.mock.calls[0]![0];
             expect(params.context.callerKind).toBe('terminal-agent');
-            expect(params.context.sandboxConfig).toBeNull();
+            expect(params.context.sandboxConfig).toEqual({
+              status: 'resolved',
+              config: {
+                enabled: false,
+                filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+                network: { allowedDomains: [], deniedDomains: [] },
+                bashRules: { deny: [], allow: [], ask: [] },
+              },
+            });
             expect(params.context.bashRules).toEqual({ deny: [], allow: [], ask: [] });
           } finally {
             runProcessSpy.mockRestore();

@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import { parseOptionalBoolean, parseIntWithDefault, parsePositiveIntWithDefault } from './env-parser.js';
 
 /**
@@ -360,6 +361,18 @@ export const serverConfig = {
    */
   EMBEDDED_AGENT_BUN_PATH: process.env.EMBEDDED_AGENT_BUN_PATH || process.execPath,
   /**
+   * Absolute path (or bare command name) used to invoke `bun` when running
+   * the per-command ASRT (`@anthropic-ai/sandbox-runtime`) `srt` CLI via
+   * `caller-command-execution.ts`'s gateway wrap.
+   *
+   * Same precedent as `EMBEDDED_AGENT_BUN_PATH` immediately above: defaults
+   * to `process.execPath` (exact by construction for single-user / dev),
+   * and multi-user deployments set this explicitly so the elevated target
+   * user's non-interactive, non-bash `sh` can resolve it without a PATH
+   * lookup. See `.claude/rules/os-environment-coupling.md` Discipline 3.
+   */
+  ASRT_BUN_PATH: process.env.ASRT_BUN_PATH || process.execPath,
+  /**
    * Absolute path to the embedded-agent subprocess entry (the bundled
    * `embedded-agent.js`, or an equivalent entry point), used to short-circuit
    * `resolveEmbeddedAgentEntryPath()`'s own 3-tier resolution.
@@ -491,6 +504,87 @@ export const serverConfig = {
     return raw ? raw.replace(/\/+$/, '') : undefined;
   })(),
 } as const;
+
+/**
+ * Resolution result of {@link resolveAsrtCliPath}: which CLI entry point to
+ * invoke, and whether it came from the deploy-provisioned env var or from
+ * package resolution.
+ */
+export interface AsrtCliPathResolution {
+  path: string;
+  source: 'env' | 'package';
+}
+
+/**
+ * Resolve the absolute path to ASRT's `srt` CLI entry point
+ * (`@anthropic-ai/sandbox-runtime`'s `dist/cli.js`), for
+ * `caller-command-execution.ts`'s gateway wrap.
+ *
+ * CORRECTED (the doc comment that used to live here was wrong -- see below
+ * for the measurement that disproved it; do not restore the earlier claim):
+ * tier 2 (package resolution) is a DEV-WORKSPACE-ONLY fallback, NOT reachable
+ * in a bundled production deploy. `embedded-agent-sandbox-runtime.ts` imports
+ * `SandboxRuntimeConfig` from `@anthropic-ai/sandbox-runtime` as a
+ * TYPE-ONLY import (`import type { ... }`), which Bun's bundler erases at
+ * build time -- confirmed by running a real `bun run build` and grepping
+ * `dist/server.js`: the only occurrence of the string
+ * `"anthropic-ai/sandbox-runtime"` in the whole bundle is the STRING LITERAL
+ * inside this very function's `Bun.resolveSync(...)` call below, not an
+ * actual module import. `build.ts`'s `dist/package.json` generation
+ * (`getNativeDependencies()`) only ever lists `bun-pty`; ASRT is never added
+ * to it. Confirmed further by actually running `bun install --production`
+ * inside a real `dist/` build: `node_modules/@anthropic-ai` does not exist
+ * afterward. `Bun.resolveSync('@anthropic-ai/sandbox-runtime/package.json',
+ * <dist dir>)` run from inside that same `dist/` directory THROWS
+ * (`ResolveMessage: Cannot find package '@anthropic-ai/sandbox-runtime'`).
+ *
+ * Practical consequence: in a real production bundled deploy, tier 1
+ * (`ASRT_CLI_PATH`) is NOT optional for any caller whose settings resolve
+ * `sandbox.enabled: true` -- the deploy script (`scripts/update-and-deploy-
+ * for-multiuser-ubuntu.sh`'s ASRT vendor-install step) MUST set it in the
+ * systemd unit's environment. When it is absent, this function throws
+ * (tier 2's `Bun.resolveSync` call fails exactly as above), and that throw
+ * propagates synchronously out of `spawnCallerCommand`, which is declared
+ * `async` -- so its returned promise REJECTS. This is FAIL-CLOSED by
+ * construction (an accident of `Bun.resolveSync` throwing, not a designed
+ * safety check): the wrapped command is never handed to `spawnAsUserImpl`
+ * at all, so the command simply never runs -- sandboxed or not. See
+ * `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed behavior when
+ * `ASRT_CLI_PATH` is absent" section for the two call sites' concrete
+ * user-visible failure shapes and the operator remediation (re-render the
+ * systemd unit).
+ *
+ * Two-tier resolution (unlike `resolveEmbeddedAgentEntryPath`'s three-tier
+ * shape -- `@agent-console/embedded-agent` is a private workspace package
+ * bundled into `dist/embedded-agent.js` and has its own "bundle sibling"
+ * fallback; ASRT, being a real npm dependency with a type-only import site,
+ * only ever resolves via tier 1 in production, so a third, source-tree-
+ * relative fallback tier would add no additional coverage here):
+ *
+ * 1. `ASRT_CLI_PATH` env var, when set (non-empty after trim): used VERBATIM.
+ *    The deploy script sets this to the vendor directory's fixed absolute
+ *    path (`docs/design/embedded-agent-os-sandbox.md`'s "ASRT version and
+ *    the CLI's config-passing mechanism" section) -- a dedicated,
+ *    version-pinned `node_modules` installation every elevation-target OS
+ *    user can read. Reachability at the elevation target is the deploy
+ *    script's concern, not this function's.
+ * 2. Otherwise: `Bun.resolveSync('@anthropic-ai/sandbox-runtime/package.json',
+ *    baseDir)`, then join `path.dirname(...)` with `dist/cli.js` -- the
+ *    package-manager view, correct ONLY for a dev workspace checkout (where
+ *    the real npm dependency is actually installed in `node_modules`), and
+ *    unreachable in a bundled production deploy per the measurement above.
+ *
+ * `baseDir` defaults to `import.meta.dir` but is overridable as a test seam,
+ * mirroring `resolveEmbeddedAgentEntryPath`'s own parameter.
+ */
+export function resolveAsrtCliPath(baseDir: string = import.meta.dir): AsrtCliPathResolution {
+  const envPath = process.env.ASRT_CLI_PATH?.trim();
+  if (envPath) {
+    return { path: envPath, source: 'env' };
+  }
+  const pkgJson = Bun.resolveSync('@anthropic-ai/sandbox-runtime/package.json', baseDir);
+  return { path: path.join(path.dirname(pkgJson), 'dist/cli.js'), source: 'package' };
+}
 
 /**
  * Resolve whether the auth cookie should carry the Secure attribute.

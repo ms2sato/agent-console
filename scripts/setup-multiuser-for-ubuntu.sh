@@ -361,6 +361,19 @@ UNIFIED_BUN_PATH="/usr/local/bin/bun"
 # rendered unit's value so the two cannot silently drift apart.
 UNIFIED_ENTRY_PATH="/usr/local/lib/agent-console/embedded-agent.js"
 
+# Fixed, world-traversable "vendor directory" for @anthropic-ai/sandbox-runtime
+# (ASRT)'s self-contained `node_modules` install (Issue #2353 Layer 2 PR C,
+# docs/design/embedded-agent-os-sandbox.md). Same reachability class as
+# UNIFIED_ENTRY_PATH above. This script only CONSUMES the value (via the
+# systemd template's Environment=ASRT_CLI_PATH= line, rendered below) -- the
+# vendor directory itself is provisioned by
+# scripts/update-and-deploy-for-multiuser-ubuntu.sh's own install step, not
+# by this script, since it does not exist yet on a fresh host before the
+# first deploy. This same literal is duplicated in that script (no
+# cross-script shared-constant mechanism exists in this codebase, same as
+# UNIFIED_ENTRY_PATH's own duplication note above).
+UNIFIED_ASRT_CLI_PATH="/usr/local/lib/agent-console/asrt-vendor/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"
+
 if [ ! -f "$SUDOERS_TEMPLATE" ]; then
   err "missing template: $SUDOERS_TEMPLATE"
 fi
@@ -437,6 +450,7 @@ render_systemd_unit() {
     -e "s|{{HOME}}|$service_home|g" \
     -e "s|{{BUN_PATH}}|$UNIFIED_BUN_PATH|g" \
     -e "s|{{ENTRY_PATH}}|$UNIFIED_ENTRY_PATH|g" \
+    -e "s|{{ASRT_CLI_PATH}}|$UNIFIED_ASRT_CLI_PATH|g" \
     -e "s|{{DATA_ROOT}}|$DATA_ROOT|g" \
     -e "s|{{PORT}}|$PORT|g" \
     -e "s|{{AUTH_COOKIE_SECURE}}|$AUTH_COOKIE_SECURE|g" \

@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   mergeClaudeSettingsLayers,
   parseClaudeSettingsLayer,
+  classifyRulePathForm,
+  isRelativeManagedRuleForm,
   type ParsedSettingsLayer,
   type RulePathAnchors,
 } from '../embedded-agent-sandbox-settings.js';
@@ -327,5 +329,30 @@ describe('mergeClaudeSettingsLayers (boundary values, Issue #2347 section 2)', (
     const user = { ...emptyLayer(), bashRules: { deny: [], allow: ['ls:*'], ask: ['curl:*'] } };
     const result = mergeClaudeSettingsLayers([managed, user], []);
     expect(result.bashRules).toEqual({ deny: ['rm:*'], allow: ['ls:*'], ask: ['curl:*'] });
+  });
+});
+
+describe('classifyRulePathForm / isRelativeManagedRuleForm (Issue #2353)', () => {
+  test('a //abs path is literal-abs, and NOT relative', () => {
+    expect(classifyRulePathForm('//etc/claude-code/managed-settings.json')).toBe('literal-abs');
+    expect(isRelativeManagedRuleForm('//etc/claude-code/managed-settings.json')).toBe(false);
+  });
+
+  test('a bare ~ and a ~/path are home-relative, and NOT relative (in this sense)', () => {
+    expect(classifyRulePathForm('~')).toBe('home-relative');
+    expect(classifyRulePathForm('~/secrets.json')).toBe('home-relative');
+    expect(isRelativeManagedRuleForm('~/secrets.json')).toBe(false);
+  });
+
+  test('a single-leading-slash /path is slash-relative, and IS relative', () => {
+    expect(classifyRulePathForm('/etc/passwd')).toBe('slash-relative');
+    expect(isRelativeManagedRuleForm('/etc/passwd')).toBe(true);
+  });
+
+  test('a bare path (no leading ~/slash) is cwd-relative, and IS relative, including a ./ form', () => {
+    expect(classifyRulePathForm('secrets.json')).toBe('cwd-relative');
+    expect(isRelativeManagedRuleForm('secrets.json')).toBe(true);
+    expect(classifyRulePathForm('./secrets.json')).toBe('cwd-relative');
+    expect(isRelativeManagedRuleForm('./secrets.json')).toBe(true);
   });
 });

@@ -159,6 +159,45 @@ export class InteractiveProcessManager {
   static readonly ELEVATED_PGID_RETRY_MS = 100;
 
   private processes = new Map<string, StoredProcess>();
+  /**
+   * Per-session count of `runProcess` calls that have reserved a slot (past
+   * the `MAX_PROCESSES_PER_SESSION` check) but have not yet either failed to
+   * spawn or been inserted into `this.processes` -- see `runProcess`'s own
+   * comment at the reservation site for why this exists: the `await
+   * spawnCallerCommand` call is a suspension point between the limit check
+   * and the insertion, where none existed before `spawnCallerCommand`
+   * became `async`.
+   */
+  private pendingSpawnsBySession = new Map<string, number>();
+  /**
+   * The ids (the per-call `id` reserved before `await spawnCallerCommand`)
+   * of every spawn currently in that pending window, grouped by session.
+   * Lets `deleteProcessesBySession` mark the in-flight spawns for a
+   * session it is deleting -- see `tornDownPendingIds` -- without needing
+   * to know anything about the spawn beyond its id. Keyed by id rather
+   * than by session alone so a session deleted and recreated with the
+   * same id during the window cannot be conflated with the new session.
+   */
+  private pendingSpawnIdsBySession = new Map<string, Set<string>>();
+  /**
+   * Ids marked by `deleteProcessesBySession` while their spawn was still
+   * pending (not yet in `this.processes`). Checked by `runProcess` right
+   * after its `await spawnCallerCommand` resolves: a marked id means the
+   * session was deleted during the spawn, so the newly spawned process
+   * must be stopped instead of registered. See `disposed` for the
+   * manager-wide equivalent.
+   */
+  private tornDownPendingIds = new Set<string>();
+  /**
+   * Set once by `disposeAll`. Checked the same way as `tornDownPendingIds`
+   * -- a pending spawn that resolves after the manager was disposed must
+   * be stopped rather than registered. Never reset: `disposeAll` is a
+   * terminal shutdown action in production (see its call site in
+   * `app-context.ts`), so a manager that has been disposed should not
+   * accept newly-registered processes from any call that started before
+   * or during the disposal.
+   */
+  private disposed = false;
   private outputBuffers = new Map<string, OutputBuffer>();
   private onOutput: ProcessOutputCallback;
   private onExit: ProcessExitCallback;
@@ -237,32 +276,58 @@ export class InteractiveProcessManager {
     const sessionProcessCount = this.listProcesses(sessionId).filter(
       (p) => p.status === 'running',
     ).length;
-    if (sessionProcessCount >= MAX_PROCESSES_PER_SESSION) {
+    const pendingCount = this.pendingSpawnsBySession.get(sessionId) ?? 0;
+    if (sessionProcessCount + pendingCount >= MAX_PROCESSES_PER_SESSION) {
       throw new Error(
-        `Session ${sessionId} already has ${sessionProcessCount} running processes (max ${MAX_PROCESSES_PER_SESSION})`,
+        `Session ${sessionId} already has ${sessionProcessCount + pendingCount} running processes (max ${MAX_PROCESSES_PER_SESSION})`,
       );
     }
+    // Reserve this slot BEFORE the `await spawnCallerCommand` below -- that
+    // await is a suspension point in what was previously an atomic
+    // (no-`await`) check-then-insert sequence (`spawnCallerCommand` used to
+    // be synchronous; it gained its own async ASRT-sandbox wrap). Without
+    // the reservation, two overlapping `runProcess` calls for the
+    // same session can both pass the check above before either inserts into
+    // `this.processes`, letting the session exceed MAX_PROCESSES_PER_SESSION.
+    // Released in `finally` below, on BOTH the spawn-failure and the
+    // successful-insertion paths.
+    this.pendingSpawnsBySession.set(sessionId, pendingCount + 1);
+    let reservationReleased = false;
+    // References `id`, declared just below -- safe because this closure is
+    // only ever invoked (further down, or from the `catch` right after the
+    // `await spawnCallerCommand`) after that declaration has executed.
+    const releaseReservation = (): void => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      const current = this.pendingSpawnsBySession.get(sessionId) ?? 0;
+      if (current <= 1) this.pendingSpawnsBySession.delete(sessionId);
+      else this.pendingSpawnsBySession.set(sessionId, current - 1);
+      const pendingIds = this.pendingSpawnIdsBySession.get(sessionId);
+      if (pendingIds) {
+        pendingIds.delete(id);
+        if (pendingIds.size === 0) this.pendingSpawnIdsBySession.delete(sessionId);
+      }
+      this.tornDownPendingIds.delete(id);
+    };
 
     const id = crypto.randomUUID();
+    // Tracked by id (see `pendingSpawnIdsBySession`'s own comment) for the
+    // whole pending window -- from here until either the spawn fails
+    // (released in the `catch` below) or the process is registered into
+    // `this.processes` (released right after, in the success path).
+    let pendingIds = this.pendingSpawnIdsBySession.get(sessionId);
+    if (!pendingIds) {
+      pendingIds = new Set();
+      this.pendingSpawnIdsBySession.set(sessionId, pendingIds);
+    }
+    pendingIds.add(id);
+    // Computed here (needs timeoutSeconds, available before the spawn), but
+    // the window itself and its timer are armed only once `stored` is in
+    // `this.processes` below -- see the comment at that site for why.
     const inlineMs = Math.min(
       params.inlineWindowMs ?? this.inlineWindowMs,
       timeoutSeconds * 1000 - 1,
     );
-    let inlineWindow: InlineWindow | undefined;
-    let inlineResult: Promise<InlineProcessResult | InlineProcessRemoved | null> = Promise.resolve(null);
-    if (inlineMs > 0) {
-      inlineResult = new Promise((settle) => {
-        inlineWindow = {
-          held: '',
-          heldBytes: 0,
-          timer: setTimeout(() => {
-            const open = this.processes.get(id);
-            if (open) this.releaseHeldOutput(open);
-          }, inlineMs),
-          settle,
-        };
-      });
-    }
     const info: InteractiveProcessInfo = {
       id,
       sessionId,
@@ -280,21 +345,54 @@ export class InteractiveProcessManager {
     // `AUTH_MODE !== 'multi-user'`, the helper bypasses elevation and spawns
     // `sh -c command` directly -- byte-identical to the prior raw direct
     // shell-spawn invocation this call site used before the gateway existed.
-    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = spawnCallerCommand(
-      {
-        username: requestUser ?? null,
-        command,
-        cwd,
-        // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
-        // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
-        // what the orphan-process sweep matches on. Nothing else about the
-        // child's environment changes.
-        env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
-        newProcessGroup: true,
-      },
-      context,
-      this.spawnAsUserFn,
-    );
+    let spawnResult: Awaited<ReturnType<typeof spawnCallerCommand>>;
+    try {
+      spawnResult = await spawnCallerCommand(
+        {
+          username: requestUser ?? null,
+          command,
+          cwd,
+          // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
+          // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
+          // what the orphan-process sweep matches on. Nothing else about the
+          // child's environment changes.
+          env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
+          newProcessGroup: true,
+        },
+        context,
+        this.spawnAsUserFn,
+      );
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+
+    // The session may have been deleted, or the whole manager disposed,
+    // while the `await spawnCallerCommand` above was in flight. That await
+    // is a suspension point that did not exist before `spawnCallerCommand`
+    // became async -- `deleteProcessesBySession` and `disposeAll` only
+    // ever iterate `this.processes`, so neither could see (or stop) a
+    // spawn still in progress. Stop the process now, through the exact
+    // same signalling path those two methods use for an already-tracked
+    // process, instead of registering it for a session (or a manager)
+    // that is already gone.
+    if (this.disposed || this.tornDownPendingIds.has(id)) {
+      this.tornDownPendingIds.delete(id);
+      releaseReservation();
+      const tornDownStored = this.buildStoredProcess(info, requestUser ?? null, spawnResult, Promise.resolve());
+      this.wireElevatedGroupDiscovery(tornDownStored);
+      try {
+        this.signalStored(tornDownStored, 15);
+      } catch {
+        // Process may have already exited
+      }
+      endStdinSafely(tornDownStored.stdin);
+      throw new Error(
+        `Session ${sessionId} was deleted (or the process manager was disposed) while process ${id} was starting; the process has been stopped`,
+      );
+    }
+
+    const { subprocess } = spawnResult;
 
     // Track stream completion so the exit handler can wait for all output to flush.
     const streamsDone = Promise.all([
@@ -306,33 +404,38 @@ export class InteractiveProcessManager {
       }),
     ]).then(() => {});
 
-    const stored: StoredProcess = {
-      info,
-      subprocess,
-      stdin,
-      ownsProcessGroup: ownsProcessGroup === true,
-      elevatedGroup: elevatedGroup === true,
-      username: requestUser ?? null,
-      elevatedPgidSettled: false,
-      wrapperExited: false,
-      streamsDone,
-      inlineWindow,
-      inlineResult,
-    };
+    const stored = this.buildStoredProcess(info, requestUser ?? null, spawnResult, streamsDone);
     this.processes.set(id, stored);
-    if (stored.elevatedGroup) {
-      subprocess.exited.then(
-        () => {
-          stored.wrapperExited = true;
-        },
-        () => {
-          stored.wrapperExited = true;
-        },
-      );
-      stored.elevatedPgid = this.discoverElevatedGroup(stored).finally(() => {
-        stored.elevatedPgidSettled = true;
+    // The reservation has done its job once the entry is actually in the
+    // map -- release it now so it stops counting toward the limit for
+    // concurrent calls (the real entry above already counts via
+    // `listProcesses`/`status === 'running'`).
+    releaseReservation();
+
+    // Arm the inline window (and its timer) only now that `stored` is
+    // reachable via `this.processes.get(id)`. The window used to be created
+    // before `await spawnCallerCommand(...)` above; if that awaited setup
+    // (home-directory lookup, git-dir resolution, the ASRT sandbox config
+    // write) outlasted `inlineMs`, the timer fired while the lookup still
+    // returned `undefined`, so its callback did nothing -- the window was
+    // never released at its intended boundary, and held output stayed held
+    // until the process exited or the output cap was reached instead.
+    // Starting the window at registration (here) instead of at call start
+    // gives every spawn, fast or slow, its full `inlineMs`.
+    if (inlineMs > 0) {
+      stored.inlineResult = new Promise((settle) => {
+        stored.inlineWindow = {
+          held: '',
+          heldBytes: 0,
+          timer: setTimeout(() => {
+            const open = this.processes.get(id);
+            if (open) this.releaseHeldOutput(open);
+          }, inlineMs),
+          settle,
+        };
       });
     }
+    this.wireElevatedGroupDiscovery(stored);
 
     // On expiry, signal the child but leave the entry in place: the
     // `subprocess.exited` handler below is the single route that fires
@@ -400,6 +503,58 @@ export class InteractiveProcessManager {
     );
 
     return { ...info };
+  }
+
+  /**
+   * Builds the `StoredProcess` record for a freshly resolved
+   * `spawnCallerCommand` result. Shared by `runProcess`'s normal
+   * registration path and its torn-down-during-spawn path above, so both
+   * stay byte-identical in shape.
+   */
+  private buildStoredProcess(
+    info: InteractiveProcessInfo,
+    username: string | null,
+    spawnResult: Awaited<ReturnType<typeof spawnCallerCommand>>,
+    streamsDone: Promise<void>,
+  ): StoredProcess {
+    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = spawnResult;
+    return {
+      info,
+      subprocess,
+      stdin,
+      ownsProcessGroup: ownsProcessGroup === true,
+      elevatedGroup: elevatedGroup === true,
+      username,
+      elevatedPgidSettled: false,
+      wrapperExited: false,
+      streamsDone,
+      inlineWindow: undefined,
+      inlineResult: Promise.resolve(null),
+    };
+  }
+
+  /**
+   * For an elevated spawn, kicks off the eager process-group discovery
+   * (needed by `signalStored`'s elevated branch) and tracks the wrapper's
+   * own exit so discovery stops retrying once it is gone. No-op for a
+   * non-elevated spawn. Shared by `runProcess`'s normal registration path
+   * and its torn-down-during-spawn path, so a process stopped before it
+   * was ever registered is signalled exactly the same way an
+   * already-registered one is by `deleteProcessesBySession` / `disposeAll`.
+   */
+  private wireElevatedGroupDiscovery(stored: StoredProcess): void {
+    if (!stored.elevatedGroup) return;
+    stored.subprocess.exited.then(
+      () => {
+        stored.wrapperExited = true;
+      },
+      () => {
+        stored.wrapperExited = true;
+      },
+    );
+    stored.elevatedPgid = this.discoverElevatedGroup(stored).finally(() => {
+      stored.elevatedPgidSettled = true;
+    });
   }
 
   /**
@@ -635,6 +790,16 @@ export class InteractiveProcessManager {
     return stored ? { ...stored.info } : undefined;
   }
 
+  /**
+   * @internal Exported for testing. The count of `runProcess` calls for
+   * `sessionId` currently reserved in `pendingSpawnsBySession` (past the
+   * `MAX_PROCESSES_PER_SESSION` check, not yet inserted into
+   * `this.processes` or released on failure/teardown).
+   */
+  getPendingSpawnCountForSession(sessionId: string): number {
+    return this.pendingSpawnsBySession.get(sessionId) ?? 0;
+  }
+
   listProcesses(sessionId?: string): InteractiveProcessInfo[] {
     const all = Array.from(this.processes.values(), (stored) => ({
       ...stored.info,
@@ -662,6 +827,17 @@ export class InteractiveProcessManager {
         count += 1;
       }
     }
+    // Mark any spawn still in flight for this session (reserved, but not
+    // yet in `this.processes`) so `runProcess`'s post-await check stops it
+    // instead of registering it once `spawnCallerCommand` resolves. This
+    // does not change `count`: a pending spawn was never a tracked
+    // process, so it was never counted as one.
+    const pendingIds = this.pendingSpawnIdsBySession.get(sessionId);
+    if (pendingIds) {
+      for (const pendingId of pendingIds) {
+        this.tornDownPendingIds.add(pendingId);
+      }
+    }
     if (count > 0) {
       logger.info({ sessionId, count }, 'Deleted processes for session');
     }
@@ -669,6 +845,11 @@ export class InteractiveProcessManager {
   }
 
   disposeAll(): void {
+    // Set before anything else: a pending spawn that resolves after this
+    // point must be stopped instead of registered -- see the field's own
+    // comment and `runProcess`'s post-await check.
+    this.disposed = true;
+
     for (const buffer of this.outputBuffers.values()) {
       clearTimeout(buffer.timer);
     }

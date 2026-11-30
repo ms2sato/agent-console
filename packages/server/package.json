@@ -24,6 +24,7 @@
   "dependencies": {
     "@agent-console/embedded-agent": "*",
     "@agent-console/shared": "*",
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@hono/mcp": "npm:@jsr/hono__mcp",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "bun-pty": "^0.4.2",

@@ -1,0 +1,8 @@
+{
+  "name": "agent-console-asrt-vendor",
+  "private": true,
+  "description": "Deploy-time vendor install of @anthropic-ai/sandbox-runtime (ASRT) at a fixed, self-contained absolute path. Never a workspace package -- see scripts/update-and-deploy-for-multiuser-ubuntu.sh and docs/design/embedded-agent-os-sandbox.md.",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83"
+  }
+}

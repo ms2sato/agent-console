@@ -9,7 +9,7 @@
  * (`.claude/rules/os-environment-coupling.md` Discipline 1).
  */
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import {
   resolveEmbeddedAgentSandboxConfig,
   DEFAULT_MANAGED_SETTINGS_PATH,
@@ -17,6 +17,7 @@ import {
 } from '../embedded-agent-sandbox-config.js';
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
+import { rootLogger } from '../../lib/logger.js';
 
 const HOME = '/home/other-user';
 
@@ -36,6 +37,43 @@ function fakeLookupOsUser(homeDir: string): (username: string) => Promise<OsUser
 /** Never inside a git working tree -- the project-local layer falls back to `projectPath`. */
 async function notAGitRepo(): Promise<string | null> {
   return null;
+}
+
+/**
+ * Captures `logger.warn` calls from this module's own child logger
+ * (`createLogger('embedded-agent-sandbox-config')`). Same pattern as
+ * `caller-command-execution.test.ts`'s `captureServiceLogs`: spying on
+ * `rootLogger.warn` directly does not intercept a pino child logger's own
+ * methods, so `rootLogger.child` itself is intercepted for the specific
+ * service name.
+ */
+function captureServiceLogs(service: string): { calls: unknown[][]; restore: () => void } {
+  const calls: unknown[][] = [];
+  const original = rootLogger.child.bind(rootLogger);
+  const childSpy = spyOn(rootLogger, 'child').mockImplementation(((bindings: { service?: string }) => {
+    if (bindings?.service !== service) return original(bindings);
+    return new Proxy({} as Record<string, unknown>, {
+      get: (_t, prop) => {
+        if (prop === 'info' || prop === 'warn' || prop === 'error') {
+          return (...args: unknown[]) => calls.push(args);
+        }
+        return () => {};
+      },
+    });
+  }) as unknown as typeof rootLogger.child);
+  return { calls, restore: () => childSpy.mockRestore() };
+}
+
+/**
+ * `embedded-agent-sandbox-config.ts`'s `logger` const is a child created at
+ * STATIC import time, so a `rootLogger.child` spy installed after this test
+ * file's own static import never intercepts it. A fresh, cache-busted
+ * dynamic import re-runs the module top-level AFTER the spy is installed,
+ * so its `logger` binds to the mocked child.
+ */
+let importCounter = 0;
+async function freshResolver(): Promise<typeof import('../embedded-agent-sandbox-config.js')> {
+  return import(`../embedded-agent-sandbox-config.js?v=${++importCounter}`);
 }
 
 describe('resolveEmbeddedAgentSandboxConfig', () => {
@@ -393,6 +431,90 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/repo-root/anchor-x']);
+    });
+  });
+
+  describe('managed-anchor premise: relative-form rule WARN log (Issue #2353)', () => {
+    it('fires exactly once when the managed BASE file has a relative-form Read rule', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ permissions: { deny: ['Read(/etc/passwd)'] } }),
+      });
+      const logs = captureServiceLogs('embedded-agent-sandbox-config');
+      try {
+        const { resolveEmbeddedAgentSandboxConfig: freshResolve } = await freshResolver();
+        await freshResolve({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          resolveWorkingTreeRootFn: notAGitRepo,
+          runAsUserImpl: failingRunAsUser,
+        });
+        const warns = logs.calls.filter((args) =>
+          String(args[1]).includes('relative-form Read/Edit permission rule path'),
+        );
+        expect(warns).toHaveLength(1);
+        const [context] = warns[0]! as [Record<string, unknown>, string];
+        expect(context.files).toEqual([DEFAULT_MANAGED_SETTINGS_PATH]);
+        expect(context.rules).toEqual([`${DEFAULT_MANAGED_SETTINGS_PATH}: Read(/etc/passwd)`]);
+      } finally {
+        logs.restore();
+      }
+    });
+
+    it('does NOT fire when the managed file uses only //abs or ~/path forms', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({
+          permissions: { deny: ['Read(//etc/passwd)', 'Edit(~/secrets.json)'] },
+        }),
+      });
+      const logs = captureServiceLogs('embedded-agent-sandbox-config');
+      try {
+        const { resolveEmbeddedAgentSandboxConfig: freshResolve } = await freshResolver();
+        await freshResolve({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          resolveWorkingTreeRootFn: notAGitRepo,
+          runAsUserImpl: failingRunAsUser,
+        });
+        const warns = logs.calls.filter((args) =>
+          String(args[1]).includes('relative-form Read/Edit permission rule path'),
+        );
+        expect(warns).toHaveLength(0);
+      } finally {
+        logs.restore();
+      }
+    });
+
+    it('fires exactly once when BOTH the base file and a drop-in each have a relative rule', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ permissions: { deny: ['Read(/etc/passwd)'] } }),
+        [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`]: JSON.stringify({
+          permissions: { allow: ['Edit(relative/path.json)'] },
+        }),
+      });
+      const logs = captureServiceLogs('embedded-agent-sandbox-config');
+      try {
+        const { resolveEmbeddedAgentSandboxConfig: freshResolve } = await freshResolver();
+        await freshResolve({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          resolveWorkingTreeRootFn: notAGitRepo,
+          runAsUserImpl: failingRunAsUser,
+        });
+        const warns = logs.calls.filter((args) =>
+          String(args[1]).includes('relative-form Read/Edit permission rule path'),
+        );
+        expect(warns).toHaveLength(1);
+        const [context] = warns[0]! as [Record<string, unknown>, string];
+        expect(new Set(context.files as string[])).toEqual(
+          new Set([DEFAULT_MANAGED_SETTINGS_PATH, `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`]),
+        );
+        expect((context.rules as string[]).length).toBe(2);
+      } finally {
+        logs.restore();
+      }
     });
   });
 });

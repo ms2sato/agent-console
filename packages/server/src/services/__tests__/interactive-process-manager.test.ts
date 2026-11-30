@@ -170,6 +170,45 @@ describe('InteractiveProcessManager', () => {
       expect(process.sessionId).toBe('session-2');
     });
 
+    it('rejects the second of two OVERLAPPING runProcess calls that would together exceed the per-session limit (Issue #2353 CodeRabbit review: TOCTOU)', async () => {
+      // One slot below the limit, filled sequentially (each fully inserted
+      // before the next starts).
+      for (let i = 0; i < MAX_PROCESSES_PER_SESSION - 1; i++) {
+        await manager.runProcess({ ...NO_INLINE,
+          sessionId: 'session-1',
+          workerId: 'worker-1',
+          command: 'sleep 60',
+        });
+      }
+
+      // Two more calls fired WITHOUT awaiting between them: `runProcess` is
+      // an `async function`, so each call's synchronous prefix (the limit
+      // check) runs to completion before either call's first `await`
+      // (`spawnCallerCommand`) actually suspends it -- calling both inside
+      // the same `Promise.allSettled([...])` array literal reproduces
+      // exactly the overlap this reservation exists to close, regardless
+      // of how fast spawnCallerCommand itself resolves. Without the
+      // reservation, BOTH calls read the same pre-insertion
+      // `sessionProcessCount` and both pass the check, letting the session
+      // exceed MAX_PROCESSES_PER_SESSION.
+      const results = await Promise.allSettled([
+        manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'worker-1', command: 'sleep 60' }),
+        manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'worker-1', command: 'sleep 60' }),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(String(rejected[0]!.reason)).toContain(`max ${MAX_PROCESSES_PER_SESSION}`);
+
+      // The session never exceeds the limit -- not just "one call was
+      // rejected", but the actual running count stays exactly at the cap.
+      expect(manager.listProcesses('session-1').filter((p) => p.status === 'running')).toHaveLength(
+        MAX_PROCESSES_PER_SESSION,
+      );
+    });
+
     it('should run process in specified cwd when provided', async () => {
       // Use the real current directory as cwd to avoid memfs/symlink issues in CI
       const cwd = process.cwd();
@@ -668,6 +707,302 @@ describe('InteractiveProcessManager', () => {
 
         fake.simulateExit(143);
       });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #2353: `spawnCallerCommand` became `async`, and its two in-package
+  // call sites (here and in `conditional-wakeup-manager.ts`) gained an
+  // `await`. `spawnCallerCommand` is declared `async`, so calling it ALWAYS
+  // returns a pending `Promise` -- regardless of whether the injected
+  // `spawnAsUserFn` resolves synchronously or genuinely asynchronously. If a
+  // future edit dropped `runProcess`'s `await`, `{ subprocess, stdin, ... }`
+  // would be destructured from that `Promise` object instead of its resolved
+  // value -- all `undefined` -- and crash a few lines later on
+  // `subprocess.stdout`. Confirmed manually (not merely asserted): removing
+  // the `await` in `interactive-process-manager.ts` and re-running this
+  // file's full suite fails 77 of 84 tests with exactly that
+  // `TypeError: undefined is not an object (evaluating 'subprocess.stdout')`,
+  // restored afterward with no net diff. The case below adds a SPECIFIC,
+  // intentionally-async fake on top of that broad, incidental coverage: it
+  // forces `spawnAsUserFn` to resolve after a real `setTimeout` tick (a
+  // deliberate violation of `SpawnAsUserFn`'s declared synchronous return
+  // type, via the cast below, solely to prove the timing claim) and asserts
+  // the resolution is observed to happen BEFORE `runProcess`'s own `await`
+  // returns, not merely that the final value is correct.
+  describe('runProcess (Issue #2353: awaits an async spawnCallerCommand)', () => {
+    it('awaits a spawnAsUserFn that resolves after a real asynchronous delay', async () => {
+      const order: string[] = [];
+      const captured: SpawnAsUserOpts[] = [];
+
+      const slowSpawnAsUserFn = ((opts: SpawnAsUserOpts) => {
+        captured.push(opts);
+        order.push('spawn-invoked');
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            order.push('spawn-resolved');
+            resolve(
+              toSpawnAsUserResult({
+                subprocess: {
+                  exited: new Promise(() => {}), // never resolves; runProcess does not await it
+                  stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+                  stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  kill: () => {},
+                },
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            );
+          }, 0);
+        });
+        // `SpawnAsUserFn`'s declared type is `(opts) => SpawnAsUserResult`
+        // (synchronous). This fake deliberately returns a `Promise` instead,
+        // to prove `spawnCallerCommand`'s `return spawnAsUserImpl(opts);`
+        // line correctly flattens and awaits whatever it is given -- real
+        // production `spawnAsUser` never does this, so the cast below is a
+        // test-only violation, not a production shape.
+      }) as unknown as SpawnAsUserFn;
+
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        slowSpawnAsUserFn,
+      );
+
+      order.push('before-runProcess-await');
+      const info = await elevatedManager.runProcess({ ...NO_INLINE,
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'echo hi',
+      });
+      order.push('after-runProcess-await');
+
+      expect(captured).toHaveLength(1);
+      expect(info.status).toBe('running');
+      expect(elevatedManager.getProcess(info.id)).toBeDefined();
+      // The fake's resolution happened strictly before `runProcess`'s own
+      // `await spawnCallerCommand(...)` returned -- proving the caller
+      // actually waited on the async result rather than reading a pending
+      // Promise's (undefined) properties.
+      expect(order).toEqual([
+        'before-runProcess-await',
+        'spawn-invoked',
+        'spawn-resolved',
+        'after-runProcess-await',
+      ]);
+
+      elevatedManager.disposeAll();
+    });
+  });
+
+  // CodeRabbit review on Issue #2353 (PR #2354): the inline window and its
+  // timer used to be created BEFORE `await spawnCallerCommand(...)`, timed
+  // from call start rather than from registration. If that awaited setup
+  // (the ASRT Overlay 2/3 work this PR added -- home-directory lookup,
+  // git-dir resolution, the sandbox config-file write; here simulated by a
+  // slow `spawnAsUserFn`) outlasted `inlineWindowMs`, the timer fired while
+  // `this.processes.get(id)` still returned `undefined` (the entry had not
+  // been inserted yet), so its callback was a no-op and the window was never
+  // released at its intended boundary -- held output stayed held until the
+  // process exited or the output cap was reached, rather than at the window
+  // boundary.
+  describe('runProcess (CodeRabbit review on #2353: inline window armed after registration)', () => {
+    it('arms the inline window only once the process is registered, so a slow spawn setup still gets its own full window', async () => {
+      const order: string[] = [];
+      let stdoutController: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const encoder = new TextEncoder();
+      const SPAWN_SETUP_DELAY_MS = 150;
+      const INLINE_WINDOW_MS = 20;
+
+      // Longer than INLINE_WINDOW_MS: by the time `runProcess`'s `await`
+      // resolves and the process is inserted into `this.processes`, a
+      // pre-fix timer created at call start would already have fired (and
+      // no-op'd, since the entry did not exist yet).
+      const slowSpawnAsUserFn = (() => {
+        order.push('spawn-invoked');
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            order.push('spawn-resolved');
+            resolve(
+              toSpawnAsUserResult({
+                subprocess: {
+                  exited: new Promise(() => {}), // never resolves in this test
+                  stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+                  stdout: new ReadableStream<Uint8Array>({
+                    start: (controller) => {
+                      stdoutController = controller;
+                    },
+                  }),
+                  stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  kill: () => {},
+                },
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            );
+          }, SPAWN_SETUP_DELAY_MS);
+        });
+      }) as unknown as SpawnAsUserFn;
+
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        slowSpawnAsUserFn,
+      );
+
+      order.push('before-runProcess-await');
+      const info = await elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'echo hi',
+        inlineWindowMs: INLINE_WINDOW_MS,
+        context: TEST_CONTEXT,
+      });
+      order.push('after-runProcess-await');
+
+      expect(order).toEqual([
+        'before-runProcess-await',
+        'spawn-invoked',
+        'spawn-resolved',
+        'after-runProcess-await',
+      ]);
+      // The entry must already be findable -- this is what the timer's own
+      // `this.processes.get(id)` lookup needs in order to not no-op.
+      expect(elevatedManager.getProcess(info.id)).toBeDefined();
+
+      // Output arrives only now, strictly after registration -- a pre-fix
+      // timer (armed at call start, already fired by this point since
+      // SPAWN_SETUP_DELAY_MS > INLINE_WINDOW_MS) would leave this held
+      // forever, never reaching `onOutput` and never settling `awaitInline`.
+      stdoutController?.enqueue(encoder.encode('held output\n'));
+
+      // Comfortably past INLINE_WINDOW_MS from registration, but still well
+      // before this test's own timeout.
+      await sleep(SPAWN_SETUP_DELAY_MS);
+
+      expect(await elevatedManager.awaitInline(info.id)).toBeNull();
+      expect(onOutput).toHaveBeenCalled();
+      expect(onOutput.mock.calls.map((c) => c[1]).join('')).toContain('held output');
+
+      elevatedManager.disposeAll();
+    });
+  });
+
+  // CodeRabbit review on Issue #2353 (PR #2354): a session deletion or
+  // manager disposal that lands WHILE `await spawnCallerCommand` is still
+  // pending used to go unnoticed -- `deleteProcessesBySession` and
+  // `disposeAll` only ever iterate `this.processes`, and the newly spawned
+  // process is not inserted there until after the await resolves. Without
+  // the fix, the process below would be registered for a session that no
+  // longer exists (or into a disposed manager) and left running until its
+  // own `timeoutSeconds` timer, rather than being stopped immediately.
+  describe('runProcess (CodeRabbit review on #2353: session deleted / manager disposed during pending spawn)', () => {
+    function makeControllableSpawn(): {
+      fn: SpawnAsUserFn;
+      killSignals: number[];
+      endCalls: { count: number };
+    } {
+      const killSignals: number[] = [];
+      const endCalls = { count: 0 };
+      const stdin: FakeFileSink = {
+        write: () => 0,
+        end: () => {
+          endCalls.count++;
+          return 0;
+        },
+        flush: () => Promise.resolve(0),
+      };
+      const subprocess: FakeSubprocess = {
+        exited: new Promise(() => {}), // never resolves in these tests
+        stdin,
+        stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+        stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+        kill: (signal?: number) => {
+          killSignals.push(signal ?? 15);
+        },
+      };
+      const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin });
+      return { fn, killSignals, endCalls };
+    }
+
+    it('stops the process, closes its stdin, releases the reservation, and rejects runProcess when the session is deleted while the spawn is still pending', async () => {
+      const fake = makeControllableSpawn();
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        fake.fn,
+      );
+
+      const runPromise = elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'sleep 60',
+        inlineWindowMs: 0,
+        context: TEST_CONTEXT,
+      });
+
+      // The reservation step in `runProcess` runs synchronously before its
+      // first `await`, so by this point the slot is already reserved and
+      // the spawn is still pending -- its own promise microtask has not
+      // settled yet, even though `fake.fn` itself resolves synchronously.
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(1);
+
+      // Nothing is registered yet, so there is nothing for
+      // `deleteProcessesBySession` to find in `this.processes` -- this is
+      // exactly the gap the fix closes.
+      const deletedCount = elevatedManager.deleteProcessesBySession('session-1');
+      expect(deletedCount).toBe(0);
+
+      await expect(runPromise).rejects.toThrow(/session-1/);
+
+      // The process was stopped through the same signalling path
+      // `deleteProcessesBySession` uses for an already-tracked process.
+      expect(fake.killSignals).toContain(15);
+      // Its stdin was closed at teardown.
+      expect(fake.endCalls.count).toBeGreaterThan(0);
+      // The reservation no longer counts toward the per-session limit.
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(0);
+      // And it was never registered as a tracked process.
+      expect(elevatedManager.listProcesses('session-1')).toEqual([]);
+
+      elevatedManager.disposeAll();
+    });
+
+    it('stops the process, closes its stdin, and rejects runProcess when the manager is disposed while the spawn is still pending', async () => {
+      const fake = makeControllableSpawn();
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        fake.fn,
+      );
+
+      const runPromise = elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'sleep 60',
+        inlineWindowMs: 0,
+        context: TEST_CONTEXT,
+      });
+
+      expect(elevatedManager.getPendingSpawnCountForSession('session-1')).toBe(1);
+
+      // Dispose the whole manager (e.g. server shutdown) while the spawn
+      // is still pending -- `disposeAll`'s loop over `this.processes` sees
+      // nothing either.
+      elevatedManager.disposeAll();
+
+      await expect(runPromise).rejects.toThrow(/session-1/);
+
+      expect(fake.killSignals).toContain(15);
+      expect(fake.endCalls.count).toBeGreaterThan(0);
+      expect(elevatedManager.listProcesses('session-1')).toEqual([]);
     });
   });
 
