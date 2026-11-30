@@ -1876,6 +1876,77 @@ describe('SessionManager', () => {
       expect('memoryDir' in initCommand.context).toBe(false);
     });
 
+    it('forwards the resolveSandboxConfigFn option through to EmbeddedAgentWorkerService (test seam, Layer 2 PR D2, #2359)', async () => {
+      // Mutation measured: dropping `resolveSandboxConfigFn: options.resolveSandboxConfigFn`
+      // from the EmbeddedAgentWorkerService construction in
+      // session-manager.ts fails this test -- the override never reaches
+      // the service, its default resolver runs instead, and the captured
+      // init frame's `sandboxConfig` would not equal the overridden value.
+      const SDK_STUB_DEF = {
+        id: 'stub-def-sandbox',
+        name: 'Stub Claude SDK',
+        engine: 'claude-sdk' as const,
+        isBuiltIn: false,
+        provider: { model: 'claude-sonnet-5' },
+        createdBy: 'test-user-id',
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-01T00:00:00.000Z',
+      };
+      const resolvedConfig = {
+        enabled: true,
+        filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+      const stdinWrites: string[] = [];
+      const stdin: FakeFileSink = {
+        write: (chunk: string | Uint8Array) => {
+          stdinWrites.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk));
+          return 0;
+        },
+        end: () => 0,
+        flush: () => 0,
+      };
+      const stdout = new ReadableStream<Uint8Array>({ start() {} });
+      const stderr = new ReadableStream<Uint8Array>({ start() {} });
+      const exited = new Promise<number>(() => {
+        // Never resolves -- this test never deactivates the worker.
+      });
+      const subprocess: FakeSubprocess = { pid: 4245, exited, stdin, stdout, stderr, kill: () => {} };
+      const fakeSpawnAsUserFn = mock(() => toSpawnAsUserResult({ subprocess, stdin }));
+
+      const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
+      const manager = await module.SessionManager.create({ sessionRepository: await createTestSessionRepository(),
+        userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+        pathExists: mockPathExists,
+        jobQueue: testJobQueue,
+        agentManager,
+        mcpTokenRegistry: new McpTokenRegistry(),
+        embeddedAgentManager: { getEmbeddedAgent: (id: string) => (id === 'stub-def-sandbox' ? SDK_STUB_DEF : undefined) },
+        repositoryLookup: defaultRepositoryLookup,
+        repositoryEnvLookup: defaultRepositoryEnvLookup,
+        spawnAsUserFn: fakeSpawnAsUserFn,
+        resolveSandboxConfigFn: async () => resolvedConfig,
+      });
+
+      const session = await manager.createSession(
+        { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const worker = await manager.createWorker(session.id, {
+        type: 'embedded-agent',
+        embeddedAgentId: 'stub-def-sandbox',
+      });
+      expect(worker).not.toBeNull();
+
+      await manager.activateEmbeddedAgentWorker(session.id, worker!.id);
+
+      expect(stdinWrites.length).toBeGreaterThanOrEqual(1);
+      const initCommand = JSON.parse(stdinWrites[0]) as { type: string; sandboxConfig: unknown };
+      expect(initCommand.type).toBe('init');
+      expect(initCommand.sandboxConfig).toEqual(resolvedConfig);
+    });
+
     it('auto-activates a revived embedded-agent worker with an undelivered initial-prompt obligation on resumeSession (Issue #1264)', async () => {
       // Proves SessionManager's real wiring (activateEmbeddedAgentWorker dep
       // passed to SessionPauseResumeService, session-manager.ts) actually
