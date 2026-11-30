@@ -58,11 +58,29 @@ describe('check-asrt-docker-socket-and-git-protection smoke: decideUserNamespace
  * binary (this host has one -- see the module header's measurement).
  */
 describe('check-asrt-docker-socket-and-git-protection smoke: probeUserNamespaceCapability (injected spawnSync)', () => {
-  it("spawnSync throwing ENOENT-shaped error -> 'absent', never throws", () => {
+  it("spawnSync throwing a real ENOENT (code: 'ENOENT', measured against Bun's own shape) -> 'absent', never throws", () => {
+    // `code: 'ENOENT'` is what Bun actually sets on this error (measured on
+    // this host: `Bun.spawnSync(['this-does-not-exist-xyz'])` throws an
+    // Error with `.code === 'ENOENT'`) -- the injected error must carry it,
+    // or this test does not exercise the real discriminator the fix reads.
+    const enoentError = Object.assign(new Error('Executable not found in $PATH: "bwrap"'), { code: 'ENOENT' });
     const throwingSpawnSync = (() => {
-      throw new Error('Executable not found in $PATH: "bwrap"');
+      throw enoentError;
     }) as unknown as typeof Bun.spawnSync;
     expect(probeUserNamespaceCapability(throwingSpawnSync)).toBe('absent');
+  });
+
+  it("spawnSync throwing a non-ENOENT error (e.g. EACCES on a noexec mount) -> rethrows, never 'absent' (CodeRabbit finding, PR #2363)", () => {
+    // Before this fix, ANY exception from spawnSync -- not just a genuinely
+    // missing binary -- was folded into 'absent' and reported as a SKIP.
+    // That hid a real environment failure (e.g. bwrap present but refused
+    // execution by a noexec mount) behind "bwrap is not installed", when it
+    // should surface as the harder "could not run at all" failure instead.
+    const eaccesError = Object.assign(new Error('EACCES: permission denied, spawn bwrap'), { code: 'EACCES' });
+    const throwingSpawnSync = (() => {
+      throw eaccesError;
+    }) as unknown as typeof Bun.spawnSync;
+    expect(() => probeUserNamespaceCapability(throwingSpawnSync)).toThrow(eaccesError);
   });
 
   it("spawnSync returning a non-zero exit -> 'denied'", () => {
@@ -88,9 +106,7 @@ describe('check-asrt-docker-socket-and-git-protection smoke: probeUserNamespaceC
  * lacks it (it does not -- `which bwrap` resolves on this host, per the
  * production file's own module-header measurement). Mirrors
  * `probe-sdk-sandbox-settings-interaction.ts`'s own `buildPathWithoutBwrap`
- * (not exported there, and this test's farm additionally needs to keep
- * `bun` itself resolvable for the outer spawn below, which that producer's
- * narrower single-binary probe does not need).
+ * (not exported there).
  *
  * A naive single-directory PATH filter (removing just the directory
  * `Bun.which('bwrap')` resolved into) is NOT enough on this host: `/bin` is
@@ -158,9 +174,12 @@ describe('check-asrt-docker-socket-and-git-protection smoke: bwrap-absent branch
         // Sanity-check the farm itself before trusting the real invocation
         // below: it must genuinely fail to resolve `bwrap`, or this test
         // would silently exercise the OTHER (namespace-denied) branch
-        // instead of the one it claims to cover.
+        // instead of the one it claims to cover. No equivalent check for
+        // `bun` is needed (CodeRabbit finding, PR #2363): the spawn below
+        // launches via `process.execPath` (an absolute path), never by
+        // bare name, so `bun` being resolvable through this farm's PATH is
+        // not a precondition this test depends on.
         expect(Bun.which('bwrap', { PATH: farm })).toBeNull();
-        expect(Bun.which('bun', { PATH: farm })).not.toBeNull();
 
         const result = Bun.spawnSync([process.execPath, SMOKE_PATH], {
           cwd: REPO_ROOT,

@@ -245,9 +245,13 @@ export function decideUserNamespacePrecheck(outcome: UserNamespaceProbeOutcome):
 /**
  * Runs the real `bwrap --ro-bind / / --unshare-user true` probe --
  * `os-environment-coupling.md` Discipline 4's own minimal post-setup
- * verification command. Returns `'absent'` (never throws) if `bwrap` is not
- * resolvable on PATH at all; returns `'denied'` if `bwrap` runs but the
- * kernel/container refuses the namespace; returns `'ok'` otherwise.
+ * verification command. Returns `'absent'` if `bwrap` is genuinely not
+ * resolvable on PATH (Bun's `ENOENT`); returns `'denied'` if `bwrap` runs
+ * but the kernel/container refuses the namespace; returns `'ok'` otherwise.
+ * RETHROWS any other spawn failure (e.g. `EACCES` on a noexec mount) rather
+ * than folding it into `'absent'` -- that is a harder, different failure
+ * than "binary absent", and the caller's existing exit-2 handling should
+ * report it, not a SKIP.
  *
  * `spawnSync` is an injectable seam (default `Bun.spawnSync`) purely so the
  * 'absent' branch is unit-testable without a real missing `bwrap` binary --
@@ -261,6 +265,17 @@ export function probeUserNamespaceCapability(
   try {
     result = spawnSync(['bwrap', '--ro-bind', '/', '/', '--unshare-user', 'true']);
   } catch (err) {
+    // Only a genuinely-missing executable (Bun sets `code: 'ENOENT'`) is
+    // 'absent'. Any other spawn failure (e.g. EACCES on a noexec mount) is
+    // a harder failure -- rethrow it so the caller's existing "could not
+    // run at all" handling (exit 2) reports it, same as before this
+    // precheck existed. Mapping every exception to 'absent' would hide a
+    // genuine environment failure behind a SKIP (CodeRabbit finding, PR
+    // #2363).
+    const code = err instanceof Error && 'code' in err ? (err as NodeJS.ErrnoException).code : undefined;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
     console.log(
       `  (bwrap is not resolvable on PATH -- cannot probe unprivileged user-namespace capability: ${
         err instanceof Error ? err.message : String(err)
