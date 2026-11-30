@@ -316,4 +316,83 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       expect(result.filesystem.denyWrite).toEqual([]);
     });
   });
+
+  // The thing most likely to regress here is THIS function's construction
+  // of each layer's `slashAnchorDir` (5 call sites), not the pure parser in
+  // `packages/shared` (covered exhaustively by its own unit tests) -- so
+  // every one of the 5 is exercised with the SAME rule text `Read(/anchor-x)`
+  // and a DIFFERENT expected resolved directory. The real-fs / real-elevated
+  // version of this is `scripts/smoke/check-embedded-agent-sandbox-config-resolution.ts`.
+  describe('rule-path anchor resolution: slashAnchorDir per layer', () => {
+    it('managed base file: anchors to its own containing directory (/etc/claude-code)', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+      });
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        resolveWorkingTreeRootFn: notAGitRepo,
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
+    });
+
+    it('managed drop-in: anchors to the parent of managed-settings.d, the SAME directory as the base file', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({}),
+        [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`]: JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+      });
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        resolveWorkingTreeRootFn: notAGitRepo,
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
+    });
+
+    it('user layer: anchors to the directory the user settings.json file itself sits in ($HOME/.claude), NOT $HOME', async () => {
+      setupMemfs({
+        [`${HOME}/.claude/settings.json`]: JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+      });
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        resolveWorkingTreeRootFn: notAGitRepo,
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(result.filesystem.denyRead).toEqual([`${HOME}/.claude/anchor-x`]);
+    });
+
+    it('project-shared layer: anchors to projectPath (the PARENT of .claude/), NOT .claude/ itself', async () => {
+      setupMemfs({
+        '/project/.claude/settings.json': JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+      });
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        resolveWorkingTreeRootFn: notAGitRepo,
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(result.filesystem.denyRead).toEqual(['/project/anchor-x']);
+    });
+
+    it('project-local layer: anchors to the git repository ROOT, not projectPath, when they differ', async () => {
+      setupMemfs({
+        '/repo-root/.claude/settings.local.json': JSON.stringify({ permissions: { deny: ['Read(/anchor-x)'] } }),
+      });
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/repo-root/sub/dir',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        resolveWorkingTreeRootFn: async () => '/repo-root',
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(result.filesystem.denyRead).toEqual(['/repo-root/anchor-x']);
+    });
+  });
 });
