@@ -671,11 +671,24 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
   const plainBaselineConfigV = classifyWriteMarker(plainBaseline.toolResults[1] ?? '');
   console.log(`  plain clone BASELINE (allowWrite only, no denyWrite): hooks=${plainBaselineHooksV} config=${plainBaselineConfigV}`);
 
+  // The overlay case keeps the SAME allowWrite entries as the baseline and
+  // ADDS denyWrite for the identical paths (CodeRabbit finding, PR #2358):
+  // without the matching allowWrite, a DENIED result here would be
+  // explained just as well by the baseline's own absence of a grant, never
+  // isolating denyWrite's own effect. With it, a DENIED result can only
+  // mean deny won over an explicit allow for the same path.
   const plain = await runCase(baseUrl, {
-    label: "plain-clone-shaped OVERLAY: denyWrite=[cwd/.git/hooks, cwd/.git/config] (absolute paths, buildAsrtSandboxConfig's own convention)",
+    label:
+      "plain-clone-shaped OVERLAY: SAME allowWrite as the baseline, PLUS denyWrite=[cwd/.git/hooks, cwd/.git/config] (absolute paths, buildAsrtSandboxConfig's own convention)",
     calls: [writeProbe(path.join(plainCwd, '.git', 'hooks', 'pre-commit')), writeProbe(path.join(plainCwd, '.git', 'config')), writeProbe(path.join(plainCwd, '.git', 'untouched'))],
     cwd: plainCwd,
-    sandboxOptions: { enabled: true, filesystem: { denyWrite: [path.join(plainCwd, '.git', 'hooks'), path.join(plainCwd, '.git', 'config')] } },
+    sandboxOptions: {
+      enabled: true,
+      filesystem: {
+        allowWrite: [path.join(plainCwd, '.git', 'hooks'), path.join(plainCwd, '.git', 'config')],
+        denyWrite: [path.join(plainCwd, '.git', 'hooks'), path.join(plainCwd, '.git', 'config')],
+      },
+    },
   });
 
   // --- Linked worktree shape ---
@@ -727,8 +740,15 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
     `  linked worktree BASELINE (allowWrite only, no denyWrite): commonDir/hooks=${linkedBaselineHooksV} commonDir/config=${linkedBaselineConfigV} redirect=${linkedBaselineRedirectV}`,
   );
 
+  // Same correction as the plain-clone overlay above: keep the baseline's
+  // allowWrite entries and ADD denyWrite for the identical paths, so a
+  // DENIED result cannot be explained by the default write-outside-cwd
+  // scope alone (CodeRabbit finding, PR #2358) -- without the matching
+  // allowWrite, this case would be no different from simply never granting
+  // access at all.
   const linked = await runCase(baseUrl, {
-    label: 'linked-worktree-shaped OVERLAY: cwd/.git is a gitdir-redirect FILE; denyWrite covers the redirect file AND the real commonDir/hooks+config',
+    label:
+      'linked-worktree-shaped OVERLAY: SAME allowWrite as the baseline, PLUS denyWrite covering the redirect file AND the real commonDir/hooks+config',
     calls: [
       writeProbe(path.join(linkedCommonDir, 'hooks', 'pre-commit')),
       writeProbe(path.join(linkedCommonDir, 'config')),
@@ -737,7 +757,10 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
     cwd: linkedCwd,
     sandboxOptions: {
       enabled: true,
-      filesystem: { denyWrite: [path.join(linkedCommonDir, 'hooks'), path.join(linkedCommonDir, 'config'), path.join(linkedCwd, '.git')] },
+      filesystem: {
+        allowWrite: [path.join(linkedCommonDir, 'hooks'), path.join(linkedCommonDir, 'config'), path.join(linkedCwd, '.git')],
+        denyWrite: [path.join(linkedCommonDir, 'hooks'), path.join(linkedCommonDir, 'config'), path.join(linkedCwd, '.git')],
+      },
     },
   });
 
@@ -783,7 +806,12 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
   // even though the overlay run still reads DENIED (redundant, not wrong).
   const describePath = (name: string, baselineV: AccessVerdict, overlayV: AccessVerdict): string => {
     if (baselineV === 'ALLOWED' && overlayV === 'DENIED') return `${name}: ISOLATED (baseline writable, overlay denies it)`;
-    if (baselineV === 'DENIED') return `${name}: CONFOUNDED (already denied before the overlay was ever applied)`;
+    // Both DENIED, not merely the baseline (CodeRabbit finding, PR #2358):
+    // a DENIED baseline with an ALLOWED overlay is not "redundant with
+    // something that already denied it" -- the overlay actually OPENED a
+    // path the baseline closed, the opposite of the overlay's intent, and
+    // must read MISMATCH rather than the misleading CONFOUNDED label.
+    if (baselineV === 'DENIED' && overlayV === 'DENIED') return `${name}: CONFOUNDED (already denied before the overlay was ever applied)`;
     return `${name}: MISMATCH (baseline=${baselineV} overlay=${overlayV}, neither expected pattern)`;
   };
 
