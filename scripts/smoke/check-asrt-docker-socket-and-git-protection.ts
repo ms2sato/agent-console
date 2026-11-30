@@ -67,22 +67,50 @@ import './_env.js';
  * that capability (`bwrap --ro-bind / / --unshare-user true`, the exact
  * command `os-environment-coupling.md`'s Discipline 4 names as the
  * minimal post-setup verification) BEFORE any assertion below runs, and
- * prints the fixed line `SKIP: container cannot create user namespaces
- * (Task 0 Q1)` and exits 0 when the probe fails -- never 1 (would read as
- * "this PR's enforcement is broken") and never 2 (would read as "this
- * smoke could not run at all", which is a different, harder failure: see
- * `decideUserNamespacePrecheck`'s own doc comment for the boundary against
- * `bwrap` being entirely unresolvable on PATH, which IS a hard
- * precondition failure and still exits 2). The container run
- * (`verify-multiuser-docker.sh --smokes`) is EXPECTED to print this SKIP
- * line and exit 0 -- that is not the smoke being broken, it is Task 0 Q1's
- * finding reproducing in the tier-2 harness exactly as measured.
+ * exits 0 with an explicit SKIP line when the probe does not clear --
+ * never 1 (would read as "this PR's enforcement is broken") and never 2
+ * (would read as "this smoke could not run at all", a different, harder
+ * failure -- see below for what that still covers).
+ *
+ * TWO DISTINCT SKIP CAUSES (Issue #2362), given different fixed text so a
+ * reader grepping container logs can tell which one fired:
+ *
+ *   - `bwrap` resolves on PATH but the probe's own `--unshare-user` run
+ *     fails (the kernel/container refused the namespace) -->
+ *     `USER_NAMESPACE_SKIP_MESSAGE`, `SKIP: container cannot create user
+ *     namespaces (Task 0 Q1)`. This is Task 0 Q1's own finding.
+ *   - `bwrap` is not installed at all (the verification image's package
+ *     list has no `bubblewrap`, Issue #2362) -->
+ *     `USER_NAMESPACE_SKIP_MESSAGE_BWRAP_ABSENT`, `SKIP: bwrap is not
+ *     installed in this environment -- cannot probe user-namespace
+ *     capability (Task 0 Q1)`. Before Issue #2362's fix, this case was
+ *     mis-handled as a harness failure (exit 2, `bail(...)`) instead of a
+ *     SKIP, because installing `bubblewrap` in the verification image would
+ *     not unlock any real assertion coverage -- Task 0 Q1's finding (and
+ *     this harness's own independent re-measurement, recorded in
+ *     `docs/design/embedded-agent-os-sandbox.md`) is that THIS SPECIFIC
+ *     unprivileged container refuses the namespace regardless of whether
+ *     `bwrap` is present, so installing it would only change which of the
+ *     two SKIP messages above fires, at the cost of an apt package, image
+ *     size and build time. Issue #2362 therefore took option (a) only:
+ *     treat "binary absent" as its own SKIP cause in this precheck, same
+ *     exit-0 contract as the "denied" cause.
+ *
+ * Both causes exit 0. The container run (`verify-multiuser-docker.sh
+ * --smokes`) is EXPECTED to print the bwrap-absent SKIP line specifically
+ * (the verification image has no `bubblewrap` package) and exit 0 -- that
+ * is not the smoke being broken, it is the image's own package list
+ * reproducing exactly as measured.
  *
  * `decideUserNamespacePrecheck` is a small, pure, exported function
- * covering both branches of this decision without needing a real
- * failing/succeeding namespace creation in its own unit test --
+ * covering all three outcomes of this decision ('ok' | 'denied' | 'absent')
+ * without needing a real failing/succeeding/absent namespace probe in its
+ * own unit test --
  * `scripts/smoke/__tests__/check-asrt-docker-socket-and-git-protection.test.ts`
- * exercises both `true` and `false` inputs directly.
+ * exercises all three directly, plus a real-subprocess test for the
+ * 'absent' cause specifically (PATH engineered to make `bwrap`
+ * unresolvable, via a farm directory, never by assuming this host actually
+ * lacks it).
  *
  * Usage:
  *   bun scripts/smoke/check-asrt-docker-socket-and-git-protection.ts [<target-user>] [--i-understand-this-writes-to-targetuser-global-gitconfig]
@@ -108,9 +136,10 @@ import './_env.js';
  * not the cleanup of a write that already happened.
  *
  * Exit codes: 0 all assertions passed (or the container precheck above
- * triggered a SKIP); 1 an assertion failed; 2 bad usage (including missing
- * cross-user consent above), or the smoke could not run at all (e.g.
- * `bwrap` unresolvable on PATH, ASRT not installed).
+ * triggered a SKIP, for either of its two causes); 1 an assertion failed;
+ * 2 bad usage (including missing cross-user consent above), or the smoke
+ * could not run at all for a reason the precheck does not cover (e.g.
+ * ASRT not installed).
  *
  * Registered in `.claude/rules/smoke-verification-server.md`.
  */
@@ -156,11 +185,31 @@ function skip(label: string, reason: string): void {
 
 /**
  * Fixed text this smoke must print verbatim when the container precheck
- * fails, per the owner's 2026-11-30 decision (see the module header). A
+ * finds the namespace DENIED (bwrap present, probe ran, kernel/container
+ * refused), per the owner's 2026-11-30 decision (see the module header). A
  * future reader grepping container logs for this exact string must find
  * it unchanged.
  */
 export const USER_NAMESPACE_SKIP_MESSAGE = 'SKIP: container cannot create user namespaces (Task 0 Q1)';
+
+/**
+ * Fixed text this smoke must print verbatim when the container precheck
+ * finds `bwrap` ABSENT from PATH entirely (Issue #2362) -- a distinct cause
+ * from `USER_NAMESPACE_SKIP_MESSAGE` above, given its own exact string so a
+ * future reader grepping container logs can tell the two apart.
+ */
+export const USER_NAMESPACE_SKIP_MESSAGE_BWRAP_ABSENT =
+  'SKIP: bwrap is not installed in this environment -- cannot probe user-namespace capability (Task 0 Q1)';
+
+/**
+ * The three outcomes `probeUserNamespaceCapability` can report: the probe
+ * ran and the namespace was created ('ok'), the probe ran and the
+ * kernel/container refused the namespace ('denied'), or `bwrap` itself is
+ * not resolvable on PATH at all ('absent'). Issue #2362: before this type
+ * existed, 'absent' was folded into a hard precondition failure (`bail`,
+ * exit 2) instead of being a third precheck outcome alongside 'ok'/'denied'.
+ */
+export type UserNamespaceProbeOutcome = 'ok' | 'denied' | 'absent';
 
 export interface UserNamespacePrecheckDecision {
   proceed: boolean;
@@ -168,26 +217,23 @@ export interface UserNamespacePrecheckDecision {
 }
 
 /**
- * Pure decision function: given whether the real `bwrap --unshare-user`
- * probe succeeded, decide whether `main()` should proceed to the real
- * assertions, and what to print. Takes the probe's boolean result as an
- * argument rather than running the probe itself, so this decision is
- * unit-testable on both branches without needing a real container that
- * actually lacks the capability (this host's own `bwrap --unshare-user`
- * always succeeds -- see the module header's measurement -- so a test that
- * shells out for real could never exercise the `false` branch here).
- *
- * This function is NOT the boundary for "bwrap is not on PATH at all" --
- * that is a harder failure (the smoke cannot even attempt the probe) and
- * is handled by `probeUserNamespaceCapability` calling `bail(...)` before
- * this function is ever reached, mapping to exit 2 via the same
- * `BailError` path every other "could not run" case in this smoke uses.
- * This function's `false` branch is specifically "the probe ran and the
- * kernel/container refused the namespace", which per the owner's decision
- * is an expected, known environment limitation, not a smoke failure.
+ * Pure decision function: given the real probe's outcome, decide whether
+ * `main()` should proceed to the real assertions, and what to print. Takes
+ * the probe's outcome as an argument rather than running the probe itself,
+ * so this decision is unit-testable on all three branches without needing
+ * a real container that actually lacks the capability (this host's own
+ * `bwrap --unshare-user` always succeeds -- see the module header's
+ * measurement -- so a test that shells out for real could never exercise
+ * the 'denied' branch here) or a real host that genuinely lacks `bwrap`
+ * (this host has it installed, so exercising 'absent' for real needs a
+ * crafted PATH, which the real-subprocess test in this smoke's `__tests__`
+ * sibling does, rather than this pure function's own unit test).
  */
-export function decideUserNamespacePrecheck(probeSucceeded: boolean): UserNamespacePrecheckDecision {
-  if (!probeSucceeded) {
+export function decideUserNamespacePrecheck(outcome: UserNamespaceProbeOutcome): UserNamespacePrecheckDecision {
+  if (outcome === 'absent') {
+    return { proceed: false, message: USER_NAMESPACE_SKIP_MESSAGE_BWRAP_ABSENT };
+  }
+  if (outcome === 'denied') {
     return { proceed: false, message: USER_NAMESPACE_SKIP_MESSAGE };
   }
   return {
@@ -199,26 +245,35 @@ export function decideUserNamespacePrecheck(probeSucceeded: boolean): UserNamesp
 /**
  * Runs the real `bwrap --ro-bind / / --unshare-user true` probe --
  * `os-environment-coupling.md` Discipline 4's own minimal post-setup
- * verification command. Throws (via `bail`, mapped to exit 2) if `bwrap`
- * is not resolvable on PATH at all; returns `false` (never throws) if
- * `bwrap` runs but the kernel/container refuses the namespace.
+ * verification command. Returns `'absent'` (never throws) if `bwrap` is not
+ * resolvable on PATH at all; returns `'denied'` if `bwrap` runs but the
+ * kernel/container refuses the namespace; returns `'ok'` otherwise.
+ *
+ * `spawnSync` is an injectable seam (default `Bun.spawnSync`) purely so the
+ * 'absent' branch is unit-testable without a real missing `bwrap` binary --
+ * see this smoke's `__tests__` sibling, which also covers 'absent' via a
+ * real subprocess for the end-to-end exit-code contract.
  */
-function probeUserNamespaceCapability(): boolean {
+export function probeUserNamespaceCapability(
+  spawnSync: typeof Bun.spawnSync = Bun.spawnSync,
+): UserNamespaceProbeOutcome {
   let result: ReturnType<typeof Bun.spawnSync>;
   try {
-    result = Bun.spawnSync(['bwrap', '--ro-bind', '/', '/', '--unshare-user', 'true']);
+    result = spawnSync(['bwrap', '--ro-bind', '/', '/', '--unshare-user', 'true']);
   } catch (err) {
-    bail(
-      `bwrap is not resolvable on PATH -- cannot probe unprivileged user-namespace capability: ${
+    console.log(
+      `  (bwrap is not resolvable on PATH -- cannot probe unprivileged user-namespace capability: ${
         err instanceof Error ? err.message : String(err)
-      }`,
+      })`,
     );
+    return 'absent';
   }
   if (result.exitCode !== 0) {
     const stderrText = result.stderr ? result.stderr.toString().trim() : '';
     console.log(`  (bwrap --unshare-user probe exited ${result.exitCode}: ${stderrText})`);
+    return 'denied';
   }
-  return result.exitCode === 0;
+  return 'ok';
 }
 
 /** A minimal, fully-permissive resolved sandbox config: `enabled: true`, every list empty. */
@@ -301,8 +356,8 @@ async function main(): Promise<void> {
     '==> probing unprivileged user-namespace capability (bwrap --unshare-user) -- Task 0 Q1 / owner' +
       ' decision 2026-11-30: the verification container is not granted extra privileges to work around this',
   );
-  const probeSucceeded = probeUserNamespaceCapability();
-  const precheck = decideUserNamespacePrecheck(probeSucceeded);
+  const probeOutcome = probeUserNamespaceCapability();
+  const precheck = decideUserNamespacePrecheck(probeOutcome);
   console.log(precheck.message);
   if (!precheck.proceed) {
     process.exit(0);

@@ -72,11 +72,13 @@
 #   - check-spawn-as-user-delivery.ts
 #   - check-run-process-bash-permission-gate.ts (default arm + --expect-unblocked polarity arm, Issue #2348)
 #   - check-asrt-docker-socket-and-git-protection.ts (Issue #2353; EXPECTED
-#     to print the fixed "SKIP: container cannot create user namespaces
-#     (Task 0 Q1)" line and exit 0 here -- an unprivileged container cannot
-#     create an unprivileged user namespace, per Task 0's own finding, and
-#     the owner decided not to grant this container extra privileges to
-#     work around it)
+#     to print the fixed "SKIP: bwrap is not installed in this environment
+#     -- cannot probe user-namespace capability (Task 0 Q1)" line and exit
+#     0 here -- this image's own package list has no `bubblewrap` (Issue
+#     #2362), and installing it would not unlock real assertion coverage
+#     anyway: an unprivileged container cannot create an unprivileged user
+#     namespace regardless, per Task 0's own finding, and the owner decided
+#     not to grant this container extra privileges to work around it)
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -184,15 +186,23 @@ check() { # check <name> <condition-exit-code>
 }
 
 # Fixed text `check-asrt-docker-socket-and-git-protection.ts` prints verbatim
-# (`USER_NAMESPACE_SKIP_MESSAGE`) when its own container precheck finds the
-# environment cannot create an unprivileged user namespace (Task 0 Q1,
-# owner decision 2026-11-30) -- the smoke exits 0 in that case BY DESIGN,
-# before any real assertion runs. `run_smoke` must not count that as a
-# PASS: a verification that did not run is not a verified pass. Kept as its
-# own grep (not folded into the RUN_SMOKE_SHOW_STDOUT display filter above,
-# which deliberately excludes "SKIP:" lines -- that filter is about what to
-# PRINT, this is about what to COUNT).
+# when its own container precheck declines to run its real assertions --
+# the smoke exits 0 in that case BY DESIGN, before any real assertion runs.
+# `run_smoke` must not count that as a PASS: a verification that did not
+# run is not a verified pass. Two distinct causes, each with its own fixed
+# line (Issue #2362): `USER_NAMESPACE_SKIP_MESSAGE` when `bwrap` is present
+# but the kernel/container refused the namespace (Task 0 Q1, owner decision
+# 2026-11-30), and `USER_NAMESPACE_SKIP_MESSAGE_BWRAP_ABSENT` when `bwrap`
+# is not installed at all -- this verification image's own expected case,
+# since its package list has no `bubblewrap` (installing it would not
+# unlock real assertion coverage here either, per Task 0 Q1's finding that
+# THIS unprivileged container refuses the namespace regardless; see the
+# smoke's own module header). Kept as their own greps (not folded into the
+# RUN_SMOKE_SHOW_STDOUT display filter above, which deliberately excludes
+# "SKIP:" lines -- that filter is about what to PRINT, this is about what
+# to COUNT).
 SKIP_SENTINEL='SKIP: container cannot create user namespaces (Task 0 Q1)'
+SKIP_SENTINEL_BWRAP_ABSENT='SKIP: bwrap is not installed in this environment -- cannot probe user-namespace capability (Task 0 Q1)'
 
 run_smoke() { # run_smoke <label> <script> [args...]
   # Used only by --smokes (section 12). Runs one scripts/smoke/<script>.ts
@@ -226,9 +236,14 @@ run_smoke() { # run_smoke <label> <script> [args...]
   # changes.
   local smoke_skip=0
   local smoke_skip_reason=""
-  if [ "$smoke_rc" -eq 0 ] && [ -s "$smoke_out" ] && grep -qF "$SKIP_SENTINEL" "$smoke_out"; then
-    smoke_skip=1
-    smoke_skip_reason="$(grep -F "$SKIP_SENTINEL" "$smoke_out" | head -n1)"
+  if [ "$smoke_rc" -eq 0 ] && [ -s "$smoke_out" ]; then
+    if grep -qF "$SKIP_SENTINEL" "$smoke_out"; then
+      smoke_skip=1
+      smoke_skip_reason="$(grep -F "$SKIP_SENTINEL" "$smoke_out" | head -n1)"
+    elif grep -qF "$SKIP_SENTINEL_BWRAP_ABSENT" "$smoke_out"; then
+      smoke_skip=1
+      smoke_skip_reason="$(grep -F "$SKIP_SENTINEL_BWRAP_ABSENT" "$smoke_out" | head -n1)"
+    fi
   fi
   if [ "$smoke_skip" -eq 1 ]; then
     echo "  [SKIP] ${label} -- ${smoke_skip_reason}"
@@ -2099,9 +2114,9 @@ if [ "$SMOKES" -eq 1 ]; then
   run_smoke "check-run-process-bash-permission-gate" "check-run-process-bash-permission-gate.ts" alice
   run_smoke "check-run-process-bash-permission-gate:expect-unblocked" "check-run-process-bash-permission-gate.ts" alice --expect-unblocked
   # ASRT docker-socket and git-metadata protection (Issue #2353). This
-  # container cannot create an unprivileged user namespace (Task 0 Q1), so
-  # this is EXPECTED to print the fixed SKIP line and exit 0 here, not to
-  # exercise the real assertions -- see this smoke's own header comment.
+  # image has no `bubblewrap` installed (Issue #2362), so this is EXPECTED
+  # to print the bwrap-absent SKIP line and exit 0 here, not to exercise
+  # the real assertions -- see this smoke's own header comment.
   run_smoke "check-asrt-docker-socket-and-git-protection" "check-asrt-docker-socket-and-git-protection.ts" alice
 
   echo
