@@ -351,9 +351,15 @@ async function main(): Promise<void> {
     // filter regression would be silently indistinguishable from the
     // filter working. Valid, parseable JSON with its own unique marker
     // means the only thing keeping it out is the `.json`-only check.
+    //
+    // Double-slash: the negative assertion below checks for the LITERAL
+    // `/readme-txt-marker`. A single-slash rule here would resolve through
+    // this layer's `slashAnchorDir` (`${managedRoot}`, not `/`) if the
+    // filter ever admitted this file, so the assertion would stay green on
+    // that regression too -- a control that cannot fail is not a control.
     await writeFile(
       path.join(managedRoot, 'managed-settings.d', 'README.txt'),
-      JSON.stringify({ permissions: { deny: ['Read(/readme-txt-marker)'] } }),
+      JSON.stringify({ permissions: { deny: ['Read(//readme-txt-marker)'] } }),
     );
 
     console.log(`==> building the project/project-local/user layers as '${user}' through the elevated runner at ${root}`);

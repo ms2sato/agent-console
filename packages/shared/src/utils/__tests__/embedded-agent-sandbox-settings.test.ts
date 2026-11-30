@@ -255,6 +255,18 @@ describe('parseClaudeSettingsLayer', () => {
       const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/secrets/file)'] } }), trailingSlashAnchors);
       expect(layer.filesystem.denyRead).toEqual(['/home/dev/project/secrets/file']);
     });
+
+    test('a root slashAnchorDir ("/") with an empty suffix (Read(/)) resolves to the root directory itself, not an empty string', () => {
+      const rootAnchors: RulePathAnchors = { ...PROJECT_ANCHORS, slashAnchorDir: '/' };
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/)'] } }), rootAnchors);
+      expect(layer.filesystem.denyRead).toEqual(['/']);
+    });
+
+    test('a root slashAnchorDir ("/") with a nonempty suffix still resolves correctly (no doubled slash)', () => {
+      const rootAnchors: RulePathAnchors = { ...PROJECT_ANCHORS, slashAnchorDir: '/' };
+      const layer = parseClaudeSettingsLayer(JSON.stringify({ permissions: { deny: ['Read(/x)'] } }), rootAnchors);
+      expect(layer.filesystem.denyRead).toEqual(['/x']);
+    });
   });
 });
 

@@ -127,11 +127,23 @@ export interface RulePathAnchors {
   cwd: string;
 }
 
-/** Joins an absolute `dir` with a `rest` that may carry a leading `./` (stripped, so `./x` and `x` resolve identically). POSIX-only: this module's resolved paths are consumed by Linux-only infrastructure, and `node:path` is deliberately not imported here (this module is also bundled for the browser client). */
+/**
+ * Joins an absolute `dir` with a `rest` that may carry a leading `./`
+ * (stripped, so `./x` and `x` resolve identically). POSIX-only: this
+ * module's resolved paths are consumed by Linux-only infrastructure, and
+ * `node:path` is deliberately not imported here (this module is also
+ * bundled for the browser client).
+ *
+ * `dir === '/'` with an empty `rest` is the one case where stripping the
+ * trailing slash before re-joining would otherwise produce `''` instead of
+ * the root directory itself -- guarded explicitly rather than relying on
+ * the general join to happen to produce `/`.
+ */
 function joinUnderAnchor(dir: string, rest: string): string {
   const base = dir.endsWith('/') ? dir.slice(0, -1) : dir;
   const trimmed = rest.startsWith('./') ? rest.slice(2) : rest;
-  return trimmed === '' ? base : `${base}/${trimmed}`;
+  if (trimmed === '') return base === '' ? '/' : base;
+  return `${base}/${trimmed}`;
 }
 
 /**
