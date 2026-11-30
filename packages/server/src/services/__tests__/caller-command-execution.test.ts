@@ -126,11 +126,23 @@ function fakeSubprocessWithResolvedExit(): FakeSubprocess {
 }
 
 /**
- * Like {@link fakeSubprocessWithResolvedExit}, but `exited` REJECTS -- used
- * by the "subprocess exited REJECTS" test below, which pins that
- * `spawnCallerCommand`'s `result.subprocess.exited.finally(...)` cleanup
+ * Like {@link fakeSubprocessWithResolvedExit}, but `exited` is a DEFERRED
+ * promise that only rejects once the test calls the returned
+ * `rejectExited(error)` -- used by the "subprocess exited REJECTS" test
+ * below, which pins that `spawnCallerCommand`'s
+ * `result.subprocess.exited.finally(...)` cleanup
  * (`caller-command-execution.ts`) runs on a rejection just as it does on a
  * resolution, per `docs/design/embedded-agent-os-sandbox.md`.
+ *
+ * Deferring the rejection (rather than building an already-rejected
+ * `Promise.reject(error)` up front, as an earlier revision did) is load-
+ * bearing: it lets the test assert the config file is STILL present while
+ * `exited` is genuinely pending, which an already-settled promise cannot
+ * do -- by the time the test could check anything, the rejection (and
+ * whatever `.finally()` callback it triggers) would already have happened,
+ * so that version of the test could not distinguish "cleanup correctly
+ * waits for the subprocess to end" from "cleanup runs eagerly right after
+ * spawn, regardless of `exited`" (CodeRabbit review on PR #2354).
  *
  * `.finally()`'s own derived promise (not `exited` itself) is what's
  * actually unhandled here: production calls `.finally(cb)` on `exited` and
@@ -146,8 +158,14 @@ function fakeSubprocessWithResolvedExit(): FakeSubprocess {
  * promise settles) is unchanged; only the bookkeeping of "does something,
  * somewhere, catch this derived promise" differs.
  */
-function fakeSubprocessWithRejectedExit(error: Error): FakeSubprocess {
-  const exited = Promise.reject<number>(error);
+function fakeSubprocessWithDeferredRejectedExit(): {
+  subprocess: FakeSubprocess;
+  rejectExited: (error: Error) => void;
+} {
+  let rejectFn!: (error: Error) => void;
+  const exited = new Promise<number>((_resolve, reject) => {
+    rejectFn = reject;
+  });
   const originalFinally = exited.finally.bind(exited);
   (exited as unknown as { finally: typeof exited.finally }).finally = ((
     onFinally?: (() => void) | undefined | null,
@@ -157,11 +175,14 @@ function fakeSubprocessWithRejectedExit(error: Error): FakeSubprocess {
     return derived;
   }) as typeof exited.finally;
   return {
-    exited,
-    stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
-    stdout: new ReadableStream(),
-    stderr: new ReadableStream(),
-    kill: (() => {}) as FakeSubprocess['kill'],
+    subprocess: {
+      exited,
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      stdout: new ReadableStream(),
+      stderr: new ReadableStream(),
+      kill: (() => {}) as FakeSubprocess['kill'],
+    },
+    rejectExited: (error: Error) => rejectFn(error),
   };
 }
 
@@ -315,10 +336,11 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
       '(Issue #2353 design doc: finally covers failure too)',
     async () => {
       const spawnCalls: SpawnAsUserOpts[] = [];
+      const { subprocess, rejectExited } = fakeSubprocessWithDeferredRejectedExit();
       const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
         spawnCalls.push(opts);
         return toSpawnAsUserResult({
-          subprocess: fakeSubprocessWithRejectedExit(new Error('child process crashed')),
+          subprocess,
           stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
         });
       };
@@ -339,10 +361,20 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
       const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
       expect(fs.existsSync(configFilePath)).toBe(true);
 
-      // `.finally()` runs on a REJECTING `exited` exactly as it does on a
-      // resolving one -- await it through a `.catch()` so the rejection
-      // itself doesn't propagate into this test, then flush the same
-      // microtask the resolved-exit test above waits for.
+      // `exited` is still genuinely pending here -- nothing has rejected it
+      // yet. Flushing a microtask tick and re-checking proves cleanup is
+      // gated on `exited` settling rather than firing eagerly right after
+      // spawn (the gap CodeRabbit's review flagged in an earlier revision,
+      // where `exited` was already-rejected and this distinction could not
+      // be observed).
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fs.existsSync(configFilePath)).toBe(true);
+
+      // Now trigger the rejection. `.finally()` runs on a REJECTING `exited`
+      // exactly as it does on a resolving one -- await it through a
+      // `.catch()` so the rejection itself doesn't propagate into this test,
+      // then flush the same microtask the resolved-exit test above waits for.
+      rejectExited(new Error('child process crashed'));
       await result.subprocess.exited.catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(fs.existsSync(configFilePath)).toBe(false);
