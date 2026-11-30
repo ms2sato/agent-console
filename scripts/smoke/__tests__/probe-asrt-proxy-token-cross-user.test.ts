@@ -7,6 +7,9 @@ import {
   splitHostPort,
   basicAuthFromUserinfo,
   isSocatProcessLine,
+  parsePsLineHeader,
+  isGenuineProxyResponse,
+  connectAndSendProxyAuth,
   parseArgs,
   resolveDevAsrtCliPath,
 } from '../probe-asrt-proxy-token-cross-user.ts';
@@ -50,6 +53,46 @@ describe('findCredentialedProxyEnvAssignments', () => {
   it('returns an empty array for a line with no proxy assignment at all (boundary: empty input)', () => {
     expect(findCredentialedProxyEnvAssignments('')).toEqual([]);
     expect(findCredentialedProxyEnvAssignments('alice 1234 1 bash -c sleep 60')).toEqual([]);
+  });
+
+  // Issue #2353 CodeRabbit review: on Linux, ASRT passes the proxy URL to
+  // `bwrap` as separate `--setenv NAME VALUE` argv tokens (space-separated,
+  // not `=`-joined) -- the form `ps -eo args` actually shows.
+  describe('the Linux --setenv KEY VALUE argv form', () => {
+    it('finds a credentialed HTTPS_PROXY in --setenv form, normalized to the same KEY=value shape', () => {
+      const line =
+        'alice 1234 1 bwrap --unshare-user --setenv HTTPS_PROXY http://srt.abc123:s3cr3t-token@localhost:3128 -- sleep 60';
+      const result = findCredentialedProxyEnvAssignments(line);
+      expect(result).toEqual(['HTTPS_PROXY=http://srt.abc123:s3cr3t-token@localhost:3128']);
+    });
+
+    it('finds HTTP_PROXY and ALL_PROXY in --setenv form too, and is case-insensitive on the key', () => {
+      const line =
+        'root 1 0 bwrap --setenv http_proxy http://u:p@host:1 --setenv ALL_PROXY socks5://u2:p2@host2:2 -- true';
+      const result = findCredentialedProxyEnvAssignments(line);
+      expect(result).toEqual(['http_proxy=http://u:p@host:1', 'ALL_PROXY=socks5://u2:p2@host2:2']);
+    });
+
+    it('does NOT match a --setenv proxy URL with no userinfo (boundary: same rule as the KEY=value form)', () => {
+      const result = findCredentialedProxyEnvAssignments('bwrap --setenv HTTPS_PROXY http://localhost:3128 -- true');
+      expect(result).toEqual([]);
+    });
+
+    it('a normalized --setenv match round-trips through extractHostPort/extractUserinfo exactly like a KEY=value match', () => {
+      const line = 'alice 1 0 bwrap --setenv HTTPS_PROXY http://srt.abc123:s3cr3t-token@localhost:3128 -- true';
+      const [assignment] = findCredentialedProxyEnvAssignments(line);
+      expect(assignment).toBeDefined();
+      expect(extractHostPort(assignment!)).toBe('localhost:3128');
+      expect(extractUserinfo(assignment!)).toBe('srt.abc123:s3cr3t-token');
+      expect(redactProxyCredential(assignment!)).toBe('HTTPS_PROXY=http://srt.abc123:<REDACTED>@localhost:3128');
+    });
+
+    it('finds both forms in the same line, if somehow both are present', () => {
+      const line =
+        'alice 1 0 wrapper HTTPS_PROXY=http://a:b@host1:1 bwrap --setenv ALL_PROXY socks5://c:d@host2:2 -- true';
+      const result = findCredentialedProxyEnvAssignments(line);
+      expect(result).toEqual(['HTTPS_PROXY=http://a:b@host1:1', 'ALL_PROXY=socks5://c:d@host2:2']);
+    });
   });
 });
 
@@ -115,6 +158,102 @@ describe('isSocatProcessLine', () => {
 
   it('does not match an unrelated line (boundary)', () => {
     expect(isSocatProcessLine('alice 999 1 sleep 60')).toBe(false);
+  });
+});
+
+// Issue #2353 CodeRabbit review: the socat logging branch must print only
+// process metadata (user/pid), never the raw `ps` line (which, for OTHER
+// process lines, may carry a credential) -- parsePsLineHeader is the
+// extraction this depends on.
+describe('parsePsLineHeader', () => {
+  it('extracts user/pid/ppid from a ps -eo user,pid,ppid,args line, leaving args uncaptured', () => {
+    expect(parsePsLineHeader('alice 999 1 socat TCP6-LISTEN:3128,fork TCP:localhost:4000')).toEqual({
+      user: 'alice',
+      pid: '999',
+      ppid: '1',
+    });
+  });
+
+  it('tolerates extra leading whitespace (ps column padding)', () => {
+    expect(parsePsLineHeader('   root     1    0 /sbin/init')).toEqual({ user: 'root', pid: '1', ppid: '0' });
+  });
+
+  it('returns null for a line with fewer than three fields (boundary)', () => {
+    expect(parsePsLineHeader('alice 999')).toBeNull();
+    expect(parsePsLineHeader('')).toBeNull();
+  });
+});
+
+// Issue #2353 CodeRabbit review: the final summary must base its "did user
+// B get a response" answer on GENUINE responses, not on connection
+// attempts -- a timeout or a refusal is still an "attempt" but must not
+// count as a response.
+describe('isGenuineProxyResponse', () => {
+  it('is false for the fixed non-response categories', () => {
+    expect(isGenuineProxyResponse('timed out')).toBe(false);
+    expect(isGenuineProxyResponse('no response')).toBe(false);
+    expect(isGenuineProxyResponse('connection refused: ECONNREFUSED')).toBe(false);
+  });
+
+  it('is true for an actual response line (e.g. an HTTP status line)', () => {
+    expect(isGenuineProxyResponse('HTTP/1.1 407 Proxy Authentication Required')).toBe(true);
+    expect(isGenuineProxyResponse('HTTP/1.1 200 Connection Established')).toBe(true);
+  });
+
+  it('boundary: an empty string is still a genuine response (connectAndSendProxyAuth never returns one, but the predicate itself does not special-case it)', () => {
+    expect(isGenuineProxyResponse('')).toBe(true);
+  });
+});
+
+// Issue #2353 CodeRabbit review: the timeout path left the socket open
+// when the peer accepted the connection but sent nothing back. Driven
+// against a REAL, local-only `Bun.listen` server (no cross-user
+// involvement, no network beyond localhost) so the fix is proven against
+// an actual socket pair, not merely asserted from the return value.
+describe('connectAndSendProxyAuth: closes the socket on timeout', () => {
+  it('closes the client socket when the peer accepts but never responds, instead of leaving it open past the timeout', async () => {
+    let resolveServerClose: (() => void) | undefined;
+    const serverClosed = new Promise<void>((resolve) => {
+      resolveServerClose = resolve;
+    });
+    const server = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        open() {
+          // Accept the connection; deliberately send nothing back -- this
+          // is exactly the "peer accepted but never responded" shape the
+          // fix must handle.
+        },
+        close() {
+          resolveServerClose?.();
+        },
+        data() {},
+        error() {
+          resolveServerClose?.();
+        },
+      },
+    });
+
+    try {
+      const authHeaderValue = basicAuthFromUserinfo('alice:wonderland');
+      const response = await connectAndSendProxyAuth('127.0.0.1', server.port, authHeaderValue, 50);
+      expect(response).toBe('timed out');
+
+      // The server-side observation that the connection actually closed is
+      // the proof the CLIENT end was closed by the timeout path -- before
+      // the fix, `finish('timed out')` never touched the socket, so the
+      // server would see the connection sit open indefinitely (bounded
+      // here so a regression fails the test instead of hanging it).
+      await Promise.race([
+        serverClosed,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('server never observed the client closing the connection')), 2000),
+        ),
+      ]);
+    } finally {
+      server.stop(true);
+    }
   });
 });
 

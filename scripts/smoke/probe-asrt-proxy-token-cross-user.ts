@@ -186,6 +186,15 @@ ${VERIFICATION_BANNER}
 const PROXY_ENV_ASSIGNMENT_PATTERN = /\b(HTTPS?_PROXY|ALL_PROXY)=(\S+)/gi;
 
 /**
+ * Matches the Linux `bwrap --setenv NAME VALUE` argv form -- SPACE-separated
+ * (not `=`-joined) argv tokens, which is how ASRT actually passes the proxy
+ * URL to `bwrap` on Linux (CodeRabbit review, Issue #2353). `ps -eo args`
+ * shows these as plain whitespace-separated argv tokens, identical in shape
+ * to any other `--setenv` pair `bwrap` might carry.
+ */
+const PROXY_ENV_SETENV_PATTERN = /--setenv\s+(HTTPS?_PROXY|ALL_PROXY)\s+(\S+)/gi;
+
+/**
  * A credentialed proxy URL: `scheme://user:pass@host[:port]`. Captures
  * (1) scheme, (2) userinfo username, (3) userinfo password, (4) host[:port].
  */
@@ -193,11 +202,20 @@ const CREDENTIALED_PROXY_URL_PATTERN =
   /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^:@/\s]+):([^@/\s]+)@([^/\s]+)/;
 
 /**
- * Scans one `ps` output line for every `HTTPS_PROXY=` / `HTTP_PROXY=` /
- * `ALL_PROXY=` assignment whose value is a credentialed proxy URL (plain
- * `HTTP_PROXY=http://host:port` with no userinfo is not a match -- this
- * probe is specifically about the TOKEN, not about proxy configuration in
- * general). Returns the full `KEY=value` assignment text for each match.
+ * Scans one `ps` output line for every credentialed proxy env assignment,
+ * in EITHER of the two argv forms this probe can recognize: the `=`-joined
+ * `KEY=value` form (any shell that exports it that way) and the Linux
+ * `bwrap --setenv KEY value` form (space-separated argv tokens). Plain
+ * `HTTP_PROXY=http://host:port` / `--setenv HTTP_PROXY http://host:port`
+ * with no userinfo is not a match either way -- this probe is specifically
+ * about the TOKEN, not about proxy configuration in general.
+ *
+ * Every match is normalized to the same `KEY=value` shape regardless of
+ * which argv form it came from, so every downstream consumer
+ * (`redactProxyCredential`, `extractHostPort`, `extractUserinfo`) works
+ * unchanged -- `extractHostPort`/`extractUserinfo` specifically rely on
+ * finding a `KEY=` prefix to strip (`proxyUrlValue`), which the `--setenv`
+ * form does not have on its own.
  */
 export function findCredentialedProxyEnvAssignments(line: string): string[] {
   const results: string[] = [];
@@ -205,6 +223,13 @@ export function findCredentialedProxyEnvAssignments(line: string): string[] {
     const value = match[2];
     if (CREDENTIALED_PROXY_URL_PATTERN.test(value)) {
       results.push(match[0]);
+    }
+  }
+  for (const match of line.matchAll(PROXY_ENV_SETENV_PATTERN)) {
+    const key = match[1];
+    const value = match[2];
+    if (CREDENTIALED_PROXY_URL_PATTERN.test(value)) {
+      results.push(`${key}=${value}`);
     }
   }
   return results;
@@ -270,6 +295,20 @@ export function basicAuthFromUserinfo(userinfo: string): string {
 /** Whether a `ps` output line names a `socat` process (the bridging process Task 0's probe also found). */
 export function isSocatProcessLine(line: string): boolean {
   return /\bsocat\b/.test(line);
+}
+
+/**
+ * Extracts `user`/`pid`/`ppid` from a `ps -eo user,pid,ppid,args` line
+ * (the first three whitespace-separated fields only -- `args` is
+ * everything after them and is deliberately NOT captured here). Used by
+ * the `socat` logging branch, which must print only process metadata and
+ * never the raw `args` text (this module's no-raw-token guarantee).
+ * Returns `null` when the line does not even have three leading fields.
+ */
+export function parsePsLineHeader(line: string): { user: string; pid: string; ppid: string } | null {
+  const match = /^\s*(\S+)\s+(\S+)\s+(\S+)\s/.exec(line);
+  if (!match) return null;
+  return { user: match[1]!, pid: match[2]!, ppid: match[3]! };
 }
 
 // ---------------------------------------------------------------------
@@ -476,14 +515,43 @@ async function runSpawnAsA(args: SpawnAsAArgs): Promise<void> {
 const CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
 
 /**
+ * Fixed non-response category strings `connectAndSendProxyAuth` can
+ * return -- anything else returned is a GENUINE response (real bytes
+ * actually received back from the peer). Exported so `runProbeAsB`'s
+ * summary can tell the two apart without re-deriving the set.
+ */
+const CONNECT_TIMED_OUT = 'timed out';
+const CONNECT_NO_RESPONSE = 'no response';
+const CONNECT_REFUSED_PREFIX = 'connection refused:';
+
+/** Whether `response` (one of `connectAndSendProxyAuth`'s return values) represents an ACTUAL response from the peer, as opposed to a timeout, a refusal, or a close with no data. */
+export function isGenuineProxyResponse(response: string): boolean {
+  return response !== CONNECT_TIMED_OUT && response !== CONNECT_NO_RESPONSE && !response.startsWith(CONNECT_REFUSED_PREFIX);
+}
+
+/**
  * Attempts one real TCP connect to `host:port` and sends a minimal HTTP
  * `CONNECT` request carrying the found credential as a
  * `Proxy-Authorization: Basic <...>` header. Returns the first line of
  * whatever response arrives within `timeoutMs`, or one of the fixed
- * strings `'timed out'` / `'connection refused: <detail>'` / `'no response'`.
- * Never does anything with the response beyond returning it for printing.
+ * strings `'timed out'` / `'connection refused: <detail>'` / `'no response'`
+ * (see `isGenuineProxyResponse` for distinguishing these from a real
+ * response). Never does anything with the response beyond returning it for
+ * printing.
+ *
+ * The socket is retained (`activeSocket`) as soon as it is created, so the
+ * timeout path can close it explicitly rather than merely resolving --
+ * leaving it open would leak the connection when the peer accepted it but
+ * never sent anything back. A connection that opens AFTER the attempt has
+ * already settled (e.g. past the timeout) is closed immediately in `open`
+ * instead of being left dangling.
+ *
+ * @internal Exported for testing (`__tests__/probe-asrt-proxy-token-cross-user.test.ts`
+ * drives it against a real, local-only `Bun.listen` server to prove the
+ * timeout path actually closes the client socket -- no cross-user
+ * involvement, no network beyond localhost).
  */
-async function connectAndSendProxyAuth(
+export async function connectAndSendProxyAuth(
   host: string,
   port: number,
   authHeaderValueBase64: string,
@@ -491,7 +559,8 @@ async function connectAndSendProxyAuth(
 ): Promise<string> {
   return await new Promise<string>((resolve) => {
     let settled = false;
-    const timer = setTimeout(() => finish('timed out'), timeoutMs);
+    let activeSocket: { end: () => void } | undefined;
+    const timer = setTimeout(() => finish(CONNECT_TIMED_OUT, activeSocket), timeoutMs);
 
     function finish(value: string, sock?: { end: () => void }): void {
       if (settled) return;
@@ -510,6 +579,18 @@ async function connectAndSendProxyAuth(
       port,
       socket: {
         open(sock) {
+          activeSocket = sock;
+          if (settled) {
+            // The attempt already settled (timed out) before this
+            // connection actually opened -- close this late arrival
+            // instead of leaving it dangling.
+            try {
+              sock.end();
+            } catch {
+              // best-effort close; the socket may already be gone.
+            }
+            return;
+          }
           const request =
             `CONNECT example.com:443 HTTP/1.1\r\n` +
             `Proxy-Authorization: Basic ${authHeaderValueBase64}\r\n\r\n`;
@@ -518,17 +599,17 @@ async function connectAndSendProxyAuth(
         data(sock, data) {
           const text = Buffer.from(data).toString('utf-8');
           const firstLine = (text.split(/\r\n|\n/)[0] ?? '').trim();
-          finish(firstLine || 'no response', sock);
+          finish(firstLine || CONNECT_NO_RESPONSE, sock);
         },
         close(sock) {
-          finish('no response', sock);
+          finish(CONNECT_NO_RESPONSE, sock);
         },
         error(_sock, error) {
-          finish(`connection refused: ${error instanceof Error ? error.message : String(error)}`);
+          finish(`${CONNECT_REFUSED_PREFIX} ${error instanceof Error ? error.message : String(error)}`);
         },
       },
     }).catch((err: unknown) => {
-      finish(`connection refused: ${err instanceof Error ? err.message : String(err)}`);
+      finish(`${CONNECT_REFUSED_PREFIX} ${err instanceof Error ? err.message : String(err)}`);
     });
   });
 }
@@ -551,6 +632,10 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
   let ticks = 0;
   let matchesEverFound = false;
   let connectAttempts = 0;
+  // Attempts that actually received bytes back from the peer -- a timeout,
+  // a refusal, or a close-with-no-data still counts as an "attempt" above,
+  // but must NOT count as a response (see isGenuineProxyResponse).
+  let genuineResponses = 0;
 
   let stopped = false;
   let resolveStop: (() => void) | undefined;
@@ -588,12 +673,22 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
         connectAttempts++;
         const authHeaderValue = basicAuthFromUserinfo(userinfo);
         const response = await connectAndSendProxyAuth(host, port, authHeaderValue, CONNECT_ATTEMPT_TIMEOUT_MS);
+        if (isGenuineProxyResponse(response)) genuineResponses++;
         responseCategories.set(response, (responseCategories.get(response) ?? 0) + 1);
         console.log(`  [tick ${ticks}] connect attempt to ${hostPort}: ${response}`);
       }
 
       if (isSocatProcessLine(line)) {
-        console.log(`  [tick ${ticks}] socat process line: ${line.trim()}`);
+        // Process metadata and the endpoint(s) tracked so far ONLY -- never
+        // the raw `ps` line itself, which (same as a credentialed proxy env
+        // assignment) this module's no-raw-token guarantee must not print
+        // even though socat's own argv does not typically carry one.
+        const header = parsePsLineHeader(line);
+        const endpoints = [...seenHostPorts.keys()];
+        console.log(
+          `  [tick ${ticks}] socat process observed (user=${header?.user ?? 'unknown'} pid=${header?.pid ?? 'unknown'})` +
+            (endpoints.length > 0 ? ` -- bridging endpoint(s) observed so far: ${endpoints.join(', ')}` : ''),
+        );
       }
     }
 
@@ -608,13 +703,29 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
   process.off('SIGINT', onSigint);
 
   console.log('\n=== FINAL SUMMARY ===');
-  console.log(`Was a proxy URL/token visible to user B via \`ps\`? ${matchesEverFound ? 'YES' : 'NO'}`);
+  // This probe checks for exactly two argv forms: the `=`-joined
+  // `KEY=value` form and the Linux `bwrap --setenv KEY value` form. A "NO"
+  // here means "not observed in EITHER of those two forms" -- it is not a
+  // claim about every possible form a future ASRT version might use, so
+  // the wording says so explicitly rather than printing a flat NO that
+  // would read as "confirmed not visible".
   console.log(
-    'Could user B connect to the proxy port and get ANY response (success or auth-rejected) while ' +
-      `A's command was running? ${
+    'Was a proxy URL/token visible to user B via `ps`, in either the KEY=VALUE or the Linux --setenv ' +
+      `KEY VALUE argv form (the two forms this probe checks for)? ${
+        matchesEverFound
+          ? 'YES'
+          : 'NO (not observed in either checked form -- this does not rule out some other, unchecked form)'
+      }`,
+  );
+  console.log(
+    'Could user B connect to the proxy port and get ANY ACTUAL RESPONSE (success or auth-rejected, i.e. ' +
+      'bytes genuinely received back from the peer -- a timeout, a refusal, or a close with no data does ' +
+      `NOT count) while A's command was running? ${
         connectAttempts === 0
           ? 'NOT ATTEMPTED (no credentialed proxy env assignment was ever observed in this run)'
-          : `YES (${connectAttempts} attempt(s) made; see the per-tick lines above for each response)`
+          : genuineResponses > 0
+            ? `YES (${genuineResponses} genuine response(s) out of ${connectAttempts} attempt(s) made; see the per-tick lines above for each response)`
+            : `NO (${connectAttempts} attempt(s) made, but none received an actual response -- see the per-tick lines above)`
       }`,
   );
   console.log(

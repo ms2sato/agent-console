@@ -174,6 +174,7 @@ trap cleanup EXIT
 
 PASS=0
 FAIL=0
+SKIP=0
 check() { # check <name> <condition-exit-code>
   if [ "$2" -eq 0 ]; then
     echo "  [PASS] $1"; PASS=$((PASS + 1))
@@ -181,6 +182,17 @@ check() { # check <name> <condition-exit-code>
     echo "  [FAIL] $1"; FAIL=$((FAIL + 1))
   fi
 }
+
+# Fixed text `check-asrt-docker-socket-and-git-protection.ts` prints verbatim
+# (`USER_NAMESPACE_SKIP_MESSAGE`) when its own container precheck finds the
+# environment cannot create an unprivileged user namespace (Task 0 Q1,
+# owner decision 2026-11-30) -- the smoke exits 0 in that case BY DESIGN,
+# before any real assertion runs. `run_smoke` must not count that as a
+# PASS: a verification that did not run is not a verified pass. Kept as its
+# own grep (not folded into the RUN_SMOKE_SHOW_STDOUT display filter above,
+# which deliberately excludes "SKIP:" lines -- that filter is about what to
+# PRINT, this is about what to COUNT).
+SKIP_SENTINEL='SKIP: container cannot create user namespaces (Task 0 Q1)'
 
 run_smoke() { # run_smoke <label> <script> [args...]
   # Used only by --smokes (section 12). Runs one scripts/smoke/<script>.ts
@@ -204,9 +216,28 @@ run_smoke() { # run_smoke <label> <script> [args...]
   else
     echo "  exit=${smoke_rc}"
   fi
-  # Exit code 2 (could not run) is still non-zero here, so check() reports
-  # it as FAIL, never PASS and never a silent skip.
-  check "$label" "$smoke_rc"
+  # Recognize a smoke's own documented SKIP-and-exit-0 contract BEFORE
+  # calling check(): an exit 0 whose captured stdout carries the fixed
+  # sentinel line means the smoke declined to run its real assertions (a
+  # known, owner-accepted environment limitation), not that it verified
+  # anything. Counting that as PASS would report successful verification
+  # that never happened. The zero exit code itself is preserved unchanged
+  # (still the smoke's own contract) -- only what run_smoke COUNTS it as
+  # changes.
+  local smoke_skip=0
+  local smoke_skip_reason=""
+  if [ "$smoke_rc" -eq 0 ] && [ -s "$smoke_out" ] && grep -qF "$SKIP_SENTINEL" "$smoke_out"; then
+    smoke_skip=1
+    smoke_skip_reason="$(grep -F "$SKIP_SENTINEL" "$smoke_out" | head -n1)"
+  fi
+  if [ "$smoke_skip" -eq 1 ]; then
+    echo "  [SKIP] ${label} -- ${smoke_skip_reason}"
+    SKIP=$((SKIP + 1))
+  else
+    # Exit code 2 (could not run) is still non-zero here, so check() reports
+    # it as FAIL, never PASS and never a silent skip.
+    check "$label" "$smoke_rc"
+  fi
   # A billed smoke's assertion lines are its evidence: print them on PASS too
   # (opt-in per call via RUN_SMOKE_SHOW_STDOUT=1; the free smokes stay quiet).
   if [ "${RUN_SMOKE_SHOW_STDOUT:-0}" = "1" ] && [ -s "$smoke_out" ]; then
@@ -246,7 +277,11 @@ run_smoke() { # run_smoke <label> <script> [args...]
   # command substitution strips it, which previously collapsed every
   # smoke's summary line onto one line.
   local summary_line
-  printf -v summary_line '  %-38s exit=%s\n' "$label" "$smoke_rc"
+  if [ "$smoke_skip" -eq 1 ]; then
+    printf -v summary_line '  %-38s exit=%s (SKIPPED)\n' "$label" "$smoke_rc"
+  else
+    printf -v summary_line '  %-38s exit=%s\n' "$label" "$smoke_rc"
+  fi
   SMOKE_SUMMARY="${SMOKE_SUMMARY}${summary_line}"
   rm -f "$smoke_out" "$smoke_err"
 }
@@ -2076,6 +2111,10 @@ fi
 
 echo
 echo "=================================================="
-echo "  RESULT: ${PASS} passed, ${FAIL} failed"
+if [ "$SKIP" -gt 0 ]; then
+  echo "  RESULT: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
+else
+  echo "  RESULT: ${PASS} passed, ${FAIL} failed"
+fi
 echo "=================================================="
 [ "$FAIL" -eq 0 ]

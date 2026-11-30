@@ -110,6 +110,11 @@ import { existsSync } from 'node:fs';
 // `check-run-process-bash-permission-gate.ts`'s identical note.
 import type { EmbeddedAgentSandboxConfig } from '../../packages/shared/src/utils/embedded-agent-sandbox-settings.ts';
 import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.ts';
+// This repository's established scratch-git-repo convention (`testing.md`'s
+// "Scratch Git Repositories"): a hermetic throwaway repo whose commits never
+// inherit this host's own global git config. Used by assertion 2b's REAL
+// linked-worktree fixture, created via a real `git worktree add` against it.
+import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.ts';
 
 class BailError extends Error {}
 function bail(message: string): never {
@@ -509,6 +514,133 @@ async function main(): Promise<void> {
     );
 
     // -----------------------------------------------------------------
+    // Assertion 2b (Issue #2353 CodeRabbit review, Part B): the SAME
+    // protection, against a REAL linked worktree -- `<cwd>/.git` there is a
+    // FILE (a `gitdir:` redirect), not a directory, and the real hooks/
+    // config live in the MAIN repository's shared `.git` directory, not
+    // under the worktree's own `cwd`. Assertion 2 above only exercises the
+    // plain-clone shape (a `mkdir`/`touch` fixture, never `git init`'d);
+    // this is the dominant shape this product actually runs (every
+    // worktree session IS a linked worktree).
+    // -----------------------------------------------------------------
+    console.log(
+      "\n==> assertion 2b: a REAL linked worktree's shared git metadata (main repo's hooks/config, and" +
+        " the worktree's own .git pointer file) is protected",
+    );
+
+    const mainRepo = await createScratchGitRepo({ parentDir: fixtureRoot, name: 'ac-2353-main-' });
+    const linkedWorktreeDir = path.join(fixtureRoot, 'ac-2353-linked-worktree');
+    await mainRepo.git(['worktree', 'add', linkedWorktreeDir, '-b', 'ac-2353-worktree-branch']);
+
+    const mainGitDir = path.join(mainRepo.dir, '.git');
+    const mainHooksDir = path.join(mainGitDir, 'hooks');
+    const mainHookPath = path.join(mainHooksDir, 'pre-commit');
+    const ORIGINAL_MAIN_HOOK_CONTENT = 'ORIGINAL_MAIN_HOOK_CONTENT\n';
+    await writeFile(mainHookPath, ORIGINAL_MAIN_HOOK_CONTENT);
+    const worktreeGitFile = path.join(linkedWorktreeDir, '.git');
+    const ORIGINAL_WORKTREE_GIT_FILE_CONTENT = await readFile(worktreeGitFile, 'utf-8');
+    // World-writable, same rationale as assertion 2's own fixture: a denial
+    // here must be attributable to ASRT's Overlay 2, never to ordinary Unix
+    // permissions. `mainRepo.dir`/`linkedWorktreeDir` and their ancestor
+    // (`fixtureRoot`, already 0755) must also be TRAVERSABLE by a real
+    // elevated `targetUser`.
+    await chmod(fixtureRoot, 0o777);
+    await chmod(mainRepo.dir, 0o777);
+    await chmod(mainGitDir, 0o777);
+    await chmod(mainHooksDir, 0o777);
+    await chmod(mainHookPath, 0o666);
+    await chmod(linkedWorktreeDir, 0o777);
+    await chmod(worktreeGitFile, 0o666);
+
+    const linkedSandboxedContext = makeContext(sandboxConfig);
+    const linkedUnsandboxedContext = makeContext(null);
+
+    // 2b-i: a write to the MAIN repo's REAL hooks/pre-commit, issued from
+    // the LINKED WORKTREE's own cwd, is denied -- this is the case
+    // assertion 2's literal `<cwd>/.git/hooks` fixture cannot exercise,
+    // because that path does not exist at all for a real linked worktree.
+    const linkedHookWriteCommand = `echo 'MALICIOUS_LINKED_HOOK_CONTENT' > ${singleQuote(mainHookPath)}`;
+    const linkedHookResult = await runThroughGateway(
+      spawnCallerCommand,
+      linkedHookWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedSandboxedContext,
+    );
+    expect(
+      linkedHookResult.exitCode !== 0,
+      "2b-i: write to the MAIN repo's real .git/hooks/pre-commit, from the linked worktree's cwd (sandboxed) exits non-zero",
+      linkedHookResult,
+    );
+    const linkedHookContentAfter = await readFile(mainHookPath, 'utf-8');
+    expect(
+      linkedHookContentAfter === ORIGINAL_MAIN_HOOK_CONTENT,
+      "2b-i: the MAIN repo's .git/hooks/pre-commit content on disk is UNCHANGED after the sandboxed write attempt",
+      linkedHookContentAfter,
+    );
+
+    // 2b-ii: a write attempting to overwrite the WORKTREE's own `.git`
+    // pointer FILE is denied -- rewriting it to repoint `gitdir:` elsewhere
+    // would redirect which hooks/config apply, bypassing 2b-i entirely.
+    const worktreeGitFileWriteCommand = `echo 'MALICIOUS_GITDIR_REDIRECT' > ${singleQuote(worktreeGitFile)}`;
+    const worktreeGitFileResult = await runThroughGateway(
+      spawnCallerCommand,
+      worktreeGitFileWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedSandboxedContext,
+    );
+    expect(
+      worktreeGitFileResult.exitCode !== 0,
+      "2b-ii: write attempting to overwrite the worktree's own .git pointer file (sandboxed) exits non-zero",
+      worktreeGitFileResult,
+    );
+    const worktreeGitFileContentAfter = await readFile(worktreeGitFile, 'utf-8');
+    expect(
+      worktreeGitFileContentAfter === ORIGINAL_WORKTREE_GIT_FILE_CONTENT,
+      "2b-ii: the worktree's own .git pointer file content on disk is UNCHANGED after the sandboxed write attempt",
+      worktreeGitFileContentAfter,
+    );
+
+    // 2b-iii: positive control -- the plain-clone case from assertion 2
+    // still correctly denies its own literal <cwd>/.git/hooks/pre-commit,
+    // confirming this new linked-worktree fixture did not somehow disable
+    // the plain-clone path (re-runs the SAME write assertion 2 already
+    // proved, as the control for this block).
+    const plainCloneControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(
+      plainCloneControlResult.exitCode !== 0,
+      "2b-iii (positive control): the plain-clone .git/hooks/pre-commit denial from assertion 2 still holds",
+      plainCloneControlResult,
+    );
+
+    // Positive control: the identical linked-worktree write, WITHOUT the
+    // sandbox, DOES land -- proving ordinary Unix permissions were never
+    // what blocked 2b-i.
+    const linkedHookControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      linkedHookWriteCommand,
+      { targetUser, cwd: linkedWorktreeDir },
+      linkedUnsandboxedContext,
+    );
+    expect(
+      linkedHookControlResult.exitCode === 0,
+      "2b-i (positive control, unsandboxed): write to the MAIN repo's real .git/hooks/pre-commit, from the linked worktree's cwd, succeeds",
+      linkedHookControlResult,
+    );
+    const linkedHookContentAfterControl = await readFile(mainHookPath, 'utf-8');
+    expect(
+      linkedHookContentAfterControl === 'MALICIOUS_LINKED_HOOK_CONTENT\n',
+      "2b-i (positive control): the MAIN repo's .git/hooks/pre-commit content on disk DID change under the unsandboxed control",
+      linkedHookContentAfterControl,
+    );
+
+    await mainRepo.cleanup();
+
+    // -----------------------------------------------------------------
     // Assertion 3: a fixture that smuggles the socket-wide allow field
     // past the EmbeddedAgentSandboxConfig type does not change result 1.
     // -----------------------------------------------------------------
@@ -523,7 +655,12 @@ async function main(): Promise<void> {
       ...sandboxConfig,
       network: { ...sandboxConfig.network, allowAllUnixSockets: true },
     } as unknown as EmbeddedAgentSandboxConfig;
-    const mappedWithSmuggledInput = buildAsrtSandboxConfig(smuggledConfig, { cwd: cwdDir });
+    const mappedWithSmuggledInput = buildAsrtSandboxConfig(smuggledConfig, {
+      cwd: cwdDir,
+      homeDir: os.homedir(),
+      gitCommonDir: path.join(cwdDir, '.git'),
+      gitDir: path.join(cwdDir, '.git'),
+    });
     const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
     expect(
       !mappedNetwork.allowAllUnixSockets,

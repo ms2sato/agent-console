@@ -170,6 +170,45 @@ describe('InteractiveProcessManager', () => {
       expect(process.sessionId).toBe('session-2');
     });
 
+    it('rejects the second of two OVERLAPPING runProcess calls that would together exceed the per-session limit (Issue #2353 CodeRabbit review: TOCTOU)', async () => {
+      // One slot below the limit, filled sequentially (each fully inserted
+      // before the next starts).
+      for (let i = 0; i < MAX_PROCESSES_PER_SESSION - 1; i++) {
+        await manager.runProcess({ ...NO_INLINE,
+          sessionId: 'session-1',
+          workerId: 'worker-1',
+          command: 'sleep 60',
+        });
+      }
+
+      // Two more calls fired WITHOUT awaiting between them: `runProcess` is
+      // an `async function`, so each call's synchronous prefix (the limit
+      // check) runs to completion before either call's first `await`
+      // (`spawnCallerCommand`) actually suspends it -- calling both inside
+      // the same `Promise.allSettled([...])` array literal reproduces
+      // exactly the overlap this reservation exists to close, regardless
+      // of how fast spawnCallerCommand itself resolves. Without the
+      // reservation, BOTH calls read the same pre-insertion
+      // `sessionProcessCount` and both pass the check, letting the session
+      // exceed MAX_PROCESSES_PER_SESSION.
+      const results = await Promise.allSettled([
+        manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'worker-1', command: 'sleep 60' }),
+        manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'worker-1', command: 'sleep 60' }),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(String(rejected[0]!.reason)).toContain(`max ${MAX_PROCESSES_PER_SESSION}`);
+
+      // The session never exceeds the limit -- not just "one call was
+      // rejected", but the actual running count stays exactly at the cap.
+      expect(manager.listProcesses('session-1').filter((p) => p.status === 'running')).toHaveLength(
+        MAX_PROCESSES_PER_SESSION,
+      );
+    });
+
     it('should run process in specified cwd when provided', async () => {
       // Use the real current directory as cwd to avoid memfs/symlink issues in CI
       const cwd = process.cwd();

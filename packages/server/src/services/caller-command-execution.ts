@@ -29,6 +29,8 @@
  * is NOT replicated by `runAsUser`'s own non-elevated branch, so collapsing
  * the two branches would leak server env vars into hook commands.
  */
+import { homedir } from 'node:os';
+import * as path from 'node:path';
 import {
   checkBashPermission,
   type BashRuleMatch,
@@ -39,6 +41,8 @@ import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
 import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
 import { writeSandboxConfigFile, deleteSandboxConfigFileSafely } from '../lib/sandbox-config-file.js';
+import { git, GitError } from '../lib/git.js';
+import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
 import { buildAsrtSandboxConfig } from './embedded-agent-sandbox-runtime.js';
 import {
@@ -161,6 +165,92 @@ export function hookCallerContextFromOriginSession(
 }
 
 /**
+ * Resolves the home directory of the OS user the wrapped command actually
+ * runs as, for Overlay 3's anchor (`buildAsrtSandboxConfig`'s `homeDir`
+ * parameter -- see `embedded-agent-sandbox-runtime.ts`'s header comment for
+ * why that module never calls `os.homedir()` itself).
+ *
+ * On the NON-elevated branch (no elevation engages for `username` --
+ * `shouldElevateForUser` false) this is the gateway process's OWN home,
+ * `os.homedir()`, unchanged from this composition's original behavior: with
+ * no elevation there is no "other" identity to resolve.
+ *
+ * On the ELEVATED branch, resolves the TARGET user's home via
+ * `lookupOsUserFn` and THROWS (fail-closed, never falling back to the
+ * gateway's own home) when that user cannot be resolved -- this mirrors
+ * `embedded-agent-sandbox-config.ts`'s `resolveHomeDir` helper, the
+ * established precedent for this exact "resolve or fail closed" shape in
+ * this codebase.
+ */
+async function resolveSandboxHomeDir(
+  username: string | null | undefined,
+  lookupOsUserFn: LookupOsUserFn,
+): Promise<string> {
+  if (!shouldElevateForUser(username)) {
+    return homedir();
+  }
+  const info = await lookupOsUserFn(username!);
+  if (info === null) {
+    throw new Error(`Could not resolve home directory for OS user '${username}' (ASRT sandbox Overlay 3 anchor)`);
+  }
+  return info.homeDir;
+}
+
+/**
+ * Resolves `cwd`'s git COMMON directory and its own git directory, run AS
+ * THE TARGET USER (the same elevation condition {@link resolveSandboxHomeDir}
+ * uses), for Overlay 2's anchors (`buildAsrtSandboxConfig`'s `gitCommonDir`
+ * / `gitDir` parameters). Uses `git rev-parse --git-common-dir` /
+ * `--git-dir` (the real primitive `resolveWorkingTreeRoot` in `lib/git.ts`
+ * already uses for the sibling `--show-toplevel` case) rather than
+ * hand-parsing the `.git` file's `gitdir:` line -- git's own resolution
+ * already handles both the plain-clone and linked-worktree cases correctly.
+ * `path.resolve(cwd, ...)` is a defensive normalization in case a future
+ * git version ever returns a relative path (this repository's git version
+ * returns an absolute path for both, measured).
+ *
+ * Falls back to the synthetic `<cwd>/.git` for BOTH when `cwd` is confirmed
+ * to not be inside any git working tree at all (e.g. a quick session with
+ * no repository): denying a path that does not exist is harmless (see the
+ * design doc's Overlay 2 section), so this preserves a graceful "nothing to
+ * protect" outcome rather than throwing out of `spawnCallerCommand`
+ * entirely for a caller whose `cwd` is not a git repository.
+ */
+async function resolveSandboxGitDirs(
+  cwd: string,
+  username: string | null | undefined,
+  gitImpl: typeof git,
+): Promise<{ gitCommonDir: string; gitDir: string }> {
+  const requestUser = shouldElevateForUser(username) ? username! : null;
+  try {
+    const [commonDirRaw, gitDirRaw] = await Promise.all([
+      gitImpl(['rev-parse', '--git-common-dir'], cwd, undefined, requestUser),
+      gitImpl(['rev-parse', '--git-dir'], cwd, undefined, requestUser),
+    ]);
+    return {
+      gitCommonDir: path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(cwd, commonDirRaw),
+      gitDir: path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(cwd, gitDirRaw),
+    };
+  } catch (error) {
+    if (error instanceof GitError && /fatal: not a git repository/.test(error.stderr)) {
+      const synthetic = path.join(cwd, '.git');
+      return { gitCommonDir: synthetic, gitDir: synthetic };
+    }
+    throw error;
+  }
+}
+
+/** Trailing DI seams for {@link spawnCallerCommand}, grouped into one options object once a third seam (beyond `spawnAsUserImpl`) was needed -- see that function's own doc comment. Every field is independently optional; a test overrides only the seam it needs. */
+export interface SpawnCallerCommandDeps {
+  /** DI seam for `resolveAsrtCliPath` (see its own doc comment in `lib/server-config.ts`). */
+  resolveAsrtCliPathImpl?: typeof resolveAsrtCliPath;
+  /** DI seam for `lookupOsUser` (Overlay 3's home-directory resolution on the elevated branch, {@link resolveSandboxHomeDir}). */
+  lookupOsUserImpl?: LookupOsUserFn;
+  /** DI seam for `git` (Overlay 2's git-common-dir/git-dir resolution, {@link resolveSandboxGitDirs}). */
+  gitImpl?: typeof git;
+}
+
+/**
  * Gateway for the long-lived-subprocess shape (`run_process` /
  * `create_conditional_wakeup`'s periodic recheck). A pure pass-through to
  * `spawnAsUserImpl` for every caller with `context.bashRules === null`
@@ -175,32 +265,46 @@ export function hookCallerContextFromOriginSession(
  * When `context.sandboxConfig` is `{status: 'resolved', config: {enabled:
  * true, ...}}`, `opts.command` is wrapped to run inside its own per-command
  * ASRT `srt` CLI process (see `docs/design/embedded-agent-os-sandbox.md`'s
- * "The gateway wrap" section): the per-command config file is written
- * immediately before the spawn and deleted once the returned subprocess's
- * `exited` promise settles. `unresolved` / `enabled: false` / `null`
- * behave EXACTLY as before this wrap was added -- `opts.command` reaches
- * `spawnAsUserImpl` unchanged.
+ * "The gateway wrap" section): Overlay 3's `homeDir` anchor and Overlay 2's
+ * `gitCommonDir`/`gitDir` anchors are resolved for the ACTUAL target OS
+ * user (`resolveSandboxHomeDir` / `resolveSandboxGitDirs`, both gated on
+ * `opts.username` the same way `spawnAsUserImpl` itself elevates), the
+ * per-command config file is written immediately before the spawn, and
+ * deleted once the returned subprocess's `exited` promise settles.
+ * `unresolved` / `enabled: false` / `null` behave EXACTLY as before this
+ * wrap was added -- `opts.command` reaches `spawnAsUserImpl` unchanged, and
+ * neither home-directory nor git-directory resolution ever runs.
  *
- * `resolveAsrtCliPathImpl()`'s call below can THROW (see `resolveAsrtCliPath`'s
- * own doc comment in `lib/server-config.ts`): in a bundled production deploy
- * with no `ASRT_CLI_PATH` configured, its package-resolution fallback has
- * nothing to fall back to. A throw there happens AFTER the config file is
- * already written but BEFORE `spawnAsUserImpl` is ever called, so this
- * function's returned promise REJECTS and the command never runs --
- * fail-closed, never fail-open (an accident of `Bun.resolveSync` throwing,
- * not a designed safety check). `resolveAsrtCliPathImpl` is a trailing DI
- * seam (mirroring `spawnAsUserImpl` immediately above it) so a test can
- * inject a controlled failure without needing a real missing-package
- * environment. See `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed
- * behavior when `ASRT_CLI_PATH` is absent" section for the two call sites'
- * concrete user-visible failure shapes.
+ * `deps.resolveAsrtCliPathImpl()`'s call below can THROW (see
+ * `resolveAsrtCliPath`'s own doc comment in `lib/server-config.ts`): in a
+ * bundled production deploy with no `ASRT_CLI_PATH` configured, its
+ * package-resolution fallback has nothing to fall back to. That call (and
+ * the home-/git-directory resolution above it) runs BEFORE the config file
+ * is written, so a throw there leaves no file behind, and this function's
+ * returned promise REJECTS and the command never runs -- fail-closed, never
+ * fail-open. `deps` groups this and the other trailing DI seams
+ * (mirroring `spawnAsUserImpl` immediately above it) so a test can inject a
+ * controlled failure without needing a real missing-package environment.
+ * See `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed behavior
+ * when `ASRT_CLI_PATH` is absent" section for the two call sites' concrete
+ * user-visible failure shapes.
+ *
+ * A throw from `spawnAsUserImpl` itself (after the config file already
+ * exists on disk) deletes the file before rethrowing -- see the inner
+ * `try`/`catch` below.
  */
 export async function spawnCallerCommand(
   opts: SpawnAsUserOpts,
   context: CallerCommandContext,
   spawnAsUserImpl: SpawnAsUserFn = spawnAsUser,
-  resolveAsrtCliPathImpl: typeof resolveAsrtCliPath = resolveAsrtCliPath,
+  deps: SpawnCallerCommandDeps = {},
 ): Promise<SpawnAsUserResult> {
+  const {
+    resolveAsrtCliPathImpl = resolveAsrtCliPath,
+    lookupOsUserImpl = lookupOsUser,
+    gitImpl = git,
+  } = deps;
+
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
   if (context.bashRules !== null) {
     const result = checkBashPermission(opts.command, context.bashRules);
@@ -211,12 +315,33 @@ export async function spawnCallerCommand(
 
   if (context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled) {
     const cwd = opts.cwd ?? process.cwd();
-    const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, { cwd });
-    const configFilePath = await writeSandboxConfigFile(asrtConfig);
+    const [homeDir, gitDirs] = await Promise.all([
+      resolveSandboxHomeDir(opts.username, lookupOsUserImpl),
+      resolveSandboxGitDirs(cwd, opts.username, gitImpl),
+    ]);
+    const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
+      cwd,
+      homeDir,
+      gitCommonDir: gitDirs.gitCommonDir,
+      gitDir: gitDirs.gitDir,
+    });
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
+    // Resolved BEFORE the config file is written: a throw here leaves no
+    // residue on disk.
     const asrtCliPath = resolveAsrtCliPathImpl().path;
-    const wrappedCommand = `exec ${asrtBunPath} ${asrtCliPath} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
-    const result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
+    const configFilePath = await writeSandboxConfigFile(asrtConfig);
+    // Both paths are shell-escaped: ASRT_CLI_PATH is operator-supplied
+    // (trimmed, not otherwise validated), and an unescaped path containing
+    // a space or shell metacharacter would split the command or run extra
+    // shell text.
+    const wrappedCommand = `exec ${shellEscape(asrtBunPath)} ${shellEscape(asrtCliPath)} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
+    let result: SpawnAsUserResult;
+    try {
+      result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
+    } catch (err) {
+      await deleteSandboxConfigFileSafely(configFilePath);
+      throw err;
+    }
     result.subprocess.exited.finally(() => {
       deleteSandboxConfigFileSafely(configFilePath).catch(() => {});
     });

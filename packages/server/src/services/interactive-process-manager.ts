@@ -159,6 +159,16 @@ export class InteractiveProcessManager {
   static readonly ELEVATED_PGID_RETRY_MS = 100;
 
   private processes = new Map<string, StoredProcess>();
+  /**
+   * Per-session count of `runProcess` calls that have reserved a slot (past
+   * the `MAX_PROCESSES_PER_SESSION` check) but have not yet either failed to
+   * spawn or been inserted into `this.processes` -- see `runProcess`'s own
+   * comment at the reservation site for why this exists: the `await
+   * spawnCallerCommand` call is a suspension point between the limit check
+   * and the insertion, where none existed before `spawnCallerCommand`
+   * became `async`.
+   */
+  private pendingSpawnsBySession = new Map<string, number>();
   private outputBuffers = new Map<string, OutputBuffer>();
   private onOutput: ProcessOutputCallback;
   private onExit: ProcessExitCallback;
@@ -237,11 +247,30 @@ export class InteractiveProcessManager {
     const sessionProcessCount = this.listProcesses(sessionId).filter(
       (p) => p.status === 'running',
     ).length;
-    if (sessionProcessCount >= MAX_PROCESSES_PER_SESSION) {
+    const pendingCount = this.pendingSpawnsBySession.get(sessionId) ?? 0;
+    if (sessionProcessCount + pendingCount >= MAX_PROCESSES_PER_SESSION) {
       throw new Error(
-        `Session ${sessionId} already has ${sessionProcessCount} running processes (max ${MAX_PROCESSES_PER_SESSION})`,
+        `Session ${sessionId} already has ${sessionProcessCount + pendingCount} running processes (max ${MAX_PROCESSES_PER_SESSION})`,
       );
     }
+    // Reserve this slot BEFORE the `await spawnCallerCommand` below -- that
+    // await is a suspension point in what was previously an atomic
+    // (no-`await`) check-then-insert sequence (`spawnCallerCommand` used to
+    // be synchronous; it gained its own async ASRT-sandbox wrap). Without
+    // the reservation, two overlapping `runProcess` calls for the
+    // same session can both pass the check above before either inserts into
+    // `this.processes`, letting the session exceed MAX_PROCESSES_PER_SESSION.
+    // Released in `finally` below, on BOTH the spawn-failure and the
+    // successful-insertion paths.
+    this.pendingSpawnsBySession.set(sessionId, pendingCount + 1);
+    let reservationReleased = false;
+    const releaseReservation = (): void => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      const current = this.pendingSpawnsBySession.get(sessionId) ?? 0;
+      if (current <= 1) this.pendingSpawnsBySession.delete(sessionId);
+      else this.pendingSpawnsBySession.set(sessionId, current - 1);
+    };
 
     const id = crypto.randomUUID();
     const inlineMs = Math.min(
@@ -280,21 +309,28 @@ export class InteractiveProcessManager {
     // `AUTH_MODE !== 'multi-user'`, the helper bypasses elevation and spawns
     // `sh -c command` directly -- byte-identical to the prior raw direct
     // shell-spawn invocation this call site used before the gateway existed.
-    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = await spawnCallerCommand(
-      {
-        username: requestUser ?? null,
-        command,
-        cwd,
-        // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
-        // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
-        // what the orphan-process sweep matches on. Nothing else about the
-        // child's environment changes.
-        env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
-        newProcessGroup: true,
-      },
-      context,
-      this.spawnAsUserFn,
-    );
+    let spawnResult: Awaited<ReturnType<typeof spawnCallerCommand>>;
+    try {
+      spawnResult = await spawnCallerCommand(
+        {
+          username: requestUser ?? null,
+          command,
+          cwd,
+          // Identity records only (BASE_URL / SESSION_ID / WORKER_ID): every
+          // descendant of the child inherits AGENT_CONSOLE_SESSION_ID, which is
+          // what the orphan-process sweep matches on. Nothing else about the
+          // child's environment changes.
+          env: buildAgentConsoleEnv({ baseUrl: this.getBaseUrl(), sessionId, workerId }),
+          newProcessGroup: true,
+        },
+        context,
+        this.spawnAsUserFn,
+      );
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = spawnResult;
 
     // Track stream completion so the exit handler can wait for all output to flush.
     const streamsDone = Promise.all([
@@ -320,6 +356,11 @@ export class InteractiveProcessManager {
       inlineResult,
     };
     this.processes.set(id, stored);
+    // The reservation has done its job once the entry is actually in the
+    // map -- release it now so it stops counting toward the limit for
+    // concurrent calls (the real entry above already counts via
+    // `listProcesses`/`status === 'running'`).
+    releaseReservation();
     if (stored.elevatedGroup) {
       subprocess.exited.then(
         () => {
