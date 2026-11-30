@@ -26,6 +26,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   originSessionId: 'session-1',
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 // The suite below pins the routing contract (output and exit arrive through the

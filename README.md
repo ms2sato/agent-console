@@ -329,7 +329,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 
 | Tool | Description |
 |------|-------------|
-| `run_process` | Start an interactive script that communicates via STDOUT/STDIN. A process that finishes within 5 seconds returns its output and exit code in the result and sends no further turn; a longer one reports back as new turns |
+| `run_process` | Start an interactive script that communicates via STDOUT/STDIN. A process that finishes within 5 seconds returns its output and exit code in the result and sends no further turn; a longer one reports back as new turns. For a terminal-agent caller, the command is checked against that same agent's own Claude Code `Bash(...)` permission deny/ask rules first — a best-effort string-matching guard, not a security boundary; a blocked command is refused with the matched rule instead of being run |
 | `write_process_response` | Send a response to a waiting interactive process |
 | `kill_process` | Terminate a running interactive process |
 | `list_processes` | List all interactive processes (useful after agent restart) |

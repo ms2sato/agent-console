@@ -53,6 +53,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   originSessionId: 'test-session',
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 // These tests observe the process callbacks, so they opt out of the inline result window.

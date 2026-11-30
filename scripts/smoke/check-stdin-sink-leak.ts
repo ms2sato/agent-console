@@ -121,6 +121,7 @@ const SMOKE_CONTEXT: CallerCommandContext = {
   originSessionId: null,
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 if (process.platform !== 'linux') {

@@ -70,6 +70,7 @@
 #   - check-hook-command-elevated-delivery.ts
 #   - check-run-as-user-delivery.ts
 #   - check-spawn-as-user-delivery.ts
+#   - check-run-process-bash-permission-gate.ts (default arm + --expect-unblocked polarity arm, Issue #2348)
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -2049,6 +2050,13 @@ if [ "$SMOKES" -eq 1 ]; then
   # The same delivery on spawnAsUser's long-lived path: run_process (interactive
   # stdin) and the conditional-wakeup shape (stdin closed at once).
   run_smoke "check-spawn-as-user-delivery" "check-spawn-as-user-delivery.ts" alice
+  # run_process Bash permission gate (Issue #2348): a terminal-agent
+  # caller's own Claude Code Bash deny/ask rules apply to run_process. The
+  # polarity arm overrides the settings resolver to empty rules and asserts
+  # the SAME deny-matching command now succeeds, confirming the apparatus
+  # actually reaches the gate rather than merely never tripping it.
+  run_smoke "check-run-process-bash-permission-gate" "check-run-process-bash-permission-gate.ts" alice
+  run_smoke "check-run-process-bash-permission-gate:expect-unblocked" "check-run-process-bash-permission-gate.ts" alice --expect-unblocked
 
   echo
   echo "=== smoke summary (exit codes) ==="

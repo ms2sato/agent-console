@@ -4,6 +4,7 @@ import {
   runCallerHookCommand,
   unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  BashPermissionDeniedError,
   type CallerCommandContext,
 } from '../caller-command-execution.js';
 import type { RunAsUserOpts, RunAsUserResult, SpawnAsUserOpts } from '../privilege-elevation.js';
@@ -15,6 +16,7 @@ const TEST_CONTEXT: CallerCommandContext = {
   originSessionId: 'session-1',
   isDesignatedOrchestrator: false,
   sandboxConfig: null,
+  bashRules: null,
 };
 
 /**
@@ -66,6 +68,67 @@ function fakeSubprocess(): FakeSubprocess {
   };
 }
 
+describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
+  it('context.bashRules: null -> unchanged behavior (spawn mock IS invoked, no new code path)', () => {
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+
+    const result = spawnCallerCommand(
+      { username: null, command: 'rm -rf /tmp/x' },
+      TEST_CONTEXT, // bashRules: null
+      spawnAsUserImpl,
+    );
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(result).toBe(fakeResult);
+  });
+
+  it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      throw new Error('spawnAsUserImpl must not be called when the command is blocked');
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] },
+    };
+
+    expect(() =>
+      spawnCallerCommand({ username: null, command: 'rm -rf /tmp/x' }, context, spawnAsUserImpl),
+    ).toThrow(BashPermissionDeniedError);
+    expect(spawnCalls).toHaveLength(0);
+  });
+
+  it('context.bashRules non-null + no match -> passes through to spawnAsUserImpl', () => {
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] },
+    };
+
+    const result = spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(result).toBe(fakeResult);
+  });
+});
+
 describe('spawnCallerCommand (Issue #2333)', () => {
   it('passes opts through to spawnAsUserImpl unchanged (no mutation)', () => {
     const opts: SpawnAsUserOpts = { username: 'alice', command: 'echo hi', cwd: '/tmp', newProcessGroup: true };
@@ -96,7 +159,13 @@ describe('spawnCallerCommand (Issue #2333)', () => {
       });
       freshSpawnCallerCommand(
         { username: null, command: 'echo hi' },
-        { callerKind: 'embedded-agent', originSessionId: 'sess-42', isDesignatedOrchestrator: true, sandboxConfig: null },
+        {
+          callerKind: 'embedded-agent',
+          originSessionId: 'sess-42',
+          isDesignatedOrchestrator: true,
+          sandboxConfig: null,
+          bashRules: null,
+        },
         () => fakeResult,
       );
 
@@ -108,6 +177,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
         originSessionId: 'sess-42',
         isDesignatedOrchestrator: true,
         sandboxConfig: null,
+        bashRules: null,
         command: 'echo hi',
       });
     } finally {
@@ -123,6 +193,7 @@ describe('unattributedHookCallerContext / hookCallerContextFromOriginSession (Is
       originSessionId: null,
       isDesignatedOrchestrator: false,
       sandboxConfig: null,
+      bashRules: null,
     });
   });
 
@@ -136,6 +207,7 @@ describe('unattributedHookCallerContext / hookCallerContextFromOriginSession (Is
       originSessionId: 'parent-session-1',
       isDesignatedOrchestrator: false,
       sandboxConfig: null,
+      bashRules: null,
     });
   });
 });
@@ -449,6 +521,7 @@ describe('runCallerHookCommand (Issue #2333)', () => {
               originSessionId: 'sess-7',
               isDesignatedOrchestrator: false,
               sandboxConfig: null,
+              bashRules: null,
             },
             runAsUserImpl,
           });

@@ -137,6 +137,10 @@ export class ConditionalWakeupManager {
         // Not resolved for the periodic recheck -- only `run_process`'s
         // own MCP handler threads a resolved sandbox config.
         sandboxConfig: null,
+        // Bash permission rules are a `run_process`-only gate (Layer 2 PR
+        // B2); `create_conditional_wakeup`'s periodic recheck stays
+        // deferred to #2334, same as sandboxConfig above.
+        bashRules: null,
       };
     }
     const pseudoCaller = { sessionId, workerId, userId: '' };
@@ -149,8 +153,14 @@ export class ConditionalWakeupManager {
       this.repositoryManager,
     );
     // Not resolved for the periodic recheck -- only `run_process`'s own MCP
-    // handler threads a resolved sandbox config.
-    return { callerKind, originSessionId: sessionId, isDesignatedOrchestrator, sandboxConfig: null };
+    // handler threads a resolved sandbox config or bash permission rules.
+    return {
+      callerKind,
+      originSessionId: sessionId,
+      isDesignatedOrchestrator,
+      sandboxConfig: null,
+      bashRules: null,
+    };
   }
 
   createWakeup(params: {
