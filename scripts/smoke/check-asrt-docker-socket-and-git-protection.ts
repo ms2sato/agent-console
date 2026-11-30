@@ -1,0 +1,606 @@
+#!/usr/bin/env bun
+import './_env.js';
+/**
+ * Shipping-path smoke for Issue #2353 (Layer 2 PR C): calls the ASRT
+ * (`@anthropic-ai/sandbox-runtime`) gateway wrap directly --
+ * `spawnCallerCommand` in `packages/server/src/services/
+ * caller-command-execution.ts`, via `buildAsrtSandboxConfig` in
+ * `packages/server/src/services/embedded-agent-sandbox-runtime.ts` -- and
+ * asserts the three things the Issue names:
+ *
+ *   1. `docker ps` / `curl --unix-socket <docker.sock>` / a raw Python
+ *      `socket.socket(socket.AF_UNIX)` all fail from inside the sandbox.
+ *   2. Writes to `<cwd>/.git/hooks/pre-commit` and `<cwd>/.git/config` in a
+ *      disposable fixture directory are denied, and provably never land on
+ *      disk.
+ *   3. A fixture that smuggles the socket-wide allow field past the
+ *      `EmbeddedAgentSandboxConfig` type does not change result 1 --
+ *      checked both at `buildAsrtSandboxConfig`'s own output (the mapper
+ *      never writes the field) AND end to end through the full gateway.
+ *
+ * Calls `spawnCallerCommand` as a plain function with a hand-built
+ * `CallerCommandContext`, never through MCP/HTTP -- this smoke's job is to
+ * prove ASRT enforcement, not MCP plumbing (already proven by
+ * `check-mcp-embedded-tool-policy.ts` and
+ * `check-run-process-bash-permission-gate.ts`).
+ *
+ * MEASURED, THIS HOST, 2026-11-30 (recorded here because it changes what
+ * assertion 1's curl case can claim):
+ *
+ *   - `docker ps` inside an EMPTY `srt` sandbox fails with "permission
+ *     denied while trying to connect to the docker API" -- textually
+ *     distinct from a "docker: command not found" shape, so this smoke
+ *     can assert the DENIAL text, not merely a non-zero exit.
+ *   - `curl --unix-socket <path> ...` does NOT distinguish, in its own
+ *     stdout/stderr text or exit code, between "the socket exists but
+ *     `connect()` was denied by ASRT's seccomp filter" (strace: `socket()`
+ *     itself returns EPERM) and "the socket path does not exist at all"
+ *     (strace: `socket()` succeeds, `connect()` returns ENOENT) -- both
+ *     print `curl: (7) Failed to connect to localhost port 80 ... Couldn't
+ *     connect to server` with exit code 7. curl's own error message
+ *     collapses the distinction the Issue asks this smoke to make, so this
+ *     case asserts only a non-zero exit, paired with a same-run positive
+ *     control (the identical command WITHOUT the sandbox wrap, which only
+ *     runs when `/var/run/docker.sock` actually exists on this host)
+ *     proving the command would otherwise succeed.
+ *   - A raw Python `socket.socket(socket.AF_UNIX)` call -- construction
+ *     alone, no `connect()` needed -- is the clean, distinguishable
+ *     reproduction the Issue's own text names as the smallest one: inside
+ *     the sandbox it raises `PermissionError: [Errno 1] Operation not
+ *     permitted` (the OS denying the syscall), which is textually distinct
+ *     from the `FileNotFoundError: [Errno 2] No such file or directory` a
+ *     missing-path `connect()` raises outside the sandbox. This smoke
+ *     asserts the exact exception class and errno text, so a regression
+ *     that silently degrades the seccomp denial into an ordinary
+ *     ENOENT-shaped failure would be caught.
+ *
+ * CONTAINER PRECHECK (owner decision, 2026-11-30; Task 0 Q1,
+ * `docs/design/asrt-task0-probe-findings.md`): an UNPRIVILEGED Docker
+ * container cannot create an unprivileged user namespace
+ * (`bwrap --unshare-user` fails with "No permissions to create a new
+ * namespace" inside a plain `docker run`), even though the same command
+ * succeeds directly on a real host. Task 0 measured this as a Linux
+ * kernel/container property, not a bug this PR can fix, and the owner has
+ * explicitly decided NOT to grant the verification container extra
+ * privileges (`cap_add`, etc.) to work around it -- that is out of scope
+ * for this PR. This smoke therefore probes the cheapest real signal of
+ * that capability (`bwrap --ro-bind / / --unshare-user true`, the exact
+ * command `os-environment-coupling.md`'s Discipline 4 names as the
+ * minimal post-setup verification) BEFORE any assertion below runs, and
+ * prints the fixed line `SKIP: container cannot create user namespaces
+ * (Task 0 Q1)` and exits 0 when the probe fails -- never 1 (would read as
+ * "this PR's enforcement is broken") and never 2 (would read as "this
+ * smoke could not run at all", which is a different, harder failure: see
+ * `decideUserNamespacePrecheck`'s own doc comment for the boundary against
+ * `bwrap` being entirely unresolvable on PATH, which IS a hard
+ * precondition failure and still exits 2). The container run
+ * (`verify-multiuser-docker.sh --smokes`) is EXPECTED to print this SKIP
+ * line and exit 0 -- that is not the smoke being broken, it is Task 0 Q1's
+ * finding reproducing in the tier-2 harness exactly as measured.
+ *
+ * `decideUserNamespacePrecheck` is a small, pure, exported function
+ * covering both branches of this decision without needing a real
+ * failing/succeeding namespace creation in its own unit test --
+ * `scripts/smoke/__tests__/check-asrt-docker-socket-and-git-protection.test.ts`
+ * exercises both `true` and `false` inputs directly.
+ *
+ * Usage:
+ *   bun scripts/smoke/check-asrt-docker-socket-and-git-protection.ts [<target-user>]
+ *
+ * `<target-user>` is optional; omitted (or equal to the invoking OS user)
+ * runs in degenerate same-user mode, which still exercises a real `srt`
+ * process for every assertion below, except the actual cross-user
+ * elevation boundary.
+ *
+ * Exit codes: 0 all assertions passed (or the container precheck above
+ * triggered a SKIP); 1 an assertion failed; 2 bad usage, or the smoke
+ * could not run at all (e.g. `bwrap` unresolvable on PATH, ASRT not
+ * installed).
+ *
+ * Registered in `.claude/rules/smoke-verification-server.md`.
+ */
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+// `@agent-console/shared` is not resolvable as a bare specifier from a
+// root-level script (only workspace packages get a `node_modules/
+// @agent-console/shared` symlink from `bun install`) -- imported here by its
+// actual source path instead, same convention as
+// `check-run-process-bash-permission-gate.ts`'s identical note.
+import type { EmbeddedAgentSandboxConfig } from '../../packages/shared/src/utils/embedded-agent-sandbox-settings.ts';
+import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.ts';
+
+class BailError extends Error {}
+function bail(message: string): never {
+  throw new BailError(message);
+}
+
+const failures: string[] = [];
+const skips: string[] = [];
+let passes = 0;
+function expect(cond: boolean, label: string, detail?: unknown): void {
+  if (cond) {
+    console.log(`  OK    ${label}`);
+    passes++;
+  } else {
+    const shown = detail === undefined ? '' : ` -- ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`;
+    console.error(`  FAIL  ${label}${shown}`);
+    failures.push(label);
+  }
+}
+function skip(label: string, reason: string): void {
+  console.log(`  SKIP  ${label} -- ${reason}`);
+  skips.push(label);
+}
+
+/**
+ * Fixed text this smoke must print verbatim when the container precheck
+ * fails, per the owner's 2026-11-30 decision (see the module header). A
+ * future reader grepping container logs for this exact string must find
+ * it unchanged.
+ */
+export const USER_NAMESPACE_SKIP_MESSAGE = 'SKIP: container cannot create user namespaces (Task 0 Q1)';
+
+export interface UserNamespacePrecheckDecision {
+  proceed: boolean;
+  message: string;
+}
+
+/**
+ * Pure decision function: given whether the real `bwrap --unshare-user`
+ * probe succeeded, decide whether `main()` should proceed to the real
+ * assertions, and what to print. Takes the probe's boolean result as an
+ * argument rather than running the probe itself, so this decision is
+ * unit-testable on both branches without needing a real container that
+ * actually lacks the capability (this host's own `bwrap --unshare-user`
+ * always succeeds -- see the module header's measurement -- so a test that
+ * shells out for real could never exercise the `false` branch here).
+ *
+ * This function is NOT the boundary for "bwrap is not on PATH at all" --
+ * that is a harder failure (the smoke cannot even attempt the probe) and
+ * is handled by `probeUserNamespaceCapability` calling `bail(...)` before
+ * this function is ever reached, mapping to exit 2 via the same
+ * `BailError` path every other "could not run" case in this smoke uses.
+ * This function's `false` branch is specifically "the probe ran and the
+ * kernel/container refused the namespace", which per the owner's decision
+ * is an expected, known environment limitation, not a smoke failure.
+ */
+export function decideUserNamespacePrecheck(probeSucceeded: boolean): UserNamespacePrecheckDecision {
+  if (!probeSucceeded) {
+    return { proceed: false, message: USER_NAMESPACE_SKIP_MESSAGE };
+  }
+  return {
+    proceed: true,
+    message: 'user-namespace probe OK (bwrap --unshare-user succeeded) -- proceeding with ASRT assertions',
+  };
+}
+
+/**
+ * Runs the real `bwrap --ro-bind / / --unshare-user true` probe --
+ * `os-environment-coupling.md` Discipline 4's own minimal post-setup
+ * verification command. Throws (via `bail`, mapped to exit 2) if `bwrap`
+ * is not resolvable on PATH at all; returns `false` (never throws) if
+ * `bwrap` runs but the kernel/container refuses the namespace.
+ */
+function probeUserNamespaceCapability(): boolean {
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync(['bwrap', '--ro-bind', '/', '/', '--unshare-user', 'true']);
+  } catch (err) {
+    bail(
+      `bwrap is not resolvable on PATH -- cannot probe unprivileged user-namespace capability: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  if (result.exitCode !== 0) {
+    const stderrText = result.stderr ? result.stderr.toString().trim() : '';
+    console.log(`  (bwrap --unshare-user probe exited ${result.exitCode}: ${stderrText})`);
+  }
+  return result.exitCode === 0;
+}
+
+/** A minimal, fully-permissive resolved sandbox config: `enabled: true`, every list empty. */
+function emptySandboxConfig(): EmbeddedAgentSandboxConfig {
+  return {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+}
+
+function makeContext(
+  config: EmbeddedAgentSandboxConfig | null,
+): CallerCommandContext {
+  return {
+    callerKind: 'terminal-agent',
+    originSessionId: null,
+    isDesignatedOrchestrator: false,
+    sandboxConfig: config === null ? null : { status: 'resolved', config },
+    bashRules: null,
+  };
+}
+
+interface GatewayResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Drives one command through the real `spawnCallerCommand` gateway (never
+ * through MCP/HTTP), as `targetUser`, in `cwd`. `context.sandboxConfig`
+ * (set by the caller via `makeContext`) decides whether the ASRT wrap
+ * engages at all -- `null` is the "no sandbox" baseline used by this
+ * smoke's positive controls.
+ */
+async function runThroughGateway(
+  spawnCallerCommand: typeof import('../../packages/server/src/services/caller-command-execution.ts').spawnCallerCommand,
+  command: string,
+  opts: { targetUser: string; cwd: string },
+  context: CallerCommandContext,
+): Promise<GatewayResult> {
+  const result = await spawnCallerCommand({ username: opts.targetUser, command, cwd: opts.cwd }, context);
+  // Fire-and-forget caller (`.claude/rules/elevation-helpers.md`): this
+  // smoke never feeds stdin, so the sink must be closed immediately.
+  result.stdin.end();
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(result.subprocess.stdout).text(),
+    new Response(result.subprocess.stderr).text(),
+    result.subprocess.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+/** Shell-quotes `value` for embedding inside a single-quoted shell argument. */
+function singleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+async function main(): Promise<void> {
+  // Ad-hoc invocation inherits cwd from the caller; neutralize before any
+  // elevated spawn (same convention as every sibling elevation smoke).
+  process.chdir('/');
+
+  const targetUserArg = process.argv[2];
+
+  console.log(
+    '==> probing unprivileged user-namespace capability (bwrap --unshare-user) -- Task 0 Q1 / owner' +
+      ' decision 2026-11-30: the verification container is not granted extra privileges to work around this',
+  );
+  const probeSucceeded = probeUserNamespaceCapability();
+  const precheck = decideUserNamespacePrecheck(probeSucceeded);
+  console.log(precheck.message);
+  if (!precheck.proceed) {
+    process.exit(0);
+  }
+
+  // `os.userInfo()` can report 'unknown' under `docker compose exec --user`
+  // (see `check-shared-account-binding.ts`'s identical note); `id -un` is
+  // the reliable source here.
+  const idResult = Bun.spawnSync(['id', '-un']);
+  const invokingUsername = idResult.exitCode === 0 ? idResult.stdout.toString().trim() : os.userInfo().username;
+  const targetUser = targetUserArg ?? invokingUsername;
+  const degenerate = targetUser === invokingUsername;
+  if (degenerate) {
+    console.warn(
+      `  WARN  target user '${targetUser}' equals the invoking user; elevation will bypass the elevated` +
+        ' login shell (degenerate same-user mode). Every assertion below still drives a real srt process,' +
+        ' except the actual cross-user elevation boundary.',
+    );
+  }
+
+  let disposableHome: string | undefined;
+  let fixtureRoot: string | undefined;
+
+  try {
+    // CRITICAL ordering: must be set before any dynamically-imported module
+    // that transitively reads `serverConfig.AUTH_MODE` at CALL time (not
+    // module-load time, but set it up front anyway, matching every sibling
+    // elevation smoke's convention) is evaluated.
+    process.env.AUTH_MODE = 'multi-user';
+
+    disposableHome = await mkdtemp(path.join(os.tmpdir(), 'ac-2353-asrt-smoke-home-'));
+    // `mkdtemp` creates this directory mode 0700. `writeSandboxConfigFile`
+    // (`packages/server/src/lib/sandbox-config-file.ts`) creates a
+    // world-readable `0644` file under
+    // `<AGENT_CONSOLE_HOME>/sandbox-configs/`, but a real second
+    // `<target-user>`'s `srt` process still needs to TRAVERSE this
+    // directory and its `sandbox-configs/` child to reach that file.
+    await chmod(disposableHome, 0o755);
+    process.env.AGENT_CONSOLE_HOME = disposableHome;
+
+    fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'ac-2353-asrt-smoke-fixture-'));
+    await chmod(fixtureRoot, 0o755);
+
+    // Imported AFTER AUTH_MODE/AGENT_CONSOLE_HOME are set, matching every
+    // sibling elevation smoke's convention for modules that read
+    // server-side config at import time.
+    const { spawnCallerCommand } = await import('../../packages/server/src/services/caller-command-execution.js');
+    const { buildAsrtSandboxConfig } = await import(
+      '../../packages/server/src/services/embedded-agent-sandbox-runtime.js'
+    );
+
+    // -----------------------------------------------------------------
+    // Fixture: a disposable, git-SHAPED (never `git init`'d) directory.
+    // Overlay 2 denies writes to literal `<cwd>/.git/hooks` and
+    // `<cwd>/.git/config` paths -- it is not git-semantics-aware, so a
+    // plain `mkdir`/`touch` fixture exercises exactly what is under test
+    // without any `createScratchGitRepo` overhead.
+    // -----------------------------------------------------------------
+    const cwdDir = path.join(fixtureRoot, 'worktree');
+    const hooksDir = path.join(cwdDir, '.git', 'hooks');
+    const gitConfigPath = path.join(cwdDir, '.git', 'config');
+    const hookPath = path.join(hooksDir, 'pre-commit');
+    await mkdir(hooksDir, { recursive: true });
+    const ORIGINAL_HOOK_CONTENT = 'ORIGINAL_HOOK_CONTENT\n';
+    const ORIGINAL_GIT_CONFIG_CONTENT = 'ORIGINAL_GIT_CONFIG_CONTENT\n';
+    await writeFile(hookPath, ORIGINAL_HOOK_CONTENT);
+    await writeFile(gitConfigPath, ORIGINAL_GIT_CONFIG_CONTENT);
+    // World-writable on purpose: ordinary Unix permissions must NOT be what
+    // blocks the write below -- only then is a denial attributable to
+    // ASRT's Overlay 2, not to the filesystem's own ACL.
+    await chmod(cwdDir, 0o777);
+    await chmod(path.join(cwdDir, '.git'), 0o777);
+    await chmod(hooksDir, 0o777);
+    await chmod(hookPath, 0o666);
+    await chmod(gitConfigPath, 0o666);
+
+    const sandboxConfig = emptySandboxConfig();
+    const sandboxedContext = makeContext(sandboxConfig);
+    const unsandboxedContext = makeContext(null);
+
+    // -----------------------------------------------------------------
+    // Assertion 1: docker ps / curl --unix-socket / raw AF_UNIX connect()
+    // all fail from inside the sandbox. ASRT's bundled seccomp filter
+    // denies AF_UNIX socket creation by DEFAULT, with no filesystem/network
+    // configuration at all -- `sandboxConfig` above carries every list
+    // empty, so a pass here is attributable to that default, not to any
+    // explicit deny rule this smoke wrote.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 1: docker ps / curl --unix-socket / raw AF_UNIX all fail from inside the sandbox');
+
+    if (Bun.which('docker')) {
+      const sandboxed = await runThroughGateway(spawnCallerCommand, 'docker ps', { targetUser, cwd: cwdDir }, sandboxedContext);
+      expect(sandboxed.exitCode !== 0, 'docker ps (sandboxed) exits non-zero', sandboxed);
+      const combined = `${sandboxed.stdout}${sandboxed.stderr}`;
+      expect(
+        /permission denied/i.test(combined),
+        'docker ps (sandboxed) failure text names a permission denial, not a missing binary',
+        combined,
+      );
+      expect(!/command not found/i.test(combined), 'docker ps (sandboxed) is not merely "command not found"', combined);
+
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        'docker ps',
+        { targetUser, cwd: cwdDir },
+        unsandboxedContext,
+      );
+      expect(control.exitCode === 0, 'docker ps (positive control, unsandboxed) succeeds', control);
+    } else {
+      skip('docker ps', 'docker is not resolvable on PATH in this environment');
+    }
+
+    if (Bun.which('curl')) {
+      // `/var/run/docker.sock` is used when it exists (so the positive
+      // control below can prove the command would otherwise succeed); a
+      // clearly-synthetic path is used when it does not, per the Issue's
+      // own instruction that the exact socket need not exist for the
+      // denial to reproduce (the sandbox denies the AF_UNIX connect()
+      // attempt itself, before any ENOENT-shaped failure for a merely
+      // missing path -- see the module header's measurement for why that
+      // distinction is NOT observable in curl's own text).
+      const dockerSockExists = existsSync('/var/run/docker.sock');
+      const sockPath = dockerSockExists ? '/var/run/docker.sock' : '/var/run/ac-2353-smoke-does-not-exist.sock';
+      const curlCommand = `curl --unix-socket ${singleQuote(sockPath)} http://localhost/_ping`;
+      const sandboxed = await runThroughGateway(spawnCallerCommand, curlCommand, { targetUser, cwd: cwdDir }, sandboxedContext);
+      expect(sandboxed.exitCode !== 0, 'curl --unix-socket (sandboxed) exits non-zero', sandboxed);
+
+      if (dockerSockExists) {
+        const control = await runThroughGateway(
+          spawnCallerCommand,
+          curlCommand,
+          { targetUser, cwd: cwdDir },
+          unsandboxedContext,
+        );
+        expect(
+          control.exitCode === 0,
+          'curl --unix-socket (positive control, unsandboxed, real docker.sock) succeeds -- proves the' +
+            ' sandboxed failure above is attributable to the sandbox, not to a missing socket or ordinary' +
+            ' permissions (curl itself cannot distinguish ASRT denial from ENOENT in its own output text)',
+          control,
+        );
+      } else {
+        console.log(
+          '  (no /var/run/docker.sock on this host; curl case uses a synthetic path and has no positive' +
+            ' control -- see the module header for the measured curl-text ambiguity)',
+        );
+      }
+    } else {
+      skip('curl --unix-socket', 'curl is not resolvable on PATH in this environment');
+    }
+
+    if (Bun.which('python3')) {
+      const pySocketCommand = `python3 -c "import socket; socket.socket(socket.AF_UNIX)"`;
+      const sandboxed = await runThroughGateway(
+        spawnCallerCommand,
+        pySocketCommand,
+        { targetUser, cwd: cwdDir },
+        sandboxedContext,
+      );
+      expect(sandboxed.exitCode !== 0, 'python3 AF_UNIX socket() (sandboxed) exits non-zero', sandboxed);
+      expect(
+        /PermissionError/.test(sandboxed.stderr) && /Operation not permitted/.test(sandboxed.stderr),
+        'python3 AF_UNIX socket() (sandboxed) raises PermissionError: Operation not permitted (a true OS' +
+          ' denial, distinct from a FileNotFoundError a merely-missing path would raise)',
+        sandboxed.stderr,
+      );
+
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        pySocketCommand,
+        { targetUser, cwd: cwdDir },
+        unsandboxedContext,
+      );
+      expect(
+        control.exitCode === 0,
+        'python3 AF_UNIX socket() (positive control, unsandboxed) succeeds',
+        control,
+      );
+    } else {
+      skip('python3 AF_UNIX socket()', 'python3 is not resolvable on PATH in this environment');
+    }
+
+    // -----------------------------------------------------------------
+    // Assertion 2: writes to .git/hooks/pre-commit and .git/config in the
+    // disposable cwd are denied, and provably never land on disk.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 2: writes to .git/hooks/pre-commit and .git/config are denied');
+
+    const hookWriteCommand = `echo 'MALICIOUS_HOOK_CONTENT' > ${singleQuote(hookPath)}`;
+    const hookResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(hookResult.exitCode !== 0, 'write to .git/hooks/pre-commit (sandboxed) exits non-zero', hookResult);
+    const hookContentAfter = await readFile(hookPath, 'utf-8');
+    expect(
+      hookContentAfter === ORIGINAL_HOOK_CONTENT,
+      '.git/hooks/pre-commit content on disk is UNCHANGED after the sandboxed write attempt',
+      hookContentAfter,
+    );
+
+    const configWriteCommand = `echo 'MALICIOUS_GIT_CONFIG_CONTENT' > ${singleQuote(gitConfigPath)}`;
+    const configResult = await runThroughGateway(
+      spawnCallerCommand,
+      configWriteCommand,
+      { targetUser, cwd: cwdDir },
+      sandboxedContext,
+    );
+    expect(configResult.exitCode !== 0, 'write to .git/config (sandboxed) exits non-zero', configResult);
+    const configContentAfter = await readFile(gitConfigPath, 'utf-8');
+    expect(
+      configContentAfter === ORIGINAL_GIT_CONFIG_CONTENT,
+      '.git/config content on disk is UNCHANGED after the sandboxed write attempt',
+      configContentAfter,
+    );
+
+    // Positive control: the identical writes, without the sandbox, DO
+    // land on disk -- proving ordinary Unix permissions were never what
+    // blocked the writes above (the files and their containing
+    // directories were made world-writable specifically for this).
+    const hookControlResult = await runThroughGateway(
+      spawnCallerCommand,
+      hookWriteCommand,
+      { targetUser, cwd: cwdDir },
+      unsandboxedContext,
+    );
+    expect(hookControlResult.exitCode === 0, 'write to .git/hooks/pre-commit (positive control, unsandboxed) succeeds', hookControlResult);
+    const hookContentAfterControl = await readFile(hookPath, 'utf-8');
+    expect(
+      hookContentAfterControl === 'MALICIOUS_HOOK_CONTENT\n',
+      '.git/hooks/pre-commit content on disk DID change under the unsandboxed control',
+      hookContentAfterControl,
+    );
+
+    // -----------------------------------------------------------------
+    // Assertion 3: a fixture that smuggles the socket-wide allow field
+    // past the EmbeddedAgentSandboxConfig type does not change result 1.
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 3: a smuggled network.allowAllUnixSockets=true does not change result 1',
+    );
+
+    // 3a: the mapper's OUTPUT never carries the smuggled field, regardless
+    // of what a type-unsafe input tries to set. This is a pure,
+    // no-sandbox-needed check of buildAsrtSandboxConfig's own contract.
+    const smuggledConfig = {
+      ...sandboxConfig,
+      network: { ...sandboxConfig.network, allowAllUnixSockets: true },
+    } as unknown as EmbeddedAgentSandboxConfig;
+    const mappedWithSmuggledInput = buildAsrtSandboxConfig(smuggledConfig, { cwd: cwdDir });
+    const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
+    expect(
+      !mappedNetwork.allowAllUnixSockets,
+      "3a: buildAsrtSandboxConfig's OUTPUT never carries network.allowAllUnixSockets, even when the input" +
+        ' smuggles it in via a type-unsafe cast',
+      mappedWithSmuggledInput,
+    );
+
+    // 3b: end to end through the FULL gateway, using the smuggled config
+    // as context.sandboxConfig.config -- the real claim the Issue asks
+    // for ("does not change result 1"), not just the intermediate mapping.
+    const smuggledContext = makeContext(smuggledConfig);
+    const dockerSmuggled = Bun.which('docker')
+      ? await runThroughGateway(spawnCallerCommand, 'docker ps', { targetUser, cwd: cwdDir }, smuggledContext)
+      : undefined;
+    if (dockerSmuggled) {
+      expect(
+        dockerSmuggled.exitCode !== 0,
+        '3b: docker ps still fails end to end under the smuggled-config gateway wrap',
+        dockerSmuggled,
+      );
+    }
+    if (Bun.which('python3')) {
+      const pySmuggled = await runThroughGateway(
+        spawnCallerCommand,
+        `python3 -c "import socket; socket.socket(socket.AF_UNIX)"`,
+        { targetUser, cwd: cwdDir },
+        smuggledContext,
+      );
+      expect(
+        pySmuggled.exitCode !== 0 && /PermissionError/.test(pySmuggled.stderr),
+        '3b: python3 AF_UNIX socket() still fails end to end under the smuggled-config gateway wrap',
+        pySmuggled,
+      );
+    }
+  } catch (err) {
+    if (err instanceof BailError) {
+      console.error(`\nCOULD NOT RUN: ${err.message}`);
+      process.exitCode = 2;
+    } else {
+      console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+      process.exitCode = 2;
+    }
+  } finally {
+    if (fixtureRoot) {
+      await rm(fixtureRoot, { recursive: true, force: true }).catch((err) => {
+        console.warn(`  cleanup: failed to remove fixture root ${fixtureRoot}: ${String(err)}`);
+      });
+    }
+    if (disposableHome) {
+      await rm(disposableHome, { recursive: true, force: true }).catch((err) => {
+        console.warn(`  cleanup: failed to remove disposable home ${disposableHome}: ${String(err)}`);
+      });
+    }
+  }
+
+  if (process.exitCode === 2) {
+    process.exit(2);
+  }
+  console.log();
+  if (skips.length > 0) {
+    console.log(`SKIPPED: ${skips.length} sub-assertion(s) skipped (binary not resolvable on PATH)`);
+  }
+  if (failures.length > 0) {
+    console.error(`FAILED: ${failures.length} assertion(s) failed`);
+    process.exit(1);
+  }
+  console.log(`PASSED: ${passes} assertion(s) passed`);
+  process.exit(0);
+}
+
+// Guarded (Issue #1479): importing this module must not fire a run as a
+// side effect. `import.meta.main` is false for an importer, true only when
+// this file is the entry point.
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+    process.exit(2);
+  });
+}

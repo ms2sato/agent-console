@@ -71,6 +71,12 @@
 #   - check-run-as-user-delivery.ts
 #   - check-spawn-as-user-delivery.ts
 #   - check-run-process-bash-permission-gate.ts (default arm + --expect-unblocked polarity arm, Issue #2348)
+#   - check-asrt-docker-socket-and-git-protection.ts (Issue #2353; EXPECTED
+#     to print the fixed "SKIP: container cannot create user namespaces
+#     (Task 0 Q1)" line and exit 0 here -- an unprivileged container cannot
+#     create an unprivileged user namespace, per Task 0's own finding, and
+#     the owner decided not to grant this container extra privileges to
+#     work around it)
 #
 # Not run here, real-host only: a `claude` login inside the container and
 # therefore every billable smoke; vendor credentials (e.g. Bedrock) in a
@@ -2057,6 +2063,11 @@ if [ "$SMOKES" -eq 1 ]; then
   # actually reaches the gate rather than merely never tripping it.
   run_smoke "check-run-process-bash-permission-gate" "check-run-process-bash-permission-gate.ts" alice
   run_smoke "check-run-process-bash-permission-gate:expect-unblocked" "check-run-process-bash-permission-gate.ts" alice --expect-unblocked
+  # ASRT docker-socket and git-metadata protection (Issue #2353). This
+  # container cannot create an unprivileged user namespace (Task 0 Q1), so
+  # this is EXPECTED to print the fixed SKIP line and exit 0 here, not to
+  # exercise the real assertions -- see this smoke's own header comment.
+  run_smoke "check-asrt-docker-socket-and-git-protection" "check-asrt-docker-socket-and-git-protection.ts" alice
 
   echo
   echo "=== smoke summary (exit codes) ==="
