@@ -1,9 +1,13 @@
 import { describe, it, expect } from 'bun:test';
 import {
   findCredentialedProxyEnvAssignments,
+  findKeyValueCredentialedProxyAssignments,
+  findSetenvCredentialedProxyAssignments,
   redactProxyCredential,
   extractHostPort,
   extractUserinfo,
+  extractSocatListenPort,
+  deriveSetenvProxyTargets,
   splitHostPort,
   basicAuthFromUserinfo,
   isSocatProcessLine,
@@ -158,6 +162,104 @@ describe('isSocatProcessLine', () => {
 
   it('does not match an unrelated line (boundary)', () => {
     expect(isSocatProcessLine('alice 999 1 sleep 60')).toBe(false);
+  });
+});
+
+// Issue #2353 CodeRabbit review (Finding 2): the Linux --setenv proxy form
+// must connect to the socat bridge's own HOST-SIDE listen port, never to
+// the sandbox-internal value found inside the --setenv assignment itself.
+describe('findKeyValueCredentialedProxyAssignments / findSetenvCredentialedProxyAssignments', () => {
+  it('findKeyValueCredentialedProxyAssignments matches only the KEY=value form', () => {
+    const line =
+      'alice 1 0 wrapper HTTPS_PROXY=http://a:b@host1:1 bwrap --setenv ALL_PROXY socks5://c:d@host2:2 -- true';
+    expect(findKeyValueCredentialedProxyAssignments(line)).toEqual(['HTTPS_PROXY=http://a:b@host1:1']);
+  });
+
+  it('findSetenvCredentialedProxyAssignments matches only the --setenv form', () => {
+    const line =
+      'alice 1 0 wrapper HTTPS_PROXY=http://a:b@host1:1 bwrap --setenv ALL_PROXY socks5://c:d@host2:2 -- true';
+    expect(findSetenvCredentialedProxyAssignments(line)).toEqual(['ALL_PROXY=socks5://c:d@host2:2']);
+  });
+
+  it('together they reconstruct findCredentialedProxyEnvAssignments exactly, in the same order', () => {
+    const line =
+      'alice 1 0 wrapper HTTPS_PROXY=http://a:b@host1:1 bwrap --setenv ALL_PROXY socks5://c:d@host2:2 -- true';
+    expect([...findKeyValueCredentialedProxyAssignments(line), ...findSetenvCredentialedProxyAssignments(line)]).toEqual(
+      findCredentialedProxyEnvAssignments(line),
+    );
+  });
+});
+
+describe('extractSocatListenPort', () => {
+  it('extracts the port from a TCP6-LISTEN socat line', () => {
+    expect(extractSocatListenPort('alice 999 1 socat TCP6-LISTEN:3128,fork TCP:localhost:4000')).toBe(3128);
+  });
+
+  it('extracts the port from a plain TCP-LISTEN socat line', () => {
+    expect(extractSocatListenPort('alice 999 1 socat TCP-LISTEN:45123,reuseaddr,fork UNIX-CONNECT:/tmp/x.sock')).toBe(
+      45123,
+    );
+  });
+
+  it('returns null for a non-socat line (boundary)', () => {
+    expect(extractSocatListenPort('alice 999 1 sleep 60')).toBeNull();
+  });
+
+  it('returns null for a socat line with no recognizable LISTEN token (boundary)', () => {
+    expect(extractSocatListenPort('alice 999 1 socat - TCP:localhost:4000')).toBeNull();
+  });
+});
+
+describe('deriveSetenvProxyTargets', () => {
+  it('derives the socat bridge port as the connect target, NOT the sandbox-internal --setenv value (the CodeRabbit-reported bug)', () => {
+    const lines = [
+      'alice 1234 1 bwrap --unshare-user --setenv HTTPS_PROXY http://srt.abc123:s3cr3t-token@localhost:3128 -- sleep 60',
+      'alice 1235 1 socat TCP-LISTEN:45123,reuseaddr,fork TCP:localhost:3128',
+    ];
+    const targets = deriveSetenvProxyTargets(lines);
+    expect(targets).toEqual([{ userinfo: 'srt.abc123:s3cr3t-token', host: 'localhost', port: 45123 }]);
+    // The bug this fix removes: the derived target must NOT be the
+    // sandbox-internal port (3128) the --setenv value itself carried.
+    expect(targets.some((t) => t.port === 3128)).toBe(false);
+  });
+
+  it('returns no targets when no socat bridge port is observed (boundary: credential alone is not enough)', () => {
+    const lines = [
+      'alice 1234 1 bwrap --setenv HTTPS_PROXY http://srt.abc123:s3cr3t-token@localhost:3128 -- sleep 60',
+    ];
+    expect(deriveSetenvProxyTargets(lines)).toEqual([]);
+  });
+
+  it('returns no targets when no --setenv credential is observed (boundary: socat alone is not enough)', () => {
+    const lines = ['alice 1235 1 socat TCP-LISTEN:45123,reuseaddr,fork TCP:localhost:3128'];
+    expect(deriveSetenvProxyTargets(lines)).toEqual([]);
+  });
+
+  it('pairs every distinct credential with every distinct socat port found in the same listing', () => {
+    const lines = [
+      'alice 1 1 bwrap --setenv HTTPS_PROXY http://u1:p1@localhost:3128 -- sleep 60',
+      'bob 2 1 bwrap --setenv HTTPS_PROXY http://u2:p2@localhost:3129 -- sleep 60',
+      'alice 3 1 socat TCP-LISTEN:45123,fork TCP:localhost:3128',
+      'bob 4 1 socat TCP-LISTEN:45124,fork TCP:localhost:3129',
+    ];
+    const targets = deriveSetenvProxyTargets(lines);
+    expect(targets).toHaveLength(4);
+    expect(targets).toEqual(
+      expect.arrayContaining([
+        { userinfo: 'u1:p1', host: 'localhost', port: 45123 },
+        { userinfo: 'u1:p1', host: 'localhost', port: 45124 },
+        { userinfo: 'u2:p2', host: 'localhost', port: 45123 },
+        { userinfo: 'u2:p2', host: 'localhost', port: 45124 },
+      ]),
+    );
+  });
+
+  it('ignores a --setenv value with no credential, even alongside a real socat port (boundary)', () => {
+    const lines = [
+      'alice 1 1 bwrap --setenv HTTPS_PROXY http://localhost:3128 -- sleep 60',
+      'alice 2 1 socat TCP-LISTEN:45123,fork TCP:localhost:3128',
+    ];
+    expect(deriveSetenvProxyTargets(lines)).toEqual([]);
   });
 });
 

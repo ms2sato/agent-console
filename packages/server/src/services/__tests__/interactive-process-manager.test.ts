@@ -797,6 +797,100 @@ describe('InteractiveProcessManager', () => {
     });
   });
 
+  // CodeRabbit review on Issue #2353 (PR #2354): the inline window and its
+  // timer used to be created BEFORE `await spawnCallerCommand(...)`, timed
+  // from call start rather than from registration. If that awaited setup
+  // (the ASRT Overlay 2/3 work this PR added -- home-directory lookup,
+  // git-dir resolution, the sandbox config-file write; here simulated by a
+  // slow `spawnAsUserFn`) outlasted `inlineWindowMs`, the timer fired while
+  // `this.processes.get(id)` still returned `undefined` (the entry had not
+  // been inserted yet), so its callback was a no-op and the window was never
+  // released at its intended boundary -- held output stayed held until the
+  // process exited or the output cap was reached, rather than at the window
+  // boundary.
+  describe('runProcess (CodeRabbit review on #2353: inline window armed after registration)', () => {
+    it('arms the inline window only once the process is registered, so a slow spawn setup still gets its own full window', async () => {
+      const order: string[] = [];
+      let stdoutController: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const encoder = new TextEncoder();
+      const SPAWN_SETUP_DELAY_MS = 150;
+      const INLINE_WINDOW_MS = 20;
+
+      // Longer than INLINE_WINDOW_MS: by the time `runProcess`'s `await`
+      // resolves and the process is inserted into `this.processes`, a
+      // pre-fix timer created at call start would already have fired (and
+      // no-op'd, since the entry did not exist yet).
+      const slowSpawnAsUserFn = (() => {
+        order.push('spawn-invoked');
+        return new Promise<ReturnType<SpawnAsUserFn>>((resolve) => {
+          setTimeout(() => {
+            order.push('spawn-resolved');
+            resolve(
+              toSpawnAsUserResult({
+                subprocess: {
+                  exited: new Promise(() => {}), // never resolves in this test
+                  stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+                  stdout: new ReadableStream<Uint8Array>({
+                    start: (controller) => {
+                      stdoutController = controller;
+                    },
+                  }),
+                  stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+                  kill: () => {},
+                },
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            );
+          }, SPAWN_SETUP_DELAY_MS);
+        });
+      }) as unknown as SpawnAsUserFn;
+
+      const elevatedManager = new InteractiveProcessManager(
+        onOutput,
+        onExit,
+        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
+        onResponse,
+        slowSpawnAsUserFn,
+      );
+
+      order.push('before-runProcess-await');
+      const info = await elevatedManager.runProcess({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        command: 'echo hi',
+        inlineWindowMs: INLINE_WINDOW_MS,
+        context: TEST_CONTEXT,
+      });
+      order.push('after-runProcess-await');
+
+      expect(order).toEqual([
+        'before-runProcess-await',
+        'spawn-invoked',
+        'spawn-resolved',
+        'after-runProcess-await',
+      ]);
+      // The entry must already be findable -- this is what the timer's own
+      // `this.processes.get(id)` lookup needs in order to not no-op.
+      expect(elevatedManager.getProcess(info.id)).toBeDefined();
+
+      // Output arrives only now, strictly after registration -- a pre-fix
+      // timer (armed at call start, already fired by this point since
+      // SPAWN_SETUP_DELAY_MS > INLINE_WINDOW_MS) would leave this held
+      // forever, never reaching `onOutput` and never settling `awaitInline`.
+      stdoutController?.enqueue(encoder.encode('held output\n'));
+
+      // Comfortably past INLINE_WINDOW_MS from registration, but still well
+      // before this test's own timeout.
+      await sleep(SPAWN_SETUP_DELAY_MS);
+
+      expect(await elevatedManager.awaitInline(info.id)).toBeNull();
+      expect(onOutput).toHaveBeenCalled();
+      expect(onOutput.mock.calls.map((c) => c[1]).join('')).toContain('held output');
+
+      elevatedManager.disposeAll();
+    });
+  });
+
   describe('timeoutSeconds', () => {
     async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
       const deadline = Date.now() + ms;

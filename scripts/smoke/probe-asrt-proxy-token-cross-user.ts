@@ -84,25 +84,41 @@ import './_env.js';
  * `probe-as-b`: on a repeating interval, runs `ps -eo user,pid,ppid,args`
  * and scans every line for an `HTTPS_PROXY=` / `HTTP_PROXY=` / `ALL_PROXY=`
  * assignment whose value is a credentialed proxy URL
- * (`scheme://user:pass@host:port`), and for any `socat` process line (the
- * bridging process Task 0's own probe also found exposes a host-side
- * loopback port). Each match is printed REDACTED (scheme and host:port
- * kept, credential replaced with `<REDACTED>`) -- the raw token is never
- * printed, even though it is a throwaway verification token, as a matter
- * of not normalizing credential-in-logs habits. For each DISTINCT
- * `host:port` found this way (deduplicated across polling ticks), it
- * attempts ONE real TCP connect and sends a minimal HTTP `CONNECT`
- * request with a `Proxy-Authorization: Basic <base64(user:pass)>` header
- * built from whatever credential it found, reporting the first line of
- * whatever response arrives within 2 seconds (or `timed out` /
- * `connection refused` / `no response`). It never does anything with the
- * response beyond printing it. A running tally (ticks, distinct
- * endpoints, connect attempts, response categories) is printed after
- * every tick; on SIGINT it prints a final summary answering the Issue's
- * three questions -- the third ("after A's command had exited") is a
- * REMINDER that the operator must have actually run `probe-as-b` again
- * after `spawn-as-a` exited, not a fact this single invocation can measure
- * on its own.
+ * (`scheme://user:pass@host:port`), in EITHER the `=`-joined `KEY=value`
+ * form or the Linux `bwrap --setenv KEY VALUE` argv form, and for any
+ * `socat` process line (the bridging process Task 0's own probe also
+ * found exposes a host-side loopback port). Each match is printed
+ * REDACTED (scheme and host:port kept, credential replaced with
+ * `<REDACTED>`) -- the raw token is never printed, even though it is a
+ * throwaway verification token, as a matter of not normalizing
+ * credential-in-logs habits.
+ *
+ * The two argv forms pick a DIFFERENT connect target (CodeRabbit review,
+ * Issue #2353 Finding 2), because they name different things: a
+ * `KEY=value` match's own `host:port` is used directly, for each DISTINCT
+ * `host:port` found this way (deduplicated across polling ticks) -- this
+ * is the prior, server-wrapped-argv composition's shape, and is unchanged.
+ * A `--setenv` match's own value instead names an address INSIDE user A's
+ * sandbox NETWORK NAMESPACE (bubblewrap's `--unshare-net` gives the
+ * sandboxed process its own loopback), so it is never used directly;
+ * instead, for each DISTINCT pairing of a `--setenv` credential and a
+ * `socat` bridge listen port observed in the SAME `ps` listing
+ * (`deriveSetenvProxyTargets`, deduplicated across polling ticks the same
+ * way), the probe connects to `localhost:<that socat port>` -- the only
+ * host-reachable candidate `ps` output alone can reveal.
+ *
+ * Either way, it attempts ONE real TCP connect per distinct target and
+ * sends a minimal HTTP `CONNECT` request with a `Proxy-Authorization:
+ * Basic <base64(user:pass)>` header built from whatever credential it
+ * found, reporting the first line of whatever response arrives within 2
+ * seconds (or `timed out` / `connection refused` / `no response`). It
+ * never does anything with the response beyond printing it. A running
+ * tally (ticks, distinct endpoints of each kind, connect attempts,
+ * response categories) is printed after every tick; on SIGINT it prints a
+ * final summary answering the Issue's three questions -- the third
+ * ("after A's command had exited") is a REMINDER that the operator must
+ * have actually run `probe-as-b` again after `spawn-as-a` exited, not a
+ * fact this single invocation can measure on its own.
  *
  * ## Any token this script mints or observes is throwaway
  *
@@ -218,6 +234,20 @@ const CREDENTIALED_PROXY_URL_PATTERN =
  * form does not have on its own.
  */
 export function findCredentialedProxyEnvAssignments(line: string): string[] {
+  return [...findKeyValueCredentialedProxyAssignments(line), ...findSetenvCredentialedProxyAssignments(line)];
+}
+
+/**
+ * Matches ONLY the `=`-joined `KEY=value` form (a subset of what
+ * {@link findCredentialedProxyEnvAssignments} matches). Exported separately
+ * so `runProbeAsB`'s connect loop can keep this form's existing,
+ * unmodified endpoint-selection logic (`extractHostPort` on the matched
+ * value) while routing the `--setenv` form (see
+ * {@link findSetenvCredentialedProxyAssignments}) through a different path
+ * -- the two forms' VALUES name different things (see that function's own
+ * doc comment).
+ */
+export function findKeyValueCredentialedProxyAssignments(line: string): string[] {
   const results: string[] = [];
   for (const match of line.matchAll(PROXY_ENV_ASSIGNMENT_PATTERN)) {
     const value = match[2];
@@ -225,6 +255,23 @@ export function findCredentialedProxyEnvAssignments(line: string): string[] {
       results.push(match[0]);
     }
   }
+  return results;
+}
+
+/**
+ * Matches ONLY the Linux `bwrap --setenv KEY VALUE` argv form (a subset of
+ * what {@link findCredentialedProxyEnvAssignments} matches), normalized to
+ * the same `KEY=value` shape. Exported separately because a `--setenv`
+ * match's own VALUE names an address INSIDE user A's sandbox NETWORK
+ * NAMESPACE (`localhost:3128`-shaped) -- it is not the host-reachable
+ * endpoint `extractHostPort` on a `KEY=value` match would name, so
+ * `runProbeAsB` must not feed a `--setenv` match into that same
+ * endpoint-selection path (CodeRabbit review, Issue #2353 Finding 2; see
+ * {@link deriveSetenvProxyTargets}, which is what `runProbeAsB` actually
+ * uses to pick a connect target for this form).
+ */
+export function findSetenvCredentialedProxyAssignments(line: string): string[] {
+  const results: string[] = [];
   for (const match of line.matchAll(PROXY_ENV_SETENV_PATTERN)) {
     const key = match[1];
     const value = match[2];
@@ -295,6 +342,72 @@ export function basicAuthFromUserinfo(userinfo: string): string {
 /** Whether a `ps` output line names a `socat` process (the bridging process Task 0's probe also found). */
 export function isSocatProcessLine(line: string): boolean {
   return /\bsocat\b/.test(line);
+}
+
+/**
+ * Matches a `socat` TCP listen spec (`TCP-LISTEN:<port>`, `TCP4-LISTEN:<port>`
+ * or `TCP6-LISTEN:<port>`), capturing the port.
+ */
+const SOCAT_LISTEN_PORT_PATTERN = /\bTCP[46]?-LISTEN:(\d+)/;
+
+/**
+ * Extracts the TCP listen port from a `socat` process line's argv, or
+ * `null` when `line` does not name a socat process at all, or names one
+ * with no recognizable `TCP[46]?-LISTEN:<port>` token.
+ */
+export function extractSocatListenPort(line: string): number | null {
+  if (!isSocatProcessLine(line)) return null;
+  const match = SOCAT_LISTEN_PORT_PATTERN.exec(line);
+  if (!match) return null;
+  const port = Number(match[1]);
+  return Number.isFinite(port) && port > 0 ? port : null;
+}
+
+/** One host-reachable connect target derived for the Linux `--setenv` proxy form. */
+export interface SetenvProxyTarget {
+  userinfo: string;
+  host: string;
+  port: number;
+}
+
+/**
+ * For the Linux `bwrap --setenv` proxy form, the credential's own
+ * host:port value (e.g. `localhost:3128`) names an address inside user A's
+ * sandbox NETWORK NAMESPACE -- bubblewrap's `--unshare-net` gives the
+ * sandboxed process its OWN loopback, so that literal value is not
+ * reachable from this probe's own process, which runs in the HOST network
+ * namespace as a different OS user entirely (CodeRabbit review, Issue
+ * #2353 Finding 2). The only host-reachable candidate this probe can
+ * observe at all is the `socat` bridge process's own listen port, found in
+ * the SAME `ps` listing via {@link extractSocatListenPort} -- never the
+ * sandbox-internal value found inside the `--setenv` assignment itself.
+ *
+ * Returns one target per (distinct `--setenv` credential, distinct socat
+ * listen port) pair found in `psOutputLines` -- deliberately every
+ * pairing rather than a single guess, since `ps` output alone gives this
+ * probe no way to tell which specific socat process bridges which
+ * specific sandboxed command when more than one of each is running.
+ * `host` is always `'localhost'`: the bridge's host-side listener is, by
+ * construction, reachable only via the host's own loopback.
+ */
+export function deriveSetenvProxyTargets(psOutputLines: string[]): SetenvProxyTarget[] {
+  const userinfos = new Set<string>();
+  const ports = new Set<number>();
+  for (const line of psOutputLines) {
+    for (const assignment of findSetenvCredentialedProxyAssignments(line)) {
+      const userinfo = extractUserinfo(assignment);
+      if (userinfo) userinfos.add(userinfo);
+    }
+    const port = extractSocatListenPort(line);
+    if (port !== null) ports.add(port);
+  }
+  const targets: SetenvProxyTarget[] = [];
+  for (const userinfo of userinfos) {
+    for (const port of ports) {
+      targets.push({ userinfo, host: 'localhost', port });
+    }
+  }
+  return targets;
 }
 
 /**
@@ -627,7 +740,12 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
       'Press Ctrl-C to stop and print the final summary.',
   );
 
-  const seenHostPorts = new Map<string, string>(); // host:port -> user:pass
+  const seenHostPorts = new Map<string, string>(); // host:port -> user:pass (KEY=value form only)
+  // `${port}|${userinfo}` pairs already attempted for the --setenv form,
+  // deduplicated across ticks (mirrors `seenHostPorts`'s role for the
+  // KEY=value form, but keyed on the DERIVED socat-bridge target rather
+  // than the assignment's own sandbox-internal value).
+  const attemptedSetenvTargets = new Set<string>();
   const responseCategories = new Map<string, number>();
   let ticks = 0;
   let matchesEverFound = false;
@@ -652,10 +770,14 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
     ticks++;
     const psResult = Bun.spawnSync(['ps', '-eo', 'user,pid,ppid,args']);
     const psOutput = psResult.stdout.toString();
+    const psLines = psOutput.split('\n');
 
-    for (const line of psOutput.split('\n')) {
-      const assignments = findCredentialedProxyEnvAssignments(line);
-      for (const assignment of assignments) {
+    for (const line of psLines) {
+      // The `=`-joined KEY=value form: unchanged endpoint-selection logic
+      // (`extractHostPort` on the matched value names a host-reachable
+      // address for this composition -- CodeRabbit review, Issue #2353
+      // Finding 2, explicitly asked this form be left alone).
+      for (const assignment of findKeyValueCredentialedProxyAssignments(line)) {
         matchesEverFound = true;
         console.log(`  [tick ${ticks}] proxy env assignment found: ${redactProxyCredential(assignment)}`);
 
@@ -678,6 +800,16 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
         console.log(`  [tick ${ticks}] connect attempt to ${hostPort}: ${response}`);
       }
 
+      // The Linux --setenv form: only LOGGED here (visibility detection).
+      // Its own value names an address inside user A's sandbox network
+      // namespace, never a host-reachable one from this probe's own
+      // process -- the connect attempt for this form is derived below,
+      // from the socat bridge's own listen port, not from this value.
+      for (const assignment of findSetenvCredentialedProxyAssignments(line)) {
+        matchesEverFound = true;
+        console.log(`  [tick ${ticks}] proxy env assignment found: ${redactProxyCredential(assignment)}`);
+      }
+
       if (isSocatProcessLine(line)) {
         // Process metadata and the endpoint(s) tracked so far ONLY -- never
         // the raw `ps` line itself, which (same as a credentialed proxy env
@@ -692,9 +824,30 @@ async function runProbeAsB(args: ProbeAsBArgs): Promise<void> {
       }
     }
 
+    // The Linux --setenv form's connect attempt, derived from the socat
+    // bridge's own listen port observed in THIS SAME `ps` listing -- never
+    // from the --setenv assignment's own (sandbox-internal) value. See
+    // `deriveSetenvProxyTargets`'s doc comment for why every (credential,
+    // socat port) pairing is attempted rather than a single guess.
+    for (const target of deriveSetenvProxyTargets(psLines)) {
+      const key = `${target.port}|${target.userinfo}`;
+      if (attemptedSetenvTargets.has(key)) continue;
+      attemptedSetenvTargets.add(key);
+
+      connectAttempts++;
+      const authHeaderValue = basicAuthFromUserinfo(target.userinfo);
+      const response = await connectAndSendProxyAuth(target.host, target.port, authHeaderValue, CONNECT_ATTEMPT_TIMEOUT_MS);
+      if (isGenuineProxyResponse(response)) genuineResponses++;
+      responseCategories.set(response, (responseCategories.get(response) ?? 0) + 1);
+      console.log(
+        `  [tick ${ticks}] connect attempt (--setenv-derived, via socat bridge port) to ${target.host}:${target.port}: ${response}`,
+      );
+    }
+
     console.log(
       `  tally: ticks=${ticks} distinctProxyEndpoints=${seenHostPorts.size} ` +
-        `connectAttempts=${connectAttempts} responses=${JSON.stringify(Object.fromEntries(responseCategories))}`,
+        `distinctSetenvTargets=${attemptedSetenvTargets.size} connectAttempts=${connectAttempts} ` +
+        `responses=${JSON.stringify(Object.fromEntries(responseCategories))}`,
     );
 
     await Promise.race([sleep(args.intervalSeconds * 1000), stopPromise]);

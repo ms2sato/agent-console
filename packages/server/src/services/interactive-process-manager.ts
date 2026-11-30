@@ -273,25 +273,13 @@ export class InteractiveProcessManager {
     };
 
     const id = crypto.randomUUID();
+    // Computed here (needs timeoutSeconds, available before the spawn), but
+    // the window itself and its timer are armed only once `stored` is in
+    // `this.processes` below -- see the comment at that site for why.
     const inlineMs = Math.min(
       params.inlineWindowMs ?? this.inlineWindowMs,
       timeoutSeconds * 1000 - 1,
     );
-    let inlineWindow: InlineWindow | undefined;
-    let inlineResult: Promise<InlineProcessResult | InlineProcessRemoved | null> = Promise.resolve(null);
-    if (inlineMs > 0) {
-      inlineResult = new Promise((settle) => {
-        inlineWindow = {
-          held: '',
-          heldBytes: 0,
-          timer: setTimeout(() => {
-            const open = this.processes.get(id);
-            if (open) this.releaseHeldOutput(open);
-          }, inlineMs),
-          settle,
-        };
-      });
-    }
     const info: InteractiveProcessInfo = {
       id,
       sessionId,
@@ -352,8 +340,8 @@ export class InteractiveProcessManager {
       elevatedPgidSettled: false,
       wrapperExited: false,
       streamsDone,
-      inlineWindow,
-      inlineResult,
+      inlineWindow: undefined,
+      inlineResult: Promise.resolve(null),
     };
     this.processes.set(id, stored);
     // The reservation has done its job once the entry is actually in the
@@ -361,6 +349,30 @@ export class InteractiveProcessManager {
     // concurrent calls (the real entry above already counts via
     // `listProcesses`/`status === 'running'`).
     releaseReservation();
+
+    // Arm the inline window (and its timer) only now that `stored` is
+    // reachable via `this.processes.get(id)`. The window used to be created
+    // before `await spawnCallerCommand(...)` above; if that awaited setup
+    // (home-directory lookup, git-dir resolution, the ASRT sandbox config
+    // write) outlasted `inlineMs`, the timer fired while the lookup still
+    // returned `undefined`, so its callback did nothing -- the window was
+    // never released at its intended boundary, and held output stayed held
+    // until the process exited or the output cap was reached instead.
+    // Starting the window at registration (here) instead of at call start
+    // gives every spawn, fast or slow, its full `inlineMs`.
+    if (inlineMs > 0) {
+      stored.inlineResult = new Promise((settle) => {
+        stored.inlineWindow = {
+          held: '',
+          heldBytes: 0,
+          timer: setTimeout(() => {
+            const open = this.processes.get(id);
+            if (open) this.releaseHeldOutput(open);
+          }, inlineMs),
+          settle,
+        };
+      });
+    }
     if (stored.elevatedGroup) {
       subprocess.exited.then(
         () => {

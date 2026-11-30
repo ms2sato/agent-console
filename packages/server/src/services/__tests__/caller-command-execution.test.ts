@@ -15,6 +15,7 @@ import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../
 import { rootLogger } from '../../lib/logger.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { getConfigDir } from '../../lib/config.js';
+import { GitError } from '../../lib/git.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { buildAsrtSandboxConfig } from '../embedded-agent-sandbox-runtime.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
@@ -579,10 +580,18 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
           { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
         ),
       ).rejects.toThrow("Could not resolve home directory for OS user 'alice-multiuser-test'");
+
+      // Check the config root INSIDE the withMultiUser callback, while
+      // AUTH_MODE is still 'multi-user' -- getConfigDir() resolves
+      // dynamically off process.env.AUTH_MODE, so a value captured before
+      // entering the callback (or the describe-level CONFIG_DIR_ROOT, which
+      // is computed under the non-multi-user default) would check the
+      // single-user root instead of the root the code under test actually
+      // wrote under.
+      expect(fs.existsSync(`${getConfigDir()}/sandbox-configs`)).toBe(false);
     });
 
     expect(spawnCalls).toHaveLength(0);
-    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
   });
 });
 
@@ -663,6 +672,54 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
     expect(written.filesystem.denyWrite).not.toContain('/some/worktree/.git/hooks');
     expect(written.filesystem.denyWrite).not.toContain('/some/worktree/.git/config');
   });
+
+  it(
+    'gitImpl throws a non-"not a git repository" GitError (e.g. dubious ownership under a real ' +
+      'cross-user run) -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file ' +
+      '(CodeRabbit review, linked-worktree smoke extension)',
+    async () => {
+      // `resolveSandboxGitDirs`'s catch block distinguishes exactly two cases:
+      // the confirmed "not a git repository" shape (synthetic `<cwd>/.git`
+      // fallback -- nothing to protect) and every other git failure. A
+      // "dubious ownership" rejection -- git's real refusal shape when a
+      // repository's uid differs from the running user's, exactly what a
+      // cross-user `run_process`/elevated call can hit -- must NOT be
+      // mistaken for the first case: silently wrapping without the git
+      // overlay here would drop `.git` protection. It must propagate and
+      // make `spawnCallerCommand` reject before `spawnAsUserImpl` is ever
+      // called -- fail-closed, never fail-open, same shape as this file's
+      // `resolveAsrtCliPath`-throws and Overlay-3 `lookupOsUser`-returns-null
+      // tests above.
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        throw new Error('spawnAsUserImpl must not be called when git-directory resolution fails closed');
+      };
+      const dubiousOwnershipGitImpl = (async () => {
+        throw new GitError(
+          "git rev-parse failed: fatal: detected dubious ownership in repository at '/some/worktree'",
+          128,
+          "fatal: detected dubious ownership in repository at '/some/worktree'",
+        );
+      }) as GitFn;
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+
+      await expect(
+        spawnCallerCommand(
+          { username: null, command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          { gitImpl: dubiousOwnershipGitImpl },
+        ),
+      ).rejects.toThrow(/detected dubious ownership/);
+
+      expect(spawnCalls).toHaveLength(0);
+      expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    },
+  );
 });
 
 describe('spawnCallerCommand (Issue #2333)', () => {

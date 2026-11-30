@@ -299,6 +299,12 @@ async function main(): Promise<void> {
 
   let disposableHome: string | undefined;
   let fixtureRoot: string | undefined;
+  // Set only in a real cross-user (`!degenerate`) run -- see the
+  // "Safe-directory bootstrap" block below. Used by the `finally` block to
+  // remove the entries this run added, regardless of how the try block
+  // exits.
+  let safeDirectoryRunAsUser: typeof import('../../packages/server/src/services/privilege-elevation.ts').runAsUser | undefined;
+  let safeDirectoryPaths: string[] = [];
 
   try {
     // CRITICAL ordering: must be set before any dynamically-imported module
@@ -552,6 +558,82 @@ async function main(): Promise<void> {
     await chmod(linkedWorktreeDir, 0o777);
     await chmod(worktreeGitFile, 0o666);
 
+    // -----------------------------------------------------------------
+    // Safe-directory bootstrap for a REAL second `targetUser` (CodeRabbit
+    // review, Issue #2353 Finding 1): the sandboxed `git rev-parse
+    // --git-common-dir` / `--git-dir` calls below (`resolveSandboxGitDirs`
+    // in `caller-command-execution.ts`) run AS `targetUser`, in
+    // `linkedWorktreeDir`. This fixture's main repository and linked
+    // worktree are both owned by the INVOKING user, never `targetUser` --
+    // under a real cross-user `targetUser`, git refuses both with `fatal:
+    // detected dubious ownership`, an error `resolveSandboxGitDirs` only
+    // recovers from for "not a git repository" (see its own doc comment):
+    // every other git failure, including this one, propagates uncaught,
+    // and the whole smoke would exit 2 before assertions 2b-i/2b-ii ever
+    // run. `resolveSandboxGitDirs` itself is NOT touched by this fix --
+    // its fail-closed rethrow of a non-"not a git repository" error is
+    // believed correct as written; this fixture is adjusted instead so a
+    // real cross-user run reaches the "not a git repository"-free happy
+    // path it already handles.
+    //
+    // `safe.directory` is "protected configuration" only -- system scope
+    // (`/etc/gitconfig`, host-wide, root-only) or a user's OWN global
+    // gitconfig (never the repository's own config file, which is exactly
+    // the untrusted thing the check protects against; see `man
+    // git-config`'s SCOPES section). The per-user form is the one
+    // production itself already uses for the identical class of problem
+    // (`WorktreeService.bootstrapSafeDirectoryForUser` in
+    // `worktree-service.ts`, and this repository's own
+    // `check-hook-command-elevated-delivery.ts` smoke, which documents
+    // the same "appends the scratch repository to that user's global
+    // safe.directory list" convention) -- so this fixture elevates to
+    // `targetUser` via the real `runAsUser` and appends every path a real
+    // cross-user run might key its ownership check on: the main repo's
+    // working-tree root, the main repo's OWN `.git` directory
+    // (`resolveGitDir`'s doc comment in `lib/git.ts` notes that
+    // discovery can key the ownership check on the discovered `.git`
+    // path itself, not just its parent), and the linked worktree's own
+    // working-tree root.
+    //
+    // Gated on `!degenerate`: in degenerate same-user mode `targetUser` IS
+    // the invoking user, so `runAsUser`'s own elevation bypass
+    // (`shouldElevateForUser`) would run this command directly as the
+    // invoking user and write into the DEVELOPER'S OWN real
+    // `~/.gitconfig` -- exactly the unilateral modification
+    // `os-environment-coupling.md` Discipline 2 forbids. Degenerate mode
+    // never needs this bootstrap anyway: there is no real second uid, so
+    // git's ownership check never fires for same-user access (the same
+    // reasoning CodeRabbit's own finding text gives).
+    //
+    // NOT VERIFIED AGAINST A REAL CROSS-UID CONDITION: this delegate's
+    // sandbox has no `sudo` and no second real OS user (the same
+    // constraint `probe-asrt-proxy-token-cross-user.ts`'s module header
+    // discloses for the proxy-token question), so this mechanism is
+    // reasoned from git's documented `safe.directory` semantics
+    // (`man git-config`) and this codebase's own, already-shipped
+    // precedent, not from an executed reproduction. The entries this run
+    // adds are removed again in the top-level `finally` block below, so a
+    // repeated run does not accumulate an ever-growing allowlist in a
+    // real test account's gitconfig -- a step production's own,
+    // permanent bootstrap does not take, appropriate here because this is
+    // a disposable smoke fixture.
+    // -----------------------------------------------------------------
+    if (!degenerate) {
+      const { runAsUser } = await import('../../packages/server/src/services/privilege-elevation.js');
+      safeDirectoryRunAsUser = runAsUser;
+      safeDirectoryPaths = [mainRepo.dir, mainGitDir, linkedWorktreeDir];
+      const addCommand = safeDirectoryPaths
+        .map((p) => `git config --global --add safe.directory ${singleQuote(p)}`)
+        .join(' && ');
+      const bootstrapResult = await runAsUser({ username: targetUser, command: addCommand, timeoutMs: 15_000 });
+      if (bootstrapResult.timedOut || bootstrapResult.exitCode !== 0) {
+        bail(
+          `safe.directory bootstrap for '${targetUser}' failed: ` +
+            `${bootstrapResult.stderr.trim() || `exit code ${bootstrapResult.exitCode}`}`,
+        );
+      }
+    }
+
     const linkedSandboxedContext = makeContext(sandboxConfig);
     const linkedUnsandboxedContext = makeContext(null);
 
@@ -705,6 +787,14 @@ async function main(): Promise<void> {
       process.exitCode = 2;
     }
   } finally {
+    if (safeDirectoryRunAsUser && safeDirectoryPaths.length > 0) {
+      const unsetCommand = safeDirectoryPaths
+        .map((p) => `git config --global --unset-all safe.directory ${singleQuote(p)} || true`)
+        .join(' && ');
+      await safeDirectoryRunAsUser({ username: targetUser, command: unsetCommand, timeoutMs: 15_000 }).catch((err) => {
+        console.warn(`  cleanup: failed to remove safe.directory entries for '${targetUser}': ${String(err)}`);
+      });
+    }
     if (fixtureRoot) {
       await rm(fixtureRoot, { recursive: true, force: true }).catch((err) => {
         console.warn(`  cleanup: failed to remove fixture root ${fixtureRoot}: ${String(err)}`);
