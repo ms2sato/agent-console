@@ -71,6 +71,11 @@
 #      Every check runs even after a failure, so the screen is complete.
 #      The checks themselves live in lib/setup-multiuser-checks.sh (V0-V6
 #      subcommands, fixture-tested); this script only sequences them.
+#  12. ASRT vendor install (Issue #2353 Layer 2 PR C, owner gate): a
+#      self-contained, version-pinned `node_modules` for
+#      @anthropic-ai/sandbox-runtime at a fixed path every elevation-target
+#      user can reach, never a PATH lookup. Runs after step 8, before the
+#      restart. See docs/design/embedded-agent-os-sandbox.md.
 #
 # Contract: run this script as the operator's own login user -- do NOT
 # invoke it with a top-level sudo. Every privileged step below elevates
@@ -217,6 +222,37 @@ fi
 # unit's value so the two cannot silently drift apart).
 UNIFIED_ENTRY_PATH="/usr/local/lib/agent-console/embedded-agent.js"
 UNIFIED_ENTRY_MAP_PATH="${UNIFIED_ENTRY_PATH}.map"
+
+# Fixed, world-traversable "vendor directory" for @anthropic-ai/sandbox-runtime
+# (ASRT) -- Issue #2353 Layer 2 PR C, docs/design/embedded-agent-os-sandbox.md
+# "Host prerequisites" and "ASRT version and the CLI's config-passing
+# mechanism". Measured there: a bare copy of the ASRT CLI's dist/cli.js (or
+# even the whole installed package directory without a real `bun install`)
+# is NOT reliably resolvable for its own runtime dependencies (commander,
+# zod, node-forge, @pondwader/socks5-server) outside of a real `node_modules`
+# install -- so, unlike UNIFIED_ENTRY_PATH above (a single file copy), this
+# is a real `bun install` target: a dedicated directory containing its own
+# minimal package.json + bun.lock (scripts/asrt-vendor/, pinned to the exact
+# version in PINNED_ASRT_VERSION below) plus the `node_modules` that install
+# produces, every elevation-target OS user can read and traverse. Same FHS
+# rationale as UNIFIED_ENTRY_PATH for living under /usr/local/lib rather than
+# alongside the unified bun binary.
+#
+# This same pair of literals is duplicated in
+# scripts/setup-multiuser-for-ubuntu.sh (its systemd unit template's
+# Environment=ASRT_CLI_PATH= line; no cross-script shared-constant mechanism
+# exists in this codebase, same as UNIFIED_ENTRY_PATH's own duplication note
+# above) -- scripts/__tests__/setup-multiuser-for-ubuntu.test.mjs should pin
+# the rendered unit's value so the two cannot silently drift apart.
+UNIFIED_ASRT_VENDOR_DIR="/usr/local/lib/agent-console/asrt-vendor"
+UNIFIED_ASRT_CLI_PATH="${UNIFIED_ASRT_VENDOR_DIR}/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"
+
+# This script's own independent expectation of scripts/asrt-vendor/
+# package.json's pin -- deliberately a SECOND, separately-maintained
+# constant (not read from that file) so the "Pin verification" step below
+# can catch the two drifting apart in a future PR, rather than the
+# comparison being trivially true by construction.
+PINNED_ASRT_VERSION="0.0.83"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/setup-multiuser-checks.sh
@@ -546,6 +582,67 @@ sudo -u "${SERVICE_USER}" bash -lc '
 ' _ "${DST}"
 
 echo ""
+echo "==> ASRT vendor install (Issue #2353 Layer 2 PR C): @anthropic-ai/sandbox-runtime @ fixed path"
+# docs/design/embedded-agent-os-sandbox.md "ASRT version and the CLI's
+# config-passing mechanism" (measured there): the ASRT CLI (dist/cli.js) is
+# not resolvable on its own -- it needs its package's real `node_modules`
+# (commander, zod, node-forge, @pondwader/socks5-server) installed alongside
+# it. A bare copy of dist/cli.js, or even a full copy of the installed
+# package directory without a real `bun install`, measurably fails to
+# resolve those outside of a host that happens to carry a matching global
+# cache. The robust construction is a dedicated "vendor directory" with its
+# own minimal package.json + bun.lock, installed for real at deploy time --
+# unconditional on every deploy, same as the embedded-agent entry path copy
+# above.
+#
+# Source is the DEPLOY TARGET, post-rsync (same convention as step 6/7's
+# dist/embedded-agent.js read, not a second independent read from ${SRC}).
+# scripts/asrt-vendor/node_modules is never tracked by git (repo-wide
+# .gitignore) and scripts/asrt-vendor is not a workspace member (root
+# package.json's "workspaces" is ["packages/*"] only), so neither `git
+# archive` (the build dir's population, above) nor the root-level `bun
+# install` steps (1/7, 7/7) ever produce a node_modules there -- only this
+# step's own `bun install`, below, does.
+#
+# Everything in this step runs as root (plain sudo, no -u), mirroring step
+# 6/7's embedded-agent entry path copy: the parent directory is root-owned
+# and world-traversable (0755), the two seed files are root-owned and
+# world-readable (0644), and `bun install` itself -- via the already-pinned
+# unified /usr/local/bin/bun, never a bare PATH lookup (os-environment-
+# coupling.md Discipline 3) -- writes node_modules into that same
+# root-owned-but-0755 directory, as root too. This sidesteps the write-
+# permission trap a service-user-owned install would hit: `install -d
+# -m0755` grants world TRAVERSAL, not a non-owner's WRITE, so SERVICE_USER
+# could not have populated node_modules there without an explicit -o/-g
+# ownership grant this step does not need.
+sudo install -d -m0755 "${UNIFIED_ASRT_VENDOR_DIR}"
+sudo install -Dm0644 "${DST}/scripts/asrt-vendor/package.json" "${UNIFIED_ASRT_VENDOR_DIR}/package.json"
+sudo install -Dm0644 "${DST}/scripts/asrt-vendor/bun.lock" "${UNIFIED_ASRT_VENDOR_DIR}/bun.lock"
+sudo bash -c 'cd -- "$1" && /usr/local/bin/bun install --frozen-lockfile --production' _ "${UNIFIED_ASRT_VENDOR_DIR}"
+
+echo "    pin verification: installed @anthropic-ai/sandbox-runtime version vs PINNED_ASRT_VERSION"
+# Same "CONDITION of an if, never a bare assignment" discipline as the
+# PINNED_BUN read above: under `set -e`, a bare assignment whose command
+# substitution fails would abort the whole deploy with no diagnostic naming
+# WHICH read failed. Guards against scripts/asrt-vendor/package.json's own
+# pin and this script's PINNED_ASRT_VERSION expectation silently drifting
+# apart in a future PR.
+if INSTALLED_ASRT_VERSION="$(sudo awk -F'"' '/"version"/ { print $4; exit }' "${UNIFIED_ASRT_VENDOR_DIR}/node_modules/@anthropic-ai/sandbox-runtime/package.json" 2>&1)" && [ -n "${INSTALLED_ASRT_VERSION}" ]; then
+  INSTALLED_ASRT_VERSION_OK=1
+else
+  INSTALLED_ASRT_VERSION_OK=0
+fi
+if [ "${INSTALLED_ASRT_VERSION_OK}" -ne 1 ]; then
+  echo "Error: could not read the installed @anthropic-ai/sandbox-runtime version (${INSTALLED_ASRT_VERSION:-<unavailable>}) -- refusing to restart" >&2
+  exit 1
+fi
+if [ "${INSTALLED_ASRT_VERSION}" != "${PINNED_ASRT_VERSION}" ]; then
+  echo "Error: installed @anthropic-ai/sandbox-runtime reports ${INSTALLED_ASRT_VERSION}, expected ${PINNED_ASRT_VERSION} (scripts/asrt-vendor/package.json and this script's PINNED_ASRT_VERSION have drifted apart) -- refusing to restart" >&2
+  exit 1
+fi
+echo "    @anthropic-ai/sandbox-runtime vendor install is now ${INSTALLED_ASRT_VERSION}"
+
+echo ""
 echo "==> fail-closed check: unified entry path is readable by an elevation-target user before restart"
 # Mirrors assert_unified_bun_executable's fail-closed discipline (Issue
 # #1222) for the entry path (Issue #1668): refuses to restart into a unit
@@ -579,6 +676,12 @@ assert_readable_by_unprivileged_user "${UNIFIED_ENTRY_PATH}" \
   "${ELEVATE}" || exit 1
 assert_readable_by_unprivileged_user "${UNIFIED_ENTRY_MAP_PATH}" \
   "step 5/6 (copy dist/embedded-agent.js.map to the unified entry path) did not complete, or /usr/local/lib/agent-console/ is not world-traversable -- re-run this script" \
+  "${ELEVATE}" || exit 1
+# Same gate for the ASRT vendor install (Issue #2353 Layer 2 PR C): refuses
+# to restart into a unit whose ASRT_CLI_PATH would point at a CLI no OTHER
+# elevation-target user can actually read.
+assert_readable_by_unprivileged_user "${UNIFIED_ASRT_CLI_PATH}" \
+  "the ASRT vendor install (bun install @ ${UNIFIED_ASRT_VENDOR_DIR}) did not complete, or /usr/local/lib/agent-console/asrt-vendor/ is not world-traversable -- re-run this script" \
   "${ELEVATE}" || exit 1
 
 echo ""

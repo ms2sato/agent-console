@@ -280,7 +280,7 @@ export class InteractiveProcessManager {
     // `AUTH_MODE !== 'multi-user'`, the helper bypasses elevation and spawns
     // `sh -c command` directly -- byte-identical to the prior raw direct
     // shell-spawn invocation this call site used before the gateway existed.
-    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = spawnCallerCommand(
+    const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = await spawnCallerCommand(
       {
         username: requestUser ?? null,
         command,

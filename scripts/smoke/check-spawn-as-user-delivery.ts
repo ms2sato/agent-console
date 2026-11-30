@@ -54,7 +54,7 @@ async function runGateway(
   command: string,
   opts: { env?: Record<string, string>; input?: string } = {},
 ): Promise<string> {
-  const { subprocess, stdin } = spawnCallerCommand({ username, command, env: opts.env }, CONTEXT);
+  const { subprocess, stdin } = await spawnCallerCommand({ username, command, env: opts.env }, CONTEXT);
   const timer = setTimeout(() => subprocess.kill('SIGKILL'), TIMEOUT_MS);
   try {
     if (opts.input !== undefined) stdin.write(opts.input);

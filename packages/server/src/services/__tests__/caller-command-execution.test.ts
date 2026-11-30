@@ -1,4 +1,5 @@
-import { describe, it, expect, spyOn } from 'bun:test';
+import { describe, it, expect, spyOn, beforeEach, afterEach } from 'bun:test';
+import * as fs from 'fs';
 import {
   spawnCallerCommand,
   runCallerHookCommand,
@@ -10,6 +11,10 @@ import {
 import type { RunAsUserOpts, RunAsUserResult, SpawnAsUserOpts } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { rootLogger } from '../../lib/logger.js';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { getConfigDir } from '../../lib/config.js';
+import { buildAsrtSandboxConfig } from '../embedded-agent-sandbox-runtime.js';
+import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
 const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
@@ -68,8 +73,34 @@ function fakeSubprocess(): FakeSubprocess {
   };
 }
 
+/** Like {@link fakeSubprocess}, but `exited` resolves immediately (exit code 0) -- used by the ASRT sandbox-wrap tests below, which assert config-file cleanup after the subprocess exits. */
+function fakeSubprocessWithResolvedExit(): FakeSubprocess {
+  return {
+    exited: Promise.resolve(0),
+    stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    stdout: new ReadableStream(),
+    stderr: new ReadableStream(),
+    kill: (() => {}) as FakeSubprocess['kill'],
+  };
+}
+
+/** A fully-populated resolved sandbox resolution, for the ASRT wrap tests. Return type is narrowed to `status: 'resolved'` (rather than the full `EmbeddedAgentSandboxResolution` union) so callers can read `.config` without re-narrowing. */
+function resolvedSandboxConfig(overrides: {
+  enabled: boolean;
+}): Extract<EmbeddedAgentSandboxResolution, { status: 'resolved' }> {
+  return {
+    status: 'resolved',
+    config: {
+      enabled: overrides.enabled,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    },
+  };
+}
+
 describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
-  it('context.bashRules: null -> unchanged behavior (spawn mock IS invoked, no new code path)', () => {
+  it('context.bashRules: null -> unchanged behavior (spawn mock IS invoked, no new code path)', async () => {
     const fakeResult = toSpawnAsUserResult({
       subprocess: fakeSubprocess(),
       stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
@@ -80,7 +111,7 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       return fakeResult;
     };
 
-    const result = spawnCallerCommand(
+    const result = await spawnCallerCommand(
       { username: null, command: 'rm -rf /tmp/x' },
       TEST_CONTEXT, // bashRules: null
       spawnAsUserImpl,
@@ -90,7 +121,7 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
     expect(result).toBe(fakeResult);
   });
 
-  it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', () => {
+  it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', async () => {
     const spawnCalls: SpawnAsUserOpts[] = [];
     const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
       spawnCalls.push(opts);
@@ -101,13 +132,13 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] },
     };
 
-    expect(() =>
+    await expect(
       spawnCallerCommand({ username: null, command: 'rm -rf /tmp/x' }, context, spawnAsUserImpl),
-    ).toThrow(BashPermissionDeniedError);
+    ).rejects.toThrow(BashPermissionDeniedError);
     expect(spawnCalls).toHaveLength(0);
   });
 
-  it('context.bashRules non-null + no match -> passes through to spawnAsUserImpl', () => {
+  it('context.bashRules non-null + no match -> passes through to spawnAsUserImpl', async () => {
     const fakeResult = toSpawnAsUserResult({
       subprocess: fakeSubprocess(),
       stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
@@ -122,15 +153,144 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
       bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] },
     };
 
-    const result = spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
 
     expect(spawnCalls).toHaveLength(1);
     expect(result).toBe(fakeResult);
   });
 });
 
+describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+
+  beforeEach(() => {
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  /** Extracts the `--settings '<path>'` argument from a wrapped command string. */
+  function extractSettingsPath(wrappedCommand: string): string {
+    const match = /--settings '([^']*)'/.exec(wrappedCommand);
+    if (!match) throw new Error(`no --settings flag found in: ${wrappedCommand}`);
+    return match[1]!;
+  }
+
+  it('sandboxConfig resolved + enabled:true -> wraps the command with --settings and the fixed CLI path, writes the config file, and deletes it after the subprocess exits', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocessWithResolvedExit(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig,
+    };
+
+    const result = await spawnCallerCommand(
+      { username: null, command: 'echo hi', cwd: '/some/worktree' },
+      context,
+      spawnAsUserImpl,
+    );
+
+    expect(spawnCalls).toHaveLength(1);
+    const wrappedCommand = spawnCalls[0]!.command;
+    expect(wrappedCommand).toContain('--settings');
+    expect(wrappedCommand).toContain(' -c ');
+    expect(wrappedCommand).toContain("'echo hi'");
+
+    const configFilePath = extractSettingsPath(wrappedCommand);
+    expect(configFilePath.startsWith(`${CONFIG_DIR_ROOT}/sandbox-configs/`)).toBe(true);
+    const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
+    const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, { cwd: '/some/worktree' });
+    expect(written).toEqual(expectedConfig);
+
+    // The cleanup is attached to the returned subprocess's `exited` promise
+    // via `.finally()`, not run synchronously -- wait for that microtask to
+    // settle before asserting the file is gone.
+    await result.subprocess.exited;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fs.existsSync(configFilePath)).toBe(false);
+  });
+
+  it('sandboxConfig resolved + enabled:false -> passes the command through unchanged, writes no config file', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: resolvedSandboxConfig({ enabled: false }),
+    };
+
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+
+  it("sandboxConfig {status:'unresolved'} -> passes the command through unchanged", async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      sandboxConfig: { status: 'unresolved', reason: 'settings.json read failed' },
+    };
+
+    const result = await spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+
+  it('sandboxConfig null -> passes the command through unchanged (today\'s default)', async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const fakeResult = toSpawnAsUserResult({
+      subprocess: fakeSubprocess(),
+      stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+    });
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      return fakeResult;
+    };
+
+    const result = await spawnCallerCommand(
+      { username: null, command: 'echo hi' },
+      TEST_CONTEXT, // sandboxConfig: null
+      spawnAsUserImpl,
+    );
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.command).toBe('echo hi');
+    expect(result).toBe(fakeResult);
+    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+  });
+});
+
 describe('spawnCallerCommand (Issue #2333)', () => {
-  it('passes opts through to spawnAsUserImpl unchanged (no mutation)', () => {
+  it('passes opts through to spawnAsUserImpl unchanged (no mutation)', async () => {
     const opts: SpawnAsUserOpts = { username: 'alice', command: 'echo hi', cwd: '/tmp', newProcessGroup: true };
     const captured: SpawnAsUserOpts[] = [];
     const fakeResult = toSpawnAsUserResult({
@@ -142,7 +302,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
       return fakeResult;
     };
 
-    const result = spawnCallerCommand(opts, TEST_CONTEXT, spawnAsUserImpl);
+    const result = await spawnCallerCommand(opts, TEST_CONTEXT, spawnAsUserImpl);
 
     expect(captured).toEqual([opts]);
     expect(captured[0]).toBe(opts); // same reference -- no copy/mutation
@@ -157,7 +317,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
         subprocess: fakeSubprocess(),
         stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
       });
-      freshSpawnCallerCommand(
+      await freshSpawnCallerCommand(
         { username: null, command: 'echo hi' },
         {
           callerKind: 'embedded-agent',

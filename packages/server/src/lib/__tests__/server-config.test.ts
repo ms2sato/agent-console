@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import * as path from 'node:path';
 import {
   resolveAuthCookieSecure,
   shouldWarnInsecureAuthCookie,
   shouldLogUnconfiguredPublicOrigin,
   shouldCheckEmbeddedAgentBunPath,
+  resolveAsrtCliPath,
 } from '../server-config.js';
 
 describe('server-config', () => {
@@ -326,6 +328,24 @@ describe('server-config', () => {
     });
   });
 
+  describe('ASRT_BUN_PATH (Issue #2353)', () => {
+    it('should default ASRT_BUN_PATH to process.execPath when not set', async () => {
+      delete process.env.ASRT_BUN_PATH;
+
+      const { serverConfig } = await importServerConfig();
+
+      expect(serverConfig.ASRT_BUN_PATH).toBe(process.execPath);
+    });
+
+    it('should use an explicit non-empty ASRT_BUN_PATH over the default', async () => {
+      process.env.ASRT_BUN_PATH = '/usr/local/bin/bun';
+
+      const { serverConfig } = await importServerConfig();
+
+      expect(serverConfig.ASRT_BUN_PATH).toBe('/usr/local/bin/bun');
+    });
+  });
+
   describe('EMBEDDED_AGENT_ENTRY_PATH', () => {
     it('should default EMBEDDED_AGENT_ENTRY_PATH to undefined when not set', async () => {
       delete process.env.EMBEDDED_AGENT_ENTRY_PATH;
@@ -481,6 +501,52 @@ describe('server-config', () => {
 
     it("AUTH_MODE='none' -> false", () => {
       expect(shouldCheckEmbeddedAgentBunPath({ AUTH_MODE: 'none' })).toBe(false);
+    });
+  });
+
+  describe('resolveAsrtCliPath (Issue #2353)', () => {
+    const originalAsrtCliPath = process.env.ASRT_CLI_PATH;
+
+    afterEach(() => {
+      if (originalAsrtCliPath === undefined) delete process.env.ASRT_CLI_PATH;
+      else process.env.ASRT_CLI_PATH = originalAsrtCliPath;
+    });
+
+    it('uses ASRT_CLI_PATH verbatim when set (source: env)', () => {
+      process.env.ASRT_CLI_PATH = '/opt/agent-console-asrt-vendor/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js';
+
+      const result = resolveAsrtCliPath();
+
+      expect(result).toEqual({
+        path: '/opt/agent-console-asrt-vendor/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js',
+        source: 'env',
+      });
+    });
+
+    it('treats an empty/whitespace-only ASRT_CLI_PATH as unset and falls through to package resolution', () => {
+      process.env.ASRT_CLI_PATH = '   ';
+
+      const result = resolveAsrtCliPath();
+
+      expect(result.source).toBe('package');
+      expect(result.path.endsWith(path.join('dist', 'cli.js'))).toBe(true);
+    });
+
+    it('resolves via the installed @anthropic-ai/sandbox-runtime package when ASRT_CLI_PATH is unset (source: package)', () => {
+      delete process.env.ASRT_CLI_PATH;
+
+      const result = resolveAsrtCliPath();
+
+      expect(result.source).toBe('package');
+      expect(result.path.endsWith(path.join('sandbox-runtime', 'dist', 'cli.js'))).toBe(true);
+    });
+
+    it('trims surrounding whitespace off a configured ASRT_CLI_PATH', () => {
+      process.env.ASRT_CLI_PATH = '  /opt/asrt/cli.js  ';
+
+      const result = resolveAsrtCliPath();
+
+      expect(result).toEqual({ path: '/opt/asrt/cli.js', source: 'env' });
     });
   });
 

@@ -1,12 +1,12 @@
 /**
  * Single gateway through which every caller-supplied-command-to-shell
- * execution site in the server routes. This is a
- * behavior-preserving consolidation: each exported function here is a pure
- * move of an existing call site's logic, with `context` threaded through
- * and logged, but not yet acted on. The sandbox that will read `context`
- * (#1045 Layer 2) lands in a later Issue -- see
- * `docs/design/embedded-agent-worker.md` Part II's "Sandbox & tool policy
- * hardening (FF-2)" section.
+ * execution site in the server routes. `spawnCallerCommand` now ACTS on
+ * `context.sandboxConfig`: when it is `{status: 'resolved', config:
+ * {enabled: true, ...}}`, the command is wrapped to run inside its own
+ * per-command ASRT (`@anthropic-ai/sandbox-runtime`) `srt` CLI process, per
+ * `docs/design/embedded-agent-os-sandbox.md`. `runCallerHookCommand` is
+ * untouched -- its `context.sandboxConfig` is always `null` today
+ * (hook-command sandboxing is tracked separately).
  *
  * Two gateway shapes, not one, because the underlying primitives genuinely
  * differ:
@@ -37,10 +37,14 @@ import {
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
+import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
+import { writeSandboxConfigFile, deleteSandboxConfigFileSafely } from '../lib/sandbox-config-file.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
+import { buildAsrtSandboxConfig } from './embedded-agent-sandbox-runtime.js';
 import {
   runAsUser,
   spawnAsUser,
+  shellEscape,
   shouldElevateForUser,
   type SpawnAsUserFn,
   type SpawnAsUserOpts,
@@ -167,12 +171,21 @@ export function hookCallerContextFromOriginSession(
  * `BashPermissionDeniedError` BEFORE calling `spawnAsUserImpl` on a
  * `blocked` decision -- the success-path return shape is otherwise
  * unchanged. `context` is logged either way.
+ *
+ * When `context.sandboxConfig` is `{status: 'resolved', config: {enabled:
+ * true, ...}}`, `opts.command` is wrapped to run inside its own per-command
+ * ASRT `srt` CLI process (see `docs/design/embedded-agent-os-sandbox.md`'s
+ * "The gateway wrap" section): the per-command config file is written
+ * immediately before the spawn and deleted once the returned subprocess's
+ * `exited` promise settles. `unresolved` / `enabled: false` / `null`
+ * behave EXACTLY as before this wrap was added -- `opts.command` reaches
+ * `spawnAsUserImpl` unchanged.
  */
-export function spawnCallerCommand(
+export async function spawnCallerCommand(
   opts: SpawnAsUserOpts,
   context: CallerCommandContext,
   spawnAsUserImpl: SpawnAsUserFn = spawnAsUser,
-): SpawnAsUserResult {
+): Promise<SpawnAsUserResult> {
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
   if (context.bashRules !== null) {
     const result = checkBashPermission(opts.command, context.bashRules);
@@ -180,6 +193,21 @@ export function spawnCallerCommand(
       throw new BashPermissionDeniedError(result.matchedRule);
     }
   }
+
+  if (context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled) {
+    const cwd = opts.cwd ?? process.cwd();
+    const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, { cwd });
+    const configFilePath = await writeSandboxConfigFile(asrtConfig);
+    const asrtBunPath = serverConfig.ASRT_BUN_PATH;
+    const asrtCliPath = resolveAsrtCliPath().path;
+    const wrappedCommand = `exec ${asrtBunPath} ${asrtCliPath} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
+    const result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
+    result.subprocess.exited.finally(() => {
+      deleteSandboxConfigFileSafely(configFilePath).catch(() => {});
+    });
+    return result;
+  }
+
   return spawnAsUserImpl(opts);
 }
 

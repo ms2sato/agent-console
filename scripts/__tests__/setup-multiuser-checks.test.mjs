@@ -422,8 +422,9 @@ const FAKE_CURL = resolve(__dirname, 'fixtures', 'fake-curl.sh');
 const FAKE_ELEVATE_IDENTITY = resolve(__dirname, 'fixtures', 'fake-elevate-identity.sh');
 const UNIT = 'agent-console.service';
 
-// The nine template keys, rendered the way `systemctl show -p Environment
-// --value` prints a fully re-rendered unit (space-separated KEY=VALUE tokens,
+// The eleven template keys (Issue #2353 Layer 2 PR C added ASRT_BUN_PATH /
+// ASRT_CLI_PATH), rendered the way `systemctl show -p Environment --value`
+// prints a fully re-rendered unit (space-separated KEY=VALUE tokens,
 // drop-ins already merged).
 const LIVE_ENV_ALL_KEYS = [
   'PATH=/home/agentconsole/.bun/bin:/usr/local/bin:/usr/bin:/bin',
@@ -435,6 +436,8 @@ const LIVE_ENV_ALL_KEYS = [
   'AUTH_COOKIE_SECURE=false',
   'EMBEDDED_AGENT_BUN_PATH=/usr/local/bin/bun',
   'EMBEDDED_AGENT_ENTRY_PATH=/usr/local/lib/agent-console/embedded-agent.js',
+  'ASRT_BUN_PATH=/usr/local/bin/bun',
+  'ASRT_CLI_PATH=/usr/local/lib/agent-console/asrt-vendor/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js',
 ].join(' ');
 const EXECSTART_UNIFIED =
   '{ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run start ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }';
@@ -452,7 +455,7 @@ function markerOf(r) {
 describe('setup-multiuser-checks: unit-env-drift (V1, Issue #1688 fail-closed drift detection)', () => {
   const v1 = (env) => runLib(['unit-env-drift', TEMPLATE, UNIT, FAKE_SYSTEMCTL], env);
 
-  it('reads its key set from the template itself: every ^Environment=KEY= line, nine today', () => {
+  it('reads its key set from the template itself: every ^Environment=KEY= line, eleven today', () => {
     // Guards the "no maintained list" property: a future template key is
     // picked up because the CHECK reads the template, not a hardcoded array.
     // If the template's key set changes, LIVE_ENV_ALL_KEYS above must follow.
@@ -464,6 +467,7 @@ describe('setup-multiuser-checks: unit-env-drift (V1, Issue #1688 fail-closed dr
     expect(templateKeys).toEqual([
       'PATH', 'AUTH_MODE', 'AGENT_CONSOLE_HOME', 'PORT', 'HOST', 'NODE_ENV',
       'AUTH_COOKIE_SECURE', 'EMBEDDED_AGENT_BUN_PATH', 'EMBEDDED_AGENT_ENTRY_PATH',
+      'ASRT_BUN_PATH', 'ASRT_CLI_PATH',
     ]);
   });
 
@@ -498,7 +502,7 @@ describe('setup-multiuser-checks: unit-env-drift (V1, Issue #1688 fail-closed dr
     const r = v1({ FAKE_ENVIRONMENT: 'PATH=/x AUTH_MODE=multi-user PORT=8080', FAKE_EXECSTART: EXECSTART_UNIFIED });
     expect(r.status).toBe(1);
     expect(markerOf(r)).toBe(
-      'DRIFT_MISSING:AGENT_CONSOLE_HOME,HOST,NODE_ENV,AUTH_COOKIE_SECURE,EMBEDDED_AGENT_BUN_PATH,EMBEDDED_AGENT_ENTRY_PATH',
+      'DRIFT_MISSING:AGENT_CONSOLE_HOME,HOST,NODE_ENV,AUTH_COOKIE_SECURE,EMBEDDED_AGENT_BUN_PATH,EMBEDDED_AGENT_ENTRY_PATH,ASRT_BUN_PATH,ASRT_CLI_PATH',
     );
   });
 
@@ -930,7 +934,7 @@ describe('setup-multiuser-checks: pipefail-safety of V1 / V6 on inputs larger th
   });
 
   it('V1: a live Environment with thousands of tokens (>64 KiB) still finds every template key under pipefail', () => {
-    // The nine template keys first, then enough filler tokens that the
+    // The eleven template keys first, then enough filler tokens that the
     // token list printf writes exceeds the pipe buffer while grep looks for
     // the first key.
     const filler = Array.from({ length: 2500 }, (_, i) => `FILLER_${i}=${'x'.repeat(20)}`).join(' ');

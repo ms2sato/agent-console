@@ -13,14 +13,20 @@ import * as path from 'node:path';
 import {
   mergeClaudeSettingsLayers,
   parseClaudeSettingsLayer,
+  isRelativeManagedRuleForm,
+  READ_RULE,
+  EDIT_RULE,
   type EmbeddedAgentSandboxConfig,
   type ParsedSettingsLayer,
   type RulePathAnchors,
 } from '@agent-console/shared';
 import { resolveWorkingTreeRoot } from '../lib/git.js';
 import { isErrnoException } from '../lib/type-guards.js';
+import { createLogger } from '../lib/logger.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { runAsUser, shellEscape, shouldElevateForUser } from './privilege-elevation.js';
+
+const logger = createLogger('embedded-agent-sandbox-config');
 
 /** Test seam type for the injected `runAsUser` implementation. */
 type RunAsUserFn = typeof runAsUser;
@@ -117,6 +123,73 @@ async function readAbsoluteFileAsUser(
     throw new Error(`read ${absPath} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
   }
   return result.stdout;
+}
+
+/**
+ * One managed-layer rule, from either the base file or a `.d/*.json`
+ * drop-in, whose `Read(<path>)` / `Edit(<path>)` path argument uses a
+ * relative form (`slash-relative` or `cwd-relative`) -- i.e. rests on the
+ * UNMEASURED managed-anchor assumption documented in
+ * `docs/design/embedded-agent-os-sandbox.md`'s "The managed-anchor premise
+ * and the WARN-log behavior" section.
+ */
+interface RelativeManagedRuleHit {
+  file: string;
+  rule: string;
+}
+
+/**
+ * Scans ONE managed-tier file's raw JSON text for `permissions.allow` /
+ * `permissions.deny` / `permissions.ask` entries that are `Read(<path>)` /
+ * `Edit(<path>)` rules whose path argument is relative-form. `rawJson` of
+ * `null` (file absent) or unparseable JSON yields no hits -- this is a
+ * detection pass only, never a second source of truth for the actual
+ * parse/merge (`parseClaudeSettingsLayer` already tolerates both
+ * identically and is unaffected by this scan).
+ */
+function collectRelativeManagedRules(rawJson: string | null, file: string): RelativeManagedRuleHit[] {
+  if (rawJson === null) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== 'object' || parsed === null) return [];
+  const permissions = (parsed as Record<string, unknown>).permissions;
+  if (typeof permissions !== 'object' || permissions === null) return [];
+
+  const hits: RelativeManagedRuleHit[] = [];
+  for (const kind of ['allow', 'deny', 'ask'] as const) {
+    const entries = (permissions as Record<string, unknown>)[kind];
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (typeof entry !== 'string') continue;
+      const readMatch = READ_RULE.exec(entry);
+      const editMatch = EDIT_RULE.exec(entry);
+      const pathArg = readMatch?.[1] ?? editMatch?.[1];
+      if (pathArg !== undefined && isRelativeManagedRuleForm(pathArg)) {
+        hits.push({ file, rule: entry });
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * Emits exactly ONE `logger.warn` (never one per rule, never one per file)
+ * when `hits` is non-empty -- see the design doc's "Why this is 'once per
+ * resolution' and not 'once per rule'" rationale.
+ */
+function warnOnRelativeManagedRules(hits: RelativeManagedRuleHit[]): void {
+  if (hits.length === 0) return;
+  logger.warn(
+    {
+      files: [...new Set(hits.map((hit) => hit.file))],
+      rules: hits.map((hit) => `${hit.file}: ${hit.rule}`),
+    },
+    "Managed-layer settings use a relative-form Read/Edit permission rule path; the managed layer's slash-anchor directory is an unmeasured assumption (see docs/design/asrt-task0-probe-findings.md and docs/design/embedded-agent-os-sandbox.md)",
+  );
 }
 
 /** Lists `.json` entries of `dir`, sorted alphabetically. ENOENT -> no drop-ins; any other error -> throws. Never elevated: the drop-in dir is host-global, same as the managed base file. */
@@ -233,9 +306,12 @@ export async function resolveEmbeddedAgentSandboxConfig(
   // PARENT of whichever special subfolder the file sits in: the managed
   // base file's own directory, and the parent of `managed-settings.d` for
   // every drop-in. Both resolve to the same directory in practice.
+  const relativeManagedRuleHits: RelativeManagedRuleHit[] = [];
+
   const managedRaw = await readFileDirectOrNull(managedSettingsPath);
   if (managedRaw !== null) readPaths.push(managedSettingsPath);
   layers.push(parseClaudeSettingsLayer(managedRaw, anchorsFor(path.dirname(managedSettingsPath))));
+  relativeManagedRuleHits.push(...collectRelativeManagedRules(managedRaw, managedSettingsPath));
 
   const dropInAnchors = anchorsFor(path.dirname(managedSettingsDropInDir));
   const dropInNames = await listManagedDropIns(managedSettingsDropInDir);
@@ -244,6 +320,7 @@ export async function resolveEmbeddedAgentSandboxConfig(
     const raw = await readFileDirectOrNull(dropInPath);
     if (raw !== null) readPaths.push(dropInPath);
     layers.push(parseClaudeSettingsLayer(raw, dropInAnchors));
+    relativeManagedRuleHits.push(...collectRelativeManagedRules(raw, dropInPath));
   }
 
   const projectLocalPath = path.join(gitRoot, '.claude', 'settings.local.json');
@@ -265,6 +342,8 @@ export async function resolveEmbeddedAgentSandboxConfig(
     if (raw !== null) readPaths.push(absPath);
     layers.push(parseClaudeSettingsLayer(raw, anchors));
   }
+
+  warnOnRelativeManagedRules(relativeManagedRuleHits);
 
   // `layers` is already highest-precedence first: managed tier (base, then
   // drop-ins), project-local, project-shared, user.

@@ -191,8 +191,47 @@ function resolveRulePath(rawPath: string, anchors: RulePathAnchors): string | nu
   return joinUnderAnchor(anchors.cwd, rawPath);
 }
 
-const READ_RULE = /^Read\((.+)\)$/;
-const EDIT_RULE = /^Edit\((.+)\)$/;
+/**
+ * Classifies a `Read(<path>)` / `Edit(<path>)` rule's raw path argument into
+ * one of the four forms {@link resolveRulePath} resolves, WITHOUT resolving
+ * it to an absolute path. Mirrors that function's own branch conditions
+ * exactly (same order, same checks) so the two can never silently diverge.
+ *
+ * Exported for `embedded-agent-sandbox-config.ts`'s managed-layer WARN-log
+ * check (`docs/design/embedded-agent-os-sandbox.md`'s "managed-anchor
+ * premise" section): a managed-layer rule using the `slash-relative` or
+ * `cwd-relative` form rests on an unmeasured assumption about where the
+ * managed layer's `slashAnchorDir` / `cwd` anchors actually are.
+ */
+export function classifyRulePathForm(
+  rawPath: string,
+): 'literal-abs' | 'home-relative' | 'slash-relative' | 'cwd-relative' {
+  if (rawPath.startsWith('//')) return 'literal-abs';
+  if (rawPath === '~' || rawPath.startsWith('~/')) return 'home-relative';
+  if (rawPath.startsWith('/')) return 'slash-relative';
+  return 'cwd-relative';
+}
+
+/**
+ * Whether a `Read(<path>)` / `Edit(<path>)` rule's raw path argument uses a
+ * form that depends on an anchor the caller cannot assume is measured (the
+ * `slashAnchorDir` or `cwd` anchor) -- as opposed to a `//abs` (literal
+ * absolute) or `~/path` (home-relative) form, neither of which depends on
+ * any per-layer anchor at all.
+ */
+export function isRelativeManagedRuleForm(rawPath: string): boolean {
+  const form = classifyRulePathForm(rawPath);
+  return form === 'slash-relative' || form === 'cwd-relative';
+}
+
+/**
+ * `Read(<path>)` / `Edit(<path>)` rule regexes, exported so a caller (the
+ * managed-layer WARN-log check in `embedded-agent-sandbox-config.ts`) can
+ * scan raw `permissions.allow`/`deny`/`ask` rule strings for their path
+ * argument without duplicating this module's own rule-matching regex.
+ */
+export const READ_RULE = /^Read\((.+)\)$/;
+export const EDIT_RULE = /^Edit\((.+)\)$/;
 const WEBFETCH_DOMAIN_RULE = /^WebFetch\(domain:(.+)\)$/;
 const BASH_RULE = /^Bash\((.+)\)$/;
 

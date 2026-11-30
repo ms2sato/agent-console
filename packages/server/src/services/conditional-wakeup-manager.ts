@@ -410,7 +410,7 @@ export class ConditionalWakeupManager {
       // `requestUsername` is null/undefined or `AUTH_MODE !== 'multi-user'`,
       // the helper bypasses elevation and spawns `sh -c <script>` directly.
       const context = this.resolveCallerContext(stored.info.sessionId, stored.info.workerId);
-      const { subprocess, stdin } = spawnCallerCommand(
+      const { subprocess, stdin } = await spawnCallerCommand(
         {
           username: stored.requestUsername ?? null,
           command: stored.info.conditionScript,
