@@ -87,7 +87,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       setupMemfs({
         [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({}),
         [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`]: JSON.stringify({ sandbox: { enabled: true } }),
-        [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`]: JSON.stringify({ permissions: { deny: ['Read(/x)'] } }),
+        [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`]: JSON.stringify({ permissions: { deny: ['Read(//x)'] } }),
         [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/readme.txt`]: 'not json, ignored by extension filter',
       });
       const result = await resolveEmbeddedAgentSandboxConfig({
