@@ -618,7 +618,21 @@ echo "==> ASRT vendor install (Issue #2353 Layer 2 PR C): @anthropic-ai/sandbox-
 sudo install -d -m0755 "${UNIFIED_ASRT_VENDOR_DIR}"
 sudo install -Dm0644 "${DST}/scripts/asrt-vendor/package.json" "${UNIFIED_ASRT_VENDOR_DIR}/package.json"
 sudo install -Dm0644 "${DST}/scripts/asrt-vendor/bun.lock" "${UNIFIED_ASRT_VENDOR_DIR}/bun.lock"
-sudo bash -c 'cd -- "$1" && /usr/local/bin/bun install --frozen-lockfile --production' _ "${UNIFIED_ASRT_VENDOR_DIR}"
+# --ignore-scripts: this install runs as root (the elevated execution
+# context for the whole step, per the comment above). ASRT's own dependency
+# tree (commander, zod, node-forge, @pondwader/socks5-server) is pinned by
+# the frozen lockfile, but a lockfile pin on package VERSIONS does not stop
+# any one of those packages' own `postinstall`/`preinstall`/`install`
+# lifecycle scripts from running arbitrary code in that same root context at
+# deploy time. Skipping lifecycle scripts is safe here: Task 0's own
+# measurement (docs/design/embedded-agent-os-sandbox.md's "ASRT version and
+# the CLI's config-passing mechanism" section) found no native build step --
+# the package ships prebuilt platform binaries -- and the Orchestrator
+# separately confirmed @anthropic-ai/sandbox-runtime@0.0.83 and its four
+# runtime dependencies install and the CLI still enforces filesystem.denyRead
+# / an allow case / the default AF_UNIX seccomp denial correctly with
+# --ignore-scripts passed.
+sudo bash -c 'cd -- "$1" && /usr/local/bin/bun install --frozen-lockfile --production --ignore-scripts' _ "${UNIFIED_ASRT_VENDOR_DIR}"
 
 echo "    pin verification: installed @anthropic-ai/sandbox-runtime version vs PINNED_ASRT_VERSION"
 # Same "CONDITION of an if, never a bare assignment" discipline as the

@@ -180,11 +180,26 @@ export function hookCallerContextFromOriginSession(
  * `exited` promise settles. `unresolved` / `enabled: false` / `null`
  * behave EXACTLY as before this wrap was added -- `opts.command` reaches
  * `spawnAsUserImpl` unchanged.
+ *
+ * `resolveAsrtCliPathImpl()`'s call below can THROW (see `resolveAsrtCliPath`'s
+ * own doc comment in `lib/server-config.ts`): in a bundled production deploy
+ * with no `ASRT_CLI_PATH` configured, its package-resolution fallback has
+ * nothing to fall back to. A throw there happens AFTER the config file is
+ * already written but BEFORE `spawnAsUserImpl` is ever called, so this
+ * function's returned promise REJECTS and the command never runs --
+ * fail-closed, never fail-open (an accident of `Bun.resolveSync` throwing,
+ * not a designed safety check). `resolveAsrtCliPathImpl` is a trailing DI
+ * seam (mirroring `spawnAsUserImpl` immediately above it) so a test can
+ * inject a controlled failure without needing a real missing-package
+ * environment. See `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed
+ * behavior when `ASRT_CLI_PATH` is absent" section for the two call sites'
+ * concrete user-visible failure shapes.
  */
 export async function spawnCallerCommand(
   opts: SpawnAsUserOpts,
   context: CallerCommandContext,
   spawnAsUserImpl: SpawnAsUserFn = spawnAsUser,
+  resolveAsrtCliPathImpl: typeof resolveAsrtCliPath = resolveAsrtCliPath,
 ): Promise<SpawnAsUserResult> {
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
   if (context.bashRules !== null) {
@@ -199,7 +214,7 @@ export async function spawnCallerCommand(
     const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, { cwd });
     const configFilePath = await writeSandboxConfigFile(asrtConfig);
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
-    const asrtCliPath = resolveAsrtCliPath().path;
+    const asrtCliPath = resolveAsrtCliPathImpl().path;
     const wrappedCommand = `exec ${asrtBunPath} ${asrtCliPath} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
     const result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
     result.subprocess.exited.finally(() => {

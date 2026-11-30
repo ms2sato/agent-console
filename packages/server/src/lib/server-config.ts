@@ -520,11 +520,46 @@ export interface AsrtCliPathResolution {
  * (`@anthropic-ai/sandbox-runtime`'s `dist/cli.js`), for
  * `caller-command-execution.ts`'s gateway wrap.
  *
+ * CORRECTED (the doc comment that used to live here was wrong -- see below
+ * for the measurement that disproved it; do not restore the earlier claim):
+ * tier 2 (package resolution) is a DEV-WORKSPACE-ONLY fallback, NOT reachable
+ * in a bundled production deploy. `embedded-agent-sandbox-runtime.ts` imports
+ * `SandboxRuntimeConfig` from `@anthropic-ai/sandbox-runtime` as a
+ * TYPE-ONLY import (`import type { ... }`), which Bun's bundler erases at
+ * build time -- confirmed by running a real `bun run build` and grepping
+ * `dist/server.js`: the only occurrence of the string
+ * `"anthropic-ai/sandbox-runtime"` in the whole bundle is the STRING LITERAL
+ * inside this very function's `Bun.resolveSync(...)` call below, not an
+ * actual module import. `build.ts`'s `dist/package.json` generation
+ * (`getNativeDependencies()`) only ever lists `bun-pty`; ASRT is never added
+ * to it. Confirmed further by actually running `bun install --production`
+ * inside a real `dist/` build: `node_modules/@anthropic-ai` does not exist
+ * afterward. `Bun.resolveSync('@anthropic-ai/sandbox-runtime/package.json',
+ * <dist dir>)` run from inside that same `dist/` directory THROWS
+ * (`ResolveMessage: Cannot find package '@anthropic-ai/sandbox-runtime'`).
+ *
+ * Practical consequence: in a real production bundled deploy, tier 1
+ * (`ASRT_CLI_PATH`) is NOT optional for any caller whose settings resolve
+ * `sandbox.enabled: true` -- the deploy script (`scripts/update-and-deploy-
+ * for-multiuser-ubuntu.sh`'s ASRT vendor-install step) MUST set it in the
+ * systemd unit's environment. When it is absent, this function throws
+ * (tier 2's `Bun.resolveSync` call fails exactly as above), and that throw
+ * propagates synchronously out of `spawnCallerCommand`, which is declared
+ * `async` -- so its returned promise REJECTS. This is FAIL-CLOSED by
+ * construction (an accident of `Bun.resolveSync` throwing, not a designed
+ * safety check): the wrapped command is never handed to `spawnAsUserImpl`
+ * at all, so the command simply never runs -- sandboxed or not. See
+ * `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed behavior when
+ * `ASRT_CLI_PATH` is absent" section for the two call sites' concrete
+ * user-visible failure shapes and the operator remediation (re-render the
+ * systemd unit).
+ *
  * Two-tier resolution (unlike `resolveEmbeddedAgentEntryPath`'s three-tier
- * shape -- ASRT, unlike `@agent-console/embedded-agent`, IS a real installed
- * npm dependency of this package, reachable via normal package resolution in
- * every environment including a bundled production deploy, so no
- * source-tree-relative fallback tier is needed):
+ * shape -- `@agent-console/embedded-agent` is a private workspace package
+ * bundled into `dist/embedded-agent.js` and has its own "bundle sibling"
+ * fallback; ASRT, being a real npm dependency with a type-only import site,
+ * only ever resolves via tier 1 in production, so a third, source-tree-
+ * relative fallback tier would add no additional coverage here):
  *
  * 1. `ASRT_CLI_PATH` env var, when set (non-empty after trim): used VERBATIM.
  *    The deploy script sets this to the vendor directory's fixed absolute
@@ -535,7 +570,9 @@ export interface AsrtCliPathResolution {
  *    script's concern, not this function's.
  * 2. Otherwise: `Bun.resolveSync('@anthropic-ai/sandbox-runtime/package.json',
  *    baseDir)`, then join `path.dirname(...)` with `dist/cli.js` -- the
- *    package-manager view, correct for a dev workspace checkout.
+ *    package-manager view, correct ONLY for a dev workspace checkout (where
+ *    the real npm dependency is actually installed in `node_modules`), and
+ *    unreachable in a bundled production deploy per the measurement above.
  *
  * `baseDir` defaults to `import.meta.dir` but is overridable as a test seam,
  * mirroring `resolveEmbeddedAgentEntryPath`'s own parameter.

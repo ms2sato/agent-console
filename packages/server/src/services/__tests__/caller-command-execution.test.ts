@@ -265,6 +265,57 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
   });
 
+  it(
+    'resolveAsrtCliPath throws (e.g. ASRT_CLI_PATH absent in a bundled production ' +
+      'deploy, Issue #2353 follow-up) -> rejects, never calls spawnAsUserImpl ' +
+      '(fail-closed, not fail-open), and leaves the already-written config file on ' +
+      'disk as documented residue (docs/design/embedded-agent-os-sandbox.md)',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        throw new Error('spawnAsUserImpl must not be called when resolveAsrtCliPath throws');
+      };
+      const resolveAsrtCliPathThatThrows = () => {
+        throw new Error(
+          "Cannot find package '@anthropic-ai/sandbox-runtime' imported from <dist dir> (simulated bundled-production failure)",
+        );
+      };
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+
+      await expect(
+        spawnCallerCommand(
+          { username: null, command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          resolveAsrtCliPathThatThrows,
+        ),
+      ).rejects.toThrow("Cannot find package '@anthropic-ai/sandbox-runtime'");
+
+      // The command genuinely never ran -- this is the assertion that
+      // distinguishes fail-closed from fail-open. A fail-open bug would
+      // still call spawnAsUserImpl (with the unwrapped, unsandboxed
+      // command); this asserts it is never called at all.
+      expect(spawnCalls).toHaveLength(0);
+
+      // Known residue (documented, not fixed by this PR, see the design
+      // doc's "Fail-closed behavior when ASRT_CLI_PATH is absent" section):
+      // the config file is written BEFORE resolveAsrtCliPath is called, and
+      // its cleanup is registered on spawnAsUserImpl's returned
+      // subprocess's `exited` promise -- which never happens when
+      // resolveAsrtCliPath throws first. The already-written file is left
+      // on disk. This is the opposite of what a naive reading of
+      // "fail-closed" might assume (that nothing on disk changes at all);
+      // confirmed here by reading the directory directly rather than
+      // assumed.
+      const files = fs.readdirSync(`${CONFIG_DIR_ROOT}/sandbox-configs`);
+      expect(files).toHaveLength(1);
+    },
+  );
+
   it('sandboxConfig null -> passes the command through unchanged (today\'s default)', async () => {
     const spawnCalls: SpawnAsUserOpts[] = [];
     const fakeResult = toSpawnAsUserResult({
