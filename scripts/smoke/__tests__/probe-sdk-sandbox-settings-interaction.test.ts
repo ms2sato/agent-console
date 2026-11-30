@@ -17,6 +17,7 @@ import {
   classifyWriteMarker,
   classifyHttp,
   classifySocket,
+  findMissingTools,
 } from '../probe-sdk-sandbox-settings-interaction.js';
 
 describe('probe-sdk-sandbox-settings-interaction exit codes', () => {
@@ -114,6 +115,15 @@ describe('classifyHttp', () => {
   it('reads UNEXPECTED on an unrecognized shape', () => {
     expect(classifyHttp('curl: (6) Could not resolve host')).toBe('UNEXPECTED');
   });
+
+  it('reads UNEXPECTED, not BLOCKED, on an ordinary curl failure that also ends in a bare 000 (CodeRabbit finding, PR #2358)', () => {
+    // A DNS resolution failure ends with %{http_code}=000 too, exactly like
+    // a real sandbox denial, but carries no sandbox-specific diagnostic.
+    // Misclassifying this as BLOCKED could produce a false
+    // settings-precedence finding in runM1Override.
+    const dnsFailure = '[is_error] Exit code 6 | curl: (6) Could not resolve host: example.invalid\n000';
+    expect(classifyHttp(dnsFailure)).toBe('UNEXPECTED');
+  });
 });
 
 describe('classifySocket', () => {
@@ -121,7 +131,36 @@ describe('classifySocket', () => {
     expect(classifySocket('SOCKET_OK')).toBe('ALLOWED');
   });
 
-  it('reads DENIED on anything else, including a PermissionError traceback', () => {
+  it('reads DENIED on a PermissionError traceback', () => {
     expect(classifySocket('PermissionError: [Errno 1] Operation not permitted')).toBe('DENIED');
+  });
+
+  it('reads DENIED on a bare "Permission denied" phrase', () => {
+    expect(classifySocket('socket.error: Permission denied')).toBe('DENIED');
+  });
+
+  it('reads UNEXPECTED on an empty string, never a false DENIED (CodeRabbit finding, PR #2358)', () => {
+    // An empty tool_result (the turn never produced one) must not be
+    // misread as a sandbox denial.
+    expect(classifySocket('')).toBe('UNEXPECTED');
+  });
+
+  it('reads UNEXPECTED on an unrelated error', () => {
+    expect(classifySocket('TypeError: something unrelated blew up')).toBe('UNEXPECTED');
+  });
+});
+
+describe('findMissingTools', () => {
+  it('returns an empty array when every tool resolves', () => {
+    expect(findMissingTools(() => '/usr/bin/fake')).toEqual([]);
+  });
+
+  it('names each tool that does not resolve', () => {
+    const which = (name: string) => (name === 'curl' ? null : '/usr/bin/fake');
+    expect(findMissingTools(which)).toEqual(['curl']);
+  });
+
+  it('names every missing tool when none resolve', () => {
+    expect(findMissingTools(() => null)).toEqual(['bwrap', 'curl', 'python3']);
   });
 });

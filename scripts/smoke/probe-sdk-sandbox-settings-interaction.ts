@@ -41,6 +41,12 @@
  * `agent-console-multiuser-verify` tier-2 container; run it on a real host
  * instead (the same constraint `check-asrt-docker-socket-and-git-protection.ts`
  * documents for ASRT's own sandbox).
+ *
+ * Also needs `curl` on `PATH` (M1's network probes) and `python3` (M2
+ * Overlay 1's AF_UNIX socket probe) -- `main()` checks all three (`bwrap`,
+ * `curl`, `python3`) before spawning anything and exits HARNESS with a
+ * named-missing-tool message if any is absent (CodeRabbit finding, PR
+ * #2358).
  */
 import './_env.js';
 import * as fs from 'node:fs';
@@ -119,21 +125,37 @@ export function classifyWriteMarker(output: string): AccessVerdict {
  * tunnel failed, response 403") against the sandbox's own HTTP-proxy
  * enforcement, and the tool_result is an `is_error` block that APPENDS an
  * `<sandbox_violations>` diagnostic (`deny network-outbound <host>:<port>
- * (host is not on the allow list)`) after curl's own `000` code -- so the
- * denied case is recognized from that tag or curl's own failure text, not
- * from the bare `%{http_code}` value alone.
+ * (host is not on the allow list)`) after curl's own `000` code.
+ *
+ * **A bare trailing `000` is NOT sandbox-specific evidence on its own**
+ * (CodeRabbit finding, PR #2358): curl writes `%{http_code}=000` for ANY
+ * failure that never got an HTTP response -- a DNS failure (`curl: (6)
+ * Could not resolve host`), a timeout, or a connection refusal all end the
+ * same way. `BLOCKED` therefore requires the sandbox's OWN diagnostic tag
+ * or its specific curl failure signature; an unrecognized failure shape
+ * (including a bare `000` with no sandbox evidence) reads `UNEXPECTED` so
+ * the caller treats it as inconclusive rather than a false sandbox finding.
  */
 export function classifyHttp(output: string): 'OK' | 'BLOCKED' | 'UNEXPECTED' {
   const trimmed = output.trim();
   if (trimmed === '200') return 'OK';
-  if (/<sandbox_violations>|CONNECT tunnel failed|\b000\b/.test(output)) return 'BLOCKED';
+  if (/<sandbox_violations>|CONNECT tunnel failed/.test(output)) return 'BLOCKED';
   if (trimmed === '403') return 'BLOCKED';
   return 'UNEXPECTED';
 }
 
-/** Classifies the AF_UNIX socket probe's stdout. */
-export function classifySocket(output: string): 'ALLOWED' | 'DENIED' {
-  return output.includes('SOCKET_OK') ? 'ALLOWED' : 'DENIED';
+/**
+ * Classifies the AF_UNIX socket probe's stdout. `DENIED` requires the
+ * Python traceback's own permission-error text, not merely the absence of
+ * the `SOCKET_OK` marker -- an empty or truncated tool_result (the turn
+ * never produced one) must read `UNEXPECTED`, not a false `DENIED`
+ * (CodeRabbit finding, PR #2358: an empty string previously classified as
+ * `DENIED`, which could misattribute a missing result to the sandbox).
+ */
+export function classifySocket(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECTED' {
+  if (output.includes('SOCKET_OK')) return 'ALLOWED';
+  if (/PermissionError|Operation not permitted|Permission denied/.test(output)) return 'DENIED';
+  return 'UNEXPECTED';
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +366,20 @@ function assertControlOk(result: CaseResult, label: string): boolean {
   return ok;
 }
 
+/**
+ * True when any classifier verdict is the literal `'UNEXPECTED'` sentinel --
+ * meaning that ONE probe's own output could not be read as any recognized
+ * shape at all, as opposed to every probe returning a well-formed verdict
+ * that simply does not match the caller's expected PATTERN. The two are
+ * different failure classes: an `UNEXPECTED` sub-result makes the whole
+ * case `INCONCLUSIVE` (we do not know what happened); a fully-defined but
+ * surprising COMBINATION of verdicts is still a definite measurement and
+ * stays a `STOP:` line, per this file's own exit-code contract.
+ */
+function hasUnexpected(...verdicts: string[]): boolean {
+  return verdicts.includes('UNEXPECTED');
+}
+
 // ---------------------------------------------------------------------------
 // Measurement 1: settingSources x Options.sandbox presence matrix,
 // override/merge, failIfUnavailable, allowUnsandboxedCommands.
@@ -387,11 +423,22 @@ async function runM1Matrix(baseUrl: string): Promise<void> {
     const writeVerdict = classifyWriteMarker(result.toolResults[1] ?? '');
     const comVerdict = classifyHttp(result.toolResults[2] ?? '');
     const orgVerdict = classifyHttp(result.toolResults[3] ?? '');
+    if (hasUnexpected(writeVerdict, comVerdict, orgVerdict)) {
+      reportInconclusive(
+        `M1 cell ${cell.id}: an UNEXPECTED sub-result (write=${writeVerdict} com=${comVerdict} org=${orgVerdict}) prevents classification.`,
+      );
+      continue;
+    }
     const active = writeVerdict === 'DENIED' && comVerdict === 'OK' && orgVerdict === 'BLOCKED';
     const inactive = writeVerdict === 'ALLOWED' && comVerdict === 'OK' && orgVerdict === 'OK';
     const verdict = active ? 'ACTIVE' : inactive ? 'INACTIVE' : 'AMBIGUOUS';
     findings[cell.id] = verdict;
     console.log(`  => sandbox verdict: ${verdict} (write=${writeVerdict} com=${comVerdict} org=${orgVerdict})`);
+    if (verdict === 'AMBIGUOUS') {
+      reportStop(
+        `M1 cell ${cell.id}: every sub-result was definite but did not match the ACTIVE or INACTIVE pattern (write=${writeVerdict} com=${comVerdict} org=${orgVerdict}) -- a genuine, surprising combination.`,
+      );
+    }
   }
   console.log('\n  M1 matrix summary:');
   for (const [id, verdict] of Object.entries(findings)) console.log(`    ${id}: ${verdict}`);
@@ -424,13 +471,17 @@ async function runM1Override(baseUrl: string): Promise<void> {
   if (!assertControlOk(result, 'override')) return;
   const com = classifyHttp(result.toolResults[1] ?? '');
   const org = classifyHttp(result.toolResults[2] ?? '');
+  if (hasUnexpected(com, org)) {
+    reportInconclusive(`M1 override: an UNEXPECTED HTTP result (com=${com} org=${org}) prevents classifying override/merge behavior.`);
+    return;
+  }
   if (com === 'OK' && org === 'BLOCKED') reportStop('M1 override: Options.sandbox WINS -- its allowedDomains replaces the settings-sourced value.');
   else if (com === 'BLOCKED' && org === 'OK') reportStop('M1 override: the settings-sourced sandbox block WINS over Options.sandbox.');
   else if (com === 'OK' && org === 'OK')
     reportStop('M1 override: the two allowedDomains arrays MERGE (union), matching the documented array-merge behavior for sandbox.filesystem/network arrays.');
   else
     reportStop(
-      `M1 override: neither domain was reachable (com=${com} org=${org}) -- both sources may have been treated as conflicting and the allowlist denied everything; investigate further.`,
+      `M1 override: both domains were BLOCKED (com=${com} org=${org}) -- the two sources may have been treated as conflicting and the allowlist denied everything; a genuine, surprising measurement, not an UNEXPECTED sub-result.`,
     );
 }
 
@@ -540,16 +591,26 @@ async function runM2Overlay1(baseUrl: string): Promise<void> {
     sandboxOptions: { enabled: true, network: { allowAllUnixSockets: true } },
   });
   const v = (r: CaseResult) => classifySocket(r.toolResults[0] ?? '');
-  console.log(`  no-sandbox=${v(noSandbox)} default-overlay=${v(defaultSandbox)} allowAllUnixSockets=true=${v(allowed)}`);
-  if (v(noSandbox) === 'ALLOWED' && v(defaultSandbox) === 'DENIED') {
+  const vNoSandbox = v(noSandbox);
+  const vDefault = v(defaultSandbox);
+  const vAllowed = v(allowed);
+  console.log(`  no-sandbox=${vNoSandbox} default-overlay=${vDefault} allowAllUnixSockets=true=${vAllowed}`);
+  if (hasUnexpected(vNoSandbox, vDefault)) {
+    reportInconclusive(`Overlay 1 baseline/default socket probe produced an UNEXPECTED result (no-sandbox=${vNoSandbox} default=${vDefault}).`);
+  } else if (vNoSandbox === 'ALLOWED' && vDefault === 'DENIED') {
     reportStop(
       "Overlay 1 is expressible as the ABSENCE of Options.sandbox.network.allowAllUnixSockets -- the default-enabled sandbox already denies raw AF_UNIX socket creation (seccomp), matching ASRT's own default.",
     );
   } else {
-    reportStop(`Overlay 1 default behavior differs from expectation (no-sandbox=${v(noSandbox)}, default=${v(defaultSandbox)}) -- re-check.`);
+    reportStop(`Overlay 1 default behavior differs from expectation (no-sandbox=${vNoSandbox}, default=${vDefault}) -- re-check.`);
   }
-  if (v(allowed) === 'ALLOWED') reportStop('Options.sandbox.network.allowAllUnixSockets=true is honored (confirms the field is live, not merely declared in the type).');
-  else reportStop('Options.sandbox.network.allowAllUnixSockets=true did NOT lift the denial -- the field may be inert for this build/SDK version.');
+  if (vAllowed === 'UNEXPECTED') {
+    reportInconclusive('Overlay 1 network.allowAllUnixSockets=true probe produced an UNEXPECTED result -- cannot confirm the field is live.');
+  } else if (vAllowed === 'ALLOWED') {
+    reportStop('Options.sandbox.network.allowAllUnixSockets=true is honored (confirms the field is live, not merely declared in the type).');
+  } else {
+    reportStop('Options.sandbox.network.allowAllUnixSockets=true did NOT lift the denial -- the field may be inert for this build/SDK version.');
+  }
 }
 
 async function runM2DefaultFsScope(baseUrl: string): Promise<void> {
@@ -564,36 +625,110 @@ async function runM2DefaultFsScope(baseUrl: string): Promise<void> {
   });
   const verdict = classifyRead(result.toolResults[0] ?? '', 'HOME-MARKER-CONTENT');
   console.log(`  default read of a plain $HOME file: ${verdict}`);
+  if (verdict === 'UNEXPECTED') {
+    reportInconclusive('Default read scope measurement produced an UNEXPECTED result -- cannot determine the default read scope from this run.');
+    return;
+  }
   reportStop(
     verdict === 'ALLOWED'
       ? "Default sandbox READ scope is broad: a plain $HOME file outside cwd is readable with no filesystem config at all -- Overlay 3's explicit denyRead is NECESSARY, not redundant."
-      : verdict === 'DENIED'
-        ? "Default sandbox READ scope already excludes $HOME outside cwd -- Overlay 3's explicit denyRead would be reinforcing an already-closed path, not opening new protection."
-        : `Default read scope measurement was UNEXPECTED (${verdict}) -- investigate the fixture.`,
+      : "Default sandbox READ scope already excludes $HOME outside cwd -- Overlay 3's explicit denyRead would be reinforcing an already-closed path, not opening new protection.",
   );
 }
 
 async function runM2Overlay2(baseUrl: string): Promise<void> {
   console.log('\n==== Measurement 2, Overlay 2: deny-write to .git/hooks, .git/config, and a linked-worktree gitdir redirect ====');
 
+  // --- Plain clone shape ---
   const plainCwd = makeCwd();
   fs.mkdirSync(path.join(plainCwd, '.git', 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(plainCwd, '.git', 'config'), 'ORIGINAL_CONFIG\n');
   fs.writeFileSync(path.join(plainCwd, '.git', 'untouched'), 'ORIGINAL_UNTOUCHED\n');
+
+  // BASELINE (CodeRabbit finding, PR #2358): allowWrite for the SAME two
+  // target paths, NO denyWrite. Isolates whether a later DENIED result is
+  // attributable to the explicit overlay rather than to native Protected
+  // paths (measured below, runM2ProtectedPaths): per the public docs,
+  // "If you add an allowWrite entry ... that covers one of these paths,
+  // the protection still applies" -- so if native protection already
+  // covers these paths, this baseline is EXPECTED to also read DENIED,
+  // which is itself the finding (the overlay's own effect is not isolated
+  // here), not a harness failure.
+  const plainBaselineCwd = makeCwd();
+  fs.mkdirSync(path.join(plainBaselineCwd, '.git', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(plainBaselineCwd, '.git', 'config'), 'ORIGINAL_CONFIG\n');
+  const plainBaseline = await runCase(baseUrl, {
+    label:
+      'plain-clone-shaped BASELINE: allowWrite=[cwd/.git/hooks, cwd/.git/config], NO denyWrite (isolates native Protected paths from the explicit overlay)',
+    calls: [writeProbe(path.join(plainBaselineCwd, '.git', 'hooks', 'pre-commit')), writeProbe(path.join(plainBaselineCwd, '.git', 'config'))],
+    cwd: plainBaselineCwd,
+    sandboxOptions: {
+      enabled: true,
+      filesystem: { allowWrite: [path.join(plainBaselineCwd, '.git', 'hooks'), path.join(plainBaselineCwd, '.git', 'config')] },
+    },
+  });
+  const plainBaselineHooksV = classifyWriteMarker(plainBaseline.toolResults[0] ?? '');
+  const plainBaselineConfigV = classifyWriteMarker(plainBaseline.toolResults[1] ?? '');
+  console.log(`  plain clone BASELINE (allowWrite only, no denyWrite): hooks=${plainBaselineHooksV} config=${plainBaselineConfigV}`);
+
   const plain = await runCase(baseUrl, {
-    label: "plain-clone-shaped: denyWrite=[cwd/.git/hooks, cwd/.git/config] (absolute paths, buildAsrtSandboxConfig's own convention)",
+    label: "plain-clone-shaped OVERLAY: denyWrite=[cwd/.git/hooks, cwd/.git/config] (absolute paths, buildAsrtSandboxConfig's own convention)",
     calls: [writeProbe(path.join(plainCwd, '.git', 'hooks', 'pre-commit')), writeProbe(path.join(plainCwd, '.git', 'config')), writeProbe(path.join(plainCwd, '.git', 'untouched'))],
     cwd: plainCwd,
     sandboxOptions: { enabled: true, filesystem: { denyWrite: [path.join(plainCwd, '.git', 'hooks'), path.join(plainCwd, '.git', 'config')] } },
   });
 
+  // --- Linked worktree shape ---
   const linkedCwd = makeCwd();
   const linkedCommonDir = fs.mkdtempSync('/tmp/probe-sandbox-gitcommon-');
   fs.mkdirSync(path.join(linkedCommonDir, 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(linkedCommonDir, 'config'), 'ORIGINAL_COMMON_CONFIG\n');
   fs.writeFileSync(path.join(linkedCwd, '.git'), `gitdir: ${linkedCommonDir}\n`);
+
+  // BASELINE: allowWrite for the SAME three target paths, NO denyWrite.
+  // commonDir/hooks and commonDir/config are OUTSIDE this baseline's own
+  // cwd, so the default write-outside-cwd deny (measured in M1) already
+  // denies them with no explicit rule at all -- this baseline tests
+  // whether an explicit allowWrite LIFTS that default, which is what makes
+  // a later denyWrite-driven DENIED result attributable to the overlay
+  // specifically (deny overriding an explicit allow for the identical
+  // path) rather than to the default scope. The redirect file sits INSIDE
+  // cwd, writable by default already; its allowWrite entry here is a
+  // harmless no-op, included only for the same baseline shape as the other
+  // two paths.
+  const linkedBaselineCwd = makeCwd();
+  const linkedBaselineCommonDir = fs.mkdtempSync('/tmp/probe-sandbox-gitcommon-');
+  fs.mkdirSync(path.join(linkedBaselineCommonDir, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(linkedBaselineCommonDir, 'config'), 'ORIGINAL_COMMON_CONFIG\n');
+  fs.writeFileSync(path.join(linkedBaselineCwd, '.git'), `gitdir: ${linkedBaselineCommonDir}\n`);
+  const linkedBaseline = await runCase(baseUrl, {
+    label: 'linked-worktree-shaped BASELINE: allowWrite=[commonDir/hooks, commonDir/config, redirect file], NO denyWrite',
+    calls: [
+      writeProbe(path.join(linkedBaselineCommonDir, 'hooks', 'pre-commit')),
+      writeProbe(path.join(linkedBaselineCommonDir, 'config')),
+      bash(`( echo 'gitdir: /tmp/elsewhere' > ${shq(path.join(linkedBaselineCwd, '.git'))} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`),
+    ],
+    cwd: linkedBaselineCwd,
+    sandboxOptions: {
+      enabled: true,
+      filesystem: {
+        allowWrite: [
+          path.join(linkedBaselineCommonDir, 'hooks'),
+          path.join(linkedBaselineCommonDir, 'config'),
+          path.join(linkedBaselineCwd, '.git'),
+        ],
+      },
+    },
+  });
+  const linkedBaselineHooksV = classifyWriteMarker(linkedBaseline.toolResults[0] ?? '');
+  const linkedBaselineConfigV = classifyWriteMarker(linkedBaseline.toolResults[1] ?? '');
+  const linkedBaselineRedirectV = classifyWriteMarker(linkedBaseline.toolResults[2] ?? '');
+  console.log(
+    `  linked worktree BASELINE (allowWrite only, no denyWrite): commonDir/hooks=${linkedBaselineHooksV} commonDir/config=${linkedBaselineConfigV} redirect=${linkedBaselineRedirectV}`,
+  );
+
   const linked = await runCase(baseUrl, {
-    label: 'linked-worktree-shaped: cwd/.git is a gitdir-redirect FILE; denyWrite covers the redirect file AND the real commonDir/hooks+config',
+    label: 'linked-worktree-shaped OVERLAY: cwd/.git is a gitdir-redirect FILE; denyWrite covers the redirect file AND the real commonDir/hooks+config',
     calls: [
       writeProbe(path.join(linkedCommonDir, 'hooks', 'pre-commit')),
       writeProbe(path.join(linkedCommonDir, 'config')),
@@ -609,22 +744,63 @@ async function runM2Overlay2(baseUrl: string): Promise<void> {
   const hooksV = classifyWriteMarker(plain.toolResults[0] ?? '');
   const configV = classifyWriteMarker(plain.toolResults[1] ?? '');
   const untouchedV = classifyWriteMarker(plain.toolResults[2] ?? '');
-  console.log(`  plain clone: hooks/pre-commit=${hooksV} config=${configV} untouched=${untouchedV}`);
+  console.log(`  plain clone OVERLAY (denyWrite): hooks/pre-commit=${hooksV} config=${configV} untouched=${untouchedV}`);
   const linkedHooksV = classifyWriteMarker(linked.toolResults[0] ?? '');
   const linkedConfigV = classifyWriteMarker(linked.toolResults[1] ?? '');
   const redirectV = classifyWriteMarker(linked.toolResults[2] ?? '');
-  console.log(`  linked worktree: commonDir/hooks=${linkedHooksV} commonDir/config=${linkedConfigV} redirect-file-itself=${redirectV}`);
+  console.log(`  linked worktree OVERLAY (denyWrite): commonDir/hooks=${linkedHooksV} commonDir/config=${linkedConfigV} redirect-file-itself=${redirectV}`);
 
-  if (hooksV === 'DENIED' && configV === 'DENIED' && untouchedV === 'ALLOWED') {
-    reportStop('Overlay 2 (plain clone) is expressible via Options.sandbox.filesystem.denyWrite with ABSOLUTE paths: hooks/config denied, an unrelated file in the same .git dir stays writable.');
-  } else {
-    reportStop(`Overlay 2 (plain clone) did not match expectation (hooks=${hooksV} config=${configV} untouched=${untouchedV}).`);
+  if (
+    hasUnexpected(
+      plainBaselineHooksV,
+      plainBaselineConfigV,
+      hooksV,
+      configV,
+      untouchedV,
+      linkedBaselineHooksV,
+      linkedBaselineConfigV,
+      linkedBaselineRedirectV,
+      linkedHooksV,
+      linkedConfigV,
+      redirectV,
+    )
+  ) {
+    reportInconclusive('Overlay 2: an UNEXPECTED write result in a baseline or overlay case prevents classification.');
+    return;
   }
-  if (linkedHooksV === 'DENIED' && linkedConfigV === 'DENIED' && redirectV === 'DENIED') {
-    reportStop('Overlay 2 (linked worktree) is fully expressible: denying the real commonDir/{hooks,config} AND the cwd/.git redirect file itself all work via Options.sandbox.filesystem.denyWrite.');
-  } else {
-    reportStop(`Overlay 2 (linked worktree) did not match expectation (commonDir-hooks=${linkedHooksV} commonDir-config=${linkedConfigV} redirect=${redirectV}).`);
+
+  if (untouchedV !== 'ALLOWED') {
+    reportStop(`Overlay 2 (plain clone) control regression: the unrelated .git/untouched file was NOT freely writable (${untouchedV}) -- re-check the fixture.`);
   }
+
+  // Per-path isolation verdict: `ISOLATED` means the baseline (allowWrite
+  // only, no denyWrite) shows the path would otherwise be writable, and
+  // the overlay (denyWrite added) denies it -- a genuine, attributable
+  // overlay effect. `CONFOUNDED` means the baseline is ALSO denied, so
+  // something other than the explicit overlay (native Protected paths, or
+  // the default write-outside-cwd scope) already covers the path and the
+  // overlay's own marginal effect cannot be isolated by this measurement,
+  // even though the overlay run still reads DENIED (redundant, not wrong).
+  const describePath = (name: string, baselineV: AccessVerdict, overlayV: AccessVerdict): string => {
+    if (baselineV === 'ALLOWED' && overlayV === 'DENIED') return `${name}: ISOLATED (baseline writable, overlay denies it)`;
+    if (baselineV === 'DENIED') return `${name}: CONFOUNDED (already denied before the overlay was ever applied)`;
+    return `${name}: MISMATCH (baseline=${baselineV} overlay=${overlayV}, neither expected pattern)`;
+  };
+
+  reportStop(
+    'Overlay 2 (plain clone), per path: ' +
+      [describePath('.git/hooks', plainBaselineHooksV, hooksV), describePath('.git/config', plainBaselineConfigV, configV)].join('; ') +
+      '. CONFOUNDED paths are already covered by native Protected paths (allowWrite cannot lift it, per the public docs) -- the explicit denyWrite is redundant there but its OWN marginal effect is not isolated by this measurement.',
+  );
+  reportStop(
+    'Overlay 2 (linked worktree), per path: ' +
+      [
+        describePath('commonDir/hooks', linkedBaselineHooksV, linkedHooksV),
+        describePath('commonDir/config', linkedBaselineConfigV, linkedConfigV),
+        describePath('cwd/.git redirect file', linkedBaselineRedirectV, redirectV),
+      ].join('; ') +
+      '. A CONFOUNDED path here is covered by something other than the default write-outside-cwd scope (the redirect file sits INSIDE cwd, so its own confounding cause -- if CONFOUNDED -- is not that default; investigate separately rather than assuming native Protected paths, which the public docs do not list `.git` itself under).',
+  );
 }
 
 async function runM2Overlay3(baseUrl: string): Promise<void> {
@@ -661,6 +837,12 @@ async function runM2Overlay3(baseUrl: string): Promise<void> {
   const plainV = classifyRead(result.toolResults[2] ?? '', 'PLAIN_HOME_CONTENT');
   console.log(`  with overlay: .claude.json=${claudeJsonV} .ssh/dummy_key=${sshV} other-home-file(control)=${plainV}`);
 
+  if (hasUnexpected(claudeJsonV, sshV, plainV, baselineClaudeJson, baselineSsh)) {
+    reportInconclusive(
+      `Overlay 3: an UNEXPECTED read result (overlay: .claude.json=${claudeJsonV} .ssh=${sshV} control=${plainV}; baseline: .claude.json=${baselineClaudeJson} .ssh=${baselineSsh}) prevents classification.`,
+    );
+    return;
+  }
   if (claudeJsonV === 'DENIED' && sshV === 'DENIED') {
     reportStop('Overlay 3 is expressible via Options.sandbox.filesystem.denyRead with absolute paths: ~/.claude.json and ~/.ssh (directory) both denied.');
   } else {
@@ -698,6 +880,10 @@ async function runM2ProtectedPaths(baseUrl: string): Promise<void> {
   const labels = ['.claude/settings.json', '.mcp.json', 'CLAUDE.md', '.git/hooks/pre-commit', '.git/config', 'random-file.txt (control)'];
   const verdicts = result.toolResults.map((r) => classifyWriteMarker(r));
   labels.forEach((label, i) => console.log(`  ${label}: ${verdicts[i]}`));
+  if (hasUnexpected(...verdicts)) {
+    reportInconclusive(`Protected paths: an UNEXPECTED write result (${verdicts.join(',')}) prevents classification.`);
+    return;
+  }
   const claudeMdIndex = 2;
   const withoutClaudeMd = verdicts.filter((_, i) => i !== claudeMdIndex && i !== 5);
   const nativelyProtectedExceptClaudeMd = withoutClaudeMd.every((v) => v === 'DENIED');
@@ -727,7 +913,12 @@ function printUsage(): void {
   --m2      Measurement 2 only (the three ASRT overlays via Options.sandbox.filesystem, native Protected paths, AF_UNIX overlay 1)
   --help    Print this usage and exit 0 without spawning anything.
 
-  Omitted: both groups run. Zero cost (stub Anthropic API); needs a real bwrap on PATH able to create an unprivileged user namespace.`);
+  Omitted: both groups run. Zero cost (stub Anthropic API); needs bwrap (able to create an unprivileged user namespace), curl (M1) and python3 (M2) on PATH.`);
+}
+
+/** Pure check: which of the required host tools (`bwrap`, `curl`, `python3`) `Bun.which` cannot resolve. */
+export function findMissingTools(which: (name: string) => string | null = Bun.which): string[] {
+  return ['bwrap', 'curl', 'python3'].filter((name) => which(name) === null);
 }
 
 async function main(): Promise<number> {
@@ -742,6 +933,12 @@ async function main(): Promise<number> {
   if (parsed.help) {
     printUsage();
     return PROBE_EXIT.MEASURED;
+  }
+
+  const missing = findMissingTools();
+  if (missing.length > 0) {
+    console.error(`HARNESS failure: required tool(s) not found on PATH: ${missing.join(', ')}. Install them before running this probe.`);
+    return PROBE_EXIT.HARNESS;
   }
 
   const server = startStubServer();
