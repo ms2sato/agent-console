@@ -7,7 +7,12 @@
  * expressed through the SDK's own sandbox instead, and for Claude Code's
  * native "Protected paths" feature.
  *
- * MEASUREMENT ONLY. No production code is read or changed by this script.
+ * MEASUREMENT ONLY for `--m1`/`--m2`: no production code is read or changed.
+ * `--d2` (Layer 2 PR D2, #2359's own shipping-path gate, added after D1)
+ * is different: it imports and drives the REAL production
+ * `buildSandboxOptions` (`packages/embedded-agent/src/sandbox-options-builder.ts`)
+ * against a real disposable linked-worktree git fixture -- see that arm's
+ * own section below for what it covers.
  *
  * ZERO COST, by construction: the model is a local scripted stub HTTP
  * server speaking the Anthropic Messages SSE wire shape (`ANTHROPIC_BASE_URL`
