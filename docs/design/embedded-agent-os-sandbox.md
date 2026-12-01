@@ -407,9 +407,3 @@ const gitRedirectFile = gitDir !== toplevelDotGit ? toplevelDotGit : null;
 - **`autoAllowBashIfSandboxed`**: a user-scope override of this field does not lift the sandbox's own `denyWrite` -- confirms it governs Bash permission PROMPTING only (irrelevant under `permissionMode: 'bypassPermissions'`, which already suppresses all prompts), matching the vendored `sdk.d.ts` prose.
 - **`network.allowManagedDomainsOnly`**: a user-scope override does not restrict the sandbox's own `allowedDomains` -- confirms it is honored only when set in MANAGED settings (per the vendored `sdk.d.ts`), a scope `settingSources: ['user', 'local']` never reaches.
 - **`filesystem.allowManagedReadPathsOnly`**: a user-scope override does not restrict reads to a managed allowlist -- same reasoning, same vendored-doc scope restriction, confirmed empirically rather than assumed from the doc comment alone.
-
-**Confirmed safe to leave unset (measured, not assumed).**
-
-- **`autoAllowBashIfSandboxed`**: a user-scope override of this field does not lift the sandbox's own `denyWrite` -- confirms it governs Bash permission PROMPTING only (irrelevant under `permissionMode: 'bypassPermissions'`, which already suppresses all prompts), matching the vendored `sdk.d.ts` prose.
-- **`network.allowManagedDomainsOnly`**: a user-scope override does not restrict the sandbox's own `allowedDomains` -- confirms it is honored only when set in MANAGED settings (per the vendored `sdk.d.ts`), a scope `settingSources: ['user', 'local']` never reaches.
-- **`filesystem.allowManagedReadPathsOnly`**: a user-scope override does not restrict reads to a managed allowlist -- same reasoning, same vendored-doc scope restriction, confirmed empirically rather than assumed from the doc comment alone.
