@@ -327,7 +327,12 @@ describe('buildSandboxOptions', () => {
       // variable's danger real, not assumed from documentation.
       const sanity = Bun.spawnSync(['git', 'rev-parse', '--show-toplevel'], {
         cwd: subDir,
-        env: { ...env, GIT_CEILING_DIRECTORIES: worktreeDir },
+        // LC_ALL/LANGUAGE: 'C' (CodeRabbit finding, PR #2364 5th review):
+        // without this, a translated git locale on the host could
+        // translate "not a git repository" below, failing this sanity
+        // check before buildSandboxOptions() is ever exercised --
+        // mirrors sandbox-options-builder.ts's own diagnostic spawn.
+        env: { ...env, GIT_CEILING_DIRECTORIES: worktreeDir, LC_ALL: 'C', LANGUAGE: 'C' },
         stdout: 'ignore',
         stderr: 'pipe',
       });
@@ -377,7 +382,9 @@ describe('buildSandboxOptions', () => {
       // comment.
       const sanity = Bun.spawnSync(['git', 'rev-parse', '--show-toplevel'], {
         cwd: mainDir,
-        env: { ...env, GIT_OBJECT_DIRECTORY: nonexistentObjectDir },
+        // LC_ALL/LANGUAGE: 'C' -- same reasoning as the GIT_CEILING_DIRECTORIES
+        // sanity check above (CodeRabbit finding, PR #2364 5th review).
+        env: { ...env, GIT_OBJECT_DIRECTORY: nonexistentObjectDir, LC_ALL: 'C', LANGUAGE: 'C' },
         stdout: 'ignore',
         stderr: 'pipe',
       });
