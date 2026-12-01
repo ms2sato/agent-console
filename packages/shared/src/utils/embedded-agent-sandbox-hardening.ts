@@ -11,26 +11,40 @@
  * output shapes, rather than each maintaining its own copy (Layer 2 PR D2,
  * #2359, D1 Measurement 3 item 5).
  *
- * **Overlay 4 (Finding 3): protect the fixed, shared
- * parent directory every caller's own per-command/per-call sandbox config
- * file is written under.** Without it, a DIFFERENT sandboxed command
- * belonging to the SAME OS user -- a sibling worker, or a sibling
- * `run_process` call -- whose OWN `filesystem.allowWrite` happens to cover
- * the shared parent (e.g. it names `os.tmpdir()` or the data root) could
- * overwrite another call's IN-FLIGHT config file before `srt` reads it,
- * substituting an attacker-controlled policy for the command that file is
- * supposed to constrain. This closes the race STRUCTURALLY rather than
- * merely making the file's name hard to guess: because the anchor is a
- * FIXED, well-known path (never the random per-call file itself), and
- * because this overlay is applied UNCONDITIONALLY like Overlays 1-3,
- * EVERY caller's own sandboxed commands deny-write the SAME path
- * regardless of that caller's own `allowWrite` settings -- which is what
- * actually matters here: a fixed, well-known directory name is what lets
- * every OTHER caller's own policy also know to deny it in advance; a
- * random per-call path could never be baked into a sibling's policy ahead
- * of time. `null` means this caller has no file-backed config to protect
- * at all (D2's SDK mapper, which hands `Options.sandbox` to the SDK
- * in-process and never writes it to disk).
+ * **Overlay 4 (Finding 3, widened by a second CodeRabbit round -- "Major
+ * 2" below): protect EVERY KNOWN fixed, shared parent directory ANY
+ * consumer's own per-command/per-call sandbox config file is written
+ * under -- not only the calling consumer's own root.** Without it, a
+ * DIFFERENT sandboxed command belonging to the SAME OS user -- a sibling
+ * worker, or a sibling `run_process` call, possibly on a DIFFERENT engine
+ * or through the gateway -- whose OWN `filesystem.allowWrite` happens to
+ * cover one of these shared parents (e.g. it names `os.tmpdir()` or the
+ * data root) could overwrite another call's IN-FLIGHT config file before
+ * it is read, substituting an attacker-controlled policy for the command
+ * that file is supposed to constrain. This closes the race STRUCTURALLY
+ * rather than merely making each file's name hard to guess: because every
+ * anchor is a FIXED, well-known path (never the random per-call file
+ * itself), and because this overlay is applied UNCONDITIONALLY like
+ * Overlays 1-3, EVERY caller's own sandboxed commands deny-write ALL the
+ * known roots regardless of that caller's own `allowWrite` settings --
+ * which is what actually matters here: a fixed, well-known directory name
+ * is what lets every OTHER caller's own policy also know to deny it in
+ * advance; a random per-call path could never be baked into a sibling's
+ * policy ahead of time.
+ *
+ * **Why "every known root", not just "this caller's own root".** The
+ * first version of this overlay only protected the CALLING consumer's own
+ * scratch directory, which left a gap: D2's `Options.sandbox` (the
+ * claude-sdk engine) did not protect PR E's or the gateway's own roots
+ * from a SAME-uid sibling worker running a different engine, and
+ * symmetrically PR E's wrap did not protect the gateway's root, nor did
+ * the gateway's wrap protect PR E's root. Every consumer on the SAME OS
+ * user shares the SAME filesystem, so every consumer must deny-write
+ * every OTHER consumer's known root too, not only its own. `[]` means
+ * this caller has no additional roots to protect beyond what it resolves
+ * itself (D2's SDK mapper has no file-backed config of its OWN to write,
+ * but still denies the roots of PR E and the gateway, which share its OS
+ * user).
  *
  * No `fs`, no `child_process`, no Bun process APIs, and -- same reason, same
  * convention as the sibling `embedded-agent-sandbox-settings.ts` module --
@@ -93,13 +107,17 @@ export interface SandboxHardeningContext {
    */
   gitRedirectFile: string | null;
   /**
-   * Overlay 4's anchor: the FIXED, well-known parent directory every
-   * caller writes its own per-command/per-call sandbox config file(s)
-   * under -- NEVER the random per-call file or subdirectory itself (see
-   * this module's header comment for why the anchor must be fixed).
-   * `null` means this caller has no file-backed config to protect.
+   * Overlay 4's anchors: every KNOWN fixed, well-known parent directory
+   * any consumer (this caller's own, AND every sibling consumer sharing
+   * the same OS user) writes its per-command/per-call sandbox config
+   * file(s) under -- NEVER a random per-call file or subdirectory itself
+   * (see this module's header comment for why every anchor must be
+   * fixed). `[]` means there are no known roots to protect (unreachable
+   * in practice today -- every real consumer has at least one sibling
+   * root to protect -- but kept as a plain array, not a nullable field,
+   * so an empty list is a normal value rather than a special case).
    */
-  sandboxConfigScratchDir: string | null;
+  sandboxConfigScratchDirs: string[];
 }
 
 /**
@@ -116,7 +134,7 @@ export function applyHardeningOverlays(
   config: EmbeddedAgentSandboxConfig,
   ctx: SandboxHardeningContext,
 ): EmbeddedAgentSandboxConfig {
-  const { homeDir, gitCommonDir, gitDir, gitRedirectFile, sandboxConfigScratchDir } = ctx;
+  const { homeDir, gitCommonDir, gitDir, gitRedirectFile, sandboxConfigScratchDirs } = ctx;
 
   const denyWrite = new Set(config.filesystem.denyWrite);
   // Overlay 2: protect this worktree's shared git metadata. Gated
@@ -133,11 +151,11 @@ export function applyHardeningOverlays(
     denyWrite.add(gitRedirectFile);
   }
 
-  // Overlay 4: protect the fixed, shared sandbox-config scratch directory
-  // (see this module's header comment). Gated independently like every
-  // other overlay anchor; `null` means nothing to protect.
-  if (sandboxConfigScratchDir !== null) {
-    denyWrite.add(sandboxConfigScratchDir);
+  // Overlay 4: protect EVERY known fixed, shared sandbox-config scratch
+  // directory (see this module's header comment) -- unconditionally, so
+  // a sibling consumer's own permissive `allowWrite` can never undo it.
+  for (const scratchDir of sandboxConfigScratchDirs) {
+    denyWrite.add(scratchDir);
   }
 
   // Overlay 3: protect this OS user's Claude Code identity and SSH material.

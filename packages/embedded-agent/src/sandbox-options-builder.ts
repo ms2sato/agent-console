@@ -31,11 +31,22 @@ import {
   SandboxGitResolutionError,
   type SandboxContextResolverDeps,
 } from './sandbox-context-resolver.js';
+import { resolveSrtConfigScratchDir } from './sandbox-srt-wrap.js';
 
 export { SandboxGitResolutionError };
 
-/** DI seams for tests; both default to real implementations. */
-export type BuildSandboxOptionsDeps = SandboxContextResolverDeps;
+/**
+ * DI seams for tests. `env` (Major 2) defaults to `process.env` -- this
+ * module imports `resolveSrtConfigScratchDir` directly from PR E's own
+ * `sandbox-srt-wrap.ts` (same package, no cross-package boundary) for ITS
+ * OWN known root, but the GATEWAY's root (`resolveSandboxConfigScratchDir()`
+ * in `packages/server/src/lib/sandbox-config-file.ts`) depends on
+ * server-side config this subprocess cannot see directly, so it is passed
+ * through the spawn env instead (`SANDBOX_GATEWAY_SCRATCH_DIR`,
+ * set by `EmbeddedAgentWorkerService.activate` for BOTH engines
+ * unconditionally -- see that service's own doc comment).
+ */
+export type BuildSandboxOptionsDeps = SandboxContextResolverDeps & { env?: NodeJS.ProcessEnv };
 
 /**
  * Maps a resolved {@link EmbeddedAgentSandboxConfig} to the SDK's
@@ -134,12 +145,24 @@ export async function buildSandboxOptions(
 
   const context = await resolveSandboxContext(cwd, deps);
 
-  // Overlay 4 (Finding 3) never applies here: the
-  // SDK's own `Options.sandbox` is handed to the SDK in-process and is
-  // never written to a shared file on disk at all, so there is nothing
-  // for this overlay to protect -- see `embedded-agent-sandbox-hardening.ts`'s
-  // own header comment for the mechanism this field protects.
-  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDir: null });
+  // Overlay 4 (Finding 3, widened by Major 2): this engine's OWN
+  // `Options.sandbox` is handed to the SDK in-process and is never written
+  // to a shared file on disk at all, so there is nothing of ITS OWN for
+  // this overlay to protect -- but this subprocess shares its OS user's
+  // filesystem with PR E's openai-api engine and the gateway, BOTH of
+  // which DO write a shared, fixed config-scratch root a sibling worker's
+  // own permissive `allowWrite` could otherwise race. Every KNOWN root is
+  // therefore deny-written unconditionally, regardless of this engine's
+  // own lack of a file-backed config -- see
+  // `embedded-agent-sandbox-hardening.ts`'s own header comment for why
+  // "every known root", not just "this caller's own root".
+  const env = deps.env ?? process.env;
+  const gatewayScratchDir = env.SANDBOX_GATEWAY_SCRATCH_DIR?.trim();
+  const sandboxConfigScratchDirs = [
+    resolveSrtConfigScratchDir(),
+    ...(gatewayScratchDir ? [gatewayScratchDir] : []),
+  ];
+  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDirs });
 
   return {
     enabled: true,

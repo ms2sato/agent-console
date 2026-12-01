@@ -17,7 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { BuiltinTool, BuiltinToolContext, BuiltinToolResult } from './types.js';
 import { truncateToBytes } from '../truncate.js';
 import { buildBashEnv } from './env-cleaner.js';
-import { prepareSrtInvocation } from '../sandbox-srt-wrap.js';
+import { prepareSrtInvocation, SandboxScratchDirIntegrityError } from '../sandbox-srt-wrap.js';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -253,7 +253,20 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
     };
   }
   if (wrap?.status === 'enabled') {
-    const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, command);
+    let prepared;
+    try {
+      prepared = await prepareSrtInvocation(wrap, command);
+    } catch (err) {
+      if (err instanceof SandboxScratchDirIntegrityError) {
+        return {
+          ok: false,
+          result:
+            'This command requires the OS-level sandbox, but its per-call config directory failed an integrity check; refusing to run it unsandboxed.',
+        };
+      }
+      throw err;
+    }
+    const { spawnOverride, cleanup } = prepared;
     try {
       const result = await runBash(command, {
         cwd: ctx.locationPath,

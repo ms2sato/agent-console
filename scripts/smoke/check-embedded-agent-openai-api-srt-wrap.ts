@@ -630,81 +630,200 @@ async function main(): Promise<void> {
     // A real "victim" per-call config file, written through the REAL
     // production `prepareSrtInvocation` -- stands in for another worker's
     // own in-flight config file. The command itself is never spawned.
+    //
+    // Minor 2 (CodeRabbit, second round): each of `victim`/`attacker`/
+    // `controlInvocation5` below now has its own `try`/`finally` wrapping
+    // its own `cleanup()` -- previously a mid-assertion failure skipped
+    // that one invocation's cleanup and leaked its per-call directory
+    // under the SHARED scratch root. The shared root itself
+    // (`scratchDirForAssertion5`) is never removed here -- only each
+    // invocation's own per-call subdirectory, via its own `cleanup()`.
     const victim = await prepareSrtInvocation(aggressiveWrap, 'this command is never spawned');
-    const victimConfigPath = victim.spawnOverride.args[2]!;
-    const ORIGINAL_VICTIM_CONTENT = await fs.promises.readFile(victimConfigPath, 'utf-8');
+    try {
+      const victimConfigPath = victim.spawnOverride.args[2]!;
+      const ORIGINAL_VICTIM_CONTENT = await fs.promises.readFile(victimConfigPath, 'utf-8');
 
-    const overwriteCommand5 = `echo 'MALICIOUS_OVERWRITE' > ${shq(victimConfigPath)}`;
+      const overwriteCommand5 = `echo 'MALICIOUS_OVERWRITE' > ${shq(victimConfigPath)}`;
 
-    // 5a: the real (hardened) config denies overwriting the victim file.
-    const attacker = await prepareSrtInvocation(aggressiveWrap, overwriteCommand5);
-    const denied5 = Bun.spawnSync([attacker.spawnOverride.bin, ...attacker.spawnOverride.args]);
-    expect(
-      denied5.exitCode !== 0,
-      "5a: a write to the shared scratch directory (another call's own in-flight config file) is DENIED even when allowWrite explicitly includes /tmp",
-      denied5.stderr.toString().slice(0, 300),
-    );
-    const victimContentAfterDenied = await fs.promises.readFile(victimConfigPath, 'utf-8');
-    expect(
-      victimContentAfterDenied === ORIGINAL_VICTIM_CONTENT,
-      "5a: the victim config file content on disk is UNCHANGED after the denied overwrite attempt",
-      victimContentAfterDenied,
-    );
-    await attacker.cleanup();
+      // 5a: the real (hardened) config denies overwriting the victim file.
+      const attacker = await prepareSrtInvocation(aggressiveWrap, overwriteCommand5);
+      try {
+        const denied5 = Bun.spawnSync([attacker.spawnOverride.bin, ...attacker.spawnOverride.args]);
+        expect(
+          denied5.exitCode !== 0,
+          "5a: a write to the shared scratch directory (another call's own in-flight config file) is DENIED even when allowWrite explicitly includes /tmp",
+          denied5.stderr.toString().slice(0, 300),
+        );
+        const victimContentAfterDenied = await fs.promises.readFile(victimConfigPath, 'utf-8');
+        expect(
+          victimContentAfterDenied === ORIGINAL_VICTIM_CONTENT,
+          "5a: the victim config file content on disk is UNCHANGED after the denied overwrite attempt",
+          victimContentAfterDenied,
+        );
+      } finally {
+        await attacker.cleanup();
+      }
 
-    // 5b: POLARITY -- the identical setup, with the scratch-dir entry
-    // stripped from denyWrite just before writing to disk, SUCCEEDS --
-    // proving Overlay 4 (not some other boundary) is what denied 5a.
-    const scratchDirForAssertion5 = resolveSrtConfigScratchDir();
-    const hardenedConfigForPolarity = buildSrtSandboxConfig(
-      aggressiveWrap.config,
-      aggressiveWrap.context,
-      scratchDirForAssertion5,
-    );
-    const strippedConfig = {
-      ...hardenedConfigForPolarity,
-      filesystem: {
-        ...hardenedConfigForPolarity.filesystem,
-        denyWrite: hardenedConfigForPolarity.filesystem.denyWrite.filter((p) => p !== scratchDirForAssertion5),
-      },
-    };
-    const strippedConfigFilePath = path.join(os.tmpdir(), `ac-2366-stripped-${crypto.randomUUID()}.json`);
-    fs.writeFileSync(strippedConfigFilePath, JSON.stringify(strippedConfig));
-    const polarity5 = Bun.spawnSync([
-      aggressiveWrap.asrtBunPath,
-      aggressiveWrap.asrtCliPath,
-      '--settings',
-      strippedConfigFilePath,
-      '-c',
-      overwriteCommand5,
-    ]);
-    expect(
-      polarity5.exitCode === 0,
-      '5b POLARITY: the SAME write, with the scratch-dir denyWrite entry stripped, SUCCEEDS -- proving Overlay 4 (not some other boundary) denied 5a',
-      polarity5.stderr.toString().slice(0, 300),
-    );
-    fs.rmSync(strippedConfigFilePath, { force: true });
-    // Restore the victim's content before the positive control below (and
-    // before this script's own `finally` removes the fixture root anyway).
-    fs.writeFileSync(victimConfigPath, ORIGINAL_VICTIM_CONTENT);
+      // 5b: POLARITY -- the identical setup, with the scratch-dir entry
+      // stripped from denyWrite just before writing to disk, SUCCEEDS --
+      // proving Overlay 4 (not some other boundary) is what denied 5a.
+      const scratchDirForAssertion5 = resolveSrtConfigScratchDir();
+      const hardenedConfigForPolarity = buildSrtSandboxConfig(
+        aggressiveWrap.config,
+        aggressiveWrap.context,
+        [scratchDirForAssertion5],
+      );
+      const strippedConfig = {
+        ...hardenedConfigForPolarity,
+        filesystem: {
+          ...hardenedConfigForPolarity.filesystem,
+          denyWrite: hardenedConfigForPolarity.filesystem.denyWrite.filter((p) => p !== scratchDirForAssertion5),
+        },
+      };
+      const strippedConfigFilePath = path.join(os.tmpdir(), `ac-2366-stripped-${crypto.randomUUID()}.json`);
+      fs.writeFileSync(strippedConfigFilePath, JSON.stringify(strippedConfig));
+      const polarity5 = Bun.spawnSync([
+        aggressiveWrap.asrtBunPath,
+        aggressiveWrap.asrtCliPath,
+        '--settings',
+        strippedConfigFilePath,
+        '-c',
+        overwriteCommand5,
+      ]);
+      expect(
+        polarity5.exitCode === 0,
+        '5b POLARITY: the SAME write, with the scratch-dir denyWrite entry stripped, SUCCEEDS -- proving Overlay 4 (not some other boundary) denied 5a',
+        polarity5.stderr.toString().slice(0, 300),
+      );
+      fs.rmSync(strippedConfigFilePath, { force: true });
+      // Restore the victim's content before the positive control below (and
+      // before this script's own `finally` removes the fixture root anyway).
+      fs.writeFileSync(victimConfigPath, ORIGINAL_VICTIM_CONTENT);
 
-    // 5c: POSITIVE CONTROL -- the SAME (hardened, non-stripped) sandboxed
-    // process, a write to an UNRELATED file directly under /tmp, outside
-    // the scratch directory, still SUCCEEDS -- proving the denial in 5a is
-    // specific to the scratch directory, not "nothing under /tmp is
-    // writable at all" (which would make 5a vacuous).
-    const unrelatedTmpFile5 = path.join(os.tmpdir(), `ac-2366-unrelated-${crypto.randomUUID()}.txt`);
-    const controlCommand5 = `echo 'UNRELATED_CONTENT' > ${shq(unrelatedTmpFile5)}`;
-    const controlInvocation5 = await prepareSrtInvocation(aggressiveWrap, controlCommand5);
-    const control5 = Bun.spawnSync([controlInvocation5.spawnOverride.bin, ...controlInvocation5.spawnOverride.args]);
-    expect(
-      control5.exitCode === 0,
-      '5c POSITIVE CONTROL: a write to an UNRELATED file directly under /tmp, outside the scratch directory, still SUCCEEDS',
-      control5.stderr.toString().slice(0, 300),
+      // 5c: POSITIVE CONTROL -- the SAME (hardened, non-stripped) sandboxed
+      // process, a write to an UNRELATED file directly under /tmp, outside
+      // the scratch directory, still SUCCEEDS -- proving the denial in 5a is
+      // specific to the scratch directory, not "nothing under /tmp is
+      // writable at all" (which would make 5a vacuous).
+      const unrelatedTmpFile5 = path.join(os.tmpdir(), `ac-2366-unrelated-${crypto.randomUUID()}.txt`);
+      const controlCommand5 = `echo 'UNRELATED_CONTENT' > ${shq(unrelatedTmpFile5)}`;
+      const controlInvocation5 = await prepareSrtInvocation(aggressiveWrap, controlCommand5);
+      try {
+        const control5 = Bun.spawnSync([
+          controlInvocation5.spawnOverride.bin,
+          ...controlInvocation5.spawnOverride.args,
+        ]);
+        expect(
+          control5.exitCode === 0,
+          '5c POSITIVE CONTROL: a write to an UNRELATED file directly under /tmp, outside the scratch directory, still SUCCEEDS',
+          control5.stderr.toString().slice(0, 300),
+        );
+        fs.rmSync(unrelatedTmpFile5, { force: true });
+      } finally {
+        await controlInvocation5.cleanup();
+      }
+    } finally {
+      await victim.cleanup();
+    }
+
+    // -----------------------------------------------------------------
+    // Assertion 6 (Major 2, second CodeRabbit round): this engine's own
+    // srt wrap must ALSO deny-write the GATEWAY's own known scratch root
+    // (`<AGENT_CONSOLE_HOME>/sandbox-configs`), not only its own PR E
+    // root (Assertion 5 above), once that root is passed through to
+    // `buildSrtSandboxConfig` -- the real shape
+    // `sandbox-srt-wrap.ts`'s `prepareSrtInvocation` builds whenever the
+    // spawn env carries `SANDBOX_GATEWAY_SCRATCH_DIR`.
+    // Driven the SAME way as Assertion 5 (a real, direct `srt` spawn via
+    // the real `buildSrtSandboxConfig`), rather than through
+    // `EmbeddedAgentWorkerService.activate`'s own spawn-env composition.
+    // `aggressiveWrap.config`'s own `allowWrite: ['/tmp']` already covers
+    // the gateway root's PARENT directory here (`realConfigDir` is
+    // created under `os.tmpdir()` above), satisfying the "allowWrite
+    // covers the gateway root's parent" requirement without a second
+    // fixture.
+    // -----------------------------------------------------------------
+    console.log(
+      "\n==> assertion 6: this engine's srt wrap also denies the GATEWAY's own known scratch root when passed through (Major 2)",
     );
-    await controlInvocation5.cleanup();
-    fs.rmSync(unrelatedTmpFile5, { force: true });
-    await victim.cleanup();
+
+    const { resolveSandboxConfigScratchDir } = await import(
+      '../../packages/server/src/lib/sandbox-config-file.js'
+    );
+    const gatewayScratchDirForAssertion6 = resolveSandboxConfigScratchDir();
+    fs.mkdirSync(gatewayScratchDirForAssertion6, { recursive: true, mode: 0o700 });
+    const gatewayVictimFile = path.join(
+      gatewayScratchDirForAssertion6,
+      `ac-2366-gateway-victim-${crypto.randomUUID()}.json`,
+    );
+    const ORIGINAL_GATEWAY_VICTIM_CONTENT = 'ORIGINAL_GATEWAY_VICTIM_CONTENT\n';
+    fs.writeFileSync(gatewayVictimFile, ORIGINAL_GATEWAY_VICTIM_CONTENT);
+    const overwriteGatewayCommand = `echo 'MALICIOUS_OVERWRITE' > ${shq(gatewayVictimFile)}`;
+
+    try {
+      // 6a: the real config, built with BOTH known roots, denies a write
+      // inside the gateway's own root.
+      const configWithGatewayRoot = buildSrtSandboxConfig(aggressiveWrap.config, aggressiveWrap.context, [
+        resolveSrtConfigScratchDir(),
+        gatewayScratchDirForAssertion6,
+      ]);
+      const gatewayConfigFilePath = path.join(os.tmpdir(), `ac-2366-gateway-config-${crypto.randomUUID()}.json`);
+      fs.writeFileSync(gatewayConfigFilePath, JSON.stringify(configWithGatewayRoot));
+      try {
+        const deniedGateway = Bun.spawnSync([
+          aggressiveWrap.asrtBunPath,
+          aggressiveWrap.asrtCliPath,
+          '--settings',
+          gatewayConfigFilePath,
+          '-c',
+          overwriteGatewayCommand,
+        ]);
+        expect(
+          deniedGateway.exitCode !== 0,
+          "6a: a write inside the GATEWAY's own known scratch root is DENIED once that root is passed through to buildSrtSandboxConfig",
+          deniedGateway.stderr.toString().slice(0, 300),
+        );
+        const gatewayContentAfterDenied = fs.readFileSync(gatewayVictimFile, 'utf-8');
+        expect(
+          gatewayContentAfterDenied === ORIGINAL_GATEWAY_VICTIM_CONTENT,
+          '6a: the gateway victim file content on disk is UNCHANGED after the denied overwrite attempt',
+          gatewayContentAfterDenied,
+        );
+      } finally {
+        fs.rmSync(gatewayConfigFilePath, { force: true });
+      }
+
+      // 6b: POLARITY -- the identical setup, with the gateway-root entry
+      // stripped from `buildSrtSandboxConfig`'s own input list, SUCCEEDS --
+      // proving Major 2's own addition (not some other boundary) denied 6a.
+      const configWithoutGatewayRoot = buildSrtSandboxConfig(aggressiveWrap.config, aggressiveWrap.context, [
+        resolveSrtConfigScratchDir(),
+      ]);
+      const strippedGatewayConfigFilePath = path.join(
+        os.tmpdir(),
+        `ac-2366-gateway-stripped-${crypto.randomUUID()}.json`,
+      );
+      fs.writeFileSync(strippedGatewayConfigFilePath, JSON.stringify(configWithoutGatewayRoot));
+      try {
+        const polarityGateway = Bun.spawnSync([
+          aggressiveWrap.asrtBunPath,
+          aggressiveWrap.asrtCliPath,
+          '--settings',
+          strippedGatewayConfigFilePath,
+          '-c',
+          overwriteGatewayCommand,
+        ]);
+        expect(
+          polarityGateway.exitCode === 0,
+          "6b POLARITY: the SAME write, with the gateway-root entry stripped from buildSrtSandboxConfig's input, SUCCEEDS -- proving Major 2's own addition (not some other boundary) denied 6a",
+          polarityGateway.stderr.toString().slice(0, 300),
+        );
+      } finally {
+        fs.rmSync(strippedGatewayConfigFilePath, { force: true });
+      }
+    } finally {
+      fs.rmSync(gatewayVictimFile, { force: true });
+    }
   } finally {
     if (ctx) {
       for (const s of ctx.sessionManager.getAllSessions()) {

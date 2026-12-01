@@ -58,6 +58,7 @@ import {
   type ProviderKeyStoreErrorKind,
 } from '../provider-key-store.js';
 import { serverConfig } from '../../lib/server-config.js';
+import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import { rootLogger } from '../../lib/logger.js';
 import { resolveEmbeddedAgentSandboxConfig } from '../embedded-agent-sandbox-config.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
@@ -5843,6 +5844,52 @@ describe('EmbeddedAgentWorkerService — ASRT CLI path spawn-env composition (La
     const opts = h.fake.captured[0];
     expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
     expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
+  });
+});
+
+describe('EmbeddedAgentWorkerService — gateway scratch-dir spawn-env composition (Major 2, Issue #2365/#2366)', () => {
+  const enabledConfig = {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+  const disabledConfig = { ...enabledConfig, enabled: false };
+
+  it('openai-api + sandbox resolved+enabled -> env carries SANDBOX_GATEWAY_SCRATCH_DIR with resolveSandboxConfigScratchDir()\'s value', async () => {
+    const h = setup({ resolveSandboxConfigFnOverride: async () => enabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('openai-api + sandbox DISABLED -> env STILL carries the var (unconditional, unlike ASRT_CLI_PATH/ASRT_BUN_PATH)', async () => {
+    const h = setup({ resolveSandboxConfigFnOverride: async () => disabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('openai-api + sandbox UNRESOLVED -> env STILL carries the var', async () => {
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('simulated resolution failure');
+      },
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('claude-sdk engine -> env ALSO carries the var (both engines, unlike the ASRT pair which is openai-api-only)', async () => {
+    const h = setup({ definition: SDK_DEFINITION, resolveSandboxConfigFnOverride: async () => enabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
   });
 });
 

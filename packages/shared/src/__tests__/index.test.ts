@@ -408,7 +408,7 @@ describe('shared index exports', () => {
       gitCommonDir: null,
       gitDir: null,
       gitRedirectFile: null,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
     expect(hardened.filesystem.denyRead).toContain('/home/user/.ssh');
     expect(hardened.filesystem.denyRead).toContain('/home/user/.claude.json');

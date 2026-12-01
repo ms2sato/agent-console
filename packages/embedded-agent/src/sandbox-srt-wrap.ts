@@ -179,6 +179,18 @@ export interface PreparedSrtInvocation {
 }
 
 /**
+ * Thrown by {@link prepareSrtInvocation} when the FIXED scratch directory
+ * (`resolveSrtConfigScratchDir()`'s path) fails the post-`mkdir` integrity
+ * check (TOCTOU hardening). `bash.ts`'s `execute` must catch this and turn
+ * it into the SAME per-call-only refusal as a `{status: 'unavailable'}`
+ * wrap -- never let it propagate up to `main.ts`'s activation `try` block,
+ * same fail-closed-per-call discipline as the rest of this module (see
+ * `buildSrtSandboxWrapContext`'s own doc comment for why that boundary
+ * matters here).
+ */
+export class SandboxScratchDirIntegrityError extends Error {}
+
+/**
  * Builds the per-`Bash`-call `SandboxRuntimeConfig`, writes it to a fresh
  * file inside a freshly `fs.mkdtemp`'d (mode `0o700`) subdirectory of the
  * FIXED {@link resolveSrtConfigScratchDir}, and returns the argv to spawn
@@ -201,16 +213,58 @@ export interface PreparedSrtInvocation {
  * No elevation here either way: the subprocess already runs as the
  * correct, already-isolated-per-worker OS user for its whole life (unlike
  * PR C's gateway, `lib/sandbox-config-file.ts`, which may cross OS users).
+ *
+ * **TOCTOU hardening on the scratch directory itself.** `fs.mkdir({
+ * recursive: true })` is a no-op on an ALREADY-EXISTING path -- it neither
+ * fixes an existing directory's mode/owner nor refuses to follow a
+ * pre-existing symlink. Because {@link resolveSrtConfigScratchDir}'s path is
+ * predictable (fixed, uid-suffixed), another process could have pre-created
+ * it as a symlink to an attacker-controlled directory, or as a real
+ * directory with a looser mode, before this worker's first `Bash` call ever
+ * runs. The path must stay FIXED (not randomized) -- every one of this OS
+ * user's sandboxed calls needs to agree on the SAME deny-written path (see
+ * the doc comment above), so the defense here is a check, not a rename.
+ * After `mkdir`, `fs.lstat` (NOT `fs.stat` -- must not follow a symlink)
+ * verifies the directory is actually ours: not a symlink, is a real
+ * directory, owned by this OS user, and exactly mode `0700`. Any mismatch
+ * throws {@link SandboxScratchDirIntegrityError}, which `bash.ts` must catch
+ * and turn into a refusal of THIS ONE `Bash` call -- never a worker-wide
+ * abort (same fail-closed-per-call discipline as `{status: 'unavailable'}`).
  */
 export async function prepareSrtInvocation(
   wrap: Extract<BashSandboxWrapContext, { status: 'enabled' }>,
   command: string,
+  deps: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<PreparedSrtInvocation> {
   const scratchDir = resolveSrtConfigScratchDir();
   await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
+
+  const scratchDirStat = await fs.lstat(scratchDir);
+  const expectedUid = process.getuid?.();
+  if (
+    scratchDirStat.isSymbolicLink() ||
+    !scratchDirStat.isDirectory() ||
+    scratchDirStat.uid !== expectedUid ||
+    (scratchDirStat.mode & 0o777) !== 0o700
+  ) {
+    throw new SandboxScratchDirIntegrityError(
+      `Sandbox scratch directory ${scratchDir} failed an integrity check: expected a non-symlink, mode-0700 directory owned by uid ${expectedUid}, got ${JSON.stringify({ isSymlink: scratchDirStat.isSymbolicLink(), isDirectory: scratchDirStat.isDirectory(), uid: scratchDirStat.uid, mode: (scratchDirStat.mode & 0o777).toString(8) })}.`,
+    );
+  }
+
   const callDir = await fs.mkdtemp(path.join(scratchDir, 'call-'));
 
-  const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context, scratchDir);
+  // Major 2: deny-write the gateway's own known root too (passed through
+  // the spawn env, since this subprocess cannot see the server's own
+  // config directly -- see `buildSrtSandboxConfig`'s doc comment and
+  // `embedded-agent-sandbox-hardening.ts`'s "every known root" rationale).
+  // Absence just means degraded-not-broken: this engine's own root is
+  // still protected either way.
+  const env = deps.env ?? process.env;
+  const gatewayScratchDir = env.SANDBOX_GATEWAY_SCRATCH_DIR?.trim();
+  const sandboxConfigScratchDirs = [scratchDir, ...(gatewayScratchDir ? [gatewayScratchDir] : [])];
+
+  const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context, sandboxConfigScratchDirs);
   const configFilePath = path.join(callDir, 'config.json');
   await Bun.write(configFilePath, JSON.stringify(srtConfig));
 

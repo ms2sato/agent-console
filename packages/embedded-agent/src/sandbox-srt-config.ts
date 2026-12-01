@@ -39,24 +39,29 @@ import type { SandboxContext } from './sandbox-context-resolver.js';
  * -- the shipping-path smoke asserts this directly instead of a unit-level
  * design measurement, per the Issue.
  *
- * `sandboxConfigScratchDir` (Finding 3 / Overlay 4):
- * the FIXED, shared parent directory `sandbox-srt-wrap.ts`'s
- * `prepareSrtInvocation` writes this very call's own config file under
- * (`resolveSrtConfigScratchDir()`), resolved by the caller and passed in
+ * `sandboxConfigScratchDirs` (Finding 3 / Overlay 4, widened by Major 2):
+ * every KNOWN fixed, shared sandbox-config scratch root -- this OS user's
+ * own PR E root (`resolveSrtConfigScratchDir()`, which `sandbox-srt-wrap.ts`'s
+ * `prepareSrtInvocation` writes this very call's own config file under)
+ * PLUS the gateway's own root when known (`SANDBOX_GATEWAY_SCRATCH_DIR`,
+ * passed through the spawn env since this subprocess cannot see the
+ * server's own config directly) -- resolved by the caller and passed in
  * here so every one of this OS user's own sandboxed `Bash` calls
- * deny-writes that path -- closing the race where a SIBLING worker's own
- * `allowWrite` happening to cover it could overwrite another call's
- * in-flight config file before `srt` reads it. See
+ * deny-writes ALL of them, regardless of which consumer's own `allowWrite`
+ * happens to cover a path -- closing the race where a SIBLING worker's own
+ * `allowWrite` happening to cover one could overwrite another call's
+ * in-flight config file before it is read. See
  * `embedded-agent-sandbox-hardening.ts`'s header comment for the full
- * mechanism. Always required (never `null`) -- this mapper's one caller
- * always has a file-backed config to protect.
+ * mechanism and the "every known root" rationale. Always non-empty in
+ * practice (this mapper's one caller always resolves at least its own
+ * PR E root), but never asserted as non-empty by this function itself.
  */
 export function buildSrtSandboxConfig(
   config: EmbeddedAgentSandboxConfig,
   context: SandboxContext,
-  sandboxConfigScratchDir: string,
+  sandboxConfigScratchDirs: string[],
 ): SandboxRuntimeConfig {
-  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDir });
+  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDirs });
 
   return {
     filesystem: {

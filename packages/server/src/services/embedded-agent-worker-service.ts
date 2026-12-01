@@ -73,6 +73,7 @@ import {
 import { createLogger } from '../lib/logger.js';
 import { resolveUploadDir } from '../lib/message-upload-dir.js';
 import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
+import { resolveSandboxConfigScratchDir } from '../lib/sandbox-config-file.js';
 import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
@@ -1430,6 +1431,20 @@ export class EmbeddedAgentWorkerService {
         }
       }
 
+      // Major 2 (second CodeRabbit review round): the GATEWAY's
+      // own known sandbox-config scratch root, passed through to BOTH
+      // engines UNCONDITIONALLY -- unlike `asrtEnv` above, this is cheap
+      // and static (a single resolved string, no per-activation I/O
+      // beyond the already-resolved `getConfigDir()`), so there is no cost
+      // to sending it regardless of `sandboxConfig` status or engine.
+      // Each engine's own Overlay-4 composition (`sandbox-options-builder.ts`,
+      // `sandbox-srt-wrap.ts`'s `prepareSrtInvocation`) reads this from its
+      // own `process.env` and simply omits it from `denyWrite` when
+      // absent -- never a reason to fail activation.
+      const gatewayScratchEnv = {
+        SANDBOX_GATEWAY_SCRATCH_DIR: resolveSandboxConfigScratchDir(),
+      };
+
       const agentConsoleEnv = buildAgentConsoleEnv({
         baseUrl: new URL(this.deps.getMcpBaseUrl()).origin,
         sessionId,
@@ -1458,7 +1473,14 @@ export class EmbeddedAgentWorkerService {
         // same env channel; never the `init` line (a schema boundary).
         // `asrtEnv` (Layer 2 PR E, #2365) is `{}` unless this is an
         // `openai-api` worker with the sandbox resolved+enabled.
-        env: { ...agentConsoleEnv, ...(this.deps.buildRuntimeEnv ?? buildAgentConsoleRuntimeEnv)(), ...asrtEnv },
+        // `gatewayScratchEnv` (Major 2) is sent unconditionally, both
+        // engines, regardless of sandbox status.
+        env: {
+          ...agentConsoleEnv,
+          ...(this.deps.buildRuntimeEnv ?? buildAgentConsoleRuntimeEnv)(),
+          ...gatewayScratchEnv,
+          ...asrtEnv,
+        },
       });
       spawned = subprocess;
       spawnedStdin = stdin;

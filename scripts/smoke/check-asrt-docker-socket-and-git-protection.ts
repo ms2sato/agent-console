@@ -1079,7 +1079,7 @@ async function main(): Promise<void> {
       gitDir: path.join(cwdDir, '.git'),
       // Plain-clone-shaped fixture (gitDir === gitCommonDir): no redirect file.
       gitRedirectFile: null,
-      sandboxConfigScratchDir: resolveSandboxConfigScratchDir(),
+      sandboxConfigScratchDirs: [resolveSandboxConfigScratchDir()],
     });
     const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
     expect(
@@ -1193,7 +1193,7 @@ async function main(): Promise<void> {
       gitCommonDir: path.join(cwdDir, '.git'),
       gitDir: path.join(cwdDir, '.git'),
       gitRedirectFile: null,
-      sandboxConfigScratchDir: scratchDir,
+      sandboxConfigScratchDirs: [scratchDir],
     });
     const victimFilePath = await writeSandboxConfigFile(victimConfig);
     const ORIGINAL_VICTIM_CONTENT = await readFile(victimFilePath, 'utf-8');
@@ -1211,7 +1211,7 @@ async function main(): Promise<void> {
       gitCommonDir: path.join(cwdDir, '.git'),
       gitDir: path.join(cwdDir, '.git'),
       gitRedirectFile: null,
-      sandboxConfigScratchDir: scratchDir,
+      sandboxConfigScratchDirs: [scratchDir],
     });
 
     /** Spawns `srt` directly (never through `spawnCallerCommand`, which always builds its OWN config) with a hand-built `SandboxRuntimeConfig`, as `targetUser`, via the real production `writeSandboxConfigFile`/`runAsUser` primitives. */

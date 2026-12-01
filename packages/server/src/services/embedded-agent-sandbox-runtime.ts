@@ -42,6 +42,8 @@
  * on the elevated branch; see the design doc's Overlay 3 section for the
  * corrected rationale.
  */
+import * as os from 'node:os';
+import * as path from 'node:path';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { applyHardeningOverlays, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
@@ -78,17 +80,41 @@ export interface BuildAsrtSandboxConfigOpts {
    */
   gitRedirectFile: string | null;
   /**
-   * Overlay 4's anchor (Finding 3): the FIXED, shared
-   * parent directory every `spawnCallerCommand` call writes its own
-   * per-command sandbox config file under
-   * (`resolveSandboxConfigScratchDir()`, `lib/sandbox-config-file.ts`).
-   * Unlike `gitRedirectFile`, this is REQUIRED (never `null`) -- this
-   * gateway ALWAYS writes a config file to this fixed directory whenever
-   * it reaches this mapper at all, so there is always something to
-   * protect. See `embedded-agent-sandbox-hardening.ts`'s header comment
-   * for the race this closes.
+   * Overlay 4's anchors (Finding 3, widened by a second CodeRabbit round
+   * -- "Major 2"): every KNOWN fixed, shared sandbox-config scratch root
+   * -- this gateway's OWN root (`resolveSandboxConfigScratchDir()`,
+   * `lib/sandbox-config-file.ts`, which every `spawnCallerCommand` call
+   * writes its own per-command sandbox config file under) PLUS PR E's own
+   * root for the TARGET OS user (`resolveSrtConfigScratchDirForUid()`,
+   * below), resolved by the caller and passed in here so this gateway's
+   * own sandboxed commands deny-write BOTH, regardless of which consumer
+   * on that OS user's filesystem owns which root. See
+   * `embedded-agent-sandbox-hardening.ts`'s header comment for the "every
+   * known root" rationale. Always non-empty in practice (this gateway
+   * always has at least its own root to protect whenever it reaches this
+   * mapper at all), but never asserted as non-empty by this function
+   * itself.
    */
-  sandboxConfigScratchDir: string;
+  sandboxConfigScratchDirs: string[];
+}
+
+/**
+ * **Cross-package duplication of PR E's `resolveSrtConfigScratchDir()`
+ * (`packages/embedded-agent/src/sandbox-srt-wrap.ts`), parameterized by
+ * `uid` instead of reading `process.getuid()` directly.** `packages/server`
+ * cannot import from `packages/embedded-agent` (same cross-package
+ * boundary `sandbox-context-resolver.ts`'s header comment documents for
+ * its own similar duplication), and this gateway may run under elevation
+ * as a DIFFERENT uid than its own process -- the TARGET OS user's uid,
+ * already resolved by the caller (`caller-command-execution.ts`'s
+ * `resolveSandboxIdentity`) from the SAME `lookupOsUserFn` call that
+ * resolves `homeDir`, never re-derived here. Keep this formula identical
+ * to PR E's own -- a drift-prevention test in `packages/integration`
+ * imports BOTH real functions for the same uid and asserts byte-identical
+ * output.
+ */
+export function resolveSrtConfigScratchDirForUid(uid: number): string {
+  return path.join(os.tmpdir(), `agent-console-srt-configs-${uid}`);
 }
 
 /**
@@ -105,7 +131,7 @@ export function buildAsrtSandboxConfig(
   config: EmbeddedAgentSandboxConfig,
   opts: BuildAsrtSandboxConfigOpts,
 ): SandboxRuntimeConfig {
-  const { homeDir, gitCommonDir, gitDir, gitRedirectFile, sandboxConfigScratchDir } = opts;
+  const { homeDir, gitCommonDir, gitDir, gitRedirectFile, sandboxConfigScratchDirs } = opts;
 
   // `gitCommonDir`, `gitDir` and `gitRedirectFile` are all ABSOLUTE paths
   // the caller resolved via real `git rev-parse` calls, run AS THE TARGET
@@ -114,16 +140,17 @@ export function buildAsrtSandboxConfig(
   // bug this module used to have). `homeDir` is likewise resolved by the
   // CALLER for the actual OS user the wrapped command runs as -- see
   // `BuildAsrtSandboxConfigOpts.homeDir`'s doc comment for why this function
-  // never calls `os.homedir()` itself. `sandboxConfigScratchDir` (Overlay 4,
-  // Finding 3) is likewise resolved by the caller
-  // (`resolveSandboxConfigScratchDir()`). This function is now a pure
-  // pass-through of all five into the shared hardening core.
+  // never calls `os.homedir()` itself. `sandboxConfigScratchDirs` (Overlay
+  // 4, Finding 3, widened by Major 2) is likewise resolved by the caller
+  // (this gateway's own root plus PR E's root for the target uid). This
+  // function is now a pure pass-through of all five into the shared
+  // hardening core.
   const hardened = applyHardeningOverlays(config, {
     homeDir,
     gitCommonDir,
     gitDir,
     gitRedirectFile,
-    sandboxConfigScratchDir,
+    sandboxConfigScratchDirs,
   });
 
   return {

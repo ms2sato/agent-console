@@ -24,7 +24,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));
@@ -45,7 +45,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.filesystem.denyWrite.filter((p) => p === path.join(GIT_COMMON, 'hooks'))).toHaveLength(1);
@@ -62,7 +62,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     // The allow entry is untouched (overlay never reads/removes allow*)...
@@ -80,7 +80,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: null,
       gitDir: null,
       gitRedirectFile: null,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.filesystem.denyWrite).toEqual([]);
@@ -95,7 +95,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: null,
       gitRedirectFile: null,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));
@@ -109,7 +109,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: null,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.filesystem.denyWrite).not.toContain(REDIRECT);
@@ -126,7 +126,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
-      sandboxConfigScratchDir: null,
+      sandboxConfigScratchDirs: [],
     });
 
     expect(result.network).toEqual(config.network);
@@ -136,28 +136,45 @@ describe('applyHardeningOverlays', () => {
     expect('allowAllUnixSockets' in result.network).toBe(false);
   });
 
-  describe('Overlay 4: protect the shared sandbox-config scratch directory (Finding 3)', () => {
+  describe('Overlay 4: protect every known sandbox-config scratch directory (Finding 3, widened by Major 2)', () => {
     const SCRATCH_DIR = '/tmp/agent-console-srt-configs-1000';
+    const OTHER_SCRATCH_DIR = '/tmp/agent-console-srt-configs-1001';
+    const GATEWAY_SCRATCH_DIR = '/var/lib/agent-console/sandbox-configs';
 
-    it('adds sandboxConfigScratchDir to denyWrite when non-null', () => {
+    it('adds a single sandboxConfigScratchDirs entry to denyWrite', () => {
       const result = applyHardeningOverlays(emptyConfig(), {
         homeDir: HOME,
         gitCommonDir: null,
         gitDir: null,
         gitRedirectFile: null,
-        sandboxConfigScratchDir: SCRATCH_DIR,
+        sandboxConfigScratchDirs: [SCRATCH_DIR],
       });
 
       expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
     });
 
-    it('omits it entirely when null (D2: no file-backed config to protect)', () => {
+    it('adds every entry of a multi-root list unconditionally (Major 2: a consumer protects every KNOWN root, not only its own)', () => {
       const result = applyHardeningOverlays(emptyConfig(), {
         homeDir: HOME,
         gitCommonDir: null,
         gitDir: null,
         gitRedirectFile: null,
-        sandboxConfigScratchDir: null,
+        sandboxConfigScratchDirs: [SCRATCH_DIR, OTHER_SCRATCH_DIR, GATEWAY_SCRATCH_DIR],
+      });
+
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+      expect(result.filesystem.denyWrite).toContain(OTHER_SCRATCH_DIR);
+      expect(result.filesystem.denyWrite).toContain(GATEWAY_SCRATCH_DIR);
+      expect(result.filesystem.denyWrite).toHaveLength(3);
+    });
+
+    it('omits it entirely when the list is empty (D2 with no sibling roots known: no file-backed config to protect)', () => {
+      const result = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDirs: [],
       });
 
       expect(result.filesystem.denyWrite).toEqual([]);
@@ -169,7 +186,7 @@ describe('applyHardeningOverlays', () => {
         gitCommonDir: null,
         gitDir: null,
         gitRedirectFile: null,
-        sandboxConfigScratchDir: SCRATCH_DIR,
+        sandboxConfigScratchDirs: [SCRATCH_DIR],
       });
       expect(withScratchNoGit.filesystem.denyWrite).toEqual([SCRATCH_DIR]);
 
@@ -178,7 +195,7 @@ describe('applyHardeningOverlays', () => {
         gitCommonDir: GIT_COMMON,
         gitDir: GIT_DIR,
         gitRedirectFile: REDIRECT,
-        sandboxConfigScratchDir: null,
+        sandboxConfigScratchDirs: [],
       });
       expect(withGitNoScratch.filesystem.denyWrite).not.toContain(SCRATCH_DIR);
     });
@@ -192,7 +209,7 @@ describe('applyHardeningOverlays', () => {
         gitCommonDir: null,
         gitDir: null,
         gitRedirectFile: null,
-        sandboxConfigScratchDir: SCRATCH_DIR,
+        sandboxConfigScratchDirs: [SCRATCH_DIR],
       });
 
       expect(result.filesystem.denyWrite.filter((p) => p === SCRATCH_DIR)).toHaveLength(1);
@@ -207,7 +224,7 @@ describe('applyHardeningOverlays', () => {
         gitCommonDir: null,
         gitDir: null,
         gitRedirectFile: null,
-        sandboxConfigScratchDir: SCRATCH_DIR,
+        sandboxConfigScratchDirs: [SCRATCH_DIR],
       });
 
       // allowWrite is passed through unchanged -- the overlay never reads it.
@@ -223,7 +240,7 @@ describe('applyHardeningOverlays', () => {
         gitCommonDir: GIT_COMMON,
         gitDir: GIT_DIR,
         gitRedirectFile: REDIRECT,
-        sandboxConfigScratchDir: SCRATCH_DIR,
+        sandboxConfigScratchDirs: [SCRATCH_DIR],
       });
 
       expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));

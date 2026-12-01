@@ -441,5 +441,51 @@ describe('bashTool', () => {
       const configPath = parsed.argv[1] as string;
       await expect(fsPromises.access(configPath)).rejects.toThrow();
     });
+
+    // Major 1 (TOCTOU hardening on the scratch directory `prepareSrtInvocation`
+    // writes into): a `SandboxScratchDirIntegrityError` must be caught HERE
+    // and turned into the same per-call-only refusal as `{status:
+    // 'unavailable'}`, never propagate up to `main.ts`'s activation code.
+    // `prepareSrtInvocation` itself is exercised against the real filesystem
+    // in `sandbox-srt-wrap.test.ts`'s own "scratch directory integrity check"
+    // describe block; this test only needs to prove `execute`'s catch wiring,
+    // so it pre-creates the real FIXED scratch directory as a wrong-mode
+    // directory directly (same real-filesystem condition, smallest fixture).
+    it("ctx.sandboxWrap = {status:'enabled'}: a scratch-directory integrity failure refuses this one call (no process spawned) rather than throwing out of execute()", async () => {
+      const { resolveSrtConfigScratchDir } = await import('../../sandbox-srt-wrap.js');
+      const scratchDir = resolveSrtConfigScratchDir();
+      let backupPath: string | null = null;
+      const candidate = `${scratchDir}.test-backup-${process.pid}-${Date.now()}`;
+      try {
+        await fsPromises.rename(scratchDir, candidate);
+        backupPath = candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+
+      try {
+        await fsPromises.mkdir(scratchDir, { recursive: true });
+        await fsPromises.chmod(scratchDir, 0o755);
+
+        const stubCliPath = await writeStubSrtCli(locationPath, 0);
+        const wrap = {
+          status: 'enabled' as const,
+          asrtBunPath: process.execPath,
+          asrtCliPath: stubCliPath,
+          config: emptySandboxConfig(),
+          context: sandboxContext,
+        };
+
+        const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+        expect(result.ok).toBe(false);
+        expect(result.result.toLowerCase()).toContain('sandbox');
+        expect(result.result.toLowerCase()).toContain('integrity');
+      } finally {
+        await fsPromises.rm(scratchDir, { recursive: true, force: true });
+        if (backupPath !== null) {
+          await fsPromises.rename(backupPath, scratchDir);
+        }
+      }
+    });
   });
 });

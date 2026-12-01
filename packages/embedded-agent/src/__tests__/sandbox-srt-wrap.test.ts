@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'bun:test';
+import { describe, it, expect, afterEach, beforeEach, spyOn } from 'bun:test';
 import { mkdtemp, rm, chmod, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,10 +8,16 @@ import {
   buildSrtSandboxWrapContext,
   prepareSrtInvocation,
   resolveSrtConfigScratchDir,
+  SandboxScratchDirIntegrityError,
   type BashSandboxWrapContext,
 } from '../sandbox-srt-wrap.js';
 import { SandboxGitResolutionError } from '../sandbox-context-resolver.js';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+
+// Captured at module top (testing.md's single-install spyOn discipline): a
+// later spy must call the ORIGINAL implementation, never the currently
+// (possibly already spied) property value.
+const REAL_LSTAT = fs.lstat;
 
 const dirs: string[] = [];
 
@@ -230,12 +236,19 @@ describe('prepareSrtInvocation', () => {
   // unconditionally deny-writes the FIXED scratch directory, and cleanup
   // removes the whole per-call directory (not merely the file inside it).
   describe('sandbox-config scratch directory (Finding 3)', () => {
+    // Minor 1 (CodeRabbit, second round): every case below used to assert
+    // first and `cleanup()` LAST -- a failed assertion skipped cleanup and
+    // leaked the per-call directory. Wrapped in try/finally so cleanup
+    // always runs, same shape CodeRabbit's own suggested diff used.
     it("writes the config file inside a subdirectory of resolveSrtConfigScratchDir()'s fixed path", async () => {
       const wrap = enabledWrap();
       const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
-      const configFilePath = spawnOverride.args[2]!;
-      expect(configFilePath.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
-      await cleanup();
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        expect(configFilePath.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
+      } finally {
+        await cleanup();
+      }
     });
 
     it('the written config unconditionally denies writing the fixed scratch directory, even when the worker policy aggressively allows /tmp', async () => {
@@ -245,32 +258,156 @@ describe('prepareSrtInvocation', () => {
         }),
       });
       const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
-      const configFilePath = spawnOverride.args[2]!;
-      const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
-      expect(parsed.filesystem.allowWrite).toEqual(['/tmp']);
-      expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
-      await cleanup();
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
+        expect(parsed.filesystem.allowWrite).toEqual(['/tmp']);
+        expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
+      } finally {
+        await cleanup();
+      }
     });
 
     it("cleanup removes the WHOLE per-call directory, not merely the config file inside it", async () => {
       const wrap = enabledWrap();
       const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
-      const configFilePath = spawnOverride.args[2]!;
-      const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
-      expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
+        expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
 
-      await cleanup();
-      await expect(fs.access(configFilePath)).rejects.toThrow();
-      await expect(fs.access(callDir)).rejects.toThrow();
+        await cleanup();
+        await expect(fs.access(configFilePath)).rejects.toThrow();
+        await expect(fs.access(callDir)).rejects.toThrow();
+      } finally {
+        await cleanup();
+      }
     });
 
     it('the per-call directory is created mode 0700 (defense in depth for the cross-OS-user case)', async () => {
       const wrap = enabledWrap();
       const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
-      const configFilePath = spawnOverride.args[2]!;
-      const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
-      const stat = await fs.stat(callDir);
-      expect(stat.mode & 0o777).toBe(0o700);
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
+        const stat = await fs.stat(callDir);
+        expect(stat.mode & 0o777).toBe(0o700);
+      } finally {
+        await cleanup();
+      }
+    });
+  });
+
+  // Major 2: `prepareSrtInvocation` also deny-writes the GATEWAY's own
+  // known scratch root when `SANDBOX_GATEWAY_SCRATCH_DIR` is
+  // present in `deps.env` -- and omits it (degraded, not broken) when
+  // absent, never throwing either way.
+  describe('gateway scratch-root propagation via env (Major 2)', () => {
+    const GATEWAY_SCRATCH_DIR = '/var/lib/agent-console/sandbox-configs';
+
+    it('denies the gateway scratch root too when the env var is present', async () => {
+      const wrap = enabledWrap();
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', {
+        env: { SANDBOX_GATEWAY_SCRATCH_DIR: GATEWAY_SCRATCH_DIR },
+      });
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
+        expect(parsed.filesystem.denyWrite).toContain(GATEWAY_SCRATCH_DIR);
+        expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('omits the gateway scratch root (not an error) when the env var is absent', async () => {
+      const wrap = enabledWrap();
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', { env: {} });
+      try {
+        const configFilePath = spawnOverride.args[2]!;
+        const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
+        expect(parsed.filesystem.denyWrite).not.toContain(GATEWAY_SCRATCH_DIR);
+        expect(parsed.filesystem.denyWrite).toEqual([resolveSrtConfigScratchDir()]);
+      } finally {
+        await cleanup();
+      }
+    });
+  });
+
+  // Major 1: TOCTOU hardening on resolveSrtConfigScratchDir()'s own FIXED
+  // path. `fs.mkdir({recursive: true})` is a no-op on an existing path, so
+  // these tests construct the pre-existing-attacker-controlled-path
+  // condition directly on the real filesystem (not mocked) and confirm
+  // `prepareSrtInvocation` refuses rather than proceeding. The FIXED path
+  // is shared with every other test/smoke run by this same OS user on this
+  // host, so each test backs up whatever currently occupies it, runs with a
+  // deliberately-broken replacement, and restores the backup afterward --
+  // the same "diff back to clean" discipline `testing.md`'s polarity
+  // section uses for production-code round trips, applied here to a
+  // shared filesystem path instead of a source file.
+  describe('scratch directory integrity check (Major 1)', () => {
+    const scratchDir = resolveSrtConfigScratchDir();
+    let backupPath: string | null = null;
+
+    beforeEach(async () => {
+      backupPath = null;
+      const candidate = `${scratchDir}.test-backup-${process.pid}-${Date.now()}`;
+      try {
+        await fs.rename(scratchDir, candidate);
+        backupPath = candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    });
+
+    afterEach(async () => {
+      await fs.rm(scratchDir, { recursive: true, force: true });
+      if (backupPath !== null) {
+        await fs.rename(backupPath, scratchDir);
+      }
+    });
+
+    it('refuses when the scratch directory pre-exists as a symlink to a different real directory', async () => {
+      const decoyDir = await mkTmp('srt-wrap-toctou-decoy-');
+      await fs.symlink(decoyDir, scratchDir);
+
+      const wrap = enabledWrap();
+      await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+    });
+
+    it('refuses when the scratch directory pre-exists as a real directory with the wrong mode', async () => {
+      await fs.mkdir(scratchDir, { recursive: true });
+      await chmod(scratchDir, 0o755);
+
+      const wrap = enabledWrap();
+      await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+    });
+
+    it(
+      'refuses when the scratch directory pre-exists correctly-moded but owned by a different uid ' +
+        '(lstat result stubbed for this one case only -- this test environment has no second real OS ' +
+        'user account to construct a genuinely different-uid directory with)',
+      async () => {
+        await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
+        const lstatSpy = spyOn(fs, 'lstat').mockImplementation((async (...args: unknown[]) => {
+          const real = await REAL_LSTAT(...(args as Parameters<typeof REAL_LSTAT>));
+          const faked = Object.create(Object.getPrototypeOf(real), Object.getOwnPropertyDescriptors(real));
+          Object.defineProperty(faked, 'uid', { value: Number(real.uid) + 1, enumerable: true, configurable: true });
+          return faked;
+        }) as typeof fs.lstat);
+
+        try {
+          const wrap = enabledWrap();
+          await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+        } finally {
+          lstatSpy.mockRestore();
+        }
+      },
+    );
+
+    it('positive control: proceeds normally when the scratch directory is absent or already correct (proves the three refusal cases above are not vacuous)', async () => {
+      const wrap = enabledWrap();
+      const { cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
       await cleanup();
     });
   });

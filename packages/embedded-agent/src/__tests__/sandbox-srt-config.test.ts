@@ -40,7 +40,7 @@ describe('buildSrtSandboxConfig', () => {
       network: { allowedDomains: ['example.com'], deniedDomains: ['evil.com'] },
     });
 
-    const result = buildSrtSandboxConfig(config, defaultContext(), SCRATCH_DIR);
+    const result = buildSrtSandboxConfig(config, defaultContext(), [SCRATCH_DIR]);
 
     expect(result.filesystem.allowRead).toEqual(['/b']);
     expect(result.filesystem.allowWrite).toEqual(['/c']);
@@ -51,7 +51,7 @@ describe('buildSrtSandboxConfig', () => {
   });
 
   it('applies the three hardening overlays (home + git-common-dir/git-dir)', () => {
-    const result = buildSrtSandboxConfig(emptyConfig(), defaultContext(), SCRATCH_DIR);
+    const result = buildSrtSandboxConfig(emptyConfig(), defaultContext(), [SCRATCH_DIR]);
     expect(result.filesystem.denyRead).toContain(path.join(HOME_DIR, '.claude.json'));
     expect(result.filesystem.denyRead).toContain(path.join(HOME_DIR, '.ssh'));
     expect(result.filesystem.denyWrite).toContain(path.join(PLAIN_GIT_DIR, 'hooks'));
@@ -68,7 +68,7 @@ describe('buildSrtSandboxConfig', () => {
         gitDir: '/some/main-repo/.git/worktrees/fixture-worktree',
         gitRedirectFile: path.join(worktreeDir, '.git'),
       }),
-      SCRATCH_DIR,
+      [SCRATCH_DIR],
     );
     expect(result.filesystem.denyWrite).toContain(path.join(worktreeDir, '.git'));
   });
@@ -77,7 +77,7 @@ describe('buildSrtSandboxConfig', () => {
     const result = buildSrtSandboxConfig(
       emptyConfig(),
       defaultContext({ gitCommonDir: null, gitDir: null, gitRedirectFile: null }),
-      SCRATCH_DIR,
+      [SCRATCH_DIR],
     );
     expect(result.filesystem.denyRead).toContain(path.join(HOME_DIR, '.ssh'));
     // Overlay 4 (the scratch dir) still applies even with no git overlay.
@@ -98,7 +98,7 @@ describe('buildSrtSandboxConfig', () => {
         bashRules: { deny: ['rm -rf /'], allow: ['*'], ask: ['sudo *'] },
       };
 
-      const result = buildSrtSandboxConfig(config, defaultContext(), SCRATCH_DIR);
+      const result = buildSrtSandboxConfig(config, defaultContext(), [SCRATCH_DIR]);
 
       expect(result.filesystem.disabled).toBe(false);
       expect(result.network.allowAllUnixSockets).toBe(false);
@@ -108,7 +108,7 @@ describe('buildSrtSandboxConfig', () => {
       const result = buildSrtSandboxConfig(
         emptyConfig({ enabled: true }),
         defaultContext(),
-        SCRATCH_DIR,
+        [SCRATCH_DIR],
       ) as unknown as Record<string, unknown>;
       const network = result.network as Record<string, unknown>;
       expect('strictAllowlist' in network).toBe(false);
@@ -118,7 +118,7 @@ describe('buildSrtSandboxConfig', () => {
       const result = buildSrtSandboxConfig(
         emptyConfig({ bashRules: { deny: ['rm -rf /'], allow: [], ask: [] } }),
         defaultContext(),
-        SCRATCH_DIR,
+        [SCRATCH_DIR],
       ) as unknown as Record<string, unknown>;
       expect('bashRules' in result).toBe(false);
     });
@@ -126,7 +126,7 @@ describe('buildSrtSandboxConfig', () => {
 
   describe('Overlay 4: protect the shared sandbox-config scratch directory (Finding 3)', () => {
     it('always adds sandboxConfigScratchDir to denyWrite', () => {
-      const result = buildSrtSandboxConfig(emptyConfig(), defaultContext(), SCRATCH_DIR);
+      const result = buildSrtSandboxConfig(emptyConfig(), defaultContext(), [SCRATCH_DIR]);
       expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
     });
 
@@ -134,7 +134,7 @@ describe('buildSrtSandboxConfig', () => {
       const config = emptyConfig({
         filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
       });
-      const result = buildSrtSandboxConfig(config, defaultContext(), SCRATCH_DIR);
+      const result = buildSrtSandboxConfig(config, defaultContext(), [SCRATCH_DIR]);
       expect(result.filesystem.allowWrite).toEqual(['/tmp']);
       expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
     });
@@ -148,7 +148,7 @@ describe('buildSrtSandboxConfig', () => {
           gitDir: '/some/main-repo/.git/worktrees/fixture-worktree',
           gitRedirectFile: path.join(worktreeDir, '.git'),
         }),
-        SCRATCH_DIR,
+        [SCRATCH_DIR],
       );
       expect(result.filesystem.denyWrite).toContain(path.join('/some/main-repo/.git', 'hooks'));
       expect(result.filesystem.denyWrite).toContain(path.join('/some/main-repo/.git', 'config'));

@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'bun:test';
-import { buildAsrtSandboxConfig, type BuildAsrtSandboxConfigOpts } from '../embedded-agent-sandbox-runtime.js';
+import {
+  buildAsrtSandboxConfig,
+  resolveSrtConfigScratchDirForUid,
+  type BuildAsrtSandboxConfigOpts,
+} from '../embedded-agent-sandbox-runtime.js';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 const CWD = '/some/worktree';
@@ -26,7 +31,7 @@ function defaultOpts(overrides: Partial<BuildAsrtSandboxConfigOpts> = {}): Build
     // see the "delegates to the shared applyHardeningOverlays core" describe
     // block below).
     gitRedirectFile: null,
-    sandboxConfigScratchDir: SCRATCH_DIR,
+    sandboxConfigScratchDirs: [SCRATCH_DIR],
     ...overrides,
   };
 }
@@ -40,6 +45,20 @@ function emptyConfig(overrides: Partial<EmbeddedAgentSandboxConfig> = {}): Embed
     ...overrides,
   };
 }
+
+describe('resolveSrtConfigScratchDirForUid (Major 2 cross-package duplication)', () => {
+  it('joins os.tmpdir() with the fixed agent-console-srt-configs-<uid> segment, matching PR E\'s own formula', () => {
+    expect(resolveSrtConfigScratchDirForUid(1000)).toBe(path.join(os.tmpdir(), 'agent-console-srt-configs-1000'));
+  });
+
+  it('is a pure function of uid -- two calls with the same uid return the same path', () => {
+    expect(resolveSrtConfigScratchDirForUid(4242)).toBe(resolveSrtConfigScratchDirForUid(4242));
+  });
+
+  it('differs for different uids', () => {
+    expect(resolveSrtConfigScratchDirForUid(1000)).not.toBe(resolveSrtConfigScratchDirForUid(1001));
+  });
+});
 
 describe('buildAsrtSandboxConfig', () => {
   it('passes through filesystem/network arrays unconditionally', () => {
@@ -255,6 +274,18 @@ describe('buildAsrtSandboxConfig', () => {
       const result = buildAsrtSandboxConfig(config, defaultOpts());
       expect(result.filesystem.allowWrite).toEqual(['/tmp']);
       expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+    });
+
+    // Major 2: this gateway's `sandboxConfigScratchDirs` is a LIST now --
+    // its own root PLUS PR E's own known root for the target uid.
+    it('denies every entry of a multi-root list unconditionally (Major 2)', () => {
+      const PR_E_SCRATCH_DIR = '/tmp/agent-console-srt-configs-1000';
+      const result = buildAsrtSandboxConfig(
+        emptyConfig(),
+        defaultOpts({ sandboxConfigScratchDirs: [SCRATCH_DIR, PR_E_SCRATCH_DIR] }),
+      );
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+      expect(result.filesystem.denyWrite).toContain(PR_E_SCRATCH_DIR);
     });
   });
 });
