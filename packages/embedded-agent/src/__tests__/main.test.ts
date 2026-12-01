@@ -1182,13 +1182,20 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
   });
 
   it('rejects an openai-api init command carrying disableClaudeAiConnectors (no representable analogue on that arm)', () => {
+    // Deliberately WITHOUT sandboxConfig (CodeRabbit finding, PR #2364):
+    // this test's job is to isolate disableClaudeAiConnectors's own
+    // rejection on the openai-api arm. A sibling test immediately below
+    // (sandboxConfig) already covers THAT field's own rejection on this
+    // arm -- adding it here too would let this assertion keep passing
+    // even if the schema incorrectly started accepting
+    // disableClaudeAiConnectors on openai-api, since sandboxConfig's own
+    // rejection would mask it.
     const command = {
       v: 1,
       type: 'init',
       compaction: { auto: false },
       engine: 'openai-api',
       disableClaudeAiConnectors: false,
-      sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' },
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },

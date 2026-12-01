@@ -17,6 +17,9 @@ import {
   classifyWriteMarker,
   classifyHttp,
   classifySocket,
+  classifyBind,
+  classifyReadToolDenial,
+  withoutWidenGuards,
   findMissingTools,
 } from '../probe-sdk-sandbox-settings-interaction.js';
 
@@ -41,6 +44,13 @@ describe('parseArgs', () => {
 
   it('selects both groups when both flags are given, regardless of order', () => {
     expect(parseArgs(['--m2', '--m1'])).toEqual({ groups: ['m1', 'm2'], help: false });
+  });
+
+  it('--d2 is EXPLICIT-ONLY: never part of the default, selectable alone or combined', () => {
+    expect(parseArgs(['--d2'])).toEqual({ groups: ['d2'], help: false });
+    expect(parseArgs(['--m1', '--d2'])).toEqual({ groups: ['m1', 'd2'], help: false });
+    // The bare default must stay exactly ['m1', 'm2'] -- unchanged by --d2's existence.
+    expect(parseArgs([])).toEqual({ groups: ['m1', 'm2'], help: false });
   });
 
   it('short-circuits to help and ignores other flags when --help is present', () => {
@@ -147,6 +157,67 @@ describe('classifySocket', () => {
 
   it('reads UNEXPECTED on an unrelated error', () => {
     expect(classifySocket('TypeError: something unrelated blew up')).toBe('UNEXPECTED');
+  });
+});
+
+describe('classifyBind', () => {
+  it('reads ALLOWED on the BIND_OK marker', () => {
+    expect(classifyBind('BIND_OK')).toBe('ALLOWED');
+  });
+
+  it('reads DENIED on a PermissionError traceback', () => {
+    expect(classifyBind('PermissionError: [Errno 1] Operation not permitted')).toBe('DENIED');
+  });
+
+  it('reads UNEXPECTED on an empty string, never a false DENIED', () => {
+    expect(classifyBind('')).toBe('UNEXPECTED');
+  });
+});
+
+describe('classifyReadToolDenial', () => {
+  const marker = 'MY-MARKER';
+
+  it('reads ALLOWED when the marker is present', () => {
+    expect(classifyReadToolDenial('MY-MARKER\n', marker)).toBe('ALLOWED');
+  });
+
+  it('reads DENIED on the Read tool\'s exact measured denial text (asrt-task0-probe-findings.md line 331)', () => {
+    expect(
+      classifyReadToolDenial('<tool_use_error>File is in a directory that is denied by your permission settings.</tool_use_error>', marker),
+    ).toBe('DENIED');
+  });
+
+  it('reads UNEXPECTED when neither the marker nor the denial text appears', () => {
+    expect(classifyReadToolDenial('something else entirely', marker)).toBe('UNEXPECTED');
+  });
+});
+
+describe('withoutWidenGuards', () => {
+  it('removes allowAllUnixSockets and allowLocalBinding from network, and disabled from filesystem', () => {
+    const opts = {
+      enabled: true,
+      network: { allowedDomains: ['x.com'], allowAllUnixSockets: false, allowLocalBinding: false },
+      filesystem: { denyWrite: ['/a'], disabled: false },
+    };
+    const result = withoutWidenGuards(opts);
+    expect('allowAllUnixSockets' in (result.network as object)).toBe(false);
+    expect('allowLocalBinding' in (result.network as object)).toBe(false);
+    expect('disabled' in (result.filesystem as object)).toBe(false);
+    // Everything else passes through unchanged.
+    expect((result.network as { allowedDomains: string[] }).allowedDomains).toEqual(['x.com']);
+    expect((result.filesystem as { denyWrite: string[] }).denyWrite).toEqual(['/a']);
+    expect(result.enabled).toBe(true);
+  });
+
+  it('does not mutate the input object', () => {
+    const opts = { network: { allowAllUnixSockets: true }, filesystem: { disabled: true } };
+    withoutWidenGuards(opts);
+    expect(opts.network.allowAllUnixSockets).toBe(true);
+    expect(opts.filesystem.disabled).toBe(true);
+  });
+
+  it('tolerates a missing network/filesystem key', () => {
+    expect(() => withoutWidenGuards({})).not.toThrow();
   });
 });
 

@@ -39,7 +39,20 @@ export class SandboxGitResolutionError extends Error {}
 const NOT_A_GIT_REPOSITORY_RE = /fatal: not a git repository/;
 
 async function defaultGitRevParse(args: string[], cwd: string): Promise<string> {
-  const proc = Bun.spawn(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' });
+  // `LC_ALL`/`LANGUAGE: 'C'` (CodeRabbit finding, #2364; same convention
+  // `packages/server/src/lib/git.ts`'s `exportRepoTreeAtRef` already uses
+  // for its own stderr-text-reading git spawn): without this, a translated
+  // `LANG`/`LC_ALL` in the parent environment can translate git's `fatal:
+  // not a git repository` message, breaking the English-only
+  // `NOT_A_GIT_REPOSITORY_RE` match below and making a legitimate non-repo
+  // `cwd` throw `SandboxGitResolutionError` instead of degrading to
+  // home-only overlays.
+  const proc = Bun.spawn(['git', ...args], {
+    cwd,
+    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -70,16 +83,32 @@ interface ResolvedGitDirs {
  * `gitdir:` redirect file, AS THE CURRENT (already-correct) OS user -- no
  * elevation. Mirrors `caller-command-execution.ts`'s `resolveSandboxGitDirs`
  * resolution logic (absolute-path normalization, the same fail-closed
- * "not a git repository" detection), re-implemented locally since this is a
- * different package with no access to the server's `lib/git.ts`.
+ * "not a git repository" detection, the same top-level-anchored redirect-
+ * file derivation), re-implemented locally since this is a different
+ * package with no access to the server's `lib/git.ts`.
+ *
+ * **`gitRedirectFile` is anchored on the real worktree TOP LEVEL
+ * (`git rev-parse --show-toplevel`), never on `cwd` directly.** A CodeRabbit
+ * MAJOR finding on #2364 (confirmed applicable to the already-merged
+ * gateway code too, fixed in the same PR) found the earlier
+ * `cwd`-anchored derivation wrong in general: nothing guarantees `cwd` IS
+ * the worktree's own top level for every caller of this module (today's
+ * one caller, `main.ts`, always passes `session.locationPath`, which for a
+ * worktree session happens to equal the top level by construction -- but
+ * this function must not rely on that). The real `gitdir:` redirect file
+ * always lives at `<worktree-root>/.git`, so deriving it from any `cwd`
+ * below the root named a path that does not exist, leaving the real
+ * redirect file unprotected.
  */
 async function resolveGitDirs(cwd: string, gitRevParse: GitRevParseImpl): Promise<ResolvedGitDirs> {
   let commonDirRaw: string;
   let gitDirRaw: string;
+  let toplevelRaw: string;
   try {
-    [commonDirRaw, gitDirRaw] = await Promise.all([
+    [commonDirRaw, gitDirRaw, toplevelRaw] = await Promise.all([
       gitRevParse(['rev-parse', '--git-common-dir'], cwd),
       gitRevParse(['rev-parse', '--git-dir'], cwd),
+      gitRevParse(['rev-parse', '--show-toplevel'], cwd),
     ]);
   } catch (error) {
     if (error instanceof NotAGitRepositoryError) {
@@ -89,11 +118,12 @@ async function resolveGitDirs(cwd: string, gitRevParse: GitRevParseImpl): Promis
   }
   const gitCommonDir = path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(cwd, commonDirRaw);
   const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(cwd, gitDirRaw);
-  // Only a LINKED worktree has `<cwd>/.git` as a `gitdir:` redirect FILE
-  // rather than the real git directory -- see the shared hardening core's
-  // doc comment for why a plain clone must never deny this path.
-  const cwdDotGit = path.join(cwd, '.git');
-  const gitRedirectFile = gitDir !== cwdDotGit ? cwdDotGit : null;
+  const toplevel = path.isAbsolute(toplevelRaw) ? toplevelRaw : path.resolve(cwd, toplevelRaw);
+  // Only a LINKED worktree has `<toplevel>/.git` as a `gitdir:` redirect
+  // FILE rather than the real git directory -- see the shared hardening
+  // core's doc comment for why a plain clone must never deny this path.
+  const toplevelDotGit = path.join(toplevel, '.git');
+  const gitRedirectFile = gitDir !== toplevelDotGit ? toplevelDotGit : null;
   return { gitCommonDir, gitDir, gitRedirectFile };
 }
 
@@ -121,8 +151,47 @@ export interface BuildSandboxOptionsDeps {
  * defaults to PERMITTING a model-requested `dangerouslyDisableSandbox`
  * escape when omitted, so the explicit `false` here is load-bearing.
  *
- * Never sets `network.allowAllUnixSockets` (Overlay 1) -- the field simply
- * never appears as a write target anywhere in this function.
+ * **Also always sets `network.allowAllUnixSockets: false`,
+ * `network.allowLocalBinding: false`, and `filesystem.disabled: false`
+ * explicitly (Orchestrator directive, #2364).** "Not writing a key" and
+ * "explicitly writing `false`" are NOT the same thing under this engine's
+ * `settingSources: ['user', 'local']`: the SDK's own native settings
+ * loading can set any of these three from a `user`-scope (or, for
+ * `allowLocalBinding`, `local`-scope too -- the vendored `sdk.d.ts` states
+ * no scope restriction for it) `settings.json`'s `sandbox.*` block, same
+ * mechanism D1 measured for other fields, and leaving the key absent from
+ * THIS object gives that settings-sourced value nothing to be overridden
+ * by. `filesystem.disabled` is the most severe of the three if left
+ * unset -- the vendored `sdk.d.ts` documents it as reachable from `user`
+ * settings specifically, and as `true` it "skip[s] filesystem isolation
+ * entirely" (network/seccomp stay on, but every `denyRead`/`denyWrite` this
+ * function computes would be silently dropped). Measured (zero-cost stub
+ * harness, `probe-sdk-sandbox-settings-interaction.ts --d2`): a user
+ * settings override of each of the three reaches the live sandbox when
+ * `Options.sandbox` leaves the key unset (the leak), and is contained when
+ * this function's explicit `false` is present (the fix) -- see
+ * `docs/design/embedded-agent-os-sandbox.md`'s "Layer 2 PR D2" section for
+ * both readings.
+ *
+ * **The remaining boolean fields `SandboxSettingsSchema` declares --
+ * `autoAllowBashIfSandboxed`, `network.allowManagedDomainsOnly`, and
+ * `filesystem.allowManagedReadPathsOnly` -- are deliberately left unset,
+ * each for a reason read from the vendored `sdk.d.ts`'s own prose, not
+ * assumed:**
+ * - `autoAllowBashIfSandboxed` governs whether a sandboxed Bash command
+ *   still shows a PERMISSION PROMPT -- this engine's `permissionMode:
+ *   'bypassPermissions'` (`buildOptions()`, sdk-engine.ts) already
+ *   suppresses every tool's permission prompt unconditionally, so this
+ *   field has no OS-level filesystem/network effect to widen regardless of
+ *   its value.
+ * - `network.allowManagedDomainsOnly` and `filesystem.allowManagedReadPathsOnly`
+ *   both narrow (restrict to a managed-settings-declared list), never
+ *   widen, AND both are documented as taking effect only "when true (and
+ *   set in managed settings)" -- a scope this engine's fixed
+ *   `settingSources: ['user', 'local']` never includes (confirmed by
+ *   reading `buildOptions()`'s literal array, not merely assumed), so
+ *   neither field is reachable by anything this engine's own settings
+ *   loading would ever read.
  */
 export async function buildSandboxOptions(
   config: EmbeddedAgentSandboxConfig | null,
@@ -148,10 +217,18 @@ export async function buildSandboxOptions(
       allowRead: hardened.filesystem.allowRead,
       allowWrite: hardened.filesystem.allowWrite,
       denyWrite: hardened.filesystem.denyWrite,
+      // Closes a settings-sourced widen (see this function's own doc
+      // comment): `true` here "skip[s] filesystem isolation entirely".
+      disabled: false,
     },
     network: {
       allowedDomains: hardened.network.allowedDomains,
       deniedDomains: hardened.network.deniedDomains,
+      // Both close a settings-sourced widen (see this function's own doc
+      // comment) -- neither is narrowed by our own config, so both are
+      // explicit regardless of `config`'s own fields.
+      allowAllUnixSockets: false,
+      allowLocalBinding: false,
     },
   };
 }

@@ -70,7 +70,7 @@ describe('buildSandboxOptions', () => {
     expect(gitCalled).toBe(false);
   });
 
-  it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands regardless of input, and never sets allowAllUnixSockets', async () => {
+  it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands/allowAllUnixSockets/allowLocalBinding/filesystem.disabled regardless of input (Orchestrator directive, #2364 -- closes a settings-sourced widen)', async () => {
     const dir = await mkTmp('sandbox-options-plain-');
     const env = await isolatedGitEnv();
     const init = Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
@@ -81,7 +81,13 @@ describe('buildSandboxOptions', () => {
     expect(result!.enabled).toBe(true);
     expect(result!.failIfUnavailable).toBe(true);
     expect(result!.allowUnsandboxedCommands).toBe(false);
-    expect(result!.network && 'allowAllUnixSockets' in result!.network).toBe(false);
+    // "Not writing a key" and "explicitly writing false" are NOT the same
+    // thing under settingSources: ['user', 'local'] -- these three must be
+    // EXPLICITLY false, not merely absent, so a user-scope settings.json
+    // override of any of them has nothing to win against.
+    expect(result!.network?.allowAllUnixSockets).toBe(false);
+    expect(result!.network?.allowLocalBinding).toBe(false);
+    expect(result!.filesystem?.disabled).toBe(false);
   });
 
   it('a plain clone gets home overlays but no git-redirect-file overlay', async () => {
@@ -130,6 +136,63 @@ describe('buildSandboxOptions', () => {
     // The shared hooks/config live under the MAIN repo's .git, not the worktree's own.
     expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
     expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+  });
+
+  it('a SUBDIRECTORY of a linked worktree gets the gitdir-redirect-file overlay denied, anchored on the real worktree ROOT -- not the subdirectory (CodeRabbit MAJOR, PR #2364)', async () => {
+    // The redirect file must be anchored on the real worktree top level
+    // (`git rev-parse --show-toplevel`), never on `cwd` directly -- this
+    // is the regression the MAJOR finding's fix closes. Production always
+    // passes `session.locationPath` (the worktree root) as `cwd` today,
+    // so this case exercises a `cwd` this module must not assume equals
+    // the top level.
+    const mainDir = await mkTmp('sandbox-options-main-sub-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
+    const commit = Bun.spawnSync(['git', 'commit', '--allow-empty', '-m', 'init'], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    expect(commit.exitCode).toBe(0);
+    const worktreeDir = await mkTmp('sandbox-options-worktree-sub-');
+    await rm(worktreeDir, { recursive: true, force: true });
+    dirs.pop();
+    const add = Bun.spawnSync(['git', 'worktree', 'add', '-b', 'wt-branch-sub', worktreeDir], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    dirs.push(worktreeDir);
+    expect(add.exitCode).toBe(0);
+    const subDir = path.join(worktreeDir, 'subdir');
+    await Bun.$`mkdir -p ${subDir}`.quiet();
+
+    const result = await buildSandboxOptions(emptyConfig(), subDir, { homeDirImpl: () => HOME });
+    // The REAL redirect file, at the worktree ROOT.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(worktreeDir, '.git'));
+    // The WRONG, subdirectory-anchored path the pre-fix bug would have
+    // denied instead -- must NOT appear.
+    expect(result!.filesystem?.denyWrite).not.toContain(path.join(subDir, '.git'));
+    // The shared hooks/config still resolve to the MAIN repo's .git.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
+    expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+  });
+
+  it('a SUBDIRECTORY of a PLAIN clone (no linked worktree) still resolves no redirect-file overlay, anchored on the real root -- not accidentally null via the wrong subdirectory-relative path', async () => {
+    const dir = await mkTmp('sandbox-options-plain-sub-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+    const subDir = path.join(dir, 'subdir');
+    await Bun.$`mkdir -p ${subDir}`.quiet();
+
+    const result = await buildSandboxOptions(emptyConfig(), subDir, { homeDirImpl: () => HOME });
+    expect(result!.filesystem?.denyWrite).not.toContain(path.join(dir, '.git'));
+    expect(result!.filesystem?.denyWrite).not.toContain(path.join(subDir, '.git'));
+    // The real git-common-dir overlay paths still resolve to the real root.
+    expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'hooks'));
+    expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'config'));
   });
 
   it('"not a git repository" results in no git overlay at all, but home overlays still apply, and the function does not throw', async () => {

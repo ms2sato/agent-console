@@ -197,44 +197,69 @@ async function resolveSandboxHomeDir(
 }
 
 /**
- * Resolves `cwd`'s git COMMON directory and its own git directory, run AS
- * THE TARGET USER (the same elevation condition {@link resolveSandboxHomeDir}
- * uses), for Overlay 2's anchors (`buildAsrtSandboxConfig`'s `gitCommonDir`
- * / `gitDir` parameters). Uses `git rev-parse --git-common-dir` /
- * `--git-dir` (the same elevated `git()` helper in `lib/git.ts` this
- * module's own callers already go through) rather than hand-parsing the
- * `.git` file's `gitdir:` line -- git's own resolution already handles
- * both the plain-clone and linked-worktree cases correctly.
+ * Resolves `cwd`'s git COMMON directory, its own git directory, and the
+ * linked-worktree `gitdir:` redirect file, run AS THE TARGET USER (the same
+ * elevation condition {@link resolveSandboxHomeDir} uses), for Overlay 2's
+ * anchors (`buildAsrtSandboxConfig`'s `gitCommonDir` / `gitDir` /
+ * `gitRedirectFile` parameters). Uses `git rev-parse --git-common-dir` /
+ * `--git-dir` / `--show-toplevel` (the same elevated `git()` helper in
+ * `lib/git.ts` this module's own callers already go through) rather than
+ * hand-parsing the `.git` file's `gitdir:` line -- git's own resolution
+ * already handles both the plain-clone and linked-worktree cases correctly.
  * `path.resolve(cwd, ...)` is a defensive normalization in case a future
  * git version ever returns a relative path (this repository's git version
- * returns an absolute path for both, measured).
+ * returns an absolute path for all three, measured).
  *
- * Falls back to the synthetic `<cwd>/.git` for BOTH when `cwd` is confirmed
- * to not be inside any git working tree at all (e.g. a quick session with
- * no repository): denying a path that does not exist is harmless (see the
- * design doc's Overlay 2 section), so this preserves a graceful "nothing to
- * protect" outcome rather than throwing out of `spawnCallerCommand`
- * entirely for a caller whose `cwd` is not a git repository.
+ * **`gitRedirectFile` is anchored on the real worktree TOP LEVEL
+ * (`--show-toplevel`), never on `cwd` directly.** `run_process` lets the
+ * caller choose ANY `cwd` for the spawned command, including a subdirectory
+ * of a linked worktree -- the actual `gitdir:` redirect file always lives
+ * at `<worktree-root>/.git`, not `<cwd>/.git`, so deriving it from `cwd`
+ * (the module's earlier, CodeRabbit-flagged bug) named a path that does not
+ * exist for any `cwd` below the root, leaving the real redirect file
+ * completely unprotected. Resolving the top level separately and computing
+ * `gitRedirectFile` from it fixes this for every `cwd`, including the
+ * worktree root itself (where `cwd === toplevel` and the computation is a
+ * no-op change from before).
+ *
+ * Falls back to the synthetic `<cwd>/.git` for `gitCommonDir`/`gitDir` and
+ * `null` for `gitRedirectFile` when `cwd` is confirmed to not be inside any
+ * git working tree at all (e.g. a quick session with no repository):
+ * denying a path that does not exist is harmless (see the design doc's
+ * Overlay 2 section), so this preserves a graceful "nothing to protect"
+ * outcome rather than throwing out of `spawnCallerCommand` entirely for a
+ * caller whose `cwd` is not a git repository. Any OTHER git failure --
+ * including one on the `--show-toplevel` call specifically -- still throws,
+ * fail-closed, unchanged from before.
  */
 async function resolveSandboxGitDirs(
   cwd: string,
   username: string | null | undefined,
   gitImpl: typeof git,
-): Promise<{ gitCommonDir: string; gitDir: string }> {
+): Promise<{ gitCommonDir: string; gitDir: string; gitRedirectFile: string | null }> {
   const requestUser = shouldElevateForUser(username) ? username! : null;
   try {
-    const [commonDirRaw, gitDirRaw] = await Promise.all([
+    const [commonDirRaw, gitDirRaw, toplevelRaw] = await Promise.all([
       gitImpl(['rev-parse', '--git-common-dir'], cwd, undefined, requestUser),
       gitImpl(['rev-parse', '--git-dir'], cwd, undefined, requestUser),
+      gitImpl(['rev-parse', '--show-toplevel'], cwd, undefined, requestUser),
     ]);
-    return {
-      gitCommonDir: path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(cwd, commonDirRaw),
-      gitDir: path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(cwd, gitDirRaw),
-    };
+    const gitCommonDir = path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(cwd, commonDirRaw);
+    const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(cwd, gitDirRaw);
+    const toplevel = path.isAbsolute(toplevelRaw) ? toplevelRaw : path.resolve(cwd, toplevelRaw);
+    // Only in the LINKED-worktree case is `<toplevel>/.git` itself a file (a
+    // `gitdir:` redirect) rather than the real git directory -- for a PLAIN
+    // clone, `gitDir` already equals `<toplevel>/.git`, which IS the real
+    // directory containing `objects`/`refs`/`index`/etc, and denying it
+    // there would (ASRT denies a directory path recursively) block every
+    // legitimate write under it, including ordinary `git commit`/`git add`.
+    const toplevelDotGit = path.join(toplevel, '.git');
+    const gitRedirectFile = gitDir !== toplevelDotGit ? toplevelDotGit : null;
+    return { gitCommonDir, gitDir, gitRedirectFile };
   } catch (error) {
     if (error instanceof GitError && /fatal: not a git repository/.test(error.stderr)) {
       const synthetic = path.join(cwd, '.git');
-      return { gitCommonDir: synthetic, gitDir: synthetic };
+      return { gitCommonDir: synthetic, gitDir: synthetic, gitRedirectFile: null };
     }
     throw error;
   }
@@ -246,7 +271,7 @@ export interface SpawnCallerCommandDeps {
   resolveAsrtCliPathImpl?: typeof resolveAsrtCliPath;
   /** DI seam for `lookupOsUser` (Overlay 3's home-directory resolution on the elevated branch, {@link resolveSandboxHomeDir}). */
   lookupOsUserImpl?: LookupOsUserFn;
-  /** DI seam for `git` (Overlay 2's git-common-dir/git-dir resolution, {@link resolveSandboxGitDirs}). */
+  /** DI seam for `git` (Overlay 2's git-common-dir/git-dir/show-toplevel resolution, {@link resolveSandboxGitDirs}). */
   gitImpl?: typeof git;
 }
 
@@ -320,10 +345,10 @@ export async function spawnCallerCommand(
       resolveSandboxGitDirs(cwd, opts.username, gitImpl),
     ]);
     const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
-      cwd,
       homeDir,
       gitCommonDir: gitDirs.gitCommonDir,
       gitDir: gitDirs.gitDir,
+      gitRedirectFile: gitDirs.gitRedirectFile,
     });
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
     // Resolved BEFORE the config file is written: a throw here leaves no

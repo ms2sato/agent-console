@@ -795,10 +795,11 @@ async function main(): Promise<void> {
       network: { ...sandboxConfig.network, allowAllUnixSockets: true },
     } as unknown as EmbeddedAgentSandboxConfig;
     const mappedWithSmuggledInput = buildAsrtSandboxConfig(smuggledConfig, {
-      cwd: cwdDir,
       homeDir: os.homedir(),
       gitCommonDir: path.join(cwdDir, '.git'),
       gitDir: path.join(cwdDir, '.git'),
+      // Plain-clone-shaped fixture (gitDir === gitCommonDir): no redirect file.
+      gitRedirectFile: null,
     });
     const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
     expect(

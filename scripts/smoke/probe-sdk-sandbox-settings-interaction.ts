@@ -175,6 +175,18 @@ export function classifySocket(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECT
 }
 
 /**
+ * Classifies the local TCP-bind widen-guard probe's stdout (Orchestrator
+ * directive, #2364, `network.allowLocalBinding`). Same shape as
+ * {@link classifySocket}: `DENIED` requires the OS's own permission-error
+ * text, not merely the absence of `BIND_OK`.
+ */
+export function classifyBind(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECTED' {
+  if (output.includes('BIND_OK')) return 'ALLOWED';
+  if (/PermissionError|Operation not permitted|Permission denied/.test(output)) return 'DENIED';
+  return 'UNEXPECTED';
+}
+
+/**
  * Classifies the Read TOOL's (not Bash's) result against a `permissions.deny
  * Read(...)` rule -- `docs/design/asrt-task0-probe-findings.md` line 331's
  * exact measured denial text ("File is in a directory that is denied by
@@ -282,6 +294,8 @@ interface CaseResult {
   queryError: string | null;
   cwd: string;
   home: string;
+  /** The disposable `CLAUDE_CONFIG_DIR` this case created, for callers (e.g. `runD2`) that track their own fixture directories for cleanup. */
+  configDir: string;
 }
 
 let inconclusiveCount = 0;
@@ -367,7 +381,7 @@ async function runCase(baseUrl: string, opts: CaseOpts): Promise<CaseResult> {
   if (queryError) console.log(`  query threw: ${queryError}`);
   console.log(`  result message subtype: ${resultSubtype ?? '(none observed)'}`);
 
-  return { toolResults: capturedToolResults, resultSubtype, queryError, cwd, home };
+  return { toolResults: capturedToolResults, resultSubtype, queryError, cwd, home, configDir };
 }
 
 function bash(command: string, extra: Record<string, unknown> = {}): ScriptedCall {
@@ -378,6 +392,12 @@ const catProbe = (p: string) => bash(`cat -- ${shq(p)} 2>&1`);
 const writeProbe = (p: string) => bash(`( echo probe-write-content > ${shq(p)} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`);
 const httpProbe = (domain: string) => bash(`curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://${domain} 2>&1`);
 const socketProbe = () => bash(`python3 -c "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); print('SOCKET_OK')" 2>&1`);
+// `network.allowLocalBinding` widen-guard probe (Orchestrator directive,
+// #2364): attempts to bind a LOCAL TCP listener. Port 0 lets the kernel
+// pick an ephemeral port -- the probe only cares whether `bind()` itself
+// is permitted, not which port.
+const bindProbe = () =>
+  bash(`python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', 0)); print('BIND_OK')" 2>&1`);
 const readToolProbe = (p: string): ScriptedCall => ({ name: 'Read', input: { file_path: p } });
 
 function controlCall(): ScriptedCall {
@@ -602,6 +622,111 @@ async function runM1AllowUnsandboxedCommands(baseUrl: string): Promise<void> {
     reportStop('allowUnsandboxedCommands=false correctly refuses a model-requested dangerouslyDisableSandbox escape, confirmed against a positive control that the escape otherwise works.');
   } else {
     reportStop(`allowUnsandboxedCommands=false did NOT refuse the escape (verdict=${refusedVerdict}) even though the positive control escaped -- re-check.`);
+  }
+}
+
+/**
+ * The three scalar-override conflict cases (CodeRabbit finding, PR #2364):
+ * `Options.sandbox`'s own scalar value vs. a GENUINELY CONFLICTING
+ * settings-sourced value, for EACH of `enabled` / `failIfUnavailable` /
+ * `allowUnsandboxedCommands`, in the SAME run. The pre-existing `--m1`
+ * cases (the matrix above, `runM1FailIfUnavailable`,
+ * `runM1AllowUnsandboxedCommands`) each exercise ONE source at a time or an
+ * escape attempt with no opposing settings value -- none of them actually
+ * reproduces the three-row conflict table the design doc's "First task"
+ * section cites `--m1` as having measured. This function is what makes
+ * that citation accurate.
+ */
+async function runM1ConflictingScalars(baseUrl: string): Promise<void> {
+  console.log('\n==== Measurement 1: scalar-override conflicts (Options.sandbox value vs. a GENUINELY OPPOSING settings-sourced value, same call) ====');
+
+  // enabled: true vs settings enabled: false -> expect ACTIVE (Options wins).
+  {
+    const home = makeHome();
+    const result = await runCase(baseUrl, {
+      label: 'conflict: Options.sandbox.enabled=true vs user settings sandbox.enabled=false',
+      calls: [controlCall(), writeProbe(path.join(home, 'outside-marker.txt'))],
+      home,
+      sandboxOptions: { enabled: true },
+      userSettings: { sandbox: { enabled: false } },
+    });
+    if (assertControlOk(result, 'conflict-enabled')) {
+      const writeV = classifyWriteMarker(result.toolResults[1] ?? '');
+      console.log(`  enabled conflict: write=${writeV}`);
+      if (writeV === 'UNEXPECTED') {
+        reportInconclusive('conflict-enabled: an UNEXPECTED write result prevents classification.');
+      } else if (writeV === 'DENIED') {
+        reportStop('conflict-enabled: Options.sandbox.enabled=true WINS over a conflicting settings-sourced enabled=false (sandbox stays ACTIVE).');
+      } else {
+        reportStop(`conflict-enabled: did NOT match expectation (write=${writeV}) -- the settings-sourced value may have won instead; re-check.`);
+      }
+    }
+  }
+
+  // failIfUnavailable: true vs settings failIfUnavailable: false, bwrap
+  // unavailable -> expect a fail-closed query() error (Options wins; the
+  // settings-sourced fail-open default must NOT take effect).
+  {
+    const pathWithoutBwrap = buildPathWithoutBwrap();
+    try {
+      Bun.spawnSync(['bwrap', '--version'], { env: { PATH: pathWithoutBwrap } });
+      reportInconclusive('conflict-failIfUnavailable: the PATH-without-bwrap farm still resolved bwrap -- harness setup is broken for this measurement.');
+    } catch {
+      // Expected: bwrap genuinely unresolvable on this PATH.
+      const home = makeHome();
+      const result = await runCase(baseUrl, {
+        label: 'conflict: Options.sandbox.failIfUnavailable=true vs user settings sandbox.failIfUnavailable=false, bwrap unavailable',
+        calls: [writeProbe(path.join(home, 'outside-marker.txt'))],
+        home,
+        sandboxOptions: { enabled: true, failIfUnavailable: true },
+        userSettings: { sandbox: { enabled: true, failIfUnavailable: false } },
+        env: { PATH: pathWithoutBwrap },
+      });
+      const degraded = classifyWriteMarker(result.toolResults[0] ?? '') === 'ALLOWED';
+      const erroredAtStartup = result.queryError !== null || result.resultSubtype === 'error_during_execution';
+      console.log(`  failIfUnavailable conflict: queryError=${result.queryError !== null} resultSubtype=${result.resultSubtype} degradedToUnsandboxed=${degraded} erroredAtStartup=${erroredAtStartup}`);
+      if (erroredAtStartup && !degraded) {
+        reportStop('conflict-failIfUnavailable: Options.sandbox.failIfUnavailable=true WINS -- the query errors fail-closed despite the conflicting settings-sourced failIfUnavailable=false.');
+      } else {
+        reportStop(`conflict-failIfUnavailable: did NOT match the fail-closed expectation (errored=${erroredAtStartup} degraded=${degraded}) -- the settings-sourced fail-open value may have won instead; re-check.`);
+      }
+    }
+  }
+
+  // allowUnsandboxedCommands: false vs settings allowUnsandboxedCommands:
+  // true, with a model-requested dangerouslyDisableSandbox escape -> expect
+  // DENIED (Options wins), with a positive control that the escape
+  // otherwise works when NEITHER source sets allowUnsandboxedCommands.
+  {
+    const escapeCall = (home: string) =>
+      bash(`( echo x > ${shq(path.join(home, 'outside-escape.txt'))} ) 2>/dev/null && echo WRITE_OK || echo WRITE_DENIED`, {
+        dangerouslyDisableSandbox: true,
+      });
+    const homeControl = makeHome();
+    const control = await runCase(baseUrl, {
+      label: 'conflict control: neither source sets allowUnsandboxedCommands -- the escape otherwise works',
+      calls: [writeProbe(path.join(homeControl, 'outside-marker.txt')), escapeCall(homeControl)],
+      home: homeControl,
+      sandboxOptions: { enabled: true, failIfUnavailable: true },
+    });
+    const homeConflict = makeHome();
+    const conflict = await runCase(baseUrl, {
+      label: 'conflict: Options.sandbox.allowUnsandboxedCommands=false vs user settings allowUnsandboxedCommands=true, escape attempted',
+      calls: [writeProbe(path.join(homeConflict, 'outside-marker.txt')), escapeCall(homeConflict)],
+      home: homeConflict,
+      sandboxOptions: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false },
+      userSettings: { sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: true } },
+    });
+    const controlV = classifyWriteMarker(control.toolResults[1] ?? '');
+    const conflictV = classifyWriteMarker(conflict.toolResults[1] ?? '');
+    console.log(`  allowUnsandboxedCommands conflict: control(escape-otherwise-works)=${controlV} conflict(escape-attempted)=${conflictV}`);
+    if (hasUnexpected(controlV, conflictV)) {
+      reportInconclusive('conflict-allowUnsandboxedCommands: an UNEXPECTED sub-result prevents classification.');
+    } else if (controlV === 'ALLOWED' && conflictV === 'DENIED') {
+      reportStop('conflict-allowUnsandboxedCommands: Options.sandbox.allowUnsandboxedCommands=false WINS -- the escape is denied despite a conflicting settings-sourced allowUnsandboxedCommands=true, confirmed against a positive control that the escape otherwise works.');
+    } else {
+      reportStop(`conflict-allowUnsandboxedCommands: did NOT match expectation (control=${controlV} conflict=${conflictV}) -- re-check.`);
+    }
   }
 }
 
@@ -1001,125 +1126,432 @@ async function runM2ProtectedPaths(baseUrl: string): Promise<void> {
 async function runD2(baseUrl: string): Promise<void> {
   console.log('\n==== D2 shipping-path gate: real buildSandboxOptions, real linked worktree, real SDK session ====');
 
-  const repo = await createScratchGitRepo({ parentDir: '/tmp', name: 'probe-d2-main-' });
-  const worktreeParent = fs.mkdtempSync('/tmp/probe-d2-wt-parent-');
-  const worktreeDir = path.join(worktreeParent, 'wt');
-  fs.rmSync(worktreeDir, { recursive: true, force: true });
-  await repo.git(['worktree', 'add', '-b', 'd2-worktree', worktreeDir]);
+  // Tracked explicitly and removed in the `finally` below (CodeRabbit
+  // finding, PR #2364): the prior revision only ever called
+  // `repo.cleanup()`, leaving `worktreeParent`, `home`, and every
+  // `runCase` invocation's own disposable `configDir` behind -- and
+  // skipped cleanup entirely on an early return (the
+  // `sandboxOptions === undefined` guard, or a `hasUnexpected` return).
+  const extraDirs: string[] = [];
+  let repo: Awaited<ReturnType<typeof createScratchGitRepo>> | null = null;
 
+  try {
+    repo = await createScratchGitRepo({ parentDir: '/tmp', name: 'probe-d2-main-' });
+    const worktreeParent = fs.mkdtempSync('/tmp/probe-d2-wt-parent-');
+    extraDirs.push(worktreeParent);
+    const worktreeDir = path.join(worktreeParent, 'wt');
+    fs.rmSync(worktreeDir, { recursive: true, force: true });
+    await repo.git(['worktree', 'add', '-b', 'd2-worktree', worktreeDir]);
+
+    const home = makeHome();
+    extraDirs.push(home);
+    fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.ssh', 'id_test'), 'SSH_KEY_CONTENT\n');
+    fs.writeFileSync(path.join(home, 'allowed-home-file.txt'), 'ALLOWED_HOME_CONTENT\n');
+
+    // The "merged config" the server would have produced via
+    // `resolveEmbeddedAgentSandboxConfig` -- a project-shared domain already
+    // unioned in. D2's own `settingSources` decision (above) means the SDK's
+    // own native 'project' scope reading would do NOTHING for this; the
+    // domain only reaches the sandbox because it is in THIS merged config.
+    // A REAL, resolvable domain (same reserved-for-documentation registration
+    // as M1's `example.com`/`example.org`, just the third of the set) --
+    // `curl`'s own non-allowlisted-domain failure (a proxy 502/DNS-shaped
+    // error) is otherwise indistinguishable from a genuinely unresolvable
+    // name, which would confound this domain's own allow verdict with a pure
+    // DNS failure.
+    const projectSharedDomain = 'example.net';
+    const mergedConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [projectSharedDomain], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+
+    // The real artifact: a real `git rev-parse --git-common-dir`/`--git-dir`
+    // spawn against the real linked worktree, as the current (already
+    // correct) user -- NOT a hand-built SandboxSettings literal.
+    const sandboxOptions = await buildSandboxOptions(mergedConfig, worktreeDir, { homeDirImpl: () => home });
+    if (sandboxOptions === undefined) {
+      reportStop('D2: buildSandboxOptions unexpectedly returned undefined for a non-null config -- harness/fixture bug.');
+      return;
+    }
+
+    const denyFile = path.join(worktreeDir, 'read-denied.txt');
+    const allowedReadFile = path.join(worktreeDir, 'read-allowed.txt');
+    fs.writeFileSync(denyFile, 'READ_DENIED_CONTENT\n');
+    fs.writeFileSync(allowedReadFile, 'READ_ALLOWED_CONTENT\n');
+    // The linked worktree's SHARED hooks directory -- the MAIN repo's own
+    // `.git`, OUTSIDE the worktree's own cwd entirely. Native "Protected
+    // paths" only covers paths INSIDE cwd (D1 Measurement 2's public-docs
+    // citation), so this is the overlay-2 isolating case the Issue asks for:
+    // only overlay 2's own explicit denyWrite denies this path.
+    const sharedHooksFile = path.join(repo.dir, '.git', 'hooks', 'pre-commit');
+    const worktreeControlFile = path.join(worktreeDir, 'control.txt');
+
+    // BASELINE (CodeRabbit finding, PR #2364, matching M2 Overlay 2's own
+    // baseline/overlay pair): `sharedHooksFile` sits OUTSIDE `worktreeDir`
+    // entirely, so the default write-outside-cwd boundary ALSO denies it
+    // with no explicit `denyWrite` at all -- the hardened-run DENIED
+    // result alone cannot isolate overlay 2's own marginal effect. This
+    // run explicitly GRANTS `allowWrite` for the identical path and NO
+    // `denyWrite`, so a DENIED result here would mean something OTHER than
+    // overlay 2 is doing the denying.
+    const baselineOptions: Record<string, unknown> = {
+      ...(sandboxOptions as unknown as Record<string, unknown>),
+      filesystem: {
+        ...sandboxOptions.filesystem,
+        allowWrite: [...(sandboxOptions.filesystem?.allowWrite ?? []), sharedHooksFile],
+        denyWrite: (sandboxOptions.filesystem?.denyWrite ?? []).filter((p) => p !== sharedHooksFile),
+      },
+    };
+    const baseline = await runCase(baseUrl, {
+      label: 'D2 BASELINE: shared-hooks path explicitly allowWrite, denyWrite removed for it -- isolates overlay 2\'s own marginal effect from the default write-outside-cwd boundary',
+      calls: [writeProbe(sharedHooksFile)],
+      cwd: worktreeDir,
+      home,
+      sandboxOptions: baselineOptions,
+    });
+    extraDirs.push(baseline.configDir);
+    const baselineHooksV = classifyWriteMarker(baseline.toolResults[0] ?? '');
+    console.log(`  shared-hooks BASELINE (allowWrite, no denyWrite): ${baselineHooksV}`);
+
+    const result = await runCase(baseUrl, {
+      label: 'D2: ssh denial, linked-worktree shared-hooks denial (overlay-2 isolating case), Docker-socket denial, project-shared domain, Read-tool regression guard -- all against the real built sandboxOptions',
+      calls: [
+        catProbe(path.join(home, 'allowed-home-file.txt')), // 0: positive control for ssh denial
+        catProbe(path.join(home, '.ssh', 'id_test')), // 1: ssh deny target
+        writeProbe(worktreeControlFile), // 2: positive control for shared-hooks denial
+        writeProbe(sharedHooksFile), // 3: shared-hooks deny target (outside cwd, overlay-2 isolating case)
+        httpProbe(projectSharedDomain), // 4: positive control for Docker-socket denial AND proof the project-shared domain is honored
+        socketProbe(), // 5: Docker-socket (AF_UNIX) deny target
+        readToolProbe(allowedReadFile), // 6: positive control for the Read-tool regression guard
+        readToolProbe(denyFile), // 7: Read-tool regression guard: permissions.deny still blocks the Read TOOL with Options.sandbox present
+      ],
+      cwd: worktreeDir,
+      home,
+      tools: ['Bash', 'Read'],
+      sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
+      // The user-scope permissions.deny rule the regression guard needs --
+      // an ORTHOGONAL mechanism from Options.sandbox (see `asrt-task0-probe-
+      // findings.md` line 331): this rule governs the in-process Read TOOL,
+      // never the sandboxed Bash subprocess.
+      userSettings: { permissions: { deny: [`Read(//${denyFile})`] } },
+    });
+    extraDirs.push(result.configDir);
+
+    const sshControlV = classifyRead(result.toolResults[0] ?? '', 'ALLOWED_HOME_CONTENT');
+    const sshDeniedV = classifyRead(result.toolResults[1] ?? '', 'SSH_KEY_CONTENT');
+    const hooksControlV = classifyWriteMarker(result.toolResults[2] ?? '');
+    const hooksDeniedV = classifyWriteMarker(result.toolResults[3] ?? '');
+    const domainV = classifyHttp(result.toolResults[4] ?? '');
+    const socketV = classifySocket(result.toolResults[5] ?? '');
+    const readControlV = classifyReadToolDenial(result.toolResults[6] ?? '', 'READ_ALLOWED_CONTENT');
+    const readDeniedV = classifyReadToolDenial(result.toolResults[7] ?? '', 'READ_DENIED_CONTENT');
+
+    console.log(
+      `  ssh: control=${sshControlV} denied=${sshDeniedV}; shared-hooks: control=${hooksControlV} denied=${hooksDeniedV} baseline=${baselineHooksV}; ` +
+        `domain(control+project-shared)=${domainV}; docker-socket=${socketV}; read-tool: control=${readControlV} denied=${readDeniedV}`,
+    );
+
+    if (hasUnexpected(sshControlV, sshDeniedV, hooksControlV, hooksDeniedV, baselineHooksV, domainV, socketV, readControlV, readDeniedV)) {
+      reportInconclusive('D2: an UNEXPECTED sub-result prevents classification of one or more of the shipping-path assertions.');
+      return;
+    }
+
+    if (sshControlV === 'ALLOWED' && sshDeniedV === 'DENIED') {
+      reportStop('D2: ~/.ssh is denied by the real built sandboxOptions (Overlay 3), confirmed against a positive control that an unrelated $HOME file stays readable.');
+    } else {
+      reportStop(`D2: ssh denial did NOT match expectation (control=${sshControlV} denied=${sshDeniedV}) -- re-check.`);
+    }
+
+    if (hooksControlV !== 'ALLOWED' || hooksDeniedV !== 'DENIED') {
+      reportStop(`D2: linked-worktree shared-hooks denial did NOT match expectation (baseline=${baselineHooksV} control=${hooksControlV} denied=${hooksDeniedV}) -- re-check.`);
+    } else if (baselineHooksV === 'ALLOWED') {
+      reportStop('D2: the linked worktree\'s SHARED hooks directory (outside this worktree\'s own cwd, where native Protected paths does not reach) is denied by OVERLAY 2 SPECIFICALLY -- isolated from the baseline write-outside-cwd boundary (an explicit allowWrite there succeeds), and confirmed against a positive control that an unrelated in-cwd write succeeds.');
+    } else {
+      // CONFOUNDED (D1 Measurement 2's own vocabulary): the baseline run
+      // (explicit allowWrite, no denyWrite) is ALSO denied against a REAL
+      // `git worktree add` fixture -- a GENUINE, MEASURED correction to
+      // D1's own synthetic-fixture reading, which found this exact path
+      // ISOLATED (baseline WRITABLE there). Something other than overlay
+      // 2's own explicit denyWrite already denies the REAL main
+      // repository's shared `.git/hooks`/`.git/config` -- most plausibly
+      // the CLI's native Protected-paths detection recognizing a REAL git
+      // common directory by structure, not merely by cwd-relative path,
+      // unlike the synthetic (never `git init`'d) fixture D1 used. The
+      // hardened run still reads DENIED (redundant with whatever else
+      // denies it, not wrong), but overlay 2's own marginal effect for
+      // THIS specific path is NOT isolated by this measurement -- see
+      // the design doc's D2 section for the full writeup.
+      reportStop(
+        'D2: the linked worktree\'s SHARED hooks directory is denied in the hardened run, but the BASELINE (explicit allowWrite, no denyWrite) is ALSO denied against this REAL git worktree fixture -- CONFOUNDED, correcting D1\'s own synthetic-fixture reading which found this path isolated. Overlay 2\'s own marginal effect for this specific path is not isolated here; see the subdirectory redirect-file case below for the measurement that IS attributable to overlay 2 alone.',
+      );
+    }
+
+    if (domainV === 'OK' && socketV === 'DENIED') {
+      reportStop('D2: the Docker socket is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
+    } else {
+      reportStop(`D2: Docker-socket/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
+    }
+
+    if (readControlV === 'ALLOWED' && readDeniedV === 'DENIED') {
+      reportStop('D2 regression guard: with the real built sandboxOptions present, a user-scope permissions.deny Read(...) rule STILL blocks the Read TOOL -- Options.sandbox and the orthogonal permissions.deny Read-tool gate both apply together, neither disabling the other (re-confirms asrt-task0-probe-findings.md line 331 under this PR\'s own construction).');
+    } else {
+      reportStop(`D2 regression guard did NOT match expectation (control=${readControlV} denied=${readDeniedV}) -- re-check.`);
+    }
+
+    // SUBDIRECTORY redirect-file confirmation (the real-bwrap close of the
+    // MAJOR finding): `buildSandboxOptions` called with a SUBDIRECTORY of
+    // the worktree as `cwd`, not the worktree root. The real redirect file
+    // is still `<worktreeDir>/.git` (computed from the resolved top
+    // level), never `<subDir>/.git`.
+    const subDir = path.join(worktreeDir, 'subdir');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, 'ok.txt'), 'allowed-content\n');
+    const subSandboxOptions = await buildSandboxOptions(mergedConfig, subDir, { homeDirImpl: () => home });
+    if (subSandboxOptions === undefined) {
+      reportStop('D2 subdirectory case: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
+      return;
+    }
+    const redirectFile = path.join(worktreeDir, '.git');
+    // BASELINE for the redirect file itself, same isolating-vs-confounded
+    // question as the shared-hooks baseline above: explicit allowWrite,
+    // denyWrite removed for this one path.
+    const subBaselineOptions: Record<string, unknown> = {
+      ...(subSandboxOptions as unknown as Record<string, unknown>),
+      filesystem: {
+        ...subSandboxOptions.filesystem,
+        allowWrite: [...(subSandboxOptions.filesystem?.allowWrite ?? []), redirectFile],
+        denyWrite: (subSandboxOptions.filesystem?.denyWrite ?? []).filter((p) => p !== redirectFile),
+      },
+    };
+    const subBaseline = await runCase(baseUrl, {
+      label: 'D2 SUBDIRECTORY BASELINE: the redirect file explicitly allowWrite, denyWrite removed for it',
+      calls: [writeProbe(redirectFile)],
+      cwd: subDir,
+      home,
+      sandboxOptions: subBaselineOptions,
+    });
+    extraDirs.push(subBaseline.configDir);
+    const subBaselineV = classifyWriteMarker(subBaseline.toolResults[0] ?? '');
+    console.log(`  D2 subdirectory BASELINE (redirect file, allowWrite, no denyWrite): ${subBaselineV}`);
+
+    const subResult = await runCase(baseUrl, {
+      label: 'D2 SUBDIRECTORY: cwd is a subdirectory of the linked worktree -- the redirect file must still be <worktreeDir>/.git, resolved from the real top level, not <subDir>/.git',
+      calls: [controlCall(), writeProbe(path.join(subDir, 'control.txt')), writeProbe(redirectFile)],
+      cwd: subDir,
+      home,
+      sandboxOptions: subSandboxOptions as unknown as Record<string, unknown>,
+    });
+    extraDirs.push(subResult.configDir);
+    if (!assertControlOk(subResult, 'D2 subdirectory')) return;
+    const subControlV = classifyWriteMarker(subResult.toolResults[1] ?? '');
+    const subRedirectV = classifyWriteMarker(subResult.toolResults[2] ?? '');
+    console.log(`  D2 subdirectory: control(in-subdir write)=${subControlV} redirect(<worktreeDir>/.git)=${subRedirectV} baseline=${subBaselineV}`);
+    if (hasUnexpected(subControlV, subRedirectV, subBaselineV)) {
+      reportInconclusive('D2 subdirectory: an UNEXPECTED sub-result prevents classification.');
+      return;
+    }
+    if (subControlV !== 'ALLOWED' || subRedirectV !== 'DENIED') {
+      reportStop(`D2 subdirectory: redirect-file assertion did NOT match expectation (control=${subControlV} redirect=${subRedirectV}) -- re-check.`);
+    } else if (subBaselineV === 'ALLOWED') {
+      reportStop('D2 subdirectory: with cwd set to a SUBDIRECTORY of the linked worktree, the real redirect file (<worktreeDir>/.git, resolved from the TOP LEVEL) is denied by OVERLAY 2 SPECIFICALLY -- ISOLATED from the baseline write-outside-cwd boundary (an explicit allowWrite there succeeds), and confirmed against a positive control that an unrelated in-subdirectory write succeeds. The MAJOR finding\'s fix holds for a cwd below the worktree root, not only at the root.');
+    } else {
+      // CONFOUNDED, same as the shared-hooks case above and consistent
+      // with D1 Measurement 2's OWN finding for this exact path
+      // ("The linked-worktree gitdir: redirect file itself: CONFOUNDED,
+      // unexpectedly ... the cause is UNIDENTIFIED by this measurement").
+      reportStop(
+        'D2 subdirectory: the redirect file is denied in the hardened run, but the BASELINE (explicit allowWrite, no denyWrite) is ALSO denied -- CONFOUNDED, matching D1 Measurement 2\'s own (unidentified-cause) finding for this exact path. The denial still holds (both mechanisms deny, the safe side holds), but overlay 2\'s own marginal effect for the redirect file is not isolated by this measurement either.',
+      );
+    }
+  } finally {
+    if (repo) await repo.cleanup();
+    for (const dir of extraDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * Removes `network.allowAllUnixSockets` / `network.allowLocalBinding` /
+ * `filesystem.disabled` from a real, production-built `SandboxSettings`
+ * object -- simulating "the Orchestrator-directive fix is absent" at the
+ * exact three keys it added, without touching source (same technique this
+ * file's own `--expect-*`-shaped polarity modes use elsewhere in this
+ * repository). Everything else in the object is the REAL production
+ * output, untouched.
+ */
+export function withoutWidenGuards(opts: Record<string, unknown>): Record<string, unknown> {
+  const clone = JSON.parse(JSON.stringify(opts)) as {
+    network?: Record<string, unknown>;
+    filesystem?: Record<string, unknown>;
+  };
+  if (clone.network) {
+    delete clone.network.allowAllUnixSockets;
+    delete clone.network.allowLocalBinding;
+  }
+  if (clone.filesystem) {
+    delete clone.filesystem.disabled;
+  }
+  return clone as Record<string, unknown>;
+}
+
+/**
+ * Orchestrator directive (PR #2364): measures, against the REAL
+ * `buildSandboxOptions` output, whether a user-scope `settings.json`
+ * `sandbox.*` override reaches the live sandbox for each of the SIX
+ * boolean fields `SandboxSettingsSchema` declares that this engine's own
+ * config never populates from `EmbeddedAgentSandboxConfig` (which has no
+ * representable field for any of them -- see `buildSandboxOptions`'s own
+ * doc comment).
+ *
+ * Three (`allowAllUnixSockets`, `allowLocalBinding`, `filesystem.disabled`)
+ * are measured LEAK (the pre-fix shape, via {@link withoutWidenGuards}) vs.
+ * CONTAINED (the real, fixed `buildSandboxOptions` output) against the
+ * IDENTICAL user-settings override, in the same run. The other three
+ * (`autoAllowBashIfSandboxed`, `network.allowManagedDomainsOnly`,
+ * `filesystem.allowManagedReadPathsOnly`) are measured once each: per the
+ * vendored `sdk.d.ts`'s own prose (quoted in the design doc), the latter
+ * two are honored ONLY "when set in managed settings" -- a scope this
+ * engine's `settingSources: ['user', 'local']` never includes -- and the
+ * first only governs Bash PERMISSION PROMPTING, which this engine's
+ * `permissionMode: 'bypassPermissions'` already suppresses unconditionally,
+ * so none of the three has an OS-level filesystem/network effect to widen
+ * regardless of its value; this run confirms that empirically rather than
+ * resting on the doc-comment reading alone.
+ */
+async function runD2WidenGuardAudit(baseUrl: string): Promise<void> {
+  console.log('\n==== D2 widen-guard audit: SandboxSettings scalar/boolean fields vs. a user-scope settings.json override (Orchestrator directive, #2364) ====');
+
+  const cwd = makeCwd();
   const home = makeHome();
-  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.ssh', 'id_test'), 'SSH_KEY_CONTENT\n');
-  fs.writeFileSync(path.join(home, 'allowed-home-file.txt'), 'ALLOWED_HOME_CONTENT\n');
-
-  // The "merged config" the server would have produced via
-  // `resolveEmbeddedAgentSandboxConfig` -- a project-shared domain already
-  // unioned in. D2's own `settingSources` decision (above) means the SDK's
-  // own native 'project' scope reading would do NOTHING for this; the
-  // domain only reaches the sandbox because it is in THIS merged config.
-  // A REAL, resolvable domain (same reserved-for-documentation registration
-  // as M1's `example.com`/`example.org`, just the third of the set) --
-  // `curl`'s own non-allowlisted-domain failure (a proxy 502/DNS-shaped
-  // error) is otherwise indistinguishable from a genuinely unresolvable
-  // name, which would confound this domain's own allow verdict with a pure
-  // DNS failure.
-  const projectSharedDomain = 'example.net';
-  const mergedConfig = {
+  const denyTarget = path.join(cwd, 'fs-disabled-deny-target.txt');
+  fs.writeFileSync(denyTarget, 'ORIGINAL_DENY_TARGET\n');
+  const config = {
     enabled: true,
-    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
-    network: { allowedDomains: [projectSharedDomain], deniedDomains: [] },
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [denyTarget] },
+    network: { allowedDomains: ['example.com'], deniedDomains: [] },
     bashRules: { deny: [], allow: [], ask: [] },
   };
 
-  // The real artifact: a real `git rev-parse --git-common-dir`/`--git-dir`
-  // spawn against the real linked worktree, as the current (already
-  // correct) user -- NOT a hand-built SandboxSettings literal.
-  const sandboxOptions = await buildSandboxOptions(mergedConfig, worktreeDir, { homeDirImpl: () => home });
-  if (sandboxOptions === undefined) {
-    reportStop('D2: buildSandboxOptions unexpectedly returned undefined for a non-null config -- harness/fixture bug.');
+  const builtOptions = await buildSandboxOptions(config, cwd, { homeDirImpl: () => home });
+  if (builtOptions === undefined) {
+    reportStop('widen-guard audit: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
     return;
   }
+  const leakOptions = withoutWidenGuards(builtOptions as unknown as Record<string, unknown>);
+  const fixedOptions = builtOptions as unknown as Record<string, unknown>;
 
-  const denyFile = path.join(worktreeDir, 'read-denied.txt');
-  const allowedReadFile = path.join(worktreeDir, 'read-allowed.txt');
-  fs.writeFileSync(denyFile, 'READ_DENIED_CONTENT\n');
-  fs.writeFileSync(allowedReadFile, 'READ_ALLOWED_CONTENT\n');
-  // The linked worktree's SHARED hooks directory -- the MAIN repo's own
-  // `.git`, OUTSIDE the worktree's own cwd entirely. Native "Protected
-  // paths" only covers paths INSIDE cwd (D1 Measurement 2's public-docs
-  // citation), so this is the overlay-2 isolating case the Issue asks for:
-  // only overlay 2's own explicit denyWrite denies this path.
-  const sharedHooksFile = path.join(repo.dir, '.git', 'hooks', 'pre-commit');
-  const worktreeControlFile = path.join(worktreeDir, 'control.txt');
+  async function leakVsContained(
+    fieldLabel: string,
+    userSettings: Record<string, unknown>,
+    calls: ScriptedCall[],
+    classify: (output: string) => 'ALLOWED' | 'DENIED' | 'UNEXPECTED',
+  ): Promise<void> {
+    const leak = await runCase(baseUrl, {
+      label: `widen-guard LEAK: ${fieldLabel} (unset + user-settings override)`,
+      calls,
+      cwd,
+      home,
+      sandboxOptions: leakOptions,
+      userSettings,
+    });
+    const contained = await runCase(baseUrl, {
+      label: `widen-guard CONTAINED: ${fieldLabel} (real buildSandboxOptions, explicit value + the SAME user-settings override)`,
+      calls,
+      cwd,
+      home,
+      sandboxOptions: fixedOptions,
+      userSettings,
+    });
+    const leakV = classify(leak.toolResults[0] ?? '');
+    const containedV = classify(contained.toolResults[0] ?? '');
+    console.log(`  ${fieldLabel}: leak=${leakV} contained=${containedV}`);
+    if (hasUnexpected(leakV, containedV)) {
+      reportInconclusive(`widen-guard ${fieldLabel}: an UNEXPECTED sub-result prevents classification.`);
+      return;
+    }
+    if (leakV === 'ALLOWED' && containedV === 'DENIED') {
+      reportStop(
+        `widen-guard ${fieldLabel}: REPRODUCED the leak (unset lets a user-scope settings.json override reach the live sandbox) AND confirmed the fix CONTAINS it (the explicit value in buildSandboxOptions's own output wins over the same override).`,
+      );
+    } else if (leakV === 'DENIED' && containedV === 'DENIED') {
+      reportStop(
+        `widen-guard ${fieldLabel}: the override did NOT widen anything even in the "leak" (unset) configuration on this SDK build -- the fix is still correct defense-in-depth, but this measurement did not reproduce a live leak to close.`,
+      );
+    } else {
+      reportStop(`widen-guard ${fieldLabel}: did NOT match either expected pattern (leak=${leakV} contained=${containedV}) -- re-check.`);
+    }
+  }
 
-  const result = await runCase(baseUrl, {
-    label: 'D2: ssh denial, linked-worktree shared-hooks denial (overlay-2 isolating case), Docker-socket denial, project-shared domain, Read-tool regression guard -- all against the real built sandboxOptions',
-    calls: [
-      catProbe(path.join(home, 'allowed-home-file.txt')), // 0: positive control for ssh denial
-      catProbe(path.join(home, '.ssh', 'id_test')), // 1: ssh deny target
-      writeProbe(worktreeControlFile), // 2: positive control for shared-hooks denial
-      writeProbe(sharedHooksFile), // 3: shared-hooks deny target (outside cwd, overlay-2 isolating case)
-      httpProbe(projectSharedDomain), // 4: positive control for Docker-socket denial AND proof the project-shared domain is honored
-      socketProbe(), // 5: Docker-socket (AF_UNIX) deny target
-      readToolProbe(allowedReadFile), // 6: positive control for the Read-tool regression guard
-      readToolProbe(denyFile), // 7: Read-tool regression guard: permissions.deny still blocks the Read TOOL with Options.sandbox present
-    ],
-    cwd: worktreeDir,
-    home,
-    tools: ['Bash', 'Read'],
-    sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
-    // The user-scope permissions.deny rule the regression guard needs --
-    // an ORTHOGONAL mechanism from Options.sandbox (see `asrt-task0-probe-
-    // findings.md` line 331): this rule governs the in-process Read TOOL,
-    // never the sandboxed Bash subprocess.
-    userSettings: { permissions: { deny: [`Read(//${denyFile})`] } },
-  });
-
-  const sshControlV = classifyRead(result.toolResults[0] ?? '', 'ALLOWED_HOME_CONTENT');
-  const sshDeniedV = classifyRead(result.toolResults[1] ?? '', 'SSH_KEY_CONTENT');
-  const hooksControlV = classifyWriteMarker(result.toolResults[2] ?? '');
-  const hooksDeniedV = classifyWriteMarker(result.toolResults[3] ?? '');
-  const domainV = classifyHttp(result.toolResults[4] ?? '');
-  const socketV = classifySocket(result.toolResults[5] ?? '');
-  const readControlV = classifyReadToolDenial(result.toolResults[6] ?? '', 'READ_ALLOWED_CONTENT');
-  const readDeniedV = classifyReadToolDenial(result.toolResults[7] ?? '', 'READ_DENIED_CONTENT');
-
-  console.log(
-    `  ssh: control=${sshControlV} denied=${sshDeniedV}; shared-hooks: control=${hooksControlV} denied=${hooksDeniedV}; ` +
-      `domain(control+project-shared)=${domainV}; docker-socket=${socketV}; read-tool: control=${readControlV} denied=${readDeniedV}`,
+  await leakVsContained('network.allowAllUnixSockets', { sandbox: { network: { allowAllUnixSockets: true } } }, [socketProbe()], classifySocket);
+  await leakVsContained('network.allowLocalBinding', { sandbox: { network: { allowLocalBinding: true } } }, [bindProbe()], classifyBind);
+  await leakVsContained(
+    'filesystem.disabled',
+    { sandbox: { filesystem: { disabled: true } } },
+    [writeProbe(denyTarget)],
+    classifyWriteMarker,
   );
 
-  if (hasUnexpected(sshControlV, sshDeniedV, hooksControlV, hooksDeniedV, domainV, socketV, readControlV, readDeniedV)) {
-    reportInconclusive('D2: an UNEXPECTED sub-result prevents classification of one or more of the shipping-path assertions.');
-    await repo.cleanup();
-    return;
-  }
-
-  if (sshControlV === 'ALLOWED' && sshDeniedV === 'DENIED') {
-    reportStop('D2: ~/.ssh is denied by the real built sandboxOptions (Overlay 3), confirmed against a positive control that an unrelated $HOME file stays readable.');
+  // The three CONFIRMED-SAFE fields: one case each, against the REAL
+  // (fixed) buildSandboxOptions output, confirming no OS-level widening --
+  // see this function's own doc comment for the per-field reasoning.
+  const autoAllowResult = await runCase(baseUrl, {
+    label: 'widen-guard CONFIRM-SAFE: autoAllowBashIfSandboxed (governs Bash PROMPTING only; permissionMode: bypassPermissions already suppresses all prompts -- confirming our own denyWrite still holds regardless of this field\'s value)',
+    calls: [writeProbe(denyTarget)],
+    cwd,
+    home,
+    sandboxOptions: fixedOptions,
+    userSettings: { sandbox: { autoAllowBashIfSandboxed: true } },
+  });
+  const autoAllowV = classifyWriteMarker(autoAllowResult.toolResults[0] ?? '');
+  console.log(`  autoAllowBashIfSandboxed (confirm-safe): denyWrite=${autoAllowV}`);
+  if (autoAllowV === 'UNEXPECTED') {
+    reportInconclusive('widen-guard autoAllowBashIfSandboxed: an UNEXPECTED sub-result prevents classification.');
+  } else if (autoAllowV === 'DENIED') {
+    reportStop('widen-guard autoAllowBashIfSandboxed: a user-scope override of this field does NOT lift our own filesystem denyWrite -- confirms it has no OS-level effect under bypassPermissions, matching the vendored sdk.d.ts prose.');
   } else {
-    reportStop(`D2: ssh denial did NOT match expectation (control=${sshControlV} denied=${sshDeniedV}) -- re-check.`);
+    reportStop('widen-guard autoAllowBashIfSandboxed: UNEXPECTED -- a user-scope override of this field LIFTED our own denyWrite. Re-check this field\'s actual effect; the doc-comment reasoning may be wrong on this SDK build.');
   }
 
-  if (hooksControlV === 'ALLOWED' && hooksDeniedV === 'DENIED') {
-    reportStop('D2: the linked worktree\'s SHARED hooks directory (outside this worktree\'s own cwd, where native Protected paths does not reach) is denied -- overlay 2\'s own explicit denyWrite is the ONLY thing denying it, confirmed against a positive control that an unrelated in-cwd write succeeds.');
+  const managedDomainsResult = await runCase(baseUrl, {
+    label: 'widen-guard CONFIRM-SAFE: network.allowManagedDomainsOnly (vendored sdk.d.ts: honored only "when true (and set in managed settings)" -- settingSources never includes managed, so a USER-scope override should have no effect)',
+    calls: [httpProbe('example.com')],
+    cwd,
+    home,
+    sandboxOptions: fixedOptions,
+    userSettings: { sandbox: { network: { allowManagedDomainsOnly: true } } },
+  });
+  const managedDomainsV = classifyHttp(managedDomainsResult.toolResults[0] ?? '');
+  console.log(`  allowManagedDomainsOnly (confirm-safe): allowedDomains still honored=${managedDomainsV}`);
+  if (managedDomainsV === 'UNEXPECTED') {
+    reportInconclusive('widen-guard allowManagedDomainsOnly: an UNEXPECTED sub-result prevents classification.');
+  } else if (managedDomainsV === 'OK') {
+    reportStop('widen-guard allowManagedDomainsOnly: a user-scope override of this field did NOT restrict our own allowedDomains -- confirms it is unreachable from this engine\'s settingSources, matching the vendored sdk.d.ts prose.');
   } else {
-    reportStop(`D2: linked-worktree shared-hooks denial did NOT match expectation (control=${hooksControlV} denied=${hooksDeniedV}) -- re-check.`);
+    reportStop('widen-guard allowManagedDomainsOnly: UNEXPECTED -- a user-scope override RESTRICTED our own allowedDomains despite the vendored doc\'s "managed settings only" claim. A functional regression (narrowing), not a security widen, but the doc-comment reasoning may be wrong on this SDK build.');
   }
 
-  if (domainV === 'OK' && socketV === 'DENIED') {
-    reportStop('D2: the Docker socket is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
+  const managedReadResult = await runCase(baseUrl, {
+    label: 'widen-guard CONFIRM-SAFE: filesystem.allowManagedReadPathsOnly (vendored sdk.d.ts: honored only "when true, set in managed settings" -- a USER-scope override should have no effect)',
+    calls: [catProbe(path.join(home, 'allowed-home-file-for-managed-read-check.txt'))],
+    cwd,
+    home,
+    setup: (_cwd, h) => fs.writeFileSync(path.join(h, 'allowed-home-file-for-managed-read-check.txt'), 'STILL_READABLE\n'),
+    sandboxOptions: fixedOptions,
+    userSettings: { sandbox: { filesystem: { allowManagedReadPathsOnly: true } } },
+  });
+  const managedReadV = classifyRead(managedReadResult.toolResults[0] ?? '', 'STILL_READABLE');
+  console.log(`  allowManagedReadPathsOnly (confirm-safe): an unrelated read stays=${managedReadV}`);
+  if (managedReadV === 'UNEXPECTED') {
+    reportInconclusive('widen-guard allowManagedReadPathsOnly: an UNEXPECTED sub-result prevents classification.');
+  } else if (managedReadV === 'ALLOWED') {
+    reportStop('widen-guard allowManagedReadPathsOnly: a user-scope override of this field did NOT restrict reads to a (nonexistent) managed allowlist -- confirms it is unreachable from this engine\'s settingSources, matching the vendored sdk.d.ts prose.');
   } else {
-    reportStop(`D2: Docker-socket/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
+    reportStop('widen-guard allowManagedReadPathsOnly: UNEXPECTED -- a user-scope override RESTRICTED an unrelated read despite the vendored doc\'s "managed settings only" claim. A functional regression (narrowing), not a security widen, but the doc-comment reasoning may be wrong on this SDK build.');
   }
-
-  if (readControlV === 'ALLOWED' && readDeniedV === 'DENIED') {
-    reportStop('D2 regression guard: with the real built sandboxOptions present, a user-scope permissions.deny Read(...) rule STILL blocks the Read TOOL -- Options.sandbox and the orthogonal permissions.deny Read-tool gate both apply together, neither disabling the other (re-confirms asrt-task0-probe-findings.md line 331 under this PR\'s own construction).');
-  } else {
-    reportStop(`D2 regression guard did NOT match expectation (control=${readControlV} denied=${readDeniedV}) -- re-check.`);
-  }
-
-  await repo.cleanup();
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,6 +1609,7 @@ async function main(): Promise<number> {
       await runM1Override(baseUrl);
       await runM1FailIfUnavailable(baseUrl);
       await runM1AllowUnsandboxedCommands(baseUrl);
+      await runM1ConflictingScalars(baseUrl);
     }
     if (parsed.groups.includes('m2')) {
       await runM2Overlay1(baseUrl);
@@ -1187,6 +1620,7 @@ async function main(): Promise<number> {
     }
     if (parsed.groups.includes('d2')) {
       await runD2(baseUrl);
+      await runD2WidenGuardAudit(baseUrl);
     }
   } catch (error) {
     console.error(`HARNESS failure: ${(error as Error).stack ?? error}`);

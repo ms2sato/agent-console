@@ -15,10 +15,14 @@ const LINKED_GIT_DIR = '/some/main-repo/.git/worktrees/fixture-worktree';
 
 function defaultOpts(overrides: Partial<BuildAsrtSandboxConfigOpts> = {}): BuildAsrtSandboxConfigOpts {
   return {
-    cwd: CWD,
     homeDir: HOME_DIR,
     gitCommonDir: PLAIN_GIT_DIR,
     gitDir: PLAIN_GIT_DIR,
+    // Plain clone default: no redirect file (the caller already resolved
+    // this as `null` -- `buildAsrtSandboxConfig` is now a pure pass-through,
+    // see the "delegates to the shared applyHardeningOverlays core" describe
+    // block below).
+    gitRedirectFile: null,
     ...overrides,
   };
 }
@@ -136,7 +140,11 @@ describe('buildAsrtSandboxConfig', () => {
     });
 
     describe('linked worktree: gitDir differs from <cwd>/.git', () => {
-      const opts = defaultOpts({ gitCommonDir: LINKED_GIT_COMMON_DIR, gitDir: LINKED_GIT_DIR });
+      const opts = defaultOpts({
+        gitCommonDir: LINKED_GIT_COMMON_DIR,
+        gitDir: LINKED_GIT_DIR,
+        gitRedirectFile: path.join(CWD, '.git'),
+      });
       const commonHooksPath = path.join(LINKED_GIT_COMMON_DIR, 'hooks');
       const commonConfigPath = path.join(LINKED_GIT_COMMON_DIR, 'config');
       const perWorktreeConfigPath = path.join(LINKED_GIT_DIR, 'config.worktree');
@@ -205,7 +213,11 @@ describe('buildAsrtSandboxConfig', () => {
 
   describe('delegates to the shared applyHardeningOverlays core (Layer 2 PR D2, #2359)', () => {
     it('combines Overlay 2 (linked worktree) and Overlay 3 in one call, with no cross-overlay duplication', () => {
-      const opts = defaultOpts({ gitCommonDir: LINKED_GIT_COMMON_DIR, gitDir: LINKED_GIT_DIR });
+      const opts = defaultOpts({
+        gitCommonDir: LINKED_GIT_COMMON_DIR,
+        gitDir: LINKED_GIT_DIR,
+        gitRedirectFile: path.join(CWD, '.git'),
+      });
       const result = buildAsrtSandboxConfig(emptyConfig(), opts);
 
       // Overlay 2's three write targets.
