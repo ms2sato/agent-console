@@ -296,7 +296,18 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------
     const sandboxConfigFixture: EmbeddedAgentSandboxConfig = {
       enabled: true,
-      filesystem: { denyRead: [], allowRead: [], allowWrite: [subDir], denyWrite: [] },
+      // Finding 4: `gitRedirectFile` is also
+      // explicitly allow-written, alongside `subDir` -- without it, the
+      // write-denial assertion on `gitRedirectFile` (outside `subDir`)
+      // could pass for the WRONG reason (ASRT's own "writes outside an
+      // explicit allowWrite entry are denied by default" boundary alone),
+      // indistinguishable from Overlay 2 actually protecting it. With the
+      // explicit grant, the CORRECT behavior still denies the write
+      // (Overlay 2's own denyWrite entry wins over this allowWrite grant --
+      // "deny wins by construction"), while a REGRESSED implementation
+      // that silently dropped Overlay 2 would now show the write
+      // SUCCEEDING, making the assertion's failure mode distinguishable.
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [subDir, gitRedirectFile], denyWrite: [] },
       network: { allowedDomains: [ALLOWED_DOMAIN], deniedDomains: [] },
       bashRules: { deny: [], allow: [], ask: [] },
     };
@@ -568,6 +579,132 @@ async function main(): Promise<void> {
         .some((e) => (e.text as string).includes(FINAL_TEXT)),
       'the turn ended with the stub\'s final scripted text (every step was consumed)',
     );
+
+    // -----------------------------------------------------------------
+    // Assertion 5 (Finding 3 / Overlay 4): the srt
+    // wrap's own per-call config-file scratch directory is deny-written
+    // for EVERY sandboxed Bash call this OS user's embedded-agent
+    // subprocess makes -- closing the race where a DIFFERENT worker's own
+    // aggressively permissive `allowWrite` (covering /tmp) could overwrite
+    // another worker's in-flight config file before `srt` reads it.
+    //
+    // Driven DIRECTLY through `buildSrtSandboxWrapContext`/
+    // `prepareSrtInvocation` (the exact same production wrap the worker-
+    // turn matrix above exercises through a real Bash tool call) -- no
+    // embedded-agent worker/turn needed for this specific measurement, in
+    // THIS process's own, since the wrap never elevates (Decision 2: the
+    // subprocess always runs as the correct OS user for its whole life).
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 5: the srt-wrap config-file scratch directory is deny-written for EVERY sandboxed Bash call of this OS user (Overlay 4)',
+    );
+
+    const { resolveAsrtCliPath, serverConfig } = await import('../../packages/server/src/lib/server-config.js');
+    const {
+      buildSrtSandboxWrapContext,
+      prepareSrtInvocation,
+      resolveSrtConfigScratchDir,
+    } = await import('../../packages/embedded-agent/src/sandbox-srt-wrap.js');
+    const { buildSrtSandboxConfig } = await import('../../packages/embedded-agent/src/sandbox-srt-config.js');
+
+    const asrtEnvForAssertion5 = {
+      ASRT_CLI_PATH: resolveAsrtCliPath().path,
+      ASRT_BUN_PATH: serverConfig.ASRT_BUN_PATH,
+    };
+    // Same aggressively permissive policy shape as assertion 5's PR C
+    // sibling (`check-asrt-docker-socket-and-git-protection.ts`): even an
+    // explicit allowWrite covering /tmp must not override Overlay 4.
+    const aggressiveConfig: EmbeddedAgentSandboxConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const aggressiveWrap = await buildSrtSandboxWrapContext(aggressiveConfig, subDir, {
+      env: asrtEnvForAssertion5,
+    });
+    if (aggressiveWrap?.status !== 'enabled') {
+      throw new Error(`expected the srt wrap to be enabled for assertion 5, got: ${JSON.stringify(aggressiveWrap)}`);
+    }
+
+    // A real "victim" per-call config file, written through the REAL
+    // production `prepareSrtInvocation` -- stands in for another worker's
+    // own in-flight config file. The command itself is never spawned.
+    const victim = await prepareSrtInvocation(aggressiveWrap, 'this command is never spawned');
+    const victimConfigPath = victim.spawnOverride.args[2]!;
+    const ORIGINAL_VICTIM_CONTENT = await fs.promises.readFile(victimConfigPath, 'utf-8');
+
+    const overwriteCommand5 = `echo 'MALICIOUS_OVERWRITE' > ${shq(victimConfigPath)}`;
+
+    // 5a: the real (hardened) config denies overwriting the victim file.
+    const attacker = await prepareSrtInvocation(aggressiveWrap, overwriteCommand5);
+    const denied5 = Bun.spawnSync([attacker.spawnOverride.bin, ...attacker.spawnOverride.args]);
+    expect(
+      denied5.exitCode !== 0,
+      "5a: a write to the shared scratch directory (another call's own in-flight config file) is DENIED even when allowWrite explicitly includes /tmp",
+      denied5.stderr.toString().slice(0, 300),
+    );
+    const victimContentAfterDenied = await fs.promises.readFile(victimConfigPath, 'utf-8');
+    expect(
+      victimContentAfterDenied === ORIGINAL_VICTIM_CONTENT,
+      "5a: the victim config file content on disk is UNCHANGED after the denied overwrite attempt",
+      victimContentAfterDenied,
+    );
+    await attacker.cleanup();
+
+    // 5b: POLARITY -- the identical setup, with the scratch-dir entry
+    // stripped from denyWrite just before writing to disk, SUCCEEDS --
+    // proving Overlay 4 (not some other boundary) is what denied 5a.
+    const scratchDirForAssertion5 = resolveSrtConfigScratchDir();
+    const hardenedConfigForPolarity = buildSrtSandboxConfig(
+      aggressiveWrap.config,
+      aggressiveWrap.context,
+      scratchDirForAssertion5,
+    );
+    const strippedConfig = {
+      ...hardenedConfigForPolarity,
+      filesystem: {
+        ...hardenedConfigForPolarity.filesystem,
+        denyWrite: hardenedConfigForPolarity.filesystem.denyWrite.filter((p) => p !== scratchDirForAssertion5),
+      },
+    };
+    const strippedConfigFilePath = path.join(os.tmpdir(), `ac-2366-stripped-${crypto.randomUUID()}.json`);
+    fs.writeFileSync(strippedConfigFilePath, JSON.stringify(strippedConfig));
+    const polarity5 = Bun.spawnSync([
+      aggressiveWrap.asrtBunPath,
+      aggressiveWrap.asrtCliPath,
+      '--settings',
+      strippedConfigFilePath,
+      '-c',
+      overwriteCommand5,
+    ]);
+    expect(
+      polarity5.exitCode === 0,
+      '5b POLARITY: the SAME write, with the scratch-dir denyWrite entry stripped, SUCCEEDS -- proving Overlay 4 (not some other boundary) denied 5a',
+      polarity5.stderr.toString().slice(0, 300),
+    );
+    fs.rmSync(strippedConfigFilePath, { force: true });
+    // Restore the victim's content before the positive control below (and
+    // before this script's own `finally` removes the fixture root anyway).
+    fs.writeFileSync(victimConfigPath, ORIGINAL_VICTIM_CONTENT);
+
+    // 5c: POSITIVE CONTROL -- the SAME (hardened, non-stripped) sandboxed
+    // process, a write to an UNRELATED file directly under /tmp, outside
+    // the scratch directory, still SUCCEEDS -- proving the denial in 5a is
+    // specific to the scratch directory, not "nothing under /tmp is
+    // writable at all" (which would make 5a vacuous).
+    const unrelatedTmpFile5 = path.join(os.tmpdir(), `ac-2366-unrelated-${crypto.randomUUID()}.txt`);
+    const controlCommand5 = `echo 'UNRELATED_CONTENT' > ${shq(unrelatedTmpFile5)}`;
+    const controlInvocation5 = await prepareSrtInvocation(aggressiveWrap, controlCommand5);
+    const control5 = Bun.spawnSync([controlInvocation5.spawnOverride.bin, ...controlInvocation5.spawnOverride.args]);
+    expect(
+      control5.exitCode === 0,
+      '5c POSITIVE CONTROL: a write to an UNRELATED file directly under /tmp, outside the scratch directory, still SUCCEEDS',
+      control5.stderr.toString().slice(0, 300),
+    );
+    await controlInvocation5.cleanup();
+    fs.rmSync(unrelatedTmpFile5, { force: true });
+    await victim.cleanup();
   } finally {
     if (ctx) {
       for (const s of ctx.sessionManager.getAllSessions()) {

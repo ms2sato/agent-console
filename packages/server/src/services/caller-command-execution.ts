@@ -40,7 +40,11 @@ import {
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
 import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
-import { writeSandboxConfigFile, deleteSandboxConfigFileSafely } from '../lib/sandbox-config-file.js';
+import {
+  writeSandboxConfigFile,
+  deleteSandboxConfigFileSafely,
+  resolveSandboxConfigScratchDir,
+} from '../lib/sandbox-config-file.js';
 import { git, GitError } from '../lib/git.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
@@ -349,6 +353,15 @@ export async function spawnCallerCommand(
       gitCommonDir: gitDirs.gitCommonDir,
       gitDir: gitDirs.gitDir,
       gitRedirectFile: gitDirs.gitRedirectFile,
+      // Overlay 4 (Finding 3): the FIXED directory
+      // `writeSandboxConfigFile` below writes this very call's own config
+      // file under. Resolved and passed in BEFORE that write, so every
+      // sandboxed command of this OS user -- including this one --
+      // deny-writes this path regardless of its own `allowWrite` --
+      // closing the race where a sibling worker's permissive policy could
+      // overwrite another call's in-flight config file before `srt` reads
+      // it. See `embedded-agent-sandbox-hardening.ts`'s header comment.
+      sandboxConfigScratchDir: resolveSandboxConfigScratchDir(),
     });
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
     // Resolved BEFORE the config file is written: a throw here leaves no

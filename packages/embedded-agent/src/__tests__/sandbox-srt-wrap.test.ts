@@ -7,8 +7,10 @@ import {
   resolveSrtBinaryPaths,
   buildSrtSandboxWrapContext,
   prepareSrtInvocation,
+  resolveSrtConfigScratchDir,
   type BashSandboxWrapContext,
 } from '../sandbox-srt-wrap.js';
+import { SandboxGitResolutionError } from '../sandbox-context-resolver.js';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 const dirs: string[] = [];
@@ -127,6 +129,52 @@ describe('buildSrtSandboxWrapContext', () => {
       context: { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null },
     });
   });
+
+  // Findings 1/2: a git-resolution failure (or a
+  // missing `srt` binary) must NEVER propagate out of this function as a
+  // rejection -- `main.ts`'s call site sits inside the SAME try block that
+  // aborts the whole worker on an MCP-connect failure, so an uncaught
+  // rejection here would abort worker activation entirely, not just fail
+  // one `Bash` call closed.
+  describe('never rejects (Findings 1/2)', () => {
+    it('(a) binaries missing: returns {status: "unavailable"} and NEVER calls the git-resolution impl -- the binary check gates it, not a coincidence', async () => {
+      const dir = await mkTmp('srt-wrap-ctx-gate-order-');
+      let gitRevParseCalled = false;
+      const result = await buildSrtSandboxWrapContext(emptyConfig(), dir, {
+        env: {},
+        resolveSandboxContextDeps: {
+          homeDirImpl: () => '/home/fixture-user',
+          gitRevParseImpl: async () => {
+            gitRevParseCalled = true;
+            throw new Error('git-resolution impl must never be called when binaries are missing');
+          },
+        },
+      });
+      expect(result).toEqual({ status: 'unavailable' });
+      expect(gitRevParseCalled).toBe(false);
+    });
+
+    it('(b) binaries present, git resolution throws SandboxGitResolutionError: returns {status: "unavailable"}, not a rejection', async () => {
+      const binDir = await mkTmp('srt-wrap-ctx-git-fail-bin-');
+      const bunPath = await makeExecutableFile(binDir, 'bun');
+      const cliPath = await makeExecutableFile(binDir, 'cli.js');
+      const cwdDir = await mkTmp('srt-wrap-ctx-git-fail-cwd-');
+
+      const resultPromise = buildSrtSandboxWrapContext(emptyConfig(), cwdDir, {
+        env: { ASRT_BUN_PATH: bunPath, ASRT_CLI_PATH: cliPath },
+        resolveSandboxContextDeps: {
+          homeDirImpl: () => '/home/fixture-user',
+          gitRevParseImpl: async () => {
+            throw new SandboxGitResolutionError('git rev-parse failed (exit 128): simulated missing git binary');
+          },
+        },
+      });
+
+      // Never rejects -- this is the assertion itself, not merely a
+      // precondition for the one below.
+      await expect(resultPromise).resolves.toEqual({ status: 'unavailable' });
+    });
+  });
 });
 
 describe('prepareSrtInvocation', () => {
@@ -176,5 +224,54 @@ describe('prepareSrtInvocation', () => {
     expect(a.spawnOverride.args[2]).not.toBe(b.spawnOverride.args[2]);
     await a.cleanup();
     await b.cleanup();
+  });
+
+  // Finding 3 (Overlay 4): the written config
+  // unconditionally deny-writes the FIXED scratch directory, and cleanup
+  // removes the whole per-call directory (not merely the file inside it).
+  describe('sandbox-config scratch directory (Finding 3)', () => {
+    it("writes the config file inside a subdirectory of resolveSrtConfigScratchDir()'s fixed path", async () => {
+      const wrap = enabledWrap();
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const configFilePath = spawnOverride.args[2]!;
+      expect(configFilePath.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
+      await cleanup();
+    });
+
+    it('the written config unconditionally denies writing the fixed scratch directory, even when the worker policy aggressively allows /tmp', async () => {
+      const wrap = enabledWrap({
+        config: emptyConfig({
+          filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+        }),
+      });
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const configFilePath = spawnOverride.args[2]!;
+      const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
+      expect(parsed.filesystem.allowWrite).toEqual(['/tmp']);
+      expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
+      await cleanup();
+    });
+
+    it("cleanup removes the WHOLE per-call directory, not merely the config file inside it", async () => {
+      const wrap = enabledWrap();
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const configFilePath = spawnOverride.args[2]!;
+      const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
+      expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
+
+      await cleanup();
+      await expect(fs.access(configFilePath)).rejects.toThrow();
+      await expect(fs.access(callDir)).rejects.toThrow();
+    });
+
+    it('the per-call directory is created mode 0700 (defense in depth for the cross-OS-user case)', async () => {
+      const wrap = enabledWrap();
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const configFilePath = spawnOverride.args[2]!;
+      const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
+      const stat = await fs.stat(callDir);
+      expect(stat.mode & 0o777).toBe(0o700);
+      await cleanup();
+    });
   });
 });

@@ -561,6 +561,15 @@ async function main(): Promise<void> {
     const { buildAsrtSandboxConfig } = await import(
       '../../packages/server/src/services/embedded-agent-sandbox-runtime.js'
     );
+    const { resolveSandboxConfigScratchDir, writeSandboxConfigFile, deleteSandboxConfigFileSafely } = await import(
+      '../../packages/server/src/lib/sandbox-config-file.js'
+    );
+    const { runAsUser: runAsUserForAssertion5 } = await import(
+      '../../packages/server/src/services/privilege-elevation.js'
+    );
+    const { serverConfig, resolveAsrtCliPath: resolveAsrtCliPathForAssertion5 } = await import(
+      '../../packages/server/src/lib/server-config.js'
+    );
 
     // -----------------------------------------------------------------
     // Fixture: a disposable, git-SHAPED (never `git init`'d) directory.
@@ -1070,6 +1079,7 @@ async function main(): Promise<void> {
       gitDir: path.join(cwdDir, '.git'),
       // Plain-clone-shaped fixture (gitDir === gitCommonDir): no redirect file.
       gitRedirectFile: null,
+      sandboxConfigScratchDir: resolveSandboxConfigScratchDir(),
     });
     const mappedNetwork = mappedWithSmuggledInput.network as Record<string, unknown>;
     expect(
@@ -1159,6 +1169,120 @@ async function main(): Promise<void> {
     } else {
       skip('ASRT allowedDomains parity check', 'curl is not resolvable on PATH in this environment');
     }
+
+    // -----------------------------------------------------------------
+    // Assertion 5 (Finding 3 / Overlay 4): the fixed
+    // sandbox-config SCRATCH DIRECTORY (`<AGENT_CONSOLE_HOME>/sandbox-configs/`)
+    // is deny-written for EVERY sandboxed command of this OS user, even one
+    // whose OWN policy aggressively grants `allowWrite: ['/tmp']` -- closing
+    // the race where a sibling worker's/call's own permissive policy could
+    // overwrite ANOTHER call's in-flight config file before `srt` reads it.
+    //
+    // A real "victim" config file is written through the REAL production
+    // writer (`writeSandboxConfigFile`) -- standing in for another call's
+    // own in-flight sandbox config file -- and the aggressive policy below
+    // attempts to overwrite it directly.
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 5: the sandbox-config scratch directory is deny-written for EVERY sandboxed command of this OS user (Overlay 4)',
+    );
+
+    const scratchDir = resolveSandboxConfigScratchDir();
+    const victimConfig = buildAsrtSandboxConfig(emptySandboxConfig(), {
+      homeDir: os.homedir(),
+      gitCommonDir: path.join(cwdDir, '.git'),
+      gitDir: path.join(cwdDir, '.git'),
+      gitRedirectFile: null,
+      sandboxConfigScratchDir: scratchDir,
+    });
+    const victimFilePath = await writeSandboxConfigFile(victimConfig);
+    const ORIGINAL_VICTIM_CONTENT = await readFile(victimFilePath, 'utf-8');
+
+    // An aggressively permissive policy for "another worker" -- allowWrite
+    // explicitly includes /tmp itself. Even this must not override Overlay 4.
+    const aggressiveConfig: EmbeddedAgentSandboxConfig = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const realHardenedConfig = buildAsrtSandboxConfig(aggressiveConfig, {
+      homeDir: os.homedir(),
+      gitCommonDir: path.join(cwdDir, '.git'),
+      gitDir: path.join(cwdDir, '.git'),
+      gitRedirectFile: null,
+      sandboxConfigScratchDir: scratchDir,
+    });
+
+    /** Spawns `srt` directly (never through `spawnCallerCommand`, which always builds its OWN config) with a hand-built `SandboxRuntimeConfig`, as `targetUser`, via the real production `writeSandboxConfigFile`/`runAsUser` primitives. */
+    async function runRawSrtCommand(command: string, config: typeof realHardenedConfig): Promise<GatewayResult> {
+      const asrtBunPath = serverConfig.ASRT_BUN_PATH;
+      const asrtCliPath = resolveAsrtCliPathForAssertion5().path;
+      const configFilePath = await writeSandboxConfigFile(config);
+      try {
+        const wrappedCommand = `exec ${singleQuote(asrtBunPath)} ${singleQuote(asrtCliPath)} --settings ${singleQuote(configFilePath)} -c ${singleQuote(command)}`;
+        const result = await runAsUserForAssertion5({
+          username: targetUser,
+          command: wrappedCommand,
+          cwd: cwdDir,
+          timeoutMs: 15_000,
+        });
+        return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+      } finally {
+        await deleteSandboxConfigFileSafely(configFilePath);
+      }
+    }
+
+    const overwriteCommand = `echo 'MALICIOUS_OVERWRITE' > ${singleQuote(victimFilePath)}`;
+
+    // 5a: the real (hardened) config denies overwriting the victim file.
+    const denied = await runRawSrtCommand(overwriteCommand, realHardenedConfig);
+    expect(
+      denied.exitCode !== 0,
+      "5a: a write to the shared scratch directory (another call's own in-flight config file) is DENIED even when allowWrite explicitly includes /tmp",
+      denied,
+    );
+    const victimContentAfterDenied = await readFile(victimFilePath, 'utf-8');
+    expect(
+      victimContentAfterDenied === ORIGINAL_VICTIM_CONTENT,
+      "5a: the victim config file content on disk is UNCHANGED after the denied overwrite attempt",
+      victimContentAfterDenied,
+    );
+
+    // 5b: POLARITY -- the identical setup, with the scratch-dir entry
+    // stripped from denyWrite just before writing to disk, SUCCEEDS --
+    // proving Overlay 4 (not some other boundary) is what denied 5a.
+    const strippedConfig = {
+      ...realHardenedConfig,
+      filesystem: {
+        ...realHardenedConfig.filesystem,
+        denyWrite: realHardenedConfig.filesystem.denyWrite.filter((p) => p !== scratchDir),
+      },
+    };
+    const polarity = await runRawSrtCommand(overwriteCommand, strippedConfig);
+    expect(
+      polarity.exitCode === 0,
+      '5b POLARITY: the SAME write, with the scratch-dir denyWrite entry stripped, SUCCEEDS -- proving Overlay 4 (not some other boundary) denied 5a',
+      polarity,
+    );
+    // Restore the victim's content for a clean state before 5c (and before this script's own `finally` removes the disposable home anyway).
+    await writeFile(victimFilePath, ORIGINAL_VICTIM_CONTENT);
+
+    // 5c: POSITIVE CONTROL -- the SAME (hardened, non-stripped) sandboxed
+    // process, a write to an UNRELATED file directly under /tmp, outside
+    // the scratch directory, still SUCCEEDS -- proving the denial in 5a is
+    // specific to the scratch directory, not "nothing under /tmp is
+    // writable at all" (which would make 5a vacuous).
+    const unrelatedTmpFile = path.join(os.tmpdir(), `ac-2366-unrelated-${crypto.randomUUID()}.txt`);
+    const unrelatedWriteCommand = `echo 'UNRELATED_CONTENT' > ${singleQuote(unrelatedTmpFile)}`;
+    const control5 = await runRawSrtCommand(unrelatedWriteCommand, realHardenedConfig);
+    expect(
+      control5.exitCode === 0,
+      '5c POSITIVE CONTROL: a write to an UNRELATED file directly under /tmp, outside the scratch directory, still SUCCEEDS',
+      control5,
+    );
+    await rm(unrelatedTmpFile, { force: true }).catch(() => {});
+    await deleteSandboxConfigFileSafely(victimFilePath);
   } catch (err) {
     if (err instanceof BailError) {
       console.error(`\nCOULD NOT RUN: ${err.message}`);

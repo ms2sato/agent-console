@@ -134,7 +134,12 @@ export async function buildSandboxOptions(
 
   const context = await resolveSandboxContext(cwd, deps);
 
-  const hardened = applyHardeningOverlays(config, context);
+  // Overlay 4 (Finding 3) never applies here: the
+  // SDK's own `Options.sandbox` is handed to the SDK in-process and is
+  // never written to a shared file on disk at all, so there is nothing
+  // for this overlay to protect -- see `embedded-agent-sandbox-hardening.ts`'s
+  // own header comment for the mechanism this field protects.
+  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDir: null });
 
   return {
     enabled: true,

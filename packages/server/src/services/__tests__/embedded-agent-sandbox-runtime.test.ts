@@ -13,6 +13,9 @@ const PLAIN_GIT_DIR = path.join(CWD, '.git');
 const LINKED_GIT_COMMON_DIR = '/some/main-repo/.git';
 const LINKED_GIT_DIR = '/some/main-repo/.git/worktrees/fixture-worktree';
 
+/** Overlay 4's fixture anchor (Finding 3). */
+const SCRATCH_DIR = '/var/lib/agent-console/sandbox-configs';
+
 function defaultOpts(overrides: Partial<BuildAsrtSandboxConfigOpts> = {}): BuildAsrtSandboxConfigOpts {
   return {
     homeDir: HOME_DIR,
@@ -23,6 +26,7 @@ function defaultOpts(overrides: Partial<BuildAsrtSandboxConfigOpts> = {}): Build
     // see the "delegates to the shared applyHardeningOverlays core" describe
     // block below).
     gitRedirectFile: null,
+    sandboxConfigScratchDir: SCRATCH_DIR,
     ...overrides,
   };
 }
@@ -212,7 +216,7 @@ describe('buildAsrtSandboxConfig', () => {
   });
 
   describe('delegates to the shared applyHardeningOverlays core (Layer 2 PR D2, #2359)', () => {
-    it('combines Overlay 2 (linked worktree) and Overlay 3 in one call, with no cross-overlay duplication', () => {
+    it('combines Overlay 2 (linked worktree), Overlay 3, and Overlay 4 in one call, with no cross-overlay duplication', () => {
       const opts = defaultOpts({
         gitCommonDir: LINKED_GIT_COMMON_DIR,
         gitDir: LINKED_GIT_DIR,
@@ -225,14 +229,32 @@ describe('buildAsrtSandboxConfig', () => {
       expect(result.filesystem.denyWrite).toContain(path.join(LINKED_GIT_COMMON_DIR, 'config'));
       expect(result.filesystem.denyWrite).toContain(path.join(LINKED_GIT_DIR, 'config.worktree'));
       expect(result.filesystem.denyWrite).toContain(path.join(CWD, '.git'));
+      // Overlay 4's own write target, in the SAME call.
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
       // Overlay 3's two read targets, in the SAME call.
       expect(result.filesystem.denyRead).toContain(path.join(HOME_DIR, '.claude.json'));
       expect(result.filesystem.denyRead).toContain(path.join(HOME_DIR, '.ssh'));
       // Each hardened array stays exactly as long as its own overlay's
       // additions -- no accidental cross-contamination between the write
-      // and read targets the two overlays add.
-      expect(result.filesystem.denyWrite).toHaveLength(4);
+      // and read targets the overlays add.
+      expect(result.filesystem.denyWrite).toHaveLength(5);
       expect(result.filesystem.denyRead).toHaveLength(2);
+    });
+  });
+
+  describe('Overlay 4: protect the shared sandbox-config scratch directory (Finding 3)', () => {
+    it('always adds sandboxConfigScratchDir to denyWrite -- this gateway always has a file-backed config to protect when it reaches this mapper', () => {
+      const result = buildAsrtSandboxConfig(emptyConfig(), defaultOpts());
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+    });
+
+    it('deny still wins when allowWrite aggressively names /tmp (the directory the scratch dir itself lives under)', () => {
+      const config = emptyConfig({
+        filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      });
+      const result = buildAsrtSandboxConfig(config, defaultOpts());
+      expect(result.filesystem.allowWrite).toEqual(['/tmp']);
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
     });
   });
 });

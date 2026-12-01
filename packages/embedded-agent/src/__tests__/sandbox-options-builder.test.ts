@@ -426,6 +426,29 @@ describe('buildSandboxOptions', () => {
     ).rejects.toThrow(SandboxGitResolutionError);
   });
 
+  // Finding 3 (Overlay 4): `Options.sandbox` is handed
+  // to the SDK in-process and never written to a shared file on disk, so
+  // this module passes `sandboxConfigScratchDir: null` unconditionally --
+  // confirmed here directly (not merely inferred from the exact-equality
+  // "no git overlay" test above), since a future edit that accidentally
+  // wires in a non-null value would otherwise only show up as an
+  // unexplained extra `denyWrite` entry in an unrelated test.
+  it('never adds a sandbox-config-scratch-dir denial (Options.sandbox has no file-backed config to protect)', async () => {
+    const dir = await mkTmp('sandbox-options-no-scratch-dir-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });
+    // Only the home + git-common-dir overlays' own paths should appear --
+    // nothing else, in particular no `/tmp`-rooted or scratch-dir-shaped
+    // extra entry.
+    expect(result!.filesystem?.denyWrite).toEqual([
+      path.join(dir, '.git', 'hooks'),
+      path.join(dir, '.git', 'config'),
+      path.join(dir, '.git', 'config.worktree'),
+    ]);
+  });
+
   // Decision 1 (Issue #2365): this module's own `SandboxGitResolutionError`
   // export is now a RE-EXPORT of `sandbox-context-resolver.ts`'s class,
   // not a second, independently-declared class with the same name. A

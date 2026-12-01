@@ -25,6 +25,8 @@ import { COMPACT_TOOL_UNSUPPORTED_RESULT } from '../compact-tool.js';
 import type { SdkEngineDeps } from '../sdk-engine.js';
 import { buildUserMessageContent } from '../attachment-content.js';
 import type { EmbeddedAgentAttachment } from '@agent-console/shared';
+import { buildSrtSandboxWrapContext } from '../sandbox-srt-wrap.js';
+import { SandboxGitResolutionError } from '../sandbox-context-resolver.js';
 import {
   loadInstructions,
   formatMemoryHeader,
@@ -332,6 +334,60 @@ describe('runLoop — lifecycle', () => {
     });
     expect(await runLoop(io, factories)).toBe(1);
     expect(events.some((e) => e.type === 'fatal')).toBe(true);
+  });
+
+  // Findings 1/2: a sandbox-WRAP setup failure on the
+  // openai-api engine's path (a missing srt binary, or a git-resolution
+  // failure) must NEVER abort worker activation -- `initializeLoop`'s
+  // `buildSrtSandboxWrapContext` call sits inside the SAME try block that
+  // aborts the whole worker on an MCP-connect failure (the test
+  // immediately above), so a rejection there would emit `fatal` and exit
+  // 1 exactly like that case, which is the regression this PR fixes.
+  describe('openai-api sandbox-wrap setup failure never aborts worker activation (Findings 1/2)', () => {
+    it('a stubbed {status: "unavailable"} result (the missing-binary shape) still emits ready and exits 0 on shutdown -- no fatal event', async () => {
+      const { io, events } = makeIo([initCommand(), JSON.stringify({ v: 1, type: 'shutdown' })]);
+      const factories = makeFactories({
+        buildSrtSandboxWrapContext: async () => ({ status: 'unavailable' }),
+      });
+      expect(await runLoop(io, factories)).toBe(0);
+      expect(events[0]).toEqual({ v: 1, type: 'ready' });
+      expect(events.some((e) => e.type === 'fatal')).toBe(false);
+    });
+
+    it('the REAL buildSrtSandboxWrapContext, given a git-resolution failure (SandboxGitResolutionError) with resolvable binaries, still does not abort activation', async () => {
+      const dir = await makeTempDir();
+      // Wires the REAL function (not a stub returning 'unavailable'
+      // directly) so this test exercises the actual fix in
+      // `sandbox-srt-wrap.ts`: binaries resolvable, but
+      // `resolveSandboxContext`'s git resolution throws
+      // `SandboxGitResolutionError` -- the function must swallow it into
+      // `{status: 'unavailable'}` rather than let it propagate.
+      const factories = makeFactories({
+        buildSrtSandboxWrapContext: (config, cwd) =>
+          buildSrtSandboxWrapContext(config, cwd, {
+            env: { ASRT_BUN_PATH: '/usr/bin/env', ASRT_CLI_PATH: '/usr/bin/env' },
+            resolveSandboxContextDeps: {
+              homeDirImpl: () => '/home/fixture-user',
+              gitRevParseImpl: async () => {
+                throw new SandboxGitResolutionError('git rev-parse failed (exit 128): simulated missing git binary');
+              },
+            },
+          }),
+      });
+      const initWithSandbox = initCommand({
+        sandboxConfig: {
+          enabled: true,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: [], allow: [], ask: [] },
+        },
+        context: { sessionId: 's', workerId: 'w', cwd: dir },
+      });
+      const { io, events } = makeIo([initWithSandbox, JSON.stringify({ v: 1, type: 'shutdown' })]);
+      expect(await runLoop(io, factories)).toBe(0);
+      expect(events[0]).toEqual({ v: 1, type: 'ready' });
+      expect(events.some((e) => e.type === 'fatal')).toBe(false);
+    });
   });
 
   it('waits out the drain timeout (~2.5s, not the pre-bump 2s) before exiting on shutdown when the in-flight turn never settles', async () => {

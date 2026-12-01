@@ -38,12 +38,25 @@ import type { SandboxContext } from './sandbox-context-resolver.js';
  * non-allowlisted domain (no callback means ASRT's own fallback is denial)
  * -- the shipping-path smoke asserts this directly instead of a unit-level
  * design measurement, per the Issue.
+ *
+ * `sandboxConfigScratchDir` (Finding 3 / Overlay 4):
+ * the FIXED, shared parent directory `sandbox-srt-wrap.ts`'s
+ * `prepareSrtInvocation` writes this very call's own config file under
+ * (`resolveSrtConfigScratchDir()`), resolved by the caller and passed in
+ * here so every one of this OS user's own sandboxed `Bash` calls
+ * deny-writes that path -- closing the race where a SIBLING worker's own
+ * `allowWrite` happening to cover it could overwrite another call's
+ * in-flight config file before `srt` reads it. See
+ * `embedded-agent-sandbox-hardening.ts`'s header comment for the full
+ * mechanism. Always required (never `null`) -- this mapper's one caller
+ * always has a file-backed config to protect.
  */
 export function buildSrtSandboxConfig(
   config: EmbeddedAgentSandboxConfig,
   context: SandboxContext,
+  sandboxConfigScratchDir: string,
 ): SandboxRuntimeConfig {
-  const hardened = applyHardeningOverlays(config, context);
+  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDir });
 
   return {
     filesystem: {

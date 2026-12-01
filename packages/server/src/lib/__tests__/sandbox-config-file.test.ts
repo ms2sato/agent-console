@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
-import { writeSandboxConfigFile, deleteSandboxConfigFileSafely } from '../sandbox-config-file.js';
+import {
+  writeSandboxConfigFile,
+  deleteSandboxConfigFileSafely,
+  resolveSandboxConfigScratchDir,
+} from '../sandbox-config-file.js';
 import { getConfigDir } from '../config.js';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 
@@ -61,5 +65,16 @@ describe('writeSandboxConfigFile / deleteSandboxConfigFileSafely', () => {
     await expect(
       deleteSandboxConfigFileSafely(`${getConfigDir()}/sandbox-configs/does-not-exist.json`),
     ).resolves.toBeUndefined();
+  });
+
+  // Finding 3 (Overlay 4): this export is the single
+  // source of the FIXED scratch-dir path `caller-command-execution.ts`
+  // passes into `buildAsrtSandboxConfig` as `sandboxConfigScratchDir` --
+  // it must stay in lockstep with where `writeSandboxConfigFile` actually
+  // writes, or the overlay would protect the WRONG directory.
+  it('resolveSandboxConfigScratchDir matches the directory writeSandboxConfigFile actually writes under', async () => {
+    const filePath = await writeSandboxConfigFile(SAMPLE_CONFIG);
+    expect(resolveSandboxConfigScratchDir()).toBe(`${getConfigDir()}/sandbox-configs`);
+    expect(filePath.startsWith(`${resolveSandboxConfigScratchDir()}/`)).toBe(true);
   });
 });

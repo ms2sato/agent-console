@@ -20,7 +20,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 import {
   resolveSandboxContext,
@@ -88,13 +87,35 @@ export async function resolveSrtBinaryPaths(
  * Builds the per-activation {@link BashSandboxWrapContext} from the `init`
  * command's `sandboxConfig` and the loop's own `cwd`. Returns `undefined`
  * when `config` is `null` (sandbox disabled or unresolved server-side).
- * Otherwise resolves the sandbox context (home dir, git dirs) via the
- * shared `resolveSandboxContext`, resolves the `srt` binary paths via
- * {@link resolveSrtBinaryPaths}, and returns `{status: 'unavailable'}` when
- * either binary cannot be resolved -- never throws for that case, only for
- * a genuine git-resolution failure propagated from `resolveSandboxContext`
- * (mirrors `buildSandboxOptions`'s own propagation of a non-"not a git
- * repository" failure).
+ * Otherwise resolves the `srt` binary paths via {@link resolveSrtBinaryPaths}
+ * FIRST, and only then resolves the sandbox context (home dir, git dirs)
+ * via the shared `resolveSandboxContext`. Returns `{status: 'unavailable'}`
+ * when either binary cannot be resolved, OR when context resolution throws
+ * -- **this function never throws/rejects**, by design.
+ *
+ * **Never propagating a git-resolution failure is a DELIBERATE, documented
+ * narrowing from D2's own `sandbox-options-builder.ts`'s
+ * `buildSandboxOptions`, which DOES let a non-"not a git repository" git
+ * failure (`SandboxGitResolutionError` -- e.g. a missing `git` binary)
+ * propagate and abort the SDK engine's construction.** That is D2's own
+ * accepted design and is unrelated to, and unchanged by, this module. PR
+ * E's own requirement is broader than the srt-path case alone: per the
+ * Orchestrator's fail-closed-granularity directive (recorded in
+ * `docs/design/embedded-agent-os-sandbox.md`'s "Layer 2 PR E" section), NO
+ * sandbox-SETUP failure on the openai-api engine's path may ever block
+ * worker activation -- only a `Bash` TOOL CALL itself fails closed, per
+ * call, via `BashSandboxWrapContext`'s `'unavailable'` status (see
+ * `bash.ts`'s `execute`). A future reader must not "fix" this to match D2's
+ * propagating behavior; the two are intentionally different, because
+ * `initializeLoop`'s call site (`main.ts`) sits inside the SAME `try` block
+ * that aborts the whole worker on an MCP-connect failure -- an uncaught
+ * rejection here would reach that same `catch` and emit a `fatal` event,
+ * exactly the outcome this PR exists to prevent (* Findings 1/2).
+ *
+ * Binaries are resolved before git context (not concurrently) so a missing
+ * `ASRT_CLI_PATH`/`ASRT_BUN_PATH` short-circuits without ever attempting
+ * git resolution at all -- there is no point resolving context for a wrap
+ * that can never run.
  */
 export async function buildSrtSandboxWrapContext(
   config: EmbeddedAgentSandboxConfig | null,
@@ -103,12 +124,15 @@ export async function buildSrtSandboxWrapContext(
 ): Promise<BashSandboxWrapContext | undefined> {
   if (config === null) return undefined;
 
-  const [context, binaries] = await Promise.all([
-    resolveSandboxContext(cwd, deps.resolveSandboxContextDeps),
-    resolveSrtBinaryPaths(deps.env),
-  ]);
-
+  const binaries = await resolveSrtBinaryPaths(deps.env);
   if (binaries === null) {
+    return { status: 'unavailable' };
+  }
+
+  let context: SandboxContext;
+  try {
+    context = await resolveSandboxContext(cwd, deps.resolveSandboxContextDeps);
+  } catch {
     return { status: 'unavailable' };
   }
 
@@ -121,29 +145,73 @@ export async function buildSrtSandboxWrapContext(
   };
 }
 
-/** What `bash.ts` needs to spawn the wrapped command, plus how to release the per-call config file afterward. */
+/**
+ * The FIXED, per-OS-user parent directory every per-call `srt` config file
+ * lives under (as a fresh `fs.mkdtemp`'d subdirectory per call -- see
+ * {@link prepareSrtInvocation}). FIXED (never random) specifically so it
+ * can be passed to `buildSrtSandboxConfig` as `sandboxConfigScratchDir`
+ * (Finding 3 / Overlay 4): every one of THIS OS
+ * user's own sandboxed `Bash` calls then deny-writes this exact path,
+ * regardless of that call's own `allowWrite` -- closing the race where a
+ * SIBLING worker's own permissive policy (e.g. `allowWrite` covering
+ * `os.tmpdir()`) could watch this directory, see a new call's config file
+ * appear, and overwrite it with a different policy before `srt` reads it.
+ *
+ * The uid suffix keeps two different OS users (multi-user mode) from
+ * colliding on, or inheriting ownership of, the same directory -- without
+ * it, the FIRST OS user to create this fixed path at `0o700` would make it
+ * permanently inaccessible to every OTHER OS user's own worker, not just
+ * unsafe. `process.getuid` is POSIX-only (this is a Linux-only deploy); the
+ * `process.pid` fallback only protects within a single process's own
+ * lifetime, which is still strictly better than a shared, predictable path
+ * on a platform where this branch is unreachable in practice.
+ */
+export function resolveSrtConfigScratchDir(): string {
+  const suffix = process.getuid?.() ?? process.pid;
+  return path.join(os.tmpdir(), `agent-console-srt-configs-${suffix}`);
+}
+
+/** What `bash.ts` needs to spawn the wrapped command, plus how to release the per-call config directory afterward. */
 export interface PreparedSrtInvocation {
   spawnOverride: { bin: string; args: string[] };
-  /** Best-effort delete of the per-call config file. Never throws. */
+  /** Best-effort delete of the per-call config directory (recursive). Never throws. */
   cleanup(): Promise<void>;
 }
 
 /**
- * Builds the per-`Bash`-call `SandboxRuntimeConfig`, writes it to a fresh,
- * uniquely-named file under `os.tmpdir()`, and returns the argv to spawn
- * `srt` with plus a cleanup callback that deletes that file.
+ * Builds the per-`Bash`-call `SandboxRuntimeConfig`, writes it to a fresh
+ * file inside a freshly `fs.mkdtemp`'d (mode `0o700`) subdirectory of the
+ * FIXED {@link resolveSrtConfigScratchDir}, and returns the argv to spawn
+ * `srt` with plus a cleanup callback that removes that whole subdirectory.
  *
- * No elevation and no shared/trusted-dir concern here (unlike PR C's
- * gateway, `lib/sandbox-config-file.ts`): the subprocess already runs as
- * the correct, already-isolated-per-worker OS user, and nothing else reads
- * this directory.
+ * Two layers of protection, not one (Finding 3):
+ * - PRIMARY, same-OS-user cross-worker case: the FIXED parent directory is
+ *   added to every built config's own `denyWrite` (via
+ *   `buildSrtSandboxConfig`'s `sandboxConfigScratchDir` parameter) --
+ *   UNCONDITIONALLY, regardless of that worker's own `allowWrite`. This is
+ *   what structurally closes the race (see {@link resolveSrtConfigScratchDir}'s
+ *   own doc comment).
+ * - DEFENSE IN DEPTH, cross-OS-user case (multi-user mode): the per-call
+ *   `mkdtemp` subdirectory's mode `0o700` keeps a DIFFERENT OS user's own
+ *   process from reading or writing it at the OS level, even if that
+ *   different user somehow guessed its random name -- mode `0700` alone
+ *   does NOT protect against a SAME-uid sibling worker, which is exactly
+ *   why the primary mechanism above exists.
+ *
+ * No elevation here either way: the subprocess already runs as the
+ * correct, already-isolated-per-worker OS user for its whole life (unlike
+ * PR C's gateway, `lib/sandbox-config-file.ts`, which may cross OS users).
  */
 export async function prepareSrtInvocation(
   wrap: Extract<BashSandboxWrapContext, { status: 'enabled' }>,
   command: string,
 ): Promise<PreparedSrtInvocation> {
-  const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context);
-  const configFilePath = path.join(os.tmpdir(), `agent-console-srt-config-${randomUUID()}.json`);
+  const scratchDir = resolveSrtConfigScratchDir();
+  await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
+  const callDir = await fs.mkdtemp(path.join(scratchDir, 'call-'));
+
+  const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context, scratchDir);
+  const configFilePath = path.join(callDir, 'config.json');
   await Bun.write(configFilePath, JSON.stringify(srtConfig));
 
   return {
@@ -153,10 +221,10 @@ export async function prepareSrtInvocation(
     },
     cleanup: async () => {
       try {
-        await fs.rm(configFilePath, { force: true });
+        await fs.rm(callDir, { recursive: true, force: true });
       } catch (err) {
         console.warn(
-          `Failed to delete per-command sandbox config file ${configFilePath}: ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to delete per-command sandbox config directory ${callDir}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     },

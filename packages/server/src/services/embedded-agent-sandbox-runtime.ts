@@ -77,6 +77,18 @@ export interface BuildAsrtSandboxConfigOpts {
    * never be denied) and for a `cwd` outside any git working tree.
    */
   gitRedirectFile: string | null;
+  /**
+   * Overlay 4's anchor (Finding 3): the FIXED, shared
+   * parent directory every `spawnCallerCommand` call writes its own
+   * per-command sandbox config file under
+   * (`resolveSandboxConfigScratchDir()`, `lib/sandbox-config-file.ts`).
+   * Unlike `gitRedirectFile`, this is REQUIRED (never `null`) -- this
+   * gateway ALWAYS writes a config file to this fixed directory whenever
+   * it reaches this mapper at all, so there is always something to
+   * protect. See `embedded-agent-sandbox-hardening.ts`'s header comment
+   * for the race this closes.
+   */
+  sandboxConfigScratchDir: string;
 }
 
 /**
@@ -93,7 +105,7 @@ export function buildAsrtSandboxConfig(
   config: EmbeddedAgentSandboxConfig,
   opts: BuildAsrtSandboxConfigOpts,
 ): SandboxRuntimeConfig {
-  const { homeDir, gitCommonDir, gitDir, gitRedirectFile } = opts;
+  const { homeDir, gitCommonDir, gitDir, gitRedirectFile, sandboxConfigScratchDir } = opts;
 
   // `gitCommonDir`, `gitDir` and `gitRedirectFile` are all ABSOLUTE paths
   // the caller resolved via real `git rev-parse` calls, run AS THE TARGET
@@ -102,13 +114,16 @@ export function buildAsrtSandboxConfig(
   // bug this module used to have). `homeDir` is likewise resolved by the
   // CALLER for the actual OS user the wrapped command runs as -- see
   // `BuildAsrtSandboxConfigOpts.homeDir`'s doc comment for why this function
-  // never calls `os.homedir()` itself. This function is now a pure
-  // pass-through of all four into the shared hardening core.
+  // never calls `os.homedir()` itself. `sandboxConfigScratchDir` (Overlay 4,
+  // Finding 3) is likewise resolved by the caller
+  // (`resolveSandboxConfigScratchDir()`). This function is now a pure
+  // pass-through of all five into the shared hardening core.
   const hardened = applyHardeningOverlays(config, {
     homeDir,
     gitCommonDir,
     gitDir,
     gitRedirectFile,
+    sandboxConfigScratchDir,
   });
 
   return {

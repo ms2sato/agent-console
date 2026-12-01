@@ -24,6 +24,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));
@@ -44,6 +45,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.filesystem.denyWrite.filter((p) => p === path.join(GIT_COMMON, 'hooks'))).toHaveLength(1);
@@ -60,6 +62,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
+      sandboxConfigScratchDir: null,
     });
 
     // The allow entry is untouched (overlay never reads/removes allow*)...
@@ -77,6 +80,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: null,
       gitDir: null,
       gitRedirectFile: null,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.filesystem.denyWrite).toEqual([]);
@@ -91,6 +95,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: null,
       gitRedirectFile: null,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));
@@ -104,6 +109,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: null,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.filesystem.denyWrite).not.toContain(REDIRECT);
@@ -120,6 +126,7 @@ describe('applyHardeningOverlays', () => {
       gitCommonDir: GIT_COMMON,
       gitDir: GIT_DIR,
       gitRedirectFile: REDIRECT,
+      sandboxConfigScratchDir: null,
     });
 
     expect(result.network).toEqual(config.network);
@@ -127,5 +134,104 @@ describe('applyHardeningOverlays', () => {
     expect(result.enabled).toBe(false);
     // Never writes the socket-wide allow (Overlay 1: absence-by-construction).
     expect('allowAllUnixSockets' in result.network).toBe(false);
+  });
+
+  describe('Overlay 4: protect the shared sandbox-config scratch directory (Finding 3)', () => {
+    const SCRATCH_DIR = '/tmp/agent-console-srt-configs-1000';
+
+    it('adds sandboxConfigScratchDir to denyWrite when non-null', () => {
+      const result = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDir: SCRATCH_DIR,
+      });
+
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+    });
+
+    it('omits it entirely when null (D2: no file-backed config to protect)', () => {
+      const result = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDir: null,
+      });
+
+      expect(result.filesystem.denyWrite).toEqual([]);
+    });
+
+    it('is gated independently of the git-metadata overlays (present alongside an omitted git overlay, and vice versa)', () => {
+      const withScratchNoGit = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDir: SCRATCH_DIR,
+      });
+      expect(withScratchNoGit.filesystem.denyWrite).toEqual([SCRATCH_DIR]);
+
+      const withGitNoScratch = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: GIT_COMMON,
+        gitDir: GIT_DIR,
+        gitRedirectFile: REDIRECT,
+        sandboxConfigScratchDir: null,
+      });
+      expect(withGitNoScratch.filesystem.denyWrite).not.toContain(SCRATCH_DIR);
+    });
+
+    it('dedupes a scratch-dir path already present in the input', () => {
+      const config = emptyConfig();
+      config.filesystem.denyWrite.push(SCRATCH_DIR);
+
+      const result = applyHardeningOverlays(config, {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDir: SCRATCH_DIR,
+      });
+
+      expect(result.filesystem.denyWrite.filter((p) => p === SCRATCH_DIR)).toHaveLength(1);
+    });
+
+    it('deny wins over an existing allow entry for the same path -- an aggressively permissive allowWrite (e.g. covering /tmp) does not remove the denial', () => {
+      const config = emptyConfig();
+      config.filesystem.allowWrite.push('/tmp');
+
+      const result = applyHardeningOverlays(config, {
+        homeDir: HOME,
+        gitCommonDir: null,
+        gitDir: null,
+        gitRedirectFile: null,
+        sandboxConfigScratchDir: SCRATCH_DIR,
+      });
+
+      // allowWrite is passed through unchanged -- the overlay never reads it.
+      expect(result.filesystem.allowWrite).toContain('/tmp');
+      // ...but denyWrite also carries the scratch dir, so a deny-over-allow
+      // consumer (ASRT) sees both and the deny wins downstream.
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+    });
+
+    it('combines with Overlays 2/3 in one call, with no cross-overlay duplication', () => {
+      const result = applyHardeningOverlays(emptyConfig(), {
+        homeDir: HOME,
+        gitCommonDir: GIT_COMMON,
+        gitDir: GIT_DIR,
+        gitRedirectFile: REDIRECT,
+        sandboxConfigScratchDir: SCRATCH_DIR,
+      });
+
+      expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'hooks'));
+      expect(result.filesystem.denyWrite).toContain(path.join(GIT_COMMON, 'config'));
+      expect(result.filesystem.denyWrite).toContain(path.join(GIT_DIR, 'config.worktree'));
+      expect(result.filesystem.denyWrite).toContain(REDIRECT);
+      expect(result.filesystem.denyWrite).toContain(SCRATCH_DIR);
+      expect(result.filesystem.denyWrite).toHaveLength(5);
+    });
   });
 });

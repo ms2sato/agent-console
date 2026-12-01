@@ -18,6 +18,7 @@ import { getConfigDir } from '../../lib/config.js';
 import { GitError } from '../../lib/git.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { buildAsrtSandboxConfig } from '../embedded-agent-sandbox-runtime.js';
+import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
@@ -335,8 +336,15 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
       gitDir: '/some/worktree/.git',
       // Plain clone, cwd IS the top level -- no redirect file.
       gitRedirectFile: null,
+      sandboxConfigScratchDir: resolveSandboxConfigScratchDir(),
     });
     expect(written).toEqual(expectedConfig);
+    // Finding 3 (Overlay 4): directly, not merely via
+    // the `expectedConfig` round trip above -- the written config's own
+    // denyWrite must name the FIXED scratch directory this very call's
+    // file lives under.
+    expect(written.filesystem.denyWrite).toContain(resolveSandboxConfigScratchDir());
+    expect(configFilePath.startsWith(`${resolveSandboxConfigScratchDir()}/`)).toBe(true);
 
     // The cleanup is attached to the returned subprocess's `exited` promise
     // via `.finally()`, not run synchronously -- wait for that microtask to
@@ -861,6 +869,7 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
         gitDir: '/some/worktree/.git',
         // "Not a git repository" -- synthetic fallback, no redirect file.
         gitRedirectFile: null,
+        sandboxConfigScratchDir: resolveSandboxConfigScratchDir(),
       });
       expect(written).toEqual(expectedConfig);
 
