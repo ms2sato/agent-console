@@ -184,6 +184,36 @@ export interface BuildSandboxOptionsDeps {
  * `docs/design/embedded-agent-os-sandbox.md`'s "Layer 2 PR D2" section for
  * both readings.
  *
+ * **Also always sets `network.strictAllowlist: true` (Orchestrator
+ * directive, #2364) -- a DIFFERENT mechanism than the three above.** The
+ * three above close a LEAK (a settings-sourced override reaching the live
+ * sandbox when our own key is absent); `strictAllowlist` is what makes
+ * `allowedDomains` itself FUNCTION as a restriction AT ALL, regardless of
+ * any override. Measured directly (zero-cost stub harness, same `--d2`
+ * domain negative control cited above): with `strictAllowlist` unset, a
+ * domain excluded from `allowedDomains` was STILL reachable -- `allowedDomains`
+ * imposed no restriction whatsoever, not merely a widenable one. `--m1`'s
+ * own hand-built `Options.sandbox` literal (`sandboxBlock()`) had always
+ * set this field, so its OWN domain-restriction measurements were never
+ * affected -- the gap was specific to this function never carrying it
+ * through to the live sandbox. In the interactive TUI, a connection
+ * attempt to a non-allowlisted domain is normally routed to a permission
+ * PROMPT ("ask the human"); this engine's `permissionMode:
+ * 'bypassPermissions'` auto-approves every such prompt, which is what
+ * turned "ask" into "silently allow" for Bash-originated network calls --
+ * the opposite of the headless default this field restores (separately
+ * confirmed: a real, non-interactive `claude -p` session was measured
+ * refusing an out-of-allowlist domain outright, RC 56 -- deny-by-default
+ * is the correct headless behavior, matching what the TUI's own
+ * permission model intends when nobody is present to answer the prompt).
+ * Scope, confirmed by probe (not merely reasoned): this change is Bash-
+ * subprocess-only -- the embedded agent's own Anthropic API traffic and
+ * its MCP traffic both happen in the parent SDK process, outside the
+ * sandboxed Bash tool entirely, and were measured unaffected by this field
+ * (a scripted turn still completes normally, reaching the stub Anthropic
+ * API, in the SAME session where a Bash-originated non-allowlisted domain
+ * is denied).
+ *
  * **The remaining boolean fields `SandboxSettingsSchema` declares --
  * `autoAllowBashIfSandboxed`, `network.allowManagedDomainsOnly`, and
  * `filesystem.allowManagedReadPathsOnly` -- are deliberately left unset,
@@ -240,6 +270,27 @@ export async function buildSandboxOptions(
       // explicit regardless of `config`'s own fields.
       allowAllUnixSockets: false,
       allowLocalBinding: false,
+      // Set unconditionally (Orchestrator directive, #2364): without this,
+      // `allowedDomains` above is NOT a restrictive allowlist at all --
+      // every domain is reachable from the sandboxed Bash tool regardless
+      // of `allowedDomains`'s own contents. Measured directly (zero-cost
+      // stub harness, `probe-sdk-sandbox-settings-interaction.ts --d2`'s
+      // domain negative control): a domain excluded from `allowedDomains`
+      // was STILL reachable with this field unset, and correctly denied
+      // once it was set (`--m1`'s own hand-built `Options.sandbox`
+      // literal, `sandboxBlock()`, already relied on this -- this function
+      // had simply never carried it through). In the interactive TUI, an
+      // out-of-allowlist domain is normally routed to a permission
+      // PROMPT; this engine's `permissionMode: 'bypassPermissions'`
+      // (`buildOptions()`, sdk-engine.ts) auto-approves every such prompt
+      // with nobody to ask, which silently turned "ask" into "allow" for
+      // Bash-originated network calls -- the opposite of the headless
+      // default this field restores (a real, non-interactive `claude -p`
+      // session was separately measured refusing an out-of-allowlist
+      // domain outright, confirming deny-by-default is the correct
+      // headless behavior, not an escalation beyond what the TUI's own
+      // permission model intends).
+      strictAllowlist: true,
     },
   };
 }

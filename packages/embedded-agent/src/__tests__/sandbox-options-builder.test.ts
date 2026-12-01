@@ -51,6 +51,25 @@ async function isolatedGitEnv(): Promise<Record<string, string>> {
   // leak this whole file exists to test, now against the test's own
   // setup rather than the production call under test.
   for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
+  // Strip command-scope config-injection vars too (CodeRabbit finding,
+  // PR #2364 4th review): `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/
+  // `GIT_CONFIG_VALUE_n` is a SEPARATE, higher-precedence mechanism than
+  // `GIT_CONFIG_GLOBAL` (git's own docs: these "override values in
+  // configuration files"), so an inherited triple could re-enable
+  // `commit.gpgsign` or similar regardless of the scratch config this
+  // fixture writes above -- `GIT_CONFIG`/`GIT_CONFIG_PARAMETERS` are the
+  // older single-value forms of the same hazard. Mirrors
+  // `packages/server/src/__tests__/utils/scratch-git.ts`'s
+  // `sanitizeInheritedGitEnv`'s exact scrub list for these keys (that
+  // helper is not importable from this package -- TS6059, see this
+  // file's own header comment -- hence the inline duplication).
+  for (const key of Object.keys(env)) {
+    if (key === 'GIT_CONFIG' || key === 'GIT_CONFIG_PARAMETERS' || key === 'GIT_CONFIG_COUNT') {
+      delete env[key];
+    } else if (key.startsWith('GIT_CONFIG_KEY_') || key.startsWith('GIT_CONFIG_VALUE_')) {
+      delete env[key];
+    }
+  }
   return env;
 }
 
@@ -79,7 +98,7 @@ describe('buildSandboxOptions', () => {
     expect(gitCalled).toBe(false);
   });
 
-  it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands/allowAllUnixSockets/allowLocalBinding/filesystem.disabled regardless of input (Orchestrator directive, #2364 -- closes a settings-sourced widen)', async () => {
+  it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands/allowAllUnixSockets/allowLocalBinding/filesystem.disabled/strictAllowlist regardless of input (Orchestrator directive, #2364 -- closes a settings-sourced widen and a missing-enforcement gap)', async () => {
     const dir = await mkTmp('sandbox-options-plain-');
     const env = await isolatedGitEnv();
     const init = Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
@@ -97,6 +116,9 @@ describe('buildSandboxOptions', () => {
     expect(result!.network?.allowAllUnixSockets).toBe(false);
     expect(result!.network?.allowLocalBinding).toBe(false);
     expect(result!.filesystem?.disabled).toBe(false);
+    // Without this, allowedDomains is not a restriction at all (measured,
+    // PR #2364 3rd review's domain negative control).
+    expect(result!.network?.strictAllowlist).toBe(true);
   });
 
   it('a plain clone gets home overlays but no git-redirect-file overlay', async () => {
@@ -321,6 +343,56 @@ describe('buildSandboxOptions', () => {
     } finally {
       if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
       else process.env.GIT_CEILING_DIRECTORIES = saved;
+    }
+  });
+
+  it('GIT_OBJECT_DIRECTORY specifically: pointed at a NONEXISTENT path alone (none of the other five vars set), the mapper still finds the real repository (CodeRabbit finding, PR #2364 4th review)', async () => {
+    // The combined test above points GIT_OBJECT_DIRECTORY at an EXISTING,
+    // valid objects directory (the decoy repo's own, since the decoy is a
+    // real `git init`'d repo) -- git's own discovery check accepts an
+    // accessible object-directory override, so that case would pass
+    // identically even if the mapper retained GIT_OBJECT_DIRECTORY while
+    // stripping the other five (its own coverage rides on theirs, not on
+    // itself). A NONEXISTENT object directory is the shape that actually
+    // makes git misreport a valid repository as absent -- measured
+    // directly below, matching this module's own fail-open concern.
+    const mainDir = await mkTmp('sandbox-options-objdir-main-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
+    const commit = Bun.spawnSync(['git', 'commit', '--allow-empty', '-m', 'init'], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    expect(commit.exitCode).toBe(0);
+
+    const nonexistentObjectDir = path.join(mainDir, 'does-not-exist-objects');
+    const saved = process.env.GIT_OBJECT_DIRECTORY;
+    process.env.GIT_OBJECT_DIRECTORY = nonexistentObjectDir;
+    try {
+      // Sanity / positive control FIRST: confirm plain git, with ONLY
+      // this override in place, genuinely misreports the valid repository
+      // as absent -- measured, not assumed from the module's own doc
+      // comment.
+      const sanity = Bun.spawnSync(['git', 'rev-parse', '--show-toplevel'], {
+        cwd: mainDir,
+        env: { ...env, GIT_OBJECT_DIRECTORY: nonexistentObjectDir },
+        stdout: 'ignore',
+        stderr: 'pipe',
+      });
+      expect(sanity.exitCode).not.toBe(0);
+      expect(sanity.stderr.toString()).toContain('not a git repository');
+
+      // Now confirm the mapper (which strips GIT_OBJECT_DIRECTORY
+      // specifically before its own internal git rev-parse spawns) still
+      // finds the real repository's git metadata.
+      const result = await buildSandboxOptions(emptyConfig(), mainDir, { homeDirImpl: () => HOME });
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+    } finally {
+      if (saved === undefined) delete process.env.GIT_OBJECT_DIRECTORY;
+      else process.env.GIT_OBJECT_DIRECTORY = saved;
     }
   });
 

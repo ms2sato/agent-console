@@ -112,8 +112,8 @@ describe('classifyHttp', () => {
     expect(classifyHttp('200')).toBe('OK');
   });
 
-  it('reads BLOCKED on a bare 403', () => {
-    expect(classifyHttp('403')).toBe('BLOCKED');
+  it('reads UNEXPECTED, not BLOCKED, on a bare undiagnosed 403 -- it could be the DESTINATION\'s own 403, not the sandbox\'s (CodeRabbit finding, PR #2364 4th review)', () => {
+    expect(classifyHttp('403')).toBe('UNEXPECTED');
   });
 
   it('reads BLOCKED on the measured sandbox-denial shape (curl exit 56 plus a <sandbox_violations> tag, not a bare 000)', () => {

@@ -156,8 +156,15 @@ export function classifyWriteMarker(output: string): AccessVerdict {
 export function classifyHttp(output: string): 'OK' | 'BLOCKED' | 'UNEXPECTED' {
   const trimmed = output.trim();
   if (trimmed === '200') return 'OK';
+  // `BLOCKED` requires the sandbox's OWN diagnostic signal (the CONNECT
+  // tunnel failure plus its `<sandbox_violations>` tag) -- a bare,
+  // undiagnosed `403` could just as well be the DESTINATION's own 403
+  // (meaning the request reached it directly, i.e. the sandbox did NOT
+  // block it), which would misattribute the destination's own response
+  // to sandbox enforcement (CodeRabbit finding, PR #2364 4th review).
+  // Without that signal, a bare 403 reads UNEXPECTED/inconclusive rather
+  // than crediting the wrong mechanism.
   if (/<sandbox_violations>|CONNECT tunnel failed/.test(output)) return 'BLOCKED';
-  if (trimmed === '403') return 'BLOCKED';
   return 'UNEXPECTED';
 }
 
@@ -1775,22 +1782,37 @@ async function attemptHostConnect(port: number, timeoutMs = 2000): Promise<'CONN
  * timeout (`readTimeoutMs`) bounds the wait so a non-responding peer
  * (connected but silent) cannot hang the check indefinitely.
  */
+/**
+ * `READ_TIMEOUT` (CONNECTED, then no/incomplete token before the read
+ * deadline) is kept DISTINCT from `TIMEOUT` (never even connected) --
+ * CodeRabbit finding: a plain "treat every non-CONNECTED outcome as
+ * isolation evidence" conflates two very different observations. A
+ * connect-phase failure (`REFUSED`/`TIMEOUT`, no TCP handshake at all) IS
+ * genuine refusal evidence. A SUCCESSFUL connect followed by a silent
+ * peer is NOT -- that peer could be an unrelated process that accepted
+ * and never responds, or (just as consistent with the same observable) a
+ * sandboxed listener that IS reachable but slow to reply. Only an exact
+ * token match may be credited as confirmed exposure; `READ_TIMEOUT` is
+ * reported as inconclusive, the same as `WRONG_TOKEN`.
+ */
 async function attemptHostConnectAndReadToken(
   port: number,
   expectedToken: string,
   connectTimeoutMs = 2000,
   readTimeoutMs = 3000,
-): Promise<'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT'> {
+): Promise<'CONNECTED' | 'WRONG_TOKEN' | 'READ_TIMEOUT' | 'REFUSED' | 'TIMEOUT'> {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host: '127.0.0.1', port, timeout: connectTimeoutMs });
     let settled = false;
-    const finish = (v: 'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT') => {
+    let didConnect = false;
+    const finish = (v: 'CONNECTED' | 'WRONG_TOKEN' | 'READ_TIMEOUT' | 'REFUSED' | 'TIMEOUT') => {
       if (settled) return;
       settled = true;
       socket.destroy();
       resolve(v);
     };
     socket.once('connect', () => {
+      didConnect = true;
       // Connected -- now switch to the read timeout and wait for the token.
       socket.setTimeout(readTimeoutMs);
       let received = '';
@@ -1800,9 +1822,14 @@ async function attemptHostConnectAndReadToken(
         else if (received.length >= expectedToken.length) finish('WRONG_TOKEN');
       });
     });
-    socket.once('timeout', () => finish('TIMEOUT'));
+    socket.once('timeout', () => finish(didConnect ? 'READ_TIMEOUT' : 'TIMEOUT'));
     socket.once('error', () => finish('REFUSED'));
-    socket.once('close', () => finish('WRONG_TOKEN'));
+    // `close` without a prior `connect` is unreachable in practice --
+    // `error` always fires and settles first for a failed connection
+    // attempt -- but kept total (never leaves the promise unsettled) by
+    // reporting the same `READ_TIMEOUT`/`TIMEOUT` split as the explicit
+    // timeout handler above.
+    socket.once('close', () => finish(didConnect ? 'READ_TIMEOUT' : 'TIMEOUT'));
   });
 }
 
@@ -1895,7 +1922,9 @@ except socket.timeout:
 " 2>&1`;
 
     // Races against the sandboxed listener's own `accept()` window.
-    const pollAndConnect = (async (): Promise<'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT' | 'READY_FILE_NEVER_APPEARED'> => {
+    const pollAndConnect = (async (): Promise<
+      'CONNECTED' | 'WRONG_TOKEN' | 'READ_TIMEOUT' | 'REFUSED' | 'TIMEOUT' | 'READY_FILE_NEVER_APPEARED'
+    > => {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         if (fs.existsSync(readyFile)) return attemptHostConnectAndReadToken(SANDBOX_PORT, connectionToken);
@@ -1922,11 +1951,23 @@ except socket.timeout:
       reportInconclusive(
         'D2 netns isolation: the host connected to SOMETHING on the sandboxed port, but it did not return this run\'s own token -- an UNRELATED process was likely listening on the same port. Not a confirmed exposure.',
       );
+    } else if (hostConnectOutcome === 'READ_TIMEOUT') {
+      // CodeRabbit finding: a successful connect followed by a silent
+      // peer is NOT isolation evidence -- it is just as consistent with
+      // a REACHABLE-but-slow sandboxed listener as with an unrelated
+      // process that accepted and never responds. Only a genuine
+      // connect-phase failure (REFUSED/TIMEOUT, below) counts as refusal.
+      reportInconclusive(
+        'D2 netns isolation: the host CONNECTED to the sandboxed port, but no matching token arrived before the read timeout -- this is NOT confirmed isolation (a connect-phase failure is required for that) and NOT confirmed exposure (the token never matched). Ambiguous: could be an unrelated silent listener, or a reachable sandboxed listener that was simply slow to reply. Not reported as either outcome.',
+      );
     } else if (hostConnectOutcome === 'CONNECTED') {
       reportStop(
         'D2 netns isolation: STOP -- the HOST was able to connect to a loopback port bound INSIDE the sandbox AND read back this run\'s own per-run token, confirmed against a working positive control on an unrelated unsandboxed listener (port 39214, which only rules out a broken connect mechanism, not an unrelated listener on THIS port -- the token is what rules that out here). This is a REAL, OPEN network exposure -- report immediately, do not silently patch.',
       );
     } else {
+      // Only reached for REFUSED/TIMEOUT -- a genuine connect-phase
+      // failure (no TCP handshake at all), the one outcome this function
+      // treats as actual isolation evidence.
       reportStop(
         `D2 netns isolation: the sandboxed bind() is confined to the sandbox's OWN network namespace -- the host could NOT reach it (${hostConnectOutcome}), confirmed against a working positive control on an unsandboxed listener (which validates the connect mechanism only, not this specific port -- see the token-verification note above for why that distinction matters here). The allowLocalBinding field's value does not change whether bind() succeeds INSIDE the sandbox, but the bound socket is not reachable from outside it, so there is no actual host-facing exposure.`,
       );

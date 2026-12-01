@@ -363,8 +363,17 @@ async function runPoisonedWriteInChildProcess(
   agentConsoleHome: string,
   poison: boolean,
 ): Promise<GatewayResult> {
+  // The six GIT_LOCATION_ENV_VARS keys are stripped from the COPIED env
+  // in BOTH arms first (CodeRabbit finding: the "clean" control is not
+  // actually clean otherwise -- the child would still inherit any real
+  // value this SMOKE's own parent environment happens to carry, which
+  // would undermine its role as the baseline the poisoned arm is compared
+  // against), then the decoy values are added back ONLY for the poisoned
+  // arm.
+  const basePoisonedEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
+  for (const key of GIT_LOCATION_ENV_VARS) delete basePoisonedEnv[key];
   const poisonedEnv: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+    ...basePoisonedEnv,
     AUTH_MODE: 'multi-user',
     AGENT_CONSOLE_HOME: agentConsoleHome,
     ...(poison ? Object.fromEntries(GIT_LOCATION_ENV_VARS.map((key) => [key, path.join(decoyDir, '.git')])) : {}),
@@ -1026,6 +1035,59 @@ async function main(): Promise<void> {
         '3b: python3 AF_UNIX socket() still fails end to end under the smuggled-config gateway wrap',
         pySmuggled,
       );
+    }
+
+    // -----------------------------------------------------------------
+    // Assertion 4 (Orchestrator directive, #2364): does ASRT's gateway
+    // side share the SDK's own `strictAllowlist` gap (measured without
+    // it, `network.allowedDomains` restricted nothing at all)? Measured
+    // directly against the real `srt` CLI, no `strictAllowlist`-equivalent
+    // set: a domain IN `allowedDomains` succeeds, a domain NOT in it is
+    // denied. Read from the vendored `sandbox-manager.js` source (not
+    // merely assumed): the CLI invocation here never wires an
+    // `SandboxAskCallback`, and that function's own fallback for an
+    // undecided destination with no callback is `denied('host is not on
+    // the allow list')` -- the ask-vs-prompt branch `strictAllowlist`
+    // forecloses on the SDK side (and forecloses a PER-COMMAND allow-list
+    // widen on this side too, a mechanism this gateway's own
+    // `buildAsrtSandboxConfig` never uses) never gets reached either way.
+    // CONCLUSION: no equivalent fix is needed here -- this gateway is
+    // already fail-closed by construction, confirmed by measurement, not
+    // assumed from the SDK case.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 4: ASRT allowedDomains is already a restrictive allowlist with no strictAllowlist-equivalent set (gateway-side strictAllowlist parity check)');
+    if (Bun.which('curl')) {
+      const domainAllowConfig: EmbeddedAgentSandboxConfig = {
+        enabled: true,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: ['example.com'], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+      const domainAllowContext = makeContext(domainAllowConfig);
+      const allowedResult = await runThroughGateway(
+        spawnCallerCommand,
+        `curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://example.com`,
+        { targetUser, cwd: cwdDir },
+        domainAllowContext,
+      );
+      expect(
+        allowedResult.stdout.trim() === '200',
+        '4a: a domain IN allowedDomains (example.com) succeeds through the real srt CLI with no strictAllowlist-equivalent set',
+        allowedResult,
+      );
+      const deniedResult = await runThroughGateway(
+        spawnCallerCommand,
+        `curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://example.net`,
+        { targetUser, cwd: cwdDir },
+        domainAllowContext,
+      );
+      expect(
+        deniedResult.exitCode !== 0 && /CONNECT tunnel failed/.test(deniedResult.stdout + deniedResult.stderr),
+        '4b: a domain NOT in allowedDomains (example.net) is DENIED through the real srt CLI, confirming this gateway is already fail-closed with no strictAllowlist-equivalent needed',
+        deniedResult,
+      );
+    } else {
+      skip('ASRT allowedDomains parity check', 'curl is not resolvable on PATH in this environment');
     }
   } catch (err) {
     if (err instanceof BailError) {
