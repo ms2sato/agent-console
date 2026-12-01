@@ -121,7 +121,9 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
       network: { allowedDomains: string[]; deniedDomains: string[] };
       bashRules: { deny: string[]; allow: string[]; ask: string[] };
     }>,
+    opts: { engine?: 'claude-sdk' | 'openai-api' } = {},
   ) {
+    const engine = opts.engine ?? 'claude-sdk';
     const fake = makeFakeSpawn();
     ctx = await createTestContext({
       ptyProvider: createMockPtyProvider(),
@@ -140,9 +142,18 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
       },
       { createdBy: owner.id },
     );
+    const embeddedAgentId =
+      engine === 'claude-sdk'
+        ? CLAUDE_SDK_AGENT_ID
+        : (
+            await ctx.embeddedAgentManager.createEmbeddedAgent(
+              { engine: 'openai-api', name: 'Local model', provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' } },
+              owner.id,
+            )
+          ).id;
     const worker = await ctx.sessionManager.createWorker(session.id, {
       type: 'embedded-agent',
-      embeddedAgentId: CLAUDE_SDK_AGENT_ID,
+      embeddedAgentId,
     });
     expect(worker).not.toBeNull();
 
@@ -152,8 +163,8 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
     const initRaw = JSON.parse(fake.stdinWrites[0]);
     const parsed = v.safeParse(EmbeddedAgentCommandSchema, initRaw);
     expect(parsed.success).toBe(true);
-    if (!parsed.success || parsed.output.type !== 'init' || parsed.output.engine !== 'claude-sdk') {
-      throw new Error('expected a claude-sdk init command');
+    if (!parsed.success || parsed.output.type !== 'init' || parsed.output.engine !== engine) {
+      throw new Error(`expected a ${engine} init command`);
     }
     return parsed.output;
   }
@@ -185,5 +196,41 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
       throw new Error('simulated managed settings read failure');
     });
     expect(init.sandboxConfig).toBeNull();
+  });
+
+  // Layer 2 PR E (#2365): the same three-row reduction, now extended to a
+  // real `openai-api` worker's own wire frame.
+  describe('openai-api arm (Layer 2 PR E, #2365)', () => {
+    it('resolver returns a disabled config -> sandboxConfig: null on the real wire frame', async () => {
+      const disabledConfig = {
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+      const init = await activateAndGetFirstInit(async () => disabledConfig, { engine: 'openai-api' });
+      expect(init.sandboxConfig).toBeNull();
+    });
+
+    it('resolver returns an enabled config with non-empty lists -> sandboxConfig equals that exact config on the real wire frame', async () => {
+      const enabledConfig: EmbeddedAgentSandboxConfig = {
+        enabled: true,
+        filesystem: { denyRead: ['/home/x/.ssh'], allowRead: [], allowWrite: [], denyWrite: ['/srv/repo.git/hooks'] },
+        network: { allowedDomains: ['example.com'], deniedDomains: [] },
+        bashRules: { deny: ['rm -rf *'], allow: [], ask: [] },
+      };
+      const init = await activateAndGetFirstInit(async () => enabledConfig, { engine: 'openai-api' });
+      expect(init.sandboxConfig).toEqual(enabledConfig);
+    });
+
+    it('resolver throws (unresolved) -> sandboxConfig: null on the real wire frame', async () => {
+      const init = await activateAndGetFirstInit(
+        async () => {
+          throw new Error('simulated managed settings read failure');
+        },
+        { engine: 'openai-api' },
+      );
+      expect(init.sandboxConfig).toBeNull();
+    });
   });
 });

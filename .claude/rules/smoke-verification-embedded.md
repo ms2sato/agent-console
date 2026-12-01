@@ -23,6 +23,10 @@ paths:
   - "packages/embedded-agent/src/agent-loop.ts"
   - "packages/embedded-agent/src/main.ts"
   - "packages/embedded-agent/src/sdk-engine.ts"
+  - "packages/embedded-agent/src/tools/bash.ts"
+  - "packages/embedded-agent/src/sandbox-context-resolver.ts"
+  - "packages/embedded-agent/src/sandbox-srt-config.ts"
+  - "packages/embedded-agent/src/sandbox-srt-wrap.ts"
   - "packages/embedded-agent/src/system-prompt.ts"
   - "packages/embedded-agent/src/mcp-discovery.ts"
   - "packages/embedded-agent/src/tools/types.ts"
@@ -46,6 +50,7 @@ paths:
   - "scripts/smoke/check-embedded-agent-memory-layer.ts"
   - "scripts/smoke/check-embedded-agent-project-mcp-permission.ts"
   - "scripts/smoke/check-claude-sdk-connectors-toggle.ts"
+  - "scripts/smoke/check-embedded-agent-openai-api-srt-wrap.ts"
 ---
 
 # Smoke Verification: embedded-agent E2Es
@@ -306,4 +311,29 @@ Re-running:
 - **Wiring unit test**: `scripts/smoke/__tests__/check-claude-sdk-connectors-toggle.test.ts` covers the `--expect-connectors-present` argument-parsing function only, and never runs the billed measurement; `registry-reachability.test.ts` and `import-safety.test.ts` enforce the rest.
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 4 (billable; dogfood host only -- permanent residue).
+
+## Additional Verification: `openai-api` `Bash`-Tool `srt` Wrap Shipping-Path Smoke
+
+PRs touching `packages/embedded-agent/src/sandbox-context-resolver.ts`, `packages/embedded-agent/src/sandbox-srt-config.ts`, `packages/embedded-agent/src/sandbox-srt-wrap.ts`, the sandbox-wrap branch of `packages/embedded-agent/src/tools/bash.ts`, the `buildSrtSandboxWrapContext` wiring in `packages/embedded-agent/src/main.ts`, or the `asrtEnv` / `wireSandboxConfig` composition for the `openai-api` arm in `packages/server/src/services/embedded-agent-worker-service.ts`, must run `bun scripts/smoke/check-embedded-agent-openai-api-srt-wrap.ts` locally before pushing. This is the shipping-path smoke for Layer 2 PR E (Issue #2365): the `openai-api` engine's own OS-level sandbox, enforced per `Bash` call via `srt` (`@anthropic-ai/sandbox-runtime`) rather than the SDK's native `Options.sandbox` (Layer 2 PR D2, the `claude-sdk` arm) or the ASRT gateway wrap (Layer 2 PR C, `run_process`).
+
+**FREE: the model is a local scripted stub OpenAI-compatible provider (`Bun.serve`, port 0), never a real LLM.** It boots a disposable server instance with a real `AppContext` and a real `/mcp` on a real port, activates one real `openai-api` embedded-agent worker through the real `EmbeddedAgentWorkerService.activate` (the real `ASRT_CLI_PATH`/`ASRT_BUN_PATH` env composition, the real `sh -> bun -> srt` process tree, real `bwrap`), and drives the whole test matrix as ONE turn: the stub answers each HTTP request with exactly one scripted `Bash` tool call, keyed by how many tool results the request already carries (the same "one tool_calls response per turn, read the result, return the next" technique `probe-sdk-sandbox-settings-interaction.ts`'s Anthropic-shaped stub uses, adapted to the OpenAI chat-completions wire shape), and answers with a final plain-text message once every scripted step has a result.
+
+**The ONE substitution (`pre-pr-completeness.md` Q13), upstream of and outside the chain under test:** `EmbeddedAgentWorkerServiceDeps.resolveSandboxConfigFn` is overridden, via `createTestContext`'s own passthrough, to return a hand-built `EmbeddedAgentSandboxConfig` fixture directly rather than resolving Claude Code's real `settings.json` hierarchy from disk -- the same substitution `check-asrt-docker-socket-and-git-protection.ts` makes for the gateway wrap. `filesystem.allowWrite` names the worker's cwd explicitly: that script's own `runPoisonCheckChild` comment measured that ASRT treats an empty `allowWrite` as "nothing is writable at all", independent of `denyWrite`'s own contents, so an unset grant would fail this smoke's write positive control for a reason unrelated to this PR's hardening overlays.
+
+**Fixture: a real scratch git repository with a real linked worktree** (`createScratchGitRepo` + `git worktree add`); the worker's session `cwd` is a SUBDIRECTORY of the worktree, never the worktree root, so the write-denial assertion on the worktree's own `.git` redirect file exercises `resolveSandboxContext`'s real `--show-toplevel`-anchored resolution rather than a coincidental cwd-equals-toplevel case.
+
+**Four denials, each with a same-run positive control** (three total control operations, since the Issue's own text allows reusing one "unprotected file" for both the read and the write control): (1) `~/.ssh` read denial (Overlay 3) -- `os-environment-coupling.md` Discipline 2 forbids writing under the real operator home even transiently, so this smoke's own `process.env.HOME` is pointed at a disposable fixture directory before `createTestContext` runs (restored in `finally`); since `os.homedir()` reads `HOME` first and the embedded-agent subprocess inherits this process's env unstripped (`HOME` is a `PROTECTED_ENV_VARS` entry), `resolveSandboxContext`'s own `os.homedir()` call resolves to that fixture too, where a throwaway marker lives under its `.ssh` subdirectory and is removed for free with the fixture root, paired with a read of an unprotected file under cwd; (2) the linked worktree's own `gitdir:` redirect-file write denial (Overlay 2), confirmed both by the tool's own marker text and by reading the file's content on disk afterward (host-side, same OS user, no elevation needed), paired with a write to that same unprotected file; (3) Docker-socket / AF_UNIX creation denial (Overlay 1, ASRT's own seccomp default) -- a bare `socket.socket(AF_UNIX, ...)` construction, never a `connect()` to an actual socket path (ambiguous between "denied" and "missing path" for `curl`, per the ASRT gateway smoke's own measurement), checked for Python's `PermissionError: ... Operation not permitted` and explicitly NOT a "command not found" shape; (4) a non-allowlisted domain (`network.allowedDomains`) denial, paired with an allowlisted-domain positive control -- domains reused verbatim from this repo's own precedent scripts (`example.com` / `example.net`) rather than guessed at.
+
+**Reused, not reimplemented** (`workflow.md`'s duplication check): the access-verdict classifiers (`classifyRead`, `classifyWriteMarker`, `classifyHttp`, `classifySocket`) and the shell-quoting helper (`shq`) are imported directly from `probe-sdk-sandbox-settings-interaction.ts`; the container-precheck SKIP machinery (`probeUserNamespaceCapability`, `decideUserNamespacePrecheck`) is imported directly from `check-asrt-docker-socket-and-git-protection.ts` -- the identical two-cause SKIP contract (bwrap denies the unprivileged user namespace vs. `bwrap` absent from `PATH` entirely) that script's own header documents, never re-derived.
+
+**`bashRules` has no existing permission check to conflict with on this engine.** Grep evidence (`grep -rln "bashRules" packages/embedded-agent/src`) shows the field named in every `EmbeddedAgentSandboxConfig` appears only in this package's test files, never in a production file -- it is read only by the separate, server-side gateway check for `run_process` (`docs/design/embedded-agent-os-sandbox.md`'s mapping table marks it "not mapped" for this engine). This smoke therefore carries no interaction test for that case; a future reader should not expect to find one.
+
+**Needs `git`, `curl`, and `python3` on `PATH`** in addition to a real `bwrap` able to create an unprivileged user namespace (checked up front, exit 2, naming whichever tool is missing -- these three have no graceful-SKIP contract of their own, unlike `bwrap`).
+
+Re-running:
+
+- **Free: no `claude` CLI login and no provider key.**
+- **Container precheck, same two-cause SKIP contract as `check-asrt-docker-socket-and-git-protection.ts`:** this smoke is NOT expected to produce a real reading inside an unprivileged container (`bwrap --unshare-user` fails there even with `bwrap` present); run it on a real host instead.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and a bwrap able to create an unprivileged user namespace; also needs git).
 

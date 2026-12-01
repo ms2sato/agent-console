@@ -276,6 +276,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
       buildSandboxOptions: async () => undefined,
+      buildSrtSandboxWrapContext: async () => undefined,
     };
     const io = makeIo([
       JSON.stringify({
@@ -287,6 +288,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
         provider: { baseUrl: 'http://provider/v1', model: 'm' },
         context: { sessionId: 's', workerId: 'w', cwd: dir },
         maxToolIterations: 5,
+        sandboxConfig: null,
       }),
       JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'hi' }),
       JSON.stringify({ v: 1, type: 'shutdown' }),
@@ -316,6 +318,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
       buildSandboxOptions: async () => undefined,
+      buildSrtSandboxWrapContext: async () => undefined,
     };
     const io = makeIo([
       JSON.stringify({
@@ -462,6 +465,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
       buildSandboxOptions: async () => undefined,
+      buildSrtSandboxWrapContext: async () => undefined,
     };
   }
 
@@ -478,6 +482,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
         provider: { baseUrl: 'http://provider/v1', model: 'm' },
         context: { sessionId: 's', workerId: 'w', cwd: dir },
         maxToolIterations: 5,
+        sandboxConfig: null,
       }),
       JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'read it' }),
     ]);
@@ -517,6 +522,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
         provider: { baseUrl: 'http://provider/v1', model: 'm' },
         context: { sessionId: 's', workerId: 'w', cwd: dir },
         maxToolIterations: 5,
+        sandboxConfig: null,
       }),
       JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'read it' }),
     ]);
@@ -563,6 +569,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
         provider: { baseUrl: 'http://provider/v1', model: 'm' },
         context: { sessionId: 's', workerId: 'w', cwd: dir },
         maxToolIterations: 5,
+        sandboxConfig: null,
       }),
       JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'read it' }),
     ]);

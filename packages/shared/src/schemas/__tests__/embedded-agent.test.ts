@@ -784,6 +784,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     expect(v.safeParse(EmbeddedAgentCommandSchema, init).success).toBe(true);
     expect(
@@ -1018,6 +1019,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       enabledTools: ['Read'],
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1036,6 +1038,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3', supportsImages: true },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1054,6 +1057,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1089,6 +1093,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       instructions: ['docs/local-note.md'],
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1123,6 +1128,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1141,6 +1147,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work', attachmentRoots: ['/tmp/agent-console-uploads-1000'] },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1159,6 +1166,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1203,6 +1211,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work', memoryDir: '/data/repositories/org/repo/memory/def-1' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1221,6 +1230,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
     const result = v.safeParse(EmbeddedAgentCommandSchema, init);
     expect(result.success).toBe(true);
@@ -1441,6 +1451,7 @@ describe('EmbeddedAgentCommandSchema', () => {
         ...baseFields,
         engine: 'openai-api',
         provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3', reasoningEffort: 'high' },
+        sandboxConfig: null,
       };
       const result = v.safeParse(EmbeddedAgentCommandSchema, init);
       expect(result.success).toBe(true);
@@ -1454,6 +1465,7 @@ describe('EmbeddedAgentCommandSchema', () => {
         ...baseFields,
         engine: 'openai-api',
         provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
+        sandboxConfig: null,
       };
       const result = v.safeParse(EmbeddedAgentCommandSchema, init);
       expect(result.success).toBe(true);
@@ -1515,6 +1527,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' },
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
+      sandboxConfig: null,
     };
 
     it('parses an init command without restoredConversation (absent, not required)', () => {
@@ -2633,6 +2646,7 @@ describe('init.restoredUsage survives the serialized stdio line (#1419)', () => 
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' },
       maxToolIterations: 25,
       restoredUsage: { promptTokens: 6722, estimated: false },
+      sandboxConfig: null,
     });
 
     const parsed = v.parse(EmbeddedAgentCommandSchema, JSON.parse(line));
@@ -2660,6 +2674,7 @@ describe('init.activatedRuleNames survives the serialized stdio line (#1343 R4)'
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' },
       maxToolIterations: 25,
       activatedRuleNames: ['scoped.md'],
+      sandboxConfig: null,
     });
 
     const parsed = v.parse(EmbeddedAgentCommandSchema, JSON.parse(line));

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as path from 'node:path';
 import { buildSandboxOptions, SandboxGitResolutionError } from '../sandbox-options-builder.js';
+import { SandboxGitResolutionError as SandboxGitResolutionErrorFromResolver } from '../sandbox-context-resolver.js';
 import { GIT_LOCATION_ENV_VARS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 const dirs: string[] = [];
@@ -423,5 +424,18 @@ describe('buildSandboxOptions', () => {
         },
       }),
     ).rejects.toThrow(SandboxGitResolutionError);
+  });
+
+  // Decision 1 (Issue #2365): this module's own `SandboxGitResolutionError`
+  // export is now a RE-EXPORT of `sandbox-context-resolver.ts`'s class,
+  // not a second, independently-declared class with the same name. A
+  // regression here (e.g. a future edit that re-declares
+  // `class SandboxGitResolutionError extends Error {}` locally instead of
+  // re-exporting) would still pass every other test in this file -- the
+  // thrown-error tests above only assert `instanceof` against THIS
+  // module's own binding, so a wrong-but-same-named class would satisfy
+  // them identically. Only a reference-identity check catches it.
+  it('re-exports the IDENTICAL SandboxGitResolutionError class as sandbox-context-resolver.ts, not a second class with the same name', () => {
+    expect(SandboxGitResolutionError).toBe(SandboxGitResolutionErrorFromResolver);
   });
 });

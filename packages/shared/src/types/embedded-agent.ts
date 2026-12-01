@@ -392,6 +392,19 @@ export type EmbeddedAgentCommand =
        * representable.
        */
       activatedRuleNames?: string[];
+      /**
+       * Layer 2 PR E (#2365): the resolved, all-layer-merged
+       * {@link EmbeddedAgentSandboxConfig}, or `null` when the sandbox is
+       * disabled or its resolution failed. REQUIRED, never omitted -- same
+       * field, same reduction (`wireSandboxConfig`,
+       * `embedded-agent-worker-service.ts`), and the same rationale as the
+       * `claude-sdk` arm's own `sandboxConfig` below -- see that field's
+       * doc comment for the full rationale. This arm's `Bash` tool wraps
+       * through a per-command `srt` CLI process (`sandbox-srt-wrap.ts`)
+       * rather than the SDK's native `Options.sandbox`, since this engine
+       * does not use the Claude Agent SDK at all.
+       */
+      sandboxConfig: EmbeddedAgentSandboxConfig | null;
     })
   | (EmbeddedAgentInitCommandBase & {
       engine: 'claude-sdk';
@@ -459,21 +472,27 @@ export type EmbeddedAgentCommand =
        */
       disableClaudeAiConnectors: boolean;
       /**
-       * Layer 2 PR D2 (#2359): the resolved, all-layer-merged
-       * {@link EmbeddedAgentSandboxConfig}, or `null` when the sandbox is
-       * disabled or its resolution failed (`EmbeddedAgentSandboxResolution`'s
-       * `'unresolved'` status, or `status: 'resolved', config.enabled:
-       * false`). REQUIRED, never omitted -- the server ALWAYS computes this
-       * (reusing the SAME `resolveEmbeddedAgentSandboxConfig` call PR C's
-       * gateway already makes), so an absent field would be a server
-       * regression, not "treat as disabled". Only `filesystem`/`network`
-       * reach the subprocess this way -- `bashRules` is unrelated to this
-       * mechanism (a different gate entirely), and `homeDir`/`gitCommonDir`/
-       * `gitDir` are resolved LOCALLY inside the subprocess, which already
-       * runs as the correct OS user for its whole life (see
-       * `sandbox-options-builder.ts`'s doc comment) -- sending them from the
-       * server would be resolving them in the wrong process, the exact bug
-       * PR C's Overlay 3 correction fixed for the gateway.
+       * Layer 2 PR D2 (#2359) / Layer 2 PR E (#2365): the resolved,
+       * all-layer-merged {@link EmbeddedAgentSandboxConfig}, or `null` when
+       * the sandbox is disabled or its resolution failed
+       * (`EmbeddedAgentSandboxResolution`'s `'unresolved'` status, or
+       * `status: 'resolved', config.enabled: false`). REQUIRED, never
+       * omitted -- the server ALWAYS computes this (reusing the SAME
+       * `resolveEmbeddedAgentSandboxConfig` call PR C's gateway already
+       * makes), so an absent field would be a server regression, not
+       * "treat as disabled". Only `filesystem`/`network` reach the
+       * subprocess this way -- `bashRules` is unrelated to this mechanism
+       * (a different gate entirely), and `homeDir`/`gitCommonDir`/`gitDir`
+       * are resolved LOCALLY inside the subprocess, which already runs as
+       * the correct OS user for its whole life (see
+       * `sandbox-context-resolver.ts`'s doc comment) -- sending them from
+       * the server would be resolving them in the wrong process, the exact
+       * bug PR C's Overlay 3 correction fixed for the gateway.
+       *
+       * Same field, same reduction, same rationale on the `openai-api` arm
+       * (defined on that arm above): PR E wraps this engine's own `Bash`
+       * tool through a per-command `srt` CLI process instead of the SDK's
+       * native `Options.sandbox` (which this engine does not use at all).
        */
       sandboxConfig: EmbeddedAgentSandboxConfig | null;
     })

@@ -403,6 +403,12 @@ const EmbeddedAgentInitCommandSchema = v.variant('engine', [
     // comment (`EmbeddedAgentCommand`'s openai-api arm) for why `claude-sdk`
     // has no representable analogue.
     activatedRuleNames: v.optional(v.array(v.string())),
+    // Layer 2 PR E (#2365). REQUIRED, never omitted, nullable value -- same
+    // field, same reduction (`wireSandboxConfig`), and the same rationale
+    // as the claude-sdk arm's own `sandboxConfig` below, now extended to
+    // this arm so the openai-api engine's `Bash` tool can be wrapped
+    // through `srt`. See the type's doc comment.
+    sandboxConfig: v.nullable(EmbeddedAgentSandboxConfigSchema),
   }),
   v.strictObject({
     ...EmbeddedAgentInitCommandBaseFields,

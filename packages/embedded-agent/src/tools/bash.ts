@@ -17,6 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { BuiltinTool, BuiltinToolContext, BuiltinToolResult } from './types.js';
 import { truncateToBytes } from '../truncate.js';
 import { buildBashEnv } from './env-cleaner.js';
+import { prepareSrtInvocation } from '../sandbox-srt-wrap.js';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -41,6 +42,17 @@ export interface RunBashOptions {
    * `child.on('close', ...)` once the kill actually takes effect.
    */
   signal?: AbortSignal;
+  /**
+   * Layer 2 PR E (#2365): when present, spawn THIS binary/argv instead of
+   * the default `sh -c command` -- the OS-level sandbox wrap
+   * (`sandbox-srt-wrap.ts`'s `prepareSrtInvocation`) uses this to route the
+   * command through `srt` instead. Everything else in `runBash` (timeout,
+   * abort, process-group kill, output capture/truncation, decoder flush)
+   * stays unchanged -- it already operates on `child.pid`/`child.stdout`/
+   * `child.stderr`/`child.on(...)` generically, agnostic to what binary is
+   * running.
+   */
+  spawnOverride?: { bin: string; args: string[] };
 }
 
 export interface RunBashResult {
@@ -81,7 +93,8 @@ function parseArgs(args: unknown): { ok: true; value: BashArgs } | { ok: false; 
  */
 export function runBash(command: string, opts: RunBashOptions): Promise<RunBashResult> {
   return new Promise((resolve) => {
-    const child = spawn('sh', ['-c', command], {
+    const { bin, args } = opts.spawnOverride ?? { bin: 'sh', args: ['-c', command] };
+    const child = spawn(bin, args, {
       cwd: opts.cwd,
       env: opts.env,
       detached: true,
@@ -222,6 +235,38 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
     return { ok: false, result: parsed.message };
   }
   const { command, timeoutMs } = parsed.value;
+
+  // Layer 2 PR E (#2365): the openai-api engine's OS-level sandbox. `undefined`
+  // means the sandbox is disabled for this worker -- unchanged behavior
+  // (byte-identical to before this PR). `'unavailable'` means the sandbox IS
+  // configured but the `srt` CLI could not be located -- fail closed: refuse
+  // this one call rather than run it unsandboxed. `'enabled'` wraps the
+  // command through `srt` via an argv override (see `sandbox-srt-wrap.ts`'s
+  // header comment for why this never needs shell-escaping, unlike PR C's
+  // gateway wrap).
+  const wrap = ctx.sandboxWrap;
+  if (wrap?.status === 'unavailable') {
+    return {
+      ok: false,
+      result:
+        'This command requires the OS-level sandbox, but the sandbox CLI could not be located; refusing to run it unsandboxed.',
+    };
+  }
+  if (wrap?.status === 'enabled') {
+    const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, command);
+    try {
+      const result = await runBash(command, {
+        cwd: ctx.locationPath,
+        env: buildBashEnv(),
+        timeoutMs,
+        signal,
+        spawnOverride,
+      });
+      return { ok: result.ok, result: formatBashResult(result, timeoutMs) };
+    } finally {
+      await cleanup();
+    }
+  }
 
   const result = await runBash(command, {
     cwd: ctx.locationPath,
