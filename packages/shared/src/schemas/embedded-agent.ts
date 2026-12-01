@@ -6,6 +6,33 @@ import { PTY_NOTIFICATION_KINDS } from '../types/system-events.js';
 import type { ExitReason } from '../types/worker.js';
 
 /**
+ * Wire schema for the resolved {@link EmbeddedAgentSandboxConfig} (Layer 2
+ * PR D2, #2359) -- matches `packages/shared/src/utils/
+ * embedded-agent-sandbox-settings.ts`'s hand-written interface field for
+ * field. Lives here (schemas/, not utils/) rather than alongside the
+ * interface, matching this file's own convention for every other wire
+ * schema in the stdio protocol.
+ */
+export const EmbeddedAgentSandboxConfigSchema = v.strictObject({
+  enabled: v.boolean(),
+  filesystem: v.strictObject({
+    denyRead: v.array(v.string()),
+    allowRead: v.array(v.string()),
+    allowWrite: v.array(v.string()),
+    denyWrite: v.array(v.string()),
+  }),
+  network: v.strictObject({
+    allowedDomains: v.array(v.string()),
+    deniedDomains: v.array(v.string()),
+  }),
+  bashRules: v.strictObject({
+    deny: v.array(v.string()),
+    allow: v.array(v.string()),
+    ask: v.array(v.string()),
+  }),
+});
+
+/**
  * Valibot schemas for embedded agent definitions and the stdio protocol.
  * The hand-written interfaces in types/embedded-agent.ts stay the canonical
  * domain types (mirroring how worker.ts types and schemas coexist); these
@@ -410,6 +437,9 @@ const EmbeddedAgentInitCommandSchema = v.variant('engine', [
     // on the claude-sdk arm only, since `openai-api` has no claude.ai
     // connectors concept. See the type's doc comment.
     disableClaudeAiConnectors: v.boolean(),
+    // Layer 2 PR D2 (#2359). REQUIRED, not optional, nullable value -- see
+    // the type's doc comment.
+    sandboxConfig: v.nullable(EmbeddedAgentSandboxConfigSchema),
   }),
 ]);
 

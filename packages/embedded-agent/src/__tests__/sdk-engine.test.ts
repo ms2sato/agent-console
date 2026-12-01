@@ -641,6 +641,11 @@ describe('SdkEngine — construction seam: the query() Options battery (Pin 1(a)
     // rules/agents, so `'project'` stays deliberately absent.
     expect(options.settingSources).toEqual(['user', 'local']);
     expect('strictMcpConfig' in options).toBe(false);
+    // Layer 2 PR D2 (#2359): `baseDeps()` leaves `sandboxOptions` undefined,
+    // so `Options.sandbox` must be ABSENT entirely -- not merely
+    // `undefined`-valued -- leaving behavior unchanged for a definition with
+    // no resolved sandbox policy.
+    expect('sandbox' in options).toBe(false);
     // Reach measured: removing autoMemoryEnabled from buildOptions fails this line with "expected {…} to equal {…}".
     expect(options.settings).toEqual({
       autoCompactEnabled: false,
@@ -780,6 +785,31 @@ describe('SdkEngine — construction seam: the query() Options battery (Pin 1(a)
     });
     expect(systemPromptAppend).toContain('Session ID: sess-sdk');
     expect(systemPromptAppend).toContain('Worker ID: work-sdk');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Layer 2 PR D2 (#2359): Options.sandbox
+// ---------------------------------------------------------------------------
+
+describe('SdkEngine — buildOptions: Options.sandbox (Layer 2 PR D2, #2359)', () => {
+  it('sets Options.sandbox exactly to deps.sandboxOptions when present', () => {
+    const sandboxOptions = {
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      filesystem: { denyRead: ['/home/x/.ssh'], allowRead: [], allowWrite: [], denyWrite: ['/srv/repo.git/hooks'] },
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+    };
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, sandboxOptions }));
+    expect(captured.options?.sandbox).toEqual(sandboxOptions);
+  });
+
+  it('omits the sandbox key entirely (not merely undefined-valued) when deps.sandboxOptions is undefined', () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, sandboxOptions: undefined }));
+    expect('sandbox' in (captured.options ?? {})).toBe(false);
   });
 });
 

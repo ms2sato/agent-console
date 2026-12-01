@@ -388,4 +388,28 @@ describe('shared index exports', () => {
     expect(mod.checkBashPermission('rm -rf /tmp/x', rules).decision).toBe('blocked');
     expect(mod.checkBashPermission('echo hi', rules).decision).toBe('pass');
   });
+
+  it('should re-export applyHardeningOverlays (Layer 2 PR D2, #2359)', async () => {
+    const mod = await import('../index.js');
+
+    // Runtime function export from utils/embedded-agent-sandbox-hardening.js
+    // -- verify it is actually reachable (and callable) through the public
+    // package entry point, not just present in the source file.
+    expect(typeof mod.applyHardeningOverlays).toBe('function');
+
+    const config = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const hardened = mod.applyHardeningOverlays(config, {
+      homeDir: '/home/user',
+      gitCommonDir: null,
+      gitDir: null,
+      gitRedirectFile: null,
+    });
+    expect(hardened.filesystem.denyRead).toContain('/home/user/.ssh');
+    expect(hardened.filesystem.denyRead).toContain('/home/user/.claude.json');
+  });
 });

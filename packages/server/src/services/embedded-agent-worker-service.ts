@@ -44,6 +44,7 @@ import {
   type ExitReason,
   type SdkResumeFailureReason,
   type EmbeddedAgentSandboxResolution,
+  type EmbeddedAgentSandboxConfig,
 } from '@agent-console/shared';
 import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-agent/src/system-prompt.js';
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
@@ -1463,6 +1464,15 @@ export class EmbeddedAgentWorkerService {
           ? await this.deps.resolveDisableClaudeAiConnectors(createdByUserId)
           : false;
 
+      // Layer 2 PR D2 (#2359): the reduction from the already-resolved
+      // `sandboxConfig: EmbeddedAgentSandboxResolution` local (above, feeding
+      // `runtime.sandboxConfig` for the UNRELATED gateway `run_process` use)
+      // to the wire value the claude-sdk subprocess actually consumes. Per
+      // the table in the Issue: `unresolved` -> `null`; `resolved` and
+      // `!enabled` -> `null`; `resolved` and `enabled` -> the config.
+      const wireSandboxConfig: EmbeddedAgentSandboxConfig | null =
+        sandboxConfig.status === 'resolved' && sandboxConfig.config.enabled ? sandboxConfig.config : null;
+
       // Step 6: write the init command as the FIRST stdin line. Branched on
       // `definition.engine` (SDK Engine Phase 1) so each arm's `provider`
       // shape matches the discriminated `EmbeddedAgentCommand` union --
@@ -1566,6 +1576,10 @@ export class EmbeddedAgentWorkerService {
               // The per-user claude.ai connectors toggle: REQUIRED, never
               // omitted -- see the wire type's own doc comment.
               disableClaudeAiConnectors,
+              // Layer 2 PR D2 (#2359): REQUIRED, never omitted -- see the
+              // wire type's own doc comment and `wireSandboxConfig`'s
+              // reduction above.
+              sandboxConfig: wireSandboxConfig,
             };
       this.writeCommand(stdin, initCommand);
 

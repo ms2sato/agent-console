@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { shellEscape } from '../../services/privilege-elevation.js';
 import { rootLogger } from '../logger.js';
 import { timerClearedAfter } from '../../__tests__/utils/timer-capture.js';
+import { GIT_LOCATION_ENV_VARS } from '@agent-console/shared';
 
 /**
  * Tests for remote git operations.
@@ -1032,6 +1033,57 @@ index abc1234..def5678 100644
         expect(runAsUserCalls[0].username).toBe('alice');
         expect(runAsUserCalls[0].cwd).toBe('/repo');
         expect(runAsUserCalls[0].command).toBe("'git' 'rev-parse' 'HEAD'");
+      } finally {
+        mod.__setRunAsUserForTesting(null);
+      }
+    });
+
+    it('strips every GIT_LOCATION_ENV_VARS key from the direct-spawn env (CodeRabbit MAJOR, PR #2364)', async () => {
+      setMockSpawnResult('main\n');
+      const { git } = await getGitModule();
+      const saved: Record<string, string | undefined> = {};
+      const poison: Record<string, string> = Object.fromEntries(
+        GIT_LOCATION_ENV_VARS.map((key) => [key, `/tmp/decoy/${key}`]),
+      );
+      for (const [key, value] of Object.entries(poison)) {
+        saved[key] = process.env[key];
+        process.env[key] = value;
+      }
+      try {
+        await git(['rev-parse', 'HEAD'], '/repo');
+        const env = spawnCalls[0].options.env as Record<string, string> | undefined;
+        expect(env).toBeDefined();
+        for (const key of Object.keys(poison)) {
+          expect(key in (env as Record<string, string>)).toBe(false);
+        }
+        // Everything else from process.env still passes through.
+        expect((env as Record<string, string>).PATH).toBe(process.env.PATH ?? '');
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+
+    it('passes an explicit undefined-valued env override to runAsUser for every GIT_LOCATION_ENV_VARS key on the elevated branch (CodeRabbit MAJOR, PR #2364)', async () => {
+      const runAsUserCalls: Array<Record<string, unknown>> = [];
+      const fakeRunAsUser = async (opts: Record<string, unknown>) => {
+        runAsUserCalls.push(opts);
+        return { stdout: 'mainbranch\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      const mod = await getGitModule();
+      mod.__setRunAsUserForTesting(fakeRunAsUser);
+      try {
+        await mod.git(['rev-parse', 'HEAD'], '/repo', undefined, 'alice');
+
+        const env = runAsUserCalls[0].env as Record<string, string | undefined>;
+        expect(env).toBeDefined();
+        for (const key of GIT_LOCATION_ENV_VARS) {
+          expect(key in env).toBe(true);
+          expect(env[key]).toBeUndefined();
+        }
       } finally {
         mod.__setRunAsUserForTesting(null);
       }

@@ -26,25 +26,39 @@ type GitFn = typeof import('../../lib/git.js').git;
 
 /**
  * A `deps.gitImpl` test seam returning fixed `git rev-parse --git-common-dir`
- * / `--git-dir` responses, never spawning a real `git` process -- Overlay
- * 2's real-git resolution behavior is proven separately by
- * `check-asrt-docker-socket-and-git-protection.ts` (the smoke) and by this
- * file's dedicated "git-directory resolution" tests below, which exercise
- * `resolveSandboxGitDirs`'s shape through this same seam with deliberately
- * DIFFERENT common-dir/git-dir fixture values.
+ * / `--git-dir` / `--show-toplevel` responses, never spawning a real `git`
+ * process -- Overlay 2's real-git resolution behavior is proven separately
+ * by `check-asrt-docker-socket-and-git-protection.ts` (the smoke) and by
+ * this file's dedicated "git-directory resolution" tests below, which
+ * exercise `resolveSandboxGitDirs`'s shape through this same seam with
+ * deliberately DIFFERENT common-dir/git-dir/toplevel fixture values.
+ * `toplevel` defaults to `gitDir`'s own directory analogue only when the
+ * caller omits it is NOT assumed here -- every call site either passes it
+ * explicitly or uses {@link plainCloneGitImpl} / {@link linkedWorktreeGitImpl},
+ * which both do.
  */
-function fakeGitImpl(dirs: { gitCommonDir: string; gitDir: string }): GitFn {
+function fakeGitImpl(dirs: { gitCommonDir: string; gitDir: string; toplevel: string }): GitFn {
   return (async (args: string[]) => {
     if (args[0] === 'rev-parse' && args[1] === '--git-common-dir') return dirs.gitCommonDir;
     if (args[0] === 'rev-parse' && args[1] === '--git-dir') return dirs.gitDir;
+    if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return dirs.toplevel;
     throw new Error(`fakeGitImpl: unexpected git args ${JSON.stringify(args)}`);
   }) as GitFn;
 }
 
-/** The plain (non-worktree) clone shape: the common dir and the git dir are the SAME path, `<cwd>/.git`. */
+/** The plain (non-worktree) clone shape: the common dir and the git dir are the SAME path, `<cwd>/.git`, and `cwd` IS the top level. */
 function plainCloneGitImpl(cwd: string): GitFn {
   const dir = `${cwd}/.git`;
-  return fakeGitImpl({ gitCommonDir: dir, gitDir: dir });
+  return fakeGitImpl({ gitCommonDir: dir, gitDir: dir, toplevel: cwd });
+}
+
+/**
+ * The linked-worktree shape, parameterized by the REAL worktree top level
+ * (which may differ from `cwd` -- the MAJOR-finding regression this helper
+ * exists to let tests construct: a `cwd` below the worktree root).
+ */
+function linkedWorktreeGitImpl(opts: { gitCommonDir: string; gitDir: string; toplevel: string }): GitFn {
+  return fakeGitImpl(opts);
 }
 
 /** Toggles `AUTH_MODE=multi-user` for the duration of `fn`, restoring the previous value afterward. */
@@ -316,10 +330,11 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     // of resolveSandboxHomeDir; see the dedicated "home directory
     // resolution" describe block below for the elevated case.
     const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
-      cwd: '/some/worktree',
       homeDir: homedir(),
       gitCommonDir: '/some/worktree/.git',
       gitDir: '/some/worktree/.git',
+      // Plain clone, cwd IS the top level -- no redirect file.
+      gitRedirectFile: null,
     });
     expect(written).toEqual(expectedConfig);
 
@@ -728,7 +743,10 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
     filesystem: { denyRead: string[]; denyWrite: string[] };
   }
 
-  async function runWithGitDirs(dirs: { gitCommonDir: string; gitDir: string }): Promise<WrittenSandboxConfig> {
+  async function runWithGitDirs(
+    dirs: { gitCommonDir: string; gitDir: string; toplevel?: string },
+    cwd = '/some/worktree',
+  ): Promise<WrittenSandboxConfig> {
     const spawnCalls: SpawnAsUserOpts[] = [];
     const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
       spawnCalls.push(opts);
@@ -742,10 +760,16 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
       sandboxConfig: resolvedSandboxConfig({ enabled: true }),
     };
     await spawnCallerCommand(
-      { username: null, command: 'echo hi', cwd: '/some/worktree' },
+      { username: null, command: 'echo hi', cwd },
       context,
       spawnAsUserImpl,
-      { gitImpl: fakeGitImpl(dirs) },
+      // `toplevel` defaults to `cwd` itself -- every pre-existing test here
+      // constructs a fixture where `cwd` IS the worktree's own top level
+      // (the common case, and the one the MAJOR-finding bug happened to
+      // produce the SAME answer for by coincidence). The dedicated
+      // "redirect-file anchor" describe block below is what exercises
+      // `cwd` and `toplevel` genuinely DIFFERING.
+      { gitImpl: fakeGitImpl({ toplevel: cwd, ...dirs }) },
     );
     const configFilePath = extractSettingsPath(spawnCalls[0]!.command);
     return JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
@@ -832,10 +856,11 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
       // (gitCommonDir === gitDir), so no git-specific overlay protection
       // beyond the generic synthetic path is added.
       const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
-        cwd: '/some/worktree',
         homeDir: homedir(),
         gitCommonDir: '/some/worktree/.git',
         gitDir: '/some/worktree/.git',
+        // "Not a git repository" -- synthetic fallback, no redirect file.
+        gitRedirectFile: null,
       });
       expect(written).toEqual(expectedConfig);
 
@@ -890,6 +915,52 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
       expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
     },
   );
+
+  describe('redirect-file anchor: resolved from the real worktree TOP LEVEL, never from `cwd` directly (CodeRabbit MAJOR, PR #2364)', () => {
+    it('cwd below a linked worktree root -> gitRedirectFile is <toplevel>/.git, NOT <cwd>/.git', async () => {
+      // `run_process` lets the caller choose ANY cwd for the spawned
+      // command, including a subdirectory of a linked worktree. The real
+      // `gitdir:` redirect file always lives at `<worktree-root>/.git` --
+      // deriving it from `cwd` directly (the pre-fix bug) names a path
+      // that does not exist for this cwd, leaving the real file
+      // unprotected.
+      const cwd = '/some/worktree/subdir';
+      const toplevel = '/some/worktree';
+      const written = await runWithGitDirs(
+        {
+          gitCommonDir: '/some/main-repo/.git',
+          gitDir: '/some/main-repo/.git/worktrees/fixture-worktree',
+          toplevel,
+        },
+        cwd,
+      );
+      expect(written.filesystem.denyWrite).toContain(`${toplevel}/.git`);
+      // The wrong, cwd-anchored path the pre-fix bug would have denied
+      // instead -- must NOT appear.
+      expect(written.filesystem.denyWrite).not.toContain(`${cwd}/.git`);
+    });
+
+    it('cwd below a PLAIN clone root (no linked worktree) -> gitRedirectFile is null, anchored on the real top level, not accidentally null via the wrong cwd-relative path', async () => {
+      // Distinct fixture from the subdirectory-of-plain-clone case already
+      // covered above (`runWithGitDirs`'s default `toplevel = cwd`): here
+      // `<cwd>/.git` and `<toplevel>/.git` are DELIBERATELY different
+      // strings, so a test that happened to pass under the old bug by
+      // coincidence (cwd-relative path also evaluating to null) cannot
+      // pass by coincidence here too.
+      const cwd = '/some/worktree/subdir';
+      const toplevel = '/some/worktree';
+      const written = await runWithGitDirs(
+        {
+          gitCommonDir: `${toplevel}/.git`,
+          gitDir: `${toplevel}/.git`,
+          toplevel,
+        },
+        cwd,
+      );
+      expect(written.filesystem.denyWrite).not.toContain(`${toplevel}/.git`);
+      expect(written.filesystem.denyWrite).not.toContain(`${cwd}/.git`);
+    });
+  });
 });
 
 describe('spawnCallerCommand (Issue #2333)', () => {

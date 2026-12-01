@@ -17,6 +17,7 @@
 import path from 'node:path';
 import { constants } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
+import { GIT_LOCATION_ENV_VARS } from '@agent-console/shared';
 import {
   runAsUser as defaultRunAsUser,
   shellEscape,
@@ -39,6 +40,18 @@ const NETWORK_GIT_TIMEOUT_MS = 60000;
 
 /** Timeout for heavy file operations like worktree add/remove (120 seconds) */
 const HEAVY_GIT_TIMEOUT_MS = 120000;
+
+/**
+ * Explicitly `undefined`-valued entries for every {@link GIT_LOCATION_ENV_VARS}
+ * key, passed as `runAsUser`'s `env` option so its bypass branch's additive
+ * `{ ...process.env, ...opts.env }` merge excludes these keys from the
+ * child's environment, rather than merely omitting them from the override
+ * (which would leave `process.env`'s own value untouched). See `gitExec`'s
+ * elevated-branch call site for the full reasoning (CodeRabbit MAJOR, #2364).
+ */
+const GIT_UNSET_LOCATION_ENV: Record<string, string | undefined> = Object.fromEntries(
+  GIT_LOCATION_ENV_VARS.map((key) => [key, undefined]),
+);
 
 export class GitError extends Error {
   constructor(
@@ -115,6 +128,22 @@ async function gitExec(
     // Elevated path: route via runAsUser. cwd is interpolated inside the
     // sudo'd inner command; the helper handles single-user bypass when the
     // requestUser matches the server process user (or AUTH_MODE != multi-user).
+    //
+    // `env: GIT_UNSET_LOCATION_ENV` passed explicitly (CodeRabbit MAJOR
+    // finding #2364) because, on `runAsUser`'s BYPASS branch, `spawnOptions.env =
+    // { ...process.env, ...opts.env }` is ADDITIVE-ONLY merge -- it cannot
+    // unset a `GIT_DIR`/`GIT_WORK_TREE`/etc. already present in
+    // `process.env` merely by OMITTING it from `opts.env`. Measured
+    // directly: `git rev-parse --show-toplevel` DOES redirect to wherever
+    // `GIT_WORK_TREE`/`GIT_DIR` point when they are set, so leaving `env`
+    // unset here (as this call used to) would leak the full server
+    // environment on bypass exactly like the direct branch below used to,
+    // before its own fix. Each value is explicitly `undefined` rather than
+    // omitted: Bun.spawn (and this same JS object-spread merge) treats an
+    // `undefined`-valued key as "exclude from the child's env", which
+    // `buildInnerCommand`'s elevated-branch handling also skips when
+    // exporting (harmless there regardless, since `sudo -i` already resets
+    // the environment on that branch).
     const command = ['git', ...args].map(shellEscape).join(' ');
     let result: RunAsUserResult;
     try {
@@ -123,6 +152,7 @@ async function gitExec(
         command,
         cwd,
         timeoutMs,
+        env: GIT_UNSET_LOCATION_ENV,
       });
     } catch (error) {
       // Spawn failure (e.g., sudo missing). Surface as GitError so callers
@@ -155,8 +185,20 @@ async function gitExec(
     return applyTrim(result.stdout, trimOutput);
   }
 
+  // `GIT_LOCATION_ENV_VARS` stripped (CodeRabbit MAJOR, #2364, same
+  // reasoning as `sandbox-options-builder.ts`'s `defaultGitRevParse`):
+  // leaving `env` unset here makes Bun.spawn inherit the FULL server
+  // process environment, including any `GIT_DIR`/`GIT_WORK_TREE`/etc. that
+  // happened to be set for an unrelated reason -- which would redirect
+  // every non-elevated git() call in this process to that location instead
+  // of the caller's intended `cwd`-rooted repository (the same bug class
+  // the subprocess-side `--show-toplevel` anchoring fix closed, reached
+  // through a different cause: env inheritance instead of a wrong formula).
+  const env = { ...process.env };
+  for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
   const proc = Bun.spawn(['git', ...args], {
     cwd,
+    env,
     stdout: 'pipe',
     stderr: 'pipe',
   });

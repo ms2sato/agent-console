@@ -45,6 +45,7 @@ import type { SpawnAsUserFn, runAsUser } from './privilege-elevation.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { LookupOsUserFn } from './os-user-lookup.js';
 import type { sweepOrphanProcesses } from './orphan-process-sweeper.js';
+import type { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
@@ -314,6 +315,15 @@ interface SessionManagerOptions {
    * passes `async () => undefined` here.
    */
   ensureMemoryDirFn?: EnsureMemoryDirFn;
+  /**
+   * Test seam for `EmbeddedAgentWorkerService`'s per-activation sandbox
+   * policy resolution (`EmbeddedAgentWorkerServiceDeps.resolveSandboxConfigFn`,
+   * Layer 2 PR D2 / #2359's integration test). Threaded straight through;
+   * defaults to `EmbeddedAgentWorkerService`'s own default (the real
+   * `resolveEmbeddedAgentSandboxConfig`) when omitted -- production and
+   * every existing caller are unaffected.
+   */
+  resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
   /**
    * Test seam for WorkerManager's OS user lookup (used to resolve the
    * destination directory for a multi-user-mode MCP token file or prompt
@@ -661,6 +671,7 @@ export class SessionManager {
       getMcpBaseUrl,
       spawnAsUserFn: options.spawnAsUserFn,
       ensureMemoryDirFn: options.ensureMemoryDirFn,
+      resolveSandboxConfigFn: options.resolveSandboxConfigFn,
       getGlobalActivityCallback: () => this.globalActivityCallback,
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),

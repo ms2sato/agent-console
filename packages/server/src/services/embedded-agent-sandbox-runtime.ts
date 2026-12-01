@@ -5,28 +5,47 @@
  * three hardening overlays" sections for the full rationale -- this module
  * is a direct implementation of those sections, not a re-derivation.
  *
- * The three hardening overlays are applied UNCONDITIONALLY, after the
- * pass-through mapping, so a permissive `allow*` entry in the resolved
- * policy can never undo them: the overlay functions only ever ADD to
- * `denyRead`/`denyWrite` via a `Set`, and never read `allowRead`/`allowWrite`
- * at all.
+ * The three hardening overlays themselves (Layer 2 PR D2, #2359) now
+ * live in the shared, pure `applyHardeningOverlays` core
+ * (`packages/shared/src/utils/embedded-agent-sandbox-hardening.ts`), so this
+ * module and the SDK's own mapper
+ * (`packages/embedded-agent/src/sandbox-options-builder.ts`) apply the SAME
+ * overlay logic rather than maintaining two copies. This module's own job is
+ * now just a PURE PASS-THROUGH into the shared core, then mapping the
+ * result onto ASRT's own `SandboxRuntimeConfig` shape (which, unlike
+ * `EmbeddedAgentSandboxConfig`, has no `bashRules` field).
+ *
+ * This module no longer computes `gitRedirectFile` itself -- a CodeRabbit
+ * MAJOR finding (confirmed applicable to this already-merged module) found
+ * the earlier `gitRedirectFile = gitDir !== path.join(cwd, '.git') ?
+ * path.join(cwd, '.git') : null` derivation anchored the redirect-file deny
+ * on the CALLER-SUPPLIED `cwd`, not on the worktree's actual top level. For
+ * `run_process`, `cwd` can be ANY subdirectory of a linked worktree (the
+ * caller chooses it per call), so a `cwd` below the worktree root produced
+ * a `gitRedirectFile` naming a path that does not exist (`<cwd>/.git`),
+ * leaving the REAL redirect file (`<worktree-root>/.git`) completely
+ * unprotected -- a sandboxed command with write access under the worktree
+ * could rewrite it to repoint `gitdir:` at an attacker-controlled
+ * directory, defeating the hooks/config denial entirely. The caller
+ * (`caller-command-execution.ts`'s `resolveSandboxGitDirs`) now resolves
+ * the real top level via `git rev-parse --show-toplevel` and computes
+ * `gitRedirectFile` from THAT, passing the already-correct value in here --
+ * this module just forwards it to the shared core, same as
+ * `gitCommonDir`/`gitDir` already were.
  *
  * This module is DELIBERATELY PURE and synchronous: every path it needs
- * (the target user's home directory, the git common/worktree directories)
- * is resolved by the CALLER (`caller-command-execution.ts`'s
+ * (the target user's home directory, the git common/worktree directories,
+ * the redirect file) is resolved by the CALLER (`caller-command-execution.ts`'s
  * `spawnCallerCommand`) and passed in via {@link BuildAsrtSandboxConfigOpts}.
  * Earlier revisions called `os.homedir()` directly here, which is the
  * GATEWAY (server) process's own home -- never the target OS user's --
  * on the elevated branch; see the design doc's Overlay 3 section for the
  * corrected rationale.
  */
-import * as path from 'node:path';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { applyHardeningOverlays, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 export interface BuildAsrtSandboxConfigOpts {
-  /** The command's own working directory (Overlay 2's anchor). */
-  cwd: string;
   /**
    * Home directory of the OS user the wrapped command actually runs as
    * (Overlay 3's anchor) -- resolved by the caller, NEVER by calling
@@ -49,6 +68,15 @@ export interface BuildAsrtSandboxConfigOpts {
    * that worktree's own `config.worktree` override file.
    */
   gitDir: string;
+  /**
+   * The linked-worktree `gitdir:` redirect file (`<worktree-root>/.git`),
+   * resolved by the caller from the REAL worktree top level (`git
+   * rev-parse --show-toplevel`), NEVER from `cwd` directly -- see this
+   * file's header comment for the bug this anchor correction fixes. `null`
+   * for a plain clone (the real `objects`/`refs`/`index` directory must
+   * never be denied) and for a `cwd` outside any git working tree.
+   */
+  gitRedirectFile: string | null;
 }
 
 /**
@@ -65,58 +93,34 @@ export function buildAsrtSandboxConfig(
   config: EmbeddedAgentSandboxConfig,
   opts: BuildAsrtSandboxConfigOpts,
 ): SandboxRuntimeConfig {
-  const { cwd, homeDir, gitCommonDir, gitDir } = opts;
+  const { homeDir, gitCommonDir, gitDir, gitRedirectFile } = opts;
 
-  // Overlay 2: protect this worktree's shared git metadata. `gitCommonDir`
-  // and `gitDir` are ABSOLUTE paths the caller resolved via a real
-  // `git rev-parse --git-common-dir` / `--git-dir`, run AS THE TARGET USER
-  // -- never hand-parsed from the `.git` file's `gitdir:` line here. For a
-  // linked worktree, `gitCommonDir` is the MAIN repository's `.git`
-  // directory (where `hooks/` and `config` really live), which differs
-  // from `path.join(cwd, '.git')` -- the literal path a pre-#2353 revision
-  // of this overlay denied, which does not exist at all for a linked
-  // worktree (see the design doc's Overlay 2 section).
-  const denyWrite = new Set(config.filesystem.denyWrite);
-  denyWrite.add(path.join(gitCommonDir, 'hooks'));
-  denyWrite.add(path.join(gitCommonDir, 'config'));
-  // The per-worktree config override file. Harmless to deny when it does
-  // not exist (no repository here has `extensions.worktreeConfig` set);
-  // added defensively so a future one is covered too.
-  denyWrite.add(path.join(gitDir, 'config.worktree'));
-  // Only in the LINKED-worktree case is `<cwd>/.git` itself a file (a
-  // `gitdir:` redirect) rather than the real git directory -- denying it
-  // closes the bypass where a sandboxed command rewrites that file to
-  // repoint `gitdir:` elsewhere, redirecting which hooks/config apply and
-  // defeating the two denies above. For a PLAIN clone, `gitDir` already
-  // equals `path.join(cwd, '.git')`, which IS the real directory
-  // containing `objects`/`refs`/`index`/etc -- denying it there would
-  // (ASRT denies a directory path recursively) block every legitimate
-  // write under it, including ordinary `git commit`/`git add`, so this
-  // branch must never fire for a plain clone.
-  const cwdDotGit = path.join(cwd, '.git');
-  if (gitDir !== cwdDotGit) {
-    denyWrite.add(cwdDotGit);
-  }
-
-  // Overlay 3: protect this OS user's Claude Code identity and SSH
-  // material. `homeDir` is resolved by the CALLER for the actual OS user
-  // the wrapped command runs as -- see this module's header comment and
-  // `BuildAsrtSandboxConfigOpts.homeDir`'s doc comment for why this
-  // function never calls `os.homedir()` itself.
-  const denyRead = new Set(config.filesystem.denyRead);
-  denyRead.add(path.join(homeDir, '.claude.json'));
-  denyRead.add(path.join(homeDir, '.ssh'));
+  // `gitCommonDir`, `gitDir` and `gitRedirectFile` are all ABSOLUTE paths
+  // the caller resolved via real `git rev-parse` calls, run AS THE TARGET
+  // USER -- never hand-parsed, and never derived from `cwd` directly inside
+  // this module (see this file's header comment for the anchor-correction
+  // bug this module used to have). `homeDir` is likewise resolved by the
+  // CALLER for the actual OS user the wrapped command runs as -- see
+  // `BuildAsrtSandboxConfigOpts.homeDir`'s doc comment for why this function
+  // never calls `os.homedir()` itself. This function is now a pure
+  // pass-through of all four into the shared hardening core.
+  const hardened = applyHardeningOverlays(config, {
+    homeDir,
+    gitCommonDir,
+    gitDir,
+    gitRedirectFile,
+  });
 
   return {
     filesystem: {
-      denyRead: [...denyRead],
-      allowRead: config.filesystem.allowRead,
-      allowWrite: config.filesystem.allowWrite,
-      denyWrite: [...denyWrite],
+      denyRead: hardened.filesystem.denyRead,
+      allowRead: hardened.filesystem.allowRead,
+      allowWrite: hardened.filesystem.allowWrite,
+      denyWrite: hardened.filesystem.denyWrite,
     },
     network: {
-      allowedDomains: config.network.allowedDomains,
-      deniedDomains: config.network.deniedDomains,
+      allowedDomains: hardened.network.allowedDomains,
+      deniedDomains: hardened.network.deniedDomains,
     },
   };
 }

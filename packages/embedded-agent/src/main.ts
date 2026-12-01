@@ -8,11 +8,12 @@
  * `import.meta.main` bootstrap wires the production implementations.
  */
 
-import type { AgentDefinition, McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
+import type { AgentDefinition, McpServerConfig, SandboxSettings } from '@anthropic-ai/claude-agent-sdk';
 import {
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   NdjsonLineSplitter,
   type EmbeddedAgentEvent,
+  type EmbeddedAgentSandboxConfig,
 } from '@agent-console/shared';
 import * as v from 'valibot';
 import { EmbeddedAgentCommandSchema } from '@agent-console/shared';
@@ -33,6 +34,7 @@ import { OpenAIChatAdapter } from './providers/openai-chat-adapter.js';
 import { createOutboundFetch } from './outbound-tls.js';
 import type { ChatMessage, ProviderAdapter, ToolDefinition } from './providers/types.js';
 import { SdkEngine, type SdkEngineDeps } from './sdk-engine.js';
+import { buildSandboxOptions } from './sandbox-options-builder.js';
 import { probeSdkSession, type SdkSessionProbe } from './sdk-session-preflight.js';
 import {
   assembleSystemPrompt,
@@ -154,6 +156,17 @@ export interface LoopFactories {
     cwd: string,
     allowedServerNames: Set<string>,
   ): Promise<{ agents: Record<string, AgentDefinition>; warnings: string[] }>;
+  /**
+   * Layer 2 PR D2 (#2359) DI seam: builds the SDK's own `Options.sandbox`
+   * from the `init` command's resolved `sandboxConfig` and the loop's own
+   * `cwd` -- otherwise resolves real git directories via a real `git`
+   * subprocess spawn and reads the real OS home directory. Defaults to
+   * `buildSandboxOptions` (sandbox-options-builder.ts).
+   */
+  buildSandboxOptions(
+    config: EmbeddedAgentSandboxConfig | null,
+    cwd: string,
+  ): Promise<SandboxSettings | undefined>;
   /** Documented test seam: overrides
    * {@link RESTORE_BOUNDARY_COMPACTION_BUDGET_MS} so a test can drive the
    * budget-exceeded path without waiting a real minute. Production never sets
@@ -779,9 +792,22 @@ async function initializeLoop(
       agents = agentsResult.agents;
     }
 
+    // Layer 2 PR D2 (#2359): build the OS-level sandbox for this engine's
+    // own `Bash` tool BEFORE `createSdkEngine` (which calls the real SDK's
+    // `query()` synchronously). `init.sandboxConfig` is `null` when the
+    // server-resolved policy is disabled or unresolved (the server's own
+    // reduction, embedded-agent-worker-service.ts) -- `buildSandboxOptions`
+    // then returns `undefined`, leaving `Options.sandbox` unset. A failure
+    // here (anything other than "not a git repository", which resolves to
+    // "no git overlay") is a genuine activation-time failure and propagates
+    // naturally to this function's own enclosing `catch`, the same as any
+    // other construction-time throw in this branch.
+    const sandboxOptions = await factories.buildSandboxOptions(init.sandboxConfig, init.context.cwd);
+
     return factories.createSdkEngine({
       cwd: init.context.cwd,
       model: init.provider.model,
+      sandboxOptions,
       systemPromptAppend,
       enabledTools: init.enabledTools,
       mcp: init.mcp,
@@ -902,6 +928,7 @@ if (import.meta.main) {
     discoverProjectMcpServers,
     readUserLocalMcpNames,
     discoverProjectAgents,
+    buildSandboxOptions,
   };
   runLoop(io, factories)
     .then((code) => process.exit(code))

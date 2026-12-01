@@ -1260,6 +1260,7 @@ describe('EmbeddedAgentCommandSchema', () => {
         provider: { model: 'claude-sonnet-5' },
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
       };
       const result = v.safeParse(EmbeddedAgentCommandSchema, init);
       expect(result.success).toBe(true);
@@ -1327,6 +1328,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
       disableClaudeAiConnectors: false,
+      sandboxConfig: null,
     };
 
     it('rejects a claude-sdk init command with allowedProjectMcpServers entirely absent', () => {
@@ -1377,6 +1379,7 @@ describe('EmbeddedAgentCommandSchema', () => {
       context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
       maxToolIterations: 25,
       allowedProjectMcpServers: [],
+      sandboxConfig: null,
     };
 
     it('rejects a claude-sdk init command with disableClaudeAiConnectors entirely absent', () => {
@@ -1466,6 +1469,7 @@ describe('EmbeddedAgentCommandSchema', () => {
         provider: { model: 'claude-sonnet-5', effort: 'medium' },
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
       };
       const result = v.safeParse(EmbeddedAgentCommandSchema, init);
       expect(result.success).toBe(true);
@@ -1481,6 +1485,7 @@ describe('EmbeddedAgentCommandSchema', () => {
         provider: { model: 'claude-sonnet-5' },
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
       };
       const result = v.safeParse(EmbeddedAgentCommandSchema, init);
       expect(result.success).toBe(true);
@@ -2353,6 +2358,7 @@ describe('Transcript Restore R1 wire additions (#1410)', () => {
     maxToolIterations: 25,
     allowedProjectMcpServers: [],
     disableClaudeAiConnectors: false,
+    sandboxConfig: null,
   };
 
   describe('init.resume', () => {

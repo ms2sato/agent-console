@@ -275,6 +275,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
+      buildSandboxOptions: async () => undefined,
     };
     const io = makeIo([
       JSON.stringify({
@@ -314,6 +315,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
+      buildSandboxOptions: async () => undefined,
     };
     const io = makeIo([
       JSON.stringify({
@@ -323,6 +325,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
         engine: 'claude-sdk',
         allowedProjectMcpServers: [],
         disableClaudeAiConnectors: false,
+        sandboxConfig: null,
         mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
         provider: { model: 'claude-sonnet-5' },
         context: { sessionId: 's', workerId: 'w', cwd: dir },
@@ -458,6 +461,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
       discoverProjectAgents: async () => ({ agents: {}, warnings: [] }),
+      buildSandboxOptions: async () => undefined,
     };
   }
 

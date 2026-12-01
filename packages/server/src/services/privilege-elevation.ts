@@ -113,7 +113,13 @@ export interface RunAsUserOpts {
    */
   command: string;
   cwd?: string;
-  env?: Record<string, string>;
+  /**
+   * An `undefined`-valued entry UNSETS that key on the bypass branch
+   * (`{ ...process.env, ...env }`'s merge excludes it from the child's
+   * env, same as `Bun.spawn`'s own `env` option) and is skipped (no
+   * export line) on the elevated branch.
+   */
+  env?: Record<string, string | undefined>;
   timeoutMs?: number;
   /**
    * Env-var names to preserve across the elevated shell via
@@ -194,17 +200,22 @@ export function deriveCwdFailed(outcome: {
  * shell string used when elevation is in play. Returns `command` unchanged when there is
  * nothing to prepend. Keys that do not match POSIX env-var naming are
  * silently dropped (with a warn log) to prevent shell injection via crafted
- * key names.
+ * key names. An `undefined`-valued entry is also silently skipped (no
+ * export line emitted) -- this branch runs inside an elevated `sudo -i`
+ * login shell, which already resets the environment except explicitly
+ * preserved keys, so "do not export this key" and "the key is unset" are
+ * the same outcome here regardless.
  * @internal Exported for testing.
  */
 export function buildInnerCommand(
   command: string,
   cwd: string | undefined,
-  env: Record<string, string> | undefined,
+  env: Record<string, string | undefined> | undefined,
 ): string {
   const exportPairs: string[] = [];
   if (env !== undefined) {
     for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) continue;
       if (!VALID_ENV_KEY.test(key)) {
         logger.warn({ key }, 'runAsUser: skipping env var with invalid key name');
         continue;
@@ -288,7 +299,7 @@ export interface StdinPreambleDelivery {
 export function buildStdinPreambleDelivery(
   command: string,
   cwd: string | undefined,
-  env: Record<string, string> | undefined,
+  env: Record<string, string | undefined> | undefined,
   beginMarker: string = `#ac-begin-${randomBytes(16).toString('hex')}`,
 ): StdinPreambleDelivery {
   const body = `exec sh -c ${shellEscape(buildInnerCommand(command, cwd, env))}`;

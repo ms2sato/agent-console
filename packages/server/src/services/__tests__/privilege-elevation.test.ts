@@ -307,6 +307,17 @@ describe('privilege-elevation', () => {
       expect(result).not.toContain('BAD');
       expect(result).not.toContain('rm -rf');
     });
+
+    it('skips an undefined-valued env entry entirely -- no export line, not `export KEY=undefined` (CodeRabbit MAJOR, PR #2364)', () => {
+      const result = buildInnerCommand('cmd', undefined, { VALID: 'ok', GIT_DIR: undefined });
+      expect(result).toBe("export VALID='ok'; cmd");
+      expect(result).not.toContain('GIT_DIR');
+    });
+
+    it('returns the command unchanged when every env entry is undefined-valued', () => {
+      const result = buildInnerCommand('cmd', undefined, { GIT_DIR: undefined, GIT_WORK_TREE: undefined });
+      expect(result).toBe('cmd');
+    });
   });
 
   describe('buildSpawnArgs (pure)', () => {
