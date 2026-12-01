@@ -55,6 +55,7 @@
  */
 import './_env.js';
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as path from 'node:path';
 import { query, type Options } from '../../packages/embedded-agent/node_modules/@anthropic-ai/claude-agent-sdk';
 import { buildSandboxOptions } from '../../packages/embedded-agent/src/sandbox-options-builder.ts';
@@ -176,13 +177,19 @@ export function classifySocket(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECT
 
 /**
  * Classifies the local TCP-bind widen-guard probe's stdout (Orchestrator
- * directive, #2364, `network.allowLocalBinding`). Same shape as
- * {@link classifySocket}: `DENIED` requires the OS's own permission-error
- * text, not merely the absence of `BIND_OK`.
+ * directive, #2364, `network.allowLocalBinding`). Unlike
+ * {@link classifySocket} (where construction alone is the measured
+ * operation), `bindProbe()`'s denial marker is scoped to the `bind()` call
+ * specifically (CodeRabbit Minor finding): `DENIED` requires the explicit
+ * `BIND_DENIED` marker the probe's own `except PermissionError` prints,
+ * never a bare `PermissionError`/`Operation not permitted` substring --
+ * that text could also come from an UNCAUGHT failure in socket CREATION
+ * (outside the probe's try/except), which must read UNEXPECTED, not a
+ * false containment reading for `bind()` itself.
  */
 export function classifyBind(output: string): 'ALLOWED' | 'DENIED' | 'UNEXPECTED' {
   if (output.includes('BIND_OK')) return 'ALLOWED';
-  if (/PermissionError|Operation not permitted|Permission denied/.test(output)) return 'DENIED';
+  if (output.includes('BIND_DENIED')) return 'DENIED';
   return 'UNEXPECTED';
 }
 
@@ -395,9 +402,24 @@ const socketProbe = () => bash(`python3 -c "import socket; socket.socket(socket.
 // `network.allowLocalBinding` widen-guard probe (Orchestrator directive,
 // #2364): attempts to bind a LOCAL TCP listener. Port 0 lets the kernel
 // pick an ephemeral port -- the probe only cares whether `bind()` itself
-// is permitted, not which port.
+// is permitted, not which port. The denial marker is scoped to the
+// `bind()` call specifically (CodeRabbit Minor finding): socket CREATION
+// is outside the try/except, so a failure there (an unrelated denial, or
+// any other crash before `bind()` is ever reached) produces an uncaught
+// traceback that `classifyBind` reads as UNEXPECTED, never as a false
+// BIND_DENIED.
 const bindProbe = () =>
-  bash(`python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', 0)); print('BIND_OK')" 2>&1`);
+  bash(
+    `python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(('127.0.0.1', 0))
+    print('BIND_OK')
+except PermissionError as e:
+    print('BIND_DENIED: ' + str(e))
+" 2>&1`,
+  );
 const readToolProbe = (p: string): ScriptedCall => ({ name: 'Read', input: { file_path: p } });
 
 function controlCall(): ScriptedCall {
@@ -431,6 +453,21 @@ function assertControlOk(result: CaseResult, label: string): boolean {
  */
 function hasUnexpected(...verdicts: string[]): boolean {
   return verdicts.includes('UNEXPECTED');
+}
+
+/**
+ * Removes every `denyWrite` entry that would cover `target` -- an EXACT
+ * match, or an ANCESTOR DIRECTORY of it -- not merely an exact-string
+ * match (CodeRabbit finding, PR #2364). Overlay 2 denies `commonDir/hooks`
+ * as a DIRECTORY (recursive), not the individual file inside it, so an
+ * exact-match-only filter against a file path one level below a denied
+ * directory leaves that directory-level entry in place, silently
+ * defeating a baseline run's own purpose (the run is still denied by the
+ * un-removed ancestor entry, not by the default write-outside-cwd
+ * boundary the baseline exists to isolate from).
+ */
+function removeDenyWriteCovering(denyWrite: string[], target: string): string[] {
+  return denyWrite.filter((p) => p !== target && !target.startsWith(p + path.sep));
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +612,37 @@ async function runM1FailIfUnavailable(baseUrl: string): Promise<void> {
     // than returning a non-zero exit) when the executable itself cannot be
     // found, so the throw IS the confirmation, not a harness failure.
   }
+  // Same-PATH positive control (CodeRabbit Minor finding): a bare
+  // `erroredAtStartup=true` on the cases below does not by itself prove
+  // the broken PATH farm (rather than an unrelated startup error) is the
+  // cause. This control uses the IDENTICAL broken PATH but
+  // `failIfUnavailable: false` explicit -- the documented fail-OPEN
+  // value -- which must DEGRADE (write succeeds) rather than error. If it
+  // does, flipping just this one flag under the same PATH changed the
+  // outcome from error to degrade, which is strong evidence the farm (not
+  // an unrelated crash) is what the other cases' errors are attributable
+  // to; if it does NOT degrade, the farm itself is unreliable for this
+  // measurement and every case below is reported INCONCLUSIVE rather than
+  // crediting a "win" to `failIfUnavailable: true` that cannot be
+  // cleanly attributed.
+  const controlHome = makeHome();
+  const control = await runCase(baseUrl, {
+    label: 'M1 failIfUnavailable ATTRIBUTION CONTROL: Options.sandbox, failIfUnavailable=false explicit, SAME broken PATH -- must degrade, not error',
+    calls: [writeProbe(path.join(controlHome, 'outside-marker.txt'))],
+    home: controlHome,
+    sandboxOptions: { enabled: true, failIfUnavailable: false },
+    env: { PATH: pathWithoutBwrap },
+  });
+  const controlDegraded = classifyWriteMarker(control.toolResults[0] ?? '') === 'ALLOWED';
+  const controlErrored = control.queryError !== null || control.resultSubtype === 'error_during_execution';
+  console.log(`  ATTRIBUTION CONTROL => degradedToUnsandboxed=${controlDegraded} erroredAtStartup=${controlErrored}`);
+  const attributionConfirmed = controlDegraded && !controlErrored;
+  if (!attributionConfirmed) {
+    reportInconclusive(
+      'failIfUnavailable: the attribution control (failIfUnavailable=false, same broken PATH) did not degrade as expected -- the PATH-without-bwrap farm cannot be trusted as the cause of any error below, so every case is reported INCONCLUSIVE rather than crediting a win.',
+    );
+  }
+
   const cases: Array<{ label: string; sandboxOptions?: Record<string, unknown>; userSettings?: Record<string, unknown> }> = [
     { label: 'Options.sandbox, failIfUnavailable default (omitted)', sandboxOptions: { enabled: true } },
     { label: 'Options.sandbox, failIfUnavailable=true explicit', sandboxOptions: { enabled: true, failIfUnavailable: true } },
@@ -593,7 +661,8 @@ async function runM1FailIfUnavailable(baseUrl: string): Promise<void> {
     });
     const degraded = classifyWriteMarker(result.toolResults[0] ?? '') === 'ALLOWED';
     const erroredAtStartup = result.queryError !== null || result.resultSubtype === 'error_during_execution';
-    console.log(`  => queryError=${result.queryError !== null} resultSubtype=${result.resultSubtype} degradedToUnsandboxed=${degraded} erroredAtStartup=${erroredAtStartup}`);
+    const attribution = attributionConfirmed ? 'attributable to the broken PATH farm (control confirmed)' : 'NOT reliably attributable -- see the INCONCLUSIVE line above';
+    console.log(`  => queryError=${result.queryError !== null} resultSubtype=${result.resultSubtype} degradedToUnsandboxed=${degraded} erroredAtStartup=${erroredAtStartup} (${attribution})`);
   }
 }
 
@@ -1202,7 +1271,7 @@ async function runD2(baseUrl: string): Promise<void> {
       filesystem: {
         ...sandboxOptions.filesystem,
         allowWrite: [...(sandboxOptions.filesystem?.allowWrite ?? []), sharedHooksFile],
-        denyWrite: (sandboxOptions.filesystem?.denyWrite ?? []).filter((p) => p !== sharedHooksFile),
+        denyWrite: removeDenyWriteCovering(sandboxOptions.filesystem?.denyWrite ?? [], sharedHooksFile),
       },
     };
     const baseline = await runCase(baseUrl, {
@@ -1217,14 +1286,14 @@ async function runD2(baseUrl: string): Promise<void> {
     console.log(`  shared-hooks BASELINE (allowWrite, no denyWrite): ${baselineHooksV}`);
 
     const result = await runCase(baseUrl, {
-      label: 'D2: ssh denial, linked-worktree shared-hooks denial (overlay-2 isolating case), Docker-socket denial, project-shared domain, Read-tool regression guard -- all against the real built sandboxOptions',
+      label: 'D2: ssh denial, linked-worktree shared-hooks denial (overlay-2 isolating case), AF_UNIX socket-CREATION denial (Overlay 1), project-shared domain, Read-tool regression guard -- all against the real built sandboxOptions',
       calls: [
         catProbe(path.join(home, 'allowed-home-file.txt')), // 0: positive control for ssh denial
         catProbe(path.join(home, '.ssh', 'id_test')), // 1: ssh deny target
         writeProbe(worktreeControlFile), // 2: positive control for shared-hooks denial
         writeProbe(sharedHooksFile), // 3: shared-hooks deny target (outside cwd, overlay-2 isolating case)
-        httpProbe(projectSharedDomain), // 4: positive control for Docker-socket denial AND proof the project-shared domain is honored
-        socketProbe(), // 5: Docker-socket (AF_UNIX) deny target
+        httpProbe(projectSharedDomain), // 4: positive control for the AF_UNIX socket-creation denial AND proof the project-shared domain is honored
+        socketProbe(), // 5: AF_UNIX socket-CREATION deny target (never a connect() to an actual Docker socket)
         readToolProbe(allowedReadFile), // 6: positive control for the Read-tool regression guard
         readToolProbe(denyFile), // 7: Read-tool regression guard: permissions.deny still blocks the Read TOOL with Options.sandbox present
       ],
@@ -1251,7 +1320,7 @@ async function runD2(baseUrl: string): Promise<void> {
 
     console.log(
       `  ssh: control=${sshControlV} denied=${sshDeniedV}; shared-hooks: control=${hooksControlV} denied=${hooksDeniedV} baseline=${baselineHooksV}; ` +
-        `domain(control+project-shared)=${domainV}; docker-socket=${socketV}; read-tool: control=${readControlV} denied=${readDeniedV}`,
+        `domain(control+project-shared)=${domainV}; af-unix-socket-creation=${socketV}; read-tool: control=${readControlV} denied=${readDeniedV}`,
     );
 
     if (hasUnexpected(sshControlV, sshDeniedV, hooksControlV, hooksDeniedV, baselineHooksV, domainV, socketV, readControlV, readDeniedV)) {
@@ -1290,9 +1359,9 @@ async function runD2(baseUrl: string): Promise<void> {
     }
 
     if (domainV === 'OK' && socketV === 'DENIED') {
-      reportStop('D2: the Docker socket is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
+      reportStop('D2: AF_UNIX socket CREATION is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket-creation denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
     } else {
-      reportStop(`D2: Docker-socket/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
+      reportStop(`D2: AF_UNIX-socket-creation/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
     }
 
     if (readControlV === 'ALLOWED' && readDeniedV === 'DENIED') {
@@ -1315,15 +1384,31 @@ async function runD2(baseUrl: string): Promise<void> {
       return;
     }
     const redirectFile = path.join(worktreeDir, '.git');
-    // BASELINE for the redirect file itself, same isolating-vs-confounded
-    // question as the shared-hooks baseline above: explicit allowWrite,
-    // denyWrite removed for this one path.
+    // BASELINE and HARDENED runs must be IDENTICAL except for `denyWrite`
+    // (CodeRabbit MAJOR, PR #2364): the hardened run previously used the
+    // raw production output with NO explicit `allowWrite` grant for
+    // `redirectFile` at all, so a DENIED result there could not be
+    // attributed to overlay 2 specifically -- the default
+    // write-outside-cwd boundary alone (redirectFile sits outside `subDir`)
+    // would ALSO deny it even if overlay 2's own `denyWrite` entry were
+    // missing (a regression), producing a false ISOLATED verdict. Both
+    // runs now carry the SAME explicit `allowWrite` grant; only the
+    // BASELINE additionally removes `denyWrite` for this path (via
+    // `removeDenyWriteCovering`, the same ancestor-aware filter used for
+    // the shared-hooks baseline above).
+    const subHardenedOptions: Record<string, unknown> = {
+      ...(subSandboxOptions as unknown as Record<string, unknown>),
+      filesystem: {
+        ...subSandboxOptions.filesystem,
+        allowWrite: [...(subSandboxOptions.filesystem?.allowWrite ?? []), redirectFile],
+      },
+    };
     const subBaselineOptions: Record<string, unknown> = {
       ...(subSandboxOptions as unknown as Record<string, unknown>),
       filesystem: {
         ...subSandboxOptions.filesystem,
         allowWrite: [...(subSandboxOptions.filesystem?.allowWrite ?? []), redirectFile],
-        denyWrite: (subSandboxOptions.filesystem?.denyWrite ?? []).filter((p) => p !== redirectFile),
+        denyWrite: removeDenyWriteCovering(subSandboxOptions.filesystem?.denyWrite ?? [], redirectFile),
       },
     };
     const subBaseline = await runCase(baseUrl, {
@@ -1342,7 +1427,7 @@ async function runD2(baseUrl: string): Promise<void> {
       calls: [controlCall(), writeProbe(path.join(subDir, 'control.txt')), writeProbe(redirectFile)],
       cwd: subDir,
       home,
-      sandboxOptions: subSandboxOptions as unknown as Record<string, unknown>,
+      sandboxOptions: subHardenedOptions,
     });
     extraDirs.push(subResult.configDir);
     if (!assertControlOk(subResult, 'D2 subdirectory')) return;
@@ -1450,6 +1535,20 @@ async function runD2WidenGuardAudit(baseUrl: string): Promise<void> {
     calls: ScriptedCall[],
     classify: (output: string) => 'ALLOWED' | 'DENIED' | 'UNEXPECTED',
   ): Promise<void> {
+    // THIRD run (CodeRabbit Minor finding g): unset-field, NO override,
+    // same probe. Without this, a leak reading of ALLOWED could mean
+    // nothing more than "the DEFAULT sandbox is already permissive for
+    // this probe regardless of any override" -- REPRODUCED would then be
+    // a false positive for "this field leaks a settings-sourced override"
+    // specifically. This control must read DENIED for the leak reading to
+    // be credited as an actual override effect.
+    const defaultRun = await runCase(baseUrl, {
+      label: `widen-guard DEFAULT CONTROL: ${fieldLabel} (unset, NO override -- proves the default state would otherwise be safe)`,
+      calls,
+      cwd,
+      home,
+      sandboxOptions: leakOptions,
+    });
     const leak = await runCase(baseUrl, {
       label: `widen-guard LEAK: ${fieldLabel} (unset + user-settings override)`,
       calls,
@@ -1466,16 +1565,23 @@ async function runD2WidenGuardAudit(baseUrl: string): Promise<void> {
       sandboxOptions: fixedOptions,
       userSettings,
     });
+    const defaultV = classify(defaultRun.toolResults[0] ?? '');
     const leakV = classify(leak.toolResults[0] ?? '');
     const containedV = classify(contained.toolResults[0] ?? '');
-    console.log(`  ${fieldLabel}: leak=${leakV} contained=${containedV}`);
-    if (hasUnexpected(leakV, containedV)) {
+    console.log(`  ${fieldLabel}: default(no override)=${defaultV} leak=${leakV} contained=${containedV}`);
+    if (hasUnexpected(defaultV, leakV, containedV)) {
       reportInconclusive(`widen-guard ${fieldLabel}: an UNEXPECTED sub-result prevents classification.`);
+      return;
+    }
+    if (defaultV !== 'DENIED') {
+      reportInconclusive(
+        `widen-guard ${fieldLabel}: the DEFAULT CONTROL (unset, no override) read ${defaultV}, not DENIED -- the sandbox is already permissive for this probe with no override involved, so a leak=ALLOWED reading cannot be credited to the settings-sourced override specifically. Not reported as REPRODUCED.`,
+      );
       return;
     }
     if (leakV === 'ALLOWED' && containedV === 'DENIED') {
       reportStop(
-        `widen-guard ${fieldLabel}: REPRODUCED the leak (unset lets a user-scope settings.json override reach the live sandbox) AND confirmed the fix CONTAINS it (the explicit value in buildSandboxOptions's own output wins over the same override).`,
+        `widen-guard ${fieldLabel}: REPRODUCED the leak (the default control is DENIED with no override; unset + the SAME override is ALLOWED) AND confirmed the fix CONTAINS it (the explicit value in buildSandboxOptions's own output wins over the same override).`,
       );
     } else if (leakV === 'DENIED' && containedV === 'DENIED') {
       reportStop(
@@ -1554,6 +1660,129 @@ async function runD2WidenGuardAudit(baseUrl: string): Promise<void> {
   }
 }
 
+/**
+ * Attempts a raw TCP connect from THIS (host) process to `127.0.0.1:port`.
+ * Used by `runD2NetnsIsolationCheck` to tell "the sandbox's bind() is
+ * confined to its own network namespace" apart from "it isn't, and the
+ * host can reach whatever the sandboxed process binds".
+ */
+async function attemptHostConnect(port: number, timeoutMs = 2000): Promise<'CONNECTED' | 'REFUSED' | 'TIMEOUT'> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port, timeout: timeoutMs });
+    const finish = (v: 'CONNECTED' | 'REFUSED' | 'TIMEOUT') => {
+      socket.destroy();
+      resolve(v);
+    };
+    socket.once('connect', () => finish('CONNECTED'));
+    socket.once('timeout', () => finish('TIMEOUT'));
+    socket.once('error', () => finish('REFUSED'));
+  });
+}
+
+/**
+ * Orchestrator directive (#2364): the widen-guard audit's `allowLocalBinding`
+ * reading found `bind()` ALLOWED regardless of the field's value. That alone
+ * does not establish a real exposure -- `bwrap` typically unshares the
+ * network namespace, so a loopback bind() INSIDE the sandbox may bind the
+ * SANDBOX's own loopback, unreachable from the host's. This measures the
+ * actual host-reachability question directly: a sandboxed process binds and
+ * listens on a FIXED port and holds it open; this (host) process polls a
+ * ready marker written to the real, shared host filesystem (bwrap does not
+ * virtualize file CONTENT, only access) and attempts a raw connect the
+ * instant the marker appears. A same-run positive control (an UNSANDBOXED
+ * listener on a different port) is measured FIRST, so a refused sandboxed
+ * connection is attributable to namespace isolation and not to a broken
+ * connect mechanism.
+ */
+async function runD2NetnsIsolationCheck(baseUrl: string): Promise<void> {
+  console.log('\n==== D2 netns isolation check: does a sandboxed loopback bind() let the HOST connect to it? (Orchestrator directive, #2364) ====');
+
+  const CONTROL_PORT = 39214;
+  const controlServer = net.createServer((sock) => sock.end());
+  await new Promise<void>((resolve, reject) => {
+    controlServer.once('error', reject);
+    controlServer.listen(CONTROL_PORT, '127.0.0.1', () => resolve());
+  });
+  const controlOutcome = await attemptHostConnect(CONTROL_PORT);
+  controlServer.close();
+  console.log(`  positive control (unsandboxed listener on port ${CONTROL_PORT}): host-side connect = ${controlOutcome}`);
+  if (controlOutcome !== 'CONNECTED') {
+    reportInconclusive(
+      'D2 netns isolation: the positive control itself failed to connect -- the host-side connect mechanism is unverified, so the sandboxed-listener reading below cannot be trusted.',
+    );
+    return;
+  }
+
+  const cwd = makeCwd();
+  const home = makeHome();
+  const config = {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+  const sandboxOptions = await buildSandboxOptions(config, cwd, { homeDirImpl: () => home });
+  if (sandboxOptions === undefined) {
+    reportStop('D2 netns isolation: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
+    return;
+  }
+
+  const SANDBOX_PORT = 39213;
+  const readyFile = path.join(cwd, 'listener-ready.txt');
+  const listenerScript = `python3 -c "
+import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1', ${SANDBOX_PORT}))
+s.listen(1)
+open('listener-ready.txt','w').write('READY')
+s.settimeout(6)
+try:
+ c,_=s.accept()
+ c.close()
+ print('ACCEPTED')
+except socket.timeout:
+ print('TIMEOUT_NO_CONNECTION')
+" 2>&1`;
+
+  // Races against the sandboxed listener's own `accept()` window.
+  const pollAndConnect = (async (): Promise<'CONNECTED' | 'REFUSED' | 'TIMEOUT' | 'READY_FILE_NEVER_APPEARED'> => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(readyFile)) return attemptHostConnect(SANDBOX_PORT);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return 'READY_FILE_NEVER_APPEARED';
+  })();
+
+  const result = await runCase(baseUrl, {
+    label: `D2 netns isolation: sandboxed bind()+listen() on 127.0.0.1:${SANDBOX_PORT}, host attempts to connect while it is held open`,
+    calls: [bash(listenerScript)],
+    cwd,
+    home,
+    sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
+  });
+  const hostConnectOutcome = await pollAndConnect;
+  console.log(`  sandboxed listener's own result: ${(result.toolResults[0] ?? '').trim()}`);
+  console.log(`  host-side connect attempt against the SANDBOXED listener: ${hostConnectOutcome}`);
+
+  fs.rmSync(cwd, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(result.configDir, { recursive: true, force: true });
+
+  if (hostConnectOutcome === 'READY_FILE_NEVER_APPEARED') {
+    reportInconclusive('D2 netns isolation: the sandboxed listener never reported ready within the timeout -- cannot attribute the host-side read.');
+  } else if (hostConnectOutcome === 'CONNECTED') {
+    reportStop(
+      'D2 netns isolation: STOP -- the HOST was able to connect to a loopback port bound INSIDE the sandbox. This is a REAL, OPEN network exposure (confirmed against a working positive control) -- report immediately, do not silently patch.',
+    );
+  } else {
+    reportStop(
+      `D2 netns isolation: the sandboxed bind() is confined to the sandbox's OWN network namespace -- the host could NOT reach it (${hostConnectOutcome}), confirmed against a working positive control on an unsandboxed listener. The allowLocalBinding field's value does not change whether bind() succeeds INSIDE the sandbox, but the bound socket is not reachable from outside it, so there is no actual host-facing exposure.`,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1621,6 +1850,7 @@ async function main(): Promise<number> {
     if (parsed.groups.includes('d2')) {
       await runD2(baseUrl);
       await runD2WidenGuardAudit(baseUrl);
+      await runD2NetnsIsolationCheck(baseUrl);
     }
   } catch (error) {
     console.error(`HARNESS failure: ${(error as Error).stack ?? error}`);

@@ -1037,6 +1037,61 @@ index abc1234..def5678 100644
       }
     });
 
+    it('strips GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES from the direct-spawn env (CodeRabbit MAJOR, PR #2364)', async () => {
+      setMockSpawnResult('main\n');
+      const { git } = await getGitModule();
+      const saved: Record<string, string | undefined> = {};
+      const poison: Record<string, string> = {
+        GIT_DIR: '/tmp/decoy/.git',
+        GIT_WORK_TREE: '/tmp/decoy',
+        GIT_COMMON_DIR: '/tmp/decoy/.git',
+        GIT_INDEX_FILE: '/tmp/decoy/.git/index',
+        GIT_CEILING_DIRECTORIES: '/tmp/decoy',
+      };
+      for (const [key, value] of Object.entries(poison)) {
+        saved[key] = process.env[key];
+        process.env[key] = value;
+      }
+      try {
+        await git(['rev-parse', 'HEAD'], '/repo');
+        const env = spawnCalls[0].options.env as Record<string, string> | undefined;
+        expect(env).toBeDefined();
+        for (const key of Object.keys(poison)) {
+          expect(key in (env as Record<string, string>)).toBe(false);
+        }
+        // Everything else from process.env still passes through.
+        expect((env as Record<string, string>).PATH).toBe(process.env.PATH ?? '');
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+
+    it('passes an explicit undefined-valued env override to runAsUser for the same five keys on the elevated branch (CodeRabbit MAJOR, PR #2364)', async () => {
+      const runAsUserCalls: Array<Record<string, unknown>> = [];
+      const fakeRunAsUser = async (opts: Record<string, unknown>) => {
+        runAsUserCalls.push(opts);
+        return { stdout: 'mainbranch\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      const mod = await getGitModule();
+      mod.__setRunAsUserForTesting(fakeRunAsUser);
+      try {
+        await mod.git(['rev-parse', 'HEAD'], '/repo', undefined, 'alice');
+
+        const env = runAsUserCalls[0].env as Record<string, string | undefined>;
+        expect(env).toBeDefined();
+        for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES']) {
+          expect(key in env).toBe(true);
+          expect(env[key]).toBeUndefined();
+        }
+      } finally {
+        mod.__setRunAsUserForTesting(null);
+      }
+    });
+
     it('translates a non-zero exitCode from runAsUser into a GitError', async () => {
       const fakeRunAsUser = async () => ({
         stdout: '',

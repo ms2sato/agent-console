@@ -195,6 +195,65 @@ describe('buildSandboxOptions', () => {
     expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'config'));
   });
 
+  it('ignores GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES set in the environment -- git-dir resolution stays anchored on the real cwd, not an env-redirected decoy repository (CodeRabbit MAJOR, #2364)', async () => {
+    const mainDir = await mkTmp('sandbox-options-envleak-main-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
+    const commit = Bun.spawnSync(['git', 'commit', '--allow-empty', '-m', 'init'], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    expect(commit.exitCode).toBe(0);
+    const worktreeDir = await mkTmp('sandbox-options-envleak-worktree-');
+    await rm(worktreeDir, { recursive: true, force: true });
+    dirs.pop();
+    const add = Bun.spawnSync(['git', 'worktree', 'add', '-b', 'wt-branch-envleak', worktreeDir], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    dirs.push(worktreeDir);
+    expect(add.exitCode).toBe(0);
+
+    // A completely unrelated decoy repository. If GIT_DIR/GIT_WORK_TREE/
+    // GIT_COMMON_DIR were honored by the real git rev-parse spawn, the
+    // resolution would redirect here instead of worktreeDir's real
+    // repository.
+    const decoyDir = await mkTmp('sandbox-options-envleak-decoy-');
+    Bun.spawnSync(['git', 'init'], { cwd: decoyDir, env, stdout: 'ignore', stderr: 'ignore' });
+
+    const saved: Record<string, string | undefined> = {};
+    const poison: Record<string, string> = {
+      GIT_DIR: path.join(decoyDir, '.git'),
+      GIT_WORK_TREE: decoyDir,
+      GIT_COMMON_DIR: path.join(decoyDir, '.git'),
+      GIT_INDEX_FILE: path.join(decoyDir, '.git', 'index'),
+      GIT_CEILING_DIRECTORIES: decoyDir,
+    };
+    for (const [key, value] of Object.entries(poison)) {
+      saved[key] = process.env[key];
+      process.env[key] = value;
+    }
+    try {
+      const result = await buildSandboxOptions(emptyConfig(), worktreeDir, { homeDirImpl: () => HOME });
+      // Still anchored on the REAL worktree, not the decoy.
+      expect(result!.filesystem?.denyWrite).toContain(path.join(worktreeDir, '.git'));
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+      // The decoy must never appear anywhere in the result.
+      const denyWriteText = JSON.stringify(result!.filesystem?.denyWrite ?? []);
+      expect(denyWriteText).not.toContain(decoyDir);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   it('"not a git repository" results in no git overlay at all, but home overlays still apply, and the function does not throw', async () => {
     const dir = await mkTmp('sandbox-options-no-git-');
     const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });

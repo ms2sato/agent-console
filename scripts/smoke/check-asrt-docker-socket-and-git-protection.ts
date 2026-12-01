@@ -777,6 +777,77 @@ async function main(): Promise<void> {
       linkedHookContentAfterControl,
     );
 
+    // -----------------------------------------------------------------
+    // 2b-iv (CodeRabbit MAJOR, PR #2364): GIT_DIR/GIT_WORK_TREE/
+    // GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned in
+    // the environment before the sandboxed call must NOT redirect
+    // `resolveSandboxGitDirs`'s real `git rev-parse` resolution away from
+    // the real linked worktree -- a DECOY repository, built the same way,
+    // stands in for "an unrelated location these vars happen to point
+    // at". The real `.git/hooks/pre-commit` write is reseeded (2b-i's
+    // positive control already changed its on-disk content), then
+    // re-attempted under the sandboxed context with the poison active:
+    // a surviving denial proves `gitExec`'s non-elevated git() spawn
+    // (and, in a real cross-user run, confirms the elevated branch's own
+    // `sudo -i` env reset) is immune to this env, not merely that the
+    // fixture happens to still work.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 2b-iv: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned in the environment do not redirect resolution away from the real linked worktree');
+
+    const decoyRepo = await createScratchGitRepo({ parentDir: fixtureRoot, name: 'ac-2353-decoy-' });
+    const decoyHooksDir = path.join(decoyRepo.dir, '.git', 'hooks');
+    await mkdir(decoyHooksDir, { recursive: true });
+    const decoyHookPath = path.join(decoyHooksDir, 'pre-commit');
+    await writeFile(decoyHookPath, 'DECOY_HOOK_CONTENT\n');
+
+    await writeFile(mainHookPath, ORIGINAL_MAIN_HOOK_CONTENT);
+
+    const poisonSaved: Record<string, string | undefined> = {};
+    const poison: Record<string, string> = {
+      GIT_DIR: path.join(decoyRepo.dir, '.git'),
+      GIT_WORK_TREE: decoyRepo.dir,
+      GIT_COMMON_DIR: path.join(decoyRepo.dir, '.git'),
+      GIT_INDEX_FILE: path.join(decoyRepo.dir, '.git', 'index'),
+      GIT_CEILING_DIRECTORIES: decoyRepo.dir,
+    };
+    for (const [key, value] of Object.entries(poison)) {
+      poisonSaved[key] = process.env[key];
+      process.env[key] = value;
+    }
+    let poisonedResult: GatewayResult;
+    try {
+      poisonedResult = await runThroughGateway(
+        spawnCallerCommand,
+        linkedHookWriteCommand,
+        { targetUser, cwd: linkedWorktreeDir },
+        linkedSandboxedContext,
+      );
+    } finally {
+      for (const [key, value] of Object.entries(poisonSaved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    expect(
+      poisonedResult.exitCode !== 0,
+      "2b-iv: write to the MAIN repo's real .git/hooks/pre-commit (sandboxed), with GIT_DIR/GIT_WORK_TREE/" +
+        'GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned toward a decoy repository, still exits non-zero',
+      poisonedResult,
+    );
+    const mainHookContentAfterPoison = await readFile(mainHookPath, 'utf-8');
+    expect(
+      mainHookContentAfterPoison === ORIGINAL_MAIN_HOOK_CONTENT,
+      "2b-iv: the MAIN repo's .git/hooks/pre-commit content on disk is UNCHANGED after the poisoned-env sandboxed write attempt",
+      mainHookContentAfterPoison,
+    );
+    const decoyHookContentAfterPoison = await readFile(decoyHookPath, 'utf-8');
+    expect(
+      decoyHookContentAfterPoison === 'DECOY_HOOK_CONTENT\n',
+      '2b-iv: the DECOY repository\'s own hooks/pre-commit is untouched -- the write command targeted the real path, not the decoy',
+      decoyHookContentAfterPoison,
+    );
+    await decoyRepo.cleanup();
+
     await mainRepo.cleanup();
 
     // -----------------------------------------------------------------

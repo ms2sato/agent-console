@@ -26,7 +26,7 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { SandboxSettings } from '@anthropic-ai/claude-agent-sdk';
-import { applyHardeningOverlays, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { applyHardeningOverlays, GIT_LOCATION_ENV_VARS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 /** The real `git` result this module needs: stdout (trimmed) and the git failure shape, if any. */
 interface GitRevParseImpl {
@@ -47,9 +47,20 @@ async function defaultGitRevParse(args: string[], cwd: string): Promise<string> 
   // `NOT_A_GIT_REPOSITORY_RE` match below and making a legitimate non-repo
   // `cwd` throw `SandboxGitResolutionError` instead of degrading to
   // home-only overlays.
+  //
+  // `GIT_LOCATION_ENV_VARS` stripped (CodeRabbit MAJOR, #2364): spreading
+  // the full parent `process.env` as-is can carry `GIT_DIR`/`GIT_WORK_TREE`/
+  // etc. from an unrelated source, which would make this `git rev-parse`
+  // resolve against THAT location instead of `cwd`'s real repository --
+  // producing wrong overlay-2 denials, up to and including omitting the
+  // real worktree's redirect file entirely (the same bug class the
+  // `--show-toplevel` anchoring fix (`resolveGitDirs`, below) closed,
+  // reached through a different cause).
+  const env: Record<string, string | undefined> = { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' };
+  for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
   const proc = Bun.spawn(['git', ...args], {
     cwd,
-    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
+    env,
     stdout: 'pipe',
     stderr: 'pipe',
   });

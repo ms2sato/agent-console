@@ -165,8 +165,12 @@ describe('classifyBind', () => {
     expect(classifyBind('BIND_OK')).toBe('ALLOWED');
   });
 
-  it('reads DENIED on a PermissionError traceback', () => {
-    expect(classifyBind('PermissionError: [Errno 1] Operation not permitted')).toBe('DENIED');
+  it('reads DENIED on the bind()-scoped BIND_DENIED marker', () => {
+    expect(classifyBind("BIND_DENIED: [Errno 1] Operation not permitted")).toBe('DENIED');
+  });
+
+  it('reads UNEXPECTED on a bare PermissionError traceback (socket CREATION failed, outside the bind()-scoped try/except -- must not be read as a bind() denial)', () => {
+    expect(classifyBind('PermissionError: [Errno 1] Operation not permitted')).toBe('UNEXPECTED');
   });
 
   it('reads UNEXPECTED on an empty string, never a false DENIED', () => {
