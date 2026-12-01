@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { shellEscape } from '../../services/privilege-elevation.js';
 import { rootLogger } from '../logger.js';
 import { timerClearedAfter } from '../../__tests__/utils/timer-capture.js';
+import { GIT_LOCATION_ENV_VARS } from '@agent-console/shared';
 
 /**
  * Tests for remote git operations.
@@ -1037,17 +1038,13 @@ index abc1234..def5678 100644
       }
     });
 
-    it('strips GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES from the direct-spawn env (CodeRabbit MAJOR, PR #2364)', async () => {
+    it('strips every GIT_LOCATION_ENV_VARS key from the direct-spawn env (CodeRabbit MAJOR, PR #2364)', async () => {
       setMockSpawnResult('main\n');
       const { git } = await getGitModule();
       const saved: Record<string, string | undefined> = {};
-      const poison: Record<string, string> = {
-        GIT_DIR: '/tmp/decoy/.git',
-        GIT_WORK_TREE: '/tmp/decoy',
-        GIT_COMMON_DIR: '/tmp/decoy/.git',
-        GIT_INDEX_FILE: '/tmp/decoy/.git/index',
-        GIT_CEILING_DIRECTORIES: '/tmp/decoy',
-      };
+      const poison: Record<string, string> = Object.fromEntries(
+        GIT_LOCATION_ENV_VARS.map((key) => [key, `/tmp/decoy/${key}`]),
+      );
       for (const [key, value] of Object.entries(poison)) {
         saved[key] = process.env[key];
         process.env[key] = value;
@@ -1069,7 +1066,7 @@ index abc1234..def5678 100644
       }
     });
 
-    it('passes an explicit undefined-valued env override to runAsUser for the same five keys on the elevated branch (CodeRabbit MAJOR, PR #2364)', async () => {
+    it('passes an explicit undefined-valued env override to runAsUser for every GIT_LOCATION_ENV_VARS key on the elevated branch (CodeRabbit MAJOR, PR #2364)', async () => {
       const runAsUserCalls: Array<Record<string, unknown>> = [];
       const fakeRunAsUser = async (opts: Record<string, unknown>) => {
         runAsUserCalls.push(opts);
@@ -1083,7 +1080,7 @@ index abc1234..def5678 100644
 
         const env = runAsUserCalls[0].env as Record<string, string | undefined>;
         expect(env).toBeDefined();
-        for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CEILING_DIRECTORIES']) {
+        for (const key of GIT_LOCATION_ENV_VARS) {
           expect(key in env).toBe(true);
           expect(env[key]).toBeUndefined();
         }

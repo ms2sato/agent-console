@@ -323,17 +323,31 @@ export function makeHome(): string {
 async function runCase(baseUrl: string, opts: CaseOpts): Promise<CaseResult> {
   const cwd = opts.cwd ?? makeCwd();
   const home = opts.home ?? makeHome();
-  if (!opts.cwd) {
-    /* already has ok.txt from makeCwd() */
-  } else if (!fs.existsSync(path.join(cwd, 'ok.txt'))) {
-    fs.writeFileSync(path.join(cwd, 'ok.txt'), 'allowed-content\n');
-  }
+  // `configDir` (and, when freshly created here rather than passed in by
+  // the caller, `cwd`/`home`) are normally the CALLER's cleanup
+  // responsibility -- they come back on the returned `CaseResult` for the
+  // caller to track. An early throw from `opts.setup` or a settings-file
+  // write below never reaches that `return`, so the caller never learns
+  // these paths exist at all (CodeRabbit finding): this function must
+  // clean up after itself on that one path, since no one else can.
   const configDir = fs.mkdtempSync('/tmp/probe-sandbox-config-');
-  if (opts.setup) opts.setup(cwd, home);
-  if (opts.userSettings) fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify(opts.userSettings));
-  if (opts.projectSettings) {
-    fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
-    fs.writeFileSync(path.join(cwd, '.claude', 'settings.json'), JSON.stringify(opts.projectSettings));
+  try {
+    if (!opts.cwd) {
+      /* already has ok.txt from makeCwd() */
+    } else if (!fs.existsSync(path.join(cwd, 'ok.txt'))) {
+      fs.writeFileSync(path.join(cwd, 'ok.txt'), 'allowed-content\n');
+    }
+    if (opts.setup) opts.setup(cwd, home);
+    if (opts.userSettings) fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify(opts.userSettings));
+    if (opts.projectSettings) {
+      fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, '.claude', 'settings.json'), JSON.stringify(opts.projectSettings));
+    }
+  } catch (error) {
+    fs.rmSync(configDir, { recursive: true, force: true });
+    if (!opts.cwd) fs.rmSync(cwd, { recursive: true, force: true });
+    if (!opts.home) fs.rmSync(home, { recursive: true, force: true });
+    throw error;
   }
 
   currentScript = opts.calls;
@@ -1358,10 +1372,67 @@ async function runD2(baseUrl: string): Promise<void> {
       );
     }
 
-    if (domainV === 'OK' && socketV === 'DENIED') {
-      reportStop('D2: AF_UNIX socket CREATION is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket-creation denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading.');
+    // NEGATIVE CONTROL (CodeRabbit finding): HTTP 200 for projectSharedDomain
+    // plus the AF_UNIX denial above could also happen if the SDK simply
+    // does not restrict HTTPS egress AT ALL (ignoring allowedDomains
+    // entirely), not because THIS specific merged-config domain was
+    // honored. Re-probe the SAME domain through a sandboxOptions whose
+    // allowedDomains names a DIFFERENT domain instead of omitting the
+    // list entirely -- measured: an EMPTY allowedDomains array is itself
+    // a confound (unlike ASRT's filesystem `allowWrite`, the SDK's network
+    // allowlist appears to impose NO restriction at all when empty, so
+    // every domain would read OK regardless, which is exactly the
+    // "nothing is restricted" explanation this control exists to rule
+    // out). A populated list that excludes the target domain is the
+    // shape that actually exercises the allowlist's deny side. The
+    // merged-domain finding above is credited only when THIS control is
+    // BLOCKED while the configured case (above) succeeds.
+    const domainControlConfig = {
+      ...mergedConfig,
+      network: { allowedDomains: ['unrelated-example-for-negative-control.org'], deniedDomains: [] },
+    };
+    const domainControlOptions = await buildSandboxOptions(domainControlConfig, worktreeDir, { homeDirImpl: () => home });
+    if (domainControlOptions === undefined) {
+      reportStop('D2 domain negative control: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
+      return;
+    }
+    const domainControlResult = await runCase(baseUrl, {
+      label: `D2 domain NEGATIVE CONTROL: ${projectSharedDomain} probed again with allowedDomains OMITTING it -- must be BLOCKED`,
+      calls: [httpProbe(projectSharedDomain)],
+      cwd: worktreeDir,
+      home,
+      sandboxOptions: domainControlOptions as unknown as Record<string, unknown>,
+    });
+    extraDirs.push(domainControlResult.configDir);
+    const domainControlV = classifyHttp(domainControlResult.toolResults[0] ?? '');
+    console.log(`  D2 domain negative control (allowedDomains omits ${projectSharedDomain}): ${domainControlV}`);
+
+    if (hasUnexpected(domainControlV)) {
+      reportInconclusive('D2 domain negative control: an UNEXPECTED sub-result prevents classification.');
+      return;
+    }
+    if (domainV === 'OK' && socketV === 'DENIED' && domainControlV === 'BLOCKED') {
+      reportStop('D2: AF_UNIX socket CREATION is denied (Overlay 1) while the project-shared domain from the MERGED config is honored -- confirming both the socket-creation denial and that a project-shared domain reaches the sandbox only through the server-merged config, never through the SDK\'s own native project-scope reading, confirmed against a negative control that the SAME domain is BLOCKED when omitted from allowedDomains (ruling out "nothing is restricted" as the explanation).');
+    } else if (domainV === 'OK' && socketV === 'DENIED' && domainControlV === 'OK') {
+      // MEASURED FINDING, not a harness bug (CodeRabbit's negative control
+      // doing exactly its job): the vendored sdk.d.ts documents
+      // `network.strictAllowlist` as the field that makes `allowedDomains`
+      // deterministically deny anything NOT listed -- confirmed working
+      // via a HAND-BUILT Options.sandbox literal that sets it explicitly
+      // (`--m1`'s own `sandboxBlock()`/cell B measurement: `example.org`
+      // IS blocked there). `buildSandboxOptions` (this PR's own
+      // production mapper) never sets `network.strictAllowlist` at all,
+      // so `allowedDomains` reaches the live sandbox with NO enforcement
+      // -- ANY domain is reachable from the sandboxed Bash tool regardless
+      // of what `EmbeddedAgentSandboxConfig.network.allowedDomains`
+      // configures. This negative control is what surfaced it: the
+      // SAME domain, explicitly excluded from a (strictAllowlist-less)
+      // allowedDomains list, is STILL reachable.
+      reportStop(
+        'D2: MEASURED FINDING (not a probe artifact) -- the project-shared-domain case\'s own negative control shows the SAME domain is STILL reachable (OK) even when explicitly excluded from allowedDomains, because production\'s buildSandboxOptions never sets network.strictAllowlist (the field the vendored sdk.d.ts documents as what makes allowedDomains deterministically deny anything not listed -- confirmed working via a hand-built Options.sandbox literal in --m1\'s own cell B measurement). As shipped, EmbeddedAgentSandboxConfig.network.allowedDomains is not actually enforced as a restrictive allowlist by the claude-sdk engine\'s own Options.sandbox at all -- reported for the Orchestrator\'s decision on how to proceed, not silently patched.',
+      );
     } else {
-      reportStop(`D2: AF_UNIX-socket-creation/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV}) -- re-check.`);
+      reportStop(`D2: AF_UNIX-socket-creation/project-shared-domain assertions did NOT match expectation (domain=${domainV} socket=${socketV} domainControl=${domainControlV}) -- re-check.`);
     }
 
     if (readControlV === 'ALLOWED' && readDeniedV === 'DENIED') {
@@ -1411,6 +1482,18 @@ async function runD2(baseUrl: string): Promise<void> {
         denyWrite: removeDenyWriteCovering(subSandboxOptions.filesystem?.denyWrite ?? [], redirectFile),
       },
     };
+    // The baseline run's own write (if it succeeds, which is exactly the
+    // ISOLATED verdict) overwrites `redirectFile`'s REAL on-disk bytes --
+    // the actual `gitdir: <path>` pointer content a linked worktree
+    // depends on (CodeRabbit finding: a second confound beyond the
+    // `allowWrite` asymmetry already fixed above). Without restoring it,
+    // the HARDENED run below would start from MUTATED state rather than
+    // the original fixture, and any later git operation on this worktree
+    // (this function's own `repo.cleanup()`) could fail against a
+    // corrupted redirect file. Captured before the baseline run, restored
+    // immediately after it, so both runs see byte-identical starting
+    // state.
+    const redirectFileOriginalBytes = fs.readFileSync(redirectFile);
     const subBaseline = await runCase(baseUrl, {
       label: 'D2 SUBDIRECTORY BASELINE: the redirect file explicitly allowWrite, denyWrite removed for it',
       calls: [writeProbe(redirectFile)],
@@ -1419,6 +1502,7 @@ async function runD2(baseUrl: string): Promise<void> {
       sandboxOptions: subBaselineOptions,
     });
     extraDirs.push(subBaseline.configDir);
+    fs.writeFileSync(redirectFile, redirectFileOriginalBytes);
     const subBaselineV = classifyWriteMarker(subBaseline.toolResults[0] ?? '');
     console.log(`  D2 subdirectory BASELINE (redirect file, allowWrite, no denyWrite): ${subBaselineV}`);
 
@@ -1680,6 +1764,49 @@ async function attemptHostConnect(port: number, timeoutMs = 2000): Promise<'CONN
 }
 
 /**
+ * Like {@link attemptHostConnect}, but for the SANDBOXED listener
+ * specifically (CodeRabbit finding): a bare successful `connect()` cannot
+ * tell "this is the sandboxed listener" apart from "some UNRELATED
+ * process already happens to be listening on this exact port" -- the
+ * port-39214 positive control validates the connect MECHANISM, not this
+ * specific port. After connecting, this reads back the per-run token the
+ * sandboxed listener's own script sends on the connection it accepts; a
+ * matching token is the only thing that licenses `CONNECTED`. A read
+ * timeout (`readTimeoutMs`) bounds the wait so a non-responding peer
+ * (connected but silent) cannot hang the check indefinitely.
+ */
+async function attemptHostConnectAndReadToken(
+  port: number,
+  expectedToken: string,
+  connectTimeoutMs = 2000,
+  readTimeoutMs = 3000,
+): Promise<'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT'> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port, timeout: connectTimeoutMs });
+    let settled = false;
+    const finish = (v: 'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT') => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(v);
+    };
+    socket.once('connect', () => {
+      // Connected -- now switch to the read timeout and wait for the token.
+      socket.setTimeout(readTimeoutMs);
+      let received = '';
+      socket.on('data', (chunk) => {
+        received += chunk.toString('utf-8');
+        if (received === expectedToken) finish('CONNECTED');
+        else if (received.length >= expectedToken.length) finish('WRONG_TOKEN');
+      });
+    });
+    socket.once('timeout', () => finish('TIMEOUT'));
+    socket.once('error', () => finish('REFUSED'));
+    socket.once('close', () => finish('WRONG_TOKEN'));
+  });
+}
+
+/**
  * Orchestrator directive (#2364): the widen-guard audit's `allowLocalBinding`
  * reading found `bind()` ALLOWED regardless of the field's value. That alone
  * does not establish a real exposure -- `bwrap` typically unshares the
@@ -1713,23 +1840,44 @@ async function runD2NetnsIsolationCheck(baseUrl: string): Promise<void> {
     return;
   }
 
+  // Tracked and removed in a `finally` (CodeRabbit finding): `makeCwd()`/
+  // `makeHome()` create real directories before `buildSandboxOptions()`
+  // or `runCase()` even run, and this function previously cleaned up only
+  // at its very end -- a throw from either call (or from the `pollAndConnect`
+  // await) would leak `/tmp/probe-sandbox-{cwd,home}-*` and (once
+  // `runCase` returns one) its `configDir` too.
+  const extraDirs: string[] = [];
   const cwd = makeCwd();
   const home = makeHome();
-  const config = {
-    enabled: true,
-    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
-    network: { allowedDomains: [], deniedDomains: [] },
-    bashRules: { deny: [], allow: [], ask: [] },
-  };
-  const sandboxOptions = await buildSandboxOptions(config, cwd, { homeDirImpl: () => home });
-  if (sandboxOptions === undefined) {
-    reportStop('D2 netns isolation: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
-    return;
-  }
+  extraDirs.push(cwd, home);
+  try {
+    const config = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const sandboxOptions = await buildSandboxOptions(config, cwd, { homeDirImpl: () => home });
+    if (sandboxOptions === undefined) {
+      reportStop('D2 netns isolation: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
+      return;
+    }
 
-  const SANDBOX_PORT = 39213;
-  const readyFile = path.join(cwd, 'listener-ready.txt');
-  const listenerScript = `python3 -c "
+    const SANDBOX_PORT = 39213;
+    const readyFile = path.join(cwd, 'listener-ready.txt');
+    // `connectionToken` is generated HOST-SIDE and passed into the
+    // sandboxed listener's own script (CodeRabbit finding): without it,
+    // a CONNECTED verdict cannot tell "the host reached the sandboxed
+    // listener" apart from "the host reached some UNRELATED process that
+    // happens to already be listening on the same port" -- the port
+    // 39214 positive control (below) rules out a broken connect
+    // mechanism, but says nothing about port 39213 specifically, since
+    // it closes before the sandboxed run even starts. The sandboxed
+    // listener writes this exact token back on the connection it
+    // accepts; the host's own connect attempt must read it back before
+    // crediting CONNECTED.
+    const connectionToken = crypto.randomUUID();
+    const listenerScript = `python3 -c "
 import socket
 s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -1739,47 +1887,52 @@ open('listener-ready.txt','w').write('READY')
 s.settimeout(6)
 try:
  c,_=s.accept()
+ c.sendall(b'${connectionToken}')
  c.close()
  print('ACCEPTED')
 except socket.timeout:
  print('TIMEOUT_NO_CONNECTION')
 " 2>&1`;
 
-  // Races against the sandboxed listener's own `accept()` window.
-  const pollAndConnect = (async (): Promise<'CONNECTED' | 'REFUSED' | 'TIMEOUT' | 'READY_FILE_NEVER_APPEARED'> => {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      if (fs.existsSync(readyFile)) return attemptHostConnect(SANDBOX_PORT);
-      await new Promise((r) => setTimeout(r, 50));
+    // Races against the sandboxed listener's own `accept()` window.
+    const pollAndConnect = (async (): Promise<'CONNECTED' | 'WRONG_TOKEN' | 'REFUSED' | 'TIMEOUT' | 'READY_FILE_NEVER_APPEARED'> => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(readyFile)) return attemptHostConnectAndReadToken(SANDBOX_PORT, connectionToken);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return 'READY_FILE_NEVER_APPEARED';
+    })();
+
+    const result = await runCase(baseUrl, {
+      label: `D2 netns isolation: sandboxed bind()+listen() on 127.0.0.1:${SANDBOX_PORT}, host attempts to connect while it is held open`,
+      calls: [bash(listenerScript)],
+      cwd,
+      home,
+      sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
+    });
+    extraDirs.push(result.configDir);
+    const hostConnectOutcome = await pollAndConnect;
+    console.log(`  sandboxed listener's own result: ${(result.toolResults[0] ?? '').trim()}`);
+    console.log(`  host-side connect attempt against the SANDBOXED listener (token-verified): ${hostConnectOutcome}`);
+
+    if (hostConnectOutcome === 'READY_FILE_NEVER_APPEARED') {
+      reportInconclusive('D2 netns isolation: the sandboxed listener never reported ready within the timeout -- cannot attribute the host-side read.');
+    } else if (hostConnectOutcome === 'WRONG_TOKEN') {
+      reportInconclusive(
+        'D2 netns isolation: the host connected to SOMETHING on the sandboxed port, but it did not return this run\'s own token -- an UNRELATED process was likely listening on the same port. Not a confirmed exposure.',
+      );
+    } else if (hostConnectOutcome === 'CONNECTED') {
+      reportStop(
+        'D2 netns isolation: STOP -- the HOST was able to connect to a loopback port bound INSIDE the sandbox AND read back this run\'s own per-run token, confirmed against a working positive control on an unrelated unsandboxed listener (port 39214, which only rules out a broken connect mechanism, not an unrelated listener on THIS port -- the token is what rules that out here). This is a REAL, OPEN network exposure -- report immediately, do not silently patch.',
+      );
+    } else {
+      reportStop(
+        `D2 netns isolation: the sandboxed bind() is confined to the sandbox's OWN network namespace -- the host could NOT reach it (${hostConnectOutcome}), confirmed against a working positive control on an unsandboxed listener (which validates the connect mechanism only, not this specific port -- see the token-verification note above for why that distinction matters here). The allowLocalBinding field's value does not change whether bind() succeeds INSIDE the sandbox, but the bound socket is not reachable from outside it, so there is no actual host-facing exposure.`,
+      );
     }
-    return 'READY_FILE_NEVER_APPEARED';
-  })();
-
-  const result = await runCase(baseUrl, {
-    label: `D2 netns isolation: sandboxed bind()+listen() on 127.0.0.1:${SANDBOX_PORT}, host attempts to connect while it is held open`,
-    calls: [bash(listenerScript)],
-    cwd,
-    home,
-    sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
-  });
-  const hostConnectOutcome = await pollAndConnect;
-  console.log(`  sandboxed listener's own result: ${(result.toolResults[0] ?? '').trim()}`);
-  console.log(`  host-side connect attempt against the SANDBOXED listener: ${hostConnectOutcome}`);
-
-  fs.rmSync(cwd, { recursive: true, force: true });
-  fs.rmSync(home, { recursive: true, force: true });
-  fs.rmSync(result.configDir, { recursive: true, force: true });
-
-  if (hostConnectOutcome === 'READY_FILE_NEVER_APPEARED') {
-    reportInconclusive('D2 netns isolation: the sandboxed listener never reported ready within the timeout -- cannot attribute the host-side read.');
-  } else if (hostConnectOutcome === 'CONNECTED') {
-    reportStop(
-      'D2 netns isolation: STOP -- the HOST was able to connect to a loopback port bound INSIDE the sandbox. This is a REAL, OPEN network exposure (confirmed against a working positive control) -- report immediately, do not silently patch.',
-    );
-  } else {
-    reportStop(
-      `D2 netns isolation: the sandboxed bind() is confined to the sandbox's OWN network namespace -- the host could NOT reach it (${hostConnectOutcome}), confirmed against a working positive control on an unsandboxed listener. The allowLocalBinding field's value does not change whether bind() succeeds INSIDE the sandbox, but the bound socket is not reachable from outside it, so there is no actual host-facing exposure.`,
-    );
+  } finally {
+    for (const dir of extraDirs) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

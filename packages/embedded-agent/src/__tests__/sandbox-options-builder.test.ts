@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as path from 'node:path';
 import { buildSandboxOptions, SandboxGitResolutionError } from '../sandbox-options-builder.js';
-import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { GIT_LOCATION_ENV_VARS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 const dirs: string[] = [];
 
@@ -38,11 +38,20 @@ async function isolatedGitEnv(): Promise<Record<string, string>> {
   const configDir = await mkTmp('sandbox-options-gitconfig-');
   const configPath = path.join(configDir, 'gitconfig');
   await writeFile(configPath, '[user]\n\tname = test\n\temail = test@example.com\n');
-  return {
+  const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
     GIT_CONFIG_GLOBAL: configPath,
     GIT_CONFIG_NOSYSTEM: '1',
   };
+  // Strip GIT_LOCATION_ENV_VARS (CodeRabbit finding, PR #2364): without
+  // this, a value this TEST PROCESS itself inherited (GIT_DIR/
+  // GIT_WORK_TREE/etc.) would reach this fixture's own `git init`/`git
+  // commit`/`git worktree add` setup calls, confounding the fixture
+  // construction before `buildSandboxOptions()` is ever called -- the same
+  // leak this whole file exists to test, now against the test's own
+  // setup rather than the production call under test.
+  for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
+  return env;
 }
 
 function emptyConfig(): EmbeddedAgentSandboxConfig {
@@ -195,7 +204,7 @@ describe('buildSandboxOptions', () => {
     expect(result!.filesystem?.denyWrite).toContain(path.join(dir, '.git', 'config'));
   });
 
-  it('ignores GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES set in the environment -- git-dir resolution stays anchored on the real cwd, not an env-redirected decoy repository (CodeRabbit MAJOR, #2364)', async () => {
+  it('ignores GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES/GIT_OBJECT_DIRECTORY set in the environment -- git-dir resolution stays anchored on the real cwd, not an env-redirected decoy repository (CodeRabbit MAJOR, #2364)', async () => {
     const mainDir = await mkTmp('sandbox-options-envleak-main-');
     const env = await isolatedGitEnv();
     Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
@@ -232,6 +241,7 @@ describe('buildSandboxOptions', () => {
       GIT_COMMON_DIR: path.join(decoyDir, '.git'),
       GIT_INDEX_FILE: path.join(decoyDir, '.git', 'index'),
       GIT_CEILING_DIRECTORIES: decoyDir,
+      GIT_OBJECT_DIRECTORY: path.join(decoyDir, '.git', 'objects'),
     };
     for (const [key, value] of Object.entries(poison)) {
       saved[key] = process.env[key];
@@ -251,6 +261,66 @@ describe('buildSandboxOptions', () => {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
+    }
+  });
+
+  it('GIT_CEILING_DIRECTORIES specifically: a subdirectory below the worktree root, ceiling set to the root itself, still resolves via the stripped env (CodeRabbit finding, PR #2364 2nd review)', async () => {
+    // The combined test above sets cwd AT the worktree root and the
+    // ceiling at an unrelated decoy -- discovery from the root never
+    // needs to traverse the ceiling to find the repo it is already
+    // standing in, so that case cannot actually tell a working strip
+    // apart from a no-op one for THIS variable specifically. This test
+    // starts BELOW the root and points the ceiling AT the root, the one
+    // shape where the ceiling variable can genuinely block discovery.
+    const mainDir = await mkTmp('sandbox-options-ceiling-main-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: mainDir, env, stdout: 'ignore', stderr: 'ignore' });
+    const commit = Bun.spawnSync(['git', 'commit', '--allow-empty', '-m', 'init'], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    expect(commit.exitCode).toBe(0);
+    const worktreeDir = await mkTmp('sandbox-options-ceiling-worktree-');
+    await rm(worktreeDir, { recursive: true, force: true });
+    dirs.pop();
+    const add = Bun.spawnSync(['git', 'worktree', 'add', '-b', 'wt-branch-ceiling', worktreeDir], {
+      cwd: mainDir,
+      env,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    dirs.push(worktreeDir);
+    expect(add.exitCode).toBe(0);
+    const subDir = path.join(worktreeDir, 'subdir');
+    await Bun.$`mkdir -p ${subDir}`.quiet();
+
+    const saved = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = worktreeDir;
+    try {
+      // Sanity / positive control FIRST: confirm plain git, with this
+      // exact ceiling override in place, genuinely CANNOT discover the
+      // worktree from the subdirectory -- this is what makes the
+      // variable's danger real, not assumed from documentation.
+      const sanity = Bun.spawnSync(['git', 'rev-parse', '--show-toplevel'], {
+        cwd: subDir,
+        env: { ...env, GIT_CEILING_DIRECTORIES: worktreeDir },
+        stdout: 'ignore',
+        stderr: 'pipe',
+      });
+      expect(sanity.exitCode).not.toBe(0);
+      expect(sanity.stderr.toString()).toContain('not a git repository');
+
+      // Now confirm the mapper (which strips the var before its own
+      // internal git rev-parse spawns) finds the worktree anyway.
+      const result = await buildSandboxOptions(emptyConfig(), subDir, { homeDirImpl: () => HOME });
+      expect(result!.filesystem?.denyWrite).toContain(path.join(worktreeDir, '.git'));
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'hooks'));
+      expect(result!.filesystem?.denyWrite).toContain(path.join(mainDir, '.git', 'config'));
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = saved;
     }
   });
 

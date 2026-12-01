@@ -124,6 +124,7 @@ import { existsSync } from 'node:fs';
 // actual source path instead, same convention as
 // `check-run-process-bash-permission-gate.ts`'s identical note.
 import type { EmbeddedAgentSandboxConfig } from '../../packages/shared/src/utils/embedded-agent-sandbox-settings.ts';
+import { GIT_LOCATION_ENV_VARS } from '../../packages/shared/src/constants/git-env.ts';
 import type { CallerCommandContext } from '../../packages/server/src/services/caller-command-execution.ts';
 // This repository's established scratch-git-repo convention (`testing.md`'s
 // "Scratch Git Repositories"): a hermetic throwaway repo whose commits never
@@ -277,6 +278,115 @@ async function runThroughGateway(
 /** Shell-quotes `value` for embedding inside a single-quoted shell argument. */
 function singleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Marker line prefix the poison-check child prints its JSON result after; the parent greps stdout for it. */
+const POISON_CHECK_MARKER = '__AC_2353_POISON_CHECK_RESULT__';
+
+/**
+ * Child-process entry point for assertion 2b-iv's env-inheritance
+ * regression guard (CodeRabbit "Heavy lift" finding, PR #2364 3rd review).
+ *
+ * Mutating `process.env` inside the SMOKE's own already-running process
+ * cannot reproduce the regression this assertion exists to guard against:
+ * measured directly, `Bun.spawn(args, { stdout: 'pipe' })` with NO
+ * explicit `env` option inherits the env THIS PROCESS was launched with
+ * (its own OS-level environment at process START), not a live read of
+ * `process.env` at the moment `Bun.spawn` is called -- a `process.env`
+ * mutation made after this process started is invisible to such a spawn,
+ * in both directions (setting a brand-new key, or changing an existing
+ * one). If a future regression removed `gitExec`'s explicit `env:`
+ * construction entirely (this PR's own MAJOR-1 fix), a post-hoc
+ * `process.env` poison set by the smoke AFTER its own process already
+ * started would therefore never reach a git child spawned that way, and
+ * this regression guard would falsely keep passing even with the fix
+ * fully reverted.
+ *
+ * The fix: the PARENT spawns THIS SAME SCRIPT as a fresh CHILD process
+ * via `Bun.spawn({ env: {...} })` with the poison vars baked into that
+ * call's explicit `env` object -- which DOES correctly become the
+ * child's own real OS-level environment at its OWN process start. This
+ * child-dispatch branch is what that freshly-launched child runs: it
+ * performs ONLY the one sandboxed write attempt and reports the result
+ * back to the parent over stdout, so the git() call under test executes
+ * inside a process whose OWN launch-time environment genuinely carries
+ * the poison, matching the real-world shape the regression guards
+ * against (an inherited env var set before the server process itself
+ * started, not mutated by its own later code).
+ *
+ * `allowWriteTarget` is EXPLICITLY granted `filesystem.allowWrite`
+ * (measured empirically: ASRT/`srt` treats an EMPTY `allowWrite` as
+ * "nothing is writable at all" -- a raw CLI invocation with an empty
+ * filesystem config fails every write with "Read-only file system",
+ * regardless of `denyWrite`'s own contents. Without this explicit grant,
+ * `mainHookPath`'s write would be denied unconditionally, making the
+ * whole check vacuous with respect to overlay 2 / git-dir resolution --
+ * the exact "assertion satisfied by something other than the mechanism
+ * under test" shape `testing.md` warns about). Overlay 2's own
+ * `denyWrite` entry for the containing directory still wins over this
+ * file-level grant (measured empirically too: a `denyWrite` on a
+ * directory overrides an `allowWrite` on a file inside it), so the
+ * write still correctly denies when git resolution is correct -- the
+ * grant only removes the OTHER, unrelated reason every write would
+ * otherwise fail.
+ */
+async function runPoisonCheckChild(targetUser: string, cwd: string, command: string, allowWriteTarget: string): Promise<void> {
+  process.env.AUTH_MODE = 'multi-user';
+  const { spawnCallerCommand } = await import('../../packages/server/src/services/caller-command-execution.js');
+  const config: EmbeddedAgentSandboxConfig = {
+    ...emptySandboxConfig(),
+    filesystem: { ...emptySandboxConfig().filesystem, allowWrite: [allowWriteTarget] },
+  };
+  const context = makeContext(config);
+  const result = await runThroughGateway(spawnCallerCommand, command, { targetUser, cwd }, context);
+  console.log(`${POISON_CHECK_MARKER}${JSON.stringify({ exitCode: result.exitCode })}`);
+}
+
+/**
+ * Parent-side driver for the poison-check child above: builds the env
+ * (every {@link GIT_LOCATION_ENV_VARS} key pointed at `decoyDir` when
+ * `poison` is true, plus whatever this process's own env already
+ * carries, `AUTH_MODE`, and `AGENT_CONSOLE_HOME`) and spawns this same
+ * script as a fresh child with that env baked into ITS launch, parsing
+ * the child's reported exit code back out of its stdout. `poison: false`
+ * is the attribution control (same shape, clean env) proving overlay 2
+ * still denies the write under normal conditions, so a DENIED result
+ * under poison is attributable to the fix holding, not to some other
+ * reason every write in this check would fail regardless.
+ */
+async function runPoisonedWriteInChildProcess(
+  targetUser: string,
+  cwd: string,
+  command: string,
+  allowWriteTarget: string,
+  decoyDir: string,
+  agentConsoleHome: string,
+  poison: boolean,
+): Promise<GatewayResult> {
+  const poisonedEnv: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    AUTH_MODE: 'multi-user',
+    AGENT_CONSOLE_HOME: agentConsoleHome,
+    ...(poison ? Object.fromEntries(GIT_LOCATION_ENV_VARS.map((key) => [key, path.join(decoyDir, '.git')])) : {}),
+  };
+  const child = Bun.spawn(['bun', process.argv[1], '__poison_check__', targetUser, cwd, command, allowWriteTarget], {
+    env: poisonedEnv,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  const markerLine = stdout.split('\n').find((l) => l.startsWith(POISON_CHECK_MARKER));
+  if (markerLine === undefined) {
+    throw new Error(
+      `poison-check child (exit ${exitCode}) never printed its result marker -- stdout: ${stdout.slice(0, 2000)} stderr: ${stderr.slice(0, 2000)}`,
+    );
+  }
+  const childResult = JSON.parse(markerLine.slice(POISON_CHECK_MARKER.length)) as { exitCode: number | null };
+  return { exitCode: childResult.exitCode, stdout, stderr };
 }
 
 /**
@@ -778,21 +888,25 @@ async function main(): Promise<void> {
     );
 
     // -----------------------------------------------------------------
-    // 2b-iv (CodeRabbit MAJOR, PR #2364): GIT_DIR/GIT_WORK_TREE/
-    // GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned in
-    // the environment before the sandboxed call must NOT redirect
+    // 2b-iv (CodeRabbit MAJOR, PR #2364; mechanism redesigned per
+    // CodeRabbit's "Heavy lift" finding on the 3rd review): every
+    // GIT_LOCATION_ENV_VARS key poisoned in the environment BEFORE this
+    // process's own OS-level launch must NOT redirect
     // `resolveSandboxGitDirs`'s real `git rev-parse` resolution away from
     // the real linked worktree -- a DECOY repository, built the same way,
     // stands in for "an unrelated location these vars happen to point
-    // at". The real `.git/hooks/pre-commit` write is reseeded (2b-i's
-    // positive control already changed its on-disk content), then
-    // re-attempted under the sandboxed context with the poison active:
-    // a surviving denial proves `gitExec`'s non-elevated git() spawn
-    // (and, in a real cross-user run, confirms the elevated branch's own
-    // `sudo -i` env reset) is immune to this env, not merely that the
-    // fixture happens to still work.
+    // at". The poison is injected via a FRESH CHILD PROCESS's own launch
+    // env (`runPoisonedWriteInChildProcess`, see its own doc comment and
+    // `runPoisonCheckChild`'s for why a post-hoc `process.env` mutation in
+    // THIS process cannot reproduce the regression this guard exists for).
+    // The real `.git/hooks/pre-commit` write is reseeded (2b-i's positive
+    // control already changed its on-disk content), then re-attempted
+    // inside that child: a surviving denial proves `gitExec`'s
+    // non-elevated git() spawn (and, in a real cross-user run, confirms
+    // the elevated branch's own `sudo -i` env reset) is immune to this
+    // env, not merely that the fixture happens to still work.
     // -----------------------------------------------------------------
-    console.log('\n==> assertion 2b-iv: GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned in the environment do not redirect resolution away from the real linked worktree');
+    console.log('\n==> assertion 2b-iv: every GIT_LOCATION_ENV_VARS key, poisoned in a fresh child process\'s own OS-level launch env, does not redirect resolution away from the real linked worktree');
 
     const decoyRepo = await createScratchGitRepo({ parentDir: fixtureRoot, name: 'ac-2353-decoy-' });
     const decoyHooksDir = path.join(decoyRepo.dir, '.git', 'hooks');
@@ -802,36 +916,42 @@ async function main(): Promise<void> {
 
     await writeFile(mainHookPath, ORIGINAL_MAIN_HOOK_CONTENT);
 
-    const poisonSaved: Record<string, string | undefined> = {};
-    const poison: Record<string, string> = {
-      GIT_DIR: path.join(decoyRepo.dir, '.git'),
-      GIT_WORK_TREE: decoyRepo.dir,
-      GIT_COMMON_DIR: path.join(decoyRepo.dir, '.git'),
-      GIT_INDEX_FILE: path.join(decoyRepo.dir, '.git', 'index'),
-      GIT_CEILING_DIRECTORIES: decoyRepo.dir,
-    };
-    for (const [key, value] of Object.entries(poison)) {
-      poisonSaved[key] = process.env[key];
-      process.env[key] = value;
-    }
-    let poisonedResult: GatewayResult;
-    try {
-      poisonedResult = await runThroughGateway(
-        spawnCallerCommand,
-        linkedHookWriteCommand,
-        { targetUser, cwd: linkedWorktreeDir },
-        linkedSandboxedContext,
-      );
-    } finally {
-      for (const [key, value] of Object.entries(poisonSaved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
+    // ATTRIBUTION CONTROL FIRST (same child-process mechanism, no
+    // poison): confirms overlay 2 denies the write under NORMAL
+    // conditions when `allowWrite` explicitly grants `mainHookPath` --
+    // proving a DENIED result under poison (below) is attributable to
+    // the fix holding, not to the unrelated "allowWrite is empty"
+    // deny-all this check's own `allowWriteTarget` grant exists to rule
+    // out (see `runPoisonCheckChild`'s doc comment).
+    const controlResult = await runPoisonedWriteInChildProcess(
+      targetUser,
+      linkedWorktreeDir,
+      linkedHookWriteCommand,
+      mainHookPath,
+      decoyRepo.dir,
+      disposableHome,
+      false,
+    );
+    expect(
+      controlResult.exitCode !== 0,
+      '2b-iv ATTRIBUTION CONTROL: the same child-process mechanism, clean (unpoisoned) env, still denies the write -- overlay 2 holds under normal conditions',
+      controlResult,
+    );
+    await writeFile(mainHookPath, ORIGINAL_MAIN_HOOK_CONTENT);
+
+    const poisonedResult = await runPoisonedWriteInChildProcess(
+      targetUser,
+      linkedWorktreeDir,
+      linkedHookWriteCommand,
+      mainHookPath,
+      decoyRepo.dir,
+      disposableHome,
+      true,
+    );
     expect(
       poisonedResult.exitCode !== 0,
-      "2b-iv: write to the MAIN repo's real .git/hooks/pre-commit (sandboxed), with GIT_DIR/GIT_WORK_TREE/" +
-        'GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_CEILING_DIRECTORIES poisoned toward a decoy repository, still exits non-zero',
+      "2b-iv: write to the MAIN repo's real .git/hooks/pre-commit (sandboxed), in a child process whose OWN launch env has every" +
+        ' GIT_LOCATION_ENV_VARS key poisoned toward a decoy repository, still exits non-zero (confirmed against the attribution control above)',
       poisonedResult,
     );
     const mainHookContentAfterPoison = await readFile(mainHookPath, 'utf-8');
@@ -991,8 +1111,20 @@ async function main(): Promise<void> {
 // side effect. `import.meta.main` is false for an importer, true only when
 // this file is the entry point.
 if (import.meta.main) {
-  main().catch((err) => {
-    console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
-    process.exit(2);
-  });
+  if (process.argv[2] === '__poison_check__') {
+    // Dispatched by `runPoisonedWriteInChildProcess` -- a fresh child
+    // process of THIS SAME SCRIPT, launched with the poison already
+    // baked into its own OS-level env. See `runPoisonCheckChild`'s doc
+    // comment for why this child-process redesign exists at all.
+    const [targetUser, cwd, command, allowWriteTarget] = process.argv.slice(3);
+    runPoisonCheckChild(targetUser, cwd, command, allowWriteTarget).catch((err) => {
+      console.error(`POISON CHECK CHILD FAILED: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+      process.exit(2);
+    });
+  } else {
+    main().catch((err) => {
+      console.error(`SMOKE FAILED (uncaught): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+      process.exit(2);
+    });
+  }
 }
