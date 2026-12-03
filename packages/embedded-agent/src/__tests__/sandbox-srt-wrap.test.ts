@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, spyOn } from 'bun:test';
+import { describe, it, expect, afterEach, spyOn } from 'bun:test';
 import { mkdtemp, rm, chmod, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import {
   buildSrtSandboxWrapContext,
   prepareSrtInvocation,
   resolveSrtConfigScratchDir,
+  ensureScratchDirIntegrity,
   SandboxScratchDirIntegrityError,
   type BashSandboxWrapContext,
 } from '../sandbox-srt-wrap.js';
@@ -346,49 +347,45 @@ describe('prepareSrtInvocation', () => {
   // section uses for production-code round trips, applied here to a
   // shared filesystem path instead of a source file.
   describe('scratch directory integrity check (Major 1)', () => {
-    const scratchDir = resolveSrtConfigScratchDir();
-    let backupPath: string | null = null;
+    // CodeRabbit (3rd review round): these cases used to rename/chmod
+    // `resolveSrtConfigScratchDir()`'s own REAL, FIXED, uid-based path --
+    // the SAME path a real, concurrently-running embedded-agent worker on
+    // this host/uid would be using for its own in-flight `Bash` calls.
+    // Renaming it out from under a real worker, even temporarily and even
+    // restored in `finally`, could break that worker's in-flight `srt`
+    // invocation; a second concurrently-running test process hitting the
+    // same path at the same time has the identical problem. These cases
+    // now exercise `ensureScratchDirIntegrity` DIRECTLY (the function
+    // `prepareSrtInvocation` itself delegates to) against an ISOLATED,
+    // test-owned path instead -- never the shared production path.
+    async function isolatedTestScratchDir(): Promise<string> {
+      const parent = await mkTmp('srt-wrap-toctou-isolated-');
+      return join(parent, 'scratch-dir');
+    }
 
-    beforeEach(async () => {
-      backupPath = null;
-      const candidate = `${scratchDir}.test-backup-${process.pid}-${Date.now()}`;
-      try {
-        await fs.rename(scratchDir, candidate);
-        backupPath = candidate;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-    });
-
-    afterEach(async () => {
-      await fs.rm(scratchDir, { recursive: true, force: true });
-      if (backupPath !== null) {
-        await fs.rename(backupPath, scratchDir);
-      }
-    });
-
-    it('refuses when the scratch directory pre-exists as a symlink to a different real directory', async () => {
+    it('refuses when the directory pre-exists as a symlink to a different real directory', async () => {
+      const dir = await isolatedTestScratchDir();
       const decoyDir = await mkTmp('srt-wrap-toctou-decoy-');
-      await fs.symlink(decoyDir, scratchDir);
+      await fs.symlink(decoyDir, dir);
 
-      const wrap = enabledWrap();
-      await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+      await expect(ensureScratchDirIntegrity(dir)).rejects.toThrow(SandboxScratchDirIntegrityError);
     });
 
-    it('refuses when the scratch directory pre-exists as a real directory with the wrong mode', async () => {
-      await fs.mkdir(scratchDir, { recursive: true });
-      await chmod(scratchDir, 0o755);
+    it('refuses when the directory pre-exists as a real directory with the wrong mode', async () => {
+      const dir = await isolatedTestScratchDir();
+      await fs.mkdir(dir, { recursive: true });
+      await chmod(dir, 0o755);
 
-      const wrap = enabledWrap();
-      await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+      await expect(ensureScratchDirIntegrity(dir)).rejects.toThrow(SandboxScratchDirIntegrityError);
     });
 
     it(
-      'refuses when the scratch directory pre-exists correctly-moded but owned by a different uid ' +
+      'refuses when correctly-moded but owned by a different uid ' +
         '(lstat result stubbed for this one case only -- this test environment has no second real OS ' +
         'user account to construct a genuinely different-uid directory with)',
       async () => {
-        await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
+        const dir = await isolatedTestScratchDir();
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 });
         const lstatSpy = spyOn(fs, 'lstat').mockImplementation((async (...args: unknown[]) => {
           const real = await REAL_LSTAT(...(args as Parameters<typeof REAL_LSTAT>));
           const faked = Object.create(Object.getPrototypeOf(real), Object.getOwnPropertyDescriptors(real));
@@ -397,18 +394,41 @@ describe('prepareSrtInvocation', () => {
         }) as typeof fs.lstat);
 
         try {
-          const wrap = enabledWrap();
-          await expect(prepareSrtInvocation(wrap, 'echo hello')).rejects.toThrow(SandboxScratchDirIntegrityError);
+          await expect(ensureScratchDirIntegrity(dir)).rejects.toThrow(SandboxScratchDirIntegrityError);
         } finally {
           lstatSpy.mockRestore();
         }
       },
     );
 
-    it('positive control: proceeds normally when the scratch directory is absent or already correct (proves the three refusal cases above are not vacuous)', async () => {
+    it('positive control: proceeds normally when the directory is absent or already correct (proves the three refusal cases above are not vacuous)', async () => {
+      const dir = await isolatedTestScratchDir();
+      await expect(ensureScratchDirIntegrity(dir)).resolves.toBeUndefined();
+    });
+  });
+
+  // CodeRabbit (3rd review round): a failure AFTER `fs.mkdtemp` succeeds
+  // (most concretely, the config-file write) used to leak the per-call
+  // `callDir` -- the thrown error propagated with no `cleanup` ever
+  // handed back to the caller. Injected via the `writeConfigFileImpl` DI
+  // seam rather than engineering a real unwritable path, per the
+  // suggestion in the finding itself.
+  describe('write-step failure cleanup (CodeRabbit, 3rd review round)', () => {
+    it('removes the per-call directory when the config-file write fails, and rethrows the original error unchanged', async () => {
       const wrap = enabledWrap();
-      const { cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
-      await cleanup();
+      const writeFailure = new Error('simulated config-file write failure');
+      let capturedPath: string | undefined;
+      const writeConfigFileImpl = async (p: string): Promise<unknown> => {
+        capturedPath = p;
+        throw writeFailure;
+      };
+
+      await expect(prepareSrtInvocation(wrap, 'echo hello', { writeConfigFileImpl })).rejects.toBe(writeFailure);
+
+      expect(capturedPath).toBeDefined();
+      const callDir = capturedPath!.slice(0, capturedPath!.lastIndexOf('/'));
+      expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
+      await expect(fs.access(callDir)).rejects.toThrow();
     });
   });
 });

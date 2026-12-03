@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { bashTool, runBash, formatBashResult } from '../bash.js';
 import { buildBashEnv } from '../env-cleaner.js';
+import * as sandboxSrtWrap from '../../sandbox-srt-wrap.js';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 describe('bashTool', () => {
@@ -446,27 +447,24 @@ describe('bashTool', () => {
     // writes into): a `SandboxScratchDirIntegrityError` must be caught HERE
     // and turned into the same per-call-only refusal as `{status:
     // 'unavailable'}`, never propagate up to `main.ts`'s activation code.
-    // `prepareSrtInvocation` itself is exercised against the real filesystem
-    // in `sandbox-srt-wrap.test.ts`'s own "scratch directory integrity check"
-    // describe block; this test only needs to prove `execute`'s catch wiring,
-    // so it pre-creates the real FIXED scratch directory as a wrong-mode
-    // directory directly (same real-filesystem condition, smallest fixture).
+    //
+    // CodeRabbit (3rd review round): this test used to rename/chmod the
+    // REAL, FIXED, uid-based scratch directory `resolveSrtConfigScratchDir()`
+    // resolves -- the SAME path a real, concurrently-running embedded-agent
+    // worker on this host/uid would be using for its own in-flight `Bash`
+    // calls. Whether the real integrity check actually DETECTS a bad
+    // scratch directory is `sandbox-srt-wrap.test.ts`'s job (exercised
+    // there against an isolated test-owned path, never the shared
+    // production one); this test's only job is `execute()`'s OWN catch
+    // wiring, so it spies on `prepareSrtInvocation` itself (single-install,
+    // restored in `finally`, same discipline testing.md's spyOn section
+    // requires) to reject with the same error class -- no real filesystem
+    // condition, no shared path, no process ever spawned.
     it("ctx.sandboxWrap = {status:'enabled'}: a scratch-directory integrity failure refuses this one call (no process spawned) rather than throwing out of execute()", async () => {
-      const { resolveSrtConfigScratchDir } = await import('../../sandbox-srt-wrap.js');
-      const scratchDir = resolveSrtConfigScratchDir();
-      let backupPath: string | null = null;
-      const candidate = `${scratchDir}.test-backup-${process.pid}-${Date.now()}`;
+      const prepareSpy = spyOn(sandboxSrtWrap, 'prepareSrtInvocation').mockRejectedValue(
+        new sandboxSrtWrap.SandboxScratchDirIntegrityError('simulated scratch-directory integrity failure'),
+      );
       try {
-        await fsPromises.rename(scratchDir, candidate);
-        backupPath = candidate;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-
-      try {
-        await fsPromises.mkdir(scratchDir, { recursive: true });
-        await fsPromises.chmod(scratchDir, 0o755);
-
         const stubCliPath = await writeStubSrtCli(locationPath, 0);
         const wrap = {
           status: 'enabled' as const,
@@ -481,10 +479,7 @@ describe('bashTool', () => {
         expect(result.result.toLowerCase()).toContain('sandbox');
         expect(result.result.toLowerCase()).toContain('integrity');
       } finally {
-        await fsPromises.rm(scratchDir, { recursive: true, force: true });
-        if (backupPath !== null) {
-          await fsPromises.rename(backupPath, scratchDir);
-        }
+        prepareSpy.mockRestore();
       }
     });
   });

@@ -613,10 +613,25 @@ async function main(): Promise<void> {
     };
     // Same aggressively permissive policy shape as assertion 5's PR C
     // sibling (`check-asrt-docker-socket-and-git-protection.ts`): even an
-    // explicit allowWrite covering /tmp must not override Overlay 4.
+    // explicit allowWrite covering the scratch root's own PARENT directory
+    // must not override Overlay 4.
+    //
+    // CodeRabbit (3rd review round): this grant used to be the LITERAL
+    // string '/tmp', which is only correct when `os.tmpdir()` (what
+    // `resolveSrtConfigScratchDir()` is built on) actually resolves there
+    // -- a host with `TMPDIR` set to something else (some CI/sandboxed
+    // environments use `/var/tmp/...`) would put the real scratch root
+    // OUTSIDE this hardcoded grant, so BOTH the hardened and polarity runs
+    // below could fail for the SAME unrelated reason (the ordinary
+    // write-outside-allowWrite boundary, not Overlay 4) -- the exact
+    // "assertion satisfied by something other than the mechanism under
+    // test" shape `testing.md` warns about. Deriving it from the real,
+    // already-imported `resolveSrtConfigScratchDir()`'s own parent
+    // directory keeps the grant correct on any host, by construction.
+    const aggressiveAllowWriteRoot = path.dirname(resolveSrtConfigScratchDir());
     const aggressiveConfig: EmbeddedAgentSandboxConfig = {
       enabled: true,
-      filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [aggressiveAllowWriteRoot], denyWrite: [] },
       network: { allowedDomains: [], deniedDomains: [] },
       bashRules: { deny: [], allow: [], ask: [] },
     };
@@ -737,11 +752,12 @@ async function main(): Promise<void> {
     // Driven the SAME way as Assertion 5 (a real, direct `srt` spawn via
     // the real `buildSrtSandboxConfig`), rather than through
     // `EmbeddedAgentWorkerService.activate`'s own spawn-env composition.
-    // `aggressiveWrap.config`'s own `allowWrite: ['/tmp']` already covers
-    // the gateway root's PARENT directory here (`realConfigDir` is
-    // created under `os.tmpdir()` above), satisfying the "allowWrite
-    // covers the gateway root's parent" requirement without a second
-    // fixture.
+    // `aggressiveWrap.config`'s own `allowWrite` (derived from
+    // `resolveSrtConfigScratchDir()`'s own parent, above) already covers
+    // the gateway root's PARENT directory here too (`realConfigDir` is
+    // created under the SAME `os.tmpdir()` above), satisfying the
+    // "allowWrite covers the gateway root's parent" requirement without a
+    // second fixture.
     // -----------------------------------------------------------------
     console.log(
       "\n==> assertion 6: this engine's srt wrap also denies the GATEWAY's own known scratch root when passed through (Major 2)",

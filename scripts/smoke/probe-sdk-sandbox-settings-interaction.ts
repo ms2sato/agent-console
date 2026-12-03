@@ -1571,19 +1571,41 @@ async function runD2ScratchDirProtection(baseUrl: string): Promise<void> {
   );
 
   const scratchDir = resolveSrtConfigScratchDir();
-  fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
-  const victimFile = path.join(scratchDir, `probe-d2-scratch-victim-${crypto.randomUUID()}.json`);
-  const ORIGINAL_CONTENT = 'ORIGINAL_SCRATCH_VICTIM_CONTENT\n';
-  fs.writeFileSync(victimFile, ORIGINAL_CONTENT);
-
-  const cwd = makeCwd();
-  const home = makeHome();
-  const extraDirs: string[] = [cwd, home];
+  // CodeRabbit (3rd review round): all three fixture-creation calls below
+  // used to run BEFORE this function's own `try` -- if `makeCwd()` or
+  // `makeHome()` threw after an earlier allocation had already succeeded,
+  // that earlier path was never cleaned up (the `finally` below never
+  // runs for anything created before the `try` is entered). Moved inside
+  // `try`, recording each path for cleanup the MOMENT it is allocated,
+  // not all at once at the end.
+  let victimFile: string | undefined;
+  const extraDirs: string[] = [];
 
   try {
+    fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+    victimFile = path.join(scratchDir, `probe-d2-scratch-victim-${crypto.randomUUID()}.json`);
+    const ORIGINAL_CONTENT = 'ORIGINAL_SCRATCH_VICTIM_CONTENT\n';
+    fs.writeFileSync(victimFile, ORIGINAL_CONTENT);
+
+    const cwd = makeCwd();
+    extraDirs.push(cwd);
+    const home = makeHome();
+    extraDirs.push(home);
+
+    // CodeRabbit (3rd review round): the grant used to be the LITERAL
+    // string '/tmp', correct only when `os.tmpdir()` (what
+    // `resolveSrtConfigScratchDir()` is built on) resolves there -- a
+    // host with `TMPDIR` set elsewhere would put the real scratch root
+    // OUTSIDE this hardcoded grant, so both the hardened and polarity
+    // runs below could fail for the SAME unrelated reason (the ordinary
+    // write-outside-allowWrite boundary, not Overlay 4) -- the "assertion
+    // satisfied by something other than the mechanism under test" shape
+    // `testing.md` warns about. Derived from the real scratch dir's own
+    // parent instead, so it is correct on any host.
+    const scratchDirParent = path.dirname(scratchDir);
     const config = {
       enabled: true,
-      filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [scratchDirParent], denyWrite: [] },
       network: { allowedDomains: [], deniedDomains: [] },
       bashRules: { deny: [], allow: [], ask: [] },
     };
@@ -1650,7 +1672,7 @@ async function runD2ScratchDirProtection(baseUrl: string): Promise<void> {
       );
     }
   } finally {
-    fs.rmSync(victimFile, { force: true });
+    if (victimFile !== undefined) fs.rmSync(victimFile, { force: true });
     for (const dir of extraDirs) {
       fs.rmSync(dir, { recursive: true, force: true });
     }

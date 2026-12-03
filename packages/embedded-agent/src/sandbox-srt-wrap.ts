@@ -191,6 +191,47 @@ export interface PreparedSrtInvocation {
 export class SandboxScratchDirIntegrityError extends Error {}
 
 /**
+ * Ensures `dir` exists (creating it mode `0700` if entirely absent) and
+ * verifies it is actually safe to use as a sandbox scratch root: not a
+ * symlink, is a real directory, owned by the current OS user, and
+ * exactly mode `0700`. Throws {@link SandboxScratchDirIntegrityError} on
+ * any mismatch.
+ *
+ * Parameterized by `dir` -- rather than calling
+ * {@link resolveSrtConfigScratchDir} itself -- SPECIFICALLY so a test can
+ * exercise every branch against an ISOLATED, test-owned path instead of
+ * the real, FIXED, uid-based production scratch root (CodeRabbit, 3rd
+ * review round). That real root is shared with every concurrently-running
+ * `Bash` call this OS user's embedded-agent workers make; a test that
+ * renamed or chmod'd it in place, even temporarily and even restored in
+ * `finally`, could break another worker's in-flight `srt` invocation on
+ * the same host. `prepareSrtInvocation` is this function's one production
+ * caller, always with the real {@link resolveSrtConfigScratchDir} path.
+ *
+ * `fs.mkdir({ recursive: true })` is a no-op on an ALREADY-EXISTING path
+ * -- it neither fixes an existing directory's mode/owner nor refuses to
+ * follow a pre-existing symlink. Because the production path is
+ * predictable (fixed, uid-suffixed), another process could have
+ * pre-created it as a symlink to an attacker-controlled directory, or as
+ * a real directory with a looser mode, before this worker's first `Bash`
+ * call ever runs -- see {@link resolveSrtConfigScratchDir}'s own doc
+ * comment for why the path must stay FIXED rather than randomized, so the
+ * defense here is a check, not a rename. After `mkdir`, `fs.lstat` (NOT
+ * `fs.stat` -- must not follow a symlink) performs that check.
+ */
+export async function ensureScratchDirIntegrity(dir: string): Promise<void> {
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+  const stat = await fs.lstat(dir);
+  const expectedUid = process.getuid?.();
+  if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== expectedUid || (stat.mode & 0o777) !== 0o700) {
+    throw new SandboxScratchDirIntegrityError(
+      `Sandbox scratch directory ${dir} failed an integrity check: expected a non-symlink, mode-0700 directory owned by uid ${expectedUid}, got ${JSON.stringify({ isSymlink: stat.isSymbolicLink(), isDirectory: stat.isDirectory(), uid: stat.uid, mode: (stat.mode & 0o777).toString(8) })}.`,
+    );
+  }
+}
+
+/**
  * Builds the per-`Bash`-call `SandboxRuntimeConfig`, writes it to a fresh
  * file inside a freshly `fs.mkdtemp`'d (mode `0o700`) subdirectory of the
  * FIXED {@link resolveSrtConfigScratchDir}, and returns the argv to spawn
@@ -214,73 +255,72 @@ export class SandboxScratchDirIntegrityError extends Error {}
  * correct, already-isolated-per-worker OS user for its whole life (unlike
  * PR C's gateway, `lib/sandbox-config-file.ts`, which may cross OS users).
  *
- * **TOCTOU hardening on the scratch directory itself.** `fs.mkdir({
- * recursive: true })` is a no-op on an ALREADY-EXISTING path -- it neither
- * fixes an existing directory's mode/owner nor refuses to follow a
- * pre-existing symlink. Because {@link resolveSrtConfigScratchDir}'s path is
- * predictable (fixed, uid-suffixed), another process could have pre-created
- * it as a symlink to an attacker-controlled directory, or as a real
- * directory with a looser mode, before this worker's first `Bash` call ever
- * runs. The path must stay FIXED (not randomized) -- every one of this OS
- * user's sandboxed calls needs to agree on the SAME deny-written path (see
- * the doc comment above), so the defense here is a check, not a rename.
- * After `mkdir`, `fs.lstat` (NOT `fs.stat` -- must not follow a symlink)
- * verifies the directory is actually ours: not a symlink, is a real
- * directory, owned by this OS user, and exactly mode `0700`. Any mismatch
- * throws {@link SandboxScratchDirIntegrityError}, which `bash.ts` must catch
- * and turn into a refusal of THIS ONE `Bash` call -- never a worker-wide
- * abort (same fail-closed-per-call discipline as `{status: 'unavailable'}`).
+ * **TOCTOU hardening on the scratch directory itself** is
+ * {@link ensureScratchDirIntegrity}'s own job (see its doc comment) --
+ * any mismatch throws {@link SandboxScratchDirIntegrityError}, which
+ * `bash.ts` must catch and turn into a refusal of THIS ONE `Bash` call --
+ * never a worker-wide abort (same fail-closed-per-call discipline as
+ * `{status: 'unavailable'}`).
  */
 export async function prepareSrtInvocation(
   wrap: Extract<BashSandboxWrapContext, { status: 'enabled' }>,
   command: string,
-  deps: { env?: NodeJS.ProcessEnv } = {},
+  deps: {
+    env?: NodeJS.ProcessEnv;
+    /**
+     * DI seam for the config-file write (CodeRabbit, 3rd review round):
+     * defaults to `Bun.write`. Lets a test inject a failure at exactly
+     * this step without needing to engineer an unwritable real path.
+     */
+    writeConfigFileImpl?: (path: string, content: string) => Promise<unknown>;
+  } = {},
 ): Promise<PreparedSrtInvocation> {
   const scratchDir = resolveSrtConfigScratchDir();
-  await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
-
-  const scratchDirStat = await fs.lstat(scratchDir);
-  const expectedUid = process.getuid?.();
-  if (
-    scratchDirStat.isSymbolicLink() ||
-    !scratchDirStat.isDirectory() ||
-    scratchDirStat.uid !== expectedUid ||
-    (scratchDirStat.mode & 0o777) !== 0o700
-  ) {
-    throw new SandboxScratchDirIntegrityError(
-      `Sandbox scratch directory ${scratchDir} failed an integrity check: expected a non-symlink, mode-0700 directory owned by uid ${expectedUid}, got ${JSON.stringify({ isSymlink: scratchDirStat.isSymbolicLink(), isDirectory: scratchDirStat.isDirectory(), uid: scratchDirStat.uid, mode: (scratchDirStat.mode & 0o777).toString(8) })}.`,
-    );
-  }
+  await ensureScratchDirIntegrity(scratchDir);
 
   const callDir = await fs.mkdtemp(path.join(scratchDir, 'call-'));
 
-  // Major 2: deny-write the gateway's own known root too (passed through
-  // the spawn env, since this subprocess cannot see the server's own
-  // config directly -- see `buildSrtSandboxConfig`'s doc comment and
-  // `embedded-agent-sandbox-hardening.ts`'s "every known root" rationale).
-  // Absence just means degraded-not-broken: this engine's own root is
-  // still protected either way.
-  const env = deps.env ?? process.env;
-  const gatewayScratchDir = env.SANDBOX_GATEWAY_SCRATCH_DIR?.trim();
-  const sandboxConfigScratchDirs = [scratchDir, ...(gatewayScratchDir ? [gatewayScratchDir] : [])];
+  // CodeRabbit (3rd review round): everything from here on can fail
+  // AFTER `callDir` already exists on disk (most concretely, the
+  // config-file write below) -- without this try/catch, such a failure
+  // threw out of this function with no `cleanup` ever handed back to the
+  // caller, leaking `callDir` under the shared scratch root. On any
+  // failure here, remove `callDir` ourselves and rethrow the ORIGINAL
+  // error unchanged -- the caller sees the same failure it would have
+  // seen before, just without the leak.
+  try {
+    // Major 2: deny-write the gateway's own known root too (passed through
+    // the spawn env, since this subprocess cannot see the server's own
+    // config directly -- see `buildSrtSandboxConfig`'s doc comment and
+    // `embedded-agent-sandbox-hardening.ts`'s "every known root" rationale).
+    // Absence just means degraded-not-broken: this engine's own root is
+    // still protected either way.
+    const env = deps.env ?? process.env;
+    const gatewayScratchDir = env.SANDBOX_GATEWAY_SCRATCH_DIR?.trim();
+    const sandboxConfigScratchDirs = [scratchDir, ...(gatewayScratchDir ? [gatewayScratchDir] : [])];
 
-  const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context, sandboxConfigScratchDirs);
-  const configFilePath = path.join(callDir, 'config.json');
-  await Bun.write(configFilePath, JSON.stringify(srtConfig));
+    const srtConfig = buildSrtSandboxConfig(wrap.config, wrap.context, sandboxConfigScratchDirs);
+    const configFilePath = path.join(callDir, 'config.json');
+    const writeConfigFileImpl = deps.writeConfigFileImpl ?? ((p, c) => Bun.write(p, c));
+    await writeConfigFileImpl(configFilePath, JSON.stringify(srtConfig));
 
-  return {
-    spawnOverride: {
-      bin: wrap.asrtBunPath,
-      args: [wrap.asrtCliPath, '--settings', configFilePath, '-c', command],
-    },
-    cleanup: async () => {
-      try {
-        await fs.rm(callDir, { recursive: true, force: true });
-      } catch (err) {
-        console.warn(
-          `Failed to delete per-command sandbox config directory ${callDir}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    },
-  };
+    return {
+      spawnOverride: {
+        bin: wrap.asrtBunPath,
+        args: [wrap.asrtCliPath, '--settings', configFilePath, '-c', command],
+      },
+      cleanup: async () => {
+        try {
+          await fs.rm(callDir, { recursive: true, force: true });
+        } catch (err) {
+          console.warn(
+            `Failed to delete per-command sandbox config directory ${callDir}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      },
+    };
+  } catch (err) {
+    await fs.rm(callDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }

@@ -1196,6 +1196,17 @@ async function main(): Promise<void> {
       sandboxConfigScratchDirs: [scratchDir],
     });
     const victimFilePath = await writeSandboxConfigFile(victimConfig);
+    // CodeRabbit (3rd review round): `writeSandboxConfigFile` creates this
+    // file as the INVOKING (server/gateway) user, mode 0o644 -- in a
+    // cross-user (elevated target) run, the TARGET user has no write
+    // access to it at all, regardless of Overlay 4. Without this chmod,
+    // 5b's POLARITY check (stripped hardening, write must SUCCEED) could
+    // report "still denied" for the wrong reason (ordinary Unix
+    // permissions, not Overlay 4 having been stripped), making the
+    // measurement untrustworthy on a real cross-user run. `0o666` grants
+    // write to every OS user without changing WHO denies it -- that is
+    // still exclusively Overlay 4's job in 5a/5b.
+    await chmod(victimFilePath, 0o666);
     const ORIGINAL_VICTIM_CONTENT = await readFile(victimFilePath, 'utf-8');
 
     // An aggressively permissive policy for "another worker" -- allowWrite
