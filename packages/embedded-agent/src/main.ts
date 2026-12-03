@@ -49,6 +49,7 @@ import {
 import { resolveEnabledBuiltinTools } from './tools/index.js';
 import { CompositeToolExecutor } from './tools/composite-executor.js';
 import { RuleActivator } from './rule-activation.js';
+import { buildSrtSandboxWrapContext, type BashSandboxWrapContext } from './sandbox-srt-wrap.js';
 
 const EXIT_OK = 0;
 const EXIT_FATAL = 1;
@@ -167,6 +168,19 @@ export interface LoopFactories {
     config: EmbeddedAgentSandboxConfig | null,
     cwd: string,
   ): Promise<SandboxSettings | undefined>;
+  /**
+   * Layer 2 PR E (#2365) DI seam: builds the openai-api engine's own
+   * `Bash`-tool OS-level sandbox wrap state from the `init` command's
+   * resolved `sandboxConfig` and the loop's own `cwd` -- otherwise resolves
+   * real git directories via a real `git` subprocess spawn, reads the real
+   * OS home directory, and checks the real `ASRT_BUN_PATH`/`ASRT_CLI_PATH`
+   * binaries on disk. Defaults to `buildSrtSandboxWrapContext`
+   * (sandbox-srt-wrap.ts).
+   */
+  buildSrtSandboxWrapContext(
+    config: EmbeddedAgentSandboxConfig | null,
+    cwd: string,
+  ): Promise<BashSandboxWrapContext | undefined>;
   /** Documented test seam: overrides
    * {@link RESTORE_BOUNDARY_COMPACTION_BUDGET_MS} so a test can drive the
    * budget-exceeded path without waiting a real minute. Production never sets
@@ -409,6 +423,21 @@ async function initializeLoop(
     try {
       await mcp.connect(init.mcp.baseUrl, init.mcp.token);
       const builtins = resolveEnabledBuiltinTools(init.enabledTools);
+      // Layer 2 PR E (#2365): build the OS-level sandbox wrap for this
+      // engine's own `Bash` tool. `init.sandboxConfig` is `null` when the
+      // server-resolved policy is disabled or unresolved (the server's own
+      // reduction, embedded-agent-worker-service.ts) --
+      // `buildSrtSandboxWrapContext` then returns `undefined`, leaving
+      // `ctx.sandboxWrap` unset (byte-identical to before this PR). An
+      // `'unavailable'` result is NOT fatal -- the worker still starts;
+      // only a `Bash` call fails closed, per call, until the deployment's
+      // `ASRT_CLI_PATH`/`ASRT_BUN_PATH` are fixed.
+      const sandboxWrap = await factories.buildSrtSandboxWrapContext(init.sandboxConfig, init.context.cwd);
+      if (sandboxWrap?.status === 'unavailable') {
+        io.logError(
+          'openai-api sandbox wrap requested but the srt CLI could not be located; Bash calls will fail closed until resolved',
+        );
+      }
       const composite = new CompositeToolExecutor({
         mcp,
         builtins,
@@ -418,6 +447,7 @@ async function initializeLoop(
           // Memory layer: the WRITE half's confinement root (Read/Write/Edit
           // only -- see BuiltinToolContext.memoryRoot).
           memoryRoot: init.context.memoryDir,
+          sandboxWrap,
         },
         ruleActivator,
         onNameCollision: (name) =>
@@ -929,6 +959,7 @@ if (import.meta.main) {
     readUserLocalMcpNames,
     discoverProjectAgents,
     buildSandboxOptions,
+    buildSrtSandboxWrapContext,
   };
   runLoop(io, factories)
     .then((code) => process.exit(code))

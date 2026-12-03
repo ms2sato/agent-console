@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as path from 'node:path';
 import { buildSandboxOptions, SandboxGitResolutionError } from '../sandbox-options-builder.js';
+import { SandboxGitResolutionError as SandboxGitResolutionErrorFromResolver } from '../sandbox-context-resolver.js';
+import { resolveSrtConfigScratchDir } from '../sandbox-srt-wrap.js';
 import { GIT_LOCATION_ENV_VARS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 const dirs: string[] = [];
@@ -405,12 +407,14 @@ describe('buildSandboxOptions', () => {
 
   it('"not a git repository" results in no git overlay at all, but home overlays still apply, and the function does not throw', async () => {
     const dir = await mkTmp('sandbox-options-no-git-');
-    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME });
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME, env: {} });
     expect(result).toBeDefined();
     expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.claude.json'));
     expect(result!.filesystem?.denyRead).toContain(path.join(HOME, '.ssh'));
-    // No git-related paths should appear.
-    expect(result!.filesystem?.denyWrite ?? []).toEqual([]);
+    // No git-related paths should appear -- but Major 2's own known root
+    // (PR E's `resolveSrtConfigScratchDir()`) always does, regardless of
+    // git state.
+    expect(result!.filesystem?.denyWrite ?? []).toEqual([resolveSrtConfigScratchDir()]);
   });
 
   it('a git failure that is NOT "not a git repository" throws', async () => {
@@ -423,5 +427,63 @@ describe('buildSandboxOptions', () => {
         },
       }),
     ).rejects.toThrow(SandboxGitResolutionError);
+  });
+
+  // Finding 3 (Overlay 4), widened by a second CodeRabbit round ("Major 2"):
+  // `Options.sandbox` is handed to the SDK in-process and never written to
+  // a shared file on disk ITSELF, but this engine's subprocess shares its
+  // OS user's filesystem with PR E's openai-api engine and the gateway,
+  // BOTH of which DO write a shared, fixed config-scratch root -- so this
+  // function now ALWAYS denies PR E's own known root
+  // (`resolveSrtConfigScratchDir()`, same package, imported directly), and
+  // ALSO denies the gateway's own known root when it is passed through the
+  // spawn env (`SANDBOX_GATEWAY_SCRATCH_DIR`), while omitting
+  // it (degraded, not broken) when that env var is absent.
+  it('always denies PR E\'s own known scratch root, and the gateway\'s too when the env var is present', async () => {
+    const dir = await mkTmp('sandbox-options-scratch-dir-with-gateway-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+    const gatewayScratchDir = '/var/lib/agent-console/sandbox-configs';
+
+    const result = await buildSandboxOptions(emptyConfig(), dir, {
+      homeDirImpl: () => HOME,
+      env: { SANDBOX_GATEWAY_SCRATCH_DIR: gatewayScratchDir },
+    });
+    expect(result!.filesystem?.denyWrite).toContain(resolveSrtConfigScratchDir());
+    expect(result!.filesystem?.denyWrite).toContain(gatewayScratchDir);
+    expect(result!.filesystem?.denyWrite).toEqual([
+      path.join(dir, '.git', 'hooks'),
+      path.join(dir, '.git', 'config'),
+      path.join(dir, '.git', 'config.worktree'),
+      resolveSrtConfigScratchDir(),
+      gatewayScratchDir,
+    ]);
+  });
+
+  it('omits the gateway root (not an error) when the env var is absent, but still denies PR E\'s own known root', async () => {
+    const dir = await mkTmp('sandbox-options-no-scratch-dir-');
+    const env = await isolatedGitEnv();
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env, stdout: 'ignore', stderr: 'ignore' });
+
+    const result = await buildSandboxOptions(emptyConfig(), dir, { homeDirImpl: () => HOME, env: {} });
+    expect(result!.filesystem?.denyWrite).toEqual([
+      path.join(dir, '.git', 'hooks'),
+      path.join(dir, '.git', 'config'),
+      path.join(dir, '.git', 'config.worktree'),
+      resolveSrtConfigScratchDir(),
+    ]);
+  });
+
+  // Decision 1 (Issue #2365): this module's own `SandboxGitResolutionError`
+  // export is now a RE-EXPORT of `sandbox-context-resolver.ts`'s class,
+  // not a second, independently-declared class with the same name. A
+  // regression here (e.g. a future edit that re-declares
+  // `class SandboxGitResolutionError extends Error {}` locally instead of
+  // re-exporting) would still pass every other test in this file -- the
+  // thrown-error tests above only assert `instanceof` against THIS
+  // module's own binding, so a wrong-but-same-named class would satisfy
+  // them identically. Only a reference-identity check catches it.
+  it('re-exports the IDENTICAL SandboxGitResolutionError class as sandbox-context-resolver.ts, not a second class with the same name', () => {
+    expect(SandboxGitResolutionError).toBe(SandboxGitResolutionErrorFromResolver);
   });
 });

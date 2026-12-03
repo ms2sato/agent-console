@@ -58,6 +58,7 @@ import {
   type ProviderKeyStoreErrorKind,
 } from '../provider-key-store.js';
 import { serverConfig } from '../../lib/server-config.js';
+import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import { rootLogger } from '../../lib/logger.js';
 import { resolveEmbeddedAgentSandboxConfig } from '../embedded-agent-sandbox-config.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
@@ -397,6 +398,8 @@ function setup(opts?: {
   deliverWorkerNotificationResult?: { ok: true } | { ok: false; error: string };
   /** #2347 Layer 2 PR B: test seam override for the sandbox-policy resolver. Defaults to a fake that always resolves `{enabled:false,...}` without touching any real fs/elevation. */
   resolveSandboxConfigFnOverride?: EmbeddedAgentWorkerServiceDeps['resolveSandboxConfigFn'];
+  /** Layer 2 PR E (#2365): test seam override for the ASRT CLI path resolver. Defaults to a fake that returns a fixed `{path, source: 'env'}` without touching the real `Bun.resolveSync`/env lookup. */
+  resolveAsrtCliPathFnOverride?: EmbeddedAgentWorkerServiceDeps['resolveAsrtCliPathFn'];
 }): Harness {
   const definition = 'definition' in (opts ?? {}) ? opts!.definition : buildDefinition();
   const createdBy = opts && 'createdBy' in opts ? opts.createdBy : 'user-1';
@@ -529,6 +532,11 @@ function setup(opts?: {
         network: { allowedDomains: [], deniedDomains: [] },
         bashRules: { deny: [], allow: [], ask: [] },
       })),
+    // Layer 2 PR E (#2365): a harness-local deterministic default (never
+    // the real `resolveAsrtCliPath`, which touches `Bun.resolveSync`/env)
+    // so every pre-existing test in this file stays hermetic.
+    resolveAsrtCliPathFn:
+      opts?.resolveAsrtCliPathFnOverride ?? (() => ({ path: '/fake/asrt/cli.js', source: 'env' as const })),
     mcpTokenRegistry: { mint: mint as never, revokeByWorker: revokeByWorker as never },
     mcpServerPermissionRepository: { listByScope: listByScope as never },
     workerOutputFileManager: opts?.realWorkerOutputFileManager ?? {
@@ -5691,13 +5699,197 @@ describe('EmbeddedAgentWorkerService — sandboxConfig wire composition (Layer 2
     expect(first.sandboxConfig).toEqual(resolvedConfig);
   });
 
-  it('never sends sandboxConfig on an openai-api init command', async () => {
-    const h = setup();
+  // Layer 2 PR E (#2365): the same reduction, now extended to the
+  // openai-api arm -- REQUIRED, never omitted, same three-row table.
+  it('unresolved resolution -> sandboxConfig: null on the openai-api init command', async () => {
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('simulated resolution failure');
+      },
+    });
     await h.service.activate(h.sessionId, h.workerId);
 
     const first = JSON.parse(h.fake.stdinWrites[0]);
     expect(first.engine).toBe('openai-api');
-    expect('sandboxConfig' in first).toBe(false);
+    expect(first.sandboxConfig).toBeNull();
+  });
+
+  it('resolved but disabled -> sandboxConfig: null on the openai-api init command', async () => {
+    const resolvedConfig = {
+      enabled: false,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.engine).toBe('openai-api');
+    expect(first.sandboxConfig).toBeNull();
+  });
+
+  it('resolved and enabled -> sandboxConfig carries the exact config object on the openai-api init command', async () => {
+    const resolvedConfig = {
+      enabled: true,
+      filesystem: { denyRead: ['/secret'], allowRead: [], allowWrite: [], denyWrite: ['/deny'] },
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      bashRules: { deny: ['rm *'], allow: [], ask: [] },
+    };
+    const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.engine).toBe('openai-api');
+    expect(first.sandboxConfig).toEqual(resolvedConfig);
+  });
+});
+
+describe('EmbeddedAgentWorkerService — ASRT CLI path spawn-env composition (Layer 2 PR E, #2365)', () => {
+  const enabledConfig = {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+  const disabledConfig = { ...enabledConfig, enabled: false };
+
+  it('openai-api + resolved+enabled -> env carries ASRT_CLI_PATH/ASRT_BUN_PATH with the resolver/config values, and initCommand.sandboxConfig carries the config', async () => {
+    const resolveAsrtCliPathFnOverride = mock(() => ({ path: '/opt/asrt/dist/cli.js', source: 'env' as const }));
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => enabledConfig,
+      resolveAsrtCliPathFnOverride,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(resolveAsrtCliPathFnOverride).toHaveBeenCalledTimes(1);
+    const opts = h.fake.captured[0];
+    expect(opts.env?.ASRT_CLI_PATH).toBe('/opt/asrt/dist/cli.js');
+    expect(opts.env?.ASRT_BUN_PATH).toBe(serverConfig.ASRT_BUN_PATH);
+
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.sandboxConfig).toEqual(enabledConfig);
+  });
+
+  it('a throwing resolveAsrtCliPathFn: env carries neither key, a warning is logged, and activation still succeeds (never blocked)', async () => {
+    const resolveAsrtCliPathFnOverride = mock(() => {
+      throw new Error('simulated ASRT CLI path resolution failure');
+    });
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      const h = setup({
+        resolveSandboxConfigFnOverride: async () => enabledConfig,
+        resolveAsrtCliPathFnOverride,
+      });
+      await h.service.activate(h.sessionId, h.workerId);
+
+      const opts = h.fake.captured[0];
+      expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
+      expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
+      expect(
+        warnSpy.mock.calls.some((call) =>
+          String(call[1] ?? '').includes('Failed to resolve the ASRT CLI path'),
+        ),
+      ).toBe(true);
+      // Activation reached the point of writing the init command -- it was
+      // not blocked by the resolver's failure.
+      expect(h.fake.stdinWrites.length).toBeGreaterThan(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('claude-sdk engine: env never carries either key, regardless of sandboxConfig', async () => {
+    const resolveAsrtCliPathFnOverride = mock(() => ({ path: '/opt/asrt/dist/cli.js', source: 'env' as const }));
+    const h = setup({
+      definition: SDK_DEFINITION,
+      resolveSandboxConfigFnOverride: async () => enabledConfig,
+      resolveAsrtCliPathFnOverride,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(resolveAsrtCliPathFnOverride).not.toHaveBeenCalled();
+    const opts = h.fake.captured[0];
+    expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
+    expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
+  });
+
+  it('sandboxConfig disabled -> env never carries either key, and openai-api initCommand.sandboxConfig is null', async () => {
+    const resolveAsrtCliPathFnOverride = mock(() => ({ path: '/opt/asrt/dist/cli.js', source: 'env' as const }));
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => disabledConfig,
+      resolveAsrtCliPathFnOverride,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(resolveAsrtCliPathFnOverride).not.toHaveBeenCalled();
+    const opts = h.fake.captured[0];
+    expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
+    expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
+    const first = JSON.parse(h.fake.stdinWrites[0]);
+    expect(first.sandboxConfig).toBeNull();
+  });
+
+  it('sandboxConfig unresolved -> env never carries either key', async () => {
+    const resolveAsrtCliPathFnOverride = mock(() => ({ path: '/opt/asrt/dist/cli.js', source: 'env' as const }));
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('simulated resolution failure');
+      },
+      resolveAsrtCliPathFnOverride,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(resolveAsrtCliPathFnOverride).not.toHaveBeenCalled();
+    const opts = h.fake.captured[0];
+    expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
+    expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
+  });
+});
+
+describe('EmbeddedAgentWorkerService — gateway scratch-dir spawn-env composition (Major 2, Issue #2365/#2366)', () => {
+  const enabledConfig = {
+    enabled: true,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  };
+  const disabledConfig = { ...enabledConfig, enabled: false };
+
+  it('openai-api + sandbox resolved+enabled -> env carries SANDBOX_GATEWAY_SCRATCH_DIR with resolveSandboxConfigScratchDir()\'s value', async () => {
+    const h = setup({ resolveSandboxConfigFnOverride: async () => enabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('openai-api + sandbox DISABLED -> env STILL carries the var (unconditional, unlike ASRT_CLI_PATH/ASRT_BUN_PATH)', async () => {
+    const h = setup({ resolveSandboxConfigFnOverride: async () => disabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('openai-api + sandbox UNRESOLVED -> env STILL carries the var', async () => {
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new Error('simulated resolution failure');
+      },
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
+  });
+
+  it('claude-sdk engine -> env ALSO carries the var (both engines, unlike the ASRT pair which is openai-api-only)', async () => {
+    const h = setup({ definition: SDK_DEFINITION, resolveSandboxConfigFnOverride: async () => enabledConfig });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    const opts = h.fake.captured[0];
+    expect(opts.env?.SANDBOX_GATEWAY_SCRATCH_DIR).toBe(resolveSandboxConfigScratchDir());
   });
 });
 

@@ -17,7 +17,8 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { getConfigDir } from '../../lib/config.js';
 import { GitError } from '../../lib/git.js';
 import { serverConfig } from '../../lib/server-config.js';
-import { buildAsrtSandboxConfig } from '../embedded-agent-sandbox-runtime.js';
+import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from '../embedded-agent-sandbox-runtime.js';
+import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
@@ -326,17 +327,32 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(configFilePath.startsWith(`${CONFIG_DIR_ROOT}/sandbox-configs/`)).toBe(true);
     const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
     // username is null (no elevation ever engages) -- the home-directory
-    // anchor is this process's OWN home, matching the non-elevated branch
-    // of resolveSandboxHomeDir; see the dedicated "home directory
-    // resolution" describe block below for the elevated case.
+    // AND uid anchors are this process's OWN identity, matching the
+    // non-elevated branch of resolveSandboxIdentity; see the dedicated
+    // "home directory resolution" describe block below for the elevated
+    // case.
     const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
       homeDir: homedir(),
       gitCommonDir: '/some/worktree/.git',
       gitDir: '/some/worktree/.git',
       // Plain clone, cwd IS the top level -- no redirect file.
       gitRedirectFile: null,
+      sandboxConfigScratchDirs: [
+        resolveSandboxConfigScratchDir(),
+        resolveSrtConfigScratchDirForUid(process.getuid?.() ?? process.pid),
+      ],
     });
     expect(written).toEqual(expectedConfig);
+    // Finding 3 (Overlay 4, widened by Major 2): directly, not merely via
+    // the `expectedConfig` round trip above -- the written config's own
+    // denyWrite must name BOTH the FIXED gateway scratch directory this
+    // very call's file lives under, AND PR E's own known root for this
+    // (non-elevated) uid.
+    expect(written.filesystem.denyWrite).toContain(resolveSandboxConfigScratchDir());
+    expect(written.filesystem.denyWrite).toContain(
+      resolveSrtConfigScratchDirForUid(process.getuid?.() ?? process.pid),
+    );
+    expect(configFilePath.startsWith(`${resolveSandboxConfigScratchDir()}/`)).toBe(true);
 
     // The cleanup is attached to the returned subprocess's `exited` promise
     // via `.finally()`, not run synchronously -- wait for that microtask to
@@ -683,6 +699,10 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
     // before this fix).
     expect(written.filesystem.denyRead).not.toContain(`${homedir()}/.claude.json`);
     expect(written.filesystem.denyRead).not.toContain(`${homedir()}/.ssh`);
+    // Major 2: the SAME `lookupOsUserFn` result's `uid` (4242, the TARGET
+    // user's, not the gateway's own) resolves PR E's own known scratch
+    // root for this call -- never a second lookup.
+    expect(written.filesystem.denyWrite).toContain(resolveSrtConfigScratchDirForUid(4242));
   });
 
   it('elevated + lookupOsUser returns null -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file', async () => {
@@ -861,6 +881,10 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
         gitDir: '/some/worktree/.git',
         // "Not a git repository" -- synthetic fallback, no redirect file.
         gitRedirectFile: null,
+        sandboxConfigScratchDirs: [
+          resolveSandboxConfigScratchDir(),
+          resolveSrtConfigScratchDirForUid(process.getuid?.() ?? process.pid),
+        ],
       });
       expect(written).toEqual(expectedConfig);
 

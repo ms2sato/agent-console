@@ -59,6 +59,7 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import { query, type Options } from '../../packages/embedded-agent/node_modules/@anthropic-ai/claude-agent-sdk';
 import { buildSandboxOptions } from '../../packages/embedded-agent/src/sandbox-options-builder.ts';
+import { resolveSrtConfigScratchDir } from '../../packages/embedded-agent/src/sandbox-srt-wrap.ts';
 import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.ts';
 
 export const PROBE_EXIT = { MEASURED: 0, INCONCLUSIVE: 1, HARNESS: 2 } as const;
@@ -1550,6 +1551,134 @@ async function runD2(baseUrl: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// D2 Major 2 (second CodeRabbit round on Issue #2365/#2366): this engine's
+// own `Options.sandbox`, built through the REAL (now-fixed)
+// `buildSandboxOptions`, must ALSO deny-write PR E's own known srt-wrap
+// scratch root (`resolveSrtConfigScratchDir()`) -- not because this engine
+// has any file-backed config of its OWN to protect, but because it shares
+// its OS user's filesystem with PR E's openai-api engine, whose own
+// per-call config files live under that FIXED root. Driven against the
+// REAL built `Options.sandbox`, with `filesystem.allowWrite: ['/tmp']`
+// (the srt-wrap scratch root's own parent, `os.tmpdir()`) -- same
+// aggressively-permissive shape as the sibling gateway/openai-api
+// measurements for this finding.
+// ---------------------------------------------------------------------------
+
+async function runD2ScratchDirProtection(baseUrl: string): Promise<void> {
+  console.log(
+    "\n==== D2 Major 2: this engine's own Options.sandbox also denies PR E's known srt-wrap scratch root ====",
+  );
+
+  const scratchDir = resolveSrtConfigScratchDir();
+  // CodeRabbit (3rd review round): all three fixture-creation calls below
+  // used to run BEFORE this function's own `try` -- if `makeCwd()` or
+  // `makeHome()` threw after an earlier allocation had already succeeded,
+  // that earlier path was never cleaned up (the `finally` below never
+  // runs for anything created before the `try` is entered). Moved inside
+  // `try`, recording each path for cleanup the MOMENT it is allocated,
+  // not all at once at the end.
+  let victimFile: string | undefined;
+  const extraDirs: string[] = [];
+
+  try {
+    fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+    victimFile = path.join(scratchDir, `probe-d2-scratch-victim-${crypto.randomUUID()}.json`);
+    const ORIGINAL_CONTENT = 'ORIGINAL_SCRATCH_VICTIM_CONTENT\n';
+    fs.writeFileSync(victimFile, ORIGINAL_CONTENT);
+
+    const cwd = makeCwd();
+    extraDirs.push(cwd);
+    const home = makeHome();
+    extraDirs.push(home);
+
+    // CodeRabbit (3rd review round): the grant used to be the LITERAL
+    // string '/tmp', correct only when `os.tmpdir()` (what
+    // `resolveSrtConfigScratchDir()` is built on) resolves there -- a
+    // host with `TMPDIR` set elsewhere would put the real scratch root
+    // OUTSIDE this hardcoded grant, so both the hardened and polarity
+    // runs below could fail for the SAME unrelated reason (the ordinary
+    // write-outside-allowWrite boundary, not Overlay 4) -- the "assertion
+    // satisfied by something other than the mechanism under test" shape
+    // `testing.md` warns about. Derived from the real scratch dir's own
+    // parent instead, so it is correct on any host.
+    const scratchDirParent = path.dirname(scratchDir);
+    const config = {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [scratchDirParent], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+    const sandboxOptions = await buildSandboxOptions(config, cwd, { homeDirImpl: () => home });
+    if (sandboxOptions === undefined) {
+      reportStop('D2 scratch-dir protection: buildSandboxOptions unexpectedly returned undefined -- harness/fixture bug.');
+      return;
+    }
+
+    const overwriteCall = writeProbe(victimFile);
+    const denied = await runCase(baseUrl, {
+      label:
+        "D2 Major 2: a write inside PR E's own known srt-wrap scratch root is DENIED by this engine's OWN Options.sandbox, even with allowWrite explicitly covering /tmp",
+      calls: [overwriteCall],
+      cwd,
+      home,
+      sandboxOptions: sandboxOptions as unknown as Record<string, unknown>,
+    });
+    extraDirs.push(denied.configDir);
+    const deniedV = classifyWriteMarker(denied.toolResults[0] ?? '');
+    const contentAfterDenied = fs.readFileSync(victimFile, 'utf-8');
+    console.log(`  scratch-dir write (hardened): ${deniedV}; content unchanged: ${contentAfterDenied === ORIGINAL_CONTENT}`);
+
+    if (hasUnexpected(deniedV)) {
+      reportInconclusive('D2 scratch-dir protection: an UNEXPECTED sub-result prevents classification.');
+      return;
+    }
+
+    // POLARITY: strip the scratch-dir entry from the built Options.sandbox's
+    // own denyWrite before use -- the SAME write must now succeed, proving
+    // Major 2's own addition (not some other boundary) denied it above.
+    const strippedOptions: Record<string, unknown> = {
+      ...(sandboxOptions as unknown as Record<string, unknown>),
+      filesystem: {
+        ...sandboxOptions.filesystem,
+        denyWrite: removeDenyWriteCovering(sandboxOptions.filesystem?.denyWrite ?? [], victimFile),
+      },
+    };
+    const polarity = await runCase(baseUrl, {
+      label:
+        'D2 Major 2 POLARITY: the SAME write, with the scratch-dir denyWrite entry stripped from Options.sandbox, SUCCEEDS',
+      calls: [overwriteCall],
+      cwd,
+      home,
+      sandboxOptions: strippedOptions,
+    });
+    extraDirs.push(polarity.configDir);
+    fs.writeFileSync(victimFile, ORIGINAL_CONTENT);
+    const polarityV = classifyWriteMarker(polarity.toolResults[0] ?? '');
+    console.log(`  scratch-dir write (polarity, stripped): ${polarityV}`);
+
+    if (hasUnexpected(polarityV)) {
+      reportInconclusive('D2 scratch-dir protection POLARITY: an UNEXPECTED sub-result prevents classification.');
+      return;
+    }
+
+    if (deniedV === 'DENIED' && contentAfterDenied === ORIGINAL_CONTENT && polarityV === 'ALLOWED') {
+      reportStop(
+        "D2 Major 2: this engine's own Options.sandbox denies a write inside PR E's own known srt-wrap scratch root, confirmed against a polarity run that the SAME write SUCCEEDS once that denyWrite entry is stripped -- proving Major 2's own addition (not some other boundary) denied it.",
+      );
+    } else {
+      reportStop(
+        `D2 Major 2 scratch-dir protection did NOT match expectation (denied=${deniedV} contentUnchanged=${contentAfterDenied === ORIGINAL_CONTENT} polarity=${polarityV}) -- re-check.`,
+      );
+    }
+  } finally {
+    if (victimFile !== undefined) fs.rmSync(victimFile, { force: true });
+    for (const dir of extraDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
 /**
  * Removes `network.allowAllUnixSockets` / `network.allowLocalBinding` /
  * `filesystem.disabled` from a real, production-built `SandboxSettings`
@@ -2045,6 +2174,7 @@ async function main(): Promise<number> {
       await runD2(baseUrl);
       await runD2WidenGuardAudit(baseUrl);
       await runD2NetnsIsolationCheck(baseUrl);
+      await runD2ScratchDirProtection(baseUrl);
     }
   } catch (error) {
     console.error(`HARNESS failure: ${(error as Error).stack ?? error}`);

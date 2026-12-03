@@ -15,136 +15,38 @@
  * already correct, with none of the "resolved by the wrong process" bug
  * the gateway's own Overlay 3 had to fix.
  *
- * Fail-closed rule (mirrors `caller-command-execution.ts`'s
- * `resolveSandboxGitDirs`): "not a git repository" means no git overlay at
- * all (both `gitCommonDir` and `gitDir` resolve to `null`, and
- * `gitRedirectFile` is `null` too) -- denying a path that does not exist is
- * harmless. Any OTHER git failure (a different stderr shape, a missing
- * `git` binary) THROWS rather than silently proceeding with an unprotected
- * sandbox.
+ * The context-resolution logic itself (home directory, git common/worktree
+ * directories, the `gitdir:` redirect file, the fail-closed "not a git
+ * repository" rule) now lives in the shared `sandbox-context-resolver.ts`
+ * (Decision 1), so this module and Layer 2 PR E's `srt` wrap
+ * apply the SAME resolution rather than maintaining two copies. This
+ * module's own `SandboxGitResolutionError` export is re-exported from that
+ * module for backward compatibility with existing importers (this file's
+ * own sibling test).
  */
-import * as os from 'node:os';
-import * as path from 'node:path';
 import type { SandboxSettings } from '@anthropic-ai/claude-agent-sdk';
-import { applyHardeningOverlays, GIT_LOCATION_ENV_VARS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { applyHardeningOverlays, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import {
+  resolveSandboxContext,
+  SandboxGitResolutionError,
+  type SandboxContextResolverDeps,
+} from './sandbox-context-resolver.js';
+import { resolveSrtConfigScratchDir } from './sandbox-srt-wrap.js';
 
-/** The real `git` result this module needs: stdout (trimmed) and the git failure shape, if any. */
-interface GitRevParseImpl {
-  (args: string[], cwd: string): Promise<string>;
-}
-
-/** Thrown by {@link defaultGitRevParse} on a non-"not a git repository" git failure. */
-export class SandboxGitResolutionError extends Error {}
-
-const NOT_A_GIT_REPOSITORY_RE = /fatal: not a git repository/;
-
-async function defaultGitRevParse(args: string[], cwd: string): Promise<string> {
-  // `LC_ALL`/`LANGUAGE: 'C'` (CodeRabbit finding, #2364; same convention
-  // `packages/server/src/lib/git.ts`'s `exportRepoTreeAtRef` already uses
-  // for its own stderr-text-reading git spawn): without this, a translated
-  // `LANG`/`LC_ALL` in the parent environment can translate git's `fatal:
-  // not a git repository` message, breaking the English-only
-  // `NOT_A_GIT_REPOSITORY_RE` match below and making a legitimate non-repo
-  // `cwd` throw `SandboxGitResolutionError` instead of degrading to
-  // home-only overlays.
-  //
-  // `GIT_LOCATION_ENV_VARS` stripped (CodeRabbit MAJOR, #2364): spreading
-  // the full parent `process.env` as-is can carry `GIT_DIR`/`GIT_WORK_TREE`/
-  // etc. from an unrelated source, which would make this `git rev-parse`
-  // resolve against THAT location instead of `cwd`'s real repository --
-  // producing wrong overlay-2 denials, up to and including omitting the
-  // real worktree's redirect file entirely (the same bug class the
-  // `--show-toplevel` anchoring fix (`resolveGitDirs`, below) closed,
-  // reached through a different cause).
-  const env: Record<string, string | undefined> = { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' };
-  for (const key of GIT_LOCATION_ENV_VARS) delete env[key];
-  const proc = Bun.spawn(['git', ...args], {
-    cwd,
-    env,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) {
-    if (NOT_A_GIT_REPOSITORY_RE.test(stderr)) {
-      throw new NotAGitRepositoryError(stderr);
-    }
-    throw new SandboxGitResolutionError(
-      `git ${args.join(' ')} failed (exit ${exitCode}) in ${cwd}: ${stderr.trim()}`,
-    );
-  }
-  return stdout.trim();
-}
-
-/** Internal signal for "cwd is not inside any git working tree" -- caught by {@link resolveGitDirs}, never propagated. */
-class NotAGitRepositoryError extends Error {}
-
-interface ResolvedGitDirs {
-  gitCommonDir: string | null;
-  gitDir: string | null;
-  gitRedirectFile: string | null;
-}
+export { SandboxGitResolutionError };
 
 /**
- * Resolves `cwd`'s git common/worktree directories and the linked-worktree
- * `gitdir:` redirect file, AS THE CURRENT (already-correct) OS user -- no
- * elevation. Mirrors `caller-command-execution.ts`'s `resolveSandboxGitDirs`
- * resolution logic (absolute-path normalization, the same fail-closed
- * "not a git repository" detection, the same top-level-anchored redirect-
- * file derivation), re-implemented locally since this is a different
- * package with no access to the server's `lib/git.ts`.
- *
- * **`gitRedirectFile` is anchored on the real worktree TOP LEVEL
- * (`git rev-parse --show-toplevel`), never on `cwd` directly.** A CodeRabbit
- * MAJOR finding on #2364 (confirmed applicable to the already-merged
- * gateway code too, fixed in the same PR) found the earlier
- * `cwd`-anchored derivation wrong in general: nothing guarantees `cwd` IS
- * the worktree's own top level for every caller of this module (today's
- * one caller, `main.ts`, always passes `session.locationPath`, which for a
- * worktree session happens to equal the top level by construction -- but
- * this function must not rely on that). The real `gitdir:` redirect file
- * always lives at `<worktree-root>/.git`, so deriving it from any `cwd`
- * below the root named a path that does not exist, leaving the real
- * redirect file unprotected.
+ * DI seams for tests. `env` (Major 2) defaults to `process.env` -- this
+ * module imports `resolveSrtConfigScratchDir` directly from PR E's own
+ * `sandbox-srt-wrap.ts` (same package, no cross-package boundary) for ITS
+ * OWN known root, but the GATEWAY's root (`resolveSandboxConfigScratchDir()`
+ * in `packages/server/src/lib/sandbox-config-file.ts`) depends on
+ * server-side config this subprocess cannot see directly, so it is passed
+ * through the spawn env instead (`SANDBOX_GATEWAY_SCRATCH_DIR`,
+ * set by `EmbeddedAgentWorkerService.activate` for BOTH engines
+ * unconditionally -- see that service's own doc comment).
  */
-async function resolveGitDirs(cwd: string, gitRevParse: GitRevParseImpl): Promise<ResolvedGitDirs> {
-  let commonDirRaw: string;
-  let gitDirRaw: string;
-  let toplevelRaw: string;
-  try {
-    [commonDirRaw, gitDirRaw, toplevelRaw] = await Promise.all([
-      gitRevParse(['rev-parse', '--git-common-dir'], cwd),
-      gitRevParse(['rev-parse', '--git-dir'], cwd),
-      gitRevParse(['rev-parse', '--show-toplevel'], cwd),
-    ]);
-  } catch (error) {
-    if (error instanceof NotAGitRepositoryError) {
-      return { gitCommonDir: null, gitDir: null, gitRedirectFile: null };
-    }
-    throw error;
-  }
-  const gitCommonDir = path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(cwd, commonDirRaw);
-  const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(cwd, gitDirRaw);
-  const toplevel = path.isAbsolute(toplevelRaw) ? toplevelRaw : path.resolve(cwd, toplevelRaw);
-  // Only a LINKED worktree has `<toplevel>/.git` as a `gitdir:` redirect
-  // FILE rather than the real git directory -- see the shared hardening
-  // core's doc comment for why a plain clone must never deny this path.
-  const toplevelDotGit = path.join(toplevel, '.git');
-  const gitRedirectFile = gitDir !== toplevelDotGit ? toplevelDotGit : null;
-  return { gitCommonDir, gitDir, gitRedirectFile };
-}
-
-/** DI seams for tests; both default to real implementations. */
-export interface BuildSandboxOptionsDeps {
-  /** Defaults to a real `os.homedir()` call. */
-  homeDirImpl?: () => string;
-  /** Defaults to a real `git` subprocess spawn via `Bun.spawn`. */
-  gitRevParseImpl?: GitRevParseImpl;
-}
+export type BuildSandboxOptionsDeps = SandboxContextResolverDeps & { env?: NodeJS.ProcessEnv };
 
 /**
  * Maps a resolved {@link EmbeddedAgentSandboxConfig} to the SDK's
@@ -241,13 +143,26 @@ export async function buildSandboxOptions(
 ): Promise<SandboxSettings | undefined> {
   if (config === null) return undefined;
 
-  const homeDirImpl = deps.homeDirImpl ?? os.homedir;
-  const gitRevParseImpl = deps.gitRevParseImpl ?? defaultGitRevParse;
+  const context = await resolveSandboxContext(cwd, deps);
 
-  const homeDir = homeDirImpl();
-  const { gitCommonDir, gitDir, gitRedirectFile } = await resolveGitDirs(cwd, gitRevParseImpl);
-
-  const hardened = applyHardeningOverlays(config, { homeDir, gitCommonDir, gitDir, gitRedirectFile });
+  // Overlay 4 (Finding 3, widened by Major 2): this engine's OWN
+  // `Options.sandbox` is handed to the SDK in-process and is never written
+  // to a shared file on disk at all, so there is nothing of ITS OWN for
+  // this overlay to protect -- but this subprocess shares its OS user's
+  // filesystem with PR E's openai-api engine and the gateway, BOTH of
+  // which DO write a shared, fixed config-scratch root a sibling worker's
+  // own permissive `allowWrite` could otherwise race. Every KNOWN root is
+  // therefore deny-written unconditionally, regardless of this engine's
+  // own lack of a file-backed config -- see
+  // `embedded-agent-sandbox-hardening.ts`'s own header comment for why
+  // "every known root", not just "this caller's own root".
+  const env = deps.env ?? process.env;
+  const gatewayScratchDir = env.SANDBOX_GATEWAY_SCRATCH_DIR?.trim();
+  const sandboxConfigScratchDirs = [
+    resolveSrtConfigScratchDir(),
+    ...(gatewayScratchDir ? [gatewayScratchDir] : []),
+  ];
+  const hardened = applyHardeningOverlays(config, { ...context, sandboxConfigScratchDirs });
 
   return {
     enabled: true,

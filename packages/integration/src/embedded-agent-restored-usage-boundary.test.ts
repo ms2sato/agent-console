@@ -39,7 +39,12 @@ const base = {
   context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' },
   maxToolIterations: 25,
 };
-const openai = { ...base, engine: 'openai-api', provider: { baseUrl: 'http://p/v1', model: 'm' } };
+const openai = {
+  ...base,
+  engine: 'openai-api',
+  provider: { baseUrl: 'http://p/v1', model: 'm' },
+  sandboxConfig: null,
+};
 
 describe('init.restoredUsage survives the command schema, on the openai-api arm only (#1419, Q10)', () => {
   it('keeps a real provider reading through the parse', () => {

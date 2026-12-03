@@ -1,9 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { bashTool, runBash, formatBashResult } from '../bash.js';
 import { buildBashEnv } from '../env-cleaner.js';
+import * as sandboxSrtWrap from '../../sandbox-srt-wrap.js';
+import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 describe('bashTool', () => {
   let locationPath: string;
@@ -342,5 +344,143 @@ describe('bashTool', () => {
     const badDescription = await bashTool.execute({ command: 'echo hi', description: 42 }, { locationPath });
     expect(badDescription.ok).toBe(false);
     expect(badDescription.result).toBe('description must be a string');
+  });
+
+  describe('OS-level sandbox wrap (Layer 2 PR E, #2365)', () => {
+    function emptySandboxConfig(): EmbeddedAgentSandboxConfig {
+      return {
+        enabled: true,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+    }
+
+    const sandboxContext = { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null };
+
+    /**
+     * A stub "srt" CLI: a real, executable bun script (spawned via the real
+     * `process.execPath`), standing in for the real `srt` binary this test
+     * never needs to install. Reports its own argv (everything after the
+     * script path) and whether the `--settings` file existed AT THE TIME
+     * this stub ran, then exits with `exitCode`. Mirrors "mock at the lowest
+     * level" (testing.md): this is a real OS-level spawn, not a mocked
+     * `child_process`.
+     */
+    async function writeStubSrtCli(dir: string, exitCode = 0): Promise<string> {
+      const stubPath = path.join(dir, 'stub-srt-cli.js');
+      await fsPromises.writeFile(
+        stubPath,
+        [
+          "const fs = require('node:fs');",
+          "const idx = process.argv.indexOf('--settings');",
+          'const configPath = process.argv[idx + 1];',
+          'const configExists = fs.existsSync(configPath);',
+          'console.log(JSON.stringify({ argv: process.argv.slice(2), configExists }));',
+          `process.exit(${exitCode});`,
+        ].join('\n'),
+      );
+      return stubPath;
+    }
+
+    it("ctx.sandboxWrap undefined: byte-identical behavior to before this PR (regression)", async () => {
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
+      expect(result.ok).toBe(true);
+      expect(result.result).toContain('hello');
+    });
+
+    it("ctx.sandboxWrap = {status:'unavailable'}: refuses the call with no process spawned, and the message never says \"permission\"", async () => {
+      // A nonexistent cwd: if `runBash` had actually been reached, it would
+      // return {ok:false} with a DIFFERENT message ("Failed to spawn
+      // command: ..."). The exact fixed refusal text below -- not that
+      // text -- is the evidence the spawn path was never reached.
+      const result = await bashTool.execute(
+        { command: 'echo hello' },
+        { locationPath: path.join(locationPath, 'this-directory-does-not-exist'), sandboxWrap: { status: 'unavailable' } },
+      );
+      expect(result.ok).toBe(false);
+      expect(result.result).not.toContain('Failed to spawn command');
+      expect(result.result.toLowerCase()).not.toContain('permission');
+      expect(result.result.toLowerCase()).toContain('sandbox');
+    });
+
+    it("ctx.sandboxWrap = {status:'enabled'}: spawns through the srt argv shape (--settings <file> -c <command>), the config file exists when the stub reads it, and is removed after a successful run", async () => {
+      const stubCliPath = await writeStubSrtCli(locationPath, 0);
+      const wrap = {
+        status: 'enabled' as const,
+        asrtBunPath: process.execPath,
+        asrtCliPath: stubCliPath,
+        config: emptySandboxConfig(),
+        context: sandboxContext,
+      };
+
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+      expect(result.ok).toBe(true);
+      const parsed = JSON.parse(result.result.trim());
+      expect(parsed.argv.slice(0, 1)).toEqual(['--settings']);
+      expect(parsed.argv[2]).toBe('-c');
+      expect(parsed.argv[3]).toBe('echo hello');
+      expect(parsed.configExists).toBe(true);
+
+      const configPath = parsed.argv[1] as string;
+      await expect(fsPromises.access(configPath)).rejects.toThrow();
+    });
+
+    it("ctx.sandboxWrap = {status:'enabled'}: the config file is removed even when the wrapped command itself exits non-zero (cleanup runs regardless of outcome)", async () => {
+      const stubCliPath = await writeStubSrtCli(locationPath, 7);
+      const wrap = {
+        status: 'enabled' as const,
+        asrtBunPath: process.execPath,
+        asrtCliPath: stubCliPath,
+        config: emptySandboxConfig(),
+        context: sandboxContext,
+      };
+
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+      expect(result.result).toContain('[Exit code: 7]');
+      const parsed = JSON.parse(result.result.split('\n')[0]);
+      const configPath = parsed.argv[1] as string;
+      await expect(fsPromises.access(configPath)).rejects.toThrow();
+    });
+
+    // Major 1 (TOCTOU hardening on the scratch directory `prepareSrtInvocation`
+    // writes into): a `SandboxScratchDirIntegrityError` must be caught HERE
+    // and turned into the same per-call-only refusal as `{status:
+    // 'unavailable'}`, never propagate up to `main.ts`'s activation code.
+    //
+    // CodeRabbit (3rd review round): this test used to rename/chmod the
+    // REAL, FIXED, uid-based scratch directory `resolveSrtConfigScratchDir()`
+    // resolves -- the SAME path a real, concurrently-running embedded-agent
+    // worker on this host/uid would be using for its own in-flight `Bash`
+    // calls. Whether the real integrity check actually DETECTS a bad
+    // scratch directory is `sandbox-srt-wrap.test.ts`'s job (exercised
+    // there against an isolated test-owned path, never the shared
+    // production one); this test's only job is `execute()`'s OWN catch
+    // wiring, so it spies on `prepareSrtInvocation` itself (single-install,
+    // restored in `finally`, same discipline testing.md's spyOn section
+    // requires) to reject with the same error class -- no real filesystem
+    // condition, no shared path, no process ever spawned.
+    it("ctx.sandboxWrap = {status:'enabled'}: a scratch-directory integrity failure refuses this one call (no process spawned) rather than throwing out of execute()", async () => {
+      const prepareSpy = spyOn(sandboxSrtWrap, 'prepareSrtInvocation').mockRejectedValue(
+        new sandboxSrtWrap.SandboxScratchDirIntegrityError('simulated scratch-directory integrity failure'),
+      );
+      try {
+        const stubCliPath = await writeStubSrtCli(locationPath, 0);
+        const wrap = {
+          status: 'enabled' as const,
+          asrtBunPath: process.execPath,
+          asrtCliPath: stubCliPath,
+          config: emptySandboxConfig(),
+          context: sandboxContext,
+        };
+
+        const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+        expect(result.ok).toBe(false);
+        expect(result.result.toLowerCase()).toContain('sandbox');
+        expect(result.result.toLowerCase()).toContain('integrity');
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    });
   });
 });

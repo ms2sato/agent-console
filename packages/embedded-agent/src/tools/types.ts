@@ -11,6 +11,7 @@
 
 import type { EmbeddedAgentToolName } from '@agent-console/shared';
 import type { ToolDefinition } from '../providers/types.js';
+import type { BashSandboxWrapContext } from '../sandbox-srt-wrap.js';
 
 export interface BuiltinToolContext {
   /**
@@ -42,6 +43,16 @@ export interface BuiltinToolContext {
    * memory.
    */
   memoryRoot?: string;
+  /**
+   * Layer 2 PR E (#2365): the openai-api engine's OS-level sandbox wrap
+   * state for the `Bash` tool, built once per activation
+   * (`sandbox-srt-wrap.ts`'s `buildSrtSandboxWrapContext`) from the `init`
+   * command's resolved `sandboxConfig`. Absent/`undefined` means the
+   * sandbox is disabled for this worker (byte-identical to before this PR).
+   * `bash.ts`'s `execute` is the only reader -- no other builtin tool is
+   * sandboxed by this mechanism.
+   */
+  sandboxWrap?: BashSandboxWrapContext;
 }
 
 export interface BuiltinToolResult {

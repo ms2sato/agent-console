@@ -35,6 +35,23 @@ const logger = createLogger('sandbox-config-file');
 const SANDBOX_CONFIG_FILE_MODE = 0o644;
 
 /**
+ * The FIXED, shared parent directory every per-command sandbox config file
+ * is written under -- `<AGENT_CONSOLE_HOME>/sandbox-configs/`. Exported
+ * (Finding 3 / Overlay 4) so `caller-command-execution.ts`
+ * can pass this same fixed path into `buildAsrtSandboxConfig` as
+ * `sandboxConfigScratchDir`, BEFORE the file itself is written -- every
+ * sandboxed command of this OS user then deny-writes this exact path,
+ * closing the race where a sibling worker's own `allowWrite` happening to
+ * cover this directory (or a broader ancestor of it) could overwrite
+ * another call's in-flight config file. See
+ * `embedded-agent-sandbox-hardening.ts`'s header comment for the full
+ * mechanism.
+ */
+export function resolveSandboxConfigScratchDir(): string {
+  return path.join(getConfigDir(), 'sandbox-configs');
+}
+
+/**
  * Writes `config` to a fresh, uniquely-named JSON file under
  * `<AGENT_CONSOLE_HOME>/sandbox-configs/`, creating the directory (via the
  * trusted-dir walker, rooted at `getConfigDir()`) if it does not already
@@ -42,7 +59,7 @@ const SANDBOX_CONFIG_FILE_MODE = 0o644;
  */
 export async function writeSandboxConfigFile(config: SandboxRuntimeConfig): Promise<string> {
   const configDir = getConfigDir();
-  const dir = path.join(configDir, 'sandbox-configs');
+  const dir = resolveSandboxConfigScratchDir();
   await ensureTrustedDirChain(configDir, dir, resolveAncestorContract());
   const filePath = path.join(dir, `${randomUUID()}.json`);
   await fs.writeFile(filePath, JSON.stringify(config), { mode: SANDBOX_CONFIG_FILE_MODE });

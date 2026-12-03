@@ -72,7 +72,8 @@ import {
 } from '../lib/pty-notification.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveUploadDir } from '../lib/message-upload-dir.js';
-import { serverConfig } from '../lib/server-config.js';
+import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
+import { resolveSandboxConfigScratchDir } from '../lib/sandbox-config-file.js';
 import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
@@ -467,6 +468,16 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * `{status: 'unresolved', reason}` -- never allowed to fail activation.
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /**
+   * Layer 2 PR E (#2365): test seam for the ASRT CLI path resolver, used
+   * ONLY to compose the `openai-api` arm's `ASRT_CLI_PATH`/`ASRT_BUN_PATH`
+   * spawn-env pair (see `activate`'s `asrtEnv` composition). Defaults to
+   * the real `resolveAsrtCliPath` (`lib/server-config.ts`). Its own thrown
+   * error is caught at the call site and logged -- never allowed to fail
+   * activation; the `claude-sdk` arm never calls this at all (it has no
+   * use for either env var, per the Orchestrator's directive).
+   */
+  resolveAsrtCliPathFn?: typeof resolveAsrtCliPath;
   /**
    * Interrupted-turn parent notification (notifying a delegating parent session that a child worker's turn was interrupted):
    * delivers a structured PTY-notification-shaped params object to ANY
@@ -890,6 +901,7 @@ export class EmbeddedAgentWorkerService {
   private readonly ensureMemoryDirFn: EnsureMemoryDirFn;
   private readonly loadProviderKeyFn: typeof loadProviderKey;
   private readonly resolveSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig;
+  private readonly resolveAsrtCliPathFn: typeof resolveAsrtCliPath;
   private readonly entryPath: string;
   private readonly bunPath: string;
   private readonly shutdownGraceMs: number;
@@ -898,6 +910,7 @@ export class EmbeddedAgentWorkerService {
   constructor(private readonly deps: EmbeddedAgentWorkerServiceDeps) {
     this.spawnAsUserFn = deps.spawnAsUserFn ?? spawnAsUser;
     this.resolveSandboxConfigFn = deps.resolveSandboxConfigFn ?? resolveEmbeddedAgentSandboxConfig;
+    this.resolveAsrtCliPathFn = deps.resolveAsrtCliPathFn ?? resolveAsrtCliPath;
     this.ensureMemoryDirFn = deps.ensureMemoryDirFn ?? prepareMemoryDir;
     this.loadProviderKeyFn = deps.loadProviderKeyFn ?? loadProviderKey;
     this.entryPath = resolveConstructorEntryPath(deps.entryPath, serverConfig.EMBEDDED_AGENT_ENTRY_PATH);
@@ -1393,6 +1406,45 @@ export class EmbeddedAgentWorkerService {
         sandboxConfig = { status: 'unresolved', reason };
       }
 
+      // Layer 2 PR E (#2365): when the sandbox is resolved and enabled for
+      // an `openai-api` worker, resolve the `srt` CLI's two binary paths
+      // and pass them explicitly in the subprocess's spawn env -- the
+      // embedded-agent subprocess does not reliably see
+      // `ASRT_CLI_PATH`/`ASRT_BUN_PATH` otherwise (they are server-process
+      // config, not identity). `claude-sdk` never needs either var (its
+      // own sandbox is the SDK's native `Options.sandbox`, resolved
+      // entirely inside the subprocess), so this never runs for that
+      // engine. The resolver's own failure must never fail activation:
+      // log a warning and leave the env pair absent, so every `Bash` call
+      // on this worker fails closed per call (never blocking activation
+      // itself) until the deployment's ASRT configuration is fixed.
+      let asrtEnv: Record<string, string> = {};
+      if (sandboxConfig.status === 'resolved' && sandboxConfig.config.enabled && definition.engine === 'openai-api') {
+        try {
+          const resolution = this.resolveAsrtCliPathFn();
+          asrtEnv = { ASRT_CLI_PATH: resolution.path, ASRT_BUN_PATH: serverConfig.ASRT_BUN_PATH };
+        } catch (error) {
+          logger.warn(
+            { sessionId, workerId, err: error },
+            'Failed to resolve the ASRT CLI path for the openai-api sandbox wrap; the Bash tool will fail closed',
+          );
+        }
+      }
+
+      // Major 2 (second CodeRabbit review round): the GATEWAY's
+      // own known sandbox-config scratch root, passed through to BOTH
+      // engines UNCONDITIONALLY -- unlike `asrtEnv` above, this is cheap
+      // and static (a single resolved string, no per-activation I/O
+      // beyond the already-resolved `getConfigDir()`), so there is no cost
+      // to sending it regardless of `sandboxConfig` status or engine.
+      // Each engine's own Overlay-4 composition (`sandbox-options-builder.ts`,
+      // `sandbox-srt-wrap.ts`'s `prepareSrtInvocation`) reads this from its
+      // own `process.env` and simply omits it from `denyWrite` when
+      // absent -- never a reason to fail activation.
+      const gatewayScratchEnv = {
+        SANDBOX_GATEWAY_SCRATCH_DIR: resolveSandboxConfigScratchDir(),
+      };
+
       const agentConsoleEnv = buildAgentConsoleEnv({
         baseUrl: new URL(this.deps.getMcpBaseUrl()).origin,
         sessionId,
@@ -1419,7 +1471,16 @@ export class EmbeddedAgentWorkerService {
         baseEnv: getCleanChildProcessEnv(),
         // Loop-only runtime config (the outbound TLS CA file path) rides the
         // same env channel; never the `init` line (a schema boundary).
-        env: { ...agentConsoleEnv, ...(this.deps.buildRuntimeEnv ?? buildAgentConsoleRuntimeEnv)() },
+        // `asrtEnv` (Layer 2 PR E, #2365) is `{}` unless this is an
+        // `openai-api` worker with the sandbox resolved+enabled.
+        // `gatewayScratchEnv` (Major 2) is sent unconditionally, both
+        // engines, regardless of sandbox status.
+        env: {
+          ...agentConsoleEnv,
+          ...(this.deps.buildRuntimeEnv ?? buildAgentConsoleRuntimeEnv)(),
+          ...gatewayScratchEnv,
+          ...asrtEnv,
+        },
       });
       spawned = subprocess;
       spawnedStdin = stdin;
@@ -1534,6 +1595,11 @@ export class EmbeddedAgentWorkerService {
               // there. Absent when there was no restore, or the restored
               // window carried no `activatedRules`.
               ...(activatedRuleNames !== undefined ? { activatedRuleNames } : {}),
+              // Layer 2 PR E (#2365): REQUIRED, never omitted -- same
+              // `wireSandboxConfig` reduction the `claude-sdk` arm uses
+              // below, now extended to this arm so its own `Bash` tool can
+              // be wrapped through `srt`.
+              sandboxConfig: wireSandboxConfig,
             }
           : {
               ...initCommandShared,

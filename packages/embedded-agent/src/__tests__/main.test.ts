@@ -25,6 +25,8 @@ import { COMPACT_TOOL_UNSUPPORTED_RESULT } from '../compact-tool.js';
 import type { SdkEngineDeps } from '../sdk-engine.js';
 import { buildUserMessageContent } from '../attachment-content.js';
 import type { EmbeddedAgentAttachment } from '@agent-console/shared';
+import { buildSrtSandboxWrapContext } from '../sandbox-srt-wrap.js';
+import { SandboxGitResolutionError } from '../sandbox-context-resolver.js';
 import {
   loadInstructions,
   formatMemoryHeader,
@@ -57,6 +59,9 @@ const initCommand = (overrides: Record<string, unknown> = {}) =>
     provider: { baseUrl: 'http://provider/v1', model: 'm' },
     context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
     maxToolIterations: 5,
+    // Layer 2 PR E: REQUIRED on the openai-api arm now too -- see the wire
+    // type's own doc comment. Overridable per-test.
+    sandboxConfig: null,
     ...overrides,
   });
 
@@ -162,6 +167,11 @@ function makeFactories(overrides: Partial<LoopFactories> = {}): LoopFactories {
     // tests, which are not about sandboxing at all, leave `Options.sandbox`
     // unset -- the dedicated describe block below overrides this explicitly.
     buildSandboxOptions: async () => undefined,
+    // Layer 2 PR E (#2365): same default rationale as `buildSandboxOptions`
+    // immediately above -- "no sandbox" so the vast majority of tests leave
+    // `ctx.sandboxWrap` unset. The dedicated describe block below overrides
+    // this explicitly.
+    buildSrtSandboxWrapContext: async () => undefined,
     ...overrides,
   };
 }
@@ -324,6 +334,60 @@ describe('runLoop — lifecycle', () => {
     });
     expect(await runLoop(io, factories)).toBe(1);
     expect(events.some((e) => e.type === 'fatal')).toBe(true);
+  });
+
+  // Findings 1/2: a sandbox-WRAP setup failure on the
+  // openai-api engine's path (a missing srt binary, or a git-resolution
+  // failure) must NEVER abort worker activation -- `initializeLoop`'s
+  // `buildSrtSandboxWrapContext` call sits inside the SAME try block that
+  // aborts the whole worker on an MCP-connect failure (the test
+  // immediately above), so a rejection there would emit `fatal` and exit
+  // 1 exactly like that case, which is the regression this PR fixes.
+  describe('openai-api sandbox-wrap setup failure never aborts worker activation (Findings 1/2)', () => {
+    it('a stubbed {status: "unavailable"} result (the missing-binary shape) still emits ready and exits 0 on shutdown -- no fatal event', async () => {
+      const { io, events } = makeIo([initCommand(), JSON.stringify({ v: 1, type: 'shutdown' })]);
+      const factories = makeFactories({
+        buildSrtSandboxWrapContext: async () => ({ status: 'unavailable' }),
+      });
+      expect(await runLoop(io, factories)).toBe(0);
+      expect(events[0]).toEqual({ v: 1, type: 'ready' });
+      expect(events.some((e) => e.type === 'fatal')).toBe(false);
+    });
+
+    it('the REAL buildSrtSandboxWrapContext, given a git-resolution failure (SandboxGitResolutionError) with resolvable binaries, still does not abort activation', async () => {
+      const dir = await makeTempDir();
+      // Wires the REAL function (not a stub returning 'unavailable'
+      // directly) so this test exercises the actual fix in
+      // `sandbox-srt-wrap.ts`: binaries resolvable, but
+      // `resolveSandboxContext`'s git resolution throws
+      // `SandboxGitResolutionError` -- the function must swallow it into
+      // `{status: 'unavailable'}` rather than let it propagate.
+      const factories = makeFactories({
+        buildSrtSandboxWrapContext: (config, cwd) =>
+          buildSrtSandboxWrapContext(config, cwd, {
+            env: { ASRT_BUN_PATH: '/usr/bin/env', ASRT_CLI_PATH: '/usr/bin/env' },
+            resolveSandboxContextDeps: {
+              homeDirImpl: () => '/home/fixture-user',
+              gitRevParseImpl: async () => {
+                throw new SandboxGitResolutionError('git rev-parse failed (exit 128): simulated missing git binary');
+              },
+            },
+          }),
+      });
+      const initWithSandbox = initCommand({
+        sandboxConfig: {
+          enabled: true,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: [], allow: [], ask: [] },
+        },
+        context: { sessionId: 's', workerId: 'w', cwd: dir },
+      });
+      const { io, events } = makeIo([initWithSandbox, JSON.stringify({ v: 1, type: 'shutdown' })]);
+      expect(await runLoop(io, factories)).toBe(0);
+      expect(events[0]).toEqual({ v: 1, type: 'ready' });
+      expect(events.some((e) => e.type === 'fatal')).toBe(false);
+    });
   });
 
   it('waits out the drain timeout (~2.5s, not the pre-bump 2s) before exiting on shutdown when the in-flight turn never settles', async () => {
@@ -1165,8 +1229,14 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
     expect(result.success).toBe(false);
   });
 
-  it('rejects an openai-api init command carrying sandboxConfig (no representable analogue on that arm)', () => {
-    const command = {
+  // Layer 2 PR E: unlike `disableClaudeAiConnectors` / `allowedProjectMcpServers`
+  // (claude-sdk-only concepts with no openai-api analogue), `sandboxConfig`
+  // is now REQUIRED on BOTH arms -- this engine's own `Bash` tool wraps
+  // through a per-command `srt` CLI process instead of the SDK's native
+  // `Options.sandbox`. Replaces the earlier "rejects ... carrying
+  // sandboxConfig" test, which asserted the pre-PR-E design.
+  it('accepts an openai-api init command carrying sandboxConfig, and REJECTS one that omits it (now required on both arms)', () => {
+    const withSandboxConfig = {
       v: 1,
       type: 'init',
       compaction: { auto: false },
@@ -1177,24 +1247,23 @@ describe('runLoop — engine discriminant containment (SDK Engine Phase 1)', () 
       context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
       maxToolIterations: 5,
     };
-    const result = v.safeParse(EmbeddedAgentCommandSchema, command);
-    expect(result.success).toBe(false);
+    expect(v.safeParse(EmbeddedAgentCommandSchema, withSandboxConfig).success).toBe(true);
+
+    const { sandboxConfig: _omitted, ...withoutSandboxConfig } = withSandboxConfig;
+    expect(v.safeParse(EmbeddedAgentCommandSchema, withoutSandboxConfig).success).toBe(false);
   });
 
   it('rejects an openai-api init command carrying disableClaudeAiConnectors (no representable analogue on that arm)', () => {
-    // Deliberately WITHOUT sandboxConfig (CodeRabbit finding, PR #2364):
-    // this test's job is to isolate disableClaudeAiConnectors's own
-    // rejection on the openai-api arm. A sibling test immediately below
-    // (sandboxConfig) already covers THAT field's own rejection on this
-    // arm -- adding it here too would let this assertion keep passing
-    // even if the schema incorrectly started accepting
-    // disableClaudeAiConnectors on openai-api, since sandboxConfig's own
-    // rejection would mask it.
+    // sandboxConfig IS included here (Layer 2 PR E: it is now required on
+    // BOTH arms, unlike disableClaudeAiConnectors) -- this test's job is to
+    // isolate disableClaudeAiConnectors's own rejection on the openai-api
+    // arm, so every OTHER field must be valid for that arm.
     const command = {
       v: 1,
       type: 'init',
       compaction: { auto: false },
       engine: 'openai-api',
+      sandboxConfig: null,
       disableClaudeAiConnectors: false,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' },

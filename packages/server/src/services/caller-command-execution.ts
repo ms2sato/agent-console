@@ -40,11 +40,15 @@ import {
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
 import { serverConfig, resolveAsrtCliPath } from '../lib/server-config.js';
-import { writeSandboxConfigFile, deleteSandboxConfigFileSafely } from '../lib/sandbox-config-file.js';
+import {
+  writeSandboxConfigFile,
+  deleteSandboxConfigFileSafely,
+  resolveSandboxConfigScratchDir,
+} from '../lib/sandbox-config-file.js';
 import { git, GitError } from '../lib/git.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
-import { buildAsrtSandboxConfig } from './embedded-agent-sandbox-runtime.js';
+import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from './embedded-agent-sandbox-runtime.js';
 import {
   runAsUser,
   spawnAsUser,
@@ -165,41 +169,49 @@ export function hookCallerContextFromOriginSession(
 }
 
 /**
- * Resolves the home directory of the OS user the wrapped command actually
- * runs as, for Overlay 3's anchor (`buildAsrtSandboxConfig`'s `homeDir`
- * parameter -- see `embedded-agent-sandbox-runtime.ts`'s header comment for
- * why that module never calls `os.homedir()` itself).
+ * Resolves the home directory AND uid of the OS user the wrapped command
+ * actually runs as. `homeDir` is Overlay 3's anchor
+ * (`buildAsrtSandboxConfig`'s `homeDir` parameter -- see
+ * `embedded-agent-sandbox-runtime.ts`'s header comment for why that module
+ * never calls `os.homedir()` itself). `uid` (Major 2) is Overlay 4's second
+ * known-root anchor: `resolveSrtConfigScratchDirForUid(uid)` names PR E's
+ * own scratch root for whichever OS user actually runs the wrapped command,
+ * so this gateway's sandboxed commands deny-write it too, not only this
+ * gateway's own root. Both come from the SAME identity resolution -- `uid`
+ * is never looked up with a second `lookupOsUserFn` call.
  *
  * On the NON-elevated branch (no elevation engages for `username` --
- * `shouldElevateForUser` false) this is the gateway process's OWN home,
- * `os.homedir()`, unchanged from this composition's original behavior: with
- * no elevation there is no "other" identity to resolve.
+ * `shouldElevateForUser` false) this is the gateway process's OWN identity:
+ * `os.homedir()` for `homeDir` (unchanged from this composition's original
+ * behavior), and `process.getuid?.() ?? process.pid` for `uid` -- the SAME
+ * fallback formula `resolveSrtConfigScratchDir()` itself uses, so the two
+ * modules agree on which root a non-elevated run's commands sit under.
  *
- * On the ELEVATED branch, resolves the TARGET user's home via
+ * On the ELEVATED branch, resolves the TARGET user's identity via
  * `lookupOsUserFn` and THROWS (fail-closed, never falling back to the
- * gateway's own home) when that user cannot be resolved -- this mirrors
+ * gateway's own identity) when that user cannot be resolved -- this mirrors
  * `embedded-agent-sandbox-config.ts`'s `resolveHomeDir` helper, the
  * established precedent for this exact "resolve or fail closed" shape in
  * this codebase.
  */
-async function resolveSandboxHomeDir(
+async function resolveSandboxIdentity(
   username: string | null | undefined,
   lookupOsUserFn: LookupOsUserFn,
-): Promise<string> {
+): Promise<{ homeDir: string; uid: number }> {
   if (!shouldElevateForUser(username)) {
-    return homedir();
+    return { homeDir: homedir(), uid: process.getuid?.() ?? process.pid };
   }
   const info = await lookupOsUserFn(username!);
   if (info === null) {
     throw new Error(`Could not resolve home directory for OS user '${username}' (ASRT sandbox Overlay 3 anchor)`);
   }
-  return info.homeDir;
+  return { homeDir: info.homeDir, uid: info.uid };
 }
 
 /**
  * Resolves `cwd`'s git COMMON directory, its own git directory, and the
  * linked-worktree `gitdir:` redirect file, run AS THE TARGET USER (the same
- * elevation condition {@link resolveSandboxHomeDir} uses), for Overlay 2's
+ * elevation condition {@link resolveSandboxIdentity} uses), for Overlay 2's
  * anchors (`buildAsrtSandboxConfig`'s `gitCommonDir` / `gitDir` /
  * `gitRedirectFile` parameters). Uses `git rev-parse --git-common-dir` /
  * `--git-dir` / `--show-toplevel` (the same elevated `git()` helper in
@@ -269,7 +281,7 @@ async function resolveSandboxGitDirs(
 export interface SpawnCallerCommandDeps {
   /** DI seam for `resolveAsrtCliPath` (see its own doc comment in `lib/server-config.ts`). */
   resolveAsrtCliPathImpl?: typeof resolveAsrtCliPath;
-  /** DI seam for `lookupOsUser` (Overlay 3's home-directory resolution on the elevated branch, {@link resolveSandboxHomeDir}). */
+  /** DI seam for `lookupOsUser` (Overlay 3's home-directory resolution on the elevated branch, {@link resolveSandboxIdentity}). */
   lookupOsUserImpl?: LookupOsUserFn;
   /** DI seam for `git` (Overlay 2's git-common-dir/git-dir/show-toplevel resolution, {@link resolveSandboxGitDirs}). */
   gitImpl?: typeof git;
@@ -292,7 +304,7 @@ export interface SpawnCallerCommandDeps {
  * ASRT `srt` CLI process (see `docs/design/embedded-agent-os-sandbox.md`'s
  * "The gateway wrap" section): Overlay 3's `homeDir` anchor and Overlay 2's
  * `gitCommonDir`/`gitDir` anchors are resolved for the ACTUAL target OS
- * user (`resolveSandboxHomeDir` / `resolveSandboxGitDirs`, both gated on
+ * user (`resolveSandboxIdentity` / `resolveSandboxGitDirs`, both gated on
  * `opts.username` the same way `spawnAsUserImpl` itself elevates), the
  * per-command config file is written immediately before the spawn, and
  * deleted once the returned subprocess's `exited` promise settles.
@@ -340,15 +352,28 @@ export async function spawnCallerCommand(
 
   if (context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled) {
     const cwd = opts.cwd ?? process.cwd();
-    const [homeDir, gitDirs] = await Promise.all([
-      resolveSandboxHomeDir(opts.username, lookupOsUserImpl),
+    const [identity, gitDirs] = await Promise.all([
+      resolveSandboxIdentity(opts.username, lookupOsUserImpl),
       resolveSandboxGitDirs(cwd, opts.username, gitImpl),
     ]);
     const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
-      homeDir,
+      homeDir: identity.homeDir,
       gitCommonDir: gitDirs.gitCommonDir,
       gitDir: gitDirs.gitDir,
       gitRedirectFile: gitDirs.gitRedirectFile,
+      // Overlay 4 (Finding 3, widened by Major 2): BOTH known roots --
+      // this gateway's OWN fixed directory (`writeSandboxConfigFile`
+      // below writes this very call's own config file under it) AND PR
+      // E's own root for the TARGET OS user (`identity.uid`, resolved
+      // above from the SAME `lookupOsUserFn` call as `homeDir` -- never a
+      // second lookup). Resolved and passed in BEFORE the write, so every
+      // sandboxed command of this OS user -- including this one --
+      // deny-writes BOTH paths regardless of its own `allowWrite` --
+      // closing the race where a sibling worker (on EITHER engine)'s
+      // permissive policy could overwrite another call's in-flight
+      // config file before it is read. See
+      // `embedded-agent-sandbox-hardening.ts`'s header comment.
+      sandboxConfigScratchDirs: [resolveSandboxConfigScratchDir(), resolveSrtConfigScratchDirForUid(identity.uid)],
     });
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
     // Resolved BEFORE the config file is written: a throw here leaves no

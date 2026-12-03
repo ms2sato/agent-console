@@ -75,6 +75,8 @@ const ALLOWLIST: Record<string, string> = {
     'shell in the container -- commits inside the disposable container filesystem, which has no host global git config to inherit from',
   'packages/embedded-agent/src/__tests__/sandbox-options-builder.test.ts':
     "cannot import scratch-git.ts -- cross-package import from packages/embedded-agent/src into packages/server/src fails TS6059 (outside this package's tsconfig rootDir); sets GIT_CONFIG_GLOBAL/GIT_CONFIG_NOSYSTEM inline for its own throwaway fixtures instead, with a comment naming scratch-git.ts as the canonical (same-package-reachable) version of the same pattern",
+  'packages/embedded-agent/src/__tests__/sandbox-context-resolver.test.ts':
+    'same package, same restriction as its sibling sandbox-options-builder.test.ts immediately above (Layer 2 PR E, Decision 1 extraction) -- mirrors that file\'s isolatedGitEnv() fixture helper and the same TS6059 cross-package restriction, so the same inline GIT_CONFIG_GLOBAL/GIT_CONFIG_NOSYSTEM approach applies here too',
 };
 
 function discoverCandidateFiles(): string[] {
