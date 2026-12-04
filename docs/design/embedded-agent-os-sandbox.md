@@ -555,12 +555,12 @@ Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an 
 | 9 | Claude Code's own `Bash` in a terminal-agent PTY | Claude Code's own | Claude Code's own | out of scope |
 | 10 | Agent Definition `commandTemplate` at activation | n/a | n/a | out of scope (operator-authored) |
 
-Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has ruled this transitional state acceptable. **This PR closes row 4 only**, by reading `context.bashRules` for an embedded `run_process` caller from the same cached `EmbeddedAgentSandboxResolution` that already supplies `context.sandboxConfig` (`mcp-server.ts`'s `run_process` handler), instead of leaving it `null`.
+Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has ruled this transitional state acceptable. **This PR closes row 4 only**, by reading `context.bashRules` for an embedded `run_process` caller from the same cached `EmbeddedAgentSandboxResolution` that already supplies `context.sandboxConfig` (`mcp-server.ts`'s `run_process` handler), instead of leaving it `null`. **Row 4's own fallback stays open, not closed by this PR:** a worker whose cache is `null` (no incarnation has resolved it yet) or `'unresolved'` degrades `bashRules` to empty -- the command runs with no permission check and, separately, with no sandbox -- the same fail-open posture the terminal-agent branch's own catch already has.
 
 ### Deployment sequencing
 
 1. This PR merges through the normal flow. No owner gate: no DDL and no deploy-script change.
-2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR), but rows 1, 2, 6 and 7 stay unchecked until F3a, F3b, #2334 and #2356 land. The owner has accepted this transitional state.
+2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR) when the calling worker's sandbox resolution has already resolved; a worker whose resolution has not yet resolved (or stays `'unresolved'`) runs unchecked too, same as rows 1, 2, 6 and 7, which stay unchecked until F3a, F3b, #2334 and #2356 land. The owner has accepted this transitional state.
 
 ### Docs updated in this PR (Issue #2368)
 

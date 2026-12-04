@@ -589,7 +589,7 @@ async function main(): Promise<void> {
         { command: 'echo irrelevant' },
         embeddedAuth,
       );
-      expect(embeddedResult.isError === undefined, 'run_process (embedded caller) is NOT refused by #2324', embeddedResult.data);
+      expect(embeddedResult.isError === false, 'run_process (embedded caller) is NOT refused by #2324', embeddedResult.data);
       expect(
         !isBlockedResult(embeddedResult.data),
         'run_process (embedded caller) is NOT blocked by the Bash permission gate (no planted rule, never-resolved sandbox degrades to empty bashRules)',
