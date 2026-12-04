@@ -14,6 +14,7 @@
 
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { checkBashPermission } from '@agent-console/shared';
 import type { BuiltinTool, BuiltinToolContext, BuiltinToolResult } from './types.js';
 import { truncateToBytes } from '../truncate.js';
 import { buildBashEnv } from './env-cleaner.js';
@@ -235,6 +236,31 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
     return { ok: false, result: parsed.message };
   }
   const { command, timeoutMs } = parsed.value;
+
+  // Layer 2 PR F3a (#2371): the agent's OWN Claude Code Bash permission
+  // rules (deny/ask/allow), applied UNCONDITIONALLY -- regardless of
+  // whether the OS-level sandbox below is enabled or disabled for this
+  // worker. Runs FIRST, before the sandbox-wrap branches, mirroring the
+  // ordering of the server-side `run_process` gateway's own check
+  // (`caller-command-execution.ts`'s `spawnCallerCommand`, gated on
+  // `context.bashRules !== null`): the permission check is a SEPARATE
+  // concern from the sandbox wrap and must not be bypassed just because
+  // the sandbox happens to be off (the "Final-state principle" in
+  // `docs/design/embedded-agent-os-sandbox.md`). `ctx.bashRules` is
+  // `undefined` only when the server's own sandbox-config resolution was
+  // `'unresolved'` -- degrade to empty rules (fail-open) in that case,
+  // same posture the gateway's own `bashRules` falls back to on resolver
+  // failure. NOT a security boundary -- see `@agent-console/shared`'s
+  // `bash-permission-matcher.ts` header comment.
+  const bashRules = ctx.bashRules ?? { deny: [], ask: [], allow: [] };
+  const permission = checkBashPermission(command, bashRules);
+  if (permission.decision === 'blocked' && permission.matchedRule) {
+    const { matchedRule } = permission;
+    return {
+      ok: false,
+      result: `Blocked by this agent's Bash permission rule "${matchedRule.pattern}" (${matchedRule.mode}). Matched subcommand: "${matchedRule.subcommand}"`,
+    };
+  }
 
   // Layer 2 PR E (#2365): the openai-api engine's OS-level sandbox. `undefined`
   // means the sandbox is disabled for this worker -- unchanged behavior

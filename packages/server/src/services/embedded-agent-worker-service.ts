@@ -1525,14 +1525,27 @@ export class EmbeddedAgentWorkerService {
           ? await this.deps.resolveDisableClaudeAiConnectors(createdByUserId)
           : false;
 
-      // Layer 2 PR D2 (#2359): the reduction from the already-resolved
-      // `sandboxConfig: EmbeddedAgentSandboxResolution` local (above, feeding
+      // Layer 2 PR D2 (#2359), revised by Layer 2 PR F3a (#2371): the
+      // reduction from the already-resolved `sandboxConfig:
+      // EmbeddedAgentSandboxResolution` local (above, feeding
       // `runtime.sandboxConfig` for the UNRELATED gateway `run_process` use)
-      // to the wire value the claude-sdk subprocess actually consumes. Per
-      // the table in the Issue: `unresolved` -> `null`; `resolved` and
-      // `!enabled` -> `null`; `resolved` and `enabled` -> the config.
+      // to the wire value every engine's subprocess actually consumes.
+      // `unresolved` -> `null`; `resolved` (REGARDLESS of
+      // `config.enabled`) -> the config, always. This is a WIDENING from
+      // D2's original rule (`resolved && !enabled` used to also map to
+      // `null`) -- each engine's own consumer now decides its OWN
+      // mechanism's enablement (the ASRT `srt` wrap for `openai-api`,
+      // `Options.sandbox` for `claude-sdk`) from `config.enabled` itself,
+      // never from this field's nullness (`sandbox-srt-wrap.ts`'s
+      // `buildSrtSandboxWrapContext` and `sandbox-options-builder.ts`'s
+      // `buildSandboxOptions`, both gated on `config === null ||
+      // !config.enabled` now). This is what lets the `openai-api` arm's
+      // `Bash` tool read `.bashRules` off this SAME field independently of
+      // whether the OS-level sandbox itself is enabled (#2371) -- a
+      // `!enabled` config still carries real `bashRules` that must reach
+      // the subprocess.
       const wireSandboxConfig: EmbeddedAgentSandboxConfig | null =
-        sandboxConfig.status === 'resolved' && sandboxConfig.config.enabled ? sandboxConfig.config : null;
+        sandboxConfig.status === 'resolved' ? sandboxConfig.config : null;
 
       // Step 6: write the init command as the FIRST stdin line. Branched on
       // `definition.engine` (SDK Engine Phase 1) so each arm's `provider`

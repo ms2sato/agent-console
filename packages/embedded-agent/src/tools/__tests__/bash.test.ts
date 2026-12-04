@@ -346,43 +346,49 @@ describe('bashTool', () => {
     expect(badDescription.result).toBe('description must be a string');
   });
 
+  /**
+   * Hoisted to `describe('bashTool', ...)` scope (rather than nested inside
+   * only the "OS-level sandbox wrap" describe below) so the sibling "Bash
+   * permission rules" describe (Layer 2 PR F3a, #2371) can reuse the same
+   * fixtures for its own sandboxed-branch cases.
+   */
+  function emptySandboxConfig(): EmbeddedAgentSandboxConfig {
+    return {
+      enabled: true,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+  }
+
+  const sandboxContext = { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null };
+
+  /**
+   * A stub "srt" CLI: a real, executable bun script (spawned via the real
+   * `process.execPath`), standing in for the real `srt` binary this test
+   * never needs to install. Reports its own argv (everything after the
+   * script path) and whether the `--settings` file existed AT THE TIME
+   * this stub ran, then exits with `exitCode`. Mirrors "mock at the lowest
+   * level" (testing.md): this is a real OS-level spawn, not a mocked
+   * `child_process`.
+   */
+  async function writeStubSrtCli(dir: string, exitCode = 0): Promise<string> {
+    const stubPath = path.join(dir, 'stub-srt-cli.js');
+    await fsPromises.writeFile(
+      stubPath,
+      [
+        "const fs = require('node:fs');",
+        "const idx = process.argv.indexOf('--settings');",
+        'const configPath = process.argv[idx + 1];',
+        'const configExists = fs.existsSync(configPath);',
+        'console.log(JSON.stringify({ argv: process.argv.slice(2), configExists }));',
+        `process.exit(${exitCode});`,
+      ].join('\n'),
+    );
+    return stubPath;
+  }
+
   describe('OS-level sandbox wrap (Layer 2 PR E, #2365)', () => {
-    function emptySandboxConfig(): EmbeddedAgentSandboxConfig {
-      return {
-        enabled: true,
-        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
-        network: { allowedDomains: [], deniedDomains: [] },
-        bashRules: { deny: [], allow: [], ask: [] },
-      };
-    }
-
-    const sandboxContext = { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null };
-
-    /**
-     * A stub "srt" CLI: a real, executable bun script (spawned via the real
-     * `process.execPath`), standing in for the real `srt` binary this test
-     * never needs to install. Reports its own argv (everything after the
-     * script path) and whether the `--settings` file existed AT THE TIME
-     * this stub ran, then exits with `exitCode`. Mirrors "mock at the lowest
-     * level" (testing.md): this is a real OS-level spawn, not a mocked
-     * `child_process`.
-     */
-    async function writeStubSrtCli(dir: string, exitCode = 0): Promise<string> {
-      const stubPath = path.join(dir, 'stub-srt-cli.js');
-      await fsPromises.writeFile(
-        stubPath,
-        [
-          "const fs = require('node:fs');",
-          "const idx = process.argv.indexOf('--settings');",
-          'const configPath = process.argv[idx + 1];',
-          'const configExists = fs.existsSync(configPath);',
-          'console.log(JSON.stringify({ argv: process.argv.slice(2), configExists }));',
-          `process.exit(${exitCode});`,
-        ].join('\n'),
-      );
-      return stubPath;
-    }
-
     it("ctx.sandboxWrap undefined: byte-identical behavior to before this PR (regression)", async () => {
       const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
       expect(result.ok).toBe(true);
@@ -481,6 +487,144 @@ describe('bashTool', () => {
       } finally {
         prepareSpy.mockRestore();
       }
+    });
+  });
+
+  describe('Bash permission rules (Layer 2 PR F3a, #2371)', () => {
+    /** A stub "srt" CLI that, if ever spawned, touches a sentinel file -- used to prove it was NEVER invoked when a command is blocked by a permission rule. */
+    async function writeSpawnSentinelSrtCli(dir: string, sentinelFile: string): Promise<string> {
+      const stubPath = path.join(dir, 'spawn-sentinel-srt-cli.js');
+      await fsPromises.writeFile(
+        stubPath,
+        [
+          "const fs = require('node:fs');",
+          `fs.writeFileSync(${JSON.stringify(sentinelFile)}, 'SRT_WAS_SPAWNED');`,
+          'process.exit(0);',
+        ].join('\n'),
+      );
+      return stubPath;
+    }
+
+    async function expectNoProcessSpawned(markerFile: string): Promise<void> {
+      await expect(fsPromises.access(markerFile)).rejects.toThrow();
+    }
+
+    // --- Non-sandboxed branch (ctx.sandboxWrap undefined) ---
+
+    it('a deny rule matching the command blocks it and spawns nothing (non-sandboxed)', async () => {
+      const markerFile = path.join(locationPath, 'deny-marker.txt');
+      const result = await bashTool.execute(
+        { command: `touch ${markerFile}` },
+        { locationPath, bashRules: { deny: ['touch *'], ask: [], allow: [] } },
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.result).toContain('Blocked by this agent\'s Bash permission rule');
+      expect(result.result).toContain('"touch *"');
+      expect(result.result).toContain('(deny)');
+      await expectNoProcessSpawned(markerFile);
+    });
+
+    it('an ask rule matching the command blocks it identically to deny, and spawns nothing (non-sandboxed)', async () => {
+      const markerFile = path.join(locationPath, 'ask-marker.txt');
+      const result = await bashTool.execute(
+        { command: `touch ${markerFile}` },
+        { locationPath, bashRules: { deny: [], ask: ['touch *'], allow: [] } },
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.result).toContain('Blocked by this agent\'s Bash permission rule');
+      expect(result.result).toContain('(ask)');
+      await expectNoProcessSpawned(markerFile);
+    });
+
+    it('a non-matching command runs normally -- positive control (non-sandboxed)', async () => {
+      const markerFile = path.join(locationPath, 'control-marker.txt');
+      const result = await bashTool.execute(
+        { command: `touch ${markerFile}` },
+        { locationPath, bashRules: { deny: ['rm *'], ask: [], allow: [] } },
+      );
+
+      expect(result.ok).toBe(true);
+      // `fsPromises.access` resolving (not rejecting) proves the marker file
+      // exists; its RESOLVED VALUE is not asserted because the memfs mock
+      // resolves `null` where real `fs.promises.access` resolves `undefined`
+      // -- a mock-vs-real quirk unrelated to the permission check under test.
+      await fsPromises.access(markerFile);
+    });
+
+    it('ctx.bashRules absent -- treated as empty rules (fail-open), unchanged from before this PR (non-sandboxed)', async () => {
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
+      expect(result.ok).toBe(true);
+      expect(result.result).toContain('hello');
+    });
+
+    // --- Sandboxed branch (ctx.sandboxWrap.status === 'enabled') ---
+    // The permission check runs BEFORE the sandbox-wrap branches, so a
+    // blocked command must never reach `prepareSrtInvocation` / spawn the
+    // (stub) `srt` CLI at all -- proven via a sentinel the stub would write
+    // if it were ever invoked.
+
+    it('a deny rule matching the command blocks it and spawns nothing, including no srt invocation (sandboxed)', async () => {
+      const sentinelFile = path.join(locationPath, 'srt-spawn-sentinel-deny.txt');
+      const stubCliPath = await writeSpawnSentinelSrtCli(locationPath, sentinelFile);
+      const wrap = {
+        status: 'enabled' as const,
+        asrtBunPath: process.execPath,
+        asrtCliPath: stubCliPath,
+        config: emptySandboxConfig(),
+        context: sandboxContext,
+      };
+
+      const result = await bashTool.execute(
+        { command: 'echo should-never-run' },
+        { locationPath, sandboxWrap: wrap, bashRules: { deny: ['echo *'], ask: [], allow: [] } },
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.result).toContain('Blocked by this agent\'s Bash permission rule');
+      await expectNoProcessSpawned(sentinelFile);
+    });
+
+    it('an ask rule matching the command blocks it identically to deny, and spawns nothing including no srt invocation (sandboxed)', async () => {
+      const sentinelFile = path.join(locationPath, 'srt-spawn-sentinel-ask.txt');
+      const stubCliPath = await writeSpawnSentinelSrtCli(locationPath, sentinelFile);
+      const wrap = {
+        status: 'enabled' as const,
+        asrtBunPath: process.execPath,
+        asrtCliPath: stubCliPath,
+        config: emptySandboxConfig(),
+        context: sandboxContext,
+      };
+
+      const result = await bashTool.execute(
+        { command: 'echo should-never-run' },
+        { locationPath, sandboxWrap: wrap, bashRules: { deny: [], ask: ['echo *'], allow: [] } },
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.result).toContain('Blocked by this agent\'s Bash permission rule');
+      await expectNoProcessSpawned(sentinelFile);
+    });
+
+    it('a non-matching command runs normally through the real srt wrap -- positive control (sandboxed)', async () => {
+      const stubCliPath = await writeStubSrtCli(locationPath, 0);
+      const wrap = {
+        status: 'enabled' as const,
+        asrtBunPath: process.execPath,
+        asrtCliPath: stubCliPath,
+        config: emptySandboxConfig(),
+        context: sandboxContext,
+      };
+
+      const result = await bashTool.execute(
+        { command: 'echo hello' },
+        { locationPath, sandboxWrap: wrap, bashRules: { deny: ['rm *'], ask: [], allow: [] } },
+      );
+
+      expect(result.ok).toBe(true);
+      const parsed = JSON.parse(result.result.trim());
+      expect(parsed.argv[3]).toBe('echo hello');
     });
   });
 });

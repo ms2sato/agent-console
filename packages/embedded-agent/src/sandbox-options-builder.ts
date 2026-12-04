@@ -51,8 +51,13 @@ export type BuildSandboxOptionsDeps = SandboxContextResolverDeps & { env?: NodeJ
 /**
  * Maps a resolved {@link EmbeddedAgentSandboxConfig} to the SDK's
  * `Options.sandbox` shape, or returns `undefined` when `config` is `null`
- * (sandbox disabled or unresolved -- `Options.sandbox` must then be OMITTED
- * entirely by the caller, never set to an explicit `undefined` key).
+ * (unresolved server-side) OR `config.enabled` is `false` (Layer 2 PR F3a,
+ * #2371: the server now sends the full config whenever resolution
+ * succeeded, REGARDLESS of `enabled` -- see
+ * `embedded-agent-worker-service.ts`'s `wireSandboxConfig` comment, and
+ * this function's own sibling `buildSrtSandboxWrapContext`'s identical
+ * two-part check) -- `Options.sandbox` must then be OMITTED entirely by
+ * the caller, never set to an explicit `undefined` key.
  *
  * Always sets `enabled: true`, `failIfUnavailable: true`,
  * `allowUnsandboxedCommands: false` explicitly and unconditionally,
@@ -141,7 +146,7 @@ export async function buildSandboxOptions(
   cwd: string,
   deps: BuildSandboxOptionsDeps = {},
 ): Promise<SandboxSettings | undefined> {
-  if (config === null) return undefined;
+  if (config === null || !config.enabled) return undefined;
 
   const context = await resolveSandboxContext(cwd, deps);
 

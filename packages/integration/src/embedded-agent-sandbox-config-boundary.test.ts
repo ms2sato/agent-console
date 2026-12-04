@@ -169,15 +169,15 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
     return parsed.output;
   }
 
-  it('resolver returns a disabled config -> sandboxConfig: null on the real wire frame', async () => {
+  it('resolver returns a disabled config -> sandboxConfig carries the FULL config object (enabled: false preserved) on the real wire frame (#2371)', async () => {
     const disabledConfig = {
       enabled: false,
       filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
       network: { allowedDomains: [], deniedDomains: [] },
-      bashRules: { deny: [], allow: [], ask: [] },
+      bashRules: { deny: ['rm -rf *'], allow: [], ask: [] },
     };
     const init = await activateAndGetFirstInit(async () => disabledConfig);
-    expect(init.sandboxConfig).toBeNull();
+    expect(init.sandboxConfig).toEqual(disabledConfig);
   });
 
   it('resolver returns an enabled config with non-empty lists -> sandboxConfig equals that exact config on the real wire frame', async () => {
@@ -201,15 +201,15 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
   // Layer 2 PR E (#2365): the same three-row reduction, now extended to a
   // real `openai-api` worker's own wire frame.
   describe('openai-api arm (Layer 2 PR E, #2365)', () => {
-    it('resolver returns a disabled config -> sandboxConfig: null on the real wire frame', async () => {
+    it('resolver returns a disabled config -> sandboxConfig carries the FULL config object (enabled: false preserved) on the real wire frame (#2371)', async () => {
       const disabledConfig = {
         enabled: false,
         filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
         network: { allowedDomains: [], deniedDomains: [] },
-        bashRules: { deny: [], allow: [], ask: [] },
+        bashRules: { deny: ['rm -rf *'], allow: [], ask: [] },
       };
       const init = await activateAndGetFirstInit(async () => disabledConfig, { engine: 'openai-api' });
-      expect(init.sandboxConfig).toBeNull();
+      expect(init.sandboxConfig).toEqual(disabledConfig);
     });
 
     it('resolver returns an enabled config with non-empty lists -> sandboxConfig equals that exact config on the real wire frame', async () => {
