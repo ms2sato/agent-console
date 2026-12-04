@@ -1,24 +1,31 @@
 /**
- * End-to-end tests for Issue #2324's embedded tool policy: `run_process` /
- * `write_process_response` / `kill_process` / `list_processes` /
- * `create_conditional_wakeup` / `update_repository`, over the
- * REAL `createMcpApp` handler chain (real MCP JSON-RPC transport via
- * `callTool` / raw `tools/list` requests), for three caller shapes:
+ * End-to-end tests for Issue #2368's final-state embedded tool policy:
+ * `run_process` / `write_process_response` / `kill_process` /
+ * `list_processes` / `create_conditional_wakeup` / `update_repository`, over
+ * the REAL `createMcpApp` handler chain (real MCP JSON-RPC transport via
+ * `callTool` / raw `tools/list` requests).
+ *
+ * History: Issue #2324 (Layer 1) unconditionally blocked all six tools for
+ * every non-Orchestrator embedded caller, exempting only a repository's
+ * designated Orchestrator. The owner's final-state decision for the Layer 2
+ * sandbox work (2026-12-04; `docs/design/embedded-agent-os-sandbox.md`'s
+ * "Final-state principle" section) removed that block and its exemption:
+ * being the Orchestrator is a job role, not an access boundary, and no tool
+ * is blocked because the sandbox is off. This file now asserts:
  *
  * (a) tokenless (a terminal agent, or any caller under the harness's
- *     `mcpAuthMode: 'off'` presenting no bearer token) -- unaffected,
- *     exactly as before this Issue (regression).
- * (b) a verified embedded caller (a minted bearer token) whose OWN session
- *     is NOT its repository's designated Orchestrator -- refused by
- *     `checkEmbeddedToolPolicy`, with its exact error text.
- * (c) a verified embedded caller whose OWN session IS its repository's
- *     designated Orchestrator -- succeeds exactly as before.
- * (d) a verified TERMINAL-agent (PTY) caller -- a real minted bearer
- *     token, exactly as multi-user mode mints one for a PTY worker with a
- *     `createdByUserId` -- unaffected, exactly as (a). A caller being
- *     verified (non-null) is NOT the same as a caller being embedded: the
- *     policy gates on the caller's own worker TYPE, resolved fresh per
- *     call, never on "a bearer token was presented" alone.
+ *     `mcpAuthMode: 'off'` presenting no bearer token) -- unaffected.
+ * (b) a verified embedded caller (a minted bearer token), designated
+ *     Orchestrator or not -- ordinary authorization only, no longer refused.
+ * (d) a verified TERMINAL-agent (PTY) caller -- unaffected, as (a).
+ *
+ * `run_process`'s embedded-caller branch is additionally covered for
+ * Issue #2368's Code change B: the permission-check gap the #2324 block's
+ * removal would otherwise open. `bashRules` for an embedded caller is now
+ * read from the SAME cached `EmbeddedAgentSandboxResolution` that already
+ * supplies `context.sandboxConfig` (set once at worker activation; spied
+ * directly here via the same public accessor the handler reads, rather than
+ * waiting on a real embedded-agent activation).
  *
  * Modeled on `orchestrator-session-designation.test.ts` (real
  * `SqliteSessionRepository` / `SqliteRepositoryRepository`, needed for the
@@ -64,22 +71,26 @@ import { createWorktreeWithSession } from '../../services/worktree-creation-serv
 import { deleteWorktree } from '../../services/worktree-deletion-service.js';
 import { initializeMcp, callTool, parseToolResult } from './mcp-protocol-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
-import { EMBEDDED_BLOCKED_TOOL_NAMES } from '../mcp-tool-policy.js';
 import { CLAUDE_SDK_AGENT_ID } from '../../services/embedded-agent-manager.js';
 
-const TEST_CONFIG_DIR = '/test/config-2324-embedded-tool-policy';
-const TEST_REPO_PATH = '/test/repo-2324';
-const TEST_REPO_ID = 'repo-2324';
+const TEST_CONFIG_DIR = '/test/config-2368-embedded-tool-policy';
+const TEST_REPO_PATH = '/test/repo-2368';
+const TEST_REPO_ID = 'repo-2368';
+
+const FORMERLY_BLOCKED_TOOL_NAMES = [
+  'run_process',
+  'write_process_response',
+  'kill_process',
+  'list_processes',
+  'create_conditional_wakeup',
+  'update_repository',
+] as const;
 
 // Shortened from the production default (5000ms) so "cat"/"echo" commands
 // settle their inline-vs-still-running branch quickly in test.
 const INLINE_WINDOW_MS = 300;
 
-function refusalText(toolName: string): string {
-  return `embedded callers may not call \`${toolName}\` unless designated as this repository's Orchestrator`;
-}
-
-describe('embedded tool policy (Issue #2324)', () => {
+describe('embedded tool policy final state (Issue #2368)', () => {
   const ptyFactory = createMockPtyFactory();
   let app: Hono;
   let sessionManager: SessionManager;
@@ -163,10 +174,9 @@ describe('embedded tool policy (Issue #2324)', () => {
     artifactRepository = new SqliteArtifactRepository(db);
     bookmarkRepository = new SqliteBookmarkRepository(db);
 
-    // Real DB-backed session repository: the orchestrator caller's
-    // designation needs a real `repository_orchestrator_sessions` FK row
-    // (migration v41), same rationale as
-    // orchestrator-session-designation.test.ts.
+    // Real DB-backed session repository: the designation fixtures below
+    // need a real `repository_orchestrator_sessions` FK row (migration
+    // v41), same rationale as orchestrator-session-designation.test.ts.
     const sessionRepository = new SqliteSessionRepository(db);
     sessionManager = await SessionManager.create({
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
@@ -227,11 +237,11 @@ describe('embedded tool policy (Issue #2324)', () => {
    * A worktree session whose initial worker is an `embedded-agent` worker
    * (`CLAUDE_SDK_AGENT_ID`, a built-in definition, never activated by this
    * file), owned by a fresh user. This is the "embedded caller" shape the
-   * policy actually gates on -- CodeRabbit's finding on the first version
-   * of this PR was that a verified caller was treated as "embedded"
-   * whenever a bearer token was presented, regardless of the caller's own
-   * worker TYPE; see `createTerminalWorktreeCaller` below for the sibling
-   * fixture that proves a verified TERMINAL-agent worker is unaffected.
+   * old policy gated on -- CodeRabbit's finding on the first version of
+   * #2324 was that a verified caller was treated as "embedded" whenever a
+   * bearer token was presented, regardless of the caller's own worker TYPE;
+   * see `createTerminalWorktreeCaller` below for the sibling fixture that
+   * proves a verified TERMINAL-agent worker is unaffected.
    */
   async function createWorktreeCaller(username: string): Promise<{ sessionId: string; workerId: string; userId: string }> {
     const owner = await userRepository.upsertByOsUid(nextOsUid(), username, `/home/${username}`);
@@ -249,7 +259,8 @@ describe('embedded tool policy (Issue #2324)', () => {
    * multi-user deployments this worker kind ALSO gets minted an MCP
    * bearer token (Phase 4 of MCP caller identity, `WorkerManager`'s PTY-
    * activation mint path) -- so a verified caller whose own worker is this
-   * type must be unaffected by the embedded tool policy.
+   * type must be unaffected by anything that gates on the EMBEDDED caller
+   * kind specifically.
    */
   async function createTerminalWorktreeCaller(username: string): Promise<{ sessionId: string; workerId: string; userId: string }> {
     const owner = await userRepository.upsertByOsUid(nextOsUid(), username, `/home/${username}`);
@@ -282,7 +293,7 @@ describe('embedded tool policy (Issue #2324)', () => {
   }
 
   describe('run_process', () => {
-    it('(a) tokenless: succeeds exactly as before (regression)', async () => {
+    it('(a) tokenless: succeeds (regression)', async () => {
       const { sessionId, workerId } = await createWorktreeCaller('tokenless-run');
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello', sessionId, workerId }, nextId++);
       expect(response.error).toBeUndefined();
@@ -290,17 +301,8 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
     });
 
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
+    it('(b) embedded, NOT designated Orchestrator: succeeds -- ordinary authorization only (no block)', async () => {
       const caller = await createWorktreeCaller('non-orch-run');
-      const token = mintToken(caller);
-      const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('run_process'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-run');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
       expect(response.error).toBeUndefined();
@@ -308,159 +310,178 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
     });
 
-    // Issue #2348 (Layer 2 PR B2): the CallerCommandContext.sandboxConfig /
-    // bashRules split's embedded-agent-caller half (pre-pr-completeness.md
-    // Q11's "handler-level test" item). The terminal-agent-caller half of
-    // the same split is pinned in `mcp-server.test.ts` (that file's
-    // `JsonSessionRepository` fixture cannot satisfy the designation FK
-    // this case needs, which is exactly why it lives here instead).
-    it('(e) embedded, designated Orchestrator, with a cached sandbox resolution: sandboxConfig equals it, bashRules stays null', async () => {
-      const caller = await createWorktreeCaller('sandbox-run');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
+    // Issue #2368 Code change B: the embedded-caller branch used to leave
+    // `context.bashRules` `null`, so a `Bash(...)` deny/ask rule in the
+    // embedded caller's own resolved settings never reached
+    // `checkBashPermission`. It now reads the SAME cached
+    // `EmbeddedAgentSandboxResolution` that already supplies
+    // `context.sandboxConfig` (set once at worker activation; spied
+    // directly here via the same public accessor the handler reads).
+    it('(f) embedded caller with a cached resolution carrying a matching DENY rule: run_process is blocked (polarity: fails with change B reverted)', async () => {
+      const caller = await createWorktreeCaller('deny-run');
       const token = mintToken(caller);
-
-      // The cached resolution a real activation would have set; spied
-      // directly (same public accessor the handler reads) rather than
-      // waiting on a real embedded-agent activation. The sentinel deny
-      // pattern inside it must NOT reach `context.bashRules` -- that field
-      // stays null for an embedded caller regardless of what its own
-      // sandboxConfig carries.
       const cachedResolution: EmbeddedAgentSandboxResolution = {
         status: 'resolved',
         config: {
           enabled: false,
           filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
           network: { allowedDomains: [], deniedDomains: [] },
-          bashRules: { deny: ['should-not-leak-into-terminal-bashRules'], allow: [], ask: [] },
+          // A trailing bare `*` (not `:*`) -- `:*` is Claude Code's own
+          // "starts with" shorthand, which requires a SPACE after the
+          // prefix (or nothing at all) and would NOT match a colon
+          // immediately followed by text (`bash-permission-matcher.ts`'s
+          // `compilePattern`'s header comment).
+          bashRules: { deny: ['echo DENY_MARKER*'], allow: [], ask: [] },
         },
       };
       const resolutionSpy = spyOn(sessionManager, 'getEmbeddedAgentSandboxResolution').mockImplementation(
         (workerId: string) => (workerId === caller.workerId ? cachedResolution : null),
       );
-      const runProcessSpy = spyOn(interactiveProcessManager, 'runProcess');
       try {
-        const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+        const response = await callTool(
+          app,
+          mcpSessionId,
+          'run_process',
+          { command: 'echo DENY_MARKER:x' },
+          nextId++,
+          authHeader(token),
+        );
         expect(response.error).toBeUndefined();
+        // BashPermissionDeniedError is caught and returned as a structured
+        // tool result, not an MCP-protocol error -- see `run_process`'s
+        // catch block in mcp-server.ts.
         expect(response.result?.isError).toBeUndefined();
-
-        expect(runProcessSpy).toHaveBeenCalledTimes(1);
-        const params = runProcessSpy.mock.calls[0]![0];
-        expect(params.context.callerKind).toBe('embedded-agent');
-        expect(params.context.sandboxConfig).toEqual(cachedResolution);
-        expect(params.context.bashRules).toBeNull();
+        expect(parseToolResult(response)).toMatchObject({
+          success: false,
+          error: expect.stringContaining('Bash permission rule'),
+        });
       } finally {
-        runProcessSpy.mockRestore();
         resolutionSpy.mockRestore();
       }
     });
+
+    it('(g) embedded caller with a cached resolution carrying a matching ASK rule: run_process is blocked the same way as deny', async () => {
+      const caller = await createWorktreeCaller('ask-run');
+      const token = mintToken(caller);
+      const cachedResolution: EmbeddedAgentSandboxResolution = {
+        status: 'resolved',
+        config: {
+          enabled: false,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: [], allow: [], ask: ['echo ASK_MARKER*'] },
+        },
+      };
+      const resolutionSpy = spyOn(sessionManager, 'getEmbeddedAgentSandboxResolution').mockImplementation(
+        (workerId: string) => (workerId === caller.workerId ? cachedResolution : null),
+      );
+      try {
+        const response = await callTool(
+          app,
+          mcpSessionId,
+          'run_process',
+          { command: 'echo ASK_MARKER:x' },
+          nextId++,
+          authHeader(token),
+        );
+        expect(response.error).toBeUndefined();
+        expect(response.result?.isError).toBeUndefined();
+        expect(parseToolResult(response)).toMatchObject({
+          success: false,
+          error: expect.stringContaining('Bash permission rule'),
+        });
+      } finally {
+        resolutionSpy.mockRestore();
+      }
+    });
+
+    it('(h) embedded caller with NO cached resolution: bashRules degrades to empty (fail-open, accepted gap) -- succeeds', async () => {
+      const caller = await createWorktreeCaller('unresolved-run');
+      const token = mintToken(caller);
+      // No spy installed: `getEmbeddedAgentSandboxResolution` returns `null`
+      // (never activated), exactly as the real worker in this fixture.
+      const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+    });
   });
 
-  describe('write_process_response', () => {
+  describe('write_process_response / kill_process / list_processes', () => {
     it('(a) tokenless: succeeds exactly as before (regression)', async () => {
       const { sessionId, workerId } = await createWorktreeCaller('tokenless-write');
       const started = await callTool(app, mcpSessionId, 'run_process', { command: 'cat', sessionId, workerId }, nextId++);
       const { processId } = parseToolResult(started) as { processId: string };
 
-      const response = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++);
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ written: true, processId });
+      const write = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++);
+      expect(write.error).toBeUndefined();
+      expect(write.result?.isError).toBeUndefined();
+      expect(parseToolResult(write)).toMatchObject({ written: true, processId });
+
+      const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++);
+      expect(kill.error).toBeUndefined();
+      expect(kill.result?.isError).toBeUndefined();
+      expect(parseToolResult(kill)).toMatchObject({ killed: true });
     });
 
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error (before any process lookup)', async () => {
+    it('(b) embedded, NOT designated Orchestrator: succeeds for its own process -- ordinary authorization only (no block)', async () => {
       const caller = await createWorktreeCaller('non-orch-write');
-      const token = mintToken(caller);
-      const response = await callTool(
-        app,
-        mcpSessionId,
-        'write_process_response',
-        { processId: 'does-not-exist', content: 'hi' },
-        nextId++,
-        authHeader(token),
-      );
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('write_process_response'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-write');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
       const started = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(token));
       const { processId } = parseToolResult(started) as { processId: string };
 
-      const response = await callTool(
+      const write = await callTool(app, mcpSessionId, 'write_process_response', { processId, content: 'hi' }, nextId++, authHeader(token));
+      expect(write.error).toBeUndefined();
+      expect(write.result?.isError).toBeUndefined();
+      expect(parseToolResult(write)).toMatchObject({ written: true, processId });
+
+      const list = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
+      expect(list.error).toBeUndefined();
+      expect(list.result?.isError).toBeUndefined();
+      const listData = parseToolResult(list) as { processes?: unknown };
+      expect(listData.processes).toContainEqual(expect.objectContaining({ id: processId }));
+
+      const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
+      expect(kill.error).toBeUndefined();
+      expect(kill.result?.isError).toBeUndefined();
+      expect(parseToolResult(kill)).toMatchObject({ killed: true });
+    });
+
+    // Issue #2368 owner decision 4 (Team trust): "No 'caller's own processes
+    // only' restriction is added." An embedded caller must be able to
+    // write/kill/list a process started by a DIFFERENT session.
+    it('(i) no ownership restriction: an embedded caller operates a process another session started', async () => {
+      const starter = await createWorktreeCaller('process-starter');
+      const starterToken = mintToken(starter);
+      const started = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(starterToken));
+      const { processId } = parseToolResult(started) as { processId: string };
+
+      const otherCaller = await createWorktreeCaller('process-other-caller');
+      const otherToken = mintToken(otherCaller);
+
+      const list = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(otherToken));
+      expect(list.error).toBeUndefined();
+      expect(list.result?.isError).toBeUndefined();
+      expect((parseToolResult(list) as { processes: unknown[] }).processes).toContainEqual(
+        expect.objectContaining({ id: processId }),
+      );
+
+      const write = await callTool(
         app,
         mcpSessionId,
         'write_process_response',
         { processId, content: 'hi' },
         nextId++,
-        authHeader(token),
+        authHeader(otherToken),
       );
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ written: true, processId });
-    });
-  });
+      expect(write.error).toBeUndefined();
+      expect(write.result?.isError).toBeUndefined();
+      expect(parseToolResult(write)).toMatchObject({ written: true, processId });
 
-  describe('kill_process', () => {
-    it('(a) tokenless: succeeds exactly as before (regression)', async () => {
-      const { sessionId, workerId } = await createWorktreeCaller('tokenless-kill');
-      const started = await callTool(app, mcpSessionId, 'run_process', { command: 'cat', sessionId, workerId }, nextId++);
-      const { processId } = parseToolResult(started) as { processId: string };
-
-      const response = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++);
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ killed: true });
-    });
-
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error (before any process lookup)', async () => {
-      const caller = await createWorktreeCaller('non-orch-kill');
-      const token = mintToken(caller);
-      const response = await callTool(app, mcpSessionId, 'kill_process', { processId: 'does-not-exist' }, nextId++, authHeader(token));
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('kill_process'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-kill');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
-      const token = mintToken(caller);
-      const started = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(token));
-      const { processId } = parseToolResult(started) as { processId: string };
-
-      const response = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ killed: true });
-    });
-  });
-
-  describe('list_processes', () => {
-    it('(a) tokenless: succeeds exactly as before (regression)', async () => {
-      const response = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++);
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ processes: [] });
-    });
-
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
-      const caller = await createWorktreeCaller('non-orch-list');
-      const token = mintToken(caller);
-      const response = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('list_processes'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-list');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
-      const token = mintToken(caller);
-      const response = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
-      expect(response.error).toBeUndefined();
-      expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ processes: [] });
+      const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(otherToken));
+      expect(kill.error).toBeUndefined();
+      expect(kill.result?.isError).toBeUndefined();
+      expect(parseToolResult(kill)).toMatchObject({ killed: true });
     });
   });
 
@@ -485,24 +506,8 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
     });
 
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
+    it('(b) embedded, NOT designated Orchestrator: succeeds -- ordinary authorization only (no block)', async () => {
       const caller = await createWorktreeCaller('non-orch-wakeup');
-      const token = mintToken(caller);
-      const response = await callTool(
-        app,
-        mcpSessionId,
-        'create_conditional_wakeup',
-        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
-        nextId++,
-        authHeader(token),
-      );
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('create_conditional_wakeup'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-wakeup');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
       const token = mintToken(caller);
       const response = await callTool(
         app,
@@ -538,96 +543,47 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(parseToolResult(response)).toMatchObject({ repository: { id: TEST_REPO_ID, description: 'tokenless-update' } });
     });
 
-    it('(b) embedded, not designated Orchestrator: refused with the exact policy error', async () => {
+    it('(b) embedded, NOT designated Orchestrator: succeeds -- ordinary authorization only (no block)', async () => {
       const caller = await createWorktreeCaller('non-orch-update-repo');
       const token = mintToken(caller);
       const response = await callTool(
         app,
         mcpSessionId,
         'update_repository',
-        { repositoryId: TEST_REPO_ID, description: 'blocked' },
-        nextId++,
-        authHeader(token),
-      );
-      expect(response.result?.isError).toBe(true);
-      expect((parseToolResult(response) as { error: string }).error).toBe(refusalText('update_repository'));
-    });
-
-    it('(c) embedded, designated Orchestrator: succeeds exactly as before', async () => {
-      const caller = await createWorktreeCaller('orch-update-repo');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
-      const token = mintToken(caller);
-      const response = await callTool(
-        app,
-        mcpSessionId,
-        'update_repository',
-        { repositoryId: TEST_REPO_ID, description: 'allowed' },
+        { repositoryId: TEST_REPO_ID, description: 'now allowed' },
         nextId++,
         authHeader(token),
       );
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
-      expect(parseToolResult(response)).toMatchObject({ repository: { id: TEST_REPO_ID, description: 'allowed' } });
+      expect(parseToolResult(response)).toMatchObject({ repository: { id: TEST_REPO_ID, description: 'now allowed' } });
     });
   });
 
-  describe('tools/list filtering (A4)', () => {
-    it('(a) tokenless: all six blocked names are present (unaffected)', async () => {
+  describe('tools/list', () => {
+    it('(a) tokenless: all six formerly-blocked names are present', async () => {
       const names = await listToolNames();
-      for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+      for (const toolName of FORMERLY_BLOCKED_TOOL_NAMES) {
         expect(names).toContain(toolName);
       }
     });
 
-    it('(b) embedded, not designated Orchestrator: all six blocked names are absent', async () => {
+    it('(b) embedded, NOT designated Orchestrator: all six formerly-blocked names are NOW present (no filter)', async () => {
       const caller = await createWorktreeCaller('non-orch-list-tools');
       const token = mintToken(caller);
       const names = await listToolNames(authHeader(token));
-      for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
-        expect(names).not.toContain(toolName);
-      }
-      // A non-blocked tool is still advertised -- the filter removes exactly
-      // the six names, not the whole list.
-      expect(names).toContain('list_sessions');
-    });
-
-    it('(c) embedded, designated Orchestrator: all six blocked names are present', async () => {
-      const caller = await createWorktreeCaller('orch-list-tools');
-      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
-      const token = mintToken(caller);
-      const names = await listToolNames(authHeader(token));
-      for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+      for (const toolName of FORMERLY_BLOCKED_TOOL_NAMES) {
         expect(names).toContain(toolName);
       }
-    });
-
-    it('drives the real set_orchestrator_session tool (not a direct repositoryManager call) to reach the exempt list', async () => {
-      const caller = await createWorktreeCaller('orch-via-real-tool');
-      const token = mintToken(caller);
-
-      // Before designation: still filtered.
-      expect(await listToolNames(authHeader(token))).not.toContain('run_process');
-
-      const designateResponse = await callTool(app, mcpSessionId, 'set_orchestrator_session', {}, nextId++, authHeader(token));
-      expect(designateResponse.result?.isError).toBeUndefined();
-
-      // After designation via the real tool: no longer filtered.
-      expect(await listToolNames(authHeader(token))).toContain('run_process');
+      expect(names).toContain('list_sessions');
     });
   });
 
-  describe('verified TERMINAL-agent worker (regression: a bearer token alone does not make a caller "embedded")', () => {
-    it('keeps full access to all six tools despite presenting a real minted bearer token, and is never designated an Orchestrator', async () => {
+  describe('verified TERMINAL-agent worker (regression: unaffected, as before)', () => {
+    it('keeps full access to all six tools and sees them all in tools/list, despite presenting a real minted bearer token', async () => {
       const caller = await createTerminalWorktreeCaller('terminal-with-token');
       const token = mintToken(caller);
 
-      // Each step below asserts THREE things, not just `isError` being
-      // falsy: `isError` alone is also falsy for a bare JSON-RPC `error`
-      // response (no `result` at all, e.g. a transport-level failure
-      // before the tool handler ever ran), so a passing "success" here
-      // must also show no top-level `error` field AND the actual
-      // successful payload shape -- the same pattern the embedded,
-      // designated-Orchestrator counterparts above pin via `toMatchObject`.
       const run = await callTool(app, mcpSessionId, 'run_process', { command: 'cat' }, nextId++, authHeader(token));
       expect(run.error).toBeUndefined();
       expect(run.result?.isError).toBeUndefined();
@@ -640,41 +596,10 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(write.result?.isError).toBeUndefined();
       expect(parseToolResult(write)).toMatchObject({ written: true, processId });
 
-      const list = await callTool(app, mcpSessionId, 'list_processes', {}, nextId++, authHeader(token));
-      expect(list.error).toBeUndefined();
-      expect(list.result?.isError).toBeUndefined();
-      const listData = parseToolResult(list) as { processes?: unknown };
-      expect(Array.isArray(listData.processes)).toBe(true);
-      expect(listData.processes).toContainEqual(expect.objectContaining({ id: processId }));
-
       const kill = await callTool(app, mcpSessionId, 'kill_process', { processId }, nextId++, authHeader(token));
       expect(kill.error).toBeUndefined();
       expect(kill.result?.isError).toBeUndefined();
       expect(parseToolResult(kill)).toMatchObject({ killed: true });
-
-      const wakeup = await callTool(
-        app,
-        mcpSessionId,
-        'create_conditional_wakeup',
-        { sessionId: caller.sessionId, workerId: caller.workerId, intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
-        nextId++,
-        authHeader(token),
-      );
-      expect(wakeup.error).toBeUndefined();
-      expect(wakeup.result?.isError).toBeUndefined();
-      const wakeupData = parseToolResult(wakeup) as { wakeupId?: unknown };
-      expect(typeof wakeupData.wakeupId).toBe('string');
-      const deleteWakeup = await callTool(
-        app,
-        mcpSessionId,
-        'delete_conditional_wakeup',
-        { wakeupId: wakeupData.wakeupId },
-        nextId++,
-        authHeader(token),
-      );
-      expect(deleteWakeup.error).toBeUndefined();
-      expect(deleteWakeup.result?.isError).toBeUndefined();
-      expect(parseToolResult(deleteWakeup)).toMatchObject({ deleted: true });
 
       const updateRepo = await callTool(
         app,
@@ -689,13 +614,9 @@ describe('embedded tool policy (Issue #2324)', () => {
       expect(parseToolResult(updateRepo)).toMatchObject({
         repository: { id: TEST_REPO_ID, description: 'updated by terminal caller' },
       });
-    });
 
-    it('sees all six blocked names in tools/list, despite presenting a real minted bearer token', async () => {
-      const caller = await createTerminalWorktreeCaller('terminal-with-token-list');
-      const token = mintToken(caller);
       const names = await listToolNames(authHeader(token));
-      for (const toolName of EMBEDDED_BLOCKED_TOOL_NAMES) {
+      for (const toolName of FORMERLY_BLOCKED_TOOL_NAMES) {
         expect(names).toContain(toolName);
       }
     });

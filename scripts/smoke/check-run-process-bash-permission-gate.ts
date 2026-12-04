@@ -16,8 +16,7 @@
  * to this smoke.
  *
  * Architecture: an IN-PROCESS `Hono` app wrapping a real `AppContext` and
- * the real `createMcpApp` -- modeled on `check-mcp-embedded-tool-policy.ts`
- * (the MCP-call-driving half) and `check-shared-account-binding.ts` (the
+ * the real `createMcpApp` -- modeled on `check-shared-account-binding.ts` (the
  * explicit `MultiUserMode` injection half). `createTestContext()` defaults
  * to `SingleUserMode` (every PTY spawns unelevated, as the server process's
  * own OS user) UNLESS a `MultiUserMode` instance is explicitly supplied via
@@ -42,22 +41,19 @@
  * custom agent (`commandTemplate: 'cat # {{prompt}}'`, the same
  * `check-inbound-webhook-routing.ts` pattern) -- never the real `claude`
  * CLI, so no trust-dialog seeding and no billing risk for that worker. Its
- * bearer token is captured the same way `check-mcp-embedded-tool-policy.ts`
- * does: wrapping `ctx.mcpTokenRegistry.mint` (an observation seam, not a
- * behaviour change), keyed by `sessionId:workerId`.
+ * bearer token is captured by wrapping `ctx.mcpTokenRegistry.mint` (an
+ * observation seam, not a behaviour change), keyed by `sessionId:workerId`.
  *
  * **FREE AND DETERMINISTIC -- no `claude` CLI turn is ever sent to either
  * worker.** The terminal worker's agent is the plain `cat` command above.
- * The regression-control worker (assertion 3) is a real `claude-sdk`
- * embedded-agent worktree worker, spawned the same zero-billing way
- * `check-mcp-embedded-tool-policy.ts` spawns its own: every Claude Code /
- * Anthropic auth-related environment variable is stripped from this
- * script's own `process.env` before activation, and an isolated,
- * credential-free `CLAUDE_CONFIG_DIR` is seeded and asserted via
- * `assertNoClaudeAuth` before the `AppContext` -- and therefore any spawn
- * -- exists. No turn is ever sent to it either; activation alone spawns the
- * process tree without billing (per `sdk-engine.ts`'s own header comment,
- * confirmed by `check-mcp-embedded-tool-policy.ts`'s identical reasoning).
+ * The third worker (assertion 3) is a real `claude-sdk` embedded-agent
+ * worktree worker, spawned zero-billing: every Claude Code / Anthropic
+ * auth-related environment variable is stripped from this script's own
+ * `process.env` before activation, and an isolated, credential-free
+ * `CLAUDE_CONFIG_DIR` is seeded and asserted via `assertNoClaudeAuth`
+ * before the `AppContext` -- and therefore any spawn -- exists. No turn is
+ * ever sent to it either; activation alone spawns the process tree without
+ * billing (per `sdk-engine.ts`'s own header comment).
  *
  * One run asserts, against the real `/mcp` route, for a terminal-agent
  * caller whose worktree carries a REAL, on-disk `.claude/settings.json`
@@ -73,12 +69,22 @@
  *      MCP-protocol-level error) -- a policy decision, not a tool failure.
  *   2. (Positive control, same run) A command that does NOT match any rule
  *      succeeds normally -- the gate only blocks what it is told to block.
- *   3. (Regression control) An embedded-agent caller, in the same run,
- *      calling `run_process` is STILL unconditionally refused by the
- *      PRE-EXISTING `#2324` `checkEmbeddedToolPolicy` gate, with that
- *      gate's own exact refusal text -- proving this PR's new Bash-rule
- *      gate is never even reached for an embedded caller (the policy check
- *      at the top of the handler runs first and short-circuits).
+ *   3. (Final-state check, Issue #2368) An embedded-agent caller's
+ *      `run_process` is permission-checked against its OWN resolved
+ *      settings.json, the same way a terminal-agent caller's is. A REAL
+ *      `.claude/settings.json` deny rule is planted in the embedded
+ *      worker's own worktree BEFORE activation, so activation's real,
+ *      unmocked `resolveEmbeddedAgentSandboxConfig` call resolves it --
+ *      confirmed by reading `SessionManager.getEmbeddedAgentSandboxResolution`
+ *      and asserting `status === 'resolved'` (not `null` or `'unresolved'`;
+ *      an earlier revision of this smoke never planted a rule here and
+ *      mistakenly described the resulting empty `bashRules` as coming from
+ *      an unresolved cache, when the resolution was in fact `'resolved'`
+ *      with genuinely no deny rule in it -- see the PR body for the
+ *      correction). Against that resolved state: (a) a command matching
+ *      the planted rule is rejected with the documented
+ *      `BashPermissionDeniedError` shape; (b) a command matching no rule
+ *      (positive control, same run) succeeds normally.
  *
  * **Polarity mode**: `bun scripts/smoke/check-run-process-bash-permission-gate.ts
  * [<target-user>] -- --expect-unblocked` overrides `createMcpApp`'s
@@ -114,7 +120,7 @@
 import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 // `@agent-console/shared` is not resolvable as a bare specifier from a
 // root-level script (only workspace packages get a `node_modules/
 // @agent-console/shared` symlink from `bun install`) -- imported here by its
@@ -220,22 +226,28 @@ async function callMcpTool(
  */
 const DENY_PATTERN_PREFIX = 'echo SMOKE_DENY_MARKER';
 const DENIED_COMMAND = `${DENY_PATTERN_PREFIX} hello`;
+// Issue #2368 assertion 3's own deny rule, planted in the EMBEDDED worker's
+// own worktree -- a distinct pattern from the terminal worker's, so a bug
+// that accidentally read the wrong worker's settings.json would show up as
+// a mismatch rather than coincidentally passing.
+const EMBEDDED_DENY_PATTERN_PREFIX = 'echo SMOKE_EMBEDDED_DENY';
+const EMBEDDED_DENIED_COMMAND = `${EMBEDDED_DENY_PATTERN_PREFIX} hello`;
 const ALLOWED_COMMAND = 'echo smoke-allowed-ok';
 const FIXTURE_TIMEOUT_MS = 30_000;
 
-function buildSettingsJson(): string {
-  return JSON.stringify({ permissions: { deny: [`Bash(${DENY_PATTERN_PREFIX}:*)`] } });
+function buildSettingsJson(denyPatternPrefix: string): string {
+  return JSON.stringify({ permissions: { deny: [`Bash(${denyPatternPrefix}:*)`] } });
 }
 
 /**
  * The exact text `BashPermissionDeniedError`'s constructor composes
- * (`caller-command-execution.ts`). `DENIED_COMMAND` has no `&&`/`;`/`|`
- * operators and no recognized leading wrapper word, so `matchBashRules`
- * neither splits it nor strips anything -- the matched subcommand is the
- * command text verbatim.
+ * (`caller-command-execution.ts`). Every `*_DENIED_COMMAND` constant above
+ * has no `&&`/`;`/`|` operators and no recognized leading wrapper word, so
+ * `matchBashRules` neither splits it nor strips anything -- the matched
+ * subcommand is the command text verbatim.
  */
-function expectedBlockedMessage(subcommand: string): string {
-  return `Blocked by this agent's Bash permission rule "${DENY_PATTERN_PREFIX}:*" (deny). Matched subcommand: "${subcommand}"`;
+function expectedBlockedMessage(denyPatternPrefix: string, subcommand: string): string {
+  return `Blocked by this agent's Bash permission rule "${denyPatternPrefix}:*" (deny). Matched subcommand: "${subcommand}"`;
 }
 
 /**
@@ -250,7 +262,7 @@ function buildSettingsFixtureScript(worktreePath: string): string {
   return [
     'set -e',
     `mkdir -p '${worktreePath}/.claude'`,
-    `printf '%s' '${buildSettingsJson()}' > '${worktreePath}/.claude/settings.json'`,
+    `printf '%s' '${buildSettingsJson(DENY_PATTERN_PREFIX)}' > '${worktreePath}/.claude/settings.json'`,
     '',
   ].join('\n');
 }
@@ -274,9 +286,6 @@ async function emptyRulesOverride(): Promise<EmbeddedAgentSandboxConfig> {
     bashRules: { deny: [], allow: [], ask: [] },
   };
 }
-
-const EMBEDDED_REFUSAL_TEXT =
-  "embedded callers may not call `run_process` unless designated as this repository's Orchestrator";
 
 async function main(): Promise<void> {
   // Ad-hoc invocation inherits cwd from the caller; neutralize before any
@@ -381,10 +390,9 @@ async function main(): Promise<void> {
     // `<target-user>`.
     ctx = await createTestContext({ userMode: multiUserMode });
 
-    // Token-capture observation seam -- same pattern as
-    // `check-mcp-embedded-tool-policy.ts`'s header comment: reads the
-    // registry's own `mint()` rather than sniffing a header off a request a
-    // worker might never make on its own.
+    // Token-capture observation seam: reads the registry's own `mint()`
+    // rather than sniffing a header off a request a worker might never
+    // make on its own.
     const mintedBySession = new Map<string, string>();
     const registry = ctx.mcpTokenRegistry;
     const originalMint = registry.mint.bind(registry);
@@ -545,7 +553,7 @@ async function main(): Promise<void> {
         denied.data,
       );
       expect(
-        deniedData.error === expectedBlockedMessage(DENIED_COMMAND),
+        deniedData.error === expectedBlockedMessage(DENY_PATTERN_PREFIX, DENIED_COMMAND),
         "run_process (terminal, deny match) error text matches BashPermissionDeniedError's documented shape exactly",
         deniedData.error,
       );
@@ -566,10 +574,23 @@ async function main(): Promise<void> {
       );
 
       console.log(
-        "\n==> assertion 3 (regression control): an embedded-agent caller is STILL unconditionally blocked by #2324, unaffected by this PR",
+        "\n==> assertion 3 (final-state check, Issue #2368): an embedded-agent caller's run_process is permission-checked against its OWN resolved settings.json",
       );
       console.log('==> setting up a claude-sdk embedded-agent worktree + worker (zero billing, never sends a turn)');
       await scratchRepo.git(['worktree', 'add', embeddedWorktreePath, '-b', 'smoke-branch-embedded']);
+
+      // Planted BEFORE activation (unelevated: the embedded worker always
+      // runs as the invoking user in this smoke, so a plain fs write
+      // suffices -- no `runAsUser` needed), so activation's real,
+      // unmocked `resolveEmbeddedAgentSandboxConfig` call resolves THIS
+      // rule into the worker's cached `EmbeddedAgentSandboxResolution`.
+      console.log('==> planting a real .claude/settings.json deny rule in the embedded worktree (unelevated, same OS user)');
+      await mkdir(path.join(embeddedWorktreePath, '.claude'), { recursive: true });
+      await Bun.write(
+        path.join(embeddedWorktreePath, '.claude', 'settings.json'),
+        buildSettingsJson(EMBEDDED_DENY_PATTERN_PREFIX),
+      );
+
       const embeddedSession = await ctx.sessionManager.createSession(
         {
           type: 'worktree',
@@ -590,18 +611,60 @@ async function main(): Promise<void> {
       if (!embeddedToken) bail('no MCP bearer token was captured for the embedded-agent worker');
       const embeddedAuth = `Bearer ${embeddedToken}`;
 
-      const embeddedRefused = await callMcpTool(
+      // (c) The resolution underlying `bashRules` must actually be
+      // 'resolved' -- not `null` or `'unresolved'` -- or the two
+      // assertions below would pass for the WRONG reason (an empty
+      // bashRules from a degraded/never-resolved cache, not from a
+      // genuinely resolved, genuinely-empty-until-planted rule set).
+      const embeddedResolution = ctx.sessionManager.getEmbeddedAgentSandboxResolution(embeddedWorkerId);
+      expect(
+        embeddedResolution?.status === 'resolved',
+        "embedded worker's cached sandbox resolution is 'resolved' after activation (not null, not 'unresolved')",
+        embeddedResolution,
+      );
+
+      // (a) A command matching the embedded worker's OWN planted deny
+      // rule is rejected with the documented error shape.
+      const embeddedDenied = await callMcpTool(
         mcpBaseUrl,
         mcpSessionId,
         'run_process',
-        { command: 'echo irrelevant' },
+        { command: EMBEDDED_DENIED_COMMAND },
         embeddedAuth,
       );
-      expect(embeddedRefused.isError === true, 'run_process (embedded caller) is refused', embeddedRefused.data);
+      const embeddedDeniedData = embeddedDenied.data as { success?: boolean; error?: string };
       expect(
-        (embeddedRefused.data as { error?: string }).error === EMBEDDED_REFUSAL_TEXT,
-        "run_process (embedded caller) refusal text is #2324's exact policy error -- this PR's gate is never reached",
-        embeddedRefused.data,
+        embeddedDeniedData.success === false && typeof embeddedDeniedData.error === 'string',
+        'run_process (embedded caller, deny match) returns the structured {success:false,error} shape',
+        embeddedDenied.data,
+      );
+      expect(
+        embeddedDeniedData.error === expectedBlockedMessage(EMBEDDED_DENY_PATTERN_PREFIX, EMBEDDED_DENIED_COMMAND),
+        "run_process (embedded caller, deny match) error text matches BashPermissionDeniedError's documented shape exactly",
+        embeddedDeniedData.error,
+      );
+      expect(
+        embeddedDenied.isError !== true,
+        'run_process (embedded caller, deny match) is a successful MCP call carrying a policy decision, not an MCP-protocol error',
+        embeddedDenied,
+      );
+
+      // (b) Positive control, same run: a command matching no rule
+      // succeeds normally -- the gate only blocks what it is told to
+      // block, for the embedded caller too.
+      const embeddedAllowed = await callMcpTool(
+        mcpBaseUrl,
+        mcpSessionId,
+        'run_process',
+        { command: ALLOWED_COMMAND },
+        embeddedAuth,
+      );
+      expect(!isBlockedResult(embeddedAllowed.data), 'run_process (embedded caller, no match) is NOT blocked', embeddedAllowed.data);
+      const embeddedAllowedData = embeddedAllowed.data as { exited?: boolean; exitCode?: number };
+      expect(
+        embeddedAllowedData.exited === true && embeddedAllowedData.exitCode === 0,
+        'run_process (embedded caller, no match) actually ran to completion',
+        embeddedAllowed.data,
       );
     }
   } catch (err) {

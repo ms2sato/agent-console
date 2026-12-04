@@ -21,7 +21,6 @@ import './_env.js';
  * Calls `spawnCallerCommand` as a plain function with a hand-built
  * `CallerCommandContext`, never through MCP/HTTP -- this smoke's job is to
  * prove ASRT enforcement, not MCP plumbing (already proven by
- * `check-mcp-embedded-tool-policy.ts` and
  * `check-run-process-bash-permission-gate.ts`).
  *
  * MEASURED, THIS HOST, 2026-11-30 (recorded here because it changes what

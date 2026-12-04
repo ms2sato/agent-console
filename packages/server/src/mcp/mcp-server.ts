@@ -68,8 +68,6 @@ import {
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
 import {
-  checkEmbeddedToolPolicy,
-  filterToolsListResponseForCaller,
   isEmbeddedAgentCaller,
   isCallerDesignatedOrchestrator,
 } from './mcp-tool-policy.js';
@@ -875,9 +873,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
       defaultAgentId: z.string().nullish().describe('Default agent ID for worktree creation. Empty string or null clears the value.'),
     },
     async ({ repositoryId, name, setupCommand, cleanupCommand, pauseCommand, resumeCommand, envVars, description, defaultAgentId }) => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'update_repository', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       try {
         const updates: RepositoryUpdates = {};
         if (name !== undefined) {
@@ -2431,9 +2426,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
       timeoutSeconds,
       onTimeoutMessage,
     }) => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'create_conditional_wakeup', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       const self = resolveSelfIdentity(
         getMcpCallerIdentity(),
         { sessionId: requestedSessionId, workerId: requestedWorkerId },
@@ -2617,9 +2609,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
         ),
     },
     async ({ command, sessionId: requestedSessionId, workerId: requestedWorkerId, cwd, outputMode, timeoutSeconds }) => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'run_process', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       const self = resolveSelfIdentity(
         getMcpCallerIdentity(),
         { sessionId: requestedSessionId, workerId: requestedWorkerId },
@@ -2685,12 +2674,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // Resolved per-call (not cached): terminal workers have no
         // activation-lifecycle hook analogous to
         // `EmbeddedAgentWorkerService.activate()` to cache against. Only for
-        // a terminal-agent caller -- an embedded caller is already refused
-        // this tool entirely by `checkEmbeddedToolPolicy` above, and a
-        // tokenless caller has no identity to resolve a settings.json
-        // hierarchy from (explicit, accepted gap -- see the Issue). The
-        // resolver's own failure must never fail this call: log and degrade
-        // to empty rules, same discipline as
+        // a terminal-agent caller -- a tokenless caller has no identity to
+        // resolve a settings.json hierarchy from (explicit, accepted gap --
+        // see the Issue). The resolver's own failure must never fail this
+        // call: log and degrade to empty rules, same discipline as
         // `EmbeddedAgentWorkerService.activate`'s `sandboxConfig` resolution.
         let bashRules: { deny: string[]; ask: string[]; allow: string[] } | null = null;
         // Populated from the SAME resolver call as `bashRules` above, for a
@@ -2729,25 +2716,36 @@ export function createMcpApp(deps: McpDependencies): Hono {
           }
         }
 
+        // Embedded caller: read from the worker's cached runtime-state
+        // resolution (set once at activation); `null` when no live
+        // incarnation has resolved it yet. Feeds BOTH `sandboxConfig` and
+        // `bashRules` below -- sandbox ON runs the command inside the
+        // sandbox, and (regardless of ON/OFF) a resolved config's
+        // `bashRules` is permission-checked the same way a terminal-agent
+        // caller's is. When the resolution is `null` or `'unresolved'`,
+        // `bashRules` degrades to empty rules, same fail-open posture as
+        // the terminal-agent branch's catch above.
+        const embeddedSandboxResolution =
+          worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null;
+
         const context: CallerCommandContext = {
           callerKind,
           originSessionId: sessionId,
           isDesignatedOrchestrator: callerIdentity
             ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
             : false,
-          // Embedded caller: read from the worker's cached runtime-state
-          // resolution (set once at activation); null when no live
-          // incarnation has resolved it yet. Terminal-agent caller:
-          // resolved per-call above, from the SAME resolver call as
-          // `bashRules`. Tokenless caller: null (no identity to resolve a
-          // settings.json hierarchy from).
           sandboxConfig:
             worker.type === 'embedded-agent'
-              ? sessionManager.getEmbeddedAgentSandboxResolution(workerId)
+              ? embeddedSandboxResolution
               : callerKind === 'terminal-agent'
                 ? terminalSandboxConfig
                 : null,
-          bashRules,
+          bashRules:
+            worker.type === 'embedded-agent'
+              ? embeddedSandboxResolution?.status === 'resolved'
+                ? embeddedSandboxResolution.config.bashRules
+                : { deny: [], ask: [], allow: [] }
+              : bashRules,
         };
 
         const process = await interactiveProcessManager.runProcess({
@@ -2834,9 +2832,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
       content: z.string().describe('Response content to send to the process'),
     },
     async ({ processId, content }) => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'write_process_response', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       try {
         const process = interactiveProcessManager.getProcess(processId);
         if (!process) {
@@ -2866,9 +2861,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
       processId: z.string().describe('The process ID returned by run_process'),
     },
     async ({ processId }) => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'kill_process', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       try {
         const killed = interactiveProcessManager.killProcess(processId);
         if (!killed) {
@@ -2890,9 +2882,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'List all interactive processes. Use this after agent restart to rediscover running processes.',
     {},
     async () => {
-      const policyError = checkEmbeddedToolPolicy(getMcpCallerIdentity(), 'list_processes', sessionManager, repositoryManager);
-      if (policyError) return errorResult(policyError.error);
-
       try {
         const processes = interactiveProcessManager.listProcesses();
         return textResult({ processes });
@@ -4485,19 +4474,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
     // which has a slightly different Context type than the project's hono package.
     // The runtime Context objects are fully compatible; only the TypeScript types differ.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res = await transport.handleRequest(c as any);
-    // UX-layer `tools/list` filter: removes the six
-    // blocked tools from a non-orchestrator embedded
-    // caller's view. Runs AFTER the real response is built, inside the
-    // same `mcpCallerStorage.run(...)` continuation `createMcpAuthMiddleware`
-    // established above, so `getMcpCallerIdentity()` resolves correctly
-    // here exactly as it does inside every tool handler. Not the security
-    // boundary -- `checkEmbeddedToolPolicy` inside each handler is.
-    // `handleRequest` can resolve `undefined` (it writes the response onto
-    // the context directly in some branches, e.g. a notification with no
-    // JSON-RPC reply) -- nothing to filter in that case.
-    if (!res) return res;
-    return await filterToolsListResponseForCaller(res, getMcpCallerIdentity(), sessionManager, repositoryManager);
+    return await transport.handleRequest(c as any);
   });
 
   return mcpApp;
