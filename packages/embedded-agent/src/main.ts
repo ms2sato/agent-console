@@ -832,13 +832,14 @@ async function initializeLoop(
     // Layer 2 PR D2 (#2359): build the OS-level sandbox for this engine's
     // own `Bash` tool BEFORE `createSdkEngine` (which calls the real SDK's
     // `query()` synchronously). `init.sandboxConfig` is `null` when the
-    // server-resolved policy is disabled or unresolved (the server's own
-    // reduction, embedded-agent-worker-service.ts) -- `buildSandboxOptions`
-    // then returns `undefined`, leaving `Options.sandbox` unset. A failure
-    // here (anything other than "not a git repository", which resolves to
-    // "no git overlay") is a genuine activation-time failure and propagates
-    // naturally to this function's own enclosing `catch`, the same as any
-    // other construction-time throw in this branch.
+    // server-resolved policy is unresolved, or carries `enabled: false`
+    // (Layer 2 PR F3a, #2371 -- the server no longer collapses a
+    // resolved-but-disabled config to `null`) -- `buildSandboxOptions`
+    // returns `undefined` in both cases, leaving `Options.sandbox` unset. A
+    // failure here (anything other than "not a git repository", which
+    // resolves to "no git overlay") is a genuine activation-time failure and
+    // propagates naturally to this function's own enclosing `catch`, the
+    // same as any other construction-time throw in this branch.
     const sandboxOptions = await factories.buildSandboxOptions(init.sandboxConfig, init.context.cwd);
 
     return factories.createSdkEngine({
