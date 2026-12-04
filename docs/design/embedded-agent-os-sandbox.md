@@ -530,3 +530,38 @@ Real-`bwrap` measurements (not unit-level only, per the Orchestrator's own direc
 ### Docs updated in this PR
 
 This section; the [EmbeddedAgentSandboxConfig](../glossary.md#embeddedagentsandboxconfig) and [EmbeddedAgentSandboxResolution](../glossary.md#embeddedagentsandboxresolution) glossary entries (now acted on in three places: the gateway, claude-sdk, and openai-api); `README.md`'s Features list.
+
+## Final-state principle (owner decision, 2026-12-04)
+
+Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an earlier, withdrawn table (a sandbox-conditional per-tool gate, an ownership check, and a single `tools/list` decision function) with the four decisions below, stated by the owner as the end state for every tool surface in this document's scope and for the MCP tool layer generally.
+
+1. **The sandbox boundary is set by settings alone.** agent-console does not branch on whether a worker is the Orchestrator. Being the Orchestrator is a job role, not an access boundary.
+2. **No tool is blocked because the sandbox is off.** Issue [#2324](https://github.com/ms2sato/agent-console/issues/2324)'s wholesale embedded-tool block and its designated-Orchestrator exemption are removed (`packages/server/src/mcp/mcp-tool-policy.ts`, `packages/server/src/mcp/mcp-server.ts`).
+3. **Sandbox ON: execution runs inside the sandbox. Sandbox OFF: same as Claude Code.** Everything handed to a shell passes the permission check (`bashRules`: `deny` and `ask` both block, `deny` wins; `checkBashPermission` from #2348 already implements this). Accepted as incomplete -- see the table below for which paths still lack this check.
+4. **Team trust.** One Linux host is one team's boundary. Team members may operate each other's processes and sessions. No "caller's own processes only" restriction is added (see also `multi-user-shared-setup.md`'s "Cross-User Operation Semantics" section).
+
+### Final-state table
+
+| # | Path | ON: sandboxed? | OFF: permission check? | Closed by |
+|---|---|---|---|---|
+| 1 | Built-in `Bash`, claude-sdk engine | yes (D2) | **gap**: `bypassPermissions`, no check | F3b (separate Issue; needs an SDK hook measurement first) |
+| 2 | Built-in `Bash`, openai-api engine | yes (E) | **gap**: no check | F3a (separate Issue) |
+| 3 | `run_process`, terminal-agent caller | yes (C) | yes | already correct |
+| 4 | `run_process`, embedded caller | yes (C) | **gap**: `bashRules` left `null` | **this PR** |
+| 5 | `run_process`, tokenless caller | no | no | accepted, documented gap; out of scope |
+| 6 | Conditional-wakeup recheck command | **gap**: `sandboxConfig: null` | **gap**: `bashRules: null` | #2334 |
+| 7 | Repository hooks (setup/cleanup/pause/resume) | **gap** | **gap** | #2356 |
+| 8 | `write_process_response` / `kill_process` / `list_processes` | n/a (act on an already-gated process) | n/a | this PR (unblocked) |
+| 9 | Claude Code's own `Bash` in a terminal-agent PTY | Claude Code's own | Claude Code's own | out of scope |
+| 10 | Agent Definition `commandTemplate` at activation | n/a | n/a | out of scope (operator-authored) |
+
+Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has ruled this transitional state acceptable. **This PR closes row 4 only**, by reading `context.bashRules` for an embedded `run_process` caller from the same cached `EmbeddedAgentSandboxResolution` that already supplies `context.sandboxConfig` (`mcp-server.ts`'s `run_process` handler), instead of leaving it `null`.
+
+### Deployment sequencing
+
+1. This PR merges through the normal flow. No owner gate: no DDL and no deploy-script change.
+2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR), but rows 1, 2, 6 and 7 stay unchecked until F3a, F3b, #2334 and #2356 land. The owner has accepted this transitional state.
+
+### Docs updated in this PR (Issue #2368)
+
+This section; `docs/design/multi-user-shared-setup.md`'s "Cross-User Operation Semantics" section (the team-trust paragraph backing decision 4 above); `README.md`'s description of the six unblocked tools and `run_process`'s `bashRules` behavior.

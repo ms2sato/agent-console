@@ -6694,15 +6694,13 @@ describe('MCP Server Tools', () => {
           expect(data.command).toBe('echo totally-unrelated');
         });
 
-        // An embedded caller that is not its repository's designated
-        // Orchestrator is unaffected by this PR -- it is already refused by
-        // the existing #2324 `checkEmbeddedToolPolicy` gate before this
-        // tool's handler body (and so before any of this PR's code) ever
-        // runs. Already covered by
+        // An embedded caller's own deny/ask coverage (Issue #2368 Code
+        // change B: `bashRules` is read from the caller's cached
+        // `EmbeddedAgentSandboxResolution`, not from this file's
+        // `resolveEmbeddedAgentSandboxConfigFn` seam, which only feeds the
+        // terminal-agent branch above) lives in
         // `mcp-server-embedded-tool-policy.test.ts`'s
-        // `describe('run_process')` -> "(b) embedded, not designated
-        // Orchestrator: refused with the exact policy error" -- not
-        // duplicated here.
+        // `describe('run_process')` -> "(f)" / "(g)" -- not duplicated here.
       });
 
       it('returns the output and exit code in the result for a command that finishes inside the window', async () => {

@@ -16,8 +16,7 @@
  * to this smoke.
  *
  * Architecture: an IN-PROCESS `Hono` app wrapping a real `AppContext` and
- * the real `createMcpApp` -- modeled on `check-mcp-embedded-tool-policy.ts`
- * (the MCP-call-driving half) and `check-shared-account-binding.ts` (the
+ * the real `createMcpApp` -- modeled on `check-shared-account-binding.ts` (the
  * explicit `MultiUserMode` injection half). `createTestContext()` defaults
  * to `SingleUserMode` (every PTY spawns unelevated, as the server process's
  * own OS user) UNLESS a `MultiUserMode` instance is explicitly supplied via
@@ -42,22 +41,19 @@
  * custom agent (`commandTemplate: 'cat # {{prompt}}'`, the same
  * `check-inbound-webhook-routing.ts` pattern) -- never the real `claude`
  * CLI, so no trust-dialog seeding and no billing risk for that worker. Its
- * bearer token is captured the same way `check-mcp-embedded-tool-policy.ts`
- * does: wrapping `ctx.mcpTokenRegistry.mint` (an observation seam, not a
- * behaviour change), keyed by `sessionId:workerId`.
+ * bearer token is captured by wrapping `ctx.mcpTokenRegistry.mint` (an
+ * observation seam, not a behaviour change), keyed by `sessionId:workerId`.
  *
  * **FREE AND DETERMINISTIC -- no `claude` CLI turn is ever sent to either
  * worker.** The terminal worker's agent is the plain `cat` command above.
- * The regression-control worker (assertion 3) is a real `claude-sdk`
- * embedded-agent worktree worker, spawned the same zero-billing way
- * `check-mcp-embedded-tool-policy.ts` spawns its own: every Claude Code /
- * Anthropic auth-related environment variable is stripped from this
- * script's own `process.env` before activation, and an isolated,
- * credential-free `CLAUDE_CONFIG_DIR` is seeded and asserted via
- * `assertNoClaudeAuth` before the `AppContext` -- and therefore any spawn
- * -- exists. No turn is ever sent to it either; activation alone spawns the
- * process tree without billing (per `sdk-engine.ts`'s own header comment,
- * confirmed by `check-mcp-embedded-tool-policy.ts`'s identical reasoning).
+ * The third worker (assertion 3) is a real `claude-sdk` embedded-agent
+ * worktree worker, spawned zero-billing: every Claude Code / Anthropic
+ * auth-related environment variable is stripped from this script's own
+ * `process.env` before activation, and an isolated, credential-free
+ * `CLAUDE_CONFIG_DIR` is seeded and asserted via `assertNoClaudeAuth`
+ * before the `AppContext` -- and therefore any spawn -- exists. No turn is
+ * ever sent to it either; activation alone spawns the process tree without
+ * billing (per `sdk-engine.ts`'s own header comment).
  *
  * One run asserts, against the real `/mcp` route, for a terminal-agent
  * caller whose worktree carries a REAL, on-disk `.claude/settings.json`
@@ -73,12 +69,12 @@
  *      MCP-protocol-level error) -- a policy decision, not a tool failure.
  *   2. (Positive control, same run) A command that does NOT match any rule
  *      succeeds normally -- the gate only blocks what it is told to block.
- *   3. (Regression control) An embedded-agent caller, in the same run,
- *      calling `run_process` is STILL unconditionally refused by the
- *      PRE-EXISTING `#2324` `checkEmbeddedToolPolicy` gate, with that
- *      gate's own exact refusal text -- proving this PR's new Bash-rule
- *      gate is never even reached for an embedded caller (the policy check
- *      at the top of the handler runs first and short-circuits).
+ *   3. (Final-state check, Issue #2368) An embedded-agent caller, in the
+ *      same run, calling `run_process` with no planted rule of its own
+ *      succeeds -- #2324's wholesale block and its designated-Orchestrator
+ *      exemption are removed, and this worker's never-resolved cached
+ *      sandbox resolution degrades `bashRules` to empty (not `null`), so
+ *      the gate is reached and simply finds nothing to block.
  *
  * **Polarity mode**: `bun scripts/smoke/check-run-process-bash-permission-gate.ts
  * [<target-user>] -- --expect-unblocked` overrides `createMcpApp`'s
@@ -275,9 +271,6 @@ async function emptyRulesOverride(): Promise<EmbeddedAgentSandboxConfig> {
   };
 }
 
-const EMBEDDED_REFUSAL_TEXT =
-  "embedded callers may not call `run_process` unless designated as this repository's Orchestrator";
-
 async function main(): Promise<void> {
   // Ad-hoc invocation inherits cwd from the caller; neutralize before any
   // elevated spawn (same convention as every sibling elevation smoke).
@@ -381,10 +374,9 @@ async function main(): Promise<void> {
     // `<target-user>`.
     ctx = await createTestContext({ userMode: multiUserMode });
 
-    // Token-capture observation seam -- same pattern as
-    // `check-mcp-embedded-tool-policy.ts`'s header comment: reads the
-    // registry's own `mint()` rather than sniffing a header off a request a
-    // worker might never make on its own.
+    // Token-capture observation seam: reads the registry's own `mint()`
+    // rather than sniffing a header off a request a worker might never
+    // make on its own.
     const mintedBySession = new Map<string, string>();
     const registry = ctx.mcpTokenRegistry;
     const originalMint = registry.mint.bind(registry);
@@ -566,7 +558,7 @@ async function main(): Promise<void> {
       );
 
       console.log(
-        "\n==> assertion 3 (regression control): an embedded-agent caller is STILL unconditionally blocked by #2324, unaffected by this PR",
+        '\n==> assertion 3 (final-state check, Issue #2368): an embedded-agent caller\'s run_process now succeeds -- #2324\'s block and its designated-Orchestrator exemption are removed, and this worker\'s never-resolved sandbox degrades bashRules to empty rather than leaving it null',
       );
       console.log('==> setting up a claude-sdk embedded-agent worktree + worker (zero billing, never sends a turn)');
       await scratchRepo.git(['worktree', 'add', embeddedWorktreePath, '-b', 'smoke-branch-embedded']);
@@ -590,18 +582,24 @@ async function main(): Promise<void> {
       if (!embeddedToken) bail('no MCP bearer token was captured for the embedded-agent worker');
       const embeddedAuth = `Bearer ${embeddedToken}`;
 
-      const embeddedRefused = await callMcpTool(
+      const embeddedResult = await callMcpTool(
         mcpBaseUrl,
         mcpSessionId,
         'run_process',
         { command: 'echo irrelevant' },
         embeddedAuth,
       );
-      expect(embeddedRefused.isError === true, 'run_process (embedded caller) is refused', embeddedRefused.data);
+      expect(embeddedResult.isError === undefined, 'run_process (embedded caller) is NOT refused by #2324', embeddedResult.data);
       expect(
-        (embeddedRefused.data as { error?: string }).error === EMBEDDED_REFUSAL_TEXT,
-        "run_process (embedded caller) refusal text is #2324's exact policy error -- this PR's gate is never reached",
-        embeddedRefused.data,
+        !isBlockedResult(embeddedResult.data),
+        'run_process (embedded caller) is NOT blocked by the Bash permission gate (no planted rule, never-resolved sandbox degrades to empty bashRules)',
+        embeddedResult.data,
+      );
+      const embeddedData = embeddedResult.data as { exited?: boolean; exitCode?: number };
+      expect(
+        embeddedData.exited === true && embeddedData.exitCode === 0,
+        'run_process (embedded caller) actually ran to completion',
+        embeddedResult.data,
       );
     }
   } catch (err) {

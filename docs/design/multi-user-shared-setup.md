@@ -42,6 +42,8 @@ What this means for the application layer:
 
 This is intentional within the existing trust boundary. The strategic question of whether to add an application-layer authorization model on top (and how it interacts with upstream vendor identity models such as Anthropic's per-account Claude Code subscription) is a separate design topic.
 
+**The same team-trust boundary applies at the MCP tool layer (owner decision, 2026-12-04; Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368)).** One Linux host is one team's boundary. Team members may operate each other's processes and sessions through MCP tools (`list_processes` / `write_process_response` / `kill_process`, and the session-management tools generally) the same way they may already operate each other's files at the OS layer above. No "caller's own processes only" restriction is added — mirroring the application layer's existing stance that cross-user operations are expected, not exceptional. The enforced boundaries that DO apply to any one call are the OS user it runs as, the sandbox (when enabled), and `bashRules` / `permissions` (when the sandbox is off) — never "which session started the target process".
+
 ### Why This Approach (PTY User Isolation)
 
 | Approach | Pros | Cons |
