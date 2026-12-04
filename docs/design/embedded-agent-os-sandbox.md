@@ -497,6 +497,8 @@ The per-call config-file lifetime is correspondingly simpler than PR C's: `runBa
 
 The AC asks: "If the openai-api engine already has a permission check, show that it and the sandbox do not conflict." Grepped directly (`grep -rln "bashRules" packages/embedded-agent/src`): the field appears only in test fixtures, never in a production file under `packages/embedded-agent`. `bashRules` is a field on `EmbeddedAgentSandboxConfig`, but nothing inside this package ever reads it -- it feeds only the SEPARATE, server-side [Bash Permission Gate](../glossary.md#bash-permission-gate) (Issue #2348), which guards the `run_process` MCP tool at the gateway, never this engine's own built-in `Bash` tool. There is no existing permission/constraint check inside `bash.ts` prior to this PR, so there is nothing for the `srt` wrap to conflict with, and no test exercises a non-existent interaction.
 
+**Superseded by Issue [#2371](https://github.com/ms2sato/agent-console/issues/2371) (Layer 2 PR F3a):** this section's answer was correct when PR E shipped; it is no longer current. `bash.ts`'s `execute` now reads `.bashRules` off this SAME field (via `BuiltinToolContext.bashRules`) and runs `checkBashPermission` unconditionally, before the `srt`-wrap branches -- see the Final-state table's row 2 below for the up-to-date statement and the "Wire-semantics change" paragraph for how `bashRules` reaches this engine without conflicting with the `srt` wrap (the permission check runs first and unconditionally, so a blocked command never reaches the wrap at all, the same ordering the gateway's own `context.bashRules` check already uses).
+
 ### Shipping-path verification
 
 `scripts/smoke/check-embedded-agent-openai-api-srt-wrap.ts` (registered in `.claude/rules/smoke-verification-embedded.md`) drives one real `openai-api` embedded-agent worker, activated through the real `EmbeddedAgentWorkerService.activate`, against a local zero-cost stub OpenAI-compatible provider -- real `AppContext`, real `/mcp`, real `srt` CLI resolved via the real `resolveAsrtCliPath()`, real `bwrap`. A disposable `HOME` (never the operator's real `~/.ssh`, per `os-environment-coupling.md` Discipline 2) and a real scratch git repository with a real linked worktree (the worker's `cwd` a SUBDIRECTORY of it, never the root, so the redirect-file denial exercises the real `--show-toplevel` anchoring) back the fixture. One real turn scripts seven `Bash` tool calls via the stub's own tool-call responses:
@@ -542,10 +544,10 @@ Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an 
 
 ### Final-state table
 
-| # | Path | ON: sandboxed? | OFF: permission check? | Closed by |
+| # | Path | ON: sandboxed? | Permission check? (ON and OFF) | Closed by |
 |---|---|---|---|---|
 | 1 | Built-in `Bash`, claude-sdk engine | yes (D2) | **gap**: `bypassPermissions`, no check | F3b (separate Issue; needs an SDK hook measurement first) |
-| 2 | Built-in `Bash`, openai-api engine | yes (E) | **gap**: no check | F3a (separate Issue) |
+| 2 | Built-in `Bash`, openai-api engine | yes (E) | yes (F3a) | **this PR** |
 | 3 | `run_process`, terminal-agent caller | yes (C) | yes | already correct |
 | 4 | `run_process`, embedded caller | yes (C) | **gap**: `bashRules` left `null` | **this PR** |
 | 5 | `run_process`, tokenless caller | no | no | accepted, documented gap; out of scope |
@@ -555,13 +557,24 @@ Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an 
 | 9 | Claude Code's own `Bash` in a terminal-agent PTY | Claude Code's own | Claude Code's own | out of scope |
 | 10 | Agent Definition `commandTemplate` at activation | n/a | n/a | out of scope (operator-authored) |
 
+(The column header reads "Permission check? (ON and OFF)", not "OFF: permission check?", because row 2's check -- added by the PR described below -- is no longer OFF-specific; it was renamed in that same PR.)
+
 Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has ruled this transitional state acceptable. **This PR closes row 4 only**, by reading `context.bashRules` for an embedded `run_process` caller from the same cached `EmbeddedAgentSandboxResolution` that already supplies `context.sandboxConfig` (`mcp-server.ts`'s `run_process` handler), instead of leaving it `null`. **Row 4's own fallback stays open, not closed by this PR:** a worker whose cache is `null` (no incarnation has resolved it yet) or `'unresolved'` degrades `bashRules` to empty -- the command runs with no permission check and, separately, with no sandbox -- the same fail-open posture the terminal-agent branch's own catch already has.
+
+**Issue [#2371](https://github.com/ms2sato/agent-console/issues/2371) (Layer 2 PR F3a) closes row 2**, by making the openai-api engine's built-in `Bash` tool (`bash.ts`'s `execute`) run `checkBashPermission` against `ctx.bashRules` UNCONDITIONALLY -- before either the sandboxed or the non-sandboxed branch -- so the check applies whether the OS-level sandbox for that worker is ON or OFF (hence the column header rename above).
+
+**Wire-semantics change underlying #2371 (chosen over a new wire field, Option B of the two considered):** before #2371, `wireSandboxConfig` (`embedded-agent-worker-service.ts`) collapsed a resolved-but-disabled config (`status: 'resolved', config.enabled: false`) to `null` on the wire -- which meant `bashRules`, itself a field on the SAME `EmbeddedAgentSandboxConfig` object, never reached either engine's subprocess while the sandbox was OFF. #2371 widens the reduction: `init.sandboxConfig` is now non-`null` whenever the server's resolution `status` is `'resolved'`, REGARDLESS of `config.enabled`; `null` means ONLY `'unresolved'` now, on both engine arms. Each engine's own consumer decides its OWN mechanism's enablement from `config.enabled` itself, never from this field's nullness -- `buildSrtSandboxWrapContext` (openai-api's `srt` wrap) and `buildSandboxOptions` (claude-sdk's `Options.sandbox`) are both gated on `config === null || !config.enabled` now, where they used to check only `config === null`. This is what lets `bashRules` reach the openai-api `Bash` tool independently of `enabled`, with no `packages/shared/src/schemas/` change and no `API_SCHEMA_VERSION` move.
 
 ### Deployment sequencing
 
 1. This PR merges through the normal flow. No owner gate: no DDL and no deploy-script change.
-2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR) when the calling worker's sandbox resolution has already resolved; a worker whose resolution has not yet resolved (or stays `'unresolved'`) runs unchecked too, same as rows 1, 2, 6 and 7, which stay unchecked until F3a, F3b, #2334 and #2356 land. The owner has accepted this transitional state.
+2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR) when the calling worker's sandbox resolution has already resolved; a worker whose resolution has not yet resolved (or stays `'unresolved'`) runs unchecked too -- this originally listed rows 1, 2, 6 and 7 as staying unchecked until F3a, F3b, #2334 and #2356 landed; row 2 is updated below, now that #2371 (F3a) has landed -- so only rows 1, 6 and 7 still run unchecked, until F3b, #2334 and #2356 land respectively. The owner has accepted this transitional state.
+3. Issue [#2371](https://github.com/ms2sato/agent-console/issues/2371) (F3a) merges through the normal flow, same as item 1: no owner gate, no DDL, no `API_SCHEMA_VERSION` move (a doc-comment-only edit to a file inside its hashed closure was verified byte-identical before and after). After deploy, the openai-api engine's built-in `Bash` tool is permission-checked in BOTH the sandbox-ON and sandbox-OFF states (row 2, closed) -- closing the last gap in which a `bashRules` deny/ask rule had no effect on this engine's own tool.
 
 ### Docs updated in this PR (Issue #2368)
 
 This section; `docs/design/multi-user-shared-setup.md`'s "Cross-User Operation Semantics" section (the team-trust paragraph backing decision 4 above); `README.md`'s description of the six unblocked tools and `run_process`'s `bashRules` behavior.
+
+### Docs updated in this PR (Issue #2371)
+
+This section (Final-state table row 2, the column header rename, and the new wire-semantics paragraph above; the Deployment sequencing item 3 above); `packages/shared/src/types/embedded-agent.ts`'s `sandboxConfig` doc comments on both engine arms; `README.md`'s OS-level sandbox bullet; `docs/glossary.md`'s "Bash Permission Gate" entry; `.claude/rules/smoke-verification-embedded.md`'s registration section for `check-embedded-agent-openai-api-srt-wrap.ts`.

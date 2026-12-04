@@ -53,6 +53,18 @@ export interface BuiltinToolContext {
    * sandboxed by this mechanism.
    */
   sandboxWrap?: BashSandboxWrapContext;
+  /**
+   * Layer 2 PR F3a (#2371): the resolved `bashRules` from the SAME
+   * activation-time `init.sandboxConfig` resolution `sandboxWrap` comes
+   * from -- independent of whether the OS-level sandbox itself is enabled
+   * (`config.enabled`). Absent/`undefined` means the server's resolution
+   * was `'unresolved'` (or no config exists at all); `bash.ts`'s `execute`
+   * treats that as empty rules (fail-open), the same posture
+   * `run_process`'s own `CallerCommandContext.bashRules` degrades to on
+   * resolver failure. NOT a security boundary -- see
+   * `@agent-console/shared`'s `bash-permission-matcher.ts` header comment.
+   */
+  bashRules?: { deny: string[]; ask: string[]; allow: string[] };
 }
 
 export interface BuiltinToolResult {

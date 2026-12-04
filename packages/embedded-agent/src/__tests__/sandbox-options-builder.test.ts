@@ -100,6 +100,30 @@ describe('buildSandboxOptions', () => {
     expect(gitCalled).toBe(false);
   });
 
+  // Layer 2 PR F3a (#2371): a non-null config with `enabled: false` (the
+  // server now sends this shape instead of collapsing it to `null`) must
+  // still return `undefined`, attempting no git resolution -- same
+  // contract as the `config === null` case above. Polarity: removing the
+  // `|| !config.enabled` check from `buildSandboxOptions` makes this test
+  // fail (it would instead attempt git resolution and return a
+  // `SandboxSettings` object).
+  it('returns undefined and attempts no git resolution when config is non-null but enabled is false', async () => {
+    let gitCalled = false;
+    const result = await buildSandboxOptions(
+      { ...emptyConfig(), enabled: false },
+      '/does/not/matter',
+      {
+        homeDirImpl: () => HOME,
+        gitRevParseImpl: async () => {
+          gitCalled = true;
+          return '';
+        },
+      },
+    );
+    expect(result).toBeUndefined();
+    expect(gitCalled).toBe(false);
+  });
+
   it('always sets enabled/failIfUnavailable/allowUnsandboxedCommands/allowAllUnixSockets/allowLocalBinding/filesystem.disabled/strictAllowlist regardless of input (Orchestrator directive, #2364 -- closes a settings-sourced widen and a missing-enforcement gap)', async () => {
     const dir = await mkTmp('sandbox-options-plain-');
     const env = await isolatedGitEnv();

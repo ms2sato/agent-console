@@ -5671,18 +5671,24 @@ describe('EmbeddedAgentWorkerService — sandboxConfig wire composition (Layer 2
     expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)?.status).toBe('unresolved');
   });
 
-  it('resolved but disabled -> sandboxConfig: null on the claude-sdk init command', async () => {
+  // Layer 2 PR F3a (#2371): widened from the original D2/E rule -- a
+  // resolved-but-disabled config now carries the FULL config object
+  // (enabled: false preserved), never collapsed to null. Re-adding the old
+  // `&& sandboxConfig.config.enabled` gate to `wireSandboxConfig` makes
+  // this test fail (polarity confirmed).
+  it('resolved but disabled -> sandboxConfig carries the FULL config object (enabled: false preserved) on the claude-sdk init command', async () => {
     const resolvedConfig = {
       enabled: false,
       filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
       network: { allowedDomains: [], deniedDomains: [] },
-      bashRules: { deny: [], allow: [], ask: [] },
+      bashRules: { deny: ['rm *'], allow: [], ask: [] },
     };
     const h = setup({ definition: SDK_DEFINITION, resolveSandboxConfigFnOverride: async () => resolvedConfig });
     await h.service.activate(h.sessionId, h.workerId);
 
     const first = JSON.parse(h.fake.stdinWrites[0]);
-    expect(first.sandboxConfig).toBeNull();
+    expect(first.sandboxConfig).toEqual(resolvedConfig);
+    expect(first.sandboxConfig.enabled).toBe(false);
   });
 
   it('resolved and enabled -> sandboxConfig carries the exact config object on the claude-sdk init command', async () => {
@@ -5714,19 +5720,24 @@ describe('EmbeddedAgentWorkerService — sandboxConfig wire composition (Layer 2
     expect(first.sandboxConfig).toBeNull();
   });
 
-  it('resolved but disabled -> sandboxConfig: null on the openai-api init command', async () => {
+  // Layer 2 PR F3a (#2371): same widening as the claude-sdk arm above --
+  // a resolved-but-disabled config now carries the FULL config object,
+  // never collapsed to null, so this engine's `Bash` tool can still read
+  // `bashRules` off it regardless of `enabled`.
+  it('resolved but disabled -> sandboxConfig carries the FULL config object (enabled: false preserved) on the openai-api init command', async () => {
     const resolvedConfig = {
       enabled: false,
       filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
       network: { allowedDomains: [], deniedDomains: [] },
-      bashRules: { deny: [], allow: [], ask: [] },
+      bashRules: { deny: ['rm *'], allow: [], ask: [] },
     };
     const h = setup({ resolveSandboxConfigFnOverride: async () => resolvedConfig });
     await h.service.activate(h.sessionId, h.workerId);
 
     const first = JSON.parse(h.fake.stdinWrites[0]);
     expect(first.engine).toBe('openai-api');
-    expect(first.sandboxConfig).toBeNull();
+    expect(first.sandboxConfig).toEqual(resolvedConfig);
+    expect(first.sandboxConfig.enabled).toBe(false);
   });
 
   it('resolved and enabled -> sandboxConfig carries the exact config object on the openai-api init command', async () => {
@@ -5814,7 +5825,12 @@ describe('EmbeddedAgentWorkerService — ASRT CLI path spawn-env composition (La
     expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
   });
 
-  it('sandboxConfig disabled -> env never carries either key, and openai-api initCommand.sandboxConfig is null', async () => {
+  // Layer 2 PR F3a (#2371): the ASRT env composition still gates on
+  // `enabled` (unchanged -- the srt wrap itself is not engaged when
+  // disabled), but the wire `sandboxConfig` field now carries the FULL
+  // config object rather than null, so this engine's `Bash` tool can still
+  // read `bashRules` off it.
+  it('sandboxConfig disabled -> env never carries either key, and openai-api initCommand.sandboxConfig carries the FULL config object', async () => {
     const resolveAsrtCliPathFnOverride = mock(() => ({ path: '/opt/asrt/dist/cli.js', source: 'env' as const }));
     const h = setup({
       resolveSandboxConfigFnOverride: async () => disabledConfig,
@@ -5827,7 +5843,7 @@ describe('EmbeddedAgentWorkerService — ASRT CLI path spawn-env composition (La
     expect('ASRT_CLI_PATH' in (opts.env ?? {})).toBe(false);
     expect('ASRT_BUN_PATH' in (opts.env ?? {})).toBe(false);
     const first = JSON.parse(h.fake.stdinWrites[0]);
-    expect(first.sandboxConfig).toBeNull();
+    expect(first.sandboxConfig).toEqual(disabledConfig);
   });
 
   it('sandboxConfig unresolved -> env never carries either key', async () => {

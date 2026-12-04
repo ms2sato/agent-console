@@ -425,13 +425,14 @@ async function initializeLoop(
       const builtins = resolveEnabledBuiltinTools(init.enabledTools);
       // Layer 2 PR E (#2365): build the OS-level sandbox wrap for this
       // engine's own `Bash` tool. `init.sandboxConfig` is `null` when the
-      // server-resolved policy is disabled or unresolved (the server's own
-      // reduction, embedded-agent-worker-service.ts) --
-      // `buildSrtSandboxWrapContext` then returns `undefined`, leaving
-      // `ctx.sandboxWrap` unset (byte-identical to before this PR). An
-      // `'unavailable'` result is NOT fatal -- the worker still starts;
-      // only a `Bash` call fails closed, per call, until the deployment's
-      // `ASRT_CLI_PATH`/`ASRT_BUN_PATH` are fixed.
+      // server-resolved policy is unresolved, or carries `enabled: false`
+      // (Layer 2 PR F3a, #2371 -- the server no longer collapses a
+      // resolved-but-disabled config to `null`) -- `buildSrtSandboxWrapContext`
+      // returns `undefined` in both cases, leaving `ctx.sandboxWrap` unset
+      // (byte-identical to before this PR). An `'unavailable'` result is
+      // NOT fatal -- the worker still starts; only a `Bash` call fails
+      // closed, per call, until the deployment's `ASRT_CLI_PATH`/
+      // `ASRT_BUN_PATH` are fixed.
       const sandboxWrap = await factories.buildSrtSandboxWrapContext(init.sandboxConfig, init.context.cwd);
       if (sandboxWrap?.status === 'unavailable') {
         io.logError(
@@ -448,6 +449,12 @@ async function initializeLoop(
           // only -- see BuiltinToolContext.memoryRoot).
           memoryRoot: init.context.memoryDir,
           sandboxWrap,
+          // Layer 2 PR F3a (#2371): threaded from the SAME `init.sandboxConfig`
+          // as `sandboxWrap` above, independent of `config.enabled` -- this
+          // engine's `Bash` tool permission-checks every command regardless
+          // of whether the OS-level sandbox wrap itself is active. Absent
+          // when `init.sandboxConfig` is `null` (unresolved server-side).
+          bashRules: init.sandboxConfig?.bashRules,
         },
         ruleActivator,
         onNameCollision: (name) =>

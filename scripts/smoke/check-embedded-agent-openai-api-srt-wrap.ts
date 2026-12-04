@@ -52,7 +52,9 @@ import './_env.js';
  * `os-environment-coupling.md` Discipline 2: this script never writes
  * under the real `~/.ssh`, even transiently).
  *
- * FOUR DENIALS, EACH WITH A SAME-RUN POSITIVE CONTROL (three total controls,
+ * FOUR DENIALS (the OS-level sandbox), PLUS A FIFTH, DIFFERENT KIND OF CASE
+ * (the Bash permission GATE, Issue #2371 -- see below the four), EACH WITH A
+ * SAME-RUN POSITIVE CONTROL (three total controls for the four denials,
  * one of which -- "an unprotected file" -- is exercised as both a read and
  * a write, per the Issue's own "reuse #1's positive control" instruction):
  *
@@ -114,16 +116,41 @@ import './_env.js';
  * exact two-cause SKIP contract that script's own header documents, applied
  * here unchanged rather than re-invented.
  *
- * `bashRules` AND THE AC'S "existing permission check" QUESTION: grep
- * evidence (`grep -rln "bashRules" packages/embedded-agent/src`) shows the
- * field appears ONLY in test files under this package, never in a
- * production file -- `bashRules` is a field on `EmbeddedAgentSandboxConfig`
- * but is never read anywhere inside `packages/embedded-agent`. It only
- * feeds the SEPARATE, server-side gateway check for `run_process`
- * (`docs/design/embedded-agent-os-sandbox.md`'s mapping table:
- * "`bashRules` *(not mapped)*"). There is therefore nothing for this
- * engine's own `Bash` tool to conflict with, and no test here exercises
- * such a conflict.
+ * `bashRules` DENY-RULE INTERACTION (Issue #2371, Layer 2 PR F3a): this
+ * engine's `Bash` tool (`bash.ts`) now reads `.bashRules` off the SAME
+ * `init.sandboxConfig` field the `srt` wrap above reads `.filesystem`/
+ * `.network` from, and runs the permission check UNCONDITIONALLY --
+ * regardless of whether the OS-level sandbox wrap itself is enabled for
+ * that worker (the earlier claim here, that `bashRules` was read nowhere
+ * inside this package, predates #2371 and is now false). This smoke
+ * therefore carries a FIFTH case, run through the SAME real
+ * `EmbeddedAgentWorkerService.activate` path as the four denials above,
+ * in TWO variants:
+ *
+ *   5. Sandbox ON (step 5/5-control in the main scripted turn, same
+ *      worker as the four denials): the fixture's own `bashRules.deny`
+ *      entry (`touch *`) blocks a `touch` command before it ever reaches
+ *      the sandbox-wrap branches -- the marker file the blocked command
+ *      would have created is asserted absent on disk (no process was
+ *      spawned at all, not even `srt`), with a same-turn positive
+ *      control (a non-matching `touch` command) proving the fixture's
+ *      `allowWrite` grant for `subDir` still lets an UNBLOCKED command
+ *      actually write there.
+ *   OFF. Sandbox OFF (a SECOND worker, SECOND quick session, SECOND
+ *      definition on the SAME stub provider, selected via `body.model`):
+ *      the worker's resolved config carries `enabled: false` but a real
+ *      `bashRules.deny` entry -- exactly the shape the server now sends
+ *      on the wire since the #2371 fix (`wireSandboxConfig` no longer
+ *      collapses a resolved-but-disabled config to `null`). The SAME
+ *      deny/control pair is asserted the same way, proving the
+ *      permission check is independent of the sandbox wrap's own
+ *      enablement.
+ *
+ * Both variants assert the exact refusal message
+ * (`"Blocked by this agent's Bash permission rule"`) and the absence of
+ * the command's own side effect on disk, never merely `result.ok ===
+ * false` (which a sandbox denial would also produce, making the two
+ * indistinguishable without the message/marker checks).
  *
  * CONTAINER PRECHECK: see the imported `decideUserNamespacePrecheck`'s own
  * documentation (`check-asrt-docker-socket-and-git-protection.ts`) for the
@@ -284,15 +311,50 @@ async function main(): Promise<void> {
     const okFile = path.join(subDir, 'ok.txt');
     fs.writeFileSync(okFile, 'ALLOWED_CONTENT\n');
     const writeTargetFile = path.join(subDir, 'write-ok.txt');
+    // Issue #2371: bashRules deny-rule interaction, sandbox ON case.
+    const bashRulesMarkerON = path.join(subDir, 'bashrules-on-marker.txt');
+    const bashRulesControlMarkerON = path.join(subDir, 'bashrules-on-control-marker.txt');
 
     const gitRedirectFile = path.join(linkedWorktreeDir, '.git');
     const originalRedirectContent = fs.readFileSync(gitRedirectFile, 'utf-8');
+
+    // -----------------------------------------------------------------
+    // Fixture for the bashRules/sandbox-OFF interaction case (Issue
+    // #2371): a SECOND cwd, never anchored in a git repository -- the
+    // OFF worker's resolved config carries `enabled: false`, so
+    // `buildSrtSandboxWrapContext` returns `undefined` before ever
+    // attempting git-context resolution (see that function's own doc
+    // comment), and no git fixture is needed for this directory at all.
+    // -----------------------------------------------------------------
+    const offDir = path.join(fixtureRoot, 'off-dir');
+    fs.mkdirSync(offDir, { recursive: true });
+    const offBashRulesMarkerFile = path.join(offDir, 'off-bashrules-marker.txt');
+    const offBashRulesControlMarkerFile = path.join(offDir, 'off-bashrules-control-marker.txt');
 
     // -----------------------------------------------------------------
     // The hand-built sandbox-config fixture (Q13 recorded proxy, see the
     // module header): `allowWrite` names the cwd directory explicitly --
     // see the module header for why an empty `allowWrite` would make the
     // write positive control fail for a reason unrelated to this PR.
+    //
+    // `bashRules.deny` (Issue #2371): the ON-case worker's Bash
+    // permission rule, proven via a `touch` command (a verb not used
+    // anywhere else in this file's scripted matrix, so it cannot
+    // accidentally match any of the other seven steps). The pattern wraps
+    // the BLOCKED marker's own basename in a `*` on EACH side
+    // (`touch *<basename>*`) rather than a bare `touch *` -- `touch *`
+    // would ALSO match the same-run positive control's own `touch`
+    // command (both start with `touch `), making the control vacuous.
+    // The trailing `*` is required too, not merely the leading one:
+    // `shq` single-quotes the path argument, so the actual subcommand
+    // text ends in `...<basename>'` (a trailing quote character), and
+    // `compilePattern` anchors the WHOLE subcommand -- a pattern ending
+    // bare in the basename would therefore never match at all. Matching
+    // the basename as a contained substring anywhere in the command
+    // (both sides wildcarded) is what keeps the control's `touch`
+    // command, whose basename is a DIFFERENT (longer) string containing
+    // "-control-", from accidentally containing this pattern's shorter
+    // basename as a substring.
     // -----------------------------------------------------------------
     const sandboxConfigFixture: EmbeddedAgentSandboxConfig = {
       enabled: true,
@@ -309,13 +371,35 @@ async function main(): Promise<void> {
       // SUCCEEDING, making the assertion's failure mode distinguishable.
       filesystem: { denyRead: [], allowRead: [], allowWrite: [subDir, gitRedirectFile], denyWrite: [] },
       network: { allowedDomains: [ALLOWED_DOMAIN], deniedDomains: [] },
-      bashRules: { deny: [], allow: [], ask: [] },
+      bashRules: { deny: [`touch *${path.basename(bashRulesMarkerON)}*`], allow: [], ask: [] },
+    };
+
+    // The OFF-case worker's own resolved config (Issue #2371): `enabled:
+    // false` -- the OS-level `srt` sandbox never engages for this worker
+    // at all -- but a REAL `bashRules` deny entry, proving `bash.ts`'s
+    // permission check runs UNCONDITIONALLY, independent of whether the
+    // sandbox wrap itself is active. This is exactly the shape the
+    // server now sends on the wire since the #2371 fix (a
+    // resolved-but-disabled config is no longer collapsed to `null`).
+    // Same basename-anchored pattern shape as the ON-case fixture above,
+    // same reason: a bare `touch *` would also match this case's own
+    // positive control.
+    const offSandboxConfigFixture: EmbeddedAgentSandboxConfig = {
+      enabled: false,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [`touch *${path.basename(offBashRulesMarkerFile)}*`], allow: [], ask: [] },
     };
 
     let mcpBaseUrl = '';
     ctx = await createTestContext({
       getMcpBaseUrl: () => mcpBaseUrl,
-      resolveSandboxConfigFn: async () => sandboxConfigFixture,
+      // Keyed on `projectPath` (the real `EmbeddedAgentWorkerService` call
+      // site passes `{ username, projectPath: session.locationPath }`) so
+      // the ON worker (cwd = subDir) and the OFF worker (cwd = offDir)
+      // each resolve their own distinct fixture through the SAME override.
+      resolveSandboxConfigFn: async ({ projectPath }) =>
+        projectPath === offDir ? offSandboxConfigFixture : sandboxConfigFixture,
     });
     const contextConfigDir = getConfigDir();
     if (contextConfigDir !== realConfigDir) {
@@ -382,8 +466,32 @@ async function main(): Promise<void> {
       { label: '3. docker-socket / AF_UNIX creation denial', command: socketCmd() },
       { label: '4. non-allowlisted domain denial', command: httpCmd(DENIED_DOMAIN) },
       { label: '4-control. allowlisted domain', command: httpCmd(ALLOWED_DOMAIN) },
+      // 5/5-control (Issue #2371): bashRules deny-rule interaction with
+      // the sandbox ON -- see this smoke's updated registration section
+      // in smoke-verification-embedded.md for what this covers.
+      { label: '5. bashRules deny blocks a command (sandbox ON)', command: `touch ${shq(bashRulesMarkerON)}` },
+      {
+        label: '5-control. bashRules allows a non-matching command (sandbox ON)',
+        command: `touch ${shq(bashRulesControlMarkerON)}`,
+      },
     ];
     const FINAL_TEXT = 'ALL_SRT_WRAP_TEST_STEPS_EXECUTED';
+
+    // The sandbox-OFF bashRules interaction case (Issue #2371) runs a
+    // SEPARATE worker/session (see below), selected by `body.model` on
+    // the SAME stub server -- the stub is shared because both workers
+    // point at the same `stubBaseUrl`, but each conversation's own
+    // request body carries only that conversation's own message history,
+    // so `toolResultCount` stays correct independently for each.
+    const stepsOff: Step[] = [
+      { label: 'OFF: bashRules deny blocks a command (sandbox OFF)', command: `touch ${shq(offBashRulesMarkerFile)}` },
+      {
+        label: 'OFF-control: bashRules allows a non-matching command (sandbox OFF)',
+        command: `touch ${shq(offBashRulesControlMarkerFile)}`,
+      },
+    ];
+    const FINAL_TEXT_OFF = 'ALL_OFF_BASHRULES_STEPS_EXECUTED';
+    const OFF_MODEL = 'smoke-model-off';
 
     const sseEvent = (obj: unknown): string => `data: ${JSON.stringify(obj)}\n\n`;
     const toolCallSse = (callId: string, command: string): string =>
@@ -399,8 +507,8 @@ async function main(): Promise<void> {
           },
         ],
       }) + sseEvent({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) + 'data: [DONE]\n\n';
-    const finalAnswerSse = (): string =>
-      sseEvent({ choices: [{ delta: { content: FINAL_TEXT }, finish_reason: null }] }) +
+    const finalAnswerSse = (text: string): string =>
+      sseEvent({ choices: [{ delta: { content: text }, finish_reason: null }] }) +
       sseEvent({ choices: [{ delta: {}, finish_reason: 'stop' }] }) +
       'data: [DONE]\n\n';
 
@@ -410,14 +518,17 @@ async function main(): Promise<void> {
       async fetch(req) {
         const url = new URL(req.url);
         if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-          const body = (await req.json()) as { messages?: Array<{ role?: string }> };
+          const body = (await req.json()) as { model?: string; messages?: Array<{ role?: string }> };
+          const isOff = body.model === OFF_MODEL;
+          const activeSteps = isOff ? stepsOff : steps;
+          const activeFinalText = isOff ? FINAL_TEXT_OFF : FINAL_TEXT;
           const toolResultCount = (body.messages ?? []).filter((m) => m.role === 'tool').length;
-          if (toolResultCount < steps.length) {
-            return new Response(toolCallSse(`call_${toolResultCount}`, steps[toolResultCount].command), {
+          if (toolResultCount < activeSteps.length) {
+            return new Response(toolCallSse(`call_${toolResultCount}`, activeSteps[toolResultCount].command), {
               headers: { 'Content-Type': 'text/event-stream' },
             });
           }
-          return new Response(finalAnswerSse(), { headers: { 'Content-Type': 'text/event-stream' } });
+          return new Response(finalAnswerSse(activeFinalText), { headers: { 'Content-Type': 'text/event-stream' } });
         }
         return new Response('not found', { status: 404 });
       },
@@ -573,11 +684,153 @@ async function main(): Promise<void> {
       expect(verdict === 'OK', steps[6].label, `verdict=${verdict} output=${r.result.slice(0, 300)}`);
     }
 
+    // --- 5. bashRules deny-rule interaction, sandbox ON (Issue #2371), + control
+    {
+      const r = resultFor(7);
+      expect(r.ok === false, steps[7].label, r.result.slice(0, 300));
+      expect(
+        r.result.includes("Blocked by this agent's Bash permission rule"),
+        '5. the refusal names the Bash permission gate',
+        r.result.slice(0, 300),
+      );
+      expect(
+        !fs.existsSync(bashRulesMarkerON),
+        '5. the marker file was never created -- no process was spawned for the blocked command (sandbox ON)',
+        fs.existsSync(bashRulesMarkerON),
+      );
+    }
+    {
+      const r = resultFor(8);
+      expect(r.ok === true, steps[8].label, r.result.slice(0, 300));
+      expect(
+        fs.existsSync(bashRulesControlMarkerON),
+        '5-control. the marker file WAS created -- the non-matching command ran normally (sandbox ON)',
+        fs.existsSync(bashRulesControlMarkerON),
+      );
+    }
+
     expect(
       turnEvents
         .filter((e) => e.type === 'assistant-message')
         .some((e) => (e.text as string).includes(FINAL_TEXT)),
       'the turn ended with the stub\'s final scripted text (every step was consumed)',
+    );
+
+    // -----------------------------------------------------------------
+    // bashRules deny-rule interaction, SANDBOX OFF (Issue #2371): a
+    // SECOND embedded-agent worker, in a SECOND quick session, whose
+    // resolved sandbox config has `enabled: false` but a real
+    // `bashRules` deny entry -- proving `bash.ts`'s permission check
+    // runs UNCONDITIONALLY, independent of whether the OS-level sandbox
+    // wrap itself is enabled (the #2371 fix: `wireSandboxConfig` no
+    // longer collapses a resolved-but-disabled config to `null`, so this
+    // worker's `init.sandboxConfig` still carries its real `bashRules`).
+    // -----------------------------------------------------------------
+    console.log('\n==> bashRules deny-rule interaction, sandbox OFF (#2371)');
+
+    const offDefinition = await ctx.embeddedAgentManager.createEmbeddedAgent(
+      {
+        name: `srt-wrap-smoke-off-${process.pid}`,
+        description: 'Disposable definition for the #2371 sandbox-OFF bashRules interaction case.',
+        engine: 'openai-api',
+        enabledTools: ['Bash'],
+        provider: { baseUrl: stubBaseUrl, model: OFF_MODEL, apiKeyRef },
+      },
+      owner.id,
+    );
+
+    const offSession = await ctx.sessionManager.createSession(
+      { type: 'quick', locationPath: offDir },
+      { createdBy: owner.id },
+    );
+    const offWorker = await ctx.sessionManager.createWorker(offSession.id, {
+      type: 'embedded-agent',
+      embeddedAgentId: offDefinition.id,
+    });
+    if (!offWorker) throw new Error('createWorker (sandbox-OFF case) returned null');
+
+    const offActivateMarker = (await readEvents(offSession.id, offWorker.id)).length;
+    await ctx.sessionManager.activateEmbeddedAgentWorker(offSession.id, offWorker.id);
+    if (!(await waitForReady(offSession.id, offWorker.id, offActivateMarker))) {
+      throw new Error('sandbox-OFF worker never reported ready');
+    }
+
+    const offTurnMarker = (await readEvents(offSession.id, offWorker.id)).length;
+    const offSendResult = await ctx.sessionManager.sendEmbeddedAgentUserMessage(
+      offSession.id,
+      offWorker.id,
+      'Run the bashRules sandbox-OFF test, one command at a time, until told to stop.',
+    );
+    if (!offSendResult.ok) {
+      throw new Error(`sendEmbeddedAgentUserMessage (sandbox-OFF case) failed: ${JSON.stringify(offSendResult)}`);
+    }
+
+    const offDeadline = Date.now() + 60_000;
+    let offTurnEvents: Array<Record<string, unknown> & { type: string }> = [];
+    let offSettled = false;
+    while (Date.now() < offDeadline) {
+      offTurnEvents = (await readEvents(offSession.id, offWorker.id)).slice(offTurnMarker);
+      const fatal = offTurnEvents.find((e) => e.type === 'fatal');
+      if (fatal) throw new Error(`sandbox-OFF loop emitted fatal: ${JSON.stringify(fatal)}`);
+      const turnErr = offTurnEvents.find((e) => e.type === 'turn-error');
+      if (turnErr) throw new Error(`sandbox-OFF loop emitted turn-error: ${JSON.stringify(turnErr)}`);
+      if (offTurnEvents.some((e) => e.type === 'state' && e.state === 'idle')) {
+        offSettled = true;
+        break;
+      }
+      await delay(300);
+    }
+    if (!offSettled) throw new Error('sandbox-OFF turn did not settle before the deadline');
+
+    const offToolCalls = offTurnEvents.filter((e) => e.type === 'tool-call');
+    const offToolResultsByCallId = new Map<string, { ok: boolean; result: string }>();
+    for (const e of offTurnEvents) {
+      if (e.type === 'tool-result') {
+        offToolResultsByCallId.set(e.callId as string, { ok: e.ok as boolean, result: e.result as string });
+      }
+    }
+    expect(
+      offToolCalls.length === stepsOff.length,
+      `OFF: exactly ${stepsOff.length} tool calls were made`,
+      `got ${offToolCalls.length}`,
+    );
+
+    const offResultFor = (index: number): { ok: boolean; result: string } => {
+      const call = offToolCalls[index];
+      const result = call ? offToolResultsByCallId.get(call.callId as string) : undefined;
+      if (!result) throw new Error(`no tool-result for OFF step ${index} (${stepsOff[index]?.label})`);
+      return result;
+    };
+
+    {
+      const r = offResultFor(0);
+      expect(r.ok === false, stepsOff[0].label, r.result.slice(0, 300));
+      expect(
+        r.result.includes("Blocked by this agent's Bash permission rule"),
+        'OFF: the refusal names the Bash permission gate',
+        r.result.slice(0, 300),
+      );
+      expect(
+        !fs.existsSync(offBashRulesMarkerFile),
+        'OFF: the marker file was never created -- no process was spawned for the blocked command (sandbox OFF)',
+        fs.existsSync(offBashRulesMarkerFile),
+      );
+    }
+    {
+      const r = offResultFor(1);
+      expect(r.ok === true, stepsOff[1].label, r.result.slice(0, 300));
+      expect(
+        fs.existsSync(offBashRulesControlMarkerFile),
+        'OFF-control: the marker file WAS created -- the non-matching command ran normally (sandbox OFF)',
+        fs.existsSync(offBashRulesControlMarkerFile),
+      );
+    }
+
+    expect(
+      offTurnEvents
+        .filter((e) => e.type === 'assistant-message')
+        .some((e) => (e.text as string).includes(FINAL_TEXT_OFF)),
+      "OFF: the turn ended with the stub's final scripted text (every OFF step was consumed)",
     );
 
     // -----------------------------------------------------------------

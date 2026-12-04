@@ -30,13 +30,20 @@ import { buildSrtSandboxConfig } from './sandbox-srt-config.js';
 
 /**
  * The per-activation sandbox-wrap state for the `Bash` tool. `undefined`
- * means the sandbox is disabled for this worker (mirrors
- * `buildSandboxOptions`'s own `undefined`-when-null contract, so `main.ts`
- * can treat "no field on `BuiltinToolContext`" as "sandbox disabled",
- * exactly parallel to how `Options.sandbox` is omitted entirely when
- * undefined). `'unavailable'` means the sandbox IS configured but the
- * `srt` CLI binaries could not be resolved -- every `Bash` call must then
- * fail closed (refuse, never run unsandboxed).
+ * means the sandbox is disabled for this worker -- the config is `null`
+ * (unresolved server-side) OR `config.enabled` is `false` (Layer 2 PR F3a,
+ * #2371: before this PR, `enabled: false` was collapsed into `null` by the
+ * server's own composition, so this function's own `config === null` check
+ * was sufficient; it no longer is, because the server now sends the full
+ * config whenever resolution succeeded, REGARDLESS of `enabled` -- see
+ * `embedded-agent-worker-service.ts`'s `wireSandboxConfig` comment). This
+ * mirrors `buildSandboxOptions`'s own `undefined`-when-disabled contract
+ * (same two-part check there), so `main.ts` can treat "no field on
+ * `BuiltinToolContext`" as "sandbox disabled", exactly parallel to how
+ * `Options.sandbox` is omitted entirely when disabled. `'unavailable'`
+ * means the sandbox IS configured but the `srt` CLI binaries could not be
+ * resolved -- every `Bash` call must then fail closed (refuse, never run
+ * unsandboxed).
  */
 export type BashSandboxWrapContext =
   | {
@@ -86,8 +93,10 @@ export async function resolveSrtBinaryPaths(
 /**
  * Builds the per-activation {@link BashSandboxWrapContext} from the `init`
  * command's `sandboxConfig` and the loop's own `cwd`. Returns `undefined`
- * when `config` is `null` (sandbox disabled or unresolved server-side).
- * Otherwise resolves the `srt` binary paths via {@link resolveSrtBinaryPaths}
+ * when `config` is `null` (unresolved server-side) OR `config.enabled` is
+ * `false` (#2371 -- see {@link BashSandboxWrapContext}'s own doc comment
+ * for why the `enabled` check is needed here now). Otherwise resolves the
+ * `srt` binary paths via {@link resolveSrtBinaryPaths}
  * FIRST, and only then resolves the sandbox context (home dir, git dirs)
  * via the shared `resolveSandboxContext`. Returns `{status: 'unavailable'}`
  * when either binary cannot be resolved, OR when context resolution throws
@@ -122,7 +131,7 @@ export async function buildSrtSandboxWrapContext(
   cwd: string,
   deps: { resolveSandboxContextDeps?: SandboxContextResolverDeps; env?: NodeJS.ProcessEnv } = {},
 ): Promise<BashSandboxWrapContext | undefined> {
-  if (config === null) return undefined;
+  if (config === null || !config.enabled) return undefined;
 
   const binaries = await resolveSrtBinaryPaths(deps.env);
   if (binaries === null) {

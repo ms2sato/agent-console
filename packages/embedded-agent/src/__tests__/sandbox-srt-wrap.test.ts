@@ -107,6 +107,20 @@ describe('buildSrtSandboxWrapContext', () => {
     expect(result).toBeUndefined();
   });
 
+  // Layer 2 PR F3a (#2371): a non-null config with `enabled: false` (the
+  // server now sends this shape instead of collapsing it to `null`) must
+  // still return `undefined`, never resolving binaries or git context --
+  // same contract as the `config === null` case above. Polarity: removing
+  // the `|| !config.enabled` check from `buildSrtSandboxWrapContext` makes
+  // this test fail (it would instead resolve binaries/context and return
+  // `{status: 'unavailable'}` or `{status: 'enabled', ...}`).
+  it('returns undefined when config is non-null but enabled is false, and never resolves binaries or git context', async () => {
+    const result = await buildSrtSandboxWrapContext(emptyConfig({ enabled: false }), '/does/not/matter', {
+      env: { ASRT_BUN_PATH: '/should/not/be/read', ASRT_CLI_PATH: '/should/not/be/read' },
+    });
+    expect(result).toBeUndefined();
+  });
+
   it("returns {status: 'unavailable'} when the srt binaries cannot be resolved", async () => {
     const dir = await mkTmp('srt-wrap-ctx-unavailable-');
     const result = await buildSrtSandboxWrapContext(emptyConfig(), dir, {
