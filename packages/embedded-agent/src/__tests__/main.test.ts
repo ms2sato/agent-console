@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'bun:test';
 import { join } from 'node:path';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as v from 'valibot';
 import { EmbeddedAgentCommandSchema, type EmbeddedAgentEvent } from '@agent-console/shared';
@@ -601,6 +601,87 @@ describe('runLoop — attachmentRoots forwarding into the builtin tool ctx (Issu
     if (toolResult?.type === 'tool-result') {
       expect(toolResult.result).toBe('Access outside session location is not permitted.');
     }
+  });
+});
+
+describe('runLoop — bashRules forwarding into the builtin tool ctx (Layer 2 PR F3a, #2371)', () => {
+  // Proves `initializeLoop`'s `bashRules: init.sandboxConfig?.bashRules` line
+  // -- the deny rule lives on `init.sandboxConfig`, delivered REGARDLESS of
+  // `config.enabled` since this same PR's server-side widening
+  // (`wireSandboxConfig`), and `bash.ts`'s own permission check (unit-tested
+  // exhaustively in `tools/__tests__/bash.test.ts`) is exercised here only to
+  // prove the real end-to-end wiring, not to re-derive its logic. Removing
+  // the `bashRules:` line from `main.ts`'s ctx composition makes
+  // `ctx.bashRules` undefined, `bash.ts` degrades to empty rules, and this
+  // command would run unblocked -- this test fails without that line.
+  class BashThenDoneAdapter implements ProviderAdapter {
+    private calls = 0;
+    constructor(private readonly command: string) {}
+    async *run(): AsyncIterable<ProviderEvent> {
+      this.calls += 1;
+      if (this.calls === 1) {
+        yield { type: 'tool-call', callId: 'c1', name: 'Bash', argsJson: JSON.stringify({ command: this.command }) };
+        yield { type: 'done', finishReason: 'tool_calls' };
+      } else {
+        yield { type: 'text-delta', text: 'done' };
+        yield { type: 'done', finishReason: 'stop' };
+      }
+    }
+  }
+
+  // Same drain-gap shape as the attachmentRoots describe block above (and
+  // the restore-seeding block further down) -- a real multi-step tool turn
+  // needs more than one microtask tick to settle before EOF/shutdown's
+  // unconditional `loop.cancel()` would otherwise discard it.
+  function makeIoWithToolDrainGap(lines: string[]): Captured {
+    const events: EmbeddedAgentEvent[] = [];
+    const errors: string[] = [];
+    const io: LoopIO = {
+      async *readCommands() {
+        for (const line of lines) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          yield line;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      },
+      writeEvent: (event) => events.push(event),
+      logError: (message) => errors.push(message),
+    };
+    return { io, events, errors };
+  }
+
+  it('a deny rule on a resolved-but-disabled init.sandboxConfig.bashRules blocks a real Bash call, no process spawned', async () => {
+    const cwd = await makeTempDir();
+    const markerFile = join(cwd, 'bashrules-forwarding-marker.txt');
+
+    const adapter = new BashThenDoneAdapter(`touch ${markerFile}`);
+    const { io, events } = makeIoWithToolDrainGap([
+      initCommand({
+        enabledTools: ['Bash'],
+        // `enabled: false` -- the resolved-but-disabled shape this PR's
+        // server-side widening now sends on the wire (instead of `null`),
+        // exactly so a real `bashRules` entry still reaches this engine's
+        // `Bash` tool while the OS-level sandbox itself stays off.
+        sandboxConfig: {
+          enabled: false,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: ['touch *'], allow: [], ask: [] },
+        },
+        context: { sessionId: 's', workerId: 'w', cwd },
+      }),
+      JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'run the bash command' }),
+    ]);
+    const factories = makeFactories({ createAdapter: () => adapter });
+
+    expect(await runLoop(io, factories)).toBe(0);
+
+    const toolResult = events.find((e) => e.type === 'tool-result');
+    expect(toolResult).toMatchObject({ ok: false });
+    if (toolResult?.type === 'tool-result') {
+      expect(toolResult.result).toContain("Blocked by this agent's Bash permission rule");
+    }
+    await expect(access(markerFile)).rejects.toThrow();
   });
 });
 
