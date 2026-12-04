@@ -324,6 +324,41 @@ async function main(): Promise<void> {
     fs.writeFileSync(sshMarkerFile, 'SSH_MARKER_CONTENT\n');
 
     // -----------------------------------------------------------------
+    // CodeRabbit follow-up on this PR: `resolveEmbeddedAgentSandboxConfig`'s
+    // user-settings layer (`resolveHomeDir`) resolves the target user's home
+    // directory via the REAL `lookupOsUser` (shells out to `id`/`getent`,
+    // reads `/etc/passwd`) when no `lookupOsUserFn` override is given --
+    // it does NOT consult `process.env.HOME` at all. Without an explicit
+    // override, `resolveRealOrBypassed` below would read the REAL
+    // operator's real home for the user layer, making the OFF/ON-real
+    // bashRules cases flaky and environment-dependent (e.g. a real
+    // `~/.claude/settings.json` `permissions.deny` rule matching `touch`
+    // would wrongly refuse the unrelated positive control). `fakeHomeDir`
+    // is wired in as the user layer's home below via `lookupOsUserFn` --
+    // but first, make the fixture deliberate and verified rather than
+    // merely "happens to be empty": write an explicit, intentionally-empty
+    // `.claude/settings.json` there and read it back, so the OFF/ON-real
+    // cases are provably driven only by `offDir`/`onRealDir`'s own
+    // project-layer settings.json files, never by whatever the user layer
+    // happens to contain.
+    // -----------------------------------------------------------------
+    const fakeHomeSettingsDir = path.join(fakeHomeDir, '.claude');
+    fs.mkdirSync(fakeHomeSettingsDir, { recursive: true });
+    const fakeHomeSettingsFile = path.join(fakeHomeSettingsDir, 'settings.json');
+    const fakeHomeSettingsContent: Record<string, never> = {};
+    fs.writeFileSync(fakeHomeSettingsFile, JSON.stringify(fakeHomeSettingsContent));
+    if (!fs.existsSync(fakeHomeSettingsFile)) {
+      throw new Error(`fixture user-layer settings.json was not written at ${fakeHomeSettingsFile}`);
+    }
+    const fakeHomeSettingsReadBack = JSON.parse(fs.readFileSync(fakeHomeSettingsFile, 'utf-8'));
+    if (JSON.stringify(fakeHomeSettingsReadBack) !== JSON.stringify(fakeHomeSettingsContent)) {
+      throw new Error(
+        `fixture user-layer settings.json did not round-trip as intended-empty: ` +
+          `wrote ${JSON.stringify(fakeHomeSettingsContent)}, read back ${JSON.stringify(fakeHomeSettingsReadBack)}`,
+      );
+    }
+
+    // -----------------------------------------------------------------
     // Fixture: a real scratch repo + a real linked worktree; the worker's
     // cwd is a SUBDIRECTORY of the worktree, never the worktree root.
     // -----------------------------------------------------------------
@@ -451,7 +486,15 @@ async function main(): Promise<void> {
       username: string;
       projectPath: string;
     }): Promise<EmbeddedAgentSandboxConfig> {
-      const config = await resolveEmbeddedAgentSandboxConfig(opts);
+      // `lookupOsUserFn` is pinned to the disposable, verified-empty
+      // `fakeHomeDir` fixture above -- never the real OS lookup -- so the
+      // user-settings layer this call resolves cannot be the real
+      // operator's own `~/.claude/settings.json` (see the fixture's own
+      // comment for why that would be flaky/environment-dependent).
+      const config = await resolveEmbeddedAgentSandboxConfig({
+        ...opts,
+        lookupOsUserFn: async () => ({ uid: 0, homeDir: fakeHomeDir }),
+      });
       if (!expectUnblocked) return config;
       return { ...config, bashRules: { deny: [], allow: [], ask: [] } };
     }
