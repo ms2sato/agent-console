@@ -1,7 +1,6 @@
 import { describe, it, expect, spyOn, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
-import { homedir, tmpdir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { homedir, userInfo } from 'node:os';
 import {
   spawnCallerCommand,
   runCallerHookCommand,
@@ -1317,6 +1316,38 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
     });
   });
 
+  // CodeRabbit follow-up (Issue #2356): `resolveEmbeddedAgentSandboxConfig`'s
+  // home-dir resolution awaits `lookupOsUser`, which used to await its
+  // spawned `id`/`getent`/`dscl` subprocess unconditionally. A stuck account
+  // backend hung this whole function forever -- on the pause path
+  // specifically, `SessionManager.pauseSession` has already stopped the
+  // worker before this await runs, so the hang blocked persistence and
+  // removal from memory indefinitely. This test drives the REAL, now-bounded
+  // `lookupOsUser` (not a thrown-error stub) through the `lookupOsUserFn`
+  // test seam this function exposes, substituting only the spawned
+  // subprocess (a real, never-exiting `sleep`, ignoring the real
+  // `id`/`getent`/`dscl` argv) -- the timeout path, not a thrown error, is
+  // what reaches `sandboxConfig: 'unresolved'` here.
+  it(
+    'a lookup subprocess that never exits -> sandboxConfig resolves to "unresolved" via the TIMEOUT ' +
+      'path (not a thrown error), the same refusal shape as any other resolver failure',
+    async () => {
+      const neverExitingSpawn = ((_args: string[], _opts?: unknown) =>
+        Bun.spawn(['sleep', '100'], { stdout: 'pipe', stderr: 'ignore' })) as typeof Bun.spawn;
+
+      const context = await hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH, {
+        lookupOsUserFn: (username) => osUserLookup.lookupOsUser(username, { timeoutMs: 100, spawnImpl: neverExitingSpawn }),
+      });
+
+      expect(context.bashRules).toBe('unresolved');
+      expect(context.sandboxConfig).toEqual({
+        status: 'unresolved',
+        reason: expect.any(String),
+      });
+    },
+    10_000,
+  );
+
   describe('identity: effective spawn username, not requestUsername unconditionally (CodeRabbit MAJOR, Issue #2356 follow-up)', () => {
     let originalAuthMode: string | undefined;
 
@@ -1998,100 +2029,11 @@ describe('runCallerHookCommand (Issue #2333)', () => {
   // for the measured confirmation.
 });
 
-// Issue #2356, mandatory Step 3: the ASRT sandbox wrap now sits BETWEEN
-// `runCallerHookCommand`'s timeout/process-tree-kill mechanism and the
-// hook's actual command. This describe proves, against a REAL OS process
-// tree (no mocked `Bun.spawn`, no mocked descendant-pid walk), that a
-// timeout still reaches the wrapped command's grandchild -- a fake,
-// `srt`-CLI-shaped script stands in for the real `@anthropic-ai/
-// sandbox-runtime` binary (consistent with every other ASRT test in this
-// file: none of them exercise the real `srt` binary either), but the
-// REAL non-elevated `Bun.spawn` branch and the REAL `terminateHookProcessTree`
-// / `listDescendantPids` / `signalPids` chain run unmodified.
-describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchild through a REAL process tree (Issue #2356 Step 3)', () => {
-  const CONFIG_DIR_ROOT = getConfigDir();
-  const HOOK_ENV = { WORKTREE_NUM: '1', BRANCH: 'main', REPO: 'r', WORKTREE_PATH: '/some/worktree' };
-
-  beforeEach(() => {
-    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
-  });
-
-  afterEach(() => {
-    cleanupMemfs();
-  });
-
-  it(
-    'a timeout SIGTERM/SIGKILLs the fake CLI AND the shell AND the sleep it backgrounds -- the marker file ' +
-      'the sleep would touch is never created',
-    async () => {
-      // A real, throwaway directory on REAL disk (Bun.write always hits
-      // real disk regardless of the memfs mock installed above -- see
-      // `.claude/rules/testing.md`'s static-import-order note and
-      // `mock-fs-helper.ts`'s own header: `Bun.write`/`Bun.file`/`Bun.spawn`
-      // bypass the `fs`/`fs/promises` mock entirely).
-      const scratchDir = join(tmpdir(), `agent-console-hook-kill-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-      const fakeCliPath = join(scratchDir, 'fake-srt-cli.js');
-      const markerPath = join(scratchDir, 'marker');
-
-      // Fake `srt`-shaped CLI: parses `-c <command>`, spawns it as a real
-      // child via a real `sh -c`, and exits with that child's exit code.
-      // This is the exact shape the gateway's own wrapped command invokes
-      // (`exec <bun> <cliPath> --settings <configPath> -c <command>`).
-      await Bun.write(
-        fakeCliPath,
-        [
-          '#!/usr/bin/env bun',
-          'const args = process.argv.slice(2);',
-          "const cIdx = args.indexOf('-c');",
-          'const command = args[cIdx + 1];',
-          "const proc = Bun.spawn(['sh', '-c', command], { stdio: ['inherit', 'inherit', 'inherit'] });",
-          'process.exit(await proc.exited);',
-          '',
-        ].join('\n'),
-      );
-
-      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
-      const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
-
-      // `sleep 5` is deliberately LONGER than the post-call wait window
-      // below (HOOK_KILL_GRACE_MS + margin = ~3s), so an UNKILLED sleep
-      // would still be absent from the marker check too -- that would make
-      // the assertion pass vacuously regardless of whether the kill
-      // mechanism works. The real discriminator is the SECOND wait below,
-      // which is deliberately LONGER than `sleep 5`'s own duration: an
-      // unkilled sleep completes and touches the marker well within it,
-      // while a genuinely killed one never does. (Measured: an earlier
-      // revision of this test used `sleep 10` with only a ~3s total wait
-      // and passed identically whether or not the kill call ran --
-      // confirmed by temporarily disabling `terminateHookProcessTree`'s
-      // call site in production code. This revision's wait windows were
-      // re-measured against that same disabled-kill mutation below.)
-      const result = await runCallerHookCommand({
-        command: `sleep 5 && touch ${markerPath}`,
-        worktreePath: scratchDir,
-        env: HOOK_ENV,
-        context,
-        timeoutMs: 200,
-        deps: {
-          gitImpl: plainCloneGitImpl(scratchDir),
-          resolveAsrtCliPathImpl: () => ({ path: fakeCliPath, source: 'package' as const }),
-        },
-      });
-
-      // (a) timeout result shape.
-      expect(result).toEqual({ success: false, error: 'Command timed out after 200 ms' });
-
-      // (b) wait past HOOK_KILL_GRACE_MS (2000ms, the SIGKILL escalation
-      // delay) plus margin -- and past `sleep 5`'s own full duration, so an
-      // UNKILLED sleep would have completed and touched the marker by now
-      // -- then confirm the real `sleep`'s `touch` never ran. This is
-      // proof the real process tree was killed down to the grandchild, not
-      // just the immediate `sh -c <wrapped command>` child (which, because
-      // the wrap invokes it via `exec`, IS the fake CLI process itself; the
-      // sleep is that process's own child).
-      await new Promise((resolve) => setTimeout(resolve, 7_000));
-      expect(await Bun.file(markerPath).exists()).toBe(false);
-    },
-    15_000,
-  );
-});
+// Issue #2356, mandatory Step 3 (moved to a real-fs sibling file, CodeRabbit
+// follow-up): the REAL-process timeout/process-tree-kill case that used to
+// live here now lives in
+// `caller-command-execution-real-process.test.ts`, in the real-fs second
+// `bun test` invocation (`.claude/rules/test-trigger.md`'s real-fs exception
+// list). It asserts a Bun-binding-level real-process fact (the backgrounded
+// sleep's own pid going ESRCH) that this memfs-process file cannot host
+// without a hidden `Bun.write`-bypasses-the-mock coupling.

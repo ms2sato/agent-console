@@ -253,6 +253,15 @@ export async function hookCallerContextFromOriginSession(
   originSessionId: CallerCommandOriginSessionId,
   requestUsername: string | null | undefined,
   worktreePath: string,
+  /**
+   * Test-only seam: lets a test drive `resolveEmbeddedAgentSandboxConfig`'s
+   * own `lookupOsUserFn` override from HERE, the exact function
+   * `SessionManager.pauseSession` / `WorktreeCreationService` /
+   * `WorktreeDeletionService` all call, without threading a new dependency
+   * through any of those three callers. No production call site passes
+   * this.
+   */
+  deps: { lookupOsUserFn?: LookupOsUserFn } = {},
 ): Promise<CallerCommandContext> {
   let sandboxConfig: CallerCommandContext['sandboxConfig'];
   let bashRules: CallerCommandContext['bashRules'];
@@ -260,6 +269,7 @@ export async function hookCallerContextFromOriginSession(
     const config = await resolveEmbeddedAgentSandboxConfig({
       username: resolveEffectiveSpawnUsername(requestUsername),
       projectPath: worktreePath,
+      lookupOsUserFn: deps.lookupOsUserFn,
     });
     sandboxConfig = { status: 'resolved', config };
     bashRules = config.bashRules;

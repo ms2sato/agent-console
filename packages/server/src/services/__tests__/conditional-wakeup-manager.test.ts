@@ -1323,6 +1323,26 @@ describe('ConditionalWakeupManager', () => {
       });
     }
 
+    /**
+     * Mirror of `withMultiUser` above, for the one test in this block that
+     * asserts SINGLE-user-mode behavior explicitly (CodeRabbit follow-up,
+     * Issue #2356): without this, that test's "AUTH_MODE unset" premise
+     * depended only on whatever this process's environment happened to
+     * already be -- the surrounding `beforeEach`/`afterEach` above manage
+     * timers and `elevatedManager` disposal, not `AUTH_MODE`. If some
+     * earlier test (in this file or process) left `AUTH_MODE=multi-user`
+     * set, this test would silently assert single-user semantics against
+     * an actually-multi-user environment.
+     */
+    function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+      const originalAuthMode = process.env.AUTH_MODE;
+      delete process.env.AUTH_MODE;
+      return fn().finally(() => {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
+      });
+    }
+
     beforeEach(() => {
       jest.useFakeTimers();
     });
@@ -1558,44 +1578,45 @@ describe('ConditionalWakeupManager', () => {
         "settings for the SERVER user's OS account, never for requestUsername (CodeRabbit MAJOR " +
         'follow-up to Issue #2356: requestUsername is only honored when shouldElevateForUser(' +
         'requestUsername) is true, which it never is outside multi-user mode)',
-      async () => {
-        const resolveCalls: Array<{ username: string; projectPath: string }> = [];
-        const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-        const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
-          resolveCalls.push(params);
-          return resolvedConfig;
-        };
-        const { sessionManager, repositoryManager } = fakePolicyManagers({
-          sessions: {
-            'session-1': {
-              type: 'worktree',
-              repositoryId: 'repo-1',
-              workers: [{ id: 'worker-1', type: 'embedded-agent' }],
-              locationPath: '/fake/session-1/worktree',
+      async () =>
+        withSingleUser(async () => {
+          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+            resolveCalls.push(params);
+            return resolvedConfig;
+          };
+          const { sessionManager, repositoryManager } = fakePolicyManagers({
+            sessions: {
+              'session-1': {
+                type: 'worktree',
+                repositoryId: 'repo-1',
+                workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+                locationPath: '/fake/session-1/worktree',
+              },
             },
-          },
-          repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
-        });
-        elevatedManager = new ConditionalWakeupManager(
-          onWakeup,
-          () =>
-            toSpawnAsUserResult({
-              subprocess: fakeImmediateExitSubprocess(0),
-              stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
-            }),
-          sessionManager,
-          repositoryManager,
-          null,
-          resolveEmbeddedAgentSandboxConfigFn,
-        );
+            repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+          });
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            () =>
+              toSpawnAsUserResult({
+                subprocess: fakeImmediateExitSubprocess(0),
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            sessionManager,
+            repositoryManager,
+            null,
+            resolveEmbeddedAgentSandboxConfigFn,
+          );
 
-        const session = sessionManager.getSession('session-1');
-        await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'some-nonexistent-other-user');
+          const session = sessionManager.getSession('session-1');
+          await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'some-nonexistent-other-user');
 
-        expect(resolveCalls).toEqual([
-          { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
-        ]);
-      },
+          expect(resolveCalls).toEqual([
+            { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+          ]);
+        }),
     );
 
     it('resolves the server process\'s own username when requestUsername is null even though session.createdBy resolves to a different DB user, proving policy identity no longer re-derives from createdBy', async () => {

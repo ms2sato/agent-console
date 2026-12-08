@@ -7397,7 +7397,12 @@ describe('SessionManager', () => {
     }
 
     it('pause runs the configured command with resolved variables, the spawn user and the time box', async () => {
-      const executeHookCommand = mock(async () => ({ success: true, output: 'stopped\n' }));
+      const executeHookCommand = mock(
+        async (_cmd: string, _cwd: string, _vars: unknown, _context: CallerCommandContext, _username?: string | null, _timeoutMs?: number) => ({
+          success: true,
+          output: 'stopped\n',
+        }),
+      );
       const { manager, session } = await setup({
         info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
         executeHookCommand,
@@ -7415,13 +7420,27 @@ describe('SessionManager', () => {
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
+      // CodeRabbit follow-up (Issue #2356): the assertion above computes its
+      // own "expected" context by calling the exact production function
+      // under test, so it only proves argument WIRING, not that the policy
+      // resolution itself produced the right value. This literal (matching
+      // the empty memfs fixture `beforeEach` seeds -- no settings.json
+      // planted) is the same pattern as "a deny rule resolved for the pause
+      // hook..." below, applied to the no-deny-rule case.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     // Issue #2333 (Architect correction): the pause/resume caller's own
     // session id, when known, threads into the hook-command context as
     // `originSessionId` rather than the unattributed placeholder.
     it('pause threads the calling session id into the hook context when provided', async () => {
-      const executeHookCommand = mock(async () => ({ success: true, output: 'stopped\n' }));
+      const executeHookCommand = mock(
+        async (_cmd: string, _cwd: string, _vars: unknown, _context: CallerCommandContext, _username?: string | null, _timeoutMs?: number) => ({
+          success: true,
+          output: 'stopped\n',
+        }),
+      );
       const { manager, session } = await setup({
         info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
         executeHookCommand,
@@ -7437,6 +7456,9 @@ describe('SessionManager', () => {
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
+      // See the literal-bashRules note on the sibling test above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     it('resume runs the configured resume command and returns its result with the session', async () => {
@@ -7461,6 +7483,9 @@ describe('SessionManager', () => {
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
+      // See the literal-bashRules note on the pause tests above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     it('resume threads the calling session id into the hook context when provided', async () => {
@@ -7482,6 +7507,9 @@ describe('SessionManager', () => {
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
+      // See the literal-bashRules note on the pause tests above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     // Issue #2356: a deny rule resolved from the pause hook's worktree

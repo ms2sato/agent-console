@@ -44,21 +44,78 @@ export interface OsUserInfo {
 export type LookupOsUserFn = (username: string) => Promise<OsUserInfo | null>;
 
 /**
- * Look up the OS user (uid + home directory) for the given username.
- * Returns null when the user does not exist or the platform is unsupported.
- * Never rejects: all internal failure modes (unsupported platform, `dscl` /
- * `id` / `getent` failures) are caught and folded into a `null` result. This
- * is a property of THIS implementation, not something the `LookupOsUserFn`
- * type enforces for other implementations -- see that type's JSDoc.
+ * Bound on a single spawned lookup subprocess (`id` / `getent` / `dscl`).
+ * These calls are normally near-instant (a local NSS/directory lookup), so a
+ * few seconds is generous headroom for a slow backend (LDAP, a flaky NSS
+ * module) while still bounding a genuinely stuck call -- a caller on the
+ * `hookCallerContextFromOriginSession` path (e.g. `SessionManager.pauseSession`,
+ * which has already stopped the worker before this lookup runs) must not be
+ * blocked indefinitely by it.
  */
-export async function lookupOsUser(username: string): Promise<OsUserInfo | null> {
+const LOOKUP_SUBPROCESS_TIMEOUT_MS = 3_000;
+
+/** Test seam for the spawned lookup subprocess. Defaults to `Bun.spawn`. */
+type SpawnFn = typeof Bun.spawn;
+
+export interface LookupSubprocessOpts {
+  /** Overrides {@link LOOKUP_SUBPROCESS_TIMEOUT_MS} for tests. */
+  timeoutMs?: number;
+  /** Test seam: injected spawn implementation. Defaults to `Bun.spawn`. */
+  spawnImpl?: SpawnFn;
+}
+
+/**
+ * Runs `args` via `spawnImpl` (default `Bun.spawn`), reads its stdout, and
+ * bounds the whole read-plus-exit cycle by `timeoutMs`. On timeout, kills
+ * the subprocess and returns `null` -- the same "could not determine"
+ * signal every other internal failure mode here already folds into --
+ * rather than letting a stuck `id` / `getent` / `dscl` call hang this
+ * function's caller forever.
+ */
+async function readLookupStdoutBounded(args: string[], opts: LookupSubprocessOpts = {}): Promise<string | null> {
+  const { timeoutMs = LOOKUP_SUBPROCESS_TIMEOUT_MS, spawnImpl = Bun.spawn } = opts;
+  const proc = spawnImpl(args, { stdout: 'pipe', stderr: 'ignore' });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // Already gone -- fine, nothing left to bound.
+    }
+  }, timeoutMs);
+  try {
+    const stdout = await new Response(proc.stdout).text();
+    await proc.exited;
+    return timedOut ? null : stdout;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Look up the OS user (uid + home directory) for the given username.
+ * Returns null when the user does not exist, the platform is unsupported,
+ * or a spawned lookup subprocess did not exit within
+ * {@link LOOKUP_SUBPROCESS_TIMEOUT_MS} (bounded via {@link
+ * readLookupStdoutBounded}). Never rejects: all internal failure modes
+ * (unsupported platform, `dscl` / `id` / `getent` failures or timeouts) are
+ * caught and folded into a `null` result. This is a property of THIS
+ * implementation, not something the `LookupOsUserFn` type enforces for
+ * other implementations -- see that type's JSDoc.
+ *
+ * `opts` is a test-only seam (`timeoutMs` / `spawnImpl`) and is not part of
+ * the `LookupOsUserFn` signature -- every call site that threads this
+ * function through as a `LookupOsUserFn` simply never supplies it.
+ */
+export async function lookupOsUser(username: string, opts: LookupSubprocessOpts = {}): Promise<OsUserInfo | null> {
   const platform = os.platform();
 
   try {
     if (platform === 'darwin') {
-      return await lookupMacOsUser(username);
+      return await lookupMacOsUser(username, opts);
     } else if (platform === 'linux') {
-      return await lookupLinuxUser(username);
+      return await lookupLinuxUser(username, opts);
     }
     return null;
   } catch (err) {
@@ -67,15 +124,13 @@ export async function lookupOsUser(username: string): Promise<OsUserInfo | null>
   }
 }
 
-async function lookupMacOsUser(username: string): Promise<OsUserInfo | null> {
+async function lookupMacOsUser(username: string, opts: LookupSubprocessOpts = {}): Promise<OsUserInfo | null> {
   try {
-    const uidProc = Bun.spawn(['dscl', '.', '-read', `/Users/${username}`, 'UniqueID'], { stdout: 'pipe', stderr: 'ignore' });
-    const uidResult = await new Response(uidProc.stdout).text();
-    await uidProc.exited;
+    const uidResult = await readLookupStdoutBounded(['dscl', '.', '-read', `/Users/${username}`, 'UniqueID'], opts);
+    if (uidResult === null) return null;
 
-    const homeProc = Bun.spawn(['dscl', '.', '-read', `/Users/${username}`, 'NFSHomeDirectory'], { stdout: 'pipe', stderr: 'ignore' });
-    const homeResult = await new Response(homeProc.stdout).text();
-    await homeProc.exited;
+    const homeResult = await readLookupStdoutBounded(['dscl', '.', '-read', `/Users/${username}`, 'NFSHomeDirectory'], opts);
+    if (homeResult === null) return null;
 
     const uidMatch = uidResult.match(/UniqueID:\s*(\d+)/);
     const homeMatch = homeResult.match(/NFSHomeDirectory:\s*(.+)/);
@@ -91,18 +146,16 @@ async function lookupMacOsUser(username: string): Promise<OsUserInfo | null> {
   }
 }
 
-async function lookupLinuxUser(username: string): Promise<OsUserInfo | null> {
+async function lookupLinuxUser(username: string, opts: LookupSubprocessOpts = {}): Promise<OsUserInfo | null> {
   try {
-    const idProc = Bun.spawn(['id', '-u', username], { stdout: 'pipe', stderr: 'ignore' });
-    const result = await new Response(idProc.stdout).text();
-    await idProc.exited;
+    const result = await readLookupStdoutBounded(['id', '-u', username], opts);
+    if (result === null) return null;
 
     const uid = parseInt(result.trim(), 10);
     if (isNaN(uid)) return null;
 
-    const getentProc = Bun.spawn(['getent', 'passwd', username], { stdout: 'pipe', stderr: 'ignore' });
-    const homeResult = await new Response(getentProc.stdout).text();
-    await getentProc.exited;
+    const homeResult = await readLookupStdoutBounded(['getent', 'passwd', username], opts);
+    if (homeResult === null) return null;
 
     const fields = homeResult.trim().split(':');
     // passwd format: username:x:uid:gid:gecos:home:shell

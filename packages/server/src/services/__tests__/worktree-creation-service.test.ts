@@ -543,15 +543,37 @@ describe('createWorktreeWithSession', () => {
       mockWorktreeService,
     );
 
-    // Issue #2356: `hookCallerContextFromOriginSession` now resolves
-    // sandbox/Bash-permission policy fresh per call -- the expected context
-    // is computed the same way the production call site does, against the
-    // same (empty) memfs state `beforeEach` just seeded.
+    // CodeRabbit follow-up (Issue #2356): this test's AUTH_MODE is NOT
+    // multi-user, so `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
+    // resolves to the SERVER's own OS user regardless of `requestUsername`,
+    // exercising the non-elevated resolution path (elevated identity
+    // resolution is covered separately in `caller-command-execution.test.ts`'s
+    // `withMultiUser` block). The expected context below is a literal, NOT
+    // computed by calling `hookCallerContextFromOriginSession` itself -- a
+    // self-computed "expected" would pass even if the resolution were wrong,
+    // since both sides would compute it identically. The literal is what
+    // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
+    // empty memfs state `beforeEach` seeds (no managed/project/user settings
+    // files exist, so every layer is absent and every list is empty).
     expect(mockExecuteHookCommand).toHaveBeenCalledWith(
       'npm install',
       CREATED_PATH,
       { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
-      await hookCallerContextFromOriginSession(null, 'alice', CREATED_PATH),
+      {
+        callerKind: 'terminal-agent',
+        originSessionId: null,
+        isDesignatedOrchestrator: false,
+        sandboxConfig: {
+          status: 'resolved',
+          config: {
+            enabled: false,
+            filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+            network: { allowedDomains: [], deniedDomains: [] },
+            bashRules: { deny: [], allow: [], ask: [] },
+          },
+        },
+        bashRules: { deny: [], allow: [], ask: [] },
+      } satisfies CallerCommandContext,
       'alice',
     );
   });

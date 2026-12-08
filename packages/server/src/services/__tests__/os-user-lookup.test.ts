@@ -50,4 +50,29 @@ describe('lookupOsUser', () => {
 
     await expect(lookupOsUser(fakeUsername)).resolves.toBeNull();
   });
+
+  // Issue #2356 CodeRabbit follow-up: `lookupLinuxUser` / `lookupMacOsUser`
+  // used to await a spawned `id` / `getent` / `dscl` subprocess with no
+  // bound at all. A stuck account backend hung `lookupOsUser` forever,
+  // which on the `hookCallerContextFromOriginSession` -> pause path blocks
+  // `SessionManager.pauseSession` after it has already stopped the worker.
+  // `spawnImpl` (a test-only seam, not part of `LookupOsUserFn`'s public
+  // contract) lets this test substitute a real, never-exiting subprocess
+  // for the real `id`/`getent`/`dscl` call WITHOUT depending on platform
+  // (the fake ignores whatever argv `lookupOsUser` built and always spawns
+  // a long `sleep` instead), so this test runs on both supported platforms.
+  it.skipIf(!isSupported)('a spawned lookup subprocess that never exits resolves to null within the bound, not forever', async () => {
+    const neverExitingSpawn = ((_args: string[], _opts?: unknown) =>
+      Bun.spawn(['sleep', '100'], { stdout: 'pipe', stderr: 'ignore' })) as typeof Bun.spawn;
+
+    const start = Date.now();
+    const result = await lookupOsUser('whoever', { timeoutMs: 100, spawnImpl: neverExitingSpawn });
+    const elapsed = Date.now() - start;
+
+    expect(result).toBeNull();
+    // Well within the 100ms bound plus generous scheduling margin -- nowhere
+    // close to the real `sleep 100`'s 100-SECOND duration, proving the
+    // subprocess was actually killed rather than merely abandoned.
+    expect(elapsed).toBeLessThan(5_000);
+  }, 10_000);
 });
