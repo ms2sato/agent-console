@@ -546,7 +546,7 @@ Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an 
 
 | # | Path | ON: sandboxed? | Permission check? (ON and OFF) | Closed by |
 |---|---|---|---|---|
-| 1 | Built-in `Bash`, claude-sdk engine | yes (D2) | **gap**: `bypassPermissions`, no check | F3b (separate Issue; needs an SDK hook measurement first) |
+| 1 | Built-in `Bash`, claude-sdk engine | yes (D2) | yes (F3b) | Issue #2373 |
 | 2 | Built-in `Bash`, openai-api engine | yes (E) | yes (F3a) | **this PR** |
 | 3 | `run_process`, terminal-agent caller | yes (C) | yes | already correct |
 | 4 | `run_process`, embedded caller | yes (C) | **gap**: `bashRules` left `null` | **this PR** |
@@ -568,7 +568,7 @@ Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has r
 ### Deployment sequencing
 
 1. This PR merges through the normal flow. No owner gate: no DDL and no deploy-script change.
-2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR) when the calling worker's sandbox resolution has already resolved; a worker whose resolution has not yet resolved (or stays `'unresolved'`) runs unchecked too -- this originally listed rows 1, 2, 6 and 7 as staying unchecked until F3a, F3b, #2334 and #2356 landed; row 2 is updated below, now that #2371 (F3a) has landed -- so only rows 1, 6 and 7 still run unchecked, until F3b, #2334 and #2356 land respectively. The owner has accepted this transitional state.
+2. After deploy, embedded callers can use the six tools at once (row 8, unblocked). With the sandbox OFF, `run_process` is permission-checked (row 4, this PR) when the calling worker's sandbox resolution has already resolved; a worker whose resolution has not yet resolved (or stays `'unresolved'`) runs unchecked too -- this originally listed rows 1, 2, 6 and 7 as staying unchecked until F3a, F3b, #2334 and #2356 landed; rows 1 and 2 are updated below, now that #2371 (F3a) and #2373 (F3b) have both landed -- so only rows 6 and 7 still run unchecked, until #2334 and #2356 land respectively. The owner has accepted this transitional state.
 3. Issue [#2371](https://github.com/ms2sato/agent-console/issues/2371) (F3a) merges through the normal flow, same as item 1: no owner gate, no DDL, no `API_SCHEMA_VERSION` move (a doc-comment-only edit to a file inside its hashed closure was verified byte-identical before and after). After deploy, the openai-api engine's built-in `Bash` tool is permission-checked in BOTH the sandbox-ON and sandbox-OFF states (row 2, closed) -- closing the last gap in which a `bashRules` deny/ask rule had no effect on this engine's own tool.
 
 ### Docs updated in this PR (Issue #2368)
@@ -578,3 +578,9 @@ This section; `docs/design/multi-user-shared-setup.md`'s "Cross-User Operation S
 ### Docs updated in this PR (Issue #2371)
 
 This section (Final-state table row 2, the column header rename, and the new wire-semantics paragraph above; the Deployment sequencing item 3 above); `packages/shared/src/types/embedded-agent.ts`'s `sandboxConfig` doc comments on both engine arms; `README.md`'s OS-level sandbox bullet; `docs/glossary.md`'s "Bash Permission Gate" entry; `.claude/rules/smoke-verification-embedded.md`'s registration section for `check-embedded-agent-openai-api-srt-wrap.ts`.
+
+**Issue [#2373](https://github.com/ms2sato/agent-console/issues/2373) (Layer 2 PR F3b) closes row 1**, the last `Bash`-tool gap: a `PreToolUse` hook registered in `sdk-engine.ts`'s `buildOptions()` runs `checkBashPermission` against `SdkEngineDeps.bashRules` (threaded from the SAME `init.sandboxConfig?.bashRules` field row 2's fix reads) and maps a `'blocked'` result onto a hook-level `permissionDecision: 'deny'` -- the only interception point available on this engine, since it does not own its own tool execution (the SDK's internal loop runs `Bash` directly, under `permissionMode: 'bypassPermissions'`). Step 0's probe (`scripts/smoke/probe-sdk-pretooluse-bash-permission-gate.ts`) measured that a `PreToolUse` deny blocks the native `Bash` tool under that exact permission mode, and that `canUseTool` is never consulted once a hook denies -- confirming the hook-based design was the only viable one before any implementation started. No wire or schema change: `bashRules` was already reaching the subprocess via `init.sandboxConfig` (#2371's widening), so this PR is pure consumption on the `claude-sdk` engine's own side.
+
+### Docs updated in this PR (Issue #2373)
+
+This section (Final-state table row 1, the Deployment sequencing item 2 above, and this paragraph); `packages/shared/src/types/embedded-agent.ts`'s `sandboxConfig` doc comment on the `claude-sdk` arm; `README.md`'s Bash Permission Gate bullet; `docs/glossary.md`'s "Bash Permission Gate" entry; `.claude/rules/smoke-verification-sdk-probes.md`'s registration section for `probe-sdk-pretooluse-bash-permission-gate.ts`; `.claude/rules/smoke-verification-embedded.md`'s registration section for the shipping-path smoke (`check-embedded-agent-claude-sdk-bash-permission-gate.ts`).

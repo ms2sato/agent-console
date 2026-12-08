@@ -502,15 +502,20 @@ export type EmbeddedAgentCommand =
        * them in the wrong process, the exact bug PR C's Overlay 3
        * correction fixed for the gateway.
        *
-       * `bashRules` does NOT reach this engine's own `Bash` tool through
-       * this field -- the `claude-sdk` engine uses the SDK's own native
-       * `Bash` tool (not the `BuiltinToolContext` mechanism), and wiring a
-       * permission check into that native tool is separate, not-yet-started
-       * future work (`docs/design/embedded-agent-os-sandbox.md`'s
-       * Final-state table, row "F3b": needs an SDK hook measurement
-       * first). Contrast the `openai-api` arm's own `sandboxConfig` field
-       * above, whose doc comment states where `.bashRules` IS consumed
-       * today (`bash.ts`, #2371).
+       * `bashRules` reaches this engine's own `Bash` tool too, but not
+       * through the `BuiltinToolContext` mechanism the `openai-api` arm
+       * uses (this engine uses the SDK's native `Bash` tool, not a
+       * builtin): Layer 2 PR F3b (#2371's sibling, #2373) threads
+       * `.bashRules` from THIS field into `SdkEngineDeps.bashRules`
+       * (`main.ts`'s claude-sdk branch), enforced via a `PreToolUse` hook in
+       * `sdk-engine.ts`'s `buildOptions()` -- the only interception point
+       * available on an engine that does not own its own tool execution
+       * (confirmed by `scripts/smoke/probe-sdk-pretooluse-bash-permission-gate.ts`'s
+       * Step 0 probe: a hook denial blocks the native `Bash` tool even
+       * under `permissionMode: 'bypassPermissions'`). Contrast the
+       * `openai-api` arm's own `sandboxConfig` field above, whose doc
+       * comment states where `.bashRules` is consumed on that arm
+       * (`bash.ts`, #2371).
        *
        * Same field, same reduction, same rationale on the `openai-api` arm
        * (defined on that arm above): PR E wraps this engine's own `Bash`

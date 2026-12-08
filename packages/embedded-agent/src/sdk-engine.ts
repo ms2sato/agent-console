@@ -41,6 +41,7 @@ import { spawn } from 'node:child_process';
 import * as v from 'valibot';
 import { z } from 'zod';
 import {
+  checkBashPermission,
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   SDK_TODO_WRITE_TOOL_NAME,
   type EmbeddedAgentAttachment,
@@ -487,6 +488,26 @@ export interface SdkEngineDeps {
    * this interface.
    */
   sandboxOptions?: SandboxSettings;
+  /**
+   * Layer 2 PR F3b (#2373): this agent's OWN Claude Code Bash permission
+   * rules (deny/ask/allow), enforced against the SDK's NATIVE `Bash` tool
+   * via a `PreToolUse` hook in `buildOptions()` -- UNCONDITIONALLY,
+   * regardless of whether the OS-level sandbox ({@link sandboxOptions}
+   * above) is enabled or disabled for this worker (the "Final-state
+   * principle" in `docs/design/embedded-agent-os-sandbox.md`). This engine
+   * does not own its own tool execution (the SDK's internal loop runs
+   * `Bash` directly), so a hook is the only interception point available --
+   * confirmed by Step 0's probe
+   * (`scripts/smoke/probe-sdk-pretooluse-bash-permission-gate.ts`): a
+   * `PreToolUse` hook's `permissionDecision: 'deny'` blocks the native
+   * `Bash` tool even under `permissionMode: 'bypassPermissions'` (P1), and
+   * `canUseTool` is never consulted once a hook denies (P4). Built by the
+   * CALLER (`main.ts`) -- `init.sandboxConfig?.bashRules ?? { deny: [],
+   * ask: [], allow: [] }`, the same fail-open-on-unresolved posture
+   * `bash.ts`'s own fallback uses on the `openai-api` arm. REQUIRED, not
+   * optional, since the caller already applies the default.
+   */
+  bashRules: { deny: string[]; ask: string[]; allow: string[] };
 }
 
 /**
@@ -917,6 +938,43 @@ export class SdkEngine implements ClaudeSdkEngine {
       // token counts but not the words. Both are needed for one marker --
       // see `pendingCompactBoundary`.
       hooks: {
+        // Layer 2 PR F3b (#2373): this agent's own Bash permission rules
+        // (deny/ask/allow), enforced against the SDK's NATIVE `Bash` tool.
+        // `matcher: 'Bash'` (rather than in-callback filtering, the style
+        // `PostCompact`/`PostToolUse` below use) because Step 0's P5 arm
+        // measured it correctly scopes the hook to `Bash` calls only, never
+        // firing for a sibling tool call in the same turn -- this hook has
+        // no reason to run at all for a non-`Bash` tool, unlike
+        // `PostToolUse`'s `RuleActivator`, which is itself the thing that
+        // decides whether a tool name matches. See `SdkEngineDeps.bashRules`'s
+        // doc comment for the full rationale and the probe that established
+        // the premise. `command` is read off `tool_input.command` -- the
+        // field name Step 0's P5(b) confirmed empirically (the vendored
+        // `sdk.d.ts` types `tool_input` as untyped `unknown`).
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [
+              async (input): Promise<SyncHookJSONOutput> => {
+                if (input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash') return { continue: true };
+                const command = String((input.tool_input as Record<string, unknown> | undefined)?.command ?? '');
+                const permission = checkBashPermission(command, this.deps.bashRules);
+                if (permission.decision === 'blocked' && permission.matchedRule) {
+                  const { matchedRule } = permission;
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      permissionDecision: 'deny',
+                      permissionDecisionReason: `Blocked by this agent's Bash permission rule "${matchedRule.pattern}" (${matchedRule.mode}). Matched subcommand: "${matchedRule.subcommand}"`,
+                    },
+                  };
+                }
+                return { continue: true };
+              },
+            ],
+          },
+        ],
         PostCompact: [
           {
             hooks: [

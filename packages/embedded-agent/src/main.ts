@@ -846,6 +846,13 @@ async function initializeLoop(
       cwd: init.context.cwd,
       model: init.provider.model,
       sandboxOptions,
+      // Layer 2 PR F3b (#2373): this agent's own Bash permission rules,
+      // enforced against the SDK's native `Bash` tool via a `PreToolUse`
+      // hook (see `SdkEngineDeps.bashRules`'s doc comment), independent of
+      // `config.enabled` -- the same fail-open-on-unresolved default the
+      // `openai-api` arm's `bash.ts` falls back to. Absent only when
+      // `init.sandboxConfig` is `null` (unresolved server-side).
+      bashRules: init.sandboxConfig?.bashRules ?? { deny: [], ask: [], allow: [] },
       systemPromptAppend,
       enabledTools: init.enabledTools,
       mcp: init.mcp,

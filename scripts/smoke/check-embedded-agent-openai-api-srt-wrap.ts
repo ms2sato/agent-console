@@ -491,9 +491,25 @@ async function main(): Promise<void> {
       // user-settings layer this call resolves cannot be the real
       // operator's own `~/.claude/settings.json` (see the fixture's own
       // comment for why that would be flaky/environment-dependent).
+      //
+      // CodeRabbit follow-up on PR #2374 (same gap, found there, confirmed
+      // here by grep and fixed in the same PR per Orchestrator directive):
+      // this call left `managedSettingsPath` / `managedSettingsDropInDir`
+      // at their defaults -- the REAL host's `/etc/claude-code/managed-
+      // settings.json` / `.d/` dir, the HIGHEST-precedence layer -- so a
+      // real managed `sandbox.enabled` or `permissions` rule on the
+      // invoking host could silently override the project-local fixtures
+      // this script plants, making the OFF/ON-real split flaky and
+      // environment-dependent (the same class of gap
+      // `check-embedded-agent-sandbox-config-resolution.ts`'s own header
+      // warns about). These two paths are deliberately never created --
+      // `readFileDirectOrNull` treats ENOENT as "no managed layer", so a
+      // disposable, guaranteed-absent path is sufficient.
       const config = await resolveEmbeddedAgentSandboxConfig({
         ...opts,
         lookupOsUserFn: async () => ({ uid: 0, homeDir: fakeHomeDir }),
+        managedSettingsPath: path.join(fixtureRoot!, 'empty-managed-settings.json'),
+        managedSettingsDropInDir: path.join(fixtureRoot!, 'empty-managed-settings.d'),
       });
       if (!expectUnblocked) return config;
       return { ...config, bashRules: { deny: [], allow: [], ask: [] } };
@@ -525,6 +541,17 @@ async function main(): Promise<void> {
     const osUid = process.getuid?.() ?? 0;
     const username = os.userInfo().username;
     const owner = await ctx.userRepository.upsertByOsUid(osUid, username, os.homedir());
+
+    // Confirm the managed-layer isolation above actually produced the
+    // intended OFF/ON-real split -- a regression guard, not an assumption:
+    // if the disposable managed-layer paths were ever wired wrong (or a
+    // future change in the resolver's precedence order let a different
+    // layer win), this fails LOUDLY here, before any worker touching
+    // `offDir`/`onRealDir` is ever activated.
+    const resolvedOff = await resolveRealOrBypassed({ username, projectPath: offDir });
+    expect(resolvedOff.enabled === false, 'pre-activation: OFF case resolves sandbox.enabled === false', resolvedOff.enabled);
+    const resolvedOnReal = await resolveRealOrBypassed({ username, projectPath: onRealDir });
+    expect(resolvedOnReal.enabled === true, 'pre-activation: ON-real case resolves sandbox.enabled === true', resolvedOnReal.enabled);
 
     const apiKeyRef = 'smoke-srt-wrap-key';
     fs.writeFileSync(
