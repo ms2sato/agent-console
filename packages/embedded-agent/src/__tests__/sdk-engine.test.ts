@@ -383,6 +383,10 @@ const baseDeps = (overrides: Partial<SdkEngineDeps> = {}): SdkEngineDeps => ({
   initialAllowedProjectMcpServers: [],
   expectedMcpServerNames: { userLocal: new Set(), unavailable: false },
   agents: {},
+  // Layer 2 PR F3b (#2373): empty by default (nothing denied/asked/allowed
+  // specially) so tests not about the Bash permission gate see no deny
+  // behavior; the dedicated describe block below overrides this explicitly.
+  bashRules: { deny: [], ask: [], allow: [] },
   ...overrides,
 });
 
@@ -810,6 +814,102 @@ describe('SdkEngine — buildOptions: Options.sandbox (Layer 2 PR D2, #2359)', (
     const { queryFn, captured } = makeFakeQuery([]);
     new SdkEngine(baseDeps({ queryFn, sandboxOptions: undefined }));
     expect('sandbox' in (captured.options ?? {})).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Layer 2 PR F3b (#2373): PreToolUse Bash permission gate
+// ---------------------------------------------------------------------------
+
+const SANDBOX_OPTIONS_ON = {
+  enabled: true,
+  failIfUnavailable: true,
+  allowUnsandboxedCommands: false,
+  filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+  network: { allowedDomains: [], deniedDomains: [] },
+};
+// `SandboxSettings.enabled` is always `true` on a REAL `buildSandboxOptions`
+// return value (it returns `undefined` instead of ever setting
+// `enabled: false` -- see that function's own doc comment), so this exact
+// shape is not production-reachable. It exists only to prove the hook's
+// own logic never branches on `deps.sandboxOptions?.enabled` at all -- the
+// AC's literal "config.enabled true or false" wording -- on top of the
+// undefined/present case above, which covers the actually-reachable shapes.
+const SANDBOX_OPTIONS_OFF = { ...SANDBOX_OPTIONS_ON, enabled: false };
+
+describe('SdkEngine — buildOptions: PreToolUse Bash permission gate (Layer 2 PR F3b, #2373)', () => {
+  it('registers a PreToolUse entry matched on "Bash" in options.hooks', () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn }));
+    expect(captured.options?.hooks?.PreToolUse).toBeDefined();
+    expect(captured.options?.hooks?.PreToolUse?.length).toBeGreaterThan(0);
+    expect(captured.options?.hooks?.PreToolUse?.[0]?.matcher).toBe('Bash');
+  });
+
+  it('denies a Bash command matching a deny rule, with the exact rule/mode/subcommand in the reason', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: { deny: ['rm *'], ask: [], allow: [] } }));
+
+    const result = await firePreToolUseHook(captured.options, 'rm -rf /tmp/x');
+
+    expect(result).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          'Blocked by this agent\'s Bash permission rule "rm *" (deny). Matched subcommand: "rm -rf /tmp/x"',
+      },
+    });
+  });
+
+  it('allows a Bash command that does not match any deny/ask rule', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: { deny: ['rm *'], ask: [], allow: [] } }));
+
+    const result = await firePreToolUseHook(captured.options, 'touch /tmp/x');
+
+    expect(result).toEqual({ continue: true });
+  });
+
+  it('allows every command when bashRules is empty (the default/unresolved posture)', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: { deny: [], ask: [], allow: [] } }));
+
+    const result = await firePreToolUseHook(captured.options, 'rm -rf /tmp/x');
+
+    expect(result).toEqual({ continue: true });
+  });
+
+  it('defensively returns { continue: true } for a non-Bash tool_name reaching the callback directly', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: { deny: ['*'], ask: [], allow: [] } }));
+
+    const result = await firePreToolUseHook(captured.options, 'irrelevant', 'Read');
+
+    expect(result).toEqual({ continue: true });
+  });
+
+  it('enforces the SAME deny decision whether deps.sandboxOptions is absent, or present with config.enabled true or false (unconditional, independent of the OS-level sandbox)', async () => {
+    for (const sandboxOptions of [undefined, SANDBOX_OPTIONS_OFF, SANDBOX_OPTIONS_ON]) {
+      const { queryFn, captured } = makeFakeQuery([]);
+      new SdkEngine(baseDeps({ queryFn, sandboxOptions, bashRules: { deny: ['rm *'], ask: [], allow: [] } }));
+
+      const result = await firePreToolUseHook(captured.options, 'rm -rf /tmp/x');
+
+      expect(result?.hookSpecificOutput).toMatchObject({ permissionDecision: 'deny' });
+    }
+  });
+
+  it('allows the SAME non-matching command whether deps.sandboxOptions is absent, or present with config.enabled true or false', async () => {
+    for (const sandboxOptions of [undefined, SANDBOX_OPTIONS_OFF, SANDBOX_OPTIONS_ON]) {
+      const { queryFn, captured } = makeFakeQuery([]);
+      new SdkEngine(baseDeps({ queryFn, sandboxOptions, bashRules: { deny: ['rm *'], ask: [], allow: [] } }));
+
+      const result = await firePreToolUseHook(captured.options, 'touch /tmp/x');
+
+      expect(result).toEqual({ continue: true });
+    }
   });
 });
 
@@ -2814,6 +2914,40 @@ async function firePostCompactHook(options: Options | undefined, summary: string
     }
   }
   return true;
+}
+
+/**
+ * Invokes the `PreToolUse` hook wired into the captured options for a `Bash`
+ * call, exactly as the SDK would (matcher scoping already applied -- the SDK
+ * itself only invokes a `matcher: 'Bash'` entry's hooks for a `Bash` call;
+ * this harness fires every matcher unconditionally to let the "wrong
+ * tool_name" defensive-check tests below drive the callback directly with a
+ * non-`Bash` `tool_name`, matching Step 0 probe P5(a)'s own measurement that
+ * the real SDK does not invoke it at all in that case). Returns `null` when
+ * no such hook was registered.
+ */
+async function firePreToolUseHook(options: Options | undefined, command: string, toolName = 'Bash'): Promise<SyncHookJSONOutput | null> {
+  const matchers = options?.hooks?.PreToolUse;
+  if (!matchers || matchers.length === 0) return null;
+  let last: SyncHookJSONOutput | null = null;
+  for (const matcher of matchers) {
+    for (const hook of matcher.hooks) {
+      last = (await hook(
+        {
+          hook_event_name: 'PreToolUse',
+          tool_name: toolName,
+          tool_input: { command },
+          session_id: '22222222-2222-2222-2222-222222222222',
+          transcript_path: '/tmp/transcript.jsonl',
+          cwd: '/tmp/work',
+          permission_mode: 'bypassPermissions',
+        } as Parameters<typeof hook>[0],
+        undefined,
+        { signal: new AbortController().signal },
+      )) as SyncHookJSONOutput;
+    }
+  }
+  return last;
 }
 
 /**
