@@ -1,19 +1,53 @@
 import type { ConditionalWakeupInfo } from '@agent-console/shared';
+import type { FileSink } from 'bun';
 import { createLogger } from '../lib/logger.js';
 import { spawnAsUser, type SpawnAsUserFn } from './privilege-elevation.js';
 import {
   spawnCallerCommand,
+  BashPermissionDeniedError,
+  BashPolicyUnresolvedError,
+  SandboxPreparationError,
   type CallerCommandContext,
   type CallerKind,
+  type SpawnCallerCommandDeps,
 } from './caller-command-execution.js';
 import {
   isEmbeddedAgentCaller,
   isCallerDesignatedOrchestrator,
   type EmbeddedToolPolicySessionManager,
+  type EmbeddedToolPolicySession,
   type EmbeddedToolPolicyRepositoryManager,
 } from '../mcp/mcp-tool-policy.js';
+import type { UserRepository } from '../repositories/user-repository.js';
+import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
+import * as os from 'node:os';
 
 const logger = createLogger('conditional-wakeup-manager');
+
+/**
+ * Structural shape {@link ConditionalWakeupManager} needs from a resolved
+ * `Session`, beyond {@link EmbeddedToolPolicySession}: the owning user
+ * (`createdBy`, for Bash-permission-policy resolution) and the session's
+ * own cwd (`locationPath`, both for that same resolution's `projectPath`
+ * and for threading `cwd` into the periodic recheck's spawn).
+ * The real `Session` (`@agent-console/shared`) already carries both --
+ * this interface exists only so this module does not depend on the full
+ * public `Session` shape, matching `EmbeddedToolPolicySession`'s own
+ * minimal-structural-shape convention.
+ */
+export interface ConditionalWakeupSession extends EmbeddedToolPolicySession {
+  createdBy?: string;
+  locationPath: string;
+}
+
+/**
+ * Structural shape {@link ConditionalWakeupManager} needs from
+ * `SessionManager`, narrowing {@link EmbeddedToolPolicySessionManager}'s
+ * `getSession` to return a {@link ConditionalWakeupSession}.
+ */
+export interface ConditionalWakeupSessionManager extends EmbeddedToolPolicySessionManager {
+  getSession(sessionId: string): ConditionalWakeupSession | undefined;
+}
 
 /**
  * Read every chunk from `stream` and discard it. Returns when the stream
@@ -30,6 +64,25 @@ const logger = createLogger('conditional-wakeup-manager');
  * fakes (and the legacy `Bun.spawn` mocks in this file's older test
  * cases) sometimes return `stdout: null` to signal "no stream wired up".
  */
+/**
+ * Close a subprocess's stdin sink safely, tolerating `null`, an
+ * already-exited child (broken pipe on `end()`), and being invoked more
+ * than once for the same sink. Mirrors the per-service private helper
+ * `.claude/rules/elevation-helpers.md`'s "feeding-consumer teardown
+ * obligation" section documents (see `interactive-process-manager.ts`'s
+ * identically-named function) -- duplicated here rather than extracted,
+ * per that same rule's "duplicate it in each consumer once a second
+ * consumer needs it" guidance.
+ */
+function endStdinSafely(stdin: FileSink | null): void {
+  if (!stdin) return;
+  try {
+    stdin.end();
+  } catch (err) {
+    logger.warn({ err }, 'Failed to close subprocess stdin sink at teardown');
+  }
+}
+
 async function drainAndDiscard(
   stream: ReadableStream<Uint8Array> | null | undefined,
 ): Promise<void> {
@@ -103,29 +156,102 @@ export class ConditionalWakeupManager {
    * accurate caller-context resolution; `resolveCallerContext` falls back to
    * a conservative placeholder in that case.
    */
-  private sessionManager?: EmbeddedToolPolicySessionManager;
+  private sessionManager?: ConditionalWakeupSessionManager;
   private repositoryManager?: EmbeddedToolPolicyRepositoryManager;
+  /**
+   * DI seam for `resolveEmbeddedAgentSandboxConfig`, re-run
+   * fresh on EVERY `checkCondition` call -- no caching, since the settings
+   * a session's OS user can see may change between checks. Defaults to the
+   * real implementation; tests inject a fake to avoid a real settings.json
+   * read / real elevation.
+   */
+  private resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig;
+  /**
+   * DI seam for `spawnCallerCommand`'s own trailing `SpawnCallerCommandDeps`
+   * (the ASRT-wrap preparation resolvers -- `resolveAsrtCliPathImpl` /
+   * `lookupOsUserImpl` / `gitImpl`). Pay-as-you-go: production never
+   * supplies it (defaults to `{}`, which is `spawnCallerCommand`'s own
+   * "use the real implementations" default), and tests that need to
+   * control the timing of the ASRT-wrap preparation await itself -- rather
+   * than only the timing of the underlying `spawnAsUserFn` call -- inject a
+   * deferred resolver here.
+   */
+  private spawnCallerCommandDeps: SpawnCallerCommandDeps;
 
   constructor(
     onWakeup: (wakeup: ConditionalWakeupInfo) => void,
     spawnAsUserFn: SpawnAsUserFn = spawnAsUser,
-    sessionManager?: EmbeddedToolPolicySessionManager,
+    sessionManager?: ConditionalWakeupSessionManager,
     repositoryManager?: EmbeddedToolPolicyRepositoryManager,
+    // Retained (unread) for constructor-signature compatibility with every
+    // existing positional call site. `resolveCallerContext` no longer
+    // resolves Bash-permission-policy identity through a `UserRepository`
+    // DB lookup: policy resolution and the spawn now both use the SAME
+    // `requestUsername` the caller passes in (frozen at `createWakeup`
+    // time), with `os.userInfo().username` as the null-fallback --
+    // matching `resolveSpawnUsername`'s own fallback exactly -- instead of
+    // a fresh `session.createdBy` DB lookup. A DB lookup resolves the
+    // owning user's CURRENT OS username, which can legitimately differ
+    // from the username the spawn actually used if that mapping changed
+    // between wakeup creation and a later check -- letting the Bash
+    // permission policy be resolved for one identity while the command
+    // runs under another. Using the execution identity for both closes
+    // that divergence window.
+    _userRepository: UserRepository | null = null,
+    resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig = resolveEmbeddedAgentSandboxConfig,
+    spawnCallerCommandDeps: SpawnCallerCommandDeps = {},
   ) {
     this.onWakeup = onWakeup;
     this.spawnAsUserFn = spawnAsUserFn;
     this.sessionManager = sessionManager;
     this.repositoryManager = repositoryManager;
+    this.resolveEmbeddedAgentSandboxConfigFn = resolveEmbeddedAgentSandboxConfigFn;
+    this.spawnCallerCommandDeps = spawnCallerCommandDeps;
   }
 
   /**
-   * Resolve this wakeup's caller-command context at CHECK time (not
-   * creation time). `userId` is irrelevant to `isEmbeddedAgentCaller` /
-   * `isCallerDesignatedOrchestrator` (both resolve purely from
-   * `sessionId`/`workerId`) and is never read by either, so an empty string
-   * placeholder is safe here.
+   * Resolve this wakeup's caller-command context, including Bash-permission
+   * policy (`bashRules`) and OS-level sandbox config (`sandboxConfig`) --
+   * PUBLIC so `create_conditional_wakeup`'s MCP handler can reuse this SAME
+   * resolution for its creation-time check rather than
+   * re-implementing it. Called at CHECK time (not creation time) by
+   * `checkCondition`, which re-fetches `session` fresh from
+   * `this.sessionManager` on every call -- no caching, since caller
+   * identity / policy can change between checks. `userId` is irrelevant to
+   * `isEmbeddedAgentCaller` / `isCallerDesignatedOrchestrator` (both resolve
+   * purely from `sessionId`/`workerId`) and is never read by either, so an
+   * empty string placeholder is safe here.
+   *
+   * `session` is the caller's own LIVE session (or `undefined` when it
+   * could not be resolved), passed in by the caller rather than looked up
+   * a second time here. When `this.sessionManager`/`this.repositoryManager`
+   * are both absent entirely (a test construction that omits them -- this
+   * is unreachable in production since `app-context.ts` always injects
+   * both), the original conservative placeholder is preserved verbatim.
+   * Otherwise, an unresolvable `session` is treated as Bash-permission
+   * UNRESOLVED (fail-closed) rather than falling back to that
+   * placeholder's `bashRules: null` -- a session that cannot be found may
+   * still have a `deny` rule the caller never cleared.
+   *
+   * `requestUsername` is the SAME identity the caller will spawn the
+   * condition script as (`stored.requestUsername` in `checkCondition`;
+   * the handler's own `requestUsername` variable in
+   * `create_conditional_wakeup`'s creation-time check) -- NOT a fresh
+   * `resolveSpawnUsername(session.createdBy, userRepository)` DB lookup.
+   * Using the execution identity for policy resolution too closes a
+   * divergence window: the two used to resolve independently, so a
+   * change to the owning user's OS username between wakeup creation and a
+   * later check could resolve the Bash-permission policy for one identity
+   * while actually spawning under another. `undefined`/`null` falls back
+   * to `os.userInfo().username` -- the server process's own username --
+   * matching `resolveSpawnUsername`'s own null-fallback exactly.
    */
-  private resolveCallerContext(sessionId: string, workerId: string): CallerCommandContext {
+  public async resolveCallerContext(
+    sessionId: string,
+    workerId: string,
+    session: ConditionalWakeupSession | undefined,
+    requestUsername: string | null | undefined,
+  ): Promise<CallerCommandContext> {
     if (!this.sessionManager || !this.repositoryManager) {
       // No session/repository manager injected (e.g. a test construction
       // that omits them) -- conservative placeholder, not re-resolved.
@@ -134,12 +260,7 @@ export class ConditionalWakeupManager {
         callerKind: 'terminal-agent',
         originSessionId: sessionId,
         isDesignatedOrchestrator: false,
-        // Not resolved for the periodic recheck -- only `run_process`'s
-        // own MCP handler threads a resolved sandbox config.
         sandboxConfig: null,
-        // Bash permission rules are a `run_process`-only gate (Layer 2 PR
-        // B2); `create_conditional_wakeup`'s periodic recheck stays
-        // deferred to #2334, same as sandboxConfig above.
         bashRules: null,
       };
     }
@@ -152,14 +273,42 @@ export class ConditionalWakeupManager {
       this.sessionManager,
       this.repositoryManager,
     );
-    // Not resolved for the periodic recheck -- only `run_process`'s own MCP
-    // handler threads a resolved sandbox config or bash permission rules.
+
+    let sandboxConfig: CallerCommandContext['sandboxConfig'];
+    let bashRules: CallerCommandContext['bashRules'];
+    if (!session) {
+      // Session manager injected, but this session genuinely could not be
+      // resolved (deleted mid-flight, or an unknown id) -- fail-closed,
+      // never fall back to the "no manager" placeholder: an unresolvable
+      // session may still be hiding a `deny` rule.
+      sandboxConfig = { status: 'unresolved', reason: 'Session could not be resolved' };
+      bashRules = 'unresolved';
+    } else {
+      try {
+        const spawnUsername = requestUsername ?? os.userInfo().username;
+        const resolvedSandboxConfig = await this.resolveEmbeddedAgentSandboxConfigFn({
+          username: spawnUsername,
+          projectPath: session.locationPath,
+        });
+        sandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
+        bashRules = resolvedSandboxConfig.bashRules;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.warn(
+          { sessionId, workerId, err: error },
+          'Failed to resolve Bash permission rules for a conditional wakeup; refusing the check',
+        );
+        sandboxConfig = { status: 'unresolved', reason };
+        bashRules = 'unresolved';
+      }
+    }
+
     return {
       callerKind,
       originSessionId: sessionId,
       isDesignatedOrchestrator,
-      sandboxConfig: null,
-      bashRules: null,
+      sandboxConfig,
+      bashRules,
     };
   }
 
@@ -404,20 +553,83 @@ export class ConditionalWakeupManager {
         stored.currentProcess.kill();
       }
 
+      // Fetched fresh on every check (no caching) from the LIVE session --
+      // both for `resolveCallerContext`'s Bash-permission-policy
+      // resolution AND for `cwd` below. `undefined` when the
+      // session cannot be resolved (deleted mid-flight, or an unknown id);
+      // `resolveCallerContext` treats that as a fail-closed "unresolved"
+      // policy rather than the earlier "no policy" placeholder.
+      const session = this.sessionManager?.getSession(stored.info.sessionId);
+
       // Route the condition-script spawn through the caller-command gateway
       // which in turn calls `spawnAsUser` so multi-user mode
       // elevates the child to the requesting OS user. When
       // `requestUsername` is null/undefined or `AUTH_MODE !== 'multi-user'`,
       // the helper bypasses elevation and spawns `sh -c <script>` directly.
-      const context = this.resolveCallerContext(stored.info.sessionId, stored.info.workerId);
+      const context = await this.resolveCallerContext(
+        stored.info.sessionId,
+        stored.info.workerId,
+        session,
+        stored.requestUsername,
+      );
+
+      // Guard A: `resolveCallerContext` just awaited `resolveSpawnUsername`
+      // / the sandbox-config resolver, and a delete or suspend that landed
+      // during that window bumped `epoch` (suspend) or removed this id
+      // from `this.wakeups` entirely (delete) -- neither case was caught
+      // by the start-of-function checks above, which read `stored` before
+      // the await. Re-fetch by id (never trust the closed-over `stored`
+      // reference, which would still point at a now-detached record) and
+      // require the SAME record, `status === 'running'`, and the SAME
+      // epoch before paying for a spawn at all. A refusal here is
+      // indistinguishable from "this check never happened" -- exactly
+      // right for a wakeup the caller no longer wants checked.
+      const freshBeforeSpawn = this.wakeups.get(wakeupId);
+      if (
+        !freshBeforeSpawn ||
+        freshBeforeSpawn !== stored ||
+        freshBeforeSpawn.info.status !== 'running' ||
+        freshBeforeSpawn.epoch !== epoch
+      ) {
+        return;
+      }
+
       const { subprocess, stdin } = await spawnCallerCommand(
         {
           username: stored.requestUsername ?? null,
           command: stored.info.conditionScript,
+          // The owning session's own cwd, same as `run_process`'s default
+          // -- previously omitted, so the condition script ran with the
+          // SERVER process's own cwd instead. `undefined`
+          // when the session cannot be resolved, matching `spawnAsUser`'s
+          // own "no cwd override" default.
+          cwd: session?.locationPath,
         },
         context,
         this.spawnAsUserFn,
+        this.spawnCallerCommandDeps,
       );
+
+      // Guard B: `spawnCallerCommand` itself awaited the ASRT sandbox-prep
+      // materials before actually spawning -- the SAME staleness hazard as
+      // Guard A, now around a process that already exists. A stale result
+      // must not be left running unsupervised, and must not be recorded:
+      // kill the process (signal first, matching
+      // `.claude/rules/elevation-helpers.md`'s "signal first, then close"
+      // ordering) and close its stdin via `endStdinSafely`, but never
+      // touch `stored.currentProcess` or any other field on the (now
+      // stale, or altogether different) record.
+      const freshAfterSpawn = this.wakeups.get(wakeupId);
+      if (
+        !freshAfterSpawn ||
+        freshAfterSpawn !== stored ||
+        freshAfterSpawn.info.status !== 'running' ||
+        freshAfterSpawn.epoch !== epoch
+      ) {
+        subprocess.kill();
+        endStdinSafely(stdin);
+        return;
+      }
 
       // Close stdin immediately so condition scripts that read from it
       // (e.g. `read`, an interactive prompt, a stray `sudo` password
@@ -475,6 +687,32 @@ export class ConditionalWakeupManager {
       }
       // For non-zero exit, just continue silent polling
     } catch (error) {
+      // The Bash permission gate refused this check's conditionScript (a
+      // matched deny/ask rule, or an unresolved settings.json policy), OR
+      // the ASRT OS-level sandbox wrap could not be prepared
+      // (`SandboxPreparationError` -- a host-misconfiguration failure such
+      // as `ASRT_CLI_PATH` being absent, see
+      // `docs/design/embedded-agent-os-sandbox.md`) -- terminate the
+      // wakeup rather than leave it silently polling against a refusal
+      // that will not change on its own. Every other error keeps the
+      // pre-existing log-and-continue behavior.
+      if (
+        error instanceof BashPermissionDeniedError ||
+        error instanceof BashPolicyUnresolvedError ||
+        error instanceof SandboxPreparationError
+      ) {
+        // A suspend happened while `resolveCallerContext`/`spawnCallerCommand`
+        // was in flight (both awaited above): `stored.epoch` was bumped and
+        // this refusal is not a verdict for the CURRENT epoch -- same
+        // staleness hazard the success path already guards against just
+        // above (`stored.epoch !== epoch`). Without this guard, a check that
+        // the caller only meant to SUSPEND would be permanently blocked and
+        // deleted instead.
+        if (stored.epoch === epoch) {
+          this.completeWakeupBlocked(wakeupId, error);
+        }
+        return;
+      }
       logger.warn(
         { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
         'Error checking condition'
@@ -529,6 +767,53 @@ export class ConditionalWakeupManager {
     // Clean up resources and remove the record
     this.cleanupWakeupResources(wakeupId);
     this.wakeups.delete(wakeupId);
+  }
+
+  /**
+   * Terminate a wakeup whose `conditionScript` was refused before (or
+   * instead of) running: `error` is a `BashPermissionDeniedError` (a
+   * matched `deny`/`ask` rule), a `BashPolicyUnresolvedError` (the
+   * settings.json policy could not be resolved), or a
+   * `SandboxPreparationError` (the ASRT OS-level sandbox wrap could not be
+   * prepared). All three messages are safe to surface verbatim as the
+   * notification text -- see each error class's own doc comment in
+   * `caller-command-execution.ts` for why. The follow-up guidance sentence
+   * branches on the error's category: a `SandboxPreparationError` is a
+   * host-level sandbox misconfiguration that no Bash permission policy
+   * change can fix, so pointing the caller at "your Bash permission
+   * policy" would send them to the wrong place to resolve it. Mirrors
+   * `completeWakeup`'s notify-then-teardown shape, but never sends
+   * `onTrueMessage` / `onTimeoutMessage`: this is neither a true-condition
+   * nor a timeout completion.
+   */
+  private completeWakeupBlocked(
+    wakeupId: string,
+    error: BashPermissionDeniedError | BashPolicyUnresolvedError | SandboxPreparationError,
+  ): void {
+    const stored = this.wakeups.get(wakeupId);
+    if (!stored) {
+      return;
+    }
+
+    stored.info.status = 'completed_blocked';
+
+    const guidance =
+      error instanceof SandboxPreparationError
+        ? "Fix this agent's OS-level sandbox configuration, then create a new conditional wakeup."
+        : 'Create a new conditional wakeup once your Bash permission policy allows this command.';
+    const notificationMessage = `Conditional wakeup cancelled: ${error.message} ${guidance}`;
+
+    const notificationInfo = {
+      ...stored.info,
+      notificationMessage,
+    };
+
+    this.onWakeup(notificationInfo);
+
+    this.cleanupWakeupResources(wakeupId);
+    this.wakeups.delete(wakeupId);
+
+    logger.info({ wakeupId, errorName: error.name }, 'Conditional wakeup blocked by Bash permission gate');
   }
 
   private cleanupWakeup(

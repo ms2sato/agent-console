@@ -74,6 +74,9 @@ import {
 import {
   BashPermissionDeniedError,
   BashPolicyUnresolvedError,
+  SandboxPreparationError,
+  assertBashPermissionAllowed,
+  resolveAsrtWrapMaterials,
   type CallerCommandContext,
   type CallerKind,
 } from '../services/caller-command-execution.js';
@@ -2385,7 +2388,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'Silent polling preserves LLM context windows by avoiding unnecessary notifications. ' +
       'The worker can be an agent, terminal, or embedded-agent worker. ' +
       'Returns a wakeup ID for cancellation. The wakeup auto-stops after sending one notification. ' +
-      'Suspended while the session is paused; resumed with the remaining wait.',
+      'Suspended while the session is paused; resumed with the remaining wait. ' +
+      "Creation is refused immediately if the condition script's Bash permission policy or OS-level sandbox preparation denies/fails it. " +
+      'If a later periodic recheck hits the same refusal (e.g. the policy changed after creation), the wakeup stops and the worker receives a cancellation notice instead of the normal true/timeout notification.',
     {
       sessionId: z.string().optional().describe(
         'The session to receive wakeup notifications. ' +
@@ -2472,6 +2477,54 @@ export function createMcpApp(deps: McpDependencies): Hono {
           userRepository,
           { toolName: 'create_conditional_wakeup', sessionId },
         );
+
+        // Run the SAME Bash-permission check the periodic recheck itself
+        // runs, once, now -- so a caller whose conditionScript
+        // is refused learns immediately rather than waiting up to
+        // `intervalSeconds` for the first tick to discover it.
+        // `resolveCallerContext` is the SAME resolution the recheck uses,
+        // reused here rather than re-implemented. Also attempt the SAME
+        // ASRT sandbox-wrap preparation the recheck's `spawnCallerCommand`
+        // call performs, via `resolveAsrtWrapMaterials` (discarding its
+        // result -- this is a dry-run feasibility check, no actual spawn
+        // or file write happens from this call), so a caller whose host
+        // cannot prepare the wrap (e.g. `ASRT_CLI_PATH` absent in a
+        // bundled production deploy) learns immediately too, rather than
+        // the first tick silently polling forever against a failure that
+        // will not fix itself.
+        const callerContext = await conditionalWakeupManager.resolveCallerContext(
+          sessionId,
+          workerId,
+          session,
+          requestUsername,
+        );
+        try {
+          assertBashPermissionAllowed(conditionScript, callerContext);
+          await resolveAsrtWrapMaterials({ username: requestUsername, cwd: session.locationPath }, callerContext);
+        } catch (err) {
+          if (
+            err instanceof BashPermissionDeniedError ||
+            err instanceof BashPolicyUnresolvedError ||
+            err instanceof SandboxPreparationError
+          ) {
+            logger.info(
+              {
+                event:
+                  err instanceof BashPermissionDeniedError
+                    ? 'bash-permission-rule-blocked'
+                    : err instanceof BashPolicyUnresolvedError
+                      ? 'bash-policy-unresolved'
+                      : 'sandbox-preparation-failed',
+                sessionId,
+                workerId,
+                toolName: 'create_conditional_wakeup',
+              },
+              'create_conditional_wakeup refused before scheduling',
+            );
+            return textResult({ success: false, error: err.message });
+          }
+          throw err;
+        }
 
         // Checked after the await and with nothing awaited before the create:
         // a pause can start or complete during the username lookup, and a

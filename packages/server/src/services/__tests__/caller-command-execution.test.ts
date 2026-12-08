@@ -6,8 +6,11 @@ import {
   runCallerHookCommand,
   unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
+  resolveAsrtWrapMaterials,
   BashPermissionDeniedError,
   BashPolicyUnresolvedError,
+  SandboxPreparationError,
   type CallerCommandContext,
   type SpawnCallerCommandDeps,
 } from '../caller-command-execution.js';
@@ -17,7 +20,7 @@ import { rootLogger } from '../../lib/logger.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { getConfigDir } from '../../lib/config.js';
 import { GitError } from '../../lib/git.js';
-import { serverConfig } from '../../lib/server-config.js';
+import { serverConfig, resolveAsrtCliPath } from '../../lib/server-config.js';
 import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from '../embedded-agent-sandbox-runtime.js';
 import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
@@ -295,6 +298,137 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
   });
 });
 
+describe('assertBashPermissionAllowed (Issue #2376)', () => {
+  it('bashRules: null -> does not throw', () => {
+    expect(() => assertBashPermissionAllowed('echo hi', { bashRules: null })).not.toThrow();
+  });
+
+  it('bashRules: a real object with no matching deny/ask rule -> does not throw', () => {
+    expect(() =>
+      assertBashPermissionAllowed('echo hi', { bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] } }),
+    ).not.toThrow();
+  });
+
+  it('bashRules with a deny rule matching command -> throws BashPermissionDeniedError', () => {
+    expect(() =>
+      assertBashPermissionAllowed('rm -rf /tmp/x', { bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] } }),
+    ).toThrow(BashPermissionDeniedError);
+  });
+
+  it('bashRules with an EMPTY deny list but a matching ask rule -> still throws BashPermissionDeniedError (ask is treated identically to deny)', () => {
+    expect(() =>
+      assertBashPermissionAllowed('rm -rf /tmp/x', { bashRules: { deny: [], ask: ['rm -rf /tmp/x'], allow: [] } }),
+    ).toThrow(BashPermissionDeniedError);
+  });
+
+  it("bashRules: 'unresolved' -> throws BashPolicyUnresolvedError", () => {
+    expect(() => assertBashPermissionAllowed('echo hi', { bashRules: 'unresolved' })).toThrow(
+      BashPolicyUnresolvedError,
+    );
+  });
+});
+
+describe('resolveAsrtWrapMaterials (Issue #2376)', () => {
+  it("sandboxConfig null -> returns null without calling any resolution seam", async () => {
+    const lookupOsUserCalls: string[] = [];
+    const lookupOsUserImpl = async (username: string): Promise<OsUserInfo | null> => {
+      lookupOsUserCalls.push(username);
+      return { uid: 0, homeDir: '/should-never-be-used' };
+    };
+    let resolveAsrtCliPathCalls = 0;
+    const resolveAsrtCliPathImpl = () => {
+      resolveAsrtCliPathCalls += 1;
+      return { path: '/should-never-be-used/cli.js', source: 'package' as const };
+    };
+
+    const materials = await resolveAsrtWrapMaterials(
+      { username: null, cwd: '/some/worktree' },
+      { sandboxConfig: null },
+      { lookupOsUserImpl, resolveAsrtCliPathImpl },
+    );
+
+    expect(materials).toBeNull();
+    expect(lookupOsUserCalls).toHaveLength(0);
+    // A null `sandboxConfig` means there is nothing to prepare -- none of
+    // the ASRT-wrap resolution steps run, including CLI path resolution.
+    expect(resolveAsrtCliPathCalls).toBe(0);
+  });
+
+  it("sandboxConfig {status:'unresolved'} -> returns null", async () => {
+    const materials = await resolveAsrtWrapMaterials(
+      { username: null, cwd: '/some/worktree' },
+      { sandboxConfig: { status: 'unresolved', reason: 'settings.json read failed' } },
+    );
+    expect(materials).toBeNull();
+  });
+
+  it('sandboxConfig resolved + enabled:false -> returns null', async () => {
+    const materials = await resolveAsrtWrapMaterials(
+      { username: null, cwd: '/some/worktree' },
+      { sandboxConfig: resolvedSandboxConfig({ enabled: false }) },
+    );
+    expect(materials).toBeNull();
+  });
+
+  it('sandboxConfig resolved + enabled:true, every resolution step succeeds -> returns the materials object', async () => {
+    const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+
+    const materials = await resolveAsrtWrapMaterials(
+      { username: null, cwd: '/some/worktree' },
+      { sandboxConfig },
+      { gitImpl: plainCloneGitImpl('/some/worktree') },
+    );
+
+    expect(materials).not.toBeNull();
+    expect(materials!.asrtBunPath).toBe(serverConfig.ASRT_BUN_PATH);
+    expect(materials!.asrtCliPath).toBe(resolveAsrtCliPath().path);
+    const expectedConfig = buildAsrtSandboxConfig(sandboxConfig.config, {
+      homeDir: homedir(),
+      gitCommonDir: '/some/worktree/.git',
+      gitDir: '/some/worktree/.git',
+      gitRedirectFile: null,
+      sandboxConfigScratchDirs: [
+        resolveSandboxConfigScratchDir(),
+        resolveSrtConfigScratchDirForUid(process.getuid?.() ?? process.pid),
+      ],
+    });
+    expect(materials!.asrtConfig).toEqual(expectedConfig);
+  });
+
+  it(
+    'sandboxConfig resolved + enabled:true, an injected resolution dep throws -> rejects with the ' +
+      'fixed-message SandboxPreparationError, and the rejection message does NOT contain the raw ' +
+      'injected error text',
+    async () => {
+      const rawFailureText =
+        "Cannot find package '@anthropic-ai/sandbox-runtime' imported from <dist dir> (simulated bundled-production failure, SECRET_MARKER_1234)";
+      const resolveAsrtCliPathThatThrows = () => {
+        throw new Error(rawFailureText);
+      };
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+
+      let caught: unknown;
+      try {
+        await resolveAsrtWrapMaterials(
+          { username: null, cwd: '/some/worktree' },
+          { sandboxConfig },
+          { resolveAsrtCliPathImpl: resolveAsrtCliPathThatThrows, gitImpl: plainCloneGitImpl('/some/worktree') },
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(SandboxPreparationError);
+      const message = (caught as Error).message;
+      expect(message).toBe(
+        "This agent's OS-level sandbox could not be prepared; refusing to run this command.",
+      );
+      expect(message).not.toContain('SECRET_MARKER_1234');
+      expect(message).not.toContain('@anthropic-ai/sandbox-runtime');
+    },
+  );
+});
+
 describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
   const CONFIG_DIR_ROOT = getConfigDir();
 
@@ -478,8 +612,10 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
 
   it(
     'resolveAsrtCliPath throws (e.g. ASRT_CLI_PATH absent in a bundled production ' +
-      'deploy, Issue #2353 follow-up) -> rejects, never calls spawnAsUserImpl ' +
-      '(fail-closed, not fail-open), and leaves NO config file on disk',
+      'deploy, Issue #2353 follow-up) -> rejects with the fixed-message ' +
+      'SandboxPreparationError (Issue #2376: the raw resolver failure never ' +
+      'reaches the caller), never calls spawnAsUserImpl (fail-closed, not ' +
+      'fail-open), and leaves NO config file on disk',
     async () => {
       const spawnCalls: SpawnAsUserOpts[] = [];
       const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
@@ -507,7 +643,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
           spawnAsUserImpl,
           deps,
         ),
-      ).rejects.toThrow("Cannot find package '@anthropic-ai/sandbox-runtime'");
+      ).rejects.toThrow(SandboxPreparationError);
 
       // The command genuinely never ran -- this is the assertion that
       // distinguishes fail-closed from fail-open. A fail-open bug would
@@ -723,7 +859,7 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
     expect(written.filesystem.denyWrite).toContain(resolveSrtConfigScratchDirForUid(4242));
   });
 
-  it('elevated + lookupOsUser returns null -> rejects (fail-closed), never calls spawnAsUserImpl, writes no config file', async () => {
+  it('elevated + lookupOsUser returns null -> rejects with the fixed-message SandboxPreparationError (Issue #2376), never calls spawnAsUserImpl, writes no config file', async () => {
     const spawnCalls: SpawnAsUserOpts[] = [];
     const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
       spawnCalls.push(opts);
@@ -743,7 +879,7 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
           spawnAsUserImpl,
           { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
         ),
-      ).rejects.toThrow("Could not resolve home directory for OS user 'alice-multiuser-test'");
+      ).rejects.toThrow(SandboxPreparationError);
 
       // Check the config root INSIDE the withMultiUser callback, while
       // AUTH_MODE is still 'multi-user' -- getConfigDir() resolves
@@ -951,7 +1087,7 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
           spawnAsUserImpl,
           { gitImpl: dubiousOwnershipGitImpl },
         ),
-      ).rejects.toThrow(/detected dubious ownership/);
+      ).rejects.toThrow(SandboxPreparationError);
 
       expect(spawnCalls).toHaveLength(0);
       expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);

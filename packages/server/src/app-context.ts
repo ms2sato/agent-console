@@ -620,7 +620,7 @@ export async function createAppContext(
           'Failed to deliver conditional wakeup notification',
         );
       });
-  }, undefined, sessionManager, repositoryManager);
+  }, undefined, sessionManager, repositoryManager, userRepository);
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
   sessionManager.setConditionalWakeupCleanupCallback((sessionId) => {
@@ -1112,6 +1112,8 @@ export async function createTestContext(
     undefined,
     sessionManager,
     repositoryManager,
+    userRepository,
+    overrides?.resolveSandboxConfigFn,
   );
   sessionManager.registerPauseParticipant('timer', {
     suspend: (sessionId) => timerManager.suspendTimersBySession(sessionId),

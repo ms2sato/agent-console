@@ -136,7 +136,27 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       undefined,
       INLINE_WINDOW_MS,
     );
-    conditionalWakeupManager = new ConditionalWakeupManager(() => {});
+    // Wired with `sessionManager`/`repositoryManager`/`userRepository`, same
+    // as `app-context.ts`'s real construction -- Issue #2376's
+    // creation-time refusal check in `create_conditional_wakeup` calls
+    // THIS manager's own `resolveCallerContext`, which resolves to the
+    // conservative "no policy" placeholder when either is absent. The SAME
+    // `resolveEmbeddedAgentSandboxConfigFn` override this function already
+    // accepts for `run_process`'s null-cache fresh-resolve path is also
+    // threaded into the manager's own constructor, mirroring production
+    // (both ultimately default to the same real resolver). Every pre-#2376
+    // test in this file's `create_conditional_wakeup` describe targets
+    // `createWorktreeCaller`'s session, whose settings resolve to
+    // empty/absent via the default fixture (no deny/ask rule matches
+    // `'true'`), so this wiring does not change their outcome.
+    conditionalWakeupManager = new ConditionalWakeupManager(
+      () => {},
+      undefined,
+      sessionManager,
+      repositoryManager,
+      userRepository,
+      resolveEmbeddedAgentSandboxConfigFn ?? DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
+    );
     const mcpApp = createMcpApp({
       sessionManager,
       repositoryManager,
@@ -642,6 +662,165 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       expect(deleteResponse.error).toBeUndefined();
       expect(deleteResponse.result?.isError).toBeUndefined();
       expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
+    });
+
+    // Issue #2376: `create_conditional_wakeup` now runs the SAME
+    // Bash-permission check at creation time that the periodic recheck
+    // itself runs, so a refused `conditionScript` is rejected immediately
+    // rather than silently never notifying. Mirrors `run_process`'s
+    // (f)/(h2)/(i) cases above, but asserts creation is REFUSED (no
+    // wakeup created) rather than the command itself being blocked.
+    it('(c) a planted deny rule matching conditionScript: creation is refused, no wakeup created', async () => {
+      await mountMcpApp(async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: ['echo WAKEUP_DENY_MARKER*'], allow: [], ask: [] },
+      }));
+      const caller = await createWorktreeCaller('deny-wakeup');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'echo WAKEUP_DENY_MARKER:x', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({
+        success: false,
+        error: expect.stringContaining('Bash permission rule'),
+      });
+      // The refusal happens BEFORE `createWakeup` is ever called (CodeRabbit,
+      // Issue #2376 follow-up) -- no wakeup was left scheduled for this
+      // caller's session despite the refused creation.
+      expect(conditionalWakeupManager.listWakeups(caller.sessionId)).toEqual([]);
+    });
+
+    // Resolver throw at creation time -- the same fail-closed refusal
+    // shape as a matched deny rule, never the raw resolver error text.
+    it('(d) the sandbox-config resolver throws: creation is refused with a generic policy-unresolved message', async () => {
+      await mountMcpApp(async () => {
+        throw new Error('simulated unreadable settings for create_conditional_wakeup');
+      });
+      const caller = await createWorktreeCaller('unresolved-wakeup');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const data = parseToolResult(response) as { success: boolean; error: string };
+      expect(data.success).toBe(false);
+      expect(data.error).toContain('Bash permission policy could not be resolved');
+      expect(data.error).not.toContain('simulated unreadable settings for create_conditional_wakeup');
+      // Same as (c): nothing was left scheduled for this refused creation.
+      expect(conditionalWakeupManager.listWakeups(caller.sessionId)).toEqual([]);
+    });
+
+    // Positive control, same run shape as (c)/(d): absent/empty settings
+    // resolve successfully and creation succeeds normally -- confirms the
+    // refusals above are attributable to the planted rule / thrown
+    // resolver, not to some other change making every creation fail.
+    it('(e) positive control: absent settings resolve successfully, creation still succeeds (status: running)', async () => {
+      await mountMcpApp(async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      }));
+      const caller = await createWorktreeCaller('allowed-wakeup');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const result = parseToolResult(response) as { wakeupId?: unknown; status?: unknown };
+      expect(typeof result.wakeupId).toBe('string');
+      expect(result.status).toBe('running');
+
+      const deleteResponse = await callTool(app, mcpSessionId, 'delete_conditional_wakeup', { wakeupId: result.wakeupId }, nextId++, authHeader(token));
+      expect(deleteResponse.error).toBeUndefined();
+      expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
+    });
+
+    // Issue #2376 (step 4): `create_conditional_wakeup` now ALSO runs a
+    // dry-run `resolveAsrtWrapMaterials` check at creation time, alongside
+    // the Bash-permission gate above. A resolved+enabled sandboxConfig
+    // whose ASRT preparation cannot succeed (here: an elevated identity
+    // resolution for an OS user that does not exist, via the real,
+    // unmocked `lookupOsUser` -- `lib/git.ts` IS mocked for this whole
+    // file via `mock-git-helper.ts`, so a nonexistent-cwd git failure
+    // (the sibling mechanism `conditional-wakeup-manager.test.ts` uses)
+    // cannot reach this handler; `lookupOsUser` has no such mock) must
+    // refuse creation the same way a matched deny rule or a resolver
+    // throw does, never leaving a silently-polling wakeup behind.
+    it('(d2) the ASRT sandbox-wrap preparation fails: creation is refused with the fixed-message SandboxPreparationError, no raw error text leaked', async () => {
+      await mountMcpApp(async () => ({
+        enabled: true,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      }));
+      const nonexistentOsUsername = 'agent-console-smoke-nonexistent-user-xyz';
+      const owner = await userRepository.upsertByOsUid(nextOsUid(), nonexistentOsUsername, `/home/${nonexistentOsUsername}`);
+      const session = await sessionManager.createSession(
+        {
+          type: 'worktree',
+          locationPath: os.tmpdir(),
+          repositoryId: TEST_REPO_ID,
+          worktreeId: `wt-sandbox-prep-${Date.now()}`,
+          embeddedAgentId: CLAUDE_SDK_AGENT_ID,
+        },
+        { createdBy: owner.id },
+      );
+      const workerId = session.workers.find((w) => w.type === 'embedded-agent')!.id;
+      const token = mintToken({ sessionId: session.id, workerId, userId: owner.id });
+
+      // `shouldElevateForUser` reads `AUTH_MODE` directly from the
+      // environment (not from the harness's injected `SingleUserMode`), so
+      // toggling it here is sufficient to reach `resolveSandboxIdentity`'s
+      // elevated branch for this one call -- restored unconditionally.
+      const originalAuthMode = process.env.AUTH_MODE;
+      process.env.AUTH_MODE = 'multi-user';
+      let response: Awaited<ReturnType<typeof callTool>>;
+      try {
+        response = await callTool(
+          app,
+          mcpSessionId,
+          'create_conditional_wakeup',
+          { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+          nextId++,
+          authHeader(token),
+        );
+      } finally {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
+      }
+
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const data = parseToolResult(response) as { success: boolean; error: string };
+      expect(data.success).toBe(false);
+      expect(data.error).toContain("This agent's OS-level sandbox could not be prepared");
+      // The raw underlying error text and the OS username must never leak.
+      expect(data.error).not.toContain('Could not resolve home directory');
+      expect(data.error).not.toContain(nonexistentOsUsername);
+      // Same as (c)/(d): nothing was left scheduled for this refused creation.
+      expect(conditionalWakeupManager.listWakeups(session.id)).toEqual([]);
     });
   });
 

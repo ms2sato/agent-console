@@ -22,8 +22,14 @@ export interface ConditionalWakeupInfo {
   createdAt: string;
   lastCheckedAt?: string;
   checkCount: number;
-  /** Current status of the wakeup */
-  status: 'running' | 'suspended' | 'completed_true' | 'completed_timeout' | 'cancelled';
+  /**
+   * Current status of the wakeup. `'completed_blocked'` means the periodic
+   * recheck's `conditionScript` was refused by the Bash permission gate (a
+   * matched `deny`/`ask` rule, or an unresolved settings.json policy) --
+   * the wakeup is terminated rather than left polling against a refusal
+   * that will not change on its own.
+   */
+  status: 'running' | 'suspended' | 'completed_true' | 'completed_timeout' | 'completed_blocked' | 'cancelled';
   /** Set while the owning session is paused (status is then 'suspended'). */
   suspendedAt?: string;
 }

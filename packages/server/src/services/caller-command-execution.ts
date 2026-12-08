@@ -31,6 +31,7 @@
  */
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import {
   checkBashPermission,
   type BashRuleMatch,
@@ -94,14 +95,14 @@ export interface CallerCommandContext {
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
   /**
-   * Resolved per-call (terminal-agent caller only, see Layer 2 PR B2's
-   * `run_process` handler) from the SAME settings.json hierarchy #2347
-   * reads. `null` for every other caller kind and for every hook-command /
-   * `create_conditional_wakeup` call site (deferred to #2334, unchanged by
-   * this PR). When non-null and not `'unresolved'`, `spawnCallerCommand`
-   * runs `checkBashPermission` before spawning. Best-effort string guard,
-   * NOT a security boundary -- see `@agent-console/shared`'s
-   * `bash-permission-matcher.ts` header.
+   * Resolved per-call (terminal-agent / embedded-agent caller, see Layer 2
+   * PR B2's `run_process` handler and `ConditionalWakeupManager`'s own
+   * `resolveCallerContext`) from the SAME settings.json
+   * hierarchy #2347 reads. `null` for every hook-command call site
+   * (deferred to a later change, unchanged by this PR). When non-null and
+   * not `'unresolved'`, `spawnCallerCommand` runs `checkBashPermission`
+   * before spawning. Best-effort string guard, NOT a security boundary --
+   * see `@agent-console/shared`'s `bash-permission-matcher.ts` header.
    *
    * `'unresolved'` means the resolver that would have
    * produced the rules object genuinely failed (an unreadable settings
@@ -153,6 +154,52 @@ export class BashPolicyUnresolvedError extends Error {
   constructor() {
     super("This agent's Bash permission policy could not be resolved; refusing to run this command.");
     this.name = 'BashPolicyUnresolvedError';
+  }
+}
+
+/**
+ * Thrown by {@link resolveAsrtWrapMaterials} (and so by `spawnCallerCommand`,
+ * whenever it reaches the ASRT-wrap branch) when any of the preparation
+ * steps the wrap needs BEFORE a spawn can happen -- Overlay 3's home-
+ * directory resolution, Overlay 2's git-directory resolution, or
+ * `resolveAsrtCliPathImpl()` (which can throw outright, e.g. `ASRT_CLI_PATH`
+ * absent in a bundled production deploy; see `resolveAsrtCliPath`'s own doc
+ * comment in `lib/server-config.ts`) -- throws. The message names only the
+ * reason CATEGORY -- never the raw preparation-step failure (a resolver
+ * error, a git failure, a missing-package resolution error) -- so it is
+ * safe to return verbatim as a tool result or a notification, same
+ * discipline as {@link BashPolicyUnresolvedError}. The raw underlying error
+ * is logged server-side only, at the throw site.
+ */
+export class SandboxPreparationError extends Error {
+  constructor() {
+    super("This agent's OS-level sandbox could not be prepared; refusing to run this command.");
+    this.name = 'SandboxPreparationError';
+  }
+}
+
+/**
+ * Shared Bash-permission-gate check, extracted so a call site that must
+ * decide BEFORE spawning anything (`create_conditional_wakeup`'s
+ * creation-time check) does not duplicate
+ * `spawnCallerCommand`'s own inline gate below. Throws
+ * `BashPolicyUnresolvedError` when `context.bashRules === 'unresolved'`,
+ * or `BashPermissionDeniedError` when a `deny`/`ask` rule matches
+ * `command`. Returns (does nothing) when the command is allowed, including
+ * the `context.bashRules === null` case (no policy to check against).
+ */
+export function assertBashPermissionAllowed(
+  command: string,
+  context: Pick<CallerCommandContext, 'bashRules'>,
+): void {
+  if (context.bashRules === 'unresolved') {
+    throw new BashPolicyUnresolvedError();
+  }
+  if (context.bashRules !== null) {
+    const result = checkBashPermission(command, context.bashRules);
+    if (result.decision === 'blocked' && result.matchedRule) {
+      throw new BashPermissionDeniedError(result.matchedRule);
+    }
   }
 }
 
@@ -319,6 +366,92 @@ export interface SpawnCallerCommandDeps {
 }
 
 /**
+ * Resolves everything the ASRT-wrap branch of `spawnCallerCommand` needs
+ * BEFORE it can write the per-command config file and spawn anything:
+ * Overlay 3's `homeDir` anchor and Overlay 2's `gitCommonDir`/`gitDir`
+ * anchors for the ACTUAL target OS user (`resolveSandboxIdentity` /
+ * `resolveSandboxGitDirs`, both gated on `opts.username` the same way
+ * `spawnAsUserImpl` itself elevates), the mapped `SandboxRuntimeConfig`
+ * (`buildAsrtSandboxConfig`), and the ASRT CLI entry point
+ * (`deps.resolveAsrtCliPathImpl`).
+ *
+ * Extracted (rather than inlined in `spawnCallerCommand` alone) so a call
+ * site that must detect a preparation failure BEFORE spawning anything --
+ * `create_conditional_wakeup`'s creation-time check in `mcp-server.ts` --
+ * can reuse this SAME resolution instead of duplicating it
+ * (`.claude/rules/elevation-helpers.md`'s two-PR-convergence trigger).
+ * `spawnCallerCommand` itself is the other, and only other, caller.
+ *
+ * Returns `null` when `context.sandboxConfig` is not `{status: 'resolved',
+ * config: {enabled: true, ...}}` -- there is nothing to prepare, and none
+ * of the resolution steps below ever runs. This mirrors `spawnCallerCommand`'s
+ * own pre-existing contract: `unresolved` / `enabled: false` / `null` are
+ * unchanged by this function's existence.
+ *
+ * `deps.resolveAsrtCliPathImpl()` can THROW on its own (see
+ * `resolveAsrtCliPath`'s own doc comment in `lib/server-config.ts`): in a
+ * bundled production deploy with no `ASRT_CLI_PATH` configured, its
+ * package-resolution fallback has nothing to fall back to. Any failure from
+ * the three resolution steps in the `try` below -- that throw, a
+ * `lookupOsUserFn` miss (home-directory resolution), or a non-"not a git
+ * repository" `GitError` (git-directory resolution) -- is logged with its
+ * raw detail here, server-side, then rethrown as the fixed-message,
+ * category-only {@link SandboxPreparationError}: never the raw underlying
+ * error, so it is safe to surface verbatim as a tool result or a
+ * notification, the same discipline {@link BashPolicyUnresolvedError}
+ * already follows. Nothing below this function's own `try` block (the
+ * config-file write, the spawn itself) is included -- a failure there is
+ * `spawnCallerCommand`'s own concern, unchanged by this extraction.
+ */
+export async function resolveAsrtWrapMaterials(
+  opts: Pick<SpawnAsUserOpts, 'username' | 'cwd'>,
+  context: Pick<CallerCommandContext, 'sandboxConfig'>,
+  deps: SpawnCallerCommandDeps = {},
+): Promise<{ asrtConfig: SandboxRuntimeConfig; asrtBunPath: string; asrtCliPath: string } | null> {
+  if (!(context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled)) {
+    return null;
+  }
+  const {
+    resolveAsrtCliPathImpl = resolveAsrtCliPath,
+    lookupOsUserImpl = lookupOsUser,
+    gitImpl = git,
+  } = deps;
+
+  try {
+    const cwd = opts.cwd ?? process.cwd();
+    const [identity, gitDirs] = await Promise.all([
+      resolveSandboxIdentity(opts.username, lookupOsUserImpl),
+      resolveSandboxGitDirs(cwd, opts.username, gitImpl),
+    ]);
+    const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
+      homeDir: identity.homeDir,
+      gitCommonDir: gitDirs.gitCommonDir,
+      gitDir: gitDirs.gitDir,
+      gitRedirectFile: gitDirs.gitRedirectFile,
+      // Overlay 4 (Finding 3, widened by Major 2): BOTH known roots --
+      // this gateway's OWN fixed directory (`writeSandboxConfigFile`
+      // writes this very call's own config file under it, back in
+      // `spawnCallerCommand`) AND PR E's own root for the TARGET OS user
+      // (`identity.uid`, resolved above from the SAME `lookupOsUserFn`
+      // call as `homeDir` -- never a second lookup). Resolved here,
+      // before the write, so every sandboxed command of this OS user --
+      // including this one -- deny-writes BOTH paths regardless of its
+      // own `allowWrite` -- closing the race where a sibling worker (on
+      // EITHER engine)'s permissive policy could overwrite another
+      // call's in-flight config file before it is read. See
+      // `embedded-agent-sandbox-hardening.ts`'s header comment.
+      sandboxConfigScratchDirs: [resolveSandboxConfigScratchDir(), resolveSrtConfigScratchDirForUid(identity.uid)],
+    });
+    const asrtBunPath = serverConfig.ASRT_BUN_PATH;
+    const asrtCliPath = resolveAsrtCliPathImpl().path;
+    return { asrtConfig, asrtBunPath, asrtCliPath };
+  } catch (error) {
+    logger.warn({ err: error }, 'ASRT sandbox wrap preparation failed');
+    throw new SandboxPreparationError();
+  }
+}
+
+/**
  * Gateway for the long-lived-subprocess shape (`run_process` /
  * `create_conditional_wakeup`'s periodic recheck). A pure pass-through to
  * `spawnAsUserImpl` for every caller with `context.bashRules === null`
@@ -333,29 +466,23 @@ export interface SpawnCallerCommandDeps {
  * When `context.sandboxConfig` is `{status: 'resolved', config: {enabled:
  * true, ...}}`, `opts.command` is wrapped to run inside its own per-command
  * ASRT `srt` CLI process (see `docs/design/embedded-agent-os-sandbox.md`'s
- * "The gateway wrap" section): Overlay 3's `homeDir` anchor and Overlay 2's
- * `gitCommonDir`/`gitDir` anchors are resolved for the ACTUAL target OS
- * user (`resolveSandboxIdentity` / `resolveSandboxGitDirs`, both gated on
- * `opts.username` the same way `spawnAsUserImpl` itself elevates), the
+ * "The gateway wrap" section), via {@link resolveAsrtWrapMaterials}: the
  * per-command config file is written immediately before the spawn, and
  * deleted once the returned subprocess's `exited` promise settles.
  * `unresolved` / `enabled: false` / `null` behave EXACTLY as before this
  * wrap was added -- `opts.command` reaches `spawnAsUserImpl` unchanged, and
- * neither home-directory nor git-directory resolution ever runs.
+ * {@link resolveAsrtWrapMaterials} resolves to `null` without running any
+ * of its resolution steps.
  *
- * `deps.resolveAsrtCliPathImpl()`'s call below can THROW (see
- * `resolveAsrtCliPath`'s own doc comment in `lib/server-config.ts`): in a
- * bundled production deploy with no `ASRT_CLI_PATH` configured, its
- * package-resolution fallback has nothing to fall back to. That call (and
- * the home-/git-directory resolution above it) runs BEFORE the config file
- * is written, so a throw there leaves no file behind, and this function's
- * returned promise REJECTS and the command never runs -- fail-closed, never
- * fail-open. `deps` groups this and the other trailing DI seams
- * (mirroring `spawnAsUserImpl` immediately above it) so a test can inject a
- * controlled failure without needing a real missing-package environment.
- * See `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed behavior
- * when `ASRT_CLI_PATH` is absent" section for the two call sites' concrete
- * user-visible failure shapes.
+ * {@link resolveAsrtWrapMaterials} REJECTS with {@link
+ * SandboxPreparationError} when it cannot prepare the wrap (see its own doc
+ * comment for the three ways that can happen). That rejection runs BEFORE
+ * the config file is written, so it leaves no file behind, and this
+ * function's returned promise REJECTS and the command never runs --
+ * fail-closed, never fail-open. See
+ * `docs/design/embedded-agent-os-sandbox.md`'s "Fail-closed behavior
+ * when `ASRT_CLI_PATH` is absent" section for this and `run_process`'s
+ * own concrete user-visible failure shape.
  *
  * A throw from `spawnAsUserImpl` itself (after the config file already
  * exists on disk) deletes the file before rethrowing -- see the inner
@@ -367,52 +494,12 @@ export async function spawnCallerCommand(
   spawnAsUserImpl: SpawnAsUserFn = spawnAsUser,
   deps: SpawnCallerCommandDeps = {},
 ): Promise<SpawnAsUserResult> {
-  const {
-    resolveAsrtCliPathImpl = resolveAsrtCliPath,
-    lookupOsUserImpl = lookupOsUser,
-    gitImpl = git,
-  } = deps;
-
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
-  if (context.bashRules === 'unresolved') {
-    throw new BashPolicyUnresolvedError();
-  }
-  if (context.bashRules !== null) {
-    const result = checkBashPermission(opts.command, context.bashRules);
-    if (result.decision === 'blocked' && result.matchedRule) {
-      throw new BashPermissionDeniedError(result.matchedRule);
-    }
-  }
+  assertBashPermissionAllowed(opts.command, context);
 
-  if (context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled) {
-    const cwd = opts.cwd ?? process.cwd();
-    const [identity, gitDirs] = await Promise.all([
-      resolveSandboxIdentity(opts.username, lookupOsUserImpl),
-      resolveSandboxGitDirs(cwd, opts.username, gitImpl),
-    ]);
-    const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
-      homeDir: identity.homeDir,
-      gitCommonDir: gitDirs.gitCommonDir,
-      gitDir: gitDirs.gitDir,
-      gitRedirectFile: gitDirs.gitRedirectFile,
-      // Overlay 4 (Finding 3, widened by Major 2): BOTH known roots --
-      // this gateway's OWN fixed directory (`writeSandboxConfigFile`
-      // below writes this very call's own config file under it) AND PR
-      // E's own root for the TARGET OS user (`identity.uid`, resolved
-      // above from the SAME `lookupOsUserFn` call as `homeDir` -- never a
-      // second lookup). Resolved and passed in BEFORE the write, so every
-      // sandboxed command of this OS user -- including this one --
-      // deny-writes BOTH paths regardless of its own `allowWrite` --
-      // closing the race where a sibling worker (on EITHER engine)'s
-      // permissive policy could overwrite another call's in-flight
-      // config file before it is read. See
-      // `embedded-agent-sandbox-hardening.ts`'s header comment.
-      sandboxConfigScratchDirs: [resolveSandboxConfigScratchDir(), resolveSrtConfigScratchDirForUid(identity.uid)],
-    });
-    const asrtBunPath = serverConfig.ASRT_BUN_PATH;
-    // Resolved BEFORE the config file is written: a throw here leaves no
-    // residue on disk.
-    const asrtCliPath = resolveAsrtCliPathImpl().path;
+  const materials = await resolveAsrtWrapMaterials(opts, context, deps);
+  if (materials) {
+    const { asrtConfig, asrtBunPath, asrtCliPath } = materials;
     const configFilePath = await writeSandboxConfigFile(asrtConfig);
     // Both paths are shell-escaped: ASRT_CLI_PATH is operator-supplied
     // (trimmed, not otherwise validated), and an unescaped path containing
