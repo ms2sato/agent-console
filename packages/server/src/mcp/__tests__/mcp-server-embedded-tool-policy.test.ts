@@ -64,12 +64,17 @@ import { InterSessionMessageService } from '../../services/inter-session-message
 import { SingleUserMode } from '../../services/user-mode.js';
 import { EmbeddedAgentManager } from '../../services/embedded-agent-manager.js';
 import { SqliteEmbeddedAgentRepository } from '../../repositories/sqlite-embedded-agent-repository.js';
-import { createMcpApp } from '../mcp-server.js';
+import { createMcpApp, type McpDependencies } from '../mcp-server.js';
 import { McpTokenRegistry } from '../mcp-auth.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
 import { createWorktreeWithSession } from '../../services/worktree-creation-service.js';
 import { deleteWorktree } from '../../services/worktree-deletion-service.js';
-import { initializeMcp, callTool, parseToolResult } from './mcp-protocol-test-helpers.js';
+import {
+  initializeMcp,
+  callTool,
+  parseToolResult,
+  DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
+} from './mcp-protocol-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 import { CLAUDE_SDK_AGENT_ID } from '../../services/embedded-agent-manager.js';
 
@@ -90,6 +95,14 @@ const FORMERLY_BLOCKED_TOOL_NAMES = [
 // settle their inline-vs-still-running branch quickly in test.
 const INLINE_WINDOW_MS = 300;
 
+// `DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG` (imported above) is this file's
+// default for every test that does not explicitly override
+// `resolveEmbeddedAgentSandboxConfigFn` below -- see its own doc comment in
+// `mcp-protocol-test-helpers.ts` for why this file in particular needs it:
+// every test here targets an embedded-agent-type worker (via
+// `createWorktreeCaller`), and most of them don't care about
+// bashRules/sandboxConfig at all.
+
 describe('embedded tool policy final state (Issue #2368)', () => {
   const ptyFactory = createMockPtyFactory();
   let app: Hono;
@@ -109,7 +122,9 @@ describe('embedded tool policy final state (Issue #2368)', () => {
   let registry: McpTokenRegistry;
   let osUidCounter = 50000;
 
-  async function mountMcpApp(): Promise<void> {
+  async function mountMcpApp(
+    resolveEmbeddedAgentSandboxConfigFn?: McpDependencies['resolveEmbeddedAgentSandboxConfigFn'],
+  ): Promise<void> {
     registry = new McpTokenRegistry();
     interactiveProcessManager = new InteractiveProcessManager(
       () => {},
@@ -144,6 +159,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       fetchPullRequestUrl: async () => null,
       mcpAuthMode: 'off',
       mcpTokenRegistry: registry,
+      resolveEmbeddedAgentSandboxConfigFn: resolveEmbeddedAgentSandboxConfigFn ?? DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
     });
     app = new Hono();
     app.route('', mcpApp);
@@ -395,15 +411,57 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       }
     });
 
-    it('(h) embedded caller with NO cached resolution: bashRules degrades to empty (fail-open, accepted gap) -- succeeds', async () => {
+    // Issue #2370: a NULL cache (never activated / idle-evicted / in its
+    // exit-teardown window) is genuinely UNKNOWN, not "unreadable" -- the
+    // handler attempts a FRESH, per-call resolve via the same
+    // `resolveEmbeddedAgentSandboxConfigFn` seam the terminal-agent branch
+    // uses, then applies the identical resolved/unresolved split to THAT
+    // result. The old behavior (null cache -> hardcoded empty rules,
+    // never calling the resolver at all) no longer exists; it is replaced
+    // by these two cases plus (f)/(g) above (cache present).
+    it('(h) embedded caller with NO cached resolution, fresh resolve succeeds (absent settings): succeeds, using the SAME resolver the null cache triggers', async () => {
+      // Remount BEFORE creating the caller / minting its token: mountMcpApp
+      // creates a fresh McpTokenRegistry each call, so a token minted
+      // before this remount would not verify against the new app.
+      await mountMcpApp(async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      }));
       const caller = await createWorktreeCaller('unresolved-run');
       const token = mintToken(caller);
-      // No spy installed: `getEmbeddedAgentSandboxResolution` returns `null`
-      // (never activated), exactly as the real worker in this fixture.
+      // No `getEmbeddedAgentSandboxResolution` spy installed: it returns
+      // `null`, exactly as the real never-activated worker in this fixture.
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+    });
+
+    // Polarity (verified by temporarily reverting mcp-server.ts's
+    // three-way `embeddedBashRules` computation -- the
+    // `else { try { ... } catch { embeddedBashRules = 'unresolved'; } }`
+    // branch -- to a bare `embeddedBashRules = { deny: [], ask: [], allow:
+    // [] };` with no resolver call: under that reversion this test's
+    // command succeeds instead of being refused, which is exactly the old
+    // fail-open-on-null-cache behavior this case replaces). Reverted,
+    // confirmed red, and restored byte-for-byte (`git diff --stat`
+    // clean) -- see this file's final report.
+    it("(i) embedded caller with NO cached resolution, fresh resolve throws: refuses the call (polarity: fails -- i.e. would succeed -- if the null-cache fresh-resolve path is reverted to its old empty-rules default)", async () => {
+      // Same remount-before-mint ordering as (h) above.
+      await mountMcpApp(async () => {
+        throw new Error('simulated unreadable settings for embedded null-cache case');
+      });
+      const caller = await createWorktreeCaller('unresolved-throws-run');
+      const token = mintToken(caller);
+      const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const data = parseToolResult(response) as { success: boolean; error: string };
+      expect(data.success).toBe(false);
+      expect(data.error).toContain('Bash permission policy could not be resolved');
+      expect(data.error).not.toContain('simulated unreadable settings for embedded null-cache case');
     });
   });
 

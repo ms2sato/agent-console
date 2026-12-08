@@ -6701,6 +6701,51 @@ describe('MCP Server Tools', () => {
         // terminal-agent branch above) lives in
         // `mcp-server-embedded-tool-policy.test.ts`'s
         // `describe('run_process')` -> "(f)" / "(g)" -- not duplicated here.
+
+        // Issue #2370: the settings.json resolver itself throws (an
+        // unreadable/unparseable settings file, an elevation failure,
+        // etc.) -- distinct from the planted-deny-rule case above, where
+        // the resolver succeeds and returns a rule set that matches. The
+        // handler must refuse the call with the fixed, category-only
+        // `BashPolicyUnresolvedError` message rather than letting the raw
+        // thrown error reach the caller or propagate as an MCP-protocol
+        // error.
+        it('a terminal-agent caller whose settings resolution throws -> the structured refusal, not an MCP-protocol error', async () => {
+          const alice = await userRepository.upsertByOsUid(93484, 'alice-2370-throws', '/home/alice-2370-throws');
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async () => {
+              throw new Error('simulated unreadable settings file');
+            },
+          });
+
+          const response = await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            { command: 'echo hi', sessionId: session.id, workerId },
+            nextId++,
+            { Authorization: `Bearer ${token}` },
+          );
+
+          // Structured {success:false, error}, NOT an MCP-protocol-level
+          // error -- same convention as the planted-deny-rule case above.
+          expect(response.result?.isError).toBeUndefined();
+          const data = parseToolResult(response) as { success: boolean; error: string };
+          expect(data.success).toBe(false);
+          expect(data.error).toContain("Bash permission policy could not be resolved");
+          // The raw resolver failure reason must never reach the caller --
+          // only the fixed, category-only message.
+          expect(data.error).not.toContain('simulated unreadable settings file');
+        });
       });
 
       it('returns the output and exit code in the result for a command that finishes inside the window', async () => {

@@ -893,13 +893,34 @@ describe('SdkEngine — buildOptions: PreToolUse Bash permission gate (Layer 2 P
     expect(result).toEqual({ continue: true });
   });
 
-  it('allows every command when bashRules is empty (the default/unresolved posture)', async () => {
+  it('allows every command when bashRules is a resolved-but-empty object (genuinely absent settings)', async () => {
     const { queryFn, captured } = makeFakeQuery([]);
     new SdkEngine(baseDeps({ queryFn, bashRules: { deny: [], ask: [], allow: [] } }));
 
     const result = await firePreToolUseHook(captured.options, 'rm -rf /tmp/x');
 
     expect(result).toEqual({ continue: true });
+  });
+
+  // Issue #2370: `deps.bashRules === undefined` means the server's policy
+  // resolution was `'unresolved'` (the resolver threw), never "no settings
+  // exist" -- the latter resolves to a real, empty-but-present object (the
+  // test above). Polarity: fails (allows the command) if the `#2370`
+  // refusal check in `buildOptions()`'s `PreToolUse` hook is reverted.
+  it('denies every Bash command when bashRules is undefined (the server could not resolve the policy)', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: undefined }));
+
+    const result = await firePreToolUseHook(captured.options, 'echo hello');
+
+    expect(result).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: "This agent's Bash permission policy could not be resolved; refusing to run this command.",
+      },
+    });
   });
 
   it('defensively returns { continue: true } for a non-Bash tool_name reaching the callback directly', async () => {

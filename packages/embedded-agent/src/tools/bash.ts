@@ -247,13 +247,22 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
   // concern from the sandbox wrap and must not be bypassed just because
   // the sandbox happens to be off (the "Final-state principle" in
   // `docs/design/embedded-agent-os-sandbox.md`). `ctx.bashRules` is
-  // `undefined` only when the server's own sandbox-config resolution was
-  // `'unresolved'` -- degrade to empty rules (fail-open) in that case,
-  // same posture the gateway's own `bashRules` falls back to on resolver
-  // failure. NOT a security boundary -- see `@agent-console/shared`'s
-  // `bash-permission-matcher.ts` header comment.
-  const bashRules = ctx.bashRules ?? { deny: [], ask: [], allow: [] };
-  const permission = checkBashPermission(command, bashRules);
+  // `undefined` exactly when the server's `init.sandboxConfig` was `null`,
+  // which means the resolver that would have produced the rules object
+  // threw at activation (`'unresolved'`) -- NEVER "no settings exist",
+  // which resolves successfully server-side to a real, non-null config
+  // (empty rules included) and so is never `undefined` here.
+  // An unresolved policy may be hiding a `deny` rule, so this REFUSES the
+  // call rather than degrading to empty rules -- the same fail-closed rule
+  // `caller-command-execution.ts`'s `BashPolicyUnresolvedError` applies to
+  // the gateway's own `bashRules` on the identical trigger.
+  if (ctx.bashRules === undefined) {
+    return {
+      ok: false,
+      result: "This agent's Bash permission policy could not be resolved; refusing to run this command.",
+    };
+  }
+  const permission = checkBashPermission(command, ctx.bashRules);
   if (permission.decision === 'blocked' && permission.matchedRule) {
     const { matchedRule } = permission;
     return {

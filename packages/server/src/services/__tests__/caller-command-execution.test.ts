@@ -7,6 +7,7 @@ import {
   unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
   BashPermissionDeniedError,
+  BashPolicyUnresolvedError,
   type CallerCommandContext,
   type SpawnCallerCommandDeps,
 } from '../caller-command-execution.js';
@@ -236,6 +237,23 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
 
     expect(spawnCalls).toHaveLength(1);
     expect(result).toBe(fakeResult);
+  });
+
+  it("context.bashRules: 'unresolved' -> throws BashPolicyUnresolvedError, never invokes the spawn primitive", async () => {
+    const spawnCalls: SpawnAsUserOpts[] = [];
+    const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+      spawnCalls.push(opts);
+      throw new Error('spawnAsUserImpl must not be called when the Bash permission policy is unresolved');
+    };
+    const context: CallerCommandContext = {
+      ...TEST_CONTEXT,
+      bashRules: 'unresolved',
+    };
+
+    await expect(
+      spawnCallerCommand({ username: null, command: 'echo hi' }, context, spawnAsUserImpl),
+    ).rejects.toThrow(BashPolicyUnresolvedError);
+    expect(spawnCalls).toHaveLength(0);
   });
 
   it('context.bashRules non-null + blocking deny match -> throws BashPermissionDeniedError, never invokes the spawn primitive', async () => {

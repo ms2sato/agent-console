@@ -57,12 +57,17 @@ export interface BuiltinToolContext {
    * Layer 2 PR F3a (#2371): the resolved `bashRules` from the SAME
    * activation-time `init.sandboxConfig` resolution `sandboxWrap` comes
    * from -- independent of whether the OS-level sandbox itself is enabled
-   * (`config.enabled`). Absent/`undefined` means the server's resolution
-   * was `'unresolved'` (or no config exists at all); `bash.ts`'s `execute`
-   * treats that as empty rules (fail-open), the same posture
-   * `run_process`'s own `CallerCommandContext.bashRules` degrades to on
-   * resolver failure. NOT a security boundary -- see
-   * `@agent-console/shared`'s `bash-permission-matcher.ts` header comment.
+   * (`config.enabled`). Absent/`undefined` means ONLY that the server's
+   * resolution was `'unresolved'` (the resolver threw) -- a settings
+   * hierarchy with no file anywhere in it resolves successfully to a real,
+   * non-undefined object (empty rules included), so "no config exists" is
+   * never the reason this is `undefined`. `bash.ts`'s
+   * `execute` REFUSES the call when this is `undefined`, rather than
+   * degrading to empty rules -- the same fail-closed rule
+   * `run_process`'s own `CallerCommandContext.bashRules` applies via
+   * `BashPolicyUnresolvedError` on the identical trigger. NOT a security
+   * boundary -- see `@agent-console/shared`'s `bash-permission-matcher.ts`
+   * header comment.
    */
   bashRules?: { deny: string[]; ask: string[]; allow: string[] };
 }
