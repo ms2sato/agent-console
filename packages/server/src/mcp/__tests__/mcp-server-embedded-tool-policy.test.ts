@@ -693,6 +693,10 @@ describe('embedded tool policy final state (Issue #2368)', () => {
         success: false,
         error: expect.stringContaining('Bash permission rule'),
       });
+      // The refusal happens BEFORE `createWakeup` is ever called (CodeRabbit,
+      // Issue #2376 follow-up) -- no wakeup was left scheduled for this
+      // caller's session despite the refused creation.
+      expect(conditionalWakeupManager.listWakeups(caller.sessionId)).toEqual([]);
     });
 
     // Resolver throw at creation time -- the same fail-closed refusal
@@ -717,6 +721,8 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       expect(data.success).toBe(false);
       expect(data.error).toContain('Bash permission policy could not be resolved');
       expect(data.error).not.toContain('simulated unreadable settings for create_conditional_wakeup');
+      // Same as (c): nothing was left scheduled for this refused creation.
+      expect(conditionalWakeupManager.listWakeups(caller.sessionId)).toEqual([]);
     });
 
     // Positive control, same run shape as (c)/(d): absent/empty settings
@@ -749,6 +755,72 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       const deleteResponse = await callTool(app, mcpSessionId, 'delete_conditional_wakeup', { wakeupId: result.wakeupId }, nextId++, authHeader(token));
       expect(deleteResponse.error).toBeUndefined();
       expect(parseToolResult(deleteResponse)).toMatchObject({ deleted: true });
+    });
+
+    // Issue #2376 (step 4): `create_conditional_wakeup` now ALSO runs a
+    // dry-run `resolveAsrtWrapMaterials` check at creation time, alongside
+    // the Bash-permission gate above. A resolved+enabled sandboxConfig
+    // whose ASRT preparation cannot succeed (here: an elevated identity
+    // resolution for an OS user that does not exist, via the real,
+    // unmocked `lookupOsUser` -- `lib/git.ts` IS mocked for this whole
+    // file via `mock-git-helper.ts`, so a nonexistent-cwd git failure
+    // (the sibling mechanism `conditional-wakeup-manager.test.ts` uses)
+    // cannot reach this handler; `lookupOsUser` has no such mock) must
+    // refuse creation the same way a matched deny rule or a resolver
+    // throw does, never leaving a silently-polling wakeup behind.
+    it('(d2) the ASRT sandbox-wrap preparation fails: creation is refused with the fixed-message SandboxPreparationError, no raw error text leaked', async () => {
+      await mountMcpApp(async () => ({
+        enabled: true,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      }));
+      const nonexistentOsUsername = 'agent-console-smoke-nonexistent-user-xyz';
+      const owner = await userRepository.upsertByOsUid(nextOsUid(), nonexistentOsUsername, `/home/${nonexistentOsUsername}`);
+      const session = await sessionManager.createSession(
+        {
+          type: 'worktree',
+          locationPath: os.tmpdir(),
+          repositoryId: TEST_REPO_ID,
+          worktreeId: `wt-sandbox-prep-${Date.now()}`,
+          embeddedAgentId: CLAUDE_SDK_AGENT_ID,
+        },
+        { createdBy: owner.id },
+      );
+      const workerId = session.workers.find((w) => w.type === 'embedded-agent')!.id;
+      const token = mintToken({ sessionId: session.id, workerId, userId: owner.id });
+
+      // `shouldElevateForUser` reads `AUTH_MODE` directly from the
+      // environment (not from the harness's injected `SingleUserMode`), so
+      // toggling it here is sufficient to reach `resolveSandboxIdentity`'s
+      // elevated branch for this one call -- restored unconditionally.
+      const originalAuthMode = process.env.AUTH_MODE;
+      process.env.AUTH_MODE = 'multi-user';
+      let response: Awaited<ReturnType<typeof callTool>>;
+      try {
+        response = await callTool(
+          app,
+          mcpSessionId,
+          'create_conditional_wakeup',
+          { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+          nextId++,
+          authHeader(token),
+        );
+      } finally {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
+      }
+
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      const data = parseToolResult(response) as { success: boolean; error: string };
+      expect(data.success).toBe(false);
+      expect(data.error).toContain("This agent's OS-level sandbox could not be prepared");
+      // The raw underlying error text and the OS username must never leak.
+      expect(data.error).not.toContain('Could not resolve home directory');
+      expect(data.error).not.toContain(nonexistentOsUsername);
+      // Same as (c)/(d): nothing was left scheduled for this refused creation.
+      expect(conditionalWakeupManager.listWakeups(session.id)).toEqual([]);
     });
   });
 

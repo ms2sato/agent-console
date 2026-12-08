@@ -1,5 +1,6 @@
-import { describe, it, expect, mock, beforeEach, afterEach, jest } from 'bun:test';
+import { describe, it, expect, mock, beforeEach, afterEach, jest, spyOn } from 'bun:test';
 import * as os from 'node:os';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import {
   ConditionalWakeupManager,
   MIN_INTERVAL_SECONDS,
@@ -18,9 +19,8 @@ import type {
   EmbeddedToolPolicyRepository,
 } from '../../mcp/mcp-tool-policy.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
-import type { AuthUser } from '@agent-console/shared';
+import type { AuthUser, ConditionalWakeupInfo } from '@agent-console/shared';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
-import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { getConfigDir } from '../../lib/config.js';
 
 function fakePolicyManagers(opts: {
@@ -1221,7 +1221,23 @@ describe('ConditionalWakeupManager', () => {
     it('triggers onWakeup with the resolved message when the elevated condition exits 0', async () => {
       const captured: CapturedSpawn[] = [];
       const fake = makeFakeSpawnAsUser(captured, 0);
-      elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
+      // Resolve a test-owned promise from inside `onWakeup` itself, rather
+      // than flushing a fixed number of `await Promise.resolve()` calls --
+      // the fixed count is an assumption about how many microtask hops
+      // `checkCondition`'s chain (`resolveCallerContext` -> `spawnCallerCommand`
+      // -> drain/exit -> `completeWakeup`) happens to need today, and would
+      // silently under-flush (and pass on a stale read) if a future change
+      // added another `await` to that chain (CodeRabbit, Issue #2376
+      // follow-up).
+      let resolveOnWakeupFired: () => void;
+      const onWakeupFired = new Promise<void>((resolve) => {
+        resolveOnWakeupFired = resolve;
+      });
+      const trackingOnWakeup = mock((wakeup: ConditionalWakeupInfo) => {
+        onWakeup(wakeup);
+        resolveOnWakeupFired();
+      });
+      elevatedManager = new ConditionalWakeupManager(trackingOnWakeup, fake.fn);
 
       elevatedManager.createWakeup({
         sessionId: 'session-1',
@@ -1233,14 +1249,12 @@ describe('ConditionalWakeupManager', () => {
       });
 
       jest.advanceTimersByTime(30000);
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      await onWakeupFired;
 
       expect(captured).toHaveLength(1);
       expect(captured[0].opts.username).toBe('alice');
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      const call = onWakeup.mock.calls[0][0];
+      expect(trackingOnWakeup).toHaveBeenCalledTimes(1);
+      const call = trackingOnWakeup.mock.calls[0][0];
       expect(call.onTrueMessage).toBe('PR ready');
       expect(call.status).toBe('completed_true');
     });
@@ -1265,8 +1279,9 @@ describe('ConditionalWakeupManager', () => {
       sessionId: string,
       workerId: string,
       session: ConditionalWakeupSession | undefined,
+      requestUsername?: string | null,
     ): Promise<import('../caller-command-execution.js').CallerCommandContext> {
-      return manager.resolveCallerContext(sessionId, workerId, session);
+      return manager.resolveCallerContext(sessionId, workerId, session, requestUsername);
     }
 
     beforeEach(() => {
@@ -1279,13 +1294,19 @@ describe('ConditionalWakeupManager', () => {
       jest.useRealTimers();
     });
 
-    async function runOneCheck(m: ConditionalWakeupManager, sessionId: string, workerId: string): Promise<void> {
+    async function runOneCheck(
+      m: ConditionalWakeupManager,
+      sessionId: string,
+      workerId: string,
+      opts: { requestUsername?: string } = {},
+    ): Promise<void> {
       m.createWakeup({
         sessionId,
         workerId,
         intervalSeconds: 30,
         conditionScript: 'exit 0',
         onTrueMessage: 'Done',
+        ...(opts.requestUsername !== undefined ? { requestUsername: opts.requestUsername } : {}),
       });
       jest.advanceTimersByTime(30000);
       await Promise.resolve();
@@ -1342,9 +1363,6 @@ describe('ConditionalWakeupManager', () => {
         },
         repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
       });
-      const userRepository = fakeUserRepository({
-        'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
-      });
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
       const fn: SpawnAsUserFn = (opts) => {
         captured.push({ opts });
@@ -1353,38 +1371,130 @@ describe('ConditionalWakeupManager', () => {
           stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
         });
       };
+      // `userRepository` (4th positional arg) is `null`: `resolveCallerContext`
+      // no longer resolves policy identity through it (Issue #2376 follow-up
+      // -- see `requestUsername` below).
       elevatedManager = new ConditionalWakeupManager(
         onWakeup,
         fn,
         sessionManager,
         repositoryManager,
-        userRepository,
+        null,
         resolveEmbeddedAgentSandboxConfigFn,
       );
 
-      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1', { requestUsername: 'alice' });
 
       expect(captured).toHaveLength(1);
+      expect(captured[0].opts.username).toBe('alice');
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
       const session = sessionManager.getSession('session-1');
-      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session);
+      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'alice');
       expect(context.callerKind).toBe('embedded-agent');
       expect(context.isDesignatedOrchestrator).toBe(true);
       // The real resolved config (via the injected resolver, Issue #2376),
       // not the pre-#2376 `null` placeholder.
       expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
       expect(context.bashRules).toEqual(resolvedConfig.bashRules);
-      // The resolver was called with the SAME username `resolveSpawnUsername`
-      // derives from `createdBy` via the injected `userRepository`, and the
-      // session's own `locationPath` -- never the (optionally overridden)
-      // execution cwd. Called at least once (the periodic recheck above);
+      // The resolver was called with the explicit `requestUsername` -- the
+      // SAME identity used for the spawn -- and the session's own
+      // `locationPath`. Called at least once (the periodic recheck above);
       // the explicit `resolveContextForTest` call just above adds a second,
       // identically-shaped call -- every call must agree on the same params.
       expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
       for (const call of resolveCalls) {
         expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree' });
       }
+    });
+
+    it("uses the explicit requestUsername for Bash-permission-policy resolution, NOT a fresh session.createdBy DB lookup (Issue #2376 follow-up)", async () => {
+      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+        resolveCalls.push(params);
+        return resolvedConfig;
+      };
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'worktree',
+            repositoryId: 'repo-1',
+            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+            // `createdBy` resolves to 'alice' via the injected
+            // `userRepository` -- the OLD resolution path. The policy
+            // resolution below must reflect `requestUsername: 'bob'`
+            // instead, proving the identity used is the one the caller
+            // passes in (frozen at `createWakeup` time), never a fresh
+            // DB lookup from this field.
+            createdBy: 'user-1',
+            locationPath: '/fake/session-1/worktree',
+          },
+        },
+        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+      });
+      const userRepository = fakeUserRepository({
+        'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
+      });
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        () =>
+          toSpawnAsUserResult({
+            subprocess: fakeImmediateExitSubprocess(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+          }),
+        sessionManager,
+        repositoryManager,
+        userRepository,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      const session = sessionManager.getSession('session-1');
+      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'bob');
+      expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+      expect(resolveCalls).toEqual([{ username: 'bob', projectPath: '/fake/session-1/worktree' }]);
+    });
+
+    it('falls back to the server process\'s own username when requestUsername is absent/null, matching resolveSpawnUsername\'s own fallback exactly', async () => {
+      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+        resolveCalls.push(params);
+        return resolvedConfig;
+      };
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'worktree',
+            repositoryId: 'repo-1',
+            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+            locationPath: '/fake/session-1/worktree',
+          },
+        },
+        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+      });
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        () =>
+          toSpawnAsUserResult({
+            subprocess: fakeImmediateExitSubprocess(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+          }),
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      const session = sessionManager.getSession('session-1');
+      const contextUndefined = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, undefined);
+      const contextNull = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, null);
+      expect(resolveCalls).toEqual([
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+      ]);
+      expect(contextUndefined.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+      expect(contextNull.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
     });
 
     it('resolves bashRules: "unresolved" (fail-closed) and completes as completed_blocked when the session cannot be resolved (unknown session, Issue #2376)', async () => {
@@ -1635,23 +1745,29 @@ describe('ConditionalWakeupManager', () => {
         resolveEmbeddedAgentSandboxConfigFn,
       );
 
-      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+      // Direct proof of teardown (CodeRabbit, Issue #2376 follow-up):
+      // assert `clearInterval` on this wakeup's own interval handle, rather
+      // than inferring teardown indirectly from a second `checkCondition()`
+      // call being a no-op. `spyOn` passes through to the real
+      // `clearInterval` by default, so the real interval is still cleared;
+      // restored in `finally` since it is a process-global singleton
+      // (`.claude/rules/testing.md`'s "A spyOn on a module-level singleton
+      // is process-global in bun test").
+      const clearIntervalSpy = spyOn(globalThis, 'clearInterval');
+      try {
+        await runOneCheck(elevatedManager, 'session-1', 'worker-1');
 
-      expect(captured).toHaveLength(0);
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      const call = onWakeup.mock.calls[0]?.[0];
-      expect(call.status).toBe('completed_blocked');
-      expect(call.notificationMessage).not.toBe(call.onTrueMessage);
-      expect(call.notificationMessage).not.toContain('super secret resolver failure detail');
-      // No further check fires afterward -- the wakeup is genuinely gone,
-      // not merely marked blocked. `checkCondition` early-returns when the
-      // wakeup is no longer in `this.wakeups` (same guard a real interval
-      // tick would hit), so calling it again directly is an equally valid
-      // way to assert "no further tick does anything" without relying on
-      // a real interval actually firing.
-      expect(elevatedManager.getWakeup(call.id)).toBeUndefined();
-      await elevatedManager['checkCondition'](call.id);
-      expect(onWakeup).toHaveBeenCalledTimes(1);
+        expect(captured).toHaveLength(0);
+        expect(onWakeup).toHaveBeenCalledTimes(1);
+        const call = onWakeup.mock.calls[0]?.[0];
+        expect(call.status).toBe('completed_blocked');
+        expect(call.notificationMessage).not.toBe(call.onTrueMessage);
+        expect(call.notificationMessage).not.toContain('super secret resolver failure detail');
+        expect(elevatedManager.getWakeup(call.id)).toBeUndefined();
+        expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        clearIntervalSpy.mockRestore();
+      }
     });
 
     it('completes as completed_blocked with the matched deny pattern in the message when a planted deny rule matches conditionScript', async () => {
@@ -1755,6 +1871,19 @@ describe('ConditionalWakeupManager', () => {
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
     });
 
+    // The SandboxPreparationError-via-real-git-ENOENT case formerly here
+    // was EXTRACTED to its own file,
+    // `conditional-wakeup-sandbox-prep-real-git.test.ts`, in
+    // `packages/server`'s second (real-fs) `bun test` invocation
+    // (Issue #2376 CodeRabbit follow-up). It needs a REAL, unmocked `git`
+    // subprocess to throw ENOENT for a nonexistent cwd; this file imports
+    // `mock-fs-helper.ts` at module scope (`setupMemfs`/`cleanupMemfs`
+    // above), and sharing a process with ANY file that imports
+    // `mock-git-helper.ts` (`mock.module` is process-global and
+    // irreversible) silently replaces `git` with a mock whose default
+    // implementation never throws -- defeating the test's premise without
+    // failing loudly. See the extracted file's own header comment.
+
     /**
      * A promise plus its external `resolve`, so the test can land a suspend
      * precisely while `resolveCallerContext`'s own `await
@@ -1851,6 +1980,253 @@ describe('ConditionalWakeupManager', () => {
       // survives, still suspended (not deleted).
       expect(onWakeup).not.toHaveBeenCalled();
       expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('suspended');
+    });
+
+    // CodeRabbit (review of 51a94761, Issue #2376): `resolveCallerContext`
+    // becoming async (it awaits `resolveSpawnUsername`/the sandbox-config
+    // resolver) and `spawnCallerCommand` awaiting its own ASRT sandbox-prep
+    // materials before spawning opened TWO windows in which a delete or
+    // suspend landing mid-flight must prevent the condition script from
+    // being spawned at all (Guard A, immediately before `spawnCallerCommand`)
+    // or from being left running/recorded (Guard B, immediately after it
+    // returns) -- the pre-existing `stored.epoch === epoch` checks on the
+    // success/catch paths only ever protected the NOTIFICATION, never the
+    // spawn itself.
+    describe('stale-record guards around the spawn (CodeRabbit, Issue #2376 follow-up)', () => {
+      it('Guard A: does not spawn the condition script when the wakeup is DELETED while resolveCallerContext is still in flight', async () => {
+        const { sessionManager, repositoryManager } = fakePolicyManagers({
+          sessions: {
+            'session-1': {
+              type: 'quick',
+              workers: [{ id: 'worker-1', type: 'terminal' }],
+              locationPath: '/fake/session-1/cwd',
+            },
+          },
+        });
+        const deferred = createDeferred<EmbeddedAgentSandboxConfig>();
+        // Never resolves until the test drives `deferred.resolve(...)` --
+        // the in-flight window the delete must land in.
+        const resolveEmbeddedAgentSandboxConfigFn = () => deferred.promise;
+        const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+        const fn: SpawnAsUserFn = (opts) => {
+          captured.push({ opts });
+          return toSpawnAsUserResult({
+            subprocess: fakeImmediateExitSubprocess(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+          });
+        };
+        elevatedManager = new ConditionalWakeupManager(
+          onWakeup,
+          fn,
+          sessionManager,
+          repositoryManager,
+          null,
+          resolveEmbeddedAgentSandboxConfigFn,
+        );
+
+        const wakeup = elevatedManager.createWakeup({
+          sessionId: 'session-1',
+          workerId: 'worker-1',
+          intervalSeconds: 30,
+          conditionScript: 'exit 0',
+          onTrueMessage: 'Done',
+        });
+
+        // Drive `checkCondition` directly without awaiting it yet -- it
+        // suspends inside `resolveCallerContext`'s own
+        // `await resolveEmbeddedAgentSandboxConfigFn(...)`, kept pending by
+        // the deferred promise above.
+        const checkPromise = elevatedManager['checkCondition'](wakeup.id);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Delete WHILE `resolveCallerContext` is still in flight: removes
+        // the record from `this.wakeups` entirely.
+        const deleted = elevatedManager.deleteWakeup(wakeup.id);
+        expect(deleted).toBe(true);
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+
+        // Resolve with a config that would ALLOW the check (empty
+        // `bashRules`) -- without Guard A, `checkCondition` would proceed
+        // straight to `spawnCallerCommand`.
+        deferred.resolve(fakeSandboxConfig());
+        await checkPromise;
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Guard A must have refused to spawn at all.
+        expect(captured).toHaveLength(0);
+        // No notification fires for a wakeup the caller already deleted.
+        expect(onWakeup).not.toHaveBeenCalled();
+        // The record stays gone -- Guard A must not resurrect or mutate it.
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+      });
+
+      it('Guard A: does not spawn the condition script when the wakeup is SUSPENDED while resolveCallerContext is still in flight', async () => {
+        const { sessionManager, repositoryManager } = fakePolicyManagers({
+          sessions: {
+            'session-1': {
+              type: 'quick',
+              workers: [{ id: 'worker-1', type: 'terminal' }],
+              locationPath: '/fake/session-1/cwd',
+            },
+          },
+        });
+        const deferred = createDeferred<EmbeddedAgentSandboxConfig>();
+        const resolveEmbeddedAgentSandboxConfigFn = () => deferred.promise;
+        const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+        const fn: SpawnAsUserFn = (opts) => {
+          captured.push({ opts });
+          return toSpawnAsUserResult({
+            subprocess: fakeImmediateExitSubprocess(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+          });
+        };
+        elevatedManager = new ConditionalWakeupManager(
+          onWakeup,
+          fn,
+          sessionManager,
+          repositoryManager,
+          null,
+          resolveEmbeddedAgentSandboxConfigFn,
+        );
+
+        const wakeup = elevatedManager.createWakeup({
+          sessionId: 'session-1',
+          workerId: 'worker-1',
+          intervalSeconds: 30,
+          conditionScript: 'exit 0',
+          onTrueMessage: 'Done',
+        });
+
+        const checkPromise = elevatedManager['checkCondition'](wakeup.id);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Suspend WHILE `resolveCallerContext` is still in flight: bumps
+        // `epoch` and marks the record 'suspended', but does NOT remove it.
+        elevatedManager.suspendWakeupsBySession('session-1');
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('suspended');
+
+        deferred.resolve(fakeSandboxConfig());
+        await checkPromise;
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Guard A must have refused to spawn at all -- the epoch bumped by
+        // the suspend no longer matches the epoch this check started under.
+        expect(captured).toHaveLength(0);
+        expect(onWakeup).not.toHaveBeenCalled();
+        // The record survives, still suspended -- untouched by Guard A.
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('suspended');
+      });
+
+      it(
+        'Guard B: kills the process and closes its stdin, without recording or completing the wakeup, when the wakeup is DELETED while ' +
+          "spawnCallerCommand's own spawn await is still in flight (choice: deleted, not suspended -- Guard A's suspend case is already " +
+          'covered above; this case exercises the SECOND guard, downstream of a FAST resolveCallerContext)',
+        async () => {
+          const { sessionManager, repositoryManager } = fakePolicyManagers({
+            sessions: {
+              'session-1': {
+                type: 'quick',
+                workers: [{ id: 'worker-1', type: 'terminal' }],
+                locationPath: '/fake/session-1/cwd',
+              },
+            },
+          });
+          // Resolves immediately -- Guard A's own re-check passes (nothing
+          // stale yet), so `checkCondition` proceeds into
+          // `spawnCallerCommand`.
+          const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig();
+
+          const spawnDeferred = createDeferred<ReturnType<SpawnAsUserFn>>();
+          let killCalls = 0;
+          let stdinEndCalls = 0;
+          const slowSpawnAsUserFn = (() => spawnDeferred.promise) as unknown as SpawnAsUserFn;
+
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            slowSpawnAsUserFn,
+            sessionManager,
+            repositoryManager,
+            null,
+            resolveEmbeddedAgentSandboxConfigFn,
+          );
+
+          const wakeup = elevatedManager.createWakeup({
+            sessionId: 'session-1',
+            workerId: 'worker-1',
+            intervalSeconds: 30,
+            conditionScript: 'exit 0',
+            onTrueMessage: 'Done',
+          });
+
+          // Drive `checkCondition` without awaiting: it resolves
+          // `resolveCallerContext` fast (Guard A re-check passes), reaches
+          // `spawnCallerCommand`, and suspends on `spawnAsUserFn`'s own
+          // pending promise.
+          const checkPromise = elevatedManager['checkCondition'](wakeup.id);
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+
+          // Delete WHILE the spawn itself is still in flight.
+          const deleted = elevatedManager.deleteWakeup(wakeup.id);
+          expect(deleted).toBe(true);
+          expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+
+          // Now let the spawn settle with a live-looking process -- without
+          // Guard B, `checkCondition` would store this on
+          // `stored.currentProcess` and (on exit 0) complete the wakeup.
+          spawnDeferred.resolve(
+            toSpawnAsUserResult({
+              subprocess: {
+                exited: new Promise<number>(() => {
+                  /* never resolves on its own -- only Guard B's kill() ends this process's relevance to the test */
+                }),
+                stdin: {
+                  write: () => 0,
+                  end: () => {
+                    stdinEndCalls += 1;
+                    return 0;
+                  },
+                  flush: () => Promise.resolve(0),
+                },
+                stdout: new ReadableStream({ start: (c) => c.close() }),
+                stderr: new ReadableStream({ start: (c) => c.close() }),
+                kill: () => {
+                  killCalls += 1;
+                },
+              },
+              stdin: {
+                write: () => 0,
+                end: () => {
+                  stdinEndCalls += 1;
+                  return 0;
+                },
+                flush: () => Promise.resolve(0),
+              },
+            }),
+          );
+          await checkPromise;
+          await Promise.resolve();
+          await Promise.resolve();
+
+          // Guard B must have killed the process and closed its stdin --
+          // signal first, then close, per
+          // `.claude/rules/elevation-helpers.md`'s ordering.
+          expect(killCalls).toBe(1);
+          expect(stdinEndCalls).toBeGreaterThanOrEqual(1);
+          // No notification fires for a wakeup the caller already deleted.
+          expect(onWakeup).not.toHaveBeenCalled();
+          // The record stays gone -- Guard B must not resurrect or mutate it.
+          expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+        },
+      );
     });
   });
 });

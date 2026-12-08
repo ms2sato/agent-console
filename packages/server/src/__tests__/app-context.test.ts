@@ -508,6 +508,12 @@ describe('AppContext', () => {
           intervalSeconds: 30,
           conditionScript: 'exit 0',
           onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
+          // Issue #2376 follow-up: `resolveCallerContext` resolves policy
+          // identity from this EXPLICIT `requestUsername` now, never from a
+          // fresh `session.createdBy` DB lookup -- so reaching the real,
+          // unresolvable-OS-username failure this test exercises requires
+          // passing it here too.
+          requestUsername: unresolvableUsername,
         });
 
         // The interval callback fires synchronously inside
