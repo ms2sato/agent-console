@@ -583,4 +583,4 @@ This section (Final-state table row 2, the column header rename, and the new wir
 
 ### Docs updated in this PR (Issue #2373)
 
-This section (Final-state table row 1, the Deployment sequencing item 2 above, and this paragraph); `packages/shared/src/types/embedded-agent.ts`'s `sandboxConfig` doc comment on the `claude-sdk` arm; `README.md`'s Bash Permission Gate bullet; `docs/glossary.md`'s "Bash Permission Gate" entry; `.claude/rules/smoke-verification-sdk-probes.md`'s registration sections for `probe-sdk-pretooluse-bash-permission-gate.ts` and the shipping-path smoke.
+This section (Final-state table row 1, the Deployment sequencing item 2 above, and this paragraph); `packages/shared/src/types/embedded-agent.ts`'s `sandboxConfig` doc comment on the `claude-sdk` arm; `README.md`'s Bash Permission Gate bullet; `docs/glossary.md`'s "Bash Permission Gate" entry; `.claude/rules/smoke-verification-sdk-probes.md`'s registration section for `probe-sdk-pretooluse-bash-permission-gate.ts`; `.claude/rules/smoke-verification-embedded.md`'s registration section for the shipping-path smoke (`check-embedded-agent-claude-sdk-bash-permission-gate.ts`).

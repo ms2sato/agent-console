@@ -442,7 +442,24 @@ async function runP4(baseUrl: string): Promise<Verdict> {
   const markerWritten = fs.existsSync(marker);
   const deniedByThisHook = (result.toolResults[0] ?? '').includes('P4 probe');
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`  canUseTool invoked: ${canUseToolInvoked}; marker written: ${markerWritten}; denied by this hook: ${deniedByThisHook}`);
+  console.log(
+    `  canUseTool invoked: ${canUseToolInvoked}; marker written: ${markerWritten}; denied by this hook: ${deniedByThisHook};` +
+      ` query error: ${result.queryError ?? '(none)'}`,
+  );
+
+  // CodeRabbit follow-up on PR #2374: distinguish "the query() call itself
+  // failed before the turn ever reached the hook" from "the turn completed
+  // but P1 did not hold for this run" -- the two have different causes
+  // (an SDK/transport-level failure vs. a logic/wiring gap in this arm's
+  // own setup) and should not be collapsed into one undifferentiated
+  // INCONCLUSIVE reason.
+  if (result.queryError) {
+    reportInconclusive(
+      `P4: the query() call itself failed before ever reaching this hook (queryError=${result.queryError}) --` +
+        ' no necessity conclusion can be drawn from a turn that never completed.',
+    );
+    return 'INCONCLUSIVE';
+  }
 
   if (markerWritten || !deniedByThisHook) {
     reportInconclusive(

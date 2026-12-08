@@ -863,23 +863,25 @@ describe('SdkEngine — buildOptions: PreToolUse Bash permission gate (Layer 2 P
     });
   });
 
-  it('denies a Bash command matching an ask rule, independently of deny, with the exact rule/mode/subcommand in the reason', async () => {
-    const { queryFn, captured } = makeFakeQuery([]);
-    new SdkEngine(baseDeps({ queryFn, bashRules: { deny: [], ask: ['git push*'], allow: [] } }));
+  it('denies a Bash command matching an ask rule, independently of deny, with the exact rule/mode/subcommand in the reason, whether deps.sandboxOptions is absent, or present with config.enabled true or false', async () => {
+    for (const sandboxOptions of [undefined, SANDBOX_OPTIONS_OFF, SANDBOX_OPTIONS_ON]) {
+      const { queryFn, captured } = makeFakeQuery([]);
+      new SdkEngine(baseDeps({ queryFn, sandboxOptions, bashRules: { deny: [], ask: ['git push*'], allow: [] } }));
 
-    const denied = await firePreToolUseHook(captured.options, 'git push origin HEAD');
-    expect(denied).toEqual({
-      continue: true,
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason:
-          'Blocked by this agent\'s Bash permission rule "git push*" (ask). Matched subcommand: "git push origin HEAD"',
-      },
-    });
+      const denied = await firePreToolUseHook(captured.options, 'git push origin HEAD');
+      expect(denied).toEqual({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason:
+            'Blocked by this agent\'s Bash permission rule "git push*" (ask). Matched subcommand: "git push origin HEAD"',
+        },
+      });
 
-    const allowed = await firePreToolUseHook(captured.options, 'touch /tmp/x');
-    expect(allowed).toEqual({ continue: true });
+      const allowed = await firePreToolUseHook(captured.options, 'touch /tmp/x');
+      expect(allowed).toEqual({ continue: true });
+    }
   });
 
   it('allows a Bash command that does not match any deny/ask rule', async () => {

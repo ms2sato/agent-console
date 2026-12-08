@@ -319,6 +319,23 @@ async function main(): Promise<void> {
     writeBashRulesSettingsJson(offDir, offMarkerFile, false);
     writeBashRulesSettingsJson(onDir, onMarkerFile, true);
 
+    // CodeRabbit follow-up on PR #2374: `resolveEmbeddedAgentSandboxConfig`'s
+    // MANAGED layer (`managedSettingsPath` / `managedSettingsDropInDir`)
+    // defaults to the REAL host's `/etc/claude-code/managed-settings.json`
+    // / `.d/` dir when no override is given, and the managed layer is the
+    // HIGHEST-precedence layer -- a real managed `sandbox.enabled` or
+    // `permissions` rule on the invoking host could silently override the
+    // project-local `.claude/settings.json` fixtures this script plants,
+    // making the OFF/ON split flaky and environment-dependent (the same
+    // class of gap `check-embedded-agent-sandbox-config-resolution.ts`'s own
+    // header warns about: "never assuming the real host's
+    // /etc/claude-code/managed-settings.json has any particular content").
+    // These two paths are deliberately never created -- `readFileDirectOrNull`
+    // treats ENOENT as "no managed layer", so a disposable, guaranteed-absent
+    // path is sufficient; no fixture file needs to be written.
+    const emptyManagedSettingsPath = path.join(fixtureRoot, 'empty-managed-settings.json');
+    const emptyManagedSettingsDropInDir = path.join(fixtureRoot, 'empty-managed-settings.d');
+
     // Issue #2373 polarity mode: the REAL resolver still runs -- every other
     // field stays genuinely resolved -- but `bashRules` is zeroed out right
     // before the result reaches the worker, simulating "the fix is absent"
@@ -330,6 +347,8 @@ async function main(): Promise<void> {
       const config = await resolveEmbeddedAgentSandboxConfig({
         ...opts,
         lookupOsUserFn: async () => ({ uid: 0, homeDir: fakeHomeDir }),
+        managedSettingsPath: emptyManagedSettingsPath,
+        managedSettingsDropInDir: emptyManagedSettingsDropInDir,
       });
       if (!expectUnblocked) return config;
       return { ...config, bashRules: { deny: [], allow: [], ask: [] } };
@@ -361,6 +380,17 @@ async function main(): Promise<void> {
     const osUid = process.getuid?.() ?? 0;
     const username = os.userInfo().username;
     const owner = await ctx.userRepository.upsertByOsUid(osUid, username, os.homedir());
+
+    // Confirm the managed-layer isolation above actually produced the
+    // intended OFF/ON split -- a regression guard, not an assumption: if the
+    // disposable managed-layer paths were ever wired wrong (or a future
+    // change in the resolver's precedence order let a different layer win),
+    // this fails LOUDLY here, before either worker is ever activated,
+    // rather than surfacing as a confusing downstream assertion failure.
+    const resolvedOff = await resolveRealOrBypassed({ username, projectPath: offDir });
+    expect(resolvedOff.enabled === false, 'pre-activation: OFF case resolves sandbox.enabled === false', resolvedOff.enabled);
+    const resolvedOn = await resolveRealOrBypassed({ username, projectPath: onDir });
+    expect(resolvedOn.enabled === true, 'pre-activation: ON case resolves sandbox.enabled === true', resolvedOn.enabled);
 
     const app = new Hono();
     app.use('*', async (c: { set: (k: string, v: unknown) => void }, next: () => Promise<void>) => {
