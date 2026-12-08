@@ -94,14 +94,14 @@ export interface CallerCommandContext {
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
   /**
-   * Resolved per-call (terminal-agent caller only, see Layer 2 PR B2's
-   * `run_process` handler) from the SAME settings.json hierarchy #2347
-   * reads. `null` for every other caller kind and for every hook-command /
-   * `create_conditional_wakeup` call site (deferred to #2334, unchanged by
-   * this PR). When non-null and not `'unresolved'`, `spawnCallerCommand`
-   * runs `checkBashPermission` before spawning. Best-effort string guard,
-   * NOT a security boundary -- see `@agent-console/shared`'s
-   * `bash-permission-matcher.ts` header.
+   * Resolved per-call (terminal-agent / embedded-agent caller, see Layer 2
+   * PR B2's `run_process` handler and `ConditionalWakeupManager`'s own
+   * `resolveCallerContext`) from the SAME settings.json
+   * hierarchy #2347 reads. `null` for every hook-command call site
+   * (deferred to a later change, unchanged by this PR). When non-null and
+   * not `'unresolved'`, `spawnCallerCommand` runs `checkBashPermission`
+   * before spawning. Best-effort string guard, NOT a security boundary --
+   * see `@agent-console/shared`'s `bash-permission-matcher.ts` header.
    *
    * `'unresolved'` means the resolver that would have
    * produced the rules object genuinely failed (an unreadable settings
@@ -153,6 +153,31 @@ export class BashPolicyUnresolvedError extends Error {
   constructor() {
     super("This agent's Bash permission policy could not be resolved; refusing to run this command.");
     this.name = 'BashPolicyUnresolvedError';
+  }
+}
+
+/**
+ * Shared Bash-permission-gate check, extracted so a call site that must
+ * decide BEFORE spawning anything (`create_conditional_wakeup`'s
+ * creation-time check) does not duplicate
+ * `spawnCallerCommand`'s own inline gate below. Throws
+ * `BashPolicyUnresolvedError` when `context.bashRules === 'unresolved'`,
+ * or `BashPermissionDeniedError` when a `deny`/`ask` rule matches
+ * `command`. Returns (does nothing) when the command is allowed, including
+ * the `context.bashRules === null` case (no policy to check against).
+ */
+export function assertBashPermissionAllowed(
+  command: string,
+  context: Pick<CallerCommandContext, 'bashRules'>,
+): void {
+  if (context.bashRules === 'unresolved') {
+    throw new BashPolicyUnresolvedError();
+  }
+  if (context.bashRules !== null) {
+    const result = checkBashPermission(command, context.bashRules);
+    if (result.decision === 'blocked' && result.matchedRule) {
+      throw new BashPermissionDeniedError(result.matchedRule);
+    }
   }
 }
 
@@ -374,15 +399,7 @@ export async function spawnCallerCommand(
   } = deps;
 
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
-  if (context.bashRules === 'unresolved') {
-    throw new BashPolicyUnresolvedError();
-  }
-  if (context.bashRules !== null) {
-    const result = checkBashPermission(opts.command, context.bashRules);
-    if (result.decision === 'blocked' && result.matchedRule) {
-      throw new BashPermissionDeniedError(result.matchedRule);
-    }
-  }
+  assertBashPermissionAllowed(opts.command, context);
 
   if (context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled) {
     const cwd = opts.cwd ?? process.cwd();

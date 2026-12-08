@@ -1,9 +1,12 @@
 import { describe, it, expect, mock, beforeEach, afterEach, jest } from 'bun:test';
+import * as os from 'node:os';
 import {
   ConditionalWakeupManager,
   MIN_INTERVAL_SECONDS,
   MAX_INTERVAL_SECONDS,
   MAX_WAKEUPS_PER_SESSION,
+  type ConditionalWakeupSession,
+  type ConditionalWakeupSessionManager,
 } from '../conditional-wakeup-manager.js';
 import type {
   SpawnAsUserFn,
@@ -11,21 +14,81 @@ import type {
 } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type {
-  EmbeddedToolPolicySessionManager,
   EmbeddedToolPolicyRepositoryManager,
-  EmbeddedToolPolicySession,
   EmbeddedToolPolicyRepository,
 } from '../../mcp/mcp-tool-policy.js';
+import type { UserRepository } from '../../repositories/user-repository.js';
+import type { AuthUser } from '@agent-console/shared';
+import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { getConfigDir } from '../../lib/config.js';
 
 function fakePolicyManagers(opts: {
-  sessions?: Record<string, EmbeddedToolPolicySession>;
+  sessions?: Record<string, ConditionalWakeupSession>;
   repositories?: Record<string, EmbeddedToolPolicyRepository>;
-}): { sessionManager: EmbeddedToolPolicySessionManager; repositoryManager: EmbeddedToolPolicyRepositoryManager } {
+}): { sessionManager: ConditionalWakeupSessionManager; repositoryManager: EmbeddedToolPolicyRepositoryManager } {
   const sessions = opts.sessions ?? {};
   const repositories = opts.repositories ?? {};
   return {
     sessionManager: { getSession: (id) => sessions[id] },
     repositoryManager: { getRepository: (id) => repositories[id] },
+  };
+}
+
+/**
+ * Minimal `UserRepository` fake -- only `findById` is ever called by
+ * `resolveSpawnUsername` (Issue #2376's resolution path). Every other
+ * method throws if invoked, so an accidental call surfaces loudly rather
+ * than silently returning a wrong value.
+ */
+function fakeUserRepository(users: Record<string, AuthUser>): UserRepository {
+  return {
+    async upsertByOsUid() {
+      throw new Error('upsertByOsUid not used by this test');
+    },
+    async findById(id: string) {
+      return users[id] ?? null;
+    },
+    async findByUsername() {
+      throw new Error('findByUsername not used by this test');
+    },
+    async findAll() {
+      throw new Error('findAll not used by this test');
+    },
+    async getOsUidById() {
+      throw new Error('getOsUidById not used by this test');
+    },
+    async refreshOsIdentity() {
+      throw new Error('refreshOsIdentity not used by this test');
+    },
+    async getPreferences() {
+      throw new Error('getPreferences not used by this test');
+    },
+    async setPreferences() {
+      throw new Error('setPreferences not used by this test');
+    },
+  };
+}
+
+/** A resolved `EmbeddedAgentSandboxConfig` fixture, `enabled` and `bashRules` overridable. */
+function fakeSandboxConfig(overrides: Partial<EmbeddedAgentSandboxConfig> = {}): EmbeddedAgentSandboxConfig {
+  return {
+    enabled: false,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+    ...overrides,
+  };
+}
+
+/** A `FakeSubprocess` that exits with `exitCode` immediately, with empty stdout/stderr. */
+function fakeImmediateExitSubprocess(exitCode: number): FakeSubprocess {
+  return {
+    exited: Promise.resolve(exitCode),
+    stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+    stdout: new ReadableStream({ start: (c) => c.close() }),
+    stderr: new ReadableStream({ start: (c) => c.close() }),
+    kill: () => {},
   };
 }
 
@@ -1183,25 +1246,27 @@ describe('ConditionalWakeupManager', () => {
     });
   });
 
-  // Issue #2333: the caller-command gateway's `context` is logged only, but
-  // the manager's own `resolveCallerContext` (re-run on every check, not
-  // cached from createWakeup time) must integrate without breaking the
-  // existing spawn call -- in either shape (deps present vs. absent).
-  describe('caller-context resolution (Issue #2333)', () => {
+  // Issue #2333 / #2376: the caller-command gateway's `context` now carries
+  // a REAL resolved `sandboxConfig`/`bashRules` for the periodic recheck
+  // (previously always `null`); `resolveCallerContext` (re-run on every
+  // check, not cached from createWakeup time, now PUBLIC and async) must
+  // integrate without breaking the existing spawn call -- in every shape
+  // (deps present vs. absent, session resolvable vs. not).
+  describe('caller-context resolution (Issue #2333 / #2376)', () => {
     let elevatedManager: ConditionalWakeupManager | undefined;
 
     /**
-     * `resolveCallerContext` is private, in-memory only, with no other
-     * public surface -- same reach pattern as
-     * `embedded-agent-worker-service.test.ts`'s `getRuntimesForTest`
-     * (TS `private`, not `#private`, so bracket access is typed).
+     * `resolveCallerContext` is PUBLIC (Issue #2376, so
+     * `create_conditional_wakeup`'s MCP handler can reuse it) -- called
+     * directly here rather than via bracket access.
      */
     function resolveContextForTest(
       manager: ConditionalWakeupManager,
       sessionId: string,
       workerId: string,
-    ): import('../caller-command-execution.js').CallerCommandContext {
-      return manager['resolveCallerContext'](sessionId, workerId);
+      session: ConditionalWakeupSession | undefined,
+    ): Promise<import('../caller-command-execution.js').CallerCommandContext> {
+      return manager.resolveCallerContext(sessionId, workerId, session);
     }
 
     beforeEach(() => {
@@ -1226,20 +1291,16 @@ describe('ConditionalWakeupManager', () => {
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
     }
 
-    it('still spawns and completes when sessionManager/repositoryManager are omitted (fallback placeholder)', async () => {
+    it('still spawns and completes when sessionManager/repositoryManager are omitted entirely (fallback placeholder, unreachable in production)', async () => {
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
       const fn: SpawnAsUserFn = (opts) => {
         captured.push({ opts });
         return toSpawnAsUserResult({
-          subprocess: {
-            exited: Promise.resolve(0),
-            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
-            stdout: new ReadableStream({ start: (c) => c.close() }),
-            stderr: new ReadableStream({ start: (c) => c.close() }),
-            kill: () => {},
-          },
+          subprocess: fakeImmediateExitSubprocess(0),
           stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
         });
       };
@@ -1250,66 +1311,89 @@ describe('ConditionalWakeupManager', () => {
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
-      // The periodic recheck never resolves a sandbox config or Bash
-      // permission rules of its own -- only run_process's MCP handler
-      // threads either (Issue #2348 defers this call site to #2334,
-      // same as sandboxConfig).
-      const context = resolveContextForTest(elevatedManager, 'session-1', 'worker-1');
+      // The genuine "no session/repository manager injected at all" test
+      // construction keeps the pre-#2376 placeholder verbatim -- this
+      // shape is unreachable in production since `app-context.ts` always
+      // injects both.
+      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', undefined);
       expect(context.sandboxConfig).toBeNull();
       expect(context.bashRules).toBeNull();
     });
 
-    it('still spawns and completes when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
+    it('resolves a real sandboxConfig/bashRules when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
+      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolvedConfig = fakeSandboxConfig({
+        enabled: false,
+        bashRules: { deny: [], allow: [], ask: ['echo ask-marker:*'] },
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+        resolveCalls.push(params);
+        return resolvedConfig;
+      };
       const { sessionManager, repositoryManager } = fakePolicyManagers({
         sessions: {
-          'session-1': { type: 'worktree', repositoryId: 'repo-1', workers: [{ id: 'worker-1', type: 'embedded-agent' }] },
+          'session-1': {
+            type: 'worktree',
+            repositoryId: 'repo-1',
+            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+            createdBy: 'user-1',
+            locationPath: '/fake/session-1/worktree',
+          },
         },
         repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+      });
+      const userRepository = fakeUserRepository({
+        'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
       });
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
       const fn: SpawnAsUserFn = (opts) => {
         captured.push({ opts });
         return toSpawnAsUserResult({
-          subprocess: {
-            exited: Promise.resolve(0),
-            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
-            stdout: new ReadableStream({ start: (c) => c.close() }),
-            stderr: new ReadableStream({ start: (c) => c.close() }),
-            kill: () => {},
-          },
+          subprocess: fakeImmediateExitSubprocess(0),
           stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
         });
       };
-      elevatedManager = new ConditionalWakeupManager(onWakeup, fn, sessionManager, repositoryManager);
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        userRepository,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
 
       await runOneCheck(elevatedManager, 'session-1', 'worker-1');
 
       expect(captured).toHaveLength(1);
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
-      const context = resolveContextForTest(elevatedManager, 'session-1', 'worker-1');
+      const session = sessionManager.getSession('session-1');
+      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session);
       expect(context.callerKind).toBe('embedded-agent');
       expect(context.isDesignatedOrchestrator).toBe(true);
-      // The periodic recheck never resolves a sandbox config or Bash
-      // permission rules of its own -- only run_process's MCP handler
-      // threads either (Issue #2348 defers this call site to #2334).
-      expect(context.sandboxConfig).toBeNull();
-      expect(context.bashRules).toBeNull();
+      // The real resolved config (via the injected resolver, Issue #2376),
+      // not the pre-#2376 `null` placeholder.
+      expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+      expect(context.bashRules).toEqual(resolvedConfig.bashRules);
+      // The resolver was called with the SAME username `resolveSpawnUsername`
+      // derives from `createdBy` via the injected `userRepository`, and the
+      // session's own `locationPath` -- never the (optionally overridden)
+      // execution cwd. Called at least once (the periodic recheck above);
+      // the explicit `resolveContextForTest` call just above adds a second,
+      // identically-shaped call -- every call must agree on the same params.
+      expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
+      for (const call of resolveCalls) {
+        expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree' });
+      }
     });
 
-    it('still spawns and completes when sessionManager/repositoryManager are provided but resolve to nothing (unknown session)', async () => {
+    it('resolves bashRules: "unresolved" (fail-closed) and completes as completed_blocked when the session cannot be resolved (unknown session, Issue #2376)', async () => {
       const { sessionManager, repositoryManager } = fakePolicyManagers({});
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
       const fn: SpawnAsUserFn = (opts) => {
         captured.push({ opts });
         return toSpawnAsUserResult({
-          subprocess: {
-            exited: Promise.resolve(0),
-            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
-            stdout: new ReadableStream({ start: (c) => c.close() }),
-            stderr: new ReadableStream({ start: (c) => c.close() }),
-            kill: () => {},
-          },
+          subprocess: fakeImmediateExitSubprocess(0),
           stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
         });
       };
@@ -1317,11 +1401,16 @@ describe('ConditionalWakeupManager', () => {
 
       await runOneCheck(elevatedManager, 'unknown-session', 'unknown-worker');
 
-      expect(captured).toHaveLength(1);
+      // The Bash-permission gate refuses the call BEFORE `spawnAsUserImpl`
+      // is ever invoked -- an unresolvable session is fail-closed, never
+      // the pre-#2376 "no policy" placeholder.
+      expect(captured).toHaveLength(0);
       expect(onWakeup).toHaveBeenCalledTimes(1);
-      const context = resolveContextForTest(elevatedManager, 'unknown-session', 'unknown-worker');
-      expect(context.sandboxConfig).toBeNull();
-      expect(context.bashRules).toBeNull();
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_blocked');
+      expect(elevatedManager.getWakeup(onWakeup.mock.calls[0]?.[0].id)).toBeUndefined();
+      const context = await resolveContextForTest(elevatedManager, 'unknown-session', 'unknown-worker', undefined);
+      expect(context.sandboxConfig).toEqual({ status: 'unresolved', reason: 'Session could not be resolved' });
+      expect(context.bashRules).toBe('unresolved');
     });
   });
 
@@ -1425,6 +1514,245 @@ describe('ConditionalWakeupManager', () => {
       expect(trackingOnWakeup).toHaveBeenCalledTimes(1);
 
       elevatedManager.disposeAll();
+    });
+  });
+
+  // Issue #2376: the periodic recheck's `conditionScript` now runs through
+  // the SAME Bash-permission gate and OS-level sandbox wrap `run_process`
+  // does, resolved fresh (no caching) from the owning session's
+  // `createdBy`/`locationPath` on every check.
+  //
+  // Positioned LAST in this file, deliberately. One case below (the
+  // ASRT-wrap test) spawns a REAL `git` subprocess and resolves the real
+  // `@anthropic-ai/sandbox-runtime` package path -- genuine OS-level async
+  // work that, once exercised through the full `ConditionalWakeupManager`
+  // (not a bare `spawnCallerCommand` call), left `jest`'s fake-timer shim
+  // in a state where a LATER test's fresh `jest.useFakeTimers()` /
+  // `advanceTimersByTime` no longer synchronously drove a fired interval's
+  // callback chain to completion (reproduced in isolation with a minimal
+  // synthetic manager; the earlier `checkCondition (Issue #2353)` describe
+  // above was the test that kept failing when this block preceded it).
+  // Driving every case here directly via `checkCondition` (never through a
+  // real interval tick -- see `runOneCheck`'s own comment) and placing the
+  // whole block after every other describe in this file are two
+  // independent mitigations for the same class of problem; keep both
+  // rather than relying on either alone.
+  describe('Bash permission gate + cwd threading (Issue #2376)', () => {
+    let elevatedManager: ConditionalWakeupManager | undefined;
+
+    afterEach(() => {
+      elevatedManager?.disposeAll();
+      elevatedManager = undefined;
+    });
+
+    /**
+     * Drives exactly one check deterministically via the private
+     * `checkCondition` method -- same bracket-access pattern this file's
+     * `resolveContextForTest` used before `resolveCallerContext` became
+     * public -- rather than creating a real `setInterval` via
+     * `createWakeup` and advancing `jest`'s fake timers to fire it. See
+     * this describe block's own header comment for why.
+     */
+    async function runOneCheck(
+      m: ConditionalWakeupManager,
+      sessionId: string,
+      workerId: string,
+      conditionScript = 'exit 0',
+    ): Promise<void> {
+      const wakeup = m.createWakeup({
+        sessionId,
+        workerId,
+        intervalSeconds: 30,
+        conditionScript,
+        onTrueMessage: 'Done',
+      });
+      await m['checkCondition'](wakeup.id);
+    }
+
+    it('threads the session cwd into spawnCallerCommand/spawnAsUserFn as session.locationPath, and the check still succeeds normally on absent/empty settings', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig();
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: fakeImmediateExitSubprocess(0),
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0]?.opts.cwd).toBe('/fake/session-1/cwd');
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+    });
+
+    it('completes as completed_blocked, with a message distinct from onTrueMessage and no raw resolver error text, when the resolver throws', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async () => {
+        throw new Error('super secret resolver failure detail, must never reach the caller');
+      };
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: fakeImmediateExitSubprocess(0),
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+
+      expect(captured).toHaveLength(0);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      const call = onWakeup.mock.calls[0]?.[0];
+      expect(call.status).toBe('completed_blocked');
+      expect(call.notificationMessage).not.toBe(call.onTrueMessage);
+      expect(call.notificationMessage).not.toContain('super secret resolver failure detail');
+      // No further check fires afterward -- the wakeup is genuinely gone,
+      // not merely marked blocked. `checkCondition` early-returns when the
+      // wakeup is no longer in `this.wakeups` (same guard a real interval
+      // tick would hit), so calling it again directly is an equally valid
+      // way to assert "no further tick does anything" without relying on
+      // a real interval actually firing.
+      expect(elevatedManager.getWakeup(call.id)).toBeUndefined();
+      await elevatedManager['checkCondition'](call.id);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+    });
+
+    it('completes as completed_blocked with the matched deny pattern in the message when a planted deny rule matches conditionScript', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async () =>
+        // `bashRules.deny` holds the BARE pattern (the text inside
+        // `Bash(...)`) -- Claude Code's settings.json wrapper is stripped
+        // by `embedded-agent-sandbox-settings.ts` before this shape ever
+        // reaches `checkBashPermission`, same as `bash-permission-matcher.ts`'s
+        // own `compilePattern` expects.
+        fakeSandboxConfig({ bashRules: { deny: ['echo SMOKE_DENY_MARKER:*'], allow: [], ask: [] } });
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: fakeImmediateExitSubprocess(0),
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      // `:*`-suffixed patterns match the bare prefix OR the prefix
+      // followed by whitespace plus anything (Claude Code's own
+      // convention, mirrored by `bash-permission-matcher.ts`'s
+      // `compilePattern`) -- NOT an arbitrary suffix glued on with no
+      // separator, so the planted command uses a space, not a colon.
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1', 'echo SMOKE_DENY_MARKER hello');
+
+      expect(captured).toHaveLength(0);
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      const call = onWakeup.mock.calls[0]?.[0];
+      expect(call.status).toBe('completed_blocked');
+      expect(call.notificationMessage).toContain('echo SMOKE_DENY_MARKER:*');
+      // Distinct from the generic unresolved-policy text.
+      expect(call.notificationMessage).not.toContain('could not be resolved');
+    });
+
+    it('wraps the command in the ASRT srt form when sandboxConfig resolves to enabled:true (and no bashRules match)', async () => {
+      // This is the one case in this describe block that spawns a REAL
+      // `git` subprocess (via `resolveSandboxGitDirs`'s unmocked `gitImpl`,
+      // since `checkCondition` passes no `SpawnCallerCommandDeps`) and
+      // resolves the real `@anthropic-ai/sandbox-runtime` package path --
+      // see this describe block's own header comment for why.
+      const cwd = os.tmpdir();
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: cwd,
+          },
+        },
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig({ enabled: true });
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: fakeImmediateExitSubprocess(0),
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      const configDirRoot = getConfigDir();
+      setupMemfs({ [`${configDirRoot}/.keep`]: '' });
+      try {
+        await runOneCheck(elevatedManager, 'session-1', 'worker-1', 'exit 0');
+      } finally {
+        cleanupMemfs();
+      }
+
+      expect(captured).toHaveLength(1);
+      const wrappedCommand = captured[0]?.opts.command ?? '';
+      expect(wrappedCommand).toContain('--settings');
+      expect(wrappedCommand).toContain(' -c ');
+      expect(wrappedCommand).toContain("'exit 0'");
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
     });
   });
 });

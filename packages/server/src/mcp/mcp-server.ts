@@ -74,6 +74,7 @@ import {
 import {
   BashPermissionDeniedError,
   BashPolicyUnresolvedError,
+  assertBashPermissionAllowed,
   type CallerCommandContext,
   type CallerKind,
 } from '../services/caller-command-execution.js';
@@ -2472,6 +2473,31 @@ export function createMcpApp(deps: McpDependencies): Hono {
           userRepository,
           { toolName: 'create_conditional_wakeup', sessionId },
         );
+
+        // Run the SAME Bash-permission check the periodic recheck itself
+        // runs, once, now -- so a caller whose conditionScript
+        // is refused learns immediately rather than waiting up to
+        // `intervalSeconds` for the first tick to discover it.
+        // `resolveCallerContext` is the SAME resolution the recheck uses,
+        // reused here rather than re-implemented.
+        const callerContext = await conditionalWakeupManager.resolveCallerContext(sessionId, workerId, session);
+        try {
+          assertBashPermissionAllowed(conditionScript, callerContext);
+        } catch (err) {
+          if (err instanceof BashPermissionDeniedError || err instanceof BashPolicyUnresolvedError) {
+            logger.info(
+              {
+                event: err instanceof BashPermissionDeniedError ? 'bash-permission-rule-blocked' : 'bash-policy-unresolved',
+                sessionId,
+                workerId,
+                toolName: 'create_conditional_wakeup',
+              },
+              'create_conditional_wakeup refused by Bash permission gate',
+            );
+            return textResult({ success: false, error: err.message });
+          }
+          throw err;
+        }
 
         // Checked after the await and with nothing awaited before the create:
         // a pause can start or complete during the username lookup, and a
