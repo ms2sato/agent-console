@@ -138,6 +138,12 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
         const call = onWakeup.mock.calls[0]?.[0];
         expect(call.status).toBe('completed_blocked');
         expect(call.notificationMessage).toContain("This agent's OS-level sandbox could not be prepared");
+        // The follow-up guidance sentence for this error category must
+        // point at the sandbox configuration -- not the Bash permission
+        // policy, which is a different setting entirely and would send
+        // the caller to the wrong place to fix this.
+        expect(call.notificationMessage).toContain("Fix this agent's OS-level sandbox configuration");
+        expect(call.notificationMessage).not.toContain('Bash permission policy');
         // The raw ENOENT text and the nonexistent cwd itself must never
         // leak into the notification -- SandboxPreparationError's message
         // is fixed and category-only.

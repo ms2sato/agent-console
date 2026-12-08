@@ -335,15 +335,23 @@ describe('resolveAsrtWrapMaterials (Issue #2376)', () => {
       lookupOsUserCalls.push(username);
       return { uid: 0, homeDir: '/should-never-be-used' };
     };
+    let resolveAsrtCliPathCalls = 0;
+    const resolveAsrtCliPathImpl = () => {
+      resolveAsrtCliPathCalls += 1;
+      return { path: '/should-never-be-used/cli.js', source: 'package' as const };
+    };
 
     const materials = await resolveAsrtWrapMaterials(
       { username: null, cwd: '/some/worktree' },
       { sandboxConfig: null },
-      { lookupOsUserImpl },
+      { lookupOsUserImpl, resolveAsrtCliPathImpl },
     );
 
     expect(materials).toBeNull();
     expect(lookupOsUserCalls).toHaveLength(0);
+    // A null `sandboxConfig` means there is nothing to prepare -- none of
+    // the ASRT-wrap resolution steps run, including CLI path resolution.
+    expect(resolveAsrtCliPathCalls).toBe(0);
   });
 
   it("sandboxConfig {status:'unresolved'} -> returns null", async () => {

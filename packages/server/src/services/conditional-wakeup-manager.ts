@@ -9,6 +9,7 @@ import {
   SandboxPreparationError,
   type CallerCommandContext,
   type CallerKind,
+  type SpawnCallerCommandDeps,
 } from './caller-command-execution.js';
 import {
   isEmbeddedAgentCaller,
@@ -165,6 +166,17 @@ export class ConditionalWakeupManager {
    * read / real elevation.
    */
   private resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig;
+  /**
+   * DI seam for `spawnCallerCommand`'s own trailing `SpawnCallerCommandDeps`
+   * (the ASRT-wrap preparation resolvers -- `resolveAsrtCliPathImpl` /
+   * `lookupOsUserImpl` / `gitImpl`). Pay-as-you-go: production never
+   * supplies it (defaults to `{}`, which is `spawnCallerCommand`'s own
+   * "use the real implementations" default), and tests that need to
+   * control the timing of the ASRT-wrap preparation await itself -- rather
+   * than only the timing of the underlying `spawnAsUserFn` call -- inject a
+   * deferred resolver here.
+   */
+  private spawnCallerCommandDeps: SpawnCallerCommandDeps;
 
   constructor(
     onWakeup: (wakeup: ConditionalWakeupInfo) => void,
@@ -187,12 +199,14 @@ export class ConditionalWakeupManager {
     // that divergence window.
     _userRepository: UserRepository | null = null,
     resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig = resolveEmbeddedAgentSandboxConfig,
+    spawnCallerCommandDeps: SpawnCallerCommandDeps = {},
   ) {
     this.onWakeup = onWakeup;
     this.spawnAsUserFn = spawnAsUserFn;
     this.sessionManager = sessionManager;
     this.repositoryManager = repositoryManager;
     this.resolveEmbeddedAgentSandboxConfigFn = resolveEmbeddedAgentSandboxConfigFn;
+    this.spawnCallerCommandDeps = spawnCallerCommandDeps;
   }
 
   /**
@@ -593,6 +607,7 @@ export class ConditionalWakeupManager {
         },
         context,
         this.spawnAsUserFn,
+        this.spawnCallerCommandDeps,
       );
 
       // Guard B: `spawnCallerCommand` itself awaited the ASRT sandbox-prep
@@ -762,10 +777,14 @@ export class ConditionalWakeupManager {
    * `SandboxPreparationError` (the ASRT OS-level sandbox wrap could not be
    * prepared). All three messages are safe to surface verbatim as the
    * notification text -- see each error class's own doc comment in
-   * `caller-command-execution.ts` for why. Mirrors `completeWakeup`'s
-   * notify-then-teardown shape, but never sends `onTrueMessage` /
-   * `onTimeoutMessage`: this is neither a true-condition nor a timeout
-   * completion.
+   * `caller-command-execution.ts` for why. The follow-up guidance sentence
+   * branches on the error's category: a `SandboxPreparationError` is a
+   * host-level sandbox misconfiguration that no Bash permission policy
+   * change can fix, so pointing the caller at "your Bash permission
+   * policy" would send them to the wrong place to resolve it. Mirrors
+   * `completeWakeup`'s notify-then-teardown shape, but never sends
+   * `onTrueMessage` / `onTimeoutMessage`: this is neither a true-condition
+   * nor a timeout completion.
    */
   private completeWakeupBlocked(
     wakeupId: string,
@@ -778,9 +797,11 @@ export class ConditionalWakeupManager {
 
     stored.info.status = 'completed_blocked';
 
-    const notificationMessage =
-      `Conditional wakeup cancelled: ${error.message} ` +
-      'Create a new conditional wakeup once your Bash permission policy allows this command.';
+    const guidance =
+      error instanceof SandboxPreparationError
+        ? "Fix this agent's OS-level sandbox configuration, then create a new conditional wakeup."
+        : 'Create a new conditional wakeup once your Bash permission policy allows this command.';
+    const notificationMessage = `Conditional wakeup cancelled: ${error.message} ${guidance}`;
 
     const notificationInfo = {
       ...stored.info,

@@ -13,6 +13,7 @@ import type {
   SpawnAsUserFn,
   SpawnAsUserOpts,
 } from '../privilege-elevation.js';
+import type { SpawnCallerCommandDeps } from '../caller-command-execution.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type {
   EmbeddedToolPolicyRepositoryManager,
@@ -90,6 +91,27 @@ function fakeImmediateExitSubprocess(exitCode: number): FakeSubprocess {
     stderr: new ReadableStream({ start: (c) => c.close() }),
     kill: () => {},
   };
+}
+
+/** The type of `lib/git.ts`'s exported `git` function, via a type-only module query (no runtime import needed). */
+type GitFn = typeof import('../../lib/git.js').git;
+
+/**
+ * A `deps.gitImpl` test seam for a plain-clone shape at `cwd` that stays
+ * PENDING on every call until `ready` settles -- lets a test hold
+ * `resolveAsrtWrapMaterials`'s own `Promise.all([identity, gitDirs])` await
+ * open for a controlled window, rather than only controlling the timing of
+ * the LATER `spawnAsUserFn` call.
+ */
+function deferredPlainCloneGitImpl(cwd: string, ready: Promise<void>): GitFn {
+  const dir = `${cwd}/.git`;
+  return (async (args: string[]) => {
+    await ready;
+    if (args[0] === 'rev-parse' && args[1] === '--git-common-dir') return dir;
+    if (args[0] === 'rev-parse' && args[1] === '--git-dir') return dir;
+    if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return cwd;
+    throw new Error(`deferredPlainCloneGitImpl: unexpected git args ${JSON.stringify(args)}`);
+  }) as GitFn;
 }
 
 describe('ConditionalWakeupManager', () => {
@@ -1497,6 +1519,60 @@ describe('ConditionalWakeupManager', () => {
       expect(contextNull.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
     });
 
+    it('resolves the server process\'s own username when requestUsername is null even though session.createdBy resolves to a different DB user, proving policy identity no longer re-derives from createdBy', async () => {
+      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+        resolveCalls.push(params);
+        return resolvedConfig;
+      };
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'worktree',
+            repositoryId: 'repo-1',
+            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+            // A real `createdBy` that a real, injected `userRepository`
+            // resolves to a DIFFERENT username than the OS user running
+            // this test process. If the old `resolveSpawnUsername(createdBy,
+            // userRepository)` code path were still reachable here, it
+            // would resolve to 'alice' -- not the OS user -- and this test
+            // would fail. The vacuous sibling test above injects
+            // `userRepository: null`, under which BOTH the old and new
+            // code resolve identically to the OS user; this fixture
+            // breaks that coincidence by giving the old path a real,
+            // different value to resolve to.
+            createdBy: 'user-1',
+            locationPath: '/fake/session-1/worktree',
+          },
+        },
+        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+      });
+      const userRepository = fakeUserRepository({
+        'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
+      });
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        () =>
+          toSpawnAsUserResult({
+            subprocess: fakeImmediateExitSubprocess(0),
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+          }),
+        sessionManager,
+        repositoryManager,
+        userRepository,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      const session = sessionManager.getSession('session-1');
+      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, null);
+
+      expect(resolveCalls).toEqual([
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+      ]);
+      expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+    });
+
     it('resolves bashRules: "unresolved" (fail-closed) and completes as completed_blocked when the session cannot be resolved (unknown session, Issue #2376)', async () => {
       const { sessionManager, repositoryManager } = fakePolicyManagers({});
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
@@ -1818,6 +1894,13 @@ describe('ConditionalWakeupManager', () => {
       expect(call.notificationMessage).toContain('echo SMOKE_DENY_MARKER:*');
       // Distinct from the generic unresolved-policy text.
       expect(call.notificationMessage).not.toContain('could not be resolved');
+      // A Bash-permission-category refusal points the caller at their
+      // Bash permission policy -- never at the OS-level sandbox
+      // configuration, which is a different category of fix entirely
+      // (see `conditional-wakeup-sandbox-prep-real-git.test.ts` for the
+      // `SandboxPreparationError` branch's contrasting guidance text).
+      expect(call.notificationMessage).toContain('Bash permission policy');
+      expect(call.notificationMessage).not.toContain("OS-level sandbox configuration");
     });
 
     it('wraps the command in the ASRT srt form when sandboxConfig resolves to enabled:true (and no bashRules match)', async () => {
@@ -2125,64 +2208,43 @@ describe('ConditionalWakeupManager', () => {
 
       it(
         'Guard B: kills the process and closes its stdin, without recording or completing the wakeup, when the wakeup is DELETED while ' +
-          "spawnCallerCommand's own spawn await is still in flight (choice: deleted, not suspended -- Guard A's suspend case is already " +
-          'covered above; this case exercises the SECOND guard, downstream of a FAST resolveCallerContext)',
+          "spawnCallerCommand's own ASRT-wrap preparation await is still in flight (choice: deleted, not suspended -- Guard A's suspend " +
+          'case is already covered above; this case exercises the SECOND guard, downstream of a FAST resolveCallerContext, with the ' +
+          'sandbox genuinely enabled so the pending window is the real preparation await rather than the spawn call itself)',
         async () => {
+          const cwd = '/fake/session-1/cwd';
           const { sessionManager, repositoryManager } = fakePolicyManagers({
             sessions: {
               'session-1': {
                 type: 'quick',
                 workers: [{ id: 'worker-1', type: 'terminal' }],
-                locationPath: '/fake/session-1/cwd',
+                locationPath: cwd,
               },
             },
           });
-          // Resolves immediately -- Guard A's own re-check passes (nothing
-          // stale yet), so `checkCondition` proceeds into
-          // `spawnCallerCommand`.
-          const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig();
+          // Resolves immediately, with the sandbox ENABLED -- Guard A's own
+          // re-check passes (nothing stale yet), so `checkCondition`
+          // proceeds into `spawnCallerCommand`, which must now prepare the
+          // ASRT wrap (Overlay 2/3's git-dirs and identity resolution)
+          // before it can spawn anything.
+          const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig({ enabled: true });
 
-          const spawnDeferred = createDeferred<ReturnType<SpawnAsUserFn>>();
+          // Held open until this test resolves it -- keeps
+          // `resolveAsrtWrapMaterials`'s own `Promise.all([identity,
+          // gitDirs])` pending, rather than depending on `spawnAsUserFn`'s
+          // own pending promise to create the race window.
+          const gitDirsReady = createDeferred<void>();
+          const spawnCallerCommandDeps: SpawnCallerCommandDeps = {
+            gitImpl: deferredPlainCloneGitImpl(cwd, gitDirsReady.promise),
+          };
+
           let killCalls = 0;
           let stdinEndCalls = 0;
-          const slowSpawnAsUserFn = (() => spawnDeferred.promise) as unknown as SpawnAsUserFn;
-
-          elevatedManager = new ConditionalWakeupManager(
-            onWakeup,
-            slowSpawnAsUserFn,
-            sessionManager,
-            repositoryManager,
-            null,
-            resolveEmbeddedAgentSandboxConfigFn,
-          );
-
-          const wakeup = elevatedManager.createWakeup({
-            sessionId: 'session-1',
-            workerId: 'worker-1',
-            intervalSeconds: 30,
-            conditionScript: 'exit 0',
-            onTrueMessage: 'Done',
-          });
-
-          // Drive `checkCondition` without awaiting: it resolves
-          // `resolveCallerContext` fast (Guard A re-check passes), reaches
-          // `spawnCallerCommand`, and suspends on `spawnAsUserFn`'s own
-          // pending promise.
-          const checkPromise = elevatedManager['checkCondition'](wakeup.id);
-          await Promise.resolve();
-          await Promise.resolve();
-          await Promise.resolve();
-          await Promise.resolve();
-
-          // Delete WHILE the spawn itself is still in flight.
-          const deleted = elevatedManager.deleteWakeup(wakeup.id);
-          expect(deleted).toBe(true);
-          expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
-
-          // Now let the spawn settle with a live-looking process -- without
-          // Guard B, `checkCondition` would store this on
-          // `stored.currentProcess` and (on exit 0) complete the wakeup.
-          spawnDeferred.resolve(
+          // Synchronous -- once reached, this resolves immediately; the
+          // guard this test exercises is about staleness during the
+          // ASRT-wrap preparation await above, not about the spawn call
+          // itself being slow.
+          const fn: SpawnAsUserFn = () =>
             toSpawnAsUserResult({
               subprocess: {
                 exited: new Promise<number>(() => {
@@ -2210,21 +2272,70 @@ describe('ConditionalWakeupManager', () => {
                 },
                 flush: () => Promise.resolve(0),
               },
-            }),
-          );
-          await checkPromise;
-          await Promise.resolve();
-          await Promise.resolve();
+            });
 
-          // Guard B must have killed the process and closed its stdin --
-          // signal first, then close, per
-          // `.claude/rules/elevation-helpers.md`'s ordering.
-          expect(killCalls).toBe(1);
-          expect(stdinEndCalls).toBeGreaterThanOrEqual(1);
-          // No notification fires for a wakeup the caller already deleted.
-          expect(onWakeup).not.toHaveBeenCalled();
-          // The record stays gone -- Guard B must not resurrect or mutate it.
-          expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            fn,
+            sessionManager,
+            repositoryManager,
+            null,
+            resolveEmbeddedAgentSandboxConfigFn,
+            spawnCallerCommandDeps,
+          );
+
+          const wakeup = elevatedManager.createWakeup({
+            sessionId: 'session-1',
+            workerId: 'worker-1',
+            intervalSeconds: 30,
+            conditionScript: 'exit 0',
+            onTrueMessage: 'Done',
+          });
+
+          // The ASRT wrap writes a per-command settings file -- same memfs
+          // setup as the "wraps the command in the ASRT srt form" case
+          // above.
+          const configDirRoot = getConfigDir();
+          setupMemfs({ [`${configDirRoot}/.keep`]: '' });
+          try {
+            // Drive `checkCondition` without awaiting: it resolves
+            // `resolveCallerContext` fast (Guard A re-check passes),
+            // reaches `spawnCallerCommand`, and suspends on the REAL
+            // ASRT-wrap preparation await -- held open by `gitDirsReady`,
+            // never on `spawnAsUserFn` itself.
+            const checkPromise = elevatedManager['checkCondition'](wakeup.id);
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            // Delete WHILE the ASRT-wrap preparation itself is still in
+            // flight -- before `spawnAsUserFn` has even been reached.
+            const deleted = elevatedManager.deleteWakeup(wakeup.id);
+            expect(deleted).toBe(true);
+            expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+
+            // Now let the preparation settle -- `checkCondition` proceeds
+            // to the (synchronous) spawn above. Without Guard B, it would
+            // store this on `stored.currentProcess` and (on exit 0)
+            // complete the wakeup.
+            gitDirsReady.resolve();
+            await checkPromise;
+            await Promise.resolve();
+            await Promise.resolve();
+
+            // Guard B must have killed the process and closed its stdin --
+            // signal first, then close, per
+            // `.claude/rules/elevation-helpers.md`'s ordering.
+            expect(killCalls).toBe(1);
+            expect(stdinEndCalls).toBeGreaterThanOrEqual(1);
+            // No notification fires for a wakeup the caller already deleted.
+            expect(onWakeup).not.toHaveBeenCalled();
+            // The record stays gone -- Guard B must not resurrect or mutate it.
+            expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
+          } finally {
+            cleanupMemfs();
+          }
         },
       );
     });
