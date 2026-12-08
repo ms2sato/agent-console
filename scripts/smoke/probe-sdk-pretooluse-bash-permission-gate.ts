@@ -433,19 +433,22 @@ async function runP4(baseUrl: string): Promise<Verdict> {
     console.log(`  canUseTool WAS invoked for tool=${toolName}`);
     return { behavior: 'allow', updatedInput: input };
   };
-  await runCase(baseUrl, {
+  const result = await runCase(baseUrl, {
     label: 'P4: PreToolUse deny + canUseTool registered together',
     calls: [bash(`touch ${shq(marker)}`)],
     hooks: { PreToolUse: [{ hooks: [denyHook] }] },
     canUseTool,
   });
   const markerWritten = fs.existsSync(marker);
+  const deniedByThisHook = (result.toolResults[0] ?? '').includes('P4 probe');
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`  canUseTool invoked: ${canUseToolInvoked}; marker written: ${markerWritten}`);
+  console.log(`  canUseTool invoked: ${canUseToolInvoked}; marker written: ${markerWritten}; denied by this hook: ${deniedByThisHook}`);
 
-  if (markerWritten) {
+  if (markerWritten || !deniedByThisHook) {
     reportInconclusive(
-      'P4: the marker was written despite the deny hook -- P1 itself did not hold for this run; no necessity conclusion can be drawn.',
+      'P4: the Bash call did not reach this hook and come back denied with this hook\'s own reason text' +
+        ` (markerWritten=${markerWritten} deniedByThisHook=${deniedByThisHook}) -- P1 itself did not hold` +
+        ' for this run; no necessity conclusion can be drawn.',
     );
     return 'INCONCLUSIVE';
   }
