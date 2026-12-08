@@ -23,7 +23,7 @@ import { serverConfig } from '../lib/server-config.js';
 import type { TerminalPtySpawnRequest } from '../services/user-mode.js';
 import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mock-pty.js';
 import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
-import type { CallerCommandContext } from '../services/caller-command-execution.js';
+import { BashPolicyUnresolvedError, type CallerCommandContext } from '../services/caller-command-execution.js';
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -450,6 +450,100 @@ describe('AppContext', () => {
       );
       expect(timerManager.listTimers('sched-session')[0]?.suspendedAt).toBeUndefined();
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('running');
+    });
+
+    it('ends a conditional wakeup blocked by an unresolved Bash permission policy through the real onWakeup -> deliverWorkerNotification wiring (Issue #2376)', async () => {
+      // createTestContext() wires ConditionalWakeupManagerClass with a no-op
+      // onWakeup callback (see the "Create conditional wakeup manager
+      // (no-op callback for tests)" comment in app-context.ts) -- it never
+      // reaches sessionManager.deliverWorkerNotification. Only
+      // createAppContext() wires the real forwarding callback (step 6.6.2),
+      // so -- same reasoning as the "routes the interactive-process exit
+      // notification ..." test above -- this test boots the full context.
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, conditionalWakeupManager, userRepository } = appContext;
+
+      // resumeSession checks locationPath on whichever fs binding is active
+      // (real, or a sibling file's memfs left over in this shared process),
+      // same workaround as the pause/resume wiring test above.
+      await mkdir(os.tmpdir(), { recursive: true });
+
+      // A real user row whose username does not correspond to any real OS
+      // account: `resolveEmbeddedAgentSandboxConfig`'s home-directory
+      // lookup (the real, unmocked `lookupOsUser`) genuinely fails for it,
+      // producing a real `BashPolicyUnresolvedError` at the gateway --
+      // createAppContext() has no DI seam for
+      // `resolveEmbeddedAgentSandboxConfigFn` (unlike createTestContext()),
+      // so this is the only way to reach that failure through the real
+      // wiring rather than a test-only override.
+      const unresolvableUsername = 'ac-test-unresolvable-os-user-2376';
+      const owner = await userRepository.upsertByOsUid(
+        987_654_321,
+        unresolvableUsername,
+        '/nonexistent/home/ac-test-unresolvable-os-user-2376',
+      );
+
+      await sessionRepository.save(
+        buildPersistedWorktreeSession({
+          id: 'blocked-wakeup-session',
+          locationPath: os.tmpdir(),
+          serverPid: null,
+          createdBy: owner.id,
+          workers: [],
+          dataScope: 'repository',
+          dataScopeSlug: 'blocked-wakeup-repo',
+        }),
+      );
+      expect(await sessionManager.resumeSession('blocked-wakeup-session')).not.toBeNull();
+
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: true }));
+
+      try {
+        jest.useFakeTimers();
+        conditionalWakeupManager.createWakeup({
+          sessionId: 'blocked-wakeup-session',
+          workerId: 'w1',
+          intervalSeconds: 30,
+          conditionScript: 'exit 0',
+          onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
+        });
+
+        // The interval callback fires synchronously inside
+        // advanceTimersByTime, but its own body (checkCondition) is async
+        // and genuinely awaits a real subprocess (the OS user lookup
+        // above) -- switch back to real timers before polling so the
+        // poll's own setTimeout actually elapses.
+        jest.advanceTimersByTime(30_000);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      await waitForCondition(() => deliverSpy.mock.calls.length > 0);
+
+      expect(deliverSpy.mock.calls.length).toBe(1);
+      const [, , params] = deliverSpy.mock.calls[0]!;
+      if (params.kind !== 'internal-conditional-wakeup') {
+        throw new Error(`Expected an internal-conditional-wakeup notification, got ${params.kind}`);
+      }
+      // `PtyNotificationParams` is `Omit<WritePtyNotificationParams, 'writeInput'>`
+      // (pty-notification.ts) -- `Omit`/`Pick` are not distributive over a
+      // union, so `params.fields`'s type stays the UNION of every kind's
+      // `fields` shape even after the runtime `kind` check above narrows
+      // `params` itself. The guard above already proves this is the
+      // `internal-conditional-wakeup` shape at runtime; this cast only
+      // works around that modeling limitation for property access.
+      const fields = params.fields as { wakeupId: string; status: string; checkCount: string; message: string };
+      expect(fields.status).toBe('completed_blocked');
+
+      const expectedMessage =
+        `Conditional wakeup cancelled: ${new BashPolicyUnresolvedError().message} ` +
+        'Create a new conditional wakeup once your Bash permission policy allows this command.';
+      expect(fields.message).toBe(expectedMessage);
+      expect(fields.message).not.toContain('SHOULD_NEVER_BE_DELIVERED');
+      expect(fields.message).not.toContain(unresolvableUsername);
+      expect(fields.message).not.toContain('Could not resolve home directory');
     });
 
     it('should wire notification manager callbacks', async () => {
