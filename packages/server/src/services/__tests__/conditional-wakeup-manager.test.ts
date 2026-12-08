@@ -1306,6 +1306,43 @@ describe('ConditionalWakeupManager', () => {
       return manager.resolveCallerContext(sessionId, workerId, session, requestUsername);
     }
 
+    /**
+     * Runs `fn` with `AUTH_MODE=multi-user`, so `shouldElevateForUser` (and
+     * so `resolveEffectiveSpawnUsername`, CodeRabbit MAJOR follow-up to
+     * Issue #2356) actually engages for a `requestUsername` that differs
+     * from the server's own OS user -- the condition every test below that
+     * asserts the resolver is called with an explicit `requestUsername`
+     * (rather than the server's own user) now depends on.
+     */
+    function withMultiUser<T>(fn: () => Promise<T>): Promise<T> {
+      const originalAuthMode = process.env.AUTH_MODE;
+      process.env.AUTH_MODE = 'multi-user';
+      return fn().finally(() => {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
+      });
+    }
+
+    /**
+     * Mirror of `withMultiUser` above, for the one test in this block that
+     * asserts SINGLE-user-mode behavior explicitly (CodeRabbit follow-up,
+     * Issue #2356): without this, that test's "AUTH_MODE unset" premise
+     * depended only on whatever this process's environment happened to
+     * already be -- the surrounding `beforeEach`/`afterEach` above manage
+     * timers and `elevatedManager` disposal, not `AUTH_MODE`. If some
+     * earlier test (in this file or process) left `AUTH_MODE=multi-user`
+     * set, this test would silently assert single-user semantics against
+     * an actually-multi-user environment.
+     */
+    function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+      const originalAuthMode = process.env.AUTH_MODE;
+      delete process.env.AUTH_MODE;
+      return fn().finally(() => {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
+      });
+    }
+
     beforeEach(() => {
       jest.useFakeTimers();
     });
@@ -1364,119 +1401,135 @@ describe('ConditionalWakeupManager', () => {
       expect(context.bashRules).toBeNull();
     });
 
-    it('resolves a real sandboxConfig/bashRules when sessionManager/repositoryManager ARE provided (embedded + designated orchestrator)', async () => {
-      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
-      const resolvedConfig = fakeSandboxConfig({
-        enabled: false,
-        bashRules: { deny: [], allow: [], ask: ['echo ask-marker:*'] },
-      });
-      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
-        resolveCalls.push(params);
-        return resolvedConfig;
-      };
-      const { sessionManager, repositoryManager } = fakePolicyManagers({
-        sessions: {
-          'session-1': {
-            type: 'worktree',
-            repositoryId: 'repo-1',
-            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
-            createdBy: 'user-1',
-            locationPath: '/fake/session-1/worktree',
-          },
-        },
-        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
-      });
-      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
-      const fn: SpawnAsUserFn = (opts) => {
-        captured.push({ opts });
-        return toSpawnAsUserResult({
-          subprocess: fakeImmediateExitSubprocess(0),
-          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+    it(
+      'resolves a real sandboxConfig/bashRules when sessionManager/repositoryManager ARE provided ' +
+        '(embedded + designated orchestrator), under multi-user mode so the explicit requestUsername ' +
+        "actually differs from the server's own user and elevation engages (CodeRabbit MAJOR follow-up " +
+        'to Issue #2356: resolveEffectiveSpawnUsername only honors requestUsername on the elevating branch)',
+      async () => {
+        await withMultiUser(async () => {
+          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolvedConfig = fakeSandboxConfig({
+            enabled: false,
+            bashRules: { deny: [], allow: [], ask: ['echo ask-marker:*'] },
+          });
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+            resolveCalls.push(params);
+            return resolvedConfig;
+          };
+          const { sessionManager, repositoryManager } = fakePolicyManagers({
+            sessions: {
+              'session-1': {
+                type: 'worktree',
+                repositoryId: 'repo-1',
+                workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+                createdBy: 'user-1',
+                locationPath: '/fake/session-1/worktree',
+              },
+            },
+            repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+          });
+          const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+          const fn: SpawnAsUserFn = (opts) => {
+            captured.push({ opts });
+            return toSpawnAsUserResult({
+              subprocess: fakeImmediateExitSubprocess(0),
+              stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+            });
+          };
+          // `userRepository` (4th positional arg) is `null`: `resolveCallerContext`
+          // no longer resolves policy identity through it (Issue #2376 follow-up
+          // -- see `requestUsername` below).
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            fn,
+            sessionManager,
+            repositoryManager,
+            null,
+            resolveEmbeddedAgentSandboxConfigFn,
+          );
+
+          await runOneCheck(elevatedManager, 'session-1', 'worker-1', { requestUsername: 'alice' });
+
+          expect(captured).toHaveLength(1);
+          expect(captured[0].opts.username).toBe('alice');
+          expect(onWakeup).toHaveBeenCalledTimes(1);
+          expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
+          const session = sessionManager.getSession('session-1');
+          const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'alice');
+          expect(context.callerKind).toBe('embedded-agent');
+          expect(context.isDesignatedOrchestrator).toBe(true);
+          // The real resolved config (via the injected resolver, Issue #2376),
+          // not the pre-#2376 `null` placeholder.
+          expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+          expect(context.bashRules).toEqual(resolvedConfig.bashRules);
+          // The resolver was called with the explicit `requestUsername` -- the
+          // SAME identity used for the spawn -- and the session's own
+          // `locationPath`. Called at least once (the periodic recheck above);
+          // the explicit `resolveContextForTest` call just above adds a second,
+          // identically-shaped call -- every call must agree on the same params.
+          expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
+          for (const call of resolveCalls) {
+            expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree' });
+          }
         });
-      };
-      // `userRepository` (4th positional arg) is `null`: `resolveCallerContext`
-      // no longer resolves policy identity through it (Issue #2376 follow-up
-      // -- see `requestUsername` below).
-      elevatedManager = new ConditionalWakeupManager(
-        onWakeup,
-        fn,
-        sessionManager,
-        repositoryManager,
-        null,
-        resolveEmbeddedAgentSandboxConfigFn,
-      );
+      },
+    );
 
-      await runOneCheck(elevatedManager, 'session-1', 'worker-1', { requestUsername: 'alice' });
+    it(
+      'uses the explicit requestUsername for Bash-permission-policy resolution, NOT a fresh ' +
+        'session.createdBy DB lookup (Issue #2376 follow-up), under multi-user mode so the ' +
+        'explicit requestUsername actually differs from the server\'s own user and elevation ' +
+        'engages (CodeRabbit MAJOR follow-up to Issue #2356)',
+      async () => {
+        await withMultiUser(async () => {
+          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+            resolveCalls.push(params);
+            return resolvedConfig;
+          };
+          const { sessionManager, repositoryManager } = fakePolicyManagers({
+            sessions: {
+              'session-1': {
+                type: 'worktree',
+                repositoryId: 'repo-1',
+                workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+                // `createdBy` resolves to 'alice' via the injected
+                // `userRepository` -- the OLD resolution path. The policy
+                // resolution below must reflect `requestUsername: 'bob'`
+                // instead, proving the identity used is the one the caller
+                // passes in (frozen at `createWakeup` time), never a fresh
+                // DB lookup from this field.
+                createdBy: 'user-1',
+                locationPath: '/fake/session-1/worktree',
+              },
+            },
+            repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+          });
+          const userRepository = fakeUserRepository({
+            'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
+          });
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            () =>
+              toSpawnAsUserResult({
+                subprocess: fakeImmediateExitSubprocess(0),
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            sessionManager,
+            repositoryManager,
+            userRepository,
+            resolveEmbeddedAgentSandboxConfigFn,
+          );
 
-      expect(captured).toHaveLength(1);
-      expect(captured[0].opts.username).toBe('alice');
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
-      const session = sessionManager.getSession('session-1');
-      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'alice');
-      expect(context.callerKind).toBe('embedded-agent');
-      expect(context.isDesignatedOrchestrator).toBe(true);
-      // The real resolved config (via the injected resolver, Issue #2376),
-      // not the pre-#2376 `null` placeholder.
-      expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
-      expect(context.bashRules).toEqual(resolvedConfig.bashRules);
-      // The resolver was called with the explicit `requestUsername` -- the
-      // SAME identity used for the spawn -- and the session's own
-      // `locationPath`. Called at least once (the periodic recheck above);
-      // the explicit `resolveContextForTest` call just above adds a second,
-      // identically-shaped call -- every call must agree on the same params.
-      expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
-      for (const call of resolveCalls) {
-        expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree' });
-      }
-    });
-
-    it("uses the explicit requestUsername for Bash-permission-policy resolution, NOT a fresh session.createdBy DB lookup (Issue #2376 follow-up)", async () => {
-      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
-      const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
-        resolveCalls.push(params);
-        return resolvedConfig;
-      };
-      const { sessionManager, repositoryManager } = fakePolicyManagers({
-        sessions: {
-          'session-1': {
-            type: 'worktree',
-            repositoryId: 'repo-1',
-            workers: [{ id: 'worker-1', type: 'embedded-agent' }],
-            // `createdBy` resolves to 'alice' via the injected
-            // `userRepository` -- the OLD resolution path. The policy
-            // resolution below must reflect `requestUsername: 'bob'`
-            // instead, proving the identity used is the one the caller
-            // passes in (frozen at `createWakeup` time), never a fresh
-            // DB lookup from this field.
-            createdBy: 'user-1',
-            locationPath: '/fake/session-1/worktree',
-          },
-        },
-        repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
-      });
-      const userRepository = fakeUserRepository({
-        'user-1': { id: 'user-1', username: 'alice', homeDir: '/home/alice' },
-      });
-      elevatedManager = new ConditionalWakeupManager(
-        onWakeup,
-        () =>
-          toSpawnAsUserResult({
-            subprocess: fakeImmediateExitSubprocess(0),
-            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
-          }),
-        sessionManager,
-        repositoryManager,
-        userRepository,
-        resolveEmbeddedAgentSandboxConfigFn,
-      );
-
-      const session = sessionManager.getSession('session-1');
-      const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'bob');
-      expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
-      expect(resolveCalls).toEqual([{ username: 'bob', projectPath: '/fake/session-1/worktree' }]);
-    });
+          const session = sessionManager.getSession('session-1');
+          const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'bob');
+          expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
+          expect(resolveCalls).toEqual([{ username: 'bob', projectPath: '/fake/session-1/worktree' }]);
+        });
+      },
+    );
 
     it('falls back to the server process\'s own username when requestUsername is absent/null, matching resolveSpawnUsername\'s own fallback exactly', async () => {
       const resolveCalls: Array<{ username: string; projectPath: string }> = [];
@@ -1519,6 +1572,52 @@ describe('ConditionalWakeupManager', () => {
       expect(contextUndefined.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
       expect(contextNull.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
     });
+
+    it(
+      "single-user mode (AUTH_MODE unset), requestUsername set to a non-server user -> resolves " +
+        "settings for the SERVER user's OS account, never for requestUsername (CodeRabbit MAJOR " +
+        'follow-up to Issue #2356: requestUsername is only honored when shouldElevateForUser(' +
+        'requestUsername) is true, which it never is outside multi-user mode)',
+      async () =>
+        withSingleUser(async () => {
+          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+            resolveCalls.push(params);
+            return resolvedConfig;
+          };
+          const { sessionManager, repositoryManager } = fakePolicyManagers({
+            sessions: {
+              'session-1': {
+                type: 'worktree',
+                repositoryId: 'repo-1',
+                workers: [{ id: 'worker-1', type: 'embedded-agent' }],
+                locationPath: '/fake/session-1/worktree',
+              },
+            },
+            repositories: { 'repo-1': { orchestratorSessionIds: ['session-1'] } },
+          });
+          elevatedManager = new ConditionalWakeupManager(
+            onWakeup,
+            () =>
+              toSpawnAsUserResult({
+                subprocess: fakeImmediateExitSubprocess(0),
+                stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+              }),
+            sessionManager,
+            repositoryManager,
+            null,
+            resolveEmbeddedAgentSandboxConfigFn,
+          );
+
+          const session = sessionManager.getSession('session-1');
+          await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'some-nonexistent-other-user');
+
+          expect(resolveCalls).toEqual([
+            { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+          ]);
+        }),
+    );
 
     it('resolves the server process\'s own username when requestUsername is null even though session.createdBy resolves to a different DB user, proving policy identity no longer re-derives from createdBy', async () => {
       const resolveCalls: Array<{ username: string; projectPath: string }> = [];

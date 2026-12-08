@@ -100,10 +100,10 @@ async function executeCleanupCommandIfConfigured(
       repo: resolveRepoTemplateName(repo.path),
     },
     // `callerSessionId` carries the MCP caller's own session id when one is
-    // live in the call stack (`remove_worktree`); falls back to the
-    // unattributed placeholder for call sites with no live caller
-    // (REST-triggered delete / async delete job).
-    hookCallerContextFromOriginSession(callerSessionId ?? null),
+    // live in the call stack (`remove_worktree`); call sites with no live
+    // caller (REST-triggered delete / async delete job) resolve through
+    // the same `requestUsername` + `worktreePath` identity.
+    await hookCallerContextFromOriginSession(callerSessionId ?? null, requestUsername, worktreePath),
     requestUsername,
   );
 }

@@ -500,33 +500,49 @@ describe('AppContext', () => {
         .spyOn(sessionManager, 'deliverWorkerNotification')
         .mockImplementation(async () => ({ ok: true }));
 
+      // `resolveCallerContext` now resolves policy identity via
+      // `resolveEffectiveSpawnUsername` (CodeRabbit MAJOR follow-up to
+      // Issue #2356): the explicit `requestUsername` below is only honored
+      // when `shouldElevateForUser(requestUsername)` is true, which reads
+      // `AUTH_MODE` live (unlike `createAppContext()`'s own `userMode`
+      // selection above, fixed at call time from `serverConfig.AUTH_MODE` --
+      // flipping this env var now has no effect on the already-constructed
+      // SingleUserMode this test's `resumeSession` call just used). Set it
+      // for the whole window the async `checkCondition` -> `resolveCallerContext`
+      // chain can run in (through the `waitForCondition` poll below, not just
+      // `advanceTimersByTime` itself, since that chain's own OS-user-lookup
+      // await happens after timers are switched back to real), so reaching
+      // the real, unresolvable-OS-username failure this test exercises
+      // still requires passing `unresolvableUsername` here too.
+      const originalAuthMode = process.env.AUTH_MODE;
+      process.env.AUTH_MODE = 'multi-user';
       try {
-        jest.useFakeTimers();
-        conditionalWakeupManager.createWakeup({
-          sessionId: 'blocked-wakeup-session',
-          workerId: 'w1',
-          intervalSeconds: 30,
-          conditionScript: 'exit 0',
-          onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
-          // Issue #2376 follow-up: `resolveCallerContext` resolves policy
-          // identity from this EXPLICIT `requestUsername` now, never from a
-          // fresh `session.createdBy` DB lookup -- so reaching the real,
-          // unresolvable-OS-username failure this test exercises requires
-          // passing it here too.
-          requestUsername: unresolvableUsername,
-        });
+        try {
+          jest.useFakeTimers();
+          conditionalWakeupManager.createWakeup({
+            sessionId: 'blocked-wakeup-session',
+            workerId: 'w1',
+            intervalSeconds: 30,
+            conditionScript: 'exit 0',
+            onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
+            requestUsername: unresolvableUsername,
+          });
 
-        // The interval callback fires synchronously inside
-        // advanceTimersByTime, but its own body (checkCondition) is async
-        // and genuinely awaits a real subprocess (the OS user lookup
-        // above) -- switch back to real timers before polling so the
-        // poll's own setTimeout actually elapses.
-        jest.advanceTimersByTime(30_000);
+          // The interval callback fires synchronously inside
+          // advanceTimersByTime, but its own body (checkCondition) is async
+          // and genuinely awaits a real subprocess (the OS user lookup
+          // above) -- switch back to real timers before polling so the
+          // poll's own setTimeout actually elapses.
+          jest.advanceTimersByTime(30_000);
+        } finally {
+          jest.useRealTimers();
+        }
+
+        await waitForCondition(() => deliverSpy.mock.calls.length > 0);
       } finally {
-        jest.useRealTimers();
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
       }
-
-      await waitForCondition(() => deliverSpy.mock.calls.length > 0);
 
       expect(deliverSpy.mock.calls.length).toBe(1);
       const [, , params] = deliverSpy.mock.calls[0]!;

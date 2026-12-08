@@ -360,7 +360,7 @@ Reading the worker's own settings file from the server is a non-starter: in mult
 Two things the column alone does not solve, for the Layer 2 AC:
 
 - `CallerCommandContext` carries only `originSessionId`. A session can hold several embedded-agent workers with different definitions, so the context must also carry the calling worker (or its definition id).
-- Stored commands (hooks, conditional wakeups) run later than they were authored. Which definition's policy applies, and what applies with no caller at all, is Issue [#2334](https://github.com/ms2sato/agent-console/issues/2334).
+- Stored commands (hooks, conditional wakeups) run later than they were authored. Which definition's policy applies, and what applies with no caller at all, was Issue [#2334](https://github.com/ms2sato/agent-console/issues/2334). **Settled by Issue [#2356](https://github.com/ms2sato/agent-console/issues/2356):** identity for a stored hook command is the run-time effective spawn user (`resolveEffectiveSpawnUsername`) plus the worktree path, resolved fresh on every run, whether or not a caller (origin session) exists at all -- so #2334's "no caller at all" case needed no separate design.
 
 **Q3 verdict: PASS** (stub model; billed turn outstanding).
 

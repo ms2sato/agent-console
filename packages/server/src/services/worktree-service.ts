@@ -1237,9 +1237,9 @@ export class WorktreeService {
    * @param command - The command template to execute
    * @param worktreePath - The worktree directory path (command will run here)
    * @param vars - Template variables for substitution
-   * @param context - Caller-command provenance, logged only;
-   *   see `caller-command-execution.ts`'s `unattributedHookCallerContext()` /
-   *   `hookCallerContextFromOriginSession()`.
+   * @param context - Caller-command provenance, sandbox config and Bash
+   *   permission rules, resolved by the caller via
+   *   `caller-command-execution.ts`'s `hookCallerContextFromOriginSession()`.
    * @param requestUsername - When set and elevation would engage, the hook
    *   runs as this user via `runAsUser`. Null / undefined / single-user mode
    *   preserves the historical direct-spawn behaviour verbatim.

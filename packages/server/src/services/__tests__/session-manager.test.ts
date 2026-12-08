@@ -35,8 +35,9 @@ import { isInternalPtyWorker } from '../worker-types.js';
 import { EmbeddedMessageDeliveryError } from '../embedded-agent-worker-service.js';
 import { composeEmbeddedAgentDeliveryText } from '../session-manager.js';
 import {
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
+  type CallerCommandContext,
 } from '../caller-command-execution.js';
 import { buildPtyNotificationText, type PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { McpServerPermissionRow } from '../../repositories/mcp-server-permission-repository.js';
@@ -7396,7 +7397,12 @@ describe('SessionManager', () => {
     }
 
     it('pause runs the configured command with resolved variables, the spawn user and the time box', async () => {
-      const executeHookCommand = mock(async () => ({ success: true, output: 'stopped\n' }));
+      const executeHookCommand = mock(
+        async (_cmd: string, _cwd: string, _vars: unknown, _context: CallerCommandContext, _username?: string | null, _timeoutMs?: number) => ({
+          success: true,
+          output: 'stopped\n',
+        }),
+      );
       const { manager, session } = await setup({
         info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
         executeHookCommand,
@@ -7410,17 +7416,31 @@ describe('SessionManager', () => {
         'docker compose stop',
         '/test/path',
         hookVars,
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
+      // CodeRabbit follow-up (Issue #2356): the assertion above computes its
+      // own "expected" context by calling the exact production function
+      // under test, so it only proves argument WIRING, not that the policy
+      // resolution itself produced the right value. This literal (matching
+      // the empty memfs fixture `beforeEach` seeds -- no settings.json
+      // planted) is the same pattern as "a deny rule resolved for the pause
+      // hook..." below, applied to the no-deny-rule case.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     // Issue #2333 (Architect correction): the pause/resume caller's own
     // session id, when known, threads into the hook-command context as
     // `originSessionId` rather than the unattributed placeholder.
     it('pause threads the calling session id into the hook context when provided', async () => {
-      const executeHookCommand = mock(async () => ({ success: true, output: 'stopped\n' }));
+      const executeHookCommand = mock(
+        async (_cmd: string, _cwd: string, _vars: unknown, _context: CallerCommandContext, _username?: string | null, _timeoutMs?: number) => ({
+          success: true,
+          output: 'stopped\n',
+        }),
+      );
       const { manager, session } = await setup({
         info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
         executeHookCommand,
@@ -7432,10 +7452,13 @@ describe('SessionManager', () => {
         'docker compose stop',
         '/test/path',
         hookVars,
-        hookCallerContextFromOriginSession('caller-session-1'),
+        await hookCallerContextFromOriginSession('caller-session-1', os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
+      // See the literal-bashRules note on the sibling test above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     it('resume runs the configured resume command and returns its result with the session', async () => {
@@ -7456,10 +7479,13 @@ describe('SessionManager', () => {
         'docker compose start',
         '/test/path',
         hookVars,
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
+      // See the literal-bashRules note on the pause tests above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
     });
 
     it('resume threads the calling session id into the hook context when provided', async () => {
@@ -7477,10 +7503,51 @@ describe('SessionManager', () => {
         'docker compose start',
         '/test/path',
         hookVars,
-        hookCallerContextFromOriginSession('caller-session-2'),
+        await hookCallerContextFromOriginSession('caller-session-2', os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
+      // See the literal-bashRules note on the pause tests above.
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: [], allow: [], ask: [] });
+    });
+
+    // Issue #2356: a deny rule resolved from the pause hook's worktree
+    // settings.json surfaces a refusal through the hook result, without
+    // blocking the pause itself. The real gate lives inside
+    // `runCallerHookCommand` (exercised directly in
+    // `caller-command-execution.test.ts`); this test proves (a) the
+    // resolved context genuinely carries the deny rule, and (b) a hook
+    // refusal never fails the surrounding pause.
+    it('a deny rule resolved for the pause hook surfaces a refusal without blocking the pause', async () => {
+      setupMemfs({
+        [`${TEST_CONFIG_DIR}/.keep`]: '',
+        '/test/path/.claude/settings.json': JSON.stringify({
+          permissions: { deny: ['Bash(docker compose stop)'] },
+        }),
+      });
+      const executeHookCommand = mock(async (_cmd: string, _cwd: string, _vars: unknown, context: CallerCommandContext) => {
+        try {
+          assertBashPermissionAllowed('docker compose stop', context);
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        return { success: true, output: 'stopped\n' };
+      });
+      const { manager, session } = await setup({
+        info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
+        executeHookCommand,
+      });
+
+      const result = await manager.pauseSession(session.id);
+
+      expect(result.paused).toBe(true);
+      expect(result.pauseCommandResult).toEqual({
+        success: false,
+        error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+      });
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: ['docker compose stop'], ask: [], allow: [] });
     });
 
     it('runs nothing when the command is absent, blank, or the repository is unknown', async () => {

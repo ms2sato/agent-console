@@ -1,4 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+// `mock-fs-helper.js` must be imported before any other import whose graph
+// reaches `node:fs`/`node:fs/promises` -- including this file's own
+// `import * as fs from 'fs'` below -- per `.claude/rules/testing.md`'s
+// static-import-order note. Added for Issue #2356: `hookCallerContextFromOriginSession`
+// now calls `resolveEmbeddedAgentSandboxConfig`, which reads real settings
+// files; memfs isolation keeps the setup-hook tests independent of the
+// host's own `~/.claude` / `/etc/claude-code` state.
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import * as fs from 'fs';
 import type { CreateSessionRequest, HookCommandResult, Session, Worktree } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
@@ -10,8 +18,8 @@ import {
   EMPTY_REPOSITORY_ERROR_MESSAGE,
 } from '../worktree-service.js';
 import {
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
   type CallerCommandContext,
 } from '../caller-command-execution.js';
 // --- Mock worktreeService (now passed as parameter, no mock.module needed) ---
@@ -132,6 +140,11 @@ describe('createWorktreeWithSession', () => {
   let statSpy: ReturnType<typeof spyOn> | undefined;
 
   beforeEach(() => {
+    // Issue #2356: `hookCallerContextFromOriginSession` resolves a real
+    // settings.json hierarchy via `resolveEmbeddedAgentSandboxConfig`.
+    // memfs isolation keeps that resolution independent of the host's own
+    // `~/.claude` / `/etc/claude-code` state.
+    setupMemfs();
     resetGitMocks();
     mockVerifyRepoAccessible.mockReset();
     mockEnsureRepoHasCommits.mockReset();
@@ -164,6 +177,7 @@ describe('createWorktreeWithSession', () => {
   afterEach(() => {
     statSpy?.mockRestore();
     statSpy = undefined;
+    cleanupMemfs();
   });
 
   it('happy path: fetch, create worktree, setup command, create session', async () => {
@@ -517,25 +531,75 @@ describe('createWorktreeWithSession', () => {
     );
   });
 
-  it('threads requestUsername to executeHookCommand for the setup hook (Issue #883)', async () => {
-    // Without this threading, the setup hook would run as the server user
-    // (`agentconsole`) inside a worktree owned by the requesting user, with
-    // no access to that user's gh / ssh credentials and unable to write
-    // user-owned files. Mirrors the same one-line plumbing as Issue #838.
-    const sm = createMockSessionManager();
-    await createWorktreeWithSession(
-      { ...DEFAULT_PARAMS, setupCommand: 'npm install', requestUsername: 'alice' },
-      sm,
-      mockWorktreeService,
-    );
+  /**
+   * CodeRabbit follow-up (Issue #2356): the sibling test below asserts a
+   * literal `status: 'resolved'` context for `requestUsername: 'alice'`
+   * under the ASSUMPTION that AUTH_MODE is not multi-user -- but nothing in
+   * the test pinned that. If the test PROCESS inherits `AUTH_MODE=multi-user`
+   * from its environment, `resolveEffectiveSpawnUsername` would actually try
+   * to elevate for `'alice'` (a user that does not exist on this host), and
+   * `resolveEmbeddedAgentSandboxConfig` would reject -- flipping the literal
+   * assertion to `{status: 'unresolved'}` non-deterministically, depending
+   * on inherited host env rather than on anything this test controls. Same
+   * gap, same fix shape as `conditional-wakeup-manager.test.ts`'s
+   * `withSingleUser` helper.
+   */
+  function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+    const originalAuthMode = process.env.AUTH_MODE;
+    delete process.env.AUTH_MODE;
+    return fn().finally(() => {
+      if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+      else process.env.AUTH_MODE = originalAuthMode;
+    });
+  }
 
-    expect(mockExecuteHookCommand).toHaveBeenCalledWith(
-      'npm install',
-      CREATED_PATH,
-      { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
-      unattributedHookCallerContext(),
-      'alice',
-    );
+  it('threads requestUsername to executeHookCommand for the setup hook (Issue #883)', async () => {
+    await withSingleUser(async () => {
+      // Without this threading, the setup hook would run as the server user
+      // (`agentconsole`) inside a worktree owned by the requesting user, with
+      // no access to that user's gh / ssh credentials and unable to write
+      // user-owned files. Mirrors the same one-line plumbing as Issue #838.
+      const sm = createMockSessionManager();
+      await createWorktreeWithSession(
+        { ...DEFAULT_PARAMS, setupCommand: 'npm install', requestUsername: 'alice' },
+        sm,
+        mockWorktreeService,
+      );
+
+      // This test's AUTH_MODE is pinned to NOT multi-user above, so
+      // `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
+      // resolves to the SERVER's own OS user regardless of `requestUsername`,
+      // exercising the non-elevated resolution path (elevated identity
+      // resolution is covered separately in `caller-command-execution.test.ts`'s
+      // `withMultiUser` block). The expected context below is a literal, NOT
+      // computed by calling `hookCallerContextFromOriginSession` itself -- a
+      // self-computed "expected" would pass even if the resolution were wrong,
+      // since both sides would compute it identically. The literal is what
+      // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
+      // empty memfs state `beforeEach` seeds (no managed/project/user settings
+      // files exist, so every layer is absent and every list is empty).
+      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+        'npm install',
+        CREATED_PATH,
+        { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
+        {
+          callerKind: 'terminal-agent',
+          originSessionId: null,
+          isDesignatedOrchestrator: false,
+          sandboxConfig: {
+            status: 'resolved',
+            config: {
+              enabled: false,
+              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              network: { allowedDomains: [], deniedDomains: [] },
+              bashRules: { deny: [], allow: [], ask: [] },
+            },
+          },
+          bashRules: { deny: [], allow: [], ask: [] },
+        } satisfies CallerCommandContext,
+        'alice',
+      );
+    });
   });
 
   it('resolves {{REPO}} to the checkout directory name for the setup hook', async () => {
@@ -552,7 +616,7 @@ describe('createWorktreeWithSession', () => {
       'npm install',
       CREATED_PATH,
       { worktreeNum: 2, branch: 'feature-new', repo: 'checkout-dir' },
-      unattributedHookCallerContext(),
+      await hookCallerContextFromOriginSession(null, undefined, CREATED_PATH),
       undefined,
     );
   });
@@ -577,9 +641,47 @@ describe('createWorktreeWithSession', () => {
       'npm install',
       CREATED_PATH,
       { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
-      hookCallerContextFromOriginSession('parent-session-99'),
+      await hookCallerContextFromOriginSession('parent-session-99', undefined, CREATED_PATH),
       undefined,
     );
+  });
+
+  // Issue #2356: a deny rule resolved from the hook worktree's own
+  // settings.json surfaces a refusal through the hook result, without
+  // blocking worktree creation overall -- the hook's gate lives inside
+  // `runCallerHookCommand` (exercised directly in
+  // `caller-command-execution.test.ts`); this test only proves (a) the
+  // resolved context genuinely carries the deny rule, and (b) a hook
+  // refusal -- of any cause -- never fails the surrounding create.
+  it('a deny rule resolved for the setup hook surfaces a refusal without blocking worktree creation', async () => {
+    setupMemfs({
+      [`${CREATED_PATH}/.claude/settings.json`]: JSON.stringify({
+        permissions: { deny: ['Bash(npm install)'] },
+      }),
+    });
+    mockExecuteHookCommand.mockImplementation(async (_cmd, _cwd, _vars, context) => {
+      try {
+        assertBashPermissionAllowed('npm install', context);
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      return { success: true, output: 'setup done' };
+    });
+
+    const sm = createMockSessionManager();
+    const result = await createWorktreeWithSession(
+      { ...DEFAULT_PARAMS, setupCommand: 'npm install' },
+      sm,
+      mockWorktreeService,
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.setupCommandResult).toEqual({
+      success: false,
+      error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+    });
+    const calledContext = mockExecuteHookCommand.mock.calls[0]![3] as CallerCommandContext;
+    expect(calledContext.bashRules).toEqual({ deny: ['npm install'], ask: [], allow: [] });
   });
 
   it('threads requestUsername to rollback removeWorktree on post-worktree failure (Issue #882)', async () => {

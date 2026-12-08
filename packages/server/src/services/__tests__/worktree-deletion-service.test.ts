@@ -1,12 +1,20 @@
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+// Must be imported before any other import whose graph reaches
+// `node:fs`/`node:fs/promises` -- `.claude/rules/testing.md`'s
+// static-import-order note. Added for Issue #2356:
+// `hookCallerContextFromOriginSession` now calls
+// `resolveEmbeddedAgentSandboxConfig`, which reads real settings files;
+// memfs isolation keeps the cleanup-hook tests independent of the host's
+// own `~/.claude` / `/etc/claude-code` state.
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import type { HookCommandResult, Worktree, Session } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 import {
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
   type CallerCommandContext,
 } from '../caller-command-execution.js';
 
@@ -141,6 +149,11 @@ const DEFAULT_WORKTREE_SESSION = buildWorktreeSession({
 
 describe('deleteWorktree', () => {
   beforeEach(() => {
+    // Issue #2356: `hookCallerContextFromOriginSession` resolves a real
+    // settings.json hierarchy via `resolveEmbeddedAgentSandboxConfig`.
+    // memfs isolation keeps that resolution independent of the host's own
+    // `~/.claude` / `/etc/claude-code` state.
+    setupMemfs();
     _getDeletionsInProgress().clear();
 
     mockListWorktrees.mockReset();
@@ -167,6 +180,10 @@ describe('deleteWorktree', () => {
         pathStatus: 'ok',
       }),
     );
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
   });
 
   // --- Repository lookup ---
@@ -1034,34 +1051,84 @@ describe('deleteWorktree', () => {
       expect(mockRemoveWorktree).toHaveBeenCalledWith(REPO_PATH, WORKTREE_PATH, true, null);
     });
 
-    it('threads requestUsername to executeHookCommand for the cleanup hook (Issue #883)', async () => {
-      // Without this threading, the cleanup hook would run as the server
-      // user (`agentconsole`) inside a worktree owned by the requesting
-      // user, and would lack access to that user's gh / ssh credentials.
-      const deps = createMockDeps({
-        sessions: [DEFAULT_WORKTREE_SESSION],
-        // Display name differs from basename(REPO_PATH): `{{REPO}}` must be the directory name.
-        repo: { name: 'Renamed Display Label', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+    /**
+     * CodeRabbit follow-up (Issue #2356): the sibling test below asserts a
+     * literal `status: 'resolved'` context for `requestUsername: 'alice'`
+     * under the ASSUMPTION that AUTH_MODE is not multi-user -- but nothing
+     * in the test pinned that. If the test PROCESS inherits
+     * `AUTH_MODE=multi-user` from its environment, `resolveEffectiveSpawnUsername`
+     * would actually try to elevate for `'alice'` (a user that does not
+     * exist on this host), and `resolveEmbeddedAgentSandboxConfig` would
+     * reject -- flipping the literal assertion to `{status: 'unresolved'}`
+     * non-deterministically, depending on inherited host env rather than on
+     * anything this test controls. Same gap, same fix shape as
+     * `conditional-wakeup-manager.test.ts`'s `withSingleUser` helper.
+     */
+    function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+      const originalAuthMode = process.env.AUTH_MODE;
+      delete process.env.AUTH_MODE;
+      return fn().finally(() => {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
       });
+    }
 
-      const result = await deleteWorktree(
-        {
-          repoId: 'repo-1',
-          worktreePath: WORKTREE_PATH,
-          force: false,
-          requestUsername: 'alice',
-        },
-        deps,
-      );
+    it('threads requestUsername to executeHookCommand for the cleanup hook (Issue #883)', async () => {
+      await withSingleUser(async () => {
+        // Without this threading, the cleanup hook would run as the server
+        // user (`agentconsole`) inside a worktree owned by the requesting
+        // user, and would lack access to that user's gh / ssh credentials.
+        const deps = createMockDeps({
+          sessions: [DEFAULT_WORKTREE_SESSION],
+          // Display name differs from basename(REPO_PATH): `{{REPO}}` must be the directory name.
+          repo: { name: 'Renamed Display Label', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+        });
 
-      expect(result.success).toBe(true);
-      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
-        'echo cleanup',
-        WORKTREE_PATH,
-        { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        unattributedHookCallerContext(),
-        'alice',
-      );
+        const result = await deleteWorktree(
+          {
+            repoId: 'repo-1',
+            worktreePath: WORKTREE_PATH,
+            force: false,
+            requestUsername: 'alice',
+          },
+          deps,
+        );
+
+        // This test's AUTH_MODE is pinned to NOT multi-user above, so
+        // `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
+        // resolves to the SERVER's own OS user regardless of `requestUsername`,
+        // exercising the non-elevated resolution path (elevated identity
+        // resolution is covered separately in `caller-command-execution.test.ts`'s
+        // `withMultiUser` block). The expected context below is a literal, NOT
+        // computed by calling `hookCallerContextFromOriginSession` itself -- a
+        // self-computed "expected" would pass even if the resolution were wrong,
+        // since both sides would compute it identically. The literal is what
+        // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
+        // empty memfs state `beforeEach` seeds (no managed/project/user settings
+        // files exist, so every layer is absent and every list is empty).
+        expect(result.success).toBe(true);
+        expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+          'echo cleanup',
+          WORKTREE_PATH,
+          { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
+          {
+            callerKind: 'terminal-agent',
+            originSessionId: null,
+            isDesignatedOrchestrator: false,
+            sandboxConfig: {
+              status: 'resolved',
+              config: {
+                enabled: false,
+                filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+                network: { allowedDomains: [], deniedDomains: [] },
+                bashRules: { deny: [], allow: [], ask: [] },
+              },
+            },
+            bashRules: { deny: [], allow: [], ask: [] },
+          } satisfies CallerCommandContext,
+          'alice',
+        );
+      });
     });
   });
 
@@ -1095,12 +1162,12 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        hookCallerContextFromOriginSession('some-caller-session'),
+        await hookCallerContextFromOriginSession('some-caller-session', null, WORKTREE_PATH),
         null,
       );
     });
 
-    it('falls back to the unattributed context when callerSessionId is omitted (REST delete / async job)', async () => {
+    it('falls back to the no-origin-session context when callerSessionId is omitted (REST delete / async job)', async () => {
       const deps = createMockDeps({
         sessions: [DEFAULT_WORKTREE_SESSION],
         repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
@@ -1121,9 +1188,49 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, null, WORKTREE_PATH),
         null,
       );
+    });
+
+    // Issue #2356: a deny rule resolved from the cleanup hook's worktree
+    // settings.json surfaces a refusal through the hook result, without
+    // blocking the surrounding delete. The real gate lives inside
+    // `runCallerHookCommand` (exercised directly in
+    // `caller-command-execution.test.ts`); this test proves (a) the
+    // resolved context genuinely carries the deny rule for a cleanup hook,
+    // and (b) a hook refusal never fails the surrounding delete.
+    it('a deny rule resolved for the cleanup hook surfaces a refusal without blocking the delete', async () => {
+      setupMemfs({
+        [`${WORKTREE_PATH}/.claude/settings.json`]: JSON.stringify({
+          permissions: { deny: ['Bash(echo cleanup)'] },
+        }),
+      });
+      mockExecuteHookCommand.mockImplementation(async (_cmd, _cwd, _vars, context) => {
+        try {
+          assertBashPermissionAllowed('echo cleanup', context);
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        return { success: true, output: 'ok' };
+      });
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+      });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.cleanupCommandResult).toEqual({
+        success: false,
+        error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+      });
+      const calledContext = mockExecuteHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: ['echo cleanup'], ask: [], allow: [] });
     });
   });
 
