@@ -6703,8 +6703,10 @@ describe('MCP Server Tools', () => {
         // `describe('run_process')` -> "(f)" / "(g)" -- not duplicated here.
 
         // Issue #2370: the settings.json resolver itself throws (an
-        // unreadable/unparseable settings file, an elevation failure,
-        // etc.) -- distinct from the planted-deny-rule case above, where
+        // unreadable settings file, an elevation failure, etc. -- NOT a
+        // syntactically invalid one, which the resolver's whole-file-skip
+        // parsing resolves successfully instead of throwing) -- distinct
+        // from the planted-deny-rule case above, where
         // the resolver succeeds and returns a rule set that matches. The
         // handler must refuse the call with the fixed, category-only
         // `BashPolicyUnresolvedError` message rather than letting the raw

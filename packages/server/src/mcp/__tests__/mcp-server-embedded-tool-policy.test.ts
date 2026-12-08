@@ -411,6 +411,34 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       }
     });
 
+    // A CACHED resolution whose own status is 'unresolved' (the settings
+    // read failed at worker activation, not at this call) must refuse the
+    // same way as (f)/(g)'s matching deny/ask rule -- the cached status is
+    // read verbatim, with no fresh resolve attempted (that fresh-resolve
+    // path only applies to the NO-cache case below).
+    it("(f2) embedded caller with a cached 'unresolved' resolution: run_process refuses the call", async () => {
+      const caller = await createWorktreeCaller('cached-unresolved-run');
+      const token = mintToken(caller);
+      const cachedResolution: EmbeddedAgentSandboxResolution = {
+        status: 'unresolved',
+        reason: 'simulated settings read failure (cached)',
+      };
+      const resolutionSpy = spyOn(sessionManager, 'getEmbeddedAgentSandboxResolution').mockImplementation(
+        (workerId: string) => (workerId === caller.workerId ? cachedResolution : null),
+      );
+      try {
+        const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+        expect(response.error).toBeUndefined();
+        expect(response.result?.isError).toBeUndefined();
+        const data = parseToolResult(response) as { success: boolean; error: string };
+        expect(data.success).toBe(false);
+        expect(data.error).toContain('Bash permission policy could not be resolved');
+        expect(data.error).not.toContain('simulated settings read failure (cached)');
+      } finally {
+        resolutionSpy.mockRestore();
+      }
+    });
+
     // Issue #2370: a NULL cache (never activated / idle-evicted / in its
     // exit-teardown window) is genuinely UNKNOWN, not "unreadable" -- the
     // handler attempts a FRESH, per-call resolve via the same
@@ -437,6 +465,36 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+    });
+
+    // NO cache, fresh resolve SUCCEEDS but the resolved rules carry a REAL
+    // deny rule (not merely empty/absent settings, as in (h) above) --
+    // `run_process` must be blocked by it, exactly as a CACHED resolved
+    // deny rule is in (f).
+    it('(h2) embedded caller with NO cached resolution, fresh resolve succeeds with a REAL deny rule: run_process is blocked', async () => {
+      // Same remount-before-mint ordering as (h)/(i).
+      await mountMcpApp(async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: ['echo NULLCACHE_DENY_MARKER*'], allow: [], ask: [] },
+      }));
+      const caller = await createWorktreeCaller('nullcache-deny-run');
+      const token = mintToken(caller);
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'run_process',
+        { command: 'echo NULLCACHE_DENY_MARKER:x' },
+        nextId++,
+        authHeader(token),
+      );
+      expect(response.error).toBeUndefined();
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({
+        success: false,
+        error: expect.stringContaining('Bash permission rule'),
+      });
     });
 
     // Polarity (verified by temporarily reverting mcp-server.ts's
