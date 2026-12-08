@@ -591,7 +591,16 @@ export class ConditionalWakeupManager {
       // a refusal that will not change on its own. Every
       // other error keeps the pre-existing log-and-continue behavior.
       if (error instanceof BashPermissionDeniedError || error instanceof BashPolicyUnresolvedError) {
-        this.completeWakeupBlocked(wakeupId, error);
+        // A suspend happened while `resolveCallerContext`/`spawnCallerCommand`
+        // was in flight (both awaited above): `stored.epoch` was bumped and
+        // this refusal is not a verdict for the CURRENT epoch -- same
+        // staleness hazard the success path already guards against just
+        // above (`stored.epoch !== epoch`). Without this guard, a check that
+        // the caller only meant to SUSPEND would be permanently blocked and
+        // deleted instead.
+        if (stored.epoch === epoch) {
+          this.completeWakeupBlocked(wakeupId, error);
+        }
         return;
       }
       logger.warn(

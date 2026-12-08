@@ -1754,5 +1754,103 @@ describe('ConditionalWakeupManager', () => {
       expect(onWakeup).toHaveBeenCalledTimes(1);
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_true');
     });
+
+    /**
+     * A promise plus its external `resolve`, so the test can land a suspend
+     * precisely while `resolveCallerContext`'s own `await
+     * resolveEmbeddedAgentSandboxConfigFn(...)` is still pending -- the same
+     * timing-control technique this file's "should prevent race condition"
+     * case (above) uses via a manually captured `resolveProcess`.
+     */
+    function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    it('does not complete/remove the wakeup when a suspend lands while the Bash-permission resolver is still in flight (CodeRabbit: stale-epoch catch block)', async () => {
+      // CodeRabbit flagged that the catch block's `completeWakeupBlocked`
+      // call (unlike the success path's own `stored.epoch !== epoch` guard
+      // just above it) had no staleness check: a suspend that lands while
+      // `resolveCallerContext`/`spawnCallerCommand` is still in flight would
+      // permanently block-and-delete a wakeup the caller only meant to
+      // SUSPEND.
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+      const deferred = createDeferred<EmbeddedAgentSandboxConfig>();
+      // Never resolves until the test drives `deferred.resolve(...)` below
+      // -- this is the in-flight window the suspend must land in.
+      const resolveEmbeddedAgentSandboxConfigFn = () => deferred.promise;
+      const captured: Array<{ opts: SpawnAsUserOpts }> = [];
+      const fn: SpawnAsUserFn = (opts) => {
+        captured.push({ opts });
+        return toSpawnAsUserResult({
+          subprocess: fakeImmediateExitSubprocess(0),
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      const wakeup = elevatedManager.createWakeup({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        intervalSeconds: 30,
+        conditionScript: 'echo SMOKE_DENY_MARKER hello',
+        onTrueMessage: 'Done',
+      });
+
+      // Drive `checkCondition` directly (same bracket-access pattern as
+      // `runOneCheck` above) without awaiting it yet -- it suspends on the
+      // `await resolveEmbeddedAgentSandboxConfigFn(...)` inside
+      // `resolveCallerContext`, which the deferred promise above keeps
+      // pending.
+      const checkPromise = elevatedManager['checkCondition'](wakeup.id);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Suspend WHILE the resolver is still in flight: bumps `epoch` and
+      // marks the record 'suspended', but does NOT remove it.
+      elevatedManager.suspendWakeupsBySession('session-1');
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('suspended');
+
+      // Now let the resolver settle with a sandboxConfig whose
+      // `bashRules.deny` matches `conditionScript` -- `checkCondition`'s
+      // `await spawnCallerCommand(...)` (reached right after the now-stale
+      // `await resolveCallerContext(...)` resolves) rejects with a
+      // `BashPermissionDeniedError`, caught by `checkCondition`'s `catch`
+      // block.
+      deferred.resolve(
+        fakeSandboxConfig({ bashRules: { deny: ['echo SMOKE_DENY_MARKER:*'], allow: [], ask: [] } }),
+      );
+      await checkPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // The underlying spawn must never have been reached (the permission
+      // gate refuses before spawning).
+      expect(captured).toHaveLength(0);
+      // The stale catch block must NOT complete/block a wakeup that now
+      // belongs to a newer epoch: no notification fires, and the record
+      // survives, still suspended (not deleted).
+      expect(onWakeup).not.toHaveBeenCalled();
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('suspended');
+    });
   });
 });
