@@ -1330,12 +1330,13 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Done',
         ...(opts.requestUsername !== undefined ? { requestUsername: opts.requestUsername } : {}),
       });
+      const delivered = new Promise<void>((resolve) => {
+        onWakeup.mockImplementationOnce(() => {
+          resolve();
+        });
+      });
       jest.advanceTimersByTime(30000);
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      await delivered;
     }
 
     it('still spawns and completes when sessionManager/repositoryManager are omitted entirely (fallback placeholder, unreachable in production)', async () => {
