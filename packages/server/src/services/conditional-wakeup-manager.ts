@@ -7,6 +7,7 @@ import {
   BashPermissionDeniedError,
   BashPolicyUnresolvedError,
   SandboxPreparationError,
+  resolveEffectiveSpawnUsername,
   type CallerCommandContext,
   type CallerKind,
   type SpawnCallerCommandDeps,
@@ -20,7 +21,6 @@ import {
 } from '../mcp/mcp-tool-policy.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
-import * as os from 'node:os';
 
 const logger = createLogger('conditional-wakeup-manager');
 
@@ -188,9 +188,9 @@ export class ConditionalWakeupManager {
     // resolves Bash-permission-policy identity through a `UserRepository`
     // DB lookup: policy resolution and the spawn now both use the SAME
     // `requestUsername` the caller passes in (frozen at `createWakeup`
-    // time), with `os.userInfo().username` as the null-fallback --
-    // matching `resolveSpawnUsername`'s own fallback exactly -- instead of
-    // a fresh `session.createdBy` DB lookup. A DB lookup resolves the
+    // time), resolved to the effective spawn identity via
+    // `resolveEffectiveSpawnUsername` -- instead of a fresh
+    // `session.createdBy` DB lookup. A DB lookup resolves the
     // owning user's CURRENT OS username, which can legitimately differ
     // from the username the spawn actually used if that mapping changed
     // between wakeup creation and a later check -- letting the Bash
@@ -242,9 +242,10 @@ export class ConditionalWakeupManager {
    * divergence window: the two used to resolve independently, so a
    * change to the owning user's OS username between wakeup creation and a
    * later check could resolve the Bash-permission policy for one identity
-   * while actually spawning under another. `undefined`/`null` falls back
-   * to `os.userInfo().username` -- the server process's own username --
-   * matching `resolveSpawnUsername`'s own null-fallback exactly.
+   * while actually spawning under another. Resolved via
+   * `resolveEffectiveSpawnUsername`: elevating -> `requestUsername`;
+   * otherwise -> the server process's own OS user, the identity the
+   * command actually spawns as either way.
    */
   public async resolveCallerContext(
     sessionId: string,
@@ -285,7 +286,7 @@ export class ConditionalWakeupManager {
       bashRules = 'unresolved';
     } else {
       try {
-        const spawnUsername = requestUsername ?? os.userInfo().username;
+        const spawnUsername = resolveEffectiveSpawnUsername(requestUsername);
         const resolvedSandboxConfig = await this.resolveEmbeddedAgentSandboxConfigFn({
           username: spawnUsername,
           projectPath: session.locationPath,

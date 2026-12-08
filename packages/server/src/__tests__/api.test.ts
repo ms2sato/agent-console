@@ -11,6 +11,7 @@ import type {
   WorktreeDeletePayload,
 } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs, createMockGitRepoFiles } from './utils/mock-fs-helper.js';
+import * as osUserLookup from '../services/os-user-lookup.js';
 import { mockProcess, resetProcessMock } from './utils/mock-process-helper.js';
 import { createMockPtyFactory } from './utils/mock-pty.js';
 import { mockGit, GitError } from './utils/mock-git-helper.js';
@@ -1781,6 +1782,28 @@ describe('API Routes Integration', () => {
     });
 
     describe('DELETE /api/repositories/:id/worktrees/*', () => {
+      // Issue #2356: `hookCallerContextFromOriginSession` (used by the
+      // cleanup hook's caller-command-execution context) resolves the Bash
+      // permission / sandbox policy via `resolveEmbeddedAgentSandboxConfig`,
+      // which ALWAYS resolves `username`'s home directory via the real
+      // `lookupOsUser` -- unconditionally, not just on the elevated branch
+      // (see that function's own doc comment). This file's `SingleUserMode`
+      // fixture uses the literal `'testuser'`, which is not a real OS
+      // account, so the real lookup would reject every cleanup-command test
+      // below with an "unresolved" Bash policy. Stub it to resolve
+      // successfully, matching the fixture's synthetic identity.
+      let lookupOsUserSpy: ReturnType<typeof spyOn>;
+
+      beforeEach(() => {
+        lookupOsUserSpy = spyOn(osUserLookup, 'lookupOsUser').mockImplementation(
+          async () => ({ uid: 0, homeDir: '/home/testuser' }),
+        );
+      });
+
+      afterEach(() => {
+        lookupOsUserSpy.mockRestore();
+      });
+
       // DELIBERATELY ORDER-DEPENDENT PAIR (bun runs a file's tests in order):
       // the first test strands a path in the deletion guard exactly as an
       // aborted request would; the second proves the afterEach reset cleared

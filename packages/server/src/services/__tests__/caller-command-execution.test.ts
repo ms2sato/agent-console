@@ -1,10 +1,10 @@
 import { describe, it, expect, spyOn, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
 import {
   spawnCallerCommand,
   runCallerHookCommand,
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
   assertBashPermissionAllowed,
   resolveAsrtWrapMaterials,
@@ -23,6 +23,7 @@ import { GitError } from '../../lib/git.js';
 import { serverConfig, resolveAsrtCliPath } from '../../lib/server-config.js';
 import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from '../embedded-agent-sandbox-runtime.js';
 import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
+import * as osUserLookup from '../os-user-lookup.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
@@ -661,6 +662,46 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     },
   );
 
+  it(
+    'writeSandboxConfigFile throws (e.g. a disk write failure, CodeRabbit MINOR follow-up to ' +
+      'Issue #2356) -> rejects with the fixed-message SandboxPreparationError, never a raw ' +
+      'Error, and never calls spawnAsUserImpl',
+    async () => {
+      const spawnCalls: SpawnAsUserOpts[] = [];
+      const spawnAsUserImpl = (opts: SpawnAsUserOpts) => {
+        spawnCalls.push(opts);
+        throw new Error('spawnAsUserImpl must not be called when writeSandboxConfigFile throws');
+      };
+      const writeSandboxConfigFileThatThrows = (): Promise<string> => {
+        throw new Error('simulated disk write failure, SECRET_MARKER_1234');
+      };
+      const context: CallerCommandContext = {
+        ...TEST_CONTEXT,
+        sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+      };
+      const deps: SpawnCallerCommandDeps = {
+        writeSandboxConfigFileImpl: writeSandboxConfigFileThatThrows,
+        gitImpl: plainCloneGitImpl('/some/worktree'),
+      };
+
+      let caught: unknown;
+      try {
+        await spawnCallerCommand(
+          { username: null, command: 'echo hi', cwd: '/some/worktree' },
+          context,
+          spawnAsUserImpl,
+          deps,
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(SandboxPreparationError);
+      expect((caught as Error).message).not.toContain('SECRET_MARKER_1234');
+      expect(spawnCalls).toHaveLength(0);
+    },
+  );
+
   it('spawnAsUserImpl throws after the config file is already written -> deletes the file before rethrowing (Issue #2353 CodeRabbit review)', async () => {
     const spawnAsUserImpl = (): SpawnAsUserResult => {
       throw new Error('spawnAsUserImpl boom');
@@ -1198,29 +1239,117 @@ describe('spawnCallerCommand (Issue #2333)', () => {
   });
 });
 
-describe('unattributedHookCallerContext / hookCallerContextFromOriginSession (Issue #2333)', () => {
-  it('unattributedHookCallerContext is the conservative placeholder', () => {
-    expect(unattributedHookCallerContext()).toEqual({
-      callerKind: 'terminal-agent',
-      originSessionId: null,
-      isDesignatedOrchestrator: false,
-      sandboxConfig: null,
-      bashRules: null,
+describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+  const WORKTREE_PATH = '/test/hook-worktree-path';
+
+  beforeEach(() => {
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  it('carries the known origin session id, and the conservative callerKind/isDesignatedOrchestrator placeholders', async () => {
+    const context = await hookCallerContextFromOriginSession('parent-session-1', undefined, WORKTREE_PATH);
+    expect(context.callerKind).toBe('terminal-agent');
+    expect(context.originSessionId).toBe('parent-session-1');
+    expect(context.isDesignatedOrchestrator).toBe(false);
+  });
+
+  it('originSessionId: null resolves sandboxConfig/bashRules identically to a known origin session (attribution does not change the resolution)', async () => {
+    const withSession = await hookCallerContextFromOriginSession('parent-session-1', undefined, WORKTREE_PATH);
+    const withoutSession = await hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH);
+
+    expect(withSession.sandboxConfig).toEqual(withoutSession.sandboxConfig);
+    expect(withSession.bashRules).toEqual(withoutSession.bashRules);
+  });
+
+  it('absent settings everywhere -> resolves successfully to empty bashRules (positive control, not unresolved)', async () => {
+    const context = await hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH);
+    expect(context.sandboxConfig).toEqual({
+      status: 'resolved',
+      config: {
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      },
+    });
+    expect(context.bashRules).toEqual({ deny: [], allow: [], ask: [] });
+  });
+
+  it('a deny rule in the worktree settings.json resolves into bashRules.deny', async () => {
+    setupMemfs({
+      [`${CONFIG_DIR_ROOT}/.keep`]: '',
+      [`${WORKTREE_PATH}/.claude/settings.json`]: JSON.stringify({
+        permissions: { deny: ['Bash(rm -rf /tmp/x)'] },
+      }),
+    });
+
+    const context = await hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH);
+
+    expect(context.bashRules).toEqual({ deny: ['rm -rf /tmp/x'], ask: [], allow: [] });
+    expect(context.sandboxConfig).toEqual({
+      status: 'resolved',
+      config: expect.objectContaining({ bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] } }),
     });
   });
 
-  it('hookCallerContextFromOriginSession(null) falls back to the unattributed placeholder', () => {
-    expect(hookCallerContextFromOriginSession(null)).toEqual(unattributedHookCallerContext());
+  // A directory (not a file) at the managed-settings path makes the
+  // underlying read throw EISDIR -- NOT ENOENT -- so
+  // `resolveEmbeddedAgentSandboxConfig` genuinely rejects, independent of
+  // elevation (this is the non-elevated branch's own throw shape; see
+  // `embedded-agent-sandbox-config.test.ts`'s identical EISDIR case).
+  it('a resolver failure resolves sandboxConfig to {status: "unresolved"} and bashRules to "unresolved"', async () => {
+    setupMemfs({
+      [`${CONFIG_DIR_ROOT}/.keep`]: '',
+      '/etc/claude-code/managed-settings.json': null,
+    });
+
+    const context = await hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH);
+
+    expect(context.bashRules).toBe('unresolved');
+    expect(context.sandboxConfig).toEqual({
+      status: 'unresolved',
+      reason: expect.any(String),
+    });
   });
 
-  it('hookCallerContextFromOriginSession(id) carries the known origin session id', () => {
-    expect(hookCallerContextFromOriginSession('parent-session-1')).toEqual({
-      callerKind: 'terminal-agent',
-      originSessionId: 'parent-session-1',
-      isDesignatedOrchestrator: false,
-      sandboxConfig: null,
-      bashRules: null,
+  describe('identity: effective spawn username, not requestUsername unconditionally (CodeRabbit MAJOR, Issue #2356 follow-up)', () => {
+    let originalAuthMode: string | undefined;
+
+    beforeEach(() => {
+      originalAuthMode = process.env.AUTH_MODE;
+      delete process.env.AUTH_MODE;
     });
+
+    afterEach(() => {
+      if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+      else process.env.AUTH_MODE = originalAuthMode;
+    });
+
+    it(
+      'single-user mode, requestUsername set to a non-server user -> settings resolve for the ' +
+        "SERVER user's OS account, never for requestUsername (the fix: requestUsername is only " +
+        'used when shouldElevateForUser(requestUsername) is true, which it never is outside ' +
+        'multi-user mode)',
+      async () => {
+        const lookupCalls: string[] = [];
+        const spy = spyOn(osUserLookup, 'lookupOsUser').mockImplementation(async (username: string) => {
+          lookupCalls.push(username);
+          return { uid: 999, homeDir: `/home/${username}` };
+        });
+        try {
+          const serverUsername = userInfo().username;
+          await hookCallerContextFromOriginSession(null, 'some-nonexistent-other-user', WORKTREE_PATH);
+          expect(lookupCalls).toEqual([serverUsername]);
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
   });
 });
 
@@ -1352,6 +1481,202 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       } finally {
         restoreBunSpawn();
       }
+    });
+
+    // Issue #2356: `runCallerHookCommand` now runs the SAME Bash permission
+    // gate `spawnCallerCommand` already had (Issue #2348), via
+    // `assertBashPermissionAllowed(substitutedCommand, context)`.
+    describe('Bash permission gate (Issue #2356)', () => {
+      it('bashRules: null -> passes through unchanged (no new refusal introduced)', async () => {
+        mockSpawn('hi\n');
+        try {
+          const result = await runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/test/worktree',
+            env: HOOK_ENV,
+            context: TEST_CONTEXT, // bashRules: null
+          });
+          expect(result).toEqual({ success: true, output: 'hi\n' });
+          expect(spawnCalls).toHaveLength(1);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it("bashRules: 'unresolved' -> {success:false, error}, spawn never invoked", async () => {
+        mockSpawn('hi\n');
+        try {
+          const context: CallerCommandContext = { ...TEST_CONTEXT, bashRules: 'unresolved' };
+          const result = await runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/test/worktree',
+            env: HOOK_ENV,
+            context,
+          });
+          expect(result.success).toBe(false);
+          expect(spawnCalls).toHaveLength(0);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it('bashRules: a deny match -> {success:false, error}, spawn never invoked', async () => {
+        mockSpawn('hi\n');
+        try {
+          const context: CallerCommandContext = {
+            ...TEST_CONTEXT,
+            bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] },
+          };
+          const result = await runCallerHookCommand({
+            command: 'rm -rf /tmp/x',
+            worktreePath: '/test/worktree',
+            env: HOOK_ENV,
+            context,
+          });
+          expect(result.success).toBe(false);
+          expect(result.error).toContain("Blocked by this agent's Bash permission rule");
+          expect(spawnCalls).toHaveLength(0);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it('bashRules: an ask match blocks identically to a deny match', async () => {
+        mockSpawn('hi\n');
+        try {
+          const context: CallerCommandContext = {
+            ...TEST_CONTEXT,
+            bashRules: { deny: [], ask: ['rm -rf /tmp/x'], allow: [] },
+          };
+          const result = await runCallerHookCommand({
+            command: 'rm -rf /tmp/x',
+            worktreePath: '/test/worktree',
+            env: HOOK_ENV,
+            context,
+          });
+          expect(result.success).toBe(false);
+          expect(spawnCalls).toHaveLength(0);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it('bashRules: a non-matching rule does not block the command', async () => {
+        mockSpawn('hi\n');
+        try {
+          const context: CallerCommandContext = {
+            ...TEST_CONTEXT,
+            bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] },
+          };
+          const result = await runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/test/worktree',
+            env: HOOK_ENV,
+            context,
+          });
+          expect(result).toEqual({ success: true, output: 'hi\n' });
+          expect(spawnCalls).toHaveLength(1);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+    });
+
+    // Issue #2356: the ASRT sandbox wrap `spawnCallerCommand` already had
+    // (Issue #2353) now also applies to the non-elevated branch of
+    // `runCallerHookCommand`, via the shared, extracted
+    // `prepareAsrtWrappedCommand` helper.
+    describe('ASRT sandbox wrap (Issue #2356)', () => {
+      const CONFIG_DIR_ROOT = getConfigDir();
+
+      beforeEach(() => {
+        setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+      });
+
+      afterEach(() => {
+        cleanupMemfs();
+      });
+
+      it('sandboxConfig resolved + enabled:true -> the spawned command is the wrapped --settings invocation, and the config file is deleted after the run', async () => {
+        mockSpawn('ok\n');
+        const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+        const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
+        try {
+          const result = await runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/some/worktree',
+            env: HOOK_ENV,
+            context,
+            deps: { gitImpl: plainCloneGitImpl('/some/worktree') },
+          });
+
+          expect(result).toEqual({ success: true, output: 'ok\n' });
+          expect(spawnCalls).toHaveLength(1);
+          const spawnedCommand = spawnCalls[0]!.args[2]!;
+          expect(spawnedCommand).toContain('--settings');
+          expect(spawnedCommand).toContain(" -c 'echo hi'");
+          const match = /--settings '([^']*)'/.exec(spawnedCommand);
+          expect(match).not.toBeNull();
+          const configFilePath = match![1]!;
+          expect(fs.existsSync(configFilePath)).toBe(false);
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it('sandboxConfig disabled -> the spawned command is the substituted command, unchanged', async () => {
+        mockSpawn('ok\n');
+        const sandboxConfig = resolvedSandboxConfig({ enabled: false });
+        const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
+        try {
+          await runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/some/worktree',
+            env: HOOK_ENV,
+            context,
+            deps: { gitImpl: plainCloneGitImpl('/some/worktree') },
+          });
+
+          expect(spawnCalls[0]!.args[2]).toBe('echo hi');
+        } finally {
+          restoreBunSpawn();
+        }
+      });
+
+      it(
+        'an injected resolution dep throws -> {success:false, error} with the fixed-message ' +
+          'SandboxPreparationError text, and spawn is never invoked',
+        async () => {
+          mockSpawn('ok\n');
+          const rawFailureText = 'simulated bundled-production failure, SECRET_MARKER_5678';
+          const resolveAsrtCliPathThatThrows = () => {
+            throw new Error(rawFailureText);
+          };
+          const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+          const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
+          try {
+            const result = await runCallerHookCommand({
+              command: 'echo hi',
+              worktreePath: '/some/worktree',
+              env: HOOK_ENV,
+              context,
+              deps: {
+                gitImpl: plainCloneGitImpl('/some/worktree'),
+                resolveAsrtCliPathImpl: resolveAsrtCliPathThatThrows,
+              },
+            });
+
+            expect(result.success).toBe(false);
+            expect(result.error).toBe(
+              "This agent's OS-level sandbox could not be prepared; refusing to run this command.",
+            );
+            expect(result.error).not.toContain('SECRET_MARKER_5678');
+            expect(spawnCalls).toHaveLength(0);
+          } finally {
+            restoreBunSpawn();
+          }
+        },
+      );
     });
   });
 
@@ -1581,6 +1906,86 @@ describe('runCallerHookCommand (Issue #2333)', () => {
       expect(opts.command).toBe(command);
       expect(opts.stdin).toBeUndefined();
     });
+
+    // Issue #2356: the Bash permission gate and the ASRT sandbox wrap both
+    // apply identically to the elevated branch, BEFORE `runAsUserImpl` is
+    // ever invoked.
+    it("bashRules: 'unresolved' -> refused before runAsUserImpl is invoked", async () => {
+      const calls: RunAsUserOpts[] = [];
+      const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
+        calls.push(opts);
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+      const context: CallerCommandContext = { ...TEST_CONTEXT, bashRules: 'unresolved' };
+
+      const result = await withMultiUser(() =>
+        runCallerHookCommand({
+          command: 'echo hi',
+          worktreePath: '/test/worktree',
+          env: HOOK_ENV,
+          requestUsername: 'alice-multiuser-test',
+          context,
+          runAsUserImpl,
+        }),
+      );
+
+      expect(result.success).toBe(false);
+      expect(calls).toHaveLength(0);
+    });
+
+    describe('ASRT sandbox wrap (Issue #2356)', () => {
+      const CONFIG_DIR_ROOT = getConfigDir();
+
+      beforeEach(() => {
+        // Under AUTH_MODE=multi-user, getConfigDir() reads process.env.AUTH_MODE
+        // dynamically and resolves to `/var/lib/agent-console` instead of
+        // CONFIG_DIR_ROOT (computed once above under the non-multi-user
+        // default) -- seed both so writeSandboxConfigFile's trusted-dir check
+        // finds a real root either way, matching the sibling
+        // "ASRT Overlay 3 home-directory resolution" describe's pattern.
+        setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '', '/var/lib/agent-console/.keep': '' });
+      });
+
+      afterEach(() => {
+        cleanupMemfs();
+      });
+
+      it('sandboxConfig resolved + enabled:true -> runAsUser receives the wrapped --settings command, and the config file is deleted after the run', async () => {
+        const calls: RunAsUserOpts[] = [];
+        const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
+          calls.push(opts);
+          return { stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        };
+        const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+        const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
+        const lookupOsUserImpl = async (username: string): Promise<OsUserInfo | null> => {
+          expect(username).toBe('alice-multiuser-test');
+          return { uid: 4242, homeDir: '/home/alice-multiuser-test' };
+        };
+
+        const result = await withMultiUser(() =>
+          runCallerHookCommand({
+            command: 'echo hi',
+            worktreePath: '/some/worktree',
+            env: HOOK_ENV,
+            requestUsername: 'alice-multiuser-test',
+            context,
+            runAsUserImpl,
+            deps: { gitImpl: plainCloneGitImpl('/some/worktree'), lookupOsUserImpl },
+          }),
+        );
+
+        expect(result).toEqual({ success: true, output: 'ok' });
+        expect(calls).toHaveLength(1);
+        const wrappedCommand = calls[0]!.command;
+        expect(wrappedCommand).toContain('--settings');
+        expect(wrappedCommand).toContain("'echo hi'");
+        const match = /--settings '([^']*)'/.exec(wrappedCommand);
+        expect(match).not.toBeNull();
+        const configFilePath = match![1]!;
+        expect(fs.existsSync(configFilePath)).toBe(false);
+      });
+    });
   });
 
   // A5: omitting `context` on either gateway function is a TypeScript
@@ -1591,4 +1996,102 @@ describe('runCallerHookCommand (Issue #2333)', () => {
   // `bun run typecheck` fails with "Property 'context' is missing", then
   // restoring -- not left in this diff. See the PR body's A6 mutation M2
   // for the measured confirmation.
+});
+
+// Issue #2356, mandatory Step 3: the ASRT sandbox wrap now sits BETWEEN
+// `runCallerHookCommand`'s timeout/process-tree-kill mechanism and the
+// hook's actual command. This describe proves, against a REAL OS process
+// tree (no mocked `Bun.spawn`, no mocked descendant-pid walk), that a
+// timeout still reaches the wrapped command's grandchild -- a fake,
+// `srt`-CLI-shaped script stands in for the real `@anthropic-ai/
+// sandbox-runtime` binary (consistent with every other ASRT test in this
+// file: none of them exercise the real `srt` binary either), but the
+// REAL non-elevated `Bun.spawn` branch and the REAL `terminateHookProcessTree`
+// / `listDescendantPids` / `signalPids` chain run unmodified.
+describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchild through a REAL process tree (Issue #2356 Step 3)', () => {
+  const CONFIG_DIR_ROOT = getConfigDir();
+  const HOOK_ENV = { WORKTREE_NUM: '1', BRANCH: 'main', REPO: 'r', WORKTREE_PATH: '/some/worktree' };
+
+  beforeEach(() => {
+    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  it(
+    'a timeout SIGTERM/SIGKILLs the fake CLI AND the shell AND the sleep it backgrounds -- the marker file ' +
+      'the sleep would touch is never created',
+    async () => {
+      // A real, throwaway directory on REAL disk (Bun.write always hits
+      // real disk regardless of the memfs mock installed above -- see
+      // `.claude/rules/testing.md`'s static-import-order note and
+      // `mock-fs-helper.ts`'s own header: `Bun.write`/`Bun.file`/`Bun.spawn`
+      // bypass the `fs`/`fs/promises` mock entirely).
+      const scratchDir = join(tmpdir(), `agent-console-hook-kill-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      const fakeCliPath = join(scratchDir, 'fake-srt-cli.js');
+      const markerPath = join(scratchDir, 'marker');
+
+      // Fake `srt`-shaped CLI: parses `-c <command>`, spawns it as a real
+      // child via a real `sh -c`, and exits with that child's exit code.
+      // This is the exact shape the gateway's own wrapped command invokes
+      // (`exec <bun> <cliPath> --settings <configPath> -c <command>`).
+      await Bun.write(
+        fakeCliPath,
+        [
+          '#!/usr/bin/env bun',
+          'const args = process.argv.slice(2);',
+          "const cIdx = args.indexOf('-c');",
+          'const command = args[cIdx + 1];',
+          "const proc = Bun.spawn(['sh', '-c', command], { stdio: ['inherit', 'inherit', 'inherit'] });",
+          'process.exit(await proc.exited);',
+          '',
+        ].join('\n'),
+      );
+
+      const sandboxConfig = resolvedSandboxConfig({ enabled: true });
+      const context: CallerCommandContext = { ...TEST_CONTEXT, sandboxConfig, bashRules: null };
+
+      // `sleep 5` is deliberately LONGER than the post-call wait window
+      // below (HOOK_KILL_GRACE_MS + margin = ~3s), so an UNKILLED sleep
+      // would still be absent from the marker check too -- that would make
+      // the assertion pass vacuously regardless of whether the kill
+      // mechanism works. The real discriminator is the SECOND wait below,
+      // which is deliberately LONGER than `sleep 5`'s own duration: an
+      // unkilled sleep completes and touches the marker well within it,
+      // while a genuinely killed one never does. (Measured: an earlier
+      // revision of this test used `sleep 10` with only a ~3s total wait
+      // and passed identically whether or not the kill call ran --
+      // confirmed by temporarily disabling `terminateHookProcessTree`'s
+      // call site in production code. This revision's wait windows were
+      // re-measured against that same disabled-kill mutation below.)
+      const result = await runCallerHookCommand({
+        command: `sleep 5 && touch ${markerPath}`,
+        worktreePath: scratchDir,
+        env: HOOK_ENV,
+        context,
+        timeoutMs: 200,
+        deps: {
+          gitImpl: plainCloneGitImpl(scratchDir),
+          resolveAsrtCliPathImpl: () => ({ path: fakeCliPath, source: 'package' as const }),
+        },
+      });
+
+      // (a) timeout result shape.
+      expect(result).toEqual({ success: false, error: 'Command timed out after 200 ms' });
+
+      // (b) wait past HOOK_KILL_GRACE_MS (2000ms, the SIGKILL escalation
+      // delay) plus margin -- and past `sleep 5`'s own full duration, so an
+      // UNKILLED sleep would have completed and touched the marker by now
+      // -- then confirm the real `sleep`'s `touch` never ran. This is
+      // proof the real process tree was killed down to the grandchild, not
+      // just the immediate `sh -c <wrapped command>` child (which, because
+      // the wrap invokes it via `exec`, IS the fake CLI process itself; the
+      // sleep is that process's own child).
+      await new Promise((resolve) => setTimeout(resolve, 7_000));
+      expect(await Bun.file(markerPath).exists()).toBe(false);
+    },
+    15_000,
+  );
 });

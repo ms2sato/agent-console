@@ -2636,8 +2636,12 @@ export class SessionManager {
         // No persisted origin-session tracking for update_repository's hook
         // fields yet (pending Architect ruling) -- the pause /
         // resume caller session id is known at CALL time, though, so it is
-        // threaded through as provenance; logged only.
-        hookCallerContextFromOriginSession(callerSessionId ?? null),
+        // threaded through as provenance. `username` is the SAME run-time
+        // identity the hook spawns as (already resolved via
+        // `resolveSpawnUsername` upstream, never null) -- it is deliberately
+        // NOT re-read from `session.createdBy` here, so the hook-execution
+        // identity and the settings-resolution identity never diverge.
+        await hookCallerContextFromOriginSession(callerSessionId ?? null, username, session.locationPath),
         username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );

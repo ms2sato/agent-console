@@ -1,12 +1,20 @@
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+// Must be imported before any other import whose graph reaches
+// `node:fs`/`node:fs/promises` -- `.claude/rules/testing.md`'s
+// static-import-order note. Added for Issue #2356:
+// `hookCallerContextFromOriginSession` now calls
+// `resolveEmbeddedAgentSandboxConfig`, which reads real settings files;
+// memfs isolation keeps the cleanup-hook tests independent of the host's
+// own `~/.claude` / `/etc/claude-code` state.
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import type { HookCommandResult, Worktree, Session } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 import {
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
   type CallerCommandContext,
 } from '../caller-command-execution.js';
 
@@ -141,6 +149,11 @@ const DEFAULT_WORKTREE_SESSION = buildWorktreeSession({
 
 describe('deleteWorktree', () => {
   beforeEach(() => {
+    // Issue #2356: `hookCallerContextFromOriginSession` resolves a real
+    // settings.json hierarchy via `resolveEmbeddedAgentSandboxConfig`.
+    // memfs isolation keeps that resolution independent of the host's own
+    // `~/.claude` / `/etc/claude-code` state.
+    setupMemfs();
     _getDeletionsInProgress().clear();
 
     mockListWorktrees.mockReset();
@@ -167,6 +180,10 @@ describe('deleteWorktree', () => {
         pathStatus: 'ok',
       }),
     );
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
   });
 
   // --- Repository lookup ---
@@ -1059,7 +1076,7 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, 'alice', WORKTREE_PATH),
         'alice',
       );
     });
@@ -1095,12 +1112,12 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        hookCallerContextFromOriginSession('some-caller-session'),
+        await hookCallerContextFromOriginSession('some-caller-session', null, WORKTREE_PATH),
         null,
       );
     });
 
-    it('falls back to the unattributed context when callerSessionId is omitted (REST delete / async job)', async () => {
+    it('falls back to the no-origin-session context when callerSessionId is omitted (REST delete / async job)', async () => {
       const deps = createMockDeps({
         sessions: [DEFAULT_WORKTREE_SESSION],
         repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
@@ -1121,9 +1138,49 @@ describe('deleteWorktree', () => {
         'echo cleanup',
         WORKTREE_PATH,
         { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, null, WORKTREE_PATH),
         null,
       );
+    });
+
+    // Issue #2356: a deny rule resolved from the cleanup hook's worktree
+    // settings.json surfaces a refusal through the hook result, without
+    // blocking the surrounding delete. The real gate lives inside
+    // `runCallerHookCommand` (exercised directly in
+    // `caller-command-execution.test.ts`); this test proves (a) the
+    // resolved context genuinely carries the deny rule for a cleanup hook,
+    // and (b) a hook refusal never fails the surrounding delete.
+    it('a deny rule resolved for the cleanup hook surfaces a refusal without blocking the delete', async () => {
+      setupMemfs({
+        [`${WORKTREE_PATH}/.claude/settings.json`]: JSON.stringify({
+          permissions: { deny: ['Bash(echo cleanup)'] },
+        }),
+      });
+      mockExecuteHookCommand.mockImplementation(async (_cmd, _cwd, _vars, context) => {
+        try {
+          assertBashPermissionAllowed('echo cleanup', context);
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        return { success: true, output: 'ok' };
+      });
+      const deps = createMockDeps({
+        sessions: [DEFAULT_WORKTREE_SESSION],
+        repo: { name: 'my-repo', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+      });
+
+      const result = await deleteWorktree(
+        { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
+        deps,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.cleanupCommandResult).toEqual({
+        success: false,
+        error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+      });
+      const calledContext = mockExecuteHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: ['echo cleanup'], ask: [], allow: [] });
     });
   });
 

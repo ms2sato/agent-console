@@ -238,9 +238,11 @@ export async function createWorktreeWithSession(
           repo: resolveRepoTemplateName(repoPath),
         },
         // The parent/originating session, when one exists (delegate_to_worktree's
-        // MCP caller); REST-triggered creation has no parent session, which
-        // resolves to the unattributed placeholder.
-        hookCallerContextFromOriginSession(context?.parentSessionId ?? null),
+        // MCP caller); REST-triggered creation has no parent session.
+        // `requestUsername` + `createdWorktreePath` resolve sandbox/Bash-
+        // permission policy for the hook regardless of whether a parent
+        // session exists.
+        await hookCallerContextFromOriginSession(context?.parentSessionId ?? null, requestUsername, createdWorktreePath),
         requestUsername,
       );
     }

@@ -1,12 +1,13 @@
 /**
  * Single gateway through which every caller-supplied-command-to-shell
- * execution site in the server routes. `spawnCallerCommand` now ACTS on
- * `context.sandboxConfig`: when it is `{status: 'resolved', config:
- * {enabled: true, ...}}`, the command is wrapped to run inside its own
- * per-command ASRT (`@anthropic-ai/sandbox-runtime`) `srt` CLI process, per
- * `docs/design/embedded-agent-os-sandbox.md`. `runCallerHookCommand` is
- * untouched -- its `context.sandboxConfig` is always `null` today
- * (hook-command sandboxing is tracked separately).
+ * execution site in the server routes. Both `spawnCallerCommand` and
+ * `runCallerHookCommand` ACT on `context.sandboxConfig`: when it is
+ * `{status: 'resolved', config: {enabled: true, ...}}`, the command is
+ * wrapped to run inside its own per-command ASRT
+ * (`@anthropic-ai/sandbox-runtime`) `srt` CLI process, per
+ * `docs/design/embedded-agent-os-sandbox.md`. Both also run
+ * `assertBashPermissionAllowed` against `context.bashRules` before
+ * spawning anything.
  *
  * Two gateway shapes, not one, because the underlying primitives genuinely
  * differ:
@@ -29,6 +30,7 @@
  * is NOT replicated by `runAsUser`'s own non-elevated branch, so collapsing
  * the two branches would leak server env vars into hook commands.
  */
+import * as os from 'node:os';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
@@ -50,6 +52,7 @@ import { git, GitError } from '../lib/git.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
 import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from './embedded-agent-sandbox-runtime.js';
+import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
 import {
   runAsUser,
   spawnAsUser,
@@ -86,23 +89,24 @@ export interface CallerCommandContext {
   isDesignatedOrchestrator: boolean;
   /**
    * Resolved once at worker activation, cached on the worker's runtime
-   * state. `null` for every hook-command call site
-   * (`setupCommand`/`cleanupCommand`/`pauseCommand`/`resumeCommand`) and
-   * for any call with no live embedded worker in its call stack --
-   * hook-command sandboxing stays deferred to a later change, unchanged by
-   * this one. Not yet acted on anywhere (a later change acts on it; see
-   * `docs/design/asrt-task0-probe-findings.md`).
+   * state, for `run_process` / `create_conditional_wakeup` callers. For a
+   * hook-command call site (`setupCommand`/`cleanupCommand`/
+   * `pauseCommand`/`resumeCommand`), resolved fresh per call by
+   * `hookCallerContextFromOriginSession` from the run-time
+   * `requestUsername` + worktree path -- never cached,
+   * since hook calls have no activation lifecycle to cache against.
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
   /**
    * Resolved per-call (terminal-agent / embedded-agent caller, see Layer 2
    * PR B2's `run_process` handler and `ConditionalWakeupManager`'s own
-   * `resolveCallerContext`) from the SAME settings.json
-   * hierarchy #2347 reads. `null` for every hook-command call site
-   * (deferred to a later change, unchanged by this PR). When non-null and
-   * not `'unresolved'`, `spawnCallerCommand` runs `checkBashPermission`
-   * before spawning. Best-effort string guard, NOT a security boundary --
-   * see `@agent-console/shared`'s `bash-permission-matcher.ts` header.
+   * `resolveCallerContext`; hook-command call sites via
+   * `hookCallerContextFromOriginSession`) from the SAME
+   * settings.json hierarchy #2347 reads. When non-null and not
+   * `'unresolved'`, `spawnCallerCommand` / `runCallerHookCommand` run
+   * `checkBashPermission` before spawning. Best-effort string guard, NOT a
+   * security boundary -- see `@agent-console/shared`'s
+   * `bash-permission-matcher.ts` header.
    *
    * `'unresolved'` means the resolver that would have
    * produced the rules object genuinely failed (an unreadable settings
@@ -158,18 +162,20 @@ export class BashPolicyUnresolvedError extends Error {
 }
 
 /**
- * Thrown by {@link resolveAsrtWrapMaterials} (and so by `spawnCallerCommand`,
- * whenever it reaches the ASRT-wrap branch) when any of the preparation
- * steps the wrap needs BEFORE a spawn can happen -- Overlay 3's home-
- * directory resolution, Overlay 2's git-directory resolution, or
- * `resolveAsrtCliPathImpl()` (which can throw outright, e.g. `ASRT_CLI_PATH`
- * absent in a bundled production deploy; see `resolveAsrtCliPath`'s own doc
- * comment in `lib/server-config.ts`) -- throws. The message names only the
- * reason CATEGORY -- never the raw preparation-step failure (a resolver
- * error, a git failure, a missing-package resolution error) -- so it is
- * safe to return verbatim as a tool result or a notification, same
- * discipline as {@link BashPolicyUnresolvedError}. The raw underlying error
- * is logged server-side only, at the throw site.
+ * Thrown by {@link resolveAsrtWrapMaterials} and by {@link
+ * prepareAsrtWrappedCommand} (and so by `spawnCallerCommand` /
+ * `runCallerHookCommand`, whenever either reaches the ASRT-wrap branch)
+ * when any of the preparation steps the wrap needs BEFORE a spawn can
+ * happen -- Overlay 3's home-directory resolution, Overlay 2's git-directory
+ * resolution, `resolveAsrtCliPathImpl()` (which can throw outright, e.g.
+ * `ASRT_CLI_PATH` absent in a bundled production deploy; see
+ * `resolveAsrtCliPath`'s own doc comment in `lib/server-config.ts`), or the
+ * per-command config-file write itself -- throws. The message names only
+ * the reason CATEGORY -- never the raw preparation-step failure (a resolver
+ * error, a git failure, a missing-package resolution error, a disk write
+ * failure) -- so it is safe to return verbatim as a tool result or a
+ * notification, same discipline as {@link BashPolicyUnresolvedError}. The
+ * raw underlying error is logged server-side only, at the throw site.
  */
 export class SandboxPreparationError extends Error {
   constructor() {
@@ -204,45 +210,75 @@ export function assertBashPermissionAllowed(
 }
 
 /**
- * Placeholder context for a hook-command call site with no live caller in
- * its call stack (a REST-triggered worktree delete, the async
- * `WORKTREE_DELETE` job, or the startup auto-resume path, which also skips
- * the resume command entirely). `callerKind: 'terminal-agent'` is a
- * conservative placeholder (not a claim of fact) chosen only because it is
- * the least-privileged non-embedded kind; `isDesignatedOrchestrator: false`
- * is the fail-closed default. Neither is acted on anywhere yet (context is
- * logged only in this PR).
+ * Resolves the OS user the hook (or periodic recheck) ACTUALLY runs as,
+ * for keying settings.json resolution -- never `requestUsername`
+ * unconditionally, which would resolve settings for a user the command
+ * never spawns as whenever elevation does not engage (single-user mode,
+ * `requestUsername` absent, or `requestUsername` equal to the server's own
+ * user). Mirrors the exact elevation condition `runAsUser` itself uses
+ * (`shouldElevateForUser`): elevating -> `requestUsername` (the target
+ * user); not elevating -> the server process's own OS user, the identity
+ * the command actually spawns as either way.
+ *
+ * Exported because `ConditionalWakeupManager.resolveCallerContext`
+ * (`conditional-wakeup-manager.ts`) has the identical settings-resolution
+ * identity need and must not duplicate this expression.
  */
-export function unattributedHookCallerContext(): CallerCommandContext {
-  return {
-    callerKind: 'terminal-agent',
-    originSessionId: null,
-    isDesignatedOrchestrator: false,
-    sandboxConfig: null,
-    bashRules: null,
-  };
+export function resolveEffectiveSpawnUsername(requestUsername: string | null | undefined): string {
+  return shouldElevateForUser(requestUsername) ? requestUsername! : os.userInfo().username;
 }
 
 /**
- * Build a hook-caller context from a known origin session id, or fall back
- * to `unattributedHookCallerContext()` when there genuinely is none (no live
- * caller in the call stack -- e.g. a REST-triggered delete or the startup
- * auto-resume). `callerKind`/`isDesignatedOrchestrator` stay the same
- * conservative placeholder as the unattributed case even when
- * `originSessionId` is known -- this PR wires provenance, not full caller
- * identity resolution; a later follow-up tracks Layer 2's precise treatment of
- * the no-caller case.
+ * Build a hook-caller context for `update_repository`'s four hook fields
+ * (`setupCommand`/`cleanupCommand`/`pauseCommand`/`resumeCommand`). Resolves
+ * `sandboxConfig`/`bashRules` fresh, from the SAME settings.json hierarchy
+ * #2347 reads, keyed by the hook's own run-time identity
+ * (`requestUsername`) and the worktree path the hook runs in -- the same
+ * two inputs `run_process`'s terminal-agent branch and
+ * `ConditionalWakeupManager.resolveCallerContext` use.
+ *
+ * `originSessionId === null` (no live caller in the call stack -- a
+ * REST-triggered worktree delete, the async `WORKTREE_DELETE` job, or a
+ * REST-triggered worktree create without `parentSessionId`) goes through
+ * the IDENTICAL resolution: identity does not depend on whether an origin
+ * session exists, only on `requestUsername` + `worktreePath`, both of
+ * which are available at every call site regardless.
+ *
+ * `callerKind: 'terminal-agent'` and `isDesignatedOrchestrator: false`
+ * remain conservative placeholders (not a claim of fact) -- this function
+ * wires provenance and sandbox/Bash-permission resolution, not full caller
+ * identity resolution.
  */
-export function hookCallerContextFromOriginSession(
+export async function hookCallerContextFromOriginSession(
   originSessionId: CallerCommandOriginSessionId,
-): CallerCommandContext {
-  if (originSessionId === null) return unattributedHookCallerContext();
+  requestUsername: string | null | undefined,
+  worktreePath: string,
+): Promise<CallerCommandContext> {
+  let sandboxConfig: CallerCommandContext['sandboxConfig'];
+  let bashRules: CallerCommandContext['bashRules'];
+  try {
+    const config = await resolveEmbeddedAgentSandboxConfig({
+      username: resolveEffectiveSpawnUsername(requestUsername),
+      projectPath: worktreePath,
+    });
+    sandboxConfig = { status: 'resolved', config };
+    bashRules = config.bashRules;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    logger.warn(
+      { originSessionId, requestUsername, worktreePath, err: error },
+      'Failed to resolve Bash permission rules / sandbox policy for a hook command; refusing the call',
+    );
+    sandboxConfig = { status: 'unresolved', reason };
+    bashRules = 'unresolved';
+  }
+
   return {
     callerKind: 'terminal-agent',
     originSessionId,
     isDesignatedOrchestrator: false,
-    sandboxConfig: null,
-    bashRules: null,
+    sandboxConfig,
+    bashRules,
   };
 }
 
@@ -363,6 +399,8 @@ export interface SpawnCallerCommandDeps {
   lookupOsUserImpl?: LookupOsUserFn;
   /** DI seam for `git` (Overlay 2's git-common-dir/git-dir/show-toplevel resolution, {@link resolveSandboxGitDirs}). */
   gitImpl?: typeof git;
+  /** DI seam for `writeSandboxConfigFile` (the per-command ASRT config-file write inside {@link prepareAsrtWrappedCommand}). */
+  writeSandboxConfigFileImpl?: typeof writeSandboxConfigFile;
 }
 
 /**
@@ -399,9 +437,11 @@ export interface SpawnCallerCommandDeps {
  * category-only {@link SandboxPreparationError}: never the raw underlying
  * error, so it is safe to surface verbatim as a tool result or a
  * notification, the same discipline {@link BashPolicyUnresolvedError}
- * already follows. Nothing below this function's own `try` block (the
- * config-file write, the spawn itself) is included -- a failure there is
- * `spawnCallerCommand`'s own concern, unchanged by this extraction.
+ * already follows. The config-file write itself is NOT part of this
+ * function's own `try` block -- {@link prepareAsrtWrappedCommand} covers
+ * that step with its own equivalent conversion to {@link
+ * SandboxPreparationError} once this function returns. The spawn itself is
+ * unchanged by either -- that remains each caller's own concern.
  */
 export async function resolveAsrtWrapMaterials(
   opts: Pick<SpawnAsUserOpts, 'username' | 'cwd'>,
@@ -452,6 +492,58 @@ export async function resolveAsrtWrapMaterials(
 }
 
 /**
+ * Resolves the ASRT-wrap materials ({@link resolveAsrtWrapMaterials}) and,
+ * when non-null, writes the per-command config file and builds the wrapped
+ * command string -- the three steps shared by `spawnCallerCommand`'s and
+ * `runCallerHookCommand`'s own ASRT-wrap branches. Returns
+ * `null` under the exact same conditions {@link resolveAsrtWrapMaterials}
+ * does (`context.sandboxConfig` not `{status: 'resolved', config: {enabled:
+ * true, ...}}`) -- nothing is written and the caller's command is left
+ * unchanged.
+ *
+ * Both paths in the wrapped command are shell-escaped: `ASRT_CLI_PATH` is
+ * operator-supplied (trimmed, not otherwise validated), and an unescaped
+ * path containing a space or shell metacharacter would split the command or
+ * run extra shell text.
+ *
+ * Deleting the config file once the command has run is each caller's own
+ * concern (a deferred `.exited.finally()` for `spawnCallerCommand`'s
+ * long-lived subprocess handle; a `try`/`finally` around the run-to-
+ * completion call for `runCallerHookCommand`) -- this helper only ever
+ * creates the file, never deletes it.
+ *
+ * The config-file write (`deps.writeSandboxConfigFileImpl`) is wrapped in
+ * its own `try`/`catch` here, separate from {@link resolveAsrtWrapMaterials}'s,
+ * so a write failure (e.g. a disk error) converts to the same fixed-message
+ * {@link SandboxPreparationError} a resolution failure already does --
+ * rather than letting a plain `Error` escape. Both of this function's
+ * callers (`spawnCallerCommand`, `runCallerHookCommand`) rely on that single
+ * error type to decide how to report a preparation failure; without this,
+ * `runCallerHookCommand`'s explicit `SandboxPreparationError` catch next to
+ * its own call site would never see a write failure, and a plain `Error`
+ * would surface instead.
+ */
+async function prepareAsrtWrappedCommand(
+  opts: Pick<SpawnAsUserOpts, 'username' | 'cwd'> & { command: string },
+  context: Pick<CallerCommandContext, 'sandboxConfig'>,
+  deps: SpawnCallerCommandDeps = {},
+): Promise<{ wrappedCommand: string; configFilePath: string } | null> {
+  const materials = await resolveAsrtWrapMaterials(opts, context, deps);
+  if (!materials) return null;
+  const { asrtConfig, asrtBunPath, asrtCliPath } = materials;
+  const { writeSandboxConfigFileImpl = writeSandboxConfigFile } = deps;
+  let configFilePath: string;
+  try {
+    configFilePath = await writeSandboxConfigFileImpl(asrtConfig);
+  } catch (error) {
+    logger.warn({ err: error }, 'ASRT sandbox config-file write failed');
+    throw new SandboxPreparationError();
+  }
+  const wrappedCommand = `exec ${shellEscape(asrtBunPath)} ${shellEscape(asrtCliPath)} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
+  return { wrappedCommand, configFilePath };
+}
+
+/**
  * Gateway for the long-lived-subprocess shape (`run_process` /
  * `create_conditional_wakeup`'s periodic recheck). A pure pass-through to
  * `spawnAsUserImpl` for every caller with `context.bashRules === null`
@@ -497,15 +589,9 @@ export async function spawnCallerCommand(
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
   assertBashPermissionAllowed(opts.command, context);
 
-  const materials = await resolveAsrtWrapMaterials(opts, context, deps);
-  if (materials) {
-    const { asrtConfig, asrtBunPath, asrtCliPath } = materials;
-    const configFilePath = await writeSandboxConfigFile(asrtConfig);
-    // Both paths are shell-escaped: ASRT_CLI_PATH is operator-supplied
-    // (trimmed, not otherwise validated), and an unescaped path containing
-    // a space or shell metacharacter would split the command or run extra
-    // shell text.
-    const wrappedCommand = `exec ${shellEscape(asrtBunPath)} ${shellEscape(asrtCliPath)} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
+  const prepared = await prepareAsrtWrappedCommand(opts, context, deps);
+  if (prepared) {
+    const { wrappedCommand, configFilePath } = prepared;
     let result: SpawnAsUserResult;
     try {
       result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
@@ -596,17 +682,57 @@ export async function runCallerHookCommand(opts: {
   timeoutMs?: number;
   context: CallerCommandContext;
   runAsUserImpl?: typeof runAsUser;
+  /**
+   * DI seam for the ASRT-wrap preparation steps, mirroring
+   * `spawnCallerCommand`'s own `deps` parameter. Every field is
+   * independently optional; a test overrides only the seam it needs.
+   */
+  deps?: SpawnCallerCommandDeps;
 }): Promise<HookCommandResult> {
   const { command: substitutedCommand, worktreePath, env: hookEnv, requestUsername, timeoutMs, context } = opts;
+  const deps = opts.deps ?? {};
   const runAsUserImpl = opts.runAsUserImpl ?? runAsUser;
 
   logger.info({ ...context, command: substitutedCommand }, 'Executing caller-supplied command');
 
+  try {
+    assertBashPermissionAllowed(substitutedCommand, context);
+  } catch (error) {
+    if (error instanceof BashPermissionDeniedError || error instanceof BashPolicyUnresolvedError) {
+      return { success: false, error: error.message };
+    }
+    throw error;
+  }
+
+  let prepared: { wrappedCommand: string; configFilePath: string } | null;
+  try {
+    prepared = await prepareAsrtWrappedCommand(
+      { username: requestUsername, cwd: worktreePath, command: substitutedCommand },
+      context,
+      deps,
+    );
+  } catch (error) {
+    if (error instanceof SandboxPreparationError) {
+      return { success: false, error: error.message };
+    }
+    throw error;
+  }
+  const commandToRun = prepared ? prepared.wrappedCommand : substitutedCommand;
+
+  try {
+    return await runHookShape();
+  } finally {
+    if (prepared) {
+      await deleteSandboxConfigFileSafely(prepared.configFilePath);
+    }
+  }
+
+  async function runHookShape(): Promise<HookCommandResult> {
   if (shouldElevateForUser(requestUsername)) {
     try {
       const elevated = runAsUserImpl({
         username: requestUsername!,
-        command: substitutedCommand,
+        command: commandToRun,
         cwd: worktreePath,
         env: hookEnv,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -711,7 +837,7 @@ export async function runCallerHookCommand(opts: {
 
   try {
     // Execute command using Bun.spawn with shell
-    const proc = Bun.spawn(['sh', '-c', substitutedCommand], {
+    const proc = Bun.spawn(['sh', '-c', commandToRun], {
       cwd: worktreePath,
       stdout: 'pipe',
       stderr: 'pipe',
@@ -783,5 +909,6 @@ export async function runCallerHookCommand(opts: {
       success: false,
       error: errorMessage,
     };
+  }
   }
 }

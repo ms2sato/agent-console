@@ -35,8 +35,9 @@ import { isInternalPtyWorker } from '../worker-types.js';
 import { EmbeddedMessageDeliveryError } from '../embedded-agent-worker-service.js';
 import { composeEmbeddedAgentDeliveryText } from '../session-manager.js';
 import {
-  unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
+  type CallerCommandContext,
 } from '../caller-command-execution.js';
 import { buildPtyNotificationText, type PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { McpServerPermissionRow } from '../../repositories/mcp-server-permission-repository.js';
@@ -7410,7 +7411,7 @@ describe('SessionManager', () => {
         'docker compose stop',
         '/test/path',
         hookVars,
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
@@ -7432,7 +7433,7 @@ describe('SessionManager', () => {
         'docker compose stop',
         '/test/path',
         hookVars,
-        hookCallerContextFromOriginSession('caller-session-1'),
+        await hookCallerContextFromOriginSession('caller-session-1', os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       );
@@ -7456,7 +7457,7 @@ describe('SessionManager', () => {
         'docker compose start',
         '/test/path',
         hookVars,
-        unattributedHookCallerContext(),
+        await hookCallerContextFromOriginSession(null, os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
@@ -7477,10 +7478,48 @@ describe('SessionManager', () => {
         'docker compose start',
         '/test/path',
         hookVars,
-        hookCallerContextFromOriginSession('caller-session-2'),
+        await hookCallerContextFromOriginSession('caller-session-2', os.userInfo().username, '/test/path'),
         os.userInfo().username,
         serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS,
       ]);
+    });
+
+    // Issue #2356: a deny rule resolved from the pause hook's worktree
+    // settings.json surfaces a refusal through the hook result, without
+    // blocking the pause itself. The real gate lives inside
+    // `runCallerHookCommand` (exercised directly in
+    // `caller-command-execution.test.ts`); this test proves (a) the
+    // resolved context genuinely carries the deny rule, and (b) a hook
+    // refusal never fails the surrounding pause.
+    it('a deny rule resolved for the pause hook surfaces a refusal without blocking the pause', async () => {
+      setupMemfs({
+        [`${TEST_CONFIG_DIR}/.keep`]: '',
+        '/test/path/.claude/settings.json': JSON.stringify({
+          permissions: { deny: ['Bash(docker compose stop)'] },
+        }),
+      });
+      const executeHookCommand = mock(async (_cmd: string, _cwd: string, _vars: unknown, context: CallerCommandContext) => {
+        try {
+          assertBashPermissionAllowed('docker compose stop', context);
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        return { success: true, output: 'stopped\n' };
+      });
+      const { manager, session } = await setup({
+        info: () => ({ ...baseInfo, pauseCommand: 'docker compose stop' }),
+        executeHookCommand,
+      });
+
+      const result = await manager.pauseSession(session.id);
+
+      expect(result.paused).toBe(true);
+      expect(result.pauseCommandResult).toEqual({
+        success: false,
+        error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+      });
+      const calledContext = executeHookCommand.mock.calls[0]![3] as CallerCommandContext;
+      expect(calledContext.bashRules).toEqual({ deny: ['docker compose stop'], ask: [], allow: [] });
     });
 
     it('runs nothing when the command is absent, blank, or the repository is unknown', async () => {
