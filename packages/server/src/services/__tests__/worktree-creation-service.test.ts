@@ -531,51 +531,75 @@ describe('createWorktreeWithSession', () => {
     );
   });
 
-  it('threads requestUsername to executeHookCommand for the setup hook (Issue #883)', async () => {
-    // Without this threading, the setup hook would run as the server user
-    // (`agentconsole`) inside a worktree owned by the requesting user, with
-    // no access to that user's gh / ssh credentials and unable to write
-    // user-owned files. Mirrors the same one-line plumbing as Issue #838.
-    const sm = createMockSessionManager();
-    await createWorktreeWithSession(
-      { ...DEFAULT_PARAMS, setupCommand: 'npm install', requestUsername: 'alice' },
-      sm,
-      mockWorktreeService,
-    );
+  /**
+   * CodeRabbit follow-up (Issue #2356): the sibling test below asserts a
+   * literal `status: 'resolved'` context for `requestUsername: 'alice'`
+   * under the ASSUMPTION that AUTH_MODE is not multi-user -- but nothing in
+   * the test pinned that. If the test PROCESS inherits `AUTH_MODE=multi-user`
+   * from its environment, `resolveEffectiveSpawnUsername` would actually try
+   * to elevate for `'alice'` (a user that does not exist on this host), and
+   * `resolveEmbeddedAgentSandboxConfig` would reject -- flipping the literal
+   * assertion to `{status: 'unresolved'}` non-deterministically, depending
+   * on inherited host env rather than on anything this test controls. Same
+   * gap, same fix shape as `conditional-wakeup-manager.test.ts`'s
+   * `withSingleUser` helper.
+   */
+  function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+    const originalAuthMode = process.env.AUTH_MODE;
+    delete process.env.AUTH_MODE;
+    return fn().finally(() => {
+      if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+      else process.env.AUTH_MODE = originalAuthMode;
+    });
+  }
 
-    // CodeRabbit follow-up (Issue #2356): this test's AUTH_MODE is NOT
-    // multi-user, so `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
-    // resolves to the SERVER's own OS user regardless of `requestUsername`,
-    // exercising the non-elevated resolution path (elevated identity
-    // resolution is covered separately in `caller-command-execution.test.ts`'s
-    // `withMultiUser` block). The expected context below is a literal, NOT
-    // computed by calling `hookCallerContextFromOriginSession` itself -- a
-    // self-computed "expected" would pass even if the resolution were wrong,
-    // since both sides would compute it identically. The literal is what
-    // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
-    // empty memfs state `beforeEach` seeds (no managed/project/user settings
-    // files exist, so every layer is absent and every list is empty).
-    expect(mockExecuteHookCommand).toHaveBeenCalledWith(
-      'npm install',
-      CREATED_PATH,
-      { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
-      {
-        callerKind: 'terminal-agent',
-        originSessionId: null,
-        isDesignatedOrchestrator: false,
-        sandboxConfig: {
-          status: 'resolved',
-          config: {
-            enabled: false,
-            filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
-            network: { allowedDomains: [], deniedDomains: [] },
-            bashRules: { deny: [], allow: [], ask: [] },
+  it('threads requestUsername to executeHookCommand for the setup hook (Issue #883)', async () => {
+    await withSingleUser(async () => {
+      // Without this threading, the setup hook would run as the server user
+      // (`agentconsole`) inside a worktree owned by the requesting user, with
+      // no access to that user's gh / ssh credentials and unable to write
+      // user-owned files. Mirrors the same one-line plumbing as Issue #838.
+      const sm = createMockSessionManager();
+      await createWorktreeWithSession(
+        { ...DEFAULT_PARAMS, setupCommand: 'npm install', requestUsername: 'alice' },
+        sm,
+        mockWorktreeService,
+      );
+
+      // This test's AUTH_MODE is pinned to NOT multi-user above, so
+      // `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
+      // resolves to the SERVER's own OS user regardless of `requestUsername`,
+      // exercising the non-elevated resolution path (elevated identity
+      // resolution is covered separately in `caller-command-execution.test.ts`'s
+      // `withMultiUser` block). The expected context below is a literal, NOT
+      // computed by calling `hookCallerContextFromOriginSession` itself -- a
+      // self-computed "expected" would pass even if the resolution were wrong,
+      // since both sides would compute it identically. The literal is what
+      // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
+      // empty memfs state `beforeEach` seeds (no managed/project/user settings
+      // files exist, so every layer is absent and every list is empty).
+      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+        'npm install',
+        CREATED_PATH,
+        { worktreeNum: 2, branch: 'feature-new', repo: 'my-repo' },
+        {
+          callerKind: 'terminal-agent',
+          originSessionId: null,
+          isDesignatedOrchestrator: false,
+          sandboxConfig: {
+            status: 'resolved',
+            config: {
+              enabled: false,
+              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              network: { allowedDomains: [], deniedDomains: [] },
+              bashRules: { deny: [], allow: [], ask: [] },
+            },
           },
-        },
-        bashRules: { deny: [], allow: [], ask: [] },
-      } satisfies CallerCommandContext,
-      'alice',
-    );
+          bashRules: { deny: [], allow: [], ask: [] },
+        } satisfies CallerCommandContext,
+        'alice',
+      );
+    });
   });
 
   it('resolves {{REPO}} to the checkout directory name for the setup hook', async () => {

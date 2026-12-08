@@ -156,8 +156,14 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
         // Records the backgrounded sleep's pid to disk THE INSTANT it is
         // backgrounded (not after it completes), then `wait`s for it -- the
         // same shape the memfs-era test used, now read back by pid instead
-        // of relying on a downstream `touch`.
-        command: `sleep 5 & echo $! > ${pidFile}; wait`,
+        // of relying on a downstream `touch`. The sleep duration (60s) is
+        // deliberately far past the `waitUntilGone` poll window below (5s)
+        // -- CodeRabbit follow-up: a 5s sleep would exit naturally at
+        // roughly the same moment the 5s poll window closes, so "gone
+        // within 5s" could mean either "killed" or "finished on its own",
+        // and an unkilled sleep would still pass. At 60s, "gone within 5s"
+        // can only mean "killed".
+        command: `sleep 60 & echo $! > ${pidFile}; wait`,
         worktreePath: scratchDir,
         env: { WORKTREE_NUM: '1', BRANCH: 'main', REPO: 'r', WORKTREE_PATH: scratchDir },
         context,
@@ -176,10 +182,13 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
       backgroundedPid = pid;
 
       // Bounded wait past HOOK_KILL_GRACE_MS (2000ms, the SIGKILL escalation
-      // delay) plus margin. The real discriminator: the backgrounded
-      // `sleep 5`'s own pid must be gone (ESRCH), not merely signalled and
-      // still running, and not merely "some file never got touched" (which a
-      // dead PARENT shell would also produce even if the sleep survived).
+      // delay) plus margin, and well short of the backgrounded sleep's own
+      // 60s lifetime (see the command-string comment above) -- so "gone
+      // within this window" can only mean "killed". The real discriminator:
+      // the backgrounded sleep's own pid must be gone (ESRCH), not merely
+      // signalled and still running, and not merely "some file never got
+      // touched" (which a dead PARENT shell would also produce even if the
+      // sleep survived).
       expect(await waitUntilGone(pid, 5_000)).toBe(true);
     },
     15_000,

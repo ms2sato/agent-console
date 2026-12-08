@@ -54,8 +54,17 @@ export type LookupOsUserFn = (username: string) => Promise<OsUserInfo | null>;
  */
 const LOOKUP_SUBPROCESS_TIMEOUT_MS = 3_000;
 
+/**
+ * Grace between the SIGTERM and the SIGKILL sent to a timed-out lookup
+ * subprocess. A well-behaved `id` / `getent` / `dscl` exits on SIGTERM;
+ * this reaches the rare one that ignores it (e.g. blocked in an
+ * uninterruptible syscall, or whatever made it hang in the first place).
+ */
+const LOOKUP_KILL_GRACE_MS = 500;
+
 /** Test seam for the spawned lookup subprocess. Defaults to `Bun.spawn`. */
 type SpawnFn = typeof Bun.spawn;
+type SpawnedProc = ReturnType<SpawnFn>;
 
 export interface LookupSubprocessOpts {
   /** Overrides {@link LOOKUP_SUBPROCESS_TIMEOUT_MS} for tests. */
@@ -65,29 +74,78 @@ export interface LookupSubprocessOpts {
 }
 
 /**
+ * Terminates a timed-out lookup subprocess: SIGTERM first, then SIGKILL
+ * after {@link LOOKUP_KILL_GRACE_MS} if it is still around -- a child that
+ * ignores SIGTERM (traps it, or is blocked in an uninterruptible syscall)
+ * must not be left running. Fire-and-forget: the caller has already
+ * returned `null` by the time this runs, so nothing awaits it, and the
+ * escalation timer is unref'd so it never keeps the process alive.
+ */
+function killLookupSubprocess(proc: SpawnedProc): void {
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // Already gone -- fine, nothing left to escalate.
+  }
+  const escalation = setTimeout(() => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // Already gone -- fine.
+    }
+  }, LOOKUP_KILL_GRACE_MS);
+  escalation.unref?.();
+}
+
+/** Sentinel distinguishing "the timer won the race" from a real stdout result (including the empty string). */
+const TIMED_OUT = Symbol('lookup-subprocess-timed-out');
+
+/**
  * Runs `args` via `spawnImpl` (default `Bun.spawn`), reads its stdout, and
  * bounds the whole read-plus-exit cycle by `timeoutMs`. On timeout, kills
- * the subprocess and returns `null` -- the same "could not determine"
- * signal every other internal failure mode here already folds into --
- * rather than letting a stuck `id` / `getent` / `dscl` call hang this
- * function's caller forever.
+ * the subprocess (escalating to SIGKILL if it ignores SIGTERM, see {@link
+ * killLookupSubprocess}) and returns `null` immediately -- the same "could
+ * not determine" signal every other internal failure mode here already
+ * folds into -- rather than letting a stuck `id` / `getent` / `dscl` call
+ * hang this function's caller forever.
+ *
+ * The read-and-exit sequence is RACED against the timer, not awaited
+ * sequentially with the timer only killing as a side effect: `kill()`
+ * terminates the process, but if the process is stuck in a way that
+ * doesn't respond to signals at all (or the kill itself has not yet taken
+ * effect), `proc.exited` can still fail to settle before `timeoutMs` has
+ * elapsed. Racing means this function's own return is bounded by
+ * `timeoutMs` regardless of whether (or how slowly) the kill actually
+ * lands -- cleanup of the subprocess happens in the background via
+ * `killLookupSubprocess`, never blocking the return.
  */
 async function readLookupStdoutBounded(args: string[], opts: LookupSubprocessOpts = {}): Promise<string | null> {
   const { timeoutMs = LOOKUP_SUBPROCESS_TIMEOUT_MS, spawnImpl = Bun.spawn } = opts;
   const proc = spawnImpl(args, { stdout: 'pipe', stderr: 'ignore' });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // Already gone -- fine, nothing left to bound.
-    }
-  }, timeoutMs);
-  try {
+
+  const readAndExit = (async () => {
     const stdout = await new Response(proc.stdout).text();
     await proc.exited;
-    return timedOut ? null : stdout;
+    return stdout;
+  })();
+  // `Promise.race` below does not count as "handling" the LOSING promise --
+  // if this loses the race and later rejects (e.g. `proc.exited` rejecting
+  // after a kill), this standalone `.catch()` is what keeps that from
+  // surfacing as an unhandled rejection.
+  readAndExit.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+  });
+
+  try {
+    const result = await Promise.race([readAndExit, timeout]);
+    if (result === TIMED_OUT) {
+      killLookupSubprocess(proc);
+      return null;
+    }
+    return result;
   } finally {
     clearTimeout(timer);
   }

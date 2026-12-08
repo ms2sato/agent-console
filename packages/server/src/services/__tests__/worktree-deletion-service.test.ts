@@ -1051,60 +1051,84 @@ describe('deleteWorktree', () => {
       expect(mockRemoveWorktree).toHaveBeenCalledWith(REPO_PATH, WORKTREE_PATH, true, null);
     });
 
-    it('threads requestUsername to executeHookCommand for the cleanup hook (Issue #883)', async () => {
-      // Without this threading, the cleanup hook would run as the server
-      // user (`agentconsole`) inside a worktree owned by the requesting
-      // user, and would lack access to that user's gh / ssh credentials.
-      const deps = createMockDeps({
-        sessions: [DEFAULT_WORKTREE_SESSION],
-        // Display name differs from basename(REPO_PATH): `{{REPO}}` must be the directory name.
-        repo: { name: 'Renamed Display Label', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+    /**
+     * CodeRabbit follow-up (Issue #2356): the sibling test below asserts a
+     * literal `status: 'resolved'` context for `requestUsername: 'alice'`
+     * under the ASSUMPTION that AUTH_MODE is not multi-user -- but nothing
+     * in the test pinned that. If the test PROCESS inherits
+     * `AUTH_MODE=multi-user` from its environment, `resolveEffectiveSpawnUsername`
+     * would actually try to elevate for `'alice'` (a user that does not
+     * exist on this host), and `resolveEmbeddedAgentSandboxConfig` would
+     * reject -- flipping the literal assertion to `{status: 'unresolved'}`
+     * non-deterministically, depending on inherited host env rather than on
+     * anything this test controls. Same gap, same fix shape as
+     * `conditional-wakeup-manager.test.ts`'s `withSingleUser` helper.
+     */
+    function withSingleUser<T>(fn: () => Promise<T>): Promise<T> {
+      const originalAuthMode = process.env.AUTH_MODE;
+      delete process.env.AUTH_MODE;
+      return fn().finally(() => {
+        if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = originalAuthMode;
       });
+    }
 
-      const result = await deleteWorktree(
-        {
-          repoId: 'repo-1',
-          worktreePath: WORKTREE_PATH,
-          force: false,
-          requestUsername: 'alice',
-        },
-        deps,
-      );
+    it('threads requestUsername to executeHookCommand for the cleanup hook (Issue #883)', async () => {
+      await withSingleUser(async () => {
+        // Without this threading, the cleanup hook would run as the server
+        // user (`agentconsole`) inside a worktree owned by the requesting
+        // user, and would lack access to that user's gh / ssh credentials.
+        const deps = createMockDeps({
+          sessions: [DEFAULT_WORKTREE_SESSION],
+          // Display name differs from basename(REPO_PATH): `{{REPO}}` must be the directory name.
+          repo: { name: 'Renamed Display Label', path: REPO_PATH, cleanupCommand: 'echo cleanup' },
+        });
 
-      // CodeRabbit follow-up (Issue #2356): this test's AUTH_MODE is NOT
-      // multi-user, so `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
-      // resolves to the SERVER's own OS user regardless of `requestUsername`,
-      // exercising the non-elevated resolution path (elevated identity
-      // resolution is covered separately in `caller-command-execution.test.ts`'s
-      // `withMultiUser` block). The expected context below is a literal, NOT
-      // computed by calling `hookCallerContextFromOriginSession` itself -- a
-      // self-computed "expected" would pass even if the resolution were wrong,
-      // since both sides would compute it identically. The literal is what
-      // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
-      // empty memfs state `beforeEach` seeds (no managed/project/user settings
-      // files exist, so every layer is absent and every list is empty).
-      expect(result.success).toBe(true);
-      expect(mockExecuteHookCommand).toHaveBeenCalledWith(
-        'echo cleanup',
-        WORKTREE_PATH,
-        { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
-        {
-          callerKind: 'terminal-agent',
-          originSessionId: null,
-          isDesignatedOrchestrator: false,
-          sandboxConfig: {
-            status: 'resolved',
-            config: {
-              enabled: false,
-              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
-              network: { allowedDomains: [], deniedDomains: [] },
-              bashRules: { deny: [], allow: [], ask: [] },
-            },
+        const result = await deleteWorktree(
+          {
+            repoId: 'repo-1',
+            worktreePath: WORKTREE_PATH,
+            force: false,
+            requestUsername: 'alice',
           },
-          bashRules: { deny: [], allow: [], ask: [] },
-        } satisfies CallerCommandContext,
-        'alice',
-      );
+          deps,
+        );
+
+        // This test's AUTH_MODE is pinned to NOT multi-user above, so
+        // `'alice'` never elevates here -- `resolveEffectiveSpawnUsername`
+        // resolves to the SERVER's own OS user regardless of `requestUsername`,
+        // exercising the non-elevated resolution path (elevated identity
+        // resolution is covered separately in `caller-command-execution.test.ts`'s
+        // `withMultiUser` block). The expected context below is a literal, NOT
+        // computed by calling `hookCallerContextFromOriginSession` itself -- a
+        // self-computed "expected" would pass even if the resolution were wrong,
+        // since both sides would compute it identically. The literal is what
+        // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
+        // empty memfs state `beforeEach` seeds (no managed/project/user settings
+        // files exist, so every layer is absent and every list is empty).
+        expect(result.success).toBe(true);
+        expect(mockExecuteHookCommand).toHaveBeenCalledWith(
+          'echo cleanup',
+          WORKTREE_PATH,
+          { worktreeNum: 1, branch: 'feature-1', repo: 'my-repo' },
+          {
+            callerKind: 'terminal-agent',
+            originSessionId: null,
+            isDesignatedOrchestrator: false,
+            sandboxConfig: {
+              status: 'resolved',
+              config: {
+                enabled: false,
+                filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+                network: { allowedDomains: [], deniedDomains: [] },
+                bashRules: { deny: [], allow: [], ask: [] },
+              },
+            },
+            bashRules: { deny: [], allow: [], ask: [] },
+          } satisfies CallerCommandContext,
+          'alice',
+        );
+      });
     });
   });
 
