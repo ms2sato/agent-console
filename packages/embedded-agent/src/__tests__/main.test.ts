@@ -3201,6 +3201,61 @@ describe('runLoop — claude-sdk engine: sandboxOptions wiring (Layer 2 PR D2, #
   });
 });
 
+describe('runLoop — claude-sdk engine: bashRules wiring (Layer 2 PR F3b, #2373)', () => {
+  const claudeSdkInitCommand = (sandboxConfig: unknown = null) =>
+    JSON.stringify({
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'claude-sdk',
+      allowedProjectMcpServers: [],
+      disableClaudeAiConnectors: false,
+      sandboxConfig,
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { model: 'claude-sonnet-5' },
+      context: { sessionId: 's', workerId: 'w', cwd: '/tmp/bash-rules-wiring' },
+      maxToolIterations: 5,
+    });
+
+  it('a null init.sandboxConfig threads into createSdkEngine as the empty-rules default, independent of buildSandboxOptions', async () => {
+    let capturedDeps: SdkEngineDeps | undefined;
+    const factories = makeFactories({
+      buildSandboxOptions: async () => undefined,
+      createSdkEngine: (deps) => {
+        capturedDeps = deps;
+        return new NoopEngine();
+      },
+    });
+    const { io } = makeIo([claudeSdkInitCommand(null)]);
+
+    expect(await runLoop(io, factories)).toBe(0);
+    expect(capturedDeps?.bashRules).toEqual({ deny: [], ask: [], allow: [] });
+  });
+
+  it('a non-null init.sandboxConfig.bashRules threads into createSdkEngine verbatim, independent of config.enabled', async () => {
+    for (const enabled of [true, false]) {
+      let capturedDeps: SdkEngineDeps | undefined;
+      const resolvedConfig = {
+        enabled,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: ['rm *'], allow: [], ask: ['git push*'] },
+      };
+      const factories = makeFactories({
+        buildSandboxOptions: async () => undefined,
+        createSdkEngine: (deps) => {
+          capturedDeps = deps;
+          return new NoopEngine();
+        },
+      });
+      const { io } = makeIo([claudeSdkInitCommand(resolvedConfig)]);
+
+      expect(await runLoop(io, factories)).toBe(0);
+      expect(capturedDeps?.bashRules).toEqual(resolvedConfig.bashRules);
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Outbound TLS wiring (Issue #2236). The production factories live inside the
 // `import.meta.main` bootstrap, which a unit test cannot call, so this pins the
