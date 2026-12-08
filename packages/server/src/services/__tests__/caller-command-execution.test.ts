@@ -6,6 +6,7 @@ import {
   runCallerHookCommand,
   unattributedHookCallerContext,
   hookCallerContextFromOriginSession,
+  assertBashPermissionAllowed,
   BashPermissionDeniedError,
   BashPolicyUnresolvedError,
   type CallerCommandContext,
@@ -292,6 +293,30 @@ describe('spawnCallerCommand: Bash permission gate (Issue #2348)', () => {
 
     expect(spawnCalls).toHaveLength(1);
     expect(result).toBe(fakeResult);
+  });
+});
+
+describe('assertBashPermissionAllowed (Issue #2376)', () => {
+  it('bashRules: null -> does not throw', () => {
+    expect(() => assertBashPermissionAllowed('echo hi', { bashRules: null })).not.toThrow();
+  });
+
+  it('bashRules: a real object with no matching deny/ask rule -> does not throw', () => {
+    expect(() =>
+      assertBashPermissionAllowed('echo hi', { bashRules: { deny: ['rm -rf /other'], ask: [], allow: [] } }),
+    ).not.toThrow();
+  });
+
+  it('bashRules with a deny rule matching command -> throws BashPermissionDeniedError', () => {
+    expect(() =>
+      assertBashPermissionAllowed('rm -rf /tmp/x', { bashRules: { deny: ['rm -rf /tmp/x'], ask: [], allow: [] } }),
+    ).toThrow(BashPermissionDeniedError);
+  });
+
+  it("bashRules: 'unresolved' -> throws BashPolicyUnresolvedError", () => {
+    expect(() => assertBashPermissionAllowed('echo hi', { bashRules: 'unresolved' })).toThrow(
+      BashPolicyUnresolvedError,
+    );
   });
 });
 
