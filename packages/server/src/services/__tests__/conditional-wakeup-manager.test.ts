@@ -1684,13 +1684,23 @@ describe('ConditionalWakeupManager', () => {
       jest.advanceTimersByTime(30000);
       expect(order).toEqual(['spawn-invoked']);
 
-      // Fire the fake's nested delay, then drain the microtasks that carry
-      // `checkCondition`'s remaining `await`s (the resolved spawn result,
-      // `subprocess.exited`, and `completeWakeup`'s call to `onWakeup`).
+      // Fire the fake's nested delay, then wait for `checkCondition`'s
+      // remaining `await`s (the resolved spawn result, `subprocess.exited`,
+      // and `completeWakeup`'s call to `onWakeup`) to actually carry it
+      // through to `onWakeup`, rather than counting a fixed number of
+      // microtask ticks. The listener is armed BEFORE
+      // `advanceTimersByTime(0)` fires the nested timer, matching this
+      // file's other `onWakeup`-signal wait (see
+      // `describe('caller-context resolution (Issue #2333 / #2376)', ...)`'s
+      // `runOneCheck` helper).
+      const delivered = new Promise<void>((resolve) => {
+        trackingOnWakeup.mockImplementationOnce(() => {
+          order.push('wakeup-called');
+          resolve();
+        });
+      });
       jest.advanceTimersByTime(0);
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      await delivered;
 
       expect(captured).toHaveLength(1);
       // `wakeup-called` only appears AFTER `spawn-resolved` -- proving
