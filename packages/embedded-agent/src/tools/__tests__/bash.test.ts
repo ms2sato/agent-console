@@ -7,6 +7,14 @@ import { buildBashEnv } from '../env-cleaner.js';
 import * as sandboxSrtWrap from '../../sandbox-srt-wrap.js';
 import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
+// Issue #2370: `ctx.bashRules === undefined` now REFUSES the call (the
+// server's policy resolution was `'unresolved'`). Tests in this file that
+// are not about the Bash permission gate itself supply this resolved-but-
+// empty rules object so they exercise what they actually test, matching
+// the "genuinely absent settings" shape -- never the gate's own
+// `undefined` trigger, which has its own dedicated test below.
+const NO_BASH_RULES = { deny: [], ask: [], allow: [] };
+
 describe('bashTool', () => {
   let locationPath: string;
 
@@ -19,7 +27,7 @@ describe('bashTool', () => {
   });
 
   it('executes a command and returns stdout', async () => {
-    const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
+    const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, bashRules: NO_BASH_RULES });
 
     expect(result.ok).toBe(true);
     expect(result.result).toContain('hello');
@@ -33,7 +41,7 @@ describe('bashTool', () => {
   });
 
   it('treats a non-zero exit code as a normal (non-failing) result', async () => {
-    const result = await bashTool.execute({ command: 'exit 3' }, { locationPath });
+    const result = await bashTool.execute({ command: 'exit 3' }, { locationPath, bashRules: NO_BASH_RULES });
 
     expect(result.ok).toBe(true);
     expect(result.result).toContain('Exit code: 3');
@@ -116,7 +124,7 @@ describe('bashTool', () => {
   });
 
   it('does not append "[Exit code: null]" when the process is killed by a signal instead of timing out', async () => {
-    const result = await bashTool.execute({ command: 'kill -9 $$' }, { locationPath });
+    const result = await bashTool.execute({ command: 'kill -9 $$' }, { locationPath, bashRules: NO_BASH_RULES });
 
     expect(result.result).not.toContain('Exit code: null');
     // Strengthened per the architect follow-up (Issue #1052): external
@@ -221,7 +229,7 @@ describe('bashTool', () => {
     process.env.AGENT_CONSOLE_MCP_TOKEN = 'secret-token-xyz';
     process.env.AGENT_CONSOLE_SESSION_ID = 'sess-from-bash-test';
     try {
-      const result = await bashTool.execute({ command: 'env' }, { locationPath });
+      const result = await bashTool.execute({ command: 'env' }, { locationPath, bashRules: NO_BASH_RULES });
 
       expect(result.result).not.toContain('secret-token-xyz');
       // Line-anchored key checks, NOT a plain substring check on the whole
@@ -390,7 +398,7 @@ describe('bashTool', () => {
 
   describe('OS-level sandbox wrap (Layer 2 PR E, #2365)', () => {
     it("ctx.sandboxWrap undefined: byte-identical behavior to before this PR (regression)", async () => {
-      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, bashRules: NO_BASH_RULES });
       expect(result.ok).toBe(true);
       expect(result.result).toContain('hello');
     });
@@ -402,7 +410,11 @@ describe('bashTool', () => {
       // text -- is the evidence the spawn path was never reached.
       const result = await bashTool.execute(
         { command: 'echo hello' },
-        { locationPath: path.join(locationPath, 'this-directory-does-not-exist'), sandboxWrap: { status: 'unavailable' } },
+        {
+          locationPath: path.join(locationPath, 'this-directory-does-not-exist'),
+          sandboxWrap: { status: 'unavailable' },
+          bashRules: NO_BASH_RULES,
+        },
       );
       expect(result.ok).toBe(false);
       expect(result.result).not.toContain('Failed to spawn command');
@@ -420,7 +432,7 @@ describe('bashTool', () => {
         context: sandboxContext,
       };
 
-      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap, bashRules: NO_BASH_RULES });
       expect(result.ok).toBe(true);
       const parsed = JSON.parse(result.result.trim());
       expect(parsed.argv.slice(0, 1)).toEqual(['--settings']);
@@ -442,7 +454,7 @@ describe('bashTool', () => {
         context: sandboxContext,
       };
 
-      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap, bashRules: NO_BASH_RULES });
       expect(result.result).toContain('[Exit code: 7]');
       const parsed = JSON.parse(result.result.split('\n')[0]);
       const configPath = parsed.argv[1] as string;
@@ -480,7 +492,10 @@ describe('bashTool', () => {
           context: sandboxContext,
         };
 
-        const result = await bashTool.execute({ command: 'echo hello' }, { locationPath, sandboxWrap: wrap });
+        const result = await bashTool.execute(
+          { command: 'echo hello' },
+          { locationPath, sandboxWrap: wrap, bashRules: NO_BASH_RULES },
+        );
         expect(result.ok).toBe(false);
         expect(result.result.toLowerCase()).toContain('sandbox');
         expect(result.result.toLowerCase()).toContain('integrity');
@@ -553,10 +568,17 @@ describe('bashTool', () => {
       await fsPromises.access(markerFile);
     });
 
-    it('ctx.bashRules absent -- treated as empty rules (fail-open), unchanged from before this PR (non-sandboxed)', async () => {
-      const result = await bashTool.execute({ command: 'echo hello' }, { locationPath });
-      expect(result.ok).toBe(true);
-      expect(result.result).toContain('hello');
+    // Issue #2370: `ctx.bashRules === undefined` means the server's policy
+    // resolution was `'unresolved'` (the resolver threw), never "no
+    // settings exist" -- so this now REFUSES rather than degrading to
+    // empty rules. Polarity: fails (allows the command) if the `#2370`
+    // refusal check in `bash.ts` is reverted.
+    it('ctx.bashRules absent -- refuses the call rather than degrading to empty rules (non-sandboxed)', async () => {
+      const markerFile = path.join(locationPath, 'unresolved-marker.txt');
+      const result = await bashTool.execute({ command: `touch ${markerFile}` }, { locationPath });
+      expect(result.ok).toBe(false);
+      expect(result.result).toContain('Bash permission policy could not be resolved');
+      await expectNoProcessSpawned(markerFile);
     });
 
     // --- Sandboxed branch (ctx.sandboxWrap.status === 'enabled') ---

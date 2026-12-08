@@ -502,12 +502,17 @@ export interface SdkEngineDeps {
    * `PreToolUse` hook's `permissionDecision: 'deny'` blocks the native
    * `Bash` tool even under `permissionMode: 'bypassPermissions'` (P1), and
    * `canUseTool` is never consulted once a hook denies (P4). Built by the
-   * CALLER (`main.ts`) -- `init.sandboxConfig?.bashRules ?? { deny: [],
-   * ask: [], allow: [] }`, the same fail-open-on-unresolved posture
-   * `bash.ts`'s own fallback uses on the `openai-api` arm. REQUIRED, not
-   * optional, since the caller already applies the default.
+   * CALLER (`main.ts`) -- `init.sandboxConfig?.bashRules`, passed through
+   * verbatim. `undefined` means ONLY that `init.sandboxConfig` was `null`,
+   * i.e. the server's resolver threw (`'unresolved'`) -- NEVER "no
+   * settings exist", which resolves server-side to a real, non-null
+   * config (empty rules included) and so never reaches here as `undefined`.
+   * The `PreToolUse` hook REFUSES the call when this is
+   * `undefined`, the same fail-closed rule `bash.ts`'s own check applies
+   * on the `openai-api` arm for the identical trigger -- it no longer
+   * defaults to empty rules.
    */
-  bashRules: { deny: string[]; ask: string[]; allow: string[] };
+  bashRules?: { deny: string[]; ask: string[]; allow: string[] };
 }
 
 /**
@@ -958,6 +963,21 @@ export class SdkEngine implements ClaudeSdkEngine {
               async (input): Promise<SyncHookJSONOutput> => {
                 if (input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash') return { continue: true };
                 const command = String((input.tool_input as Record<string, unknown> | undefined)?.command ?? '');
+                // `this.deps.bashRules` is `undefined` exactly when the
+                // server's policy resolution was `'unresolved'` (see this
+                // field's own doc comment) -- refuse rather than silently
+                // letting every `Bash` call through unchecked.
+                if (this.deps.bashRules === undefined) {
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      permissionDecision: 'deny',
+                      permissionDecisionReason:
+                        "This agent's Bash permission policy could not be resolved; refusing to run this command.",
+                    },
+                  };
+                }
                 const permission = checkBashPermission(command, this.deps.bashRules);
                 if (permission.decision === 'blocked' && permission.matchedRule) {
                   const { matchedRule } = permission;

@@ -73,6 +73,7 @@ import {
 } from './mcp-tool-policy.js';
 import {
   BashPermissionDeniedError,
+  BashPolicyUnresolvedError,
   type CallerCommandContext,
   type CallerKind,
 } from '../services/caller-command-execution.js';
@@ -2675,15 +2676,21 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // activation-lifecycle hook analogous to
         // `EmbeddedAgentWorkerService.activate()` to cache against. Only for
         // a terminal-agent caller -- a tokenless caller has no identity to
-        // resolve a settings.json hierarchy from (explicit, accepted gap --
-        // see the Issue). The resolver's own failure must never fail this
-        // call: log and degrade to empty rules, same discipline as
-        // `EmbeddedAgentWorkerService.activate`'s `sandboxConfig` resolution.
-        let bashRules: { deny: string[]; ask: string[]; allow: string[] } | null = null;
+        // resolve a settings.json hierarchy from (explicit, accepted gap).
+        // The resolver's own failure must never fail this call by throwing
+        // out of this handler -- it refuses the `run_process` call instead:
+        // an unresolved settings read may be hiding a `deny` rule, so
+        // `bashRules = 'unresolved'` carries that
+        // refusal through `spawnCallerCommand` (`BashPolicyUnresolvedError`)
+        // rather than defaulting to empty rules. A settings file that is
+        // genuinely ABSENT (no file found anywhere in the hierarchy) is a
+        // different, successful resolution -- it reaches here as a real,
+        // empty-but-resolved `bashRules` object, never `'unresolved'`.
+        let bashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null = null;
         // Populated from the SAME resolver call as `bashRules` above, for a
         // terminal-agent caller only. `bashRules` and `sandboxConfig`
         // degrade independently on the resolver's own
-        // failure -- the catch block below sets `bashRules` to empty rules
+        // failure -- the catch block below sets `bashRules` to `'unresolved'`
         // AND `sandboxConfig` to `'unresolved'`, never one without the
         // other.
         let terminalSandboxConfig: EmbeddedAgentSandboxResolution | null = null;
@@ -2706,9 +2713,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
           } catch (error) {
             logger.warn(
               { sessionId, workerId, err: error },
-              'Failed to resolve Bash permission rules for run_process; proceeding without rules',
+              'Failed to resolve Bash permission rules for run_process; refusing the call',
             );
-            bashRules = { deny: [], ask: [], allow: [] };
+            bashRules = 'unresolved';
             terminalSandboxConfig = {
               status: 'unresolved',
               reason: error instanceof Error ? error.message : String(error),
@@ -2718,15 +2725,55 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
         // Embedded caller: read from the worker's cached runtime-state
         // resolution (set once at activation); `null` when no live
-        // incarnation has resolved it yet. Feeds BOTH `sandboxConfig` and
-        // `bashRules` below -- sandbox ON runs the command inside the
-        // sandbox, and (regardless of ON/OFF) a resolved config's
-        // `bashRules` is permission-checked the same way a terminal-agent
-        // caller's is. When the resolution is `null` or `'unresolved'`,
-        // `bashRules` degrades to empty rules, same fail-open posture as
-        // the terminal-agent branch's catch above.
+        // incarnation has resolved it yet (never activated, idle-evicted, or
+        // in its exit-teardown window -- see
+        // `EmbeddedAgentWorkerService.getEmbeddedAgentSandboxResolution`'s
+        // own doc comment). `sandboxConfig` below still carries this cached
+        // value verbatim (unchanged by this PR -- the OS-level sandbox wrap's
+        // own treatment of a null/unresolved cache is a separate, already
+        // accepted gap). `bashRules` is resolved below, independently, for
+        // all three cases.
         const embeddedSandboxResolution =
           worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null;
+
+        // Embedded caller's `bashRules`, three-way on the cached resolution:
+        // - 'resolved' -> the cached rules, unchanged.
+        // - 'unresolved' -> `'unresolved'` (refuse), same as the
+        //   terminal-agent branch above.
+        // - no cache at all (`null`) -> genuinely UNKNOWN, not "unreadable"
+        //   and not "absent": resolve fresh, per call, via the SAME resolver
+        //   and identity shape the terminal-agent branch uses (the target
+        //   worker's own spawn username + session.locationPath), then apply
+        //   the identical resolved/unresolved rule to THAT result. Refusing
+        //   this case outright (treating null the same as 'unresolved' with
+        //   no resolution attempt) would also block a legitimate call
+        //   targeting a dormant/idle-evicted embedded worker that has never
+        //   had the chance to cache anything. Not written back to the
+        //   worker's own runtime cache -- its own next activation resolves
+        //   independently.
+        let embeddedBashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null = null;
+        if (worker.type === 'embedded-agent') {
+          if (embeddedSandboxResolution?.status === 'resolved') {
+            embeddedBashRules = embeddedSandboxResolution.config.bashRules;
+          } else if (embeddedSandboxResolution?.status === 'unresolved') {
+            embeddedBashRules = 'unresolved';
+          } else {
+            try {
+              const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
+              const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
+                username: spawnUsername,
+                projectPath: session.locationPath,
+              });
+              embeddedBashRules = resolvedSandboxConfig.bashRules;
+            } catch (error) {
+              logger.warn(
+                { sessionId, workerId, err: error },
+                'Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call',
+              );
+              embeddedBashRules = 'unresolved';
+            }
+          }
+        }
 
         const context: CallerCommandContext = {
           callerKind,
@@ -2740,12 +2787,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               : callerKind === 'terminal-agent'
                 ? terminalSandboxConfig
                 : null,
-          bashRules:
-            worker.type === 'embedded-agent'
-              ? embeddedSandboxResolution?.status === 'resolved'
-                ? embeddedSandboxResolution.config.bashRules
-                : { deny: [], ask: [], allow: [] }
-              : bashRules,
+          bashRules: worker.type === 'embedded-agent' ? embeddedBashRules : bashRules,
         };
 
         const process = await interactiveProcessManager.runProcess({
@@ -2810,6 +2852,28 @@ export function createMcpApp(deps: McpDependencies): Hono {
               command: command.slice(0, COMMAND_LOG_TRUNCATION_LENGTH),
             },
             'run_process blocked by caller Bash permission rule',
+          );
+          return textResult({ success: false, error: err.message });
+        }
+        // The Bash permission policy could not be resolved at
+        // all (an unreadable settings file, an elevation failure, etc.) --
+        // fail-closed, same convention as the rejection above. A
+        // syntactically invalid settings file does NOT reach this branch:
+        // parsing is a whole-file-skip that resolves successfully with an
+        // empty layer, so only a read failure gets here, never a parse
+        // failure. `err.message` is the fixed, category-only text
+        // `BashPolicyUnresolvedError` carries; the raw resolver failure
+        // reason is logged here but never returned to the caller.
+        if (err instanceof BashPolicyUnresolvedError) {
+          logger.info(
+            {
+              event: 'bash-policy-unresolved',
+              sessionId,
+              workerId,
+              callerKind: callerKindForLog,
+              command: command.slice(0, COMMAND_LOG_TRUNCATION_LENGTH),
+            },
+            'run_process refused: Bash permission policy could not be resolved',
           );
           return textResult({ success: false, error: err.message });
         }

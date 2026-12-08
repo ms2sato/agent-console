@@ -98,11 +98,27 @@ export interface CallerCommandContext {
    * `run_process` handler) from the SAME settings.json hierarchy #2347
    * reads. `null` for every other caller kind and for every hook-command /
    * `create_conditional_wakeup` call site (deferred to #2334, unchanged by
-   * this PR). When non-null, `spawnCallerCommand` runs `checkBashPermission`
-   * before spawning. Best-effort string guard, NOT a security boundary --
-   * see `@agent-console/shared`'s `bash-permission-matcher.ts` header.
+   * this PR). When non-null and not `'unresolved'`, `spawnCallerCommand`
+   * runs `checkBashPermission` before spawning. Best-effort string guard,
+   * NOT a security boundary -- see `@agent-console/shared`'s
+   * `bash-permission-matcher.ts` header.
+   *
+   * `'unresolved'` means the resolver that would have
+   * produced the rules object genuinely failed (an unreadable settings
+   * file, an elevation failure, etc.) -- NOT that no settings exist. A
+   * syntactically invalid settings file does NOT cause this: parsing is a
+   * whole-file-skip (an unparseable layer contributes nothing but resolves
+   * successfully), so only a read failure reaches here, never a parse
+   * failure -- see `parseClaudeSettingsLayer`'s own doc comment in
+   * `@agent-console/shared`. A settings file that is simply absent resolves
+   * successfully to a real `{deny:[],ask:[],allow:[]}`-shaped object (or
+   * one with real rules), which is `null`'s sibling value here, never
+   * `'unresolved'`. `spawnCallerCommand` refuses the call outright on
+   * `'unresolved'` (`BashPolicyUnresolvedError`), fail-closed: an
+   * unresolved policy may be hiding a `deny` rule the caller never
+   * actually cleared.
    */
-  bashRules: { deny: string[]; ask: string[]; allow: string[] } | null;
+  bashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null;
 }
 
 /**
@@ -122,6 +138,21 @@ export class BashPermissionDeniedError extends Error {
     );
     this.name = 'BashPermissionDeniedError';
     this.matchedRule = matchedRule;
+  }
+}
+
+/**
+ * Thrown by `spawnCallerCommand` when `context.bashRules === 'unresolved'`,
+ * BEFORE the underlying `spawnAsUserImpl` primitive is invoked. The
+ * message names only the reason CATEGORY -- never the raw
+ * resolver failure string (an elevation error, a filesystem path, etc.)
+ * that produced `'unresolved'` -- so it is safe to return verbatim as a
+ * tool result.
+ */
+export class BashPolicyUnresolvedError extends Error {
+  constructor() {
+    super("This agent's Bash permission policy could not be resolved; refusing to run this command.");
+    this.name = 'BashPolicyUnresolvedError';
   }
 }
 
@@ -343,6 +374,9 @@ export async function spawnCallerCommand(
   } = deps;
 
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
+  if (context.bashRules === 'unresolved') {
+    throw new BashPolicyUnresolvedError();
+  }
   if (context.bashRules !== null) {
     const result = checkBashPermission(opts.command, context.bashRules);
     if (result.decision === 'blocked' && result.matchedRule) {

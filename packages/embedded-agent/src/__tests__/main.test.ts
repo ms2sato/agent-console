@@ -612,8 +612,10 @@ describe('runLoop — bashRules forwarding into the builtin tool ctx (Layer 2 PR
   // exhaustively in `tools/__tests__/bash.test.ts`) is exercised here only to
   // prove the real end-to-end wiring, not to re-derive its logic. Removing
   // the `bashRules:` line from `main.ts`'s ctx composition makes
-  // `ctx.bashRules` undefined, `bash.ts` degrades to empty rules, and this
-  // command would run unblocked -- this test fails without that line.
+  // `ctx.bashRules` undefined, which `bash.ts` now REFUSES (Issue #2370) --
+  // this command would still fail without that line, but on the refusal
+  // message rather than the matched-rule one; the dedicated undefined case
+  // is pinned directly in `tools/__tests__/bash.test.ts`.
   class BashThenDoneAdapter implements ProviderAdapter {
     private calls = 0;
     constructor(private readonly command: string) {}
@@ -3217,7 +3219,13 @@ describe('runLoop — claude-sdk engine: bashRules wiring (Layer 2 PR F3b, #2373
       maxToolIterations: 5,
     });
 
-  it('a null init.sandboxConfig threads into createSdkEngine as the empty-rules default, independent of buildSandboxOptions', async () => {
+  // Issue #2370: a `null` `init.sandboxConfig` means the server's policy
+  // resolution was `'unresolved'`. Threading `undefined` through verbatim
+  // (rather than defaulting to empty rules here) is what lets
+  // `SdkEngine`'s own `PreToolUse` hook refuse the call -- see
+  // `sdk-engine.test.ts`'s "denies every Bash command when bashRules is
+  // undefined" test for the refusal itself; this test only pins the wiring.
+  it('a null init.sandboxConfig threads into createSdkEngine as bashRules: undefined, independent of buildSandboxOptions', async () => {
     let capturedDeps: SdkEngineDeps | undefined;
     const factories = makeFactories({
       buildSandboxOptions: async () => undefined,
@@ -3229,7 +3237,7 @@ describe('runLoop — claude-sdk engine: bashRules wiring (Layer 2 PR F3b, #2373
     const { io } = makeIo([claudeSdkInitCommand(null)]);
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(capturedDeps?.bashRules).toEqual({ deny: [], ask: [], allow: [] });
+    expect(capturedDeps?.bashRules).toBeUndefined();
   });
 
   it('a non-null init.sandboxConfig.bashRules threads into createSdkEngine verbatim, independent of config.enabled', async () => {

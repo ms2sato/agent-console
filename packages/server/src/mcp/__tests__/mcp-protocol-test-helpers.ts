@@ -5,6 +5,35 @@
  * copy of the same boilerplate in this new file.
  */
 import type { Hono } from 'hono';
+import type { McpDependencies } from '../mcp-server.js';
+
+/**
+ * Default `resolveEmbeddedAgentSandboxConfigFn` for any `createMcpApp(...)`
+ * test fixture that does not need to control the Bash-permission / OS-level
+ * sandbox resolution itself (Issue #2370). Since #2370, `run_process`'s
+ * handler calls this resolver for ANY call targeting a never-activated
+ * embedded-agent-type worker with no cached `EmbeddedAgentSandboxResolution`
+ * -- not just tests that care about `bashRules`/`sandboxConfig` -- whereas
+ * before #2370 the null-cache path never called it at all. The REAL
+ * `resolveEmbeddedAgentSandboxConfig` unconditionally resolves the given
+ * username's home directory via a real OS `lookupOsUser` lookup
+ * (`embedded-agent-sandbox-config.ts`'s `resolveHomeDir`), which throws for
+ * any fixture username that is not a real OS account -- which every
+ * `createMcpApp` test fixture's synthetic per-test username is. In
+ * production this never fires: a session's `createdBy` username either
+ * falls back to the real OS user (same-user, no elevation) or is a real OS
+ * account under multi-user mode. This stub mirrors #2370's own "settings
+ * genuinely absent -> resolves successfully to empty rules" semantics, so a
+ * fixture that threads it as its `createMcpApp(...)` default never trips
+ * the real resolver's OS-lookup requirement.
+ */
+export const DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG: McpDependencies['resolveEmbeddedAgentSandboxConfigFn'] =
+  async () => ({
+    enabled: false,
+    filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+    bashRules: { deny: [], allow: [], ask: [] },
+  });
 
 /** The parsed JSON-RPC body of an `initialize` response. */
 export interface McpInitializeResult {

@@ -142,7 +142,12 @@ import { McpTokenRegistry } from '../mcp-auth.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
 import { createWorktreeWithSession } from '../../services/worktree-creation-service.js';
 import { deleteWorktree } from '../../services/worktree-deletion-service.js';
-import { initializeMcp, callTool, parseToolResult } from './mcp-protocol-test-helpers.js';
+import {
+  initializeMcp,
+  callTool,
+  parseToolResult,
+  DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
+} from './mcp-protocol-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
 const TEST_CONFIG_DIR_PREFIX = 'agent-console-self-identity-tools-test-';
@@ -228,6 +233,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
       fetchPullRequestUrl: async () => null,
       mcpAuthMode: 'off',
       mcpTokenRegistry: registry,
+      resolveEmbeddedAgentSandboxConfigFn: DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
     });
     app = new Hono();
     app.route('', mcpApp);
