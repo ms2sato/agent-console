@@ -87,15 +87,10 @@ export interface ArtifactRepository {
   /**
    * `findByUserIds` narrowed to artifacts originating from a given session,
    * newest first (wire shape -- no `userId`). Both conditions are scoped in the
-   * SQL query itself, never as a post-fetch filter: the owner-id set is
-   * already small (the caller plus the registered shared accounts), so no
-   * unrelated user's rows can crowd the result out, whereas a post-fetch
-   * filter would lose older rows of this session behind newer rows from other
-   * sessions.
-   *
-   * Session ownership is deliberately NOT checked here: `userIds` already
-   * constrains the result set, so `sourceSessionId` is a pure secondary
-   * filter, not an authorization check.
+   * SQL query itself, never as a post-fetch filter; the rationale, and the
+   * statement that `sessionId` is a secondary filter rather than an
+   * authorization check, live in docs/design/html-artifacts.md §4.2 (single
+   * writer of the "why").
    */
   findByUserIdsAndSourceSessionId(userIds: string[], sessionId: string): Promise<Artifact[]>;
 
