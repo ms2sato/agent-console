@@ -110,4 +110,63 @@ describe('createDisposableMultiUserHome (real fs, Linux only)', () => {
     expect(childSt.mode & 0o7777).toBe(0o775);
     expect(childSt.mode & 0o7777).not.toBe(0o2775);
   });
+  // The `group` option: production's data root carries a group COMMON to several
+  // accounts that do not share a primary group, and everything beneath inherits
+  // it through setgid. Uses a supplementary group of the test process (not its
+  // primary one), so the result differs from the no-option behaviour.
+  it('group option: the home and a child mkdir carry the named supplementary group, not the primary one', async () => {
+    if (process.platform !== 'linux' || typeof process.getgid !== 'function' || IS_ROOT) {
+      console.warn('Skipping: not Linux, or running as root');
+      return;
+    }
+    if (await isMemfsActive()) {
+      console.warn('[skip] memfs is active in this process; run this file alone to exercise real setgid inheritance.');
+      return;
+    }
+    const primaryGid = process.getgid();
+    const groups = (process.getgroups?.() ?? []).filter((g) => g !== primaryGid);
+    let named: { name: string; gid: number } | undefined;
+    for (const gid of groups) {
+      const out = Bun.spawnSync(['getent', 'group', String(gid)]);
+      const name = out.exitCode === 0 ? out.stdout.toString().split(':')[0] : '';
+      if (name) {
+        named = { name, gid };
+        break;
+      }
+    }
+    if (!named) {
+      console.warn('Skipping: the test user has no named supplementary group');
+      return;
+    }
+    const result = await createDisposableMultiUserHome('disposable-multi-user-home-group-test-', { group: named.name });
+    cleanupPaths.push(result.path);
+    if (!result.ok) throw new Error(`ok:false unexpectedly: ${result.reason}`);
+    umaskRestores.push(result.prevUmask);
+    const homeSt = await lstat(result.path);
+    expect(homeSt.mode & 0o7777).toBe(0o2775);
+    expect(homeSt.gid).toBe(named.gid);
+    expect(homeSt.gid).not.toBe(primaryGid);
+    const childDir = join(result.path, 'child');
+    await mkdir(childDir);
+    const childSt = await lstat(childDir);
+    expect(childSt.mode & 0o7777).toBe(0o2775);
+    expect(childSt.gid).toBe(named.gid);
+  });
+
+  it('group option: an unresolvable group is a loud ok:false, the home is removed and the umask is untouched', async () => {
+    if (process.platform !== 'linux' || IS_ROOT) {
+      console.warn('Skipping: not Linux, or running as root');
+      return;
+    }
+    const before = process.umask(process.umask());
+    const result = await createDisposableMultiUserHome('disposable-multi-user-home-badgroup-test-', { group: 'no-such-group-xyz' });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      umaskRestores.push(result.prevUmask);
+      cleanupPaths.push(result.path);
+      return;
+    }
+    expect(result.reason).toContain("group 'no-such-group-xyz' does not resolve");
+    expect(process.umask(process.umask())).toBe(before);
+  });
 });

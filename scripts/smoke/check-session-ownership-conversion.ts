@@ -16,6 +16,16 @@
  * password on the reference host. With no arguments it prints a usage line and
  * SKIPS (exit 0).
  *
+ * Group requirement: A and B do NOT share a primary group. The only group all
+ * three users (the invoking service user, A and B) have in common is the
+ * supplementary group `agent-console-users`, exactly as in production, whose
+ * data root is mode 2775 (setgid) with that group. The smoke checks this first
+ * (read-only `id -nG <user>` for all three; exit 2 if any is missing) and puts
+ * everything A and B must both read or write -- the disposable home AND the
+ * scratch root holding the scratch repository -- beneath directories that are
+ * mode 2775 with group `agent-console-users`, so what is created below them
+ * inherits that group. Nothing relies on a shared primary group.
+ *
  * Boots a disposable multi-user `AppContext` (`createTestContext`, in-memory
  * SQLite, an explicitly injected real `MultiUserMode`) with the real `/api`
  * router mounted, and drives everything through that router with
@@ -127,18 +137,24 @@
  *      writes the real file under the disposable home) read through the real
  *      `GET /api/artifacts/:id` route with `Sec-Fetch-Dest: iframe`. Bookmarks
  *      are NOT covered by this smoke (their move is covered in process).
- *   8. The scratch repository and disposable home live under `os.tmpdir()`.
- *      The home carries the production `2775` setgid contract
- *      (`createDisposableMultiUserHome`); the scratch repo is `chmod -R g+rwX`
- *      (never world-writable), on the assumption, as in
- *      `check-shared-account-binding.ts`, that A and B share this process's
- *      primary group.
+ *   8. The scratch root and the disposable home live under `os.tmpdir()`, each
+ *      built by `createDisposableMultiUserHome(prefix, { group: 'agent-console-users' })`:
+ *      mode 2775 (setgid) with that group, verified, so the scratch repository,
+ *      the worktrees and everything else created below inherit the group. The
+ *      scratch repository's own top directory comes from `mkdtemp` (mode 0700),
+ *      so it gets `chmod -R g+rwX` (group only, never world-writable; symbolic
+ *      mode, which keeps the inherited setgid bit on directories). This
+ *      replaces the earlier assumption of a shared PRIMARY group, which does
+ *      not hold. Directories A creates get A's own umask, so they may lack
+ *      group write; the smoke only needs group READ of them for B, and the
+ *      cleanup removes what is left as the owning account.
  *
  * Exit codes:
  *   0  all assertions passed (or no arguments: skipped)
  *   1  an assertion failed, or safe.directory residue remains
- *   2  bad usage / could not run (bad arguments, an account that does not
- *      resolve, an account this user cannot switch to without a password, a
+ *   2  bad usage / could not run (bad arguments, the invoking user or an
+ *      account not in `agent-console-users`, an account that does not resolve,
+ *      an account this user cannot switch to without a password, a
  *      disposable-home setup failure, a setup step that failed)
  *
  * Sync contract: the real `/api` router, `createWorktreeWithSession`,
@@ -150,7 +166,7 @@ import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
 import { waitForStableOwner } from './check-shared-account-binding.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
@@ -187,6 +203,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
   }
   if (accountA === accountB) throw new UsageError('account A and account B must be different accounts');
   return { kind: 'run', accountA, accountB };
+}
+
+/** The one group the invoking user and both accounts have in common (production's data-root group). */
+export const SHARED_GROUP = 'agent-console-users';
+
+/** Whether `id -nG <user>` output (space separated group names) lists `group`. */
+export function isMemberOfGroup(idGroupsOutput: string, group: string): boolean {
+  return idGroupsOutput.split(/\s+/).includes(group);
 }
 
 /** Escapes POSIX ERE metacharacters (the dialect git uses for a config value pattern). */
@@ -359,23 +383,55 @@ async function main(): Promise<number> {
   // Ad-hoc invocation inherits cwd from the caller; neutralize before any elevated spawn.
   process.chdir('/');
 
+  // Read-only precondition (no account is touched): the invoking user and both
+  // accounts must be members of the one group they have in common.
+  {
+    const whoami = Bun.spawnSync(['id', '-un']);
+    const invokingName = whoami.exitCode === 0 ? whoami.stdout.toString().trim() : os.userInfo().username;
+    for (const [label, name] of [
+      ['the invoking user', invokingName],
+      ['account A', accountA],
+      ['account B', accountB],
+    ] as const) {
+      const groups = Bun.spawnSync(['id', '-nG', name]);
+      if (groups.exitCode !== 0) {
+        console.error(`cannot run: ${label} '${name}' does not resolve (id -nG exit ${groups.exitCode}); this smoke creates no account`);
+        return 2;
+      }
+      if (!isMemberOfGroup(groups.stdout.toString(), SHARED_GROUP)) {
+        console.error(
+          `cannot run: ${label} '${name}' is not a member of the group '${SHARED_GROUP}' (id -nG: ${groups.stdout.toString().trim()}). ` +
+            `The invoking user (the server's service user) and both accounts must all be members of '${SHARED_GROUP}', the only group they have in common.`,
+        );
+        return 2;
+      }
+    }
+  }
+
   // Must be set before any module that reads `serverConfig.AUTH_MODE` at load
   // time is evaluated: everything below that needs it is imported dynamically.
   process.env.AUTH_MODE = 'multi-user';
 
   // Local temp directories only (no account touched yet): their names are
   // needed to print path-specific removal commands.
-  const scratchRoot = await mkdtemp(path.join(os.tmpdir(), 'ac-session-conversion-smoke-'));
-  await chmod(scratchRoot, 0o711); // traverse-only, so A and B can reach the scratch repository below it
-  const homeResult = await createDisposableMultiUserHome('ac-session-conversion-smoke-home-');
+  // Both are mode 2775 with group `agent-console-users`, so everything below
+  // them inherits that group (A and B share no primary group).
+  const scratchResult = await createDisposableMultiUserHome('ac-session-conversion-smoke-', { group: SHARED_GROUP });
+  if (!scratchResult.ok) {
+    console.error(`cannot run: cannot build the setgid '${SHARED_GROUP}' scratch root: ${scratchResult.reason}`);
+    return 2;
+  }
+  const scratchRoot = scratchResult.path;
+  const prevUmask = scratchResult.prevUmask; // the umask from before this process changed it
+  const homeResult = await createDisposableMultiUserHome('ac-session-conversion-smoke-home-', { group: SHARED_GROUP });
   if (!homeResult.ok) {
+    process.umask(prevUmask);
     await rm(scratchRoot, { recursive: true, force: true });
-    console.error(`cannot run: cannot build a disposable AGENT_CONSOLE_HOME satisfying the multi-user data-root 2775 contract: ${homeResult.reason}`);
+    console.error(`cannot run: cannot build a disposable AGENT_CONSOLE_HOME satisfying the multi-user data-root 2775 contract with group '${SHARED_GROUP}': ${homeResult.reason}`);
     return 2;
   }
   const home = homeResult.path;
   process.env.AGENT_CONSOLE_HOME = home;
-  const prevUmask = homeResult.prevUmask;
 
   const scopeDirs = [...new Set([...variantsOf(scratchRoot), ...variantsOf(home)])];
   const exactSafeDirPaths = new Set<string>();
@@ -621,7 +677,14 @@ async function main(): Promise<number> {
     console.log('==> creating the scratch repository, registering account B as the shared account bound to it');
     const scratch = await createScratchGitRepo({ parentDir: path.join(scratchRoot, 'repo'), name: 'r-' });
     scratchRepoCleanup = () => scratch.cleanup();
+    // `mkdtemp` made the repository's top directory 0700 (group inherited from
+    // the setgid scratch root); open it to the group only, never to others.
     Bun.spawnSync(['chmod', '-R', 'g+rwX', scratch.dir]);
+    const scratchSt = Bun.spawnSync(['stat', '-c', '%a %G', scratch.dir]).stdout.toString().trim();
+    console.log(`  scratch repository mode/group: ${scratchSt} (expected group ${SHARED_GROUP})`);
+    if (!scratchSt.endsWith(` ${SHARED_GROUP}`)) {
+      throw new SmokeSetupError(`the scratch repository did not inherit group '${SHARED_GROUP}' (stat: ${scratchSt}); the scratch root is not setgid with that group`);
+    }
     printExactRemoval('source repository', scratch.dir);
     const regRepo = await jsonPost('/api/repositories', { path: scratch.dir });
     const regBody = (await regRepo.json()) as { repository?: { id: string; path: string } };

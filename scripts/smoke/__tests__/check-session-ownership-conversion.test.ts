@@ -9,11 +9,13 @@ import {
   buildUnsetCommandForPattern,
   buildValueExactPattern,
   buildWorktreeScopePattern,
+  SHARED_GROUP,
   escapeEre,
   extractConversationIdArg,
   extractPromptFilePath,
   findForbiddenFreshStartTokens,
   findSafeDirectoryResidue,
+  isMemberOfGroup,
   parseArgs,
   parseConfigLines,
   shellQuote,
@@ -227,5 +229,20 @@ describe('rendered command inspection', () => {
   it('reads the prompt file path from the prompt substitution', () => {
     expect(extractPromptFilePath("cat # --session-id x \"$(cat '/home/b/.agent-console/prompts/w1.prompt')\"")).toBe('/home/b/.agent-console/prompts/w1.prompt');
     expect(extractPromptFilePath("cat # --session-id x ''")).toBeNull();
+  });
+});
+
+describe('isMemberOfGroup', () => {
+  it('finds the shared group in `id -nG` output, whole names only', () => {
+    expect(SHARED_GROUP).toBe('agent-console-users');
+    expect(isMemberOfGroup('acct-a users agent-console-users\n', SHARED_GROUP)).toBe(true);
+    expect(isMemberOfGroup('agent-console-users', SHARED_GROUP)).toBe(true);
+  });
+
+  it('does not match a missing group, a longer or shorter name, or empty output', () => {
+    expect(isMemberOfGroup('acct-a users docker\n', SHARED_GROUP)).toBe(false);
+    expect(isMemberOfGroup('acct-a agent-console-users2', SHARED_GROUP)).toBe(false);
+    expect(isMemberOfGroup('acct-a console-users', SHARED_GROUP)).toBe(false);
+    expect(isMemberOfGroup('', SHARED_GROUP)).toBe(false);
   });
 });
