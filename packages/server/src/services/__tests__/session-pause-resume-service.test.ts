@@ -680,6 +680,16 @@ describe('SessionPauseResumeService', () => {
       expect(runSessionHookCommand.mock.calls[0]).toEqual(['resume', expect.anything(), expect.anything(), 'caller-session-9']);
     });
 
+    it('puts the stored initiatedBy on the in-memory session (the next save writes it back)', async () => {
+      const deps = buildResumeDeps({}, { createdBy: 'shared-1', initiatedBy: 'person-1' });
+      const setSession = mock((_id: string, _session: unknown) => {});
+      const service = new SessionPauseResumeService({ ...deps, setSession });
+
+      await service.resumeSession('session-1', false);
+
+      expect((setSession.mock.calls[0]![1] as { initiatedBy?: string }).initiatedBy).toBe('person-1');
+    });
+
     it('does not run the resume command when runResumeCommand is false, and still activates the workers', async () => {
       const runSessionHookCommand = mock(async () => ({ success: true }));
       const deps = buildResumeDeps({ runSessionHookCommand });

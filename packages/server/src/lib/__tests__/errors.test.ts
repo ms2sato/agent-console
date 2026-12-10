@@ -7,6 +7,8 @@ import {
   InternalError,
   SessionDeletingError,
   SessionPausingError,
+  SessionAlreadySharedError,
+  SessionConversionConflictError,
 } from '../errors.js';
 
 describe('Error Classes', () => {
@@ -125,6 +127,44 @@ describe('Error Classes', () => {
       expect(error.code).toBe('session_deleting');
       expect(error.name).toBe('SessionDeletingError');
       expect(error.message).toBe('Session s-1 is being deleted');
+    });
+  });
+
+  describe('SessionAlreadySharedError', () => {
+    it('is a 409 ApiError with the session_already_shared code naming the session', () => {
+      const error = new SessionAlreadySharedError('s-1');
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('session_already_shared');
+      expect(error.name).toBe('SessionAlreadySharedError');
+      expect(error.message).toBe('Session s-1 is already a shared session');
+    });
+  });
+
+  describe('SessionConversionConflictError', () => {
+    it('is a 409 ApiError with the session_conversion_conflict code', () => {
+      const error = new SessionConversionConflictError('s-1');
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('session_conversion_conflict');
+      expect(error.name).toBe('SessionConversionConflictError');
+      expect(error.message).toBe('Session s-1 was changed by another request while it was being converted');
+    });
+
+    it('appends the detail when one is given', () => {
+      const error = new SessionConversionConflictError('s-1', 'owner changed');
+
+      expect(error.message).toBe(
+        'Session s-1 was changed by another request while it was being converted: owner changed',
+      );
+    });
+
+    it('uses a different code from SessionAlreadySharedError so a client can tell them apart', () => {
+      expect(new SessionConversionConflictError('s-1').code).not.toBe(
+        new SessionAlreadySharedError('s-1').code,
+      );
     });
   });
 });

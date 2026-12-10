@@ -328,6 +328,7 @@ export class SessionPauseResumeService {
       parentSessionId: persisted.parentSessionId,
       parentWorkerId: persisted.parentWorkerId,
       createdBy: persisted.createdBy,
+      initiatedBy: persisted.initiatedBy,
       dataScope: persisted.dataScope,
       dataScopeSlug: persisted.dataScopeSlug,
       recoveryState: persisted.recoveryState,

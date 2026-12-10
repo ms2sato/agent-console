@@ -1,6 +1,6 @@
 /**
  * SessionOwnershipConversionService - converts a personal worktree session into
- * a shared-account session (Issue #2384; spec: docs/design/shared-orchestrator-session.md,
+ * a shared-account session (spec: docs/design/shared-orchestrator-session.md,
  * "Converting a Personal Session to a Shared Session").
  *
  * The session id, worktree, TODOs, memo, timers and stored output stay; the

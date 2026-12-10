@@ -399,7 +399,7 @@ Setting `sdk_session_id` to `null` on a terminal agent is not safe: a `null` id 
 
 - **One shared check** turns the sentinel into a fresh start. Every terminal-agent activation path ends in `WorkerManager.activateAgentWorkerPty`, so the check lives there and no call site is patched. The six `resolveStartupIntent` callers (`session-pause-resume-service.ts` resume; `worker-lifecycle-manager.ts` create, revive, restart, embedded-to-terminal restart, restore) are listed with their disposition in the PR that implements this.
 - The sentinel must never reach a rendered command, as `--resume`, `--session-id` or otherwise. It is replaced by a real id on activation.
-- Resume-style callers resolve `continue` and pass no `initialPrompt`. The check therefore re-resolves the startup intent as a fresh start from the session's own prompt state, so the handoff is delivered. **Only `resolveStartupIntent` decides whether anything is delivered; the sentinel check in `activateAgentWorkerPty` merely corrects the intent and the `initialPrompt` it was handed.** The whole correction sits inside the branch that has found the sentinel; "no `initialPrompt` was handed" means `undefined` or `null` only, never an empty string. A restart carries the sentinel into the new worker object (`restartAgentWorker`) and the activation that follows resolves it, so that ordering is load-bearing and is commented where the id is carried forward.
+- Resume-style callers resolve `continue` and pass no `initialPrompt`. The check therefore re-resolves the startup intent as a fresh start from the session's own prompt state, so the handoff is delivered. **Only `resolveStartupIntent` decides whether anything is delivered; the sentinel check in `activateAgentWorkerPty` merely corrects the intent and the `initialPrompt` it was handed.** The effective prompt after the correction is the session's own prompt only when that resolution is `deliver-initial-prompt`, and `undefined` otherwise, so a worker that is not owed the prompt never receives it through `{{prompt}}`. The whole correction sits inside the branch that has found the sentinel; "no `initialPrompt` was handed" means `undefined` or `null` only, never an empty string. A restart carries the sentinel into the new worker object (`restartAgentWorker`) and the activation that follows resolves it, so that ordering is load-bearing and is commented where the id is carried forward.
 - Workers with a legacy `null` id that were never converted behave exactly as today.
 
 ### Handoff
@@ -415,7 +415,14 @@ The text says the session was converted, by whom and when, includes the memo con
 - The shared account needs a git `safe.directory` entry for the session's worktree path, in addition to the existing one for the source repository (`bootstrapSafeDirectoryForUser`, idempotent). That this is enough for git's ownership check is unverified until the real smoke runs.
 - Files the previous owner created with mode `0600` or `0700` in the worktree are not changed. This is a known limit, mentioned in the handoff text.
 - TODOs, the memo, timers, uploads and worker output need no change.
-- The existing `session-updated` broadcast carries the change; there is no new message type and no `API_SCHEMA_VERSION` change.
+- The existing app broadcasts carry the change: the pause and the resume each send the whole session (`session-paused`, `session-resumed`), and the resumed payload already shows the new owner. There is no new message type and no `API_SCHEMA_VERSION` change.
+
+### Response and status codes
+
+- `200` with `outcome: 'converted'`, the resumed session, the moved artifact and bookmark ids, the cancelled wakeups (`cancelledWakeupsRestored: false`) and the id of the worker that received the handoff.
+- `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks, `403` for a caller who is not `createdBy`, `404` for an unknown session.
+- `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race or a conversion already running in this process (nothing was changed or deleted).
+- `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent.
 
 ### Decision table
 
