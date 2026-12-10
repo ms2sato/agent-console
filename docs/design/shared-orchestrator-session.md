@@ -352,6 +352,79 @@ No user-facing component is added or moved. See [`html-artifacts.md`](html-artif
 
 This open model matches the "small-team coordination hub" usage described in `docs/strategy/strategy-overview.md` §5 (small-team orchestration). Participant restrictions, role-based access, and admin-only creation can be layered on later via a `sessions.visibility` / `participants` table extension — out of scope for the initial design.
 
+## Converting a Personal Session to a Shared Session (in development)
+
+A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. This is the server side only; the button and dialog are a separate step (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)). It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
+
+Owner decisions (2026-12-11): the agent's conversation history is **not** copied and the session memo is the handoff; output already stored on the server stays visible; past artifacts move; there is no shared-to-personal conversion in this version.
+
+### Who may convert
+
+Checked in this order, and the first failure wins:
+
+1. `AUTH_MODE` is `multi-user`, otherwise 400.
+2. The caller is exactly `session.createdBy`, otherwise 403. This is stricter than `canOperateSession`.
+3. `session.createdBy` is not already a registered shared account, otherwise an explicit "already shared" error.
+4. The session is a worktree session, otherwise 400. Quick sessions cannot be shared.
+5. The repository has a bound shared account and its registry entry is resolvable, otherwise 400.
+
+On success `initiated_by` becomes the converting user.
+
+### Sequence
+
+1. Pause the session if it is running, list its conditional wakeups (read only), then compose the handoff text with that list.
+2. Snapshot the exact previous values: session `createdBy`, `initiatedBy`, `initialPrompt`, `initialPromptDelivered`; per agent or embedded worker `sdkSessionId` and `deliverInitialPromptOnActivation`; and the ids of the artifacts and bookmarks to move.
+3. **Copy** (not move) each artifact file to the shared account's directory. Only rows with this `source_session_id` and a `user_id` equal to the previous owner are eligible. A copy whose destination exists is skipped, so a retry is safe.
+4. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write the per-worker and initial-prompt fields.
+5. After commit: delete the old artifact files, then cancel the session's conditional wakeups. The current set is queried again here instead of reusing the list from step 1, so a wakeup created in between is cancelled too. The response reports the set actually cancelled, which may contain more than the handoff text names.
+6. Resume as the shared account.
+
+**Lost race.** When the compare-and-set updates zero rows, the request returns a conflict error and deletes nothing. Both racers copy the same bytes to the same destination, so the loser cannot tell its copy from the winner's.
+
+**Resume failure.** The snapshot is written back for exactly the recorded ids, never from a new query; artifact files are copied back before their rows are reassigned; and the session resumes as the previous owner. Cancelled wakeups are not restored, and the response says so. If that second resume also fails, the response reports that ownership was reverted and the session is paused. A session is never left paused under the new owner without saying so.
+
+**Server stops midway.** Before the commit the same request can simply be sent again. After the commit, an ordinary resume must produce the same fresh start and handoff as the conversion's own resume.
+
+### Fresh start under the new account
+
+| Worker | Agent memory after conversion | Output on screen |
+|---|---|---|
+| Claude Code (terminal) | new conversation, starts from the handoff | stays |
+| Embedded, claude-sdk engine | new conversation, starts from the handoff | stays |
+| Embedded, openai-api engine | continues, because it is rebuilt from the server transcript | stays |
+
+`resetWorkerOutput` is not called.
+
+Setting `sdk_session_id` to `null` on a terminal agent is not safe: a `null` id with the `continue` intent renders `-c`, which could attach to an unrelated conversation of the shared account. So each terminal agent worker gets a reserved sentinel string in the existing `sdk_session_id` column, and embedded workers get plain `null`. No DDL is involved.
+
+- **One shared check** turns the sentinel into a fresh start. Every terminal-agent activation path ends in `WorkerManager.activateAgentWorkerPty`, so the check lives there and no call site is patched. The six `resolveStartupIntent` callers (`session-pause-resume-service.ts` resume; `worker-lifecycle-manager.ts` create, revive, restart, embedded-to-terminal restart, restore) are listed with their disposition in the PR that implements this.
+- The sentinel must never reach a rendered command, as `--resume`, `--session-id` or otherwise. It is replaced by a real id on activation.
+- Resume-style callers resolve `continue` and pass no `initialPrompt`. The check therefore re-resolves the startup intent as a fresh start from the session's own prompt state, so the handoff is delivered. **Status: the exact shape of this check is awaiting the Architect's ruling and will be confirmed here before the code lands.**
+- Workers with a legacy `null` id that were never converted behave exactly as today.
+
+### Handoff
+
+The text says the session was converted, by whom and when, includes the memo content or "(none left)", and lists the cancelled wakeups. It also mentions the known file-mode limit below. It is delivered through the existing initial-prompt mechanism.
+
+- If the original initial prompt was already delivered, the handoff replaces it. If it is still pending, the handoff is placed before it.
+- Exactly one worker receives it: the first-created agent worker, with an embedded agent preferred if both kinds exist. `deliverInitialPromptOnActivation` is explicitly set to `false` on every other agent worker in the same transaction.
+
+### Identity and files
+
+- Conditional wakeups exist only in memory and keep the username from creation time. They are cancelled, because otherwise a script in a worktree the whole team can write to would keep running as the previous owner.
+- The shared account needs a git `safe.directory` entry for the session's worktree path, in addition to the existing one for the source repository (`bootstrapSafeDirectoryForUser`, idempotent). That this is enough for git's ownership check is unverified until the real smoke runs.
+- Files the previous owner created with mode `0600` or `0700` in the worktree are not changed. This is a known limit, mentioned in the handoff text.
+- TODOs, the memo, timers, uploads and worker output need no change.
+- The existing `session-updated` broadcast carries the change; there is no new message type and no `API_SCHEMA_VERSION` change.
+
+### Decision table
+
+| Operation | UI | REST | MCP |
+|---|---|---|---|
+| Convert a personal session to shared | not here: Issue #2385 | do: `POST /api/sessions/:id/convert-to-shared` | not here: changing which account a session runs as is a person's decision, and no MCP tool creates shared sessions either |
+| Convert shared to personal | not here: owner decision, not in this version | not here: same reason | not here: same reason |
+| Roll back after a failed resume | not here: internal | not here: internal; the result is reported in the convert response | not here: internal |
+
 ## Data Storage (Unchanged)
 
 - All session rows live in the server-side `data.db`.
