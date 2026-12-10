@@ -779,7 +779,7 @@ export class WorktreeService {
    * creation; the subsequent `git worktree add` will surface a clearer
    * `dubious ownership` error if the bootstrap was actually needed.
    */
-  private async bootstrapSafeDirectoryForUser(
+  async bootstrapSafeDirectoryForUser(
     username: string,
     repoPath: string,
   ): Promise<void> {

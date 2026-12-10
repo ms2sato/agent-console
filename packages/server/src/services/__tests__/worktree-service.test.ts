@@ -3842,4 +3842,26 @@ detached
       });
     });
   });
+
+  describe('bootstrapSafeDirectoryForUser (public since Issue #2384)', () => {
+    it('runs one guarded add as the given user, checking for an existing entry first, so a repeat call is harmless', async () => {
+      const { WorktreeService } = await import(`../worktree-service.js?v=${++importCounter}`);
+      const service = new WorktreeService({
+        worktreeRepository: mockRepo,
+        runAsUserImpl: runAsUserMock.runAsUserImpl,
+      });
+
+      await service.bootstrapSafeDirectoryForUser('shared-acct', "/wt/it's");
+      await service.bootstrapSafeDirectoryForUser('shared-acct', "/wt/it's");
+
+      const calls = runAsUserMock.calls.filter((c) => c.command.includes('safe.directory'));
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(call.username).toBe('shared-acct');
+        // The add only runs when the exact path is not already listed.
+        expect(call.command).toMatch(/^if ! git config --global --get-all safe\.directory .*grep -Fxq .*; then git config --global --add safe\.directory .*; fi$/);
+        expect(call.command).toContain("'/wt/it'");
+      }
+    });
+  });
 });

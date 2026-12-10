@@ -2506,6 +2506,22 @@ export class SessionManager {
   }
 
   /**
+   * Read a session's memo whether the session is live or paused. `readMemo`
+   * needs the in-memory session; the owner conversion reads the memo of a
+   * session that may already be paused. Null when there is no memo or no such
+   * session.
+   */
+  async readMemoOfLiveOrPausedSession(sessionId: string): Promise<string | null> {
+    const live = this.sessions.get(sessionId);
+    if (live) {
+      return this.memoService.readMemo(sessionId, this.getPathResolverForSession(live));
+    }
+    const persisted = await this.sessionRepository.findById(sessionId);
+    if (!persisted) return null;
+    return this.memoService.readMemo(sessionId, this.getPathResolverForPersistedSession(persisted));
+  }
+
+  /**
    * Update session metadata (title)
    */
   async updateSessionMetadata(

@@ -127,3 +127,50 @@ export async function deleteArtifactFile(userId: string, artifactId: string): Pr
   }
   logger.debug({ userId, artifactId }, 'Artifact file deleted');
 }
+
+/** Outcome of {@link copyArtifactFile}. */
+export type CopyArtifactFileResult = 'copied' | 'skipped-exists' | 'source-missing';
+
+/**
+ * Copy an artifact's file from one user's directory to another's, byte for
+ * byte, keeping the same artifact id (so the artifact URL does not change).
+ *
+ * A destination that already exists is left alone (`skipped-exists`), which
+ * makes a retry after a failure between the copy and the database commit safe,
+ * and lets two concurrent conversions copy the same bytes to the same place.
+ * The bytes are written to a temp file in the destination directory and moved
+ * over the destination, so an existing destination is always complete. A
+ * missing source (a row without its file) is reported, not thrown. The source
+ * is never touched.
+ */
+export async function copyArtifactFile(
+  fromUserId: string,
+  toUserId: string,
+  artifactId: string,
+): Promise<CopyArtifactFileResult> {
+  const sourcePath = getArtifactFilePath(fromUserId, artifactId);
+  const destinationPath = getArtifactFilePath(toUserId, artifactId);
+  if (await Bun.file(destinationPath).exists()) {
+    return 'skipped-exists';
+  }
+  const source = Bun.file(sourcePath);
+  if (!(await source.exists())) {
+    return 'source-missing';
+  }
+  const tempPath = `${destinationPath}.tmp-${crypto.randomUUID()}`;
+  try {
+    await Bun.write(tempPath, source);
+    await moveFileAtomically(tempPath, destinationPath);
+  } catch (err) {
+    try {
+      await Bun.file(tempPath).delete();
+    } catch (cleanupErr) {
+      if (!(cleanupErr instanceof Error && 'code' in cleanupErr && (cleanupErr as NodeJS.ErrnoException).code === 'ENOENT')) {
+        logger.warn({ err: cleanupErr, artifactId, toUserId }, 'Failed to remove the temp file after a failed artifact copy');
+      }
+    }
+    throw err;
+  }
+  logger.debug({ fromUserId, toUserId, artifactId }, 'Artifact file copied');
+  return 'copied';
+}

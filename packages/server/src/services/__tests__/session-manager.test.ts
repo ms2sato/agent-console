@@ -3530,6 +3530,33 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('readMemoOfLiveOrPausedSession (Issue #2384)', () => {
+    it('reads the memo of a live session and of the same session after it is paused', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      await manager.writeMemo(created.id, 'remember this');
+
+      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
+
+      const paused = await manager.pauseSession(created.id);
+      expect(paused.paused).toBe(true);
+      expect(manager.getSession(created.id)).toBeUndefined();
+      // `readMemo` needs the in-memory session; this variant must still find it.
+      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
+    });
+
+    it('returns null for an unknown session', async () => {
+      const manager = await getSessionManager();
+      expect(await manager.readMemoOfLiveOrPausedSession('nope')).toBeNull();
+    });
+  });
+
   describe('getSession', () => {
     it('should return session by id', async () => {
       const manager = await getSessionManager();

@@ -19,6 +19,7 @@ import {
   moveFileAtomically,
   readArtifactFile,
   deleteArtifactFile,
+  copyArtifactFile,
 } from '../artifact-storage.js';
 import { getArtifactFilePath } from '../config.js';
 
@@ -147,6 +148,37 @@ describe('artifact-storage', () => {
       // No temp file survives the failure (the temp was written before the move failed).
       expect(listDir(dir).filter((name) => name.includes('.tmp-'))).toEqual([]);
       expect(listDir(dir)).toEqual(['artifact-r3.html']);
+    });
+  });
+
+  describe('copyArtifactFile (Issue #2384)', () => {
+    it('copies the exact bytes to the destination owner and leaves the source in place', async () => {
+      written.push({ userId: 'user-c1', artifactId: 'a-c1' }, { userId: 'user-c1-dest', artifactId: 'a-c1' });
+      const bytes = '<p>\u00e9 bytes \u2713</p>';
+      await writeArtifactFile('user-c1', 'a-c1', bytes);
+
+      expect(await copyArtifactFile('user-c1', 'user-c1-dest', 'a-c1')).toBe('copied');
+
+      expect(await readArtifactFile('user-c1-dest', 'a-c1')).toBe(bytes);
+      expect(await readArtifactFile('user-c1', 'a-c1')).toBe(bytes);
+      const dir = path.dirname(getArtifactFilePath('user-c1-dest', 'a-c1'));
+      expect([...new Bun.Glob('*').scanSync({ cwd: dir, dot: true })]).toEqual(['a-c1.html']);
+    });
+
+    it('does not overwrite a destination that already exists (a retry or a concurrent winner)', async () => {
+      written.push({ userId: 'user-c2', artifactId: 'a-c2' }, { userId: 'user-c2-dest', artifactId: 'a-c2' });
+      await writeArtifactFile('user-c2', 'a-c2', '<p>source</p>');
+      await writeArtifactFile('user-c2-dest', 'a-c2', '<p>already there</p>');
+
+      expect(await copyArtifactFile('user-c2', 'user-c2-dest', 'a-c2')).toBe('skipped-exists');
+
+      expect(await readArtifactFile('user-c2-dest', 'a-c2')).toBe('<p>already there</p>');
+    });
+
+    it('reports a missing source and creates nothing', async () => {
+      written.push({ userId: 'user-c3-dest', artifactId: 'a-c3' });
+      expect(await copyArtifactFile('user-c3', 'user-c3-dest', 'a-c3')).toBe('source-missing');
+      expect(await readArtifactFile('user-c3-dest', 'a-c3')).toBeNull();
     });
   });
 });
