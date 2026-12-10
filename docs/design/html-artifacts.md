@@ -7,7 +7,7 @@ Status: **Draft — normative once merged.** Owner request 2026-08-16; design se
 Users have AI agents produce HTML (reports, dashboards, interactive visualizations) and want to upload it to agent-console and view it in a browser. Requirements, as settled with the owner:
 
 1. A tool that accepts HTML content and returns a **URL** for viewing.
-2. Created artifacts are browsable as **per-user history**.
+2. Created artifacts are browsable as **per-user history** (the caller's own, plus those of any registered shared account, §7a).
 3. **Any logged-in user may view** any artifact (internal service; no unauthenticated URLs, no per-artifact ACL in v1).
 4. **JavaScript in artifacts must execute** — the owner explicitly chose interactive artifacts over a safer static-only v1.
 5. Size: inline content up to **5 MiB** per artifact.
@@ -124,7 +124,7 @@ Artifacts are user-scoped by requirement (per-user history), not session-scoped:
 - Bytes: `<AGENT_CONSOLE_HOME>/artifacts/<users.id>/<artifactId>.html` — a new namespace, deliberately parallel to (not inside) `repositories/`.
 - Metadata: a new `artifacts` table — `id` (UUID PK), `user_id` (FK `users.id`), `title`, `created_at`, `size_bytes`, `source_session_id` (nullable). Originally provenance-only; §4.2 (Issue #1370) added a read path over it — the column is populated at creation time regardless, so no migration or backfill was needed when that read path landed.
 
-Lifecycle (pre-pr-completeness Q7, answered at design time): **created** by the tool (§6); **read** by the serving endpoint and the history list; **updated** in place by the owning user (section 5.4); **deleted** by the owning user (UI delete; optionally an MCP delete tool at AC time) — deletion removes the row and the file together; **never** auto-expired in v1. Files are written by the server process and owned by it — no elevation anywhere in this feature (multi-user viewers go through HTTP, never the filesystem). The deletion story ships in the same phase as the creation story.
+Lifecycle (pre-pr-completeness Q7, answered at design time): **created** by the tool (§6); **read** by the serving endpoint and the history list; **updated** in place by the owning user (section 5.4); **deleted** by the owning user, or by any authenticated user when the owner is a registered shared account (§7a) (UI delete; optionally an MCP delete tool at AC time) — deletion removes the row and the file together; **never** auto-expired in v1. Files are written by the server process and owned by it — no elevation anywhere in this feature (multi-user viewers go through HTTP, never the filesystem). The deletion story ships in the same phase as the creation story.
 
 ### 5.2 Attribution — the session ownership chain, never the caller identity
 
