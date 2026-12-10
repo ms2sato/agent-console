@@ -642,10 +642,10 @@ describe('WorkerManager', () => {
       /** A manager whose prompt-file write goes through a recording fake (no real subprocess). */
       function buildPromptCapturingManager(): { wm: WorkerManager; writes: string[] } {
         const writes: string[] = [];
-        const fake = (async (callOpts: { command: string; stdin?: string }) => {
-          if (callOpts.command.includes('cat >')) writes.push(callOpts.stdin ?? '');
+        const fake: typeof import('../privilege-elevation.js').runAsUser = async (callOpts) => {
+          if (callOpts.command.includes('cat >')) writes.push(typeof callOpts.stdin === 'string' ? callOpts.stdin : new TextDecoder().decode(callOpts.stdin));
           return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
-        }) as unknown as typeof import('../privilege-elevation.js').runAsUser;
+        };
         const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
         const wm = new WorkerManager(userMode, agentManager, new WorkerOutputFileManager(), undefined, undefined, fake);
         return { wm, writes };

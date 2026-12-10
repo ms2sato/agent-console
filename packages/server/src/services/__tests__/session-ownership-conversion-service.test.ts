@@ -16,6 +16,7 @@ import { sql, type Kysely } from 'kysely';
 import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
+import { $ } from 'bun';
 import type { ConditionalWakeupInfo, Session } from '@agent-console/shared';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
@@ -30,10 +31,11 @@ import {
 } from '../session-ownership-conversion-service.js';
 import { FRESH_START_SDK_SESSION_ID, resolveStartupIntent } from '../startup-intent.js';
 import { hasUndeliveredInitialPrompt } from '../embedded-agent-worker-service.js';
-import { copyArtifactFile, readArtifactFile, writeArtifactFile } from '../../lib/artifact-storage.js';
+import { copyArtifactFile, deleteArtifactFile, readArtifactFile, writeArtifactFile } from '../../lib/artifact-storage.js';
 import { getArtifactFilePath } from '../../lib/config.js';
 import {
   ForbiddenError,
+  InternalError,
   NotFoundError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
@@ -65,6 +67,7 @@ type Fault = 'workers-update' | 'sessions-restore';
 
 describe('SessionOwnershipConversionService', () => {
   const originalHome = process.env.AGENT_CONSOLE_HOME;
+  let scratchHome: string;
   let db: Kysely<Database>;
   let repo: SqliteSessionRepository;
   let calls: string[];
@@ -78,7 +81,8 @@ describe('SessionOwnershipConversionService', () => {
   let sharedEntryResolvable: boolean;
 
   beforeEach(async () => {
-    process.env.AGENT_CONSOLE_HOME = path.join(os.tmpdir(), `agent-console-conversion-test-${randomUUID()}`);
+    scratchHome = path.join(os.tmpdir(), `agent-console-conversion-test-${randomUUID()}`);
+    process.env.AGENT_CONSOLE_HOME = scratchHome;
     db = await createDatabaseForTest();
     repo = new SqliteSessionRepository(db);
     calls = [];
@@ -98,9 +102,18 @@ describe('SessionOwnershipConversionService', () => {
         .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: ts, updated_at: ts })
         .execute();
     }
+    for (const id of [SHARED, OTHER]) {
+      await db.insertInto('shared_accounts').values({ user_id: id, created_by: null }).execute();
+    }
+    await db
+      .insertInto('repositories')
+      .values({ id: REPO_ID, name: REPO_ID, path: '/repo-1', shared_account_user_id: SHARED })
+      .execute();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // The artifact files are real files under a per-test scratch home; remove them.
+    await $`rm -r -f ${scratchHome}`.quiet();
     if (originalHome !== undefined) process.env.AGENT_CONSOLE_HOME = originalHome;
     else delete process.env.AGENT_CONSOLE_HOME;
   });
@@ -668,6 +681,71 @@ describe('SessionOwnershipConversionService', () => {
     });
   });
 
+  describe('git trust and repository binding are settled before the commit', () => {
+    it('a strict safe.directory failure aborts before the commit: nothing changes, nothing is deleted, the session resumes as its owner', async () => {
+      await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
+      wakeups = [wakeup('wk-1')];
+      const before = await dump();
+      const service = makeService({
+        bootstrapSafeDirectory: async () => {
+          throw new InternalError('Could not set up git trust (safe.directory) for the shared account: exit code 1');
+        },
+      });
+
+      const err = await service.convert(SID, CALLER).catch((e) => e);
+
+      expect(err).toBeInstanceOf(InternalError);
+      expect(err.statusCode).toBe(500);
+      expect(err.message).toContain('safe.directory');
+      expect(await dump()).toEqual(before);
+      expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
+      expect(await readArtifactFile(SHARED, 'art-1')).toBeNull(); // the copy had not started
+      expect(calls).not.toContain('cancel-wakeups');
+      expect(wakeups.map((w) => w.id)).toEqual(['wk-1']);
+      expect(ownerSeenByResume).toEqual([PREV]);
+    });
+
+    it('a repository rebound to another account after authorization gives a conflict and changes nothing', async () => {
+      await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
+      const before = await dump();
+      const reposBefore = await db.selectFrom('repositories').selectAll().execute();
+      const service = makeService({
+        // Runs between authorization and the commit.
+        copyArtifactFileImpl: async (from, to, id) => {
+          const result = await copyArtifactFile(from, to, id);
+          await db.updateTable('repositories').set({ shared_account_user_id: OTHER }).where('id', '=', REPO_ID).execute();
+          return result;
+        },
+      });
+
+      const err = await service.convert(SID, CALLER).catch((e) => e);
+
+      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(err.message).toContain('binding changed');
+      const reposAfter = await db.selectFrom('repositories').selectAll().execute();
+      expect(reposAfter).toEqual(reposBefore.map((r) => ({ ...r, shared_account_user_id: OTHER })));
+      expect(await dump()).toEqual(before);
+      expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
+      expect(calls).not.toContain('cancel-wakeups');
+      expect(ownerSeenByResume).toEqual([PREV]);
+    });
+
+    it('a repository whose binding is removed after authorization also conflicts', async () => {
+      await seedWorktreeSession();
+      const before = await dump();
+      const service = makeService({
+        bootstrapSafeDirectory: async () => {
+          await db.updateTable('repositories').set({ shared_account_user_id: null }).where('id', '=', REPO_ID).execute();
+        },
+      });
+      const err = await service.convert(SID, CALLER).catch((e) => e);
+      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(await dump()).toEqual(before);
+    });
+  });
+
   // ---------- resume failure and rollback ----------
 
   describe('resume failure', () => {
@@ -747,6 +825,35 @@ describe('SessionOwnershipConversionService', () => {
       expect(result.outcome).toBe('rolled-back');
       expect(await ownerOf('artifacts', 'art-late')).toBe(SHARED);
       expect(await ownerOf('artifacts', 'art-1')).toBe(PREV);
+    });
+
+    it('a rollback that finds the artifact file at neither path reports rollback-failed and leaves the rows alone', async () => {
+      await seedForRollback();
+      let attempt = 0;
+      const service = makeService({
+        resumeSession: async (id) => {
+          calls.push('resume');
+          attempt += 1;
+          if (attempt === 1) {
+            // The shared copy vanishes after the commit (the old file went with the commit).
+            await deleteArtifactFile(SHARED, 'art-1');
+            return null;
+          }
+          live.add(id);
+          return { session: buildWorktreeSession({ id }) as Session };
+        },
+      });
+
+      const result = await service.convert(SID, CALLER);
+
+      expect(result.outcome).toBe('rollback-failed');
+      if (result.outcome !== 'rollback-failed') throw new Error('unreachable');
+      expect(result.message).toContain('art-1');
+      expect(result.message).toContain('NOT be reverted');
+      // Ownership was not claimed back: the row still follows the file's last known home.
+      expect((await sessionRow()).created_by).toBe(SHARED);
+      expect(await ownerOf('artifacts', 'art-1')).toBe(SHARED);
+      expect(attempt).toBe(1); // no resume as the previous owner was attempted
     });
 
     it('a failure of the second resume is reported as "ownership reverted, session paused"', async () => {
@@ -983,6 +1090,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(prompt).not.toContain('wk-between');
       // ...the response names what was actually cancelled, including the wakeup created in between.
       expect(result.cancelledWakeups.map((w) => w.id).sort()).toEqual(['wk-before', 'wk-between']);
+      expect(result.cancelledWakeups.every((w) => w.status === 'cancelled')).toBe(true);
       expect(result.cancelledWakeupsRestored).toBe(false);
       expect(calls.indexOf('cancel-wakeups')).toBeGreaterThan(calls.indexOf('pause'));
       expect(calls.indexOf('cancel-wakeups')).toBeLessThan(calls.indexOf('resume'));

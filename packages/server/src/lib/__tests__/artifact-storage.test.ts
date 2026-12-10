@@ -175,6 +175,23 @@ describe('artifact-storage', () => {
       expect(await readArtifactFile('user-c2-dest', 'a-c2')).toBe('<p>already there</p>');
     });
 
+    it('never overwrites a destination that appears after the existence check, and leaves no temp file', async () => {
+      written.push({ userId: 'user-c4', artifactId: 'a-c4' }, { userId: 'user-c4-dest', artifactId: 'a-c4' });
+      await writeArtifactFile('user-c4', 'a-c4', '<p>source</p>');
+
+      const result = await copyArtifactFile('user-c4', 'user-c4-dest', 'a-c4', {
+        // The winner publishes between this call's check and its publication.
+        afterExistenceCheck: async () => {
+          await writeArtifactFile('user-c4-dest', 'a-c4', '<p>winner</p>');
+        },
+      });
+
+      expect(result).toBe('skipped-exists');
+      expect(await readArtifactFile('user-c4-dest', 'a-c4')).toBe('<p>winner</p>');
+      const dir = path.dirname(getArtifactFilePath('user-c4-dest', 'a-c4'));
+      expect([...new Bun.Glob('*').scanSync({ cwd: dir, dot: true })]).toEqual(['a-c4.html']);
+    });
+
     it('reports a missing source and creates nothing', async () => {
       written.push({ userId: 'user-c3-dest', artifactId: 'a-c3' });
       expect(await copyArtifactFile('user-c3', 'user-c3-dest', 'a-c3')).toBe('source-missing');

@@ -366,7 +366,7 @@ Checked in this order, and the first failure wins:
 2. The caller is exactly `session.createdBy`, otherwise 403. This is stricter than `canOperateSession`.
 3. `session.createdBy` is not already a registered shared account, otherwise an explicit "already shared" error.
 4. The session is a worktree session, otherwise 400. Quick sessions cannot be shared.
-5. The repository has a bound shared account and its registry entry is resolvable, otherwise 400.
+5. The repository has a bound shared account and its registry entry is resolvable, otherwise 400. The binding captured here is checked again inside the commit transaction (see the Sequence), because the repository can be rebound while the conversion pauses and copies.
 
 On success `initiated_by` becomes the converting user.
 
@@ -374,8 +374,8 @@ On success `initiated_by` becomes the converting user.
 
 1. Pause the session if it is running, list its conditional wakeups (read only), then compose the handoff text with that list.
 2. Snapshot the exact previous values: session `createdBy`, `initiatedBy`, `initialPrompt`, `initialPromptDelivered`; per agent or embedded worker `sdkSessionId` and `deliverInitialPromptOnActivation`; and the ids of the artifacts and bookmarks to move.
-3. **Copy** (not move) each artifact file to the shared account's directory. Only rows with this `source_session_id` and a `user_id` equal to the previous owner are eligible. A copy whose destination exists is skipped, so a retry is safe.
-4. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write the per-worker and initial-prompt fields.
+3. **Copy** (not move) each artifact file to the shared account's directory. Only rows with this `source_session_id` and a `user_id` equal to the previous owner are eligible. A copy whose destination exists is skipped, so a retry is safe. Before the first copy the shared account's `safe.directory` entry for the worktree is established strictly: if it cannot be set up, the request fails with a 500 before the commit and nothing is changed or deleted.
+4. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write the per-worker and initial-prompt fields. In the same transaction, before any write, the repository's `shared_account_user_id` is read and must still equal the account captured at authorization, otherwise the request fails with the same conflict error as a lost race and the transaction rolls back.
 5. After commit: delete the old artifact files, then cancel the session's conditional wakeups. The current set is queried again here instead of reusing the list from step 1, so a wakeup created in between is cancelled too. The response reports the set actually cancelled, which may contain more than the handoff text names.
 6. Resume as the shared account.
 

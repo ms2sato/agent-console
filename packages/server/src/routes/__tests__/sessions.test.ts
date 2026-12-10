@@ -1936,12 +1936,19 @@ describe('Sessions API - POST/DELETE /api/sessions/:id/orchestrator-designation 
 describe('Sessions API - POST /api/sessions/:id/convert-to-shared (Issue #2384)', () => {
   type Convert = SessionOwnershipConversionService['convert'];
 
+  // The service is a class with private state, so a structural stub is bridged once, here:
+  // `Pick` keeps `convert` checked against the real signature.
+  function stubConversionService(convert: Convert): SessionOwnershipConversionService {
+    const stub: Pick<SessionOwnershipConversionService, 'convert'> = { convert };
+    return stub as SessionOwnershipConversionService;
+  }
+
   function buildApp(convert: Convert): Hono<AppBindings> {
     const app = new Hono<AppBindings>();
     app.use('*', async (c, next) => {
       c.set(
         'appContext',
-        asAppContext({ sessionOwnershipConversionService: { convert } as unknown as SessionOwnershipConversionService }),
+        asAppContext({ sessionOwnershipConversionService: stubConversionService(convert) }),
       );
       await next();
     });

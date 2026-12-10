@@ -1,3 +1,4 @@
+import { InternalError } from '../../lib/errors.js';
 import { describe, it, expect, beforeEach, afterEach, afterAll, spyOn } from 'bun:test';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -3843,25 +3844,86 @@ detached
     });
   });
 
-  describe('bootstrapSafeDirectoryForUser (public since Issue #2384)', () => {
-    it('runs one guarded add as the given user, checking for an existing entry first, so a repeat call is harmless', async () => {
+  describe('safe.directory bootstrap (Issue #2384)', () => {
+    const TRICKY_PATH = "/wt/it's here";
+    // The path as `shellEscape` writes it into the command.
+    const ESCAPED = `'/wt/it'\\''s here'`;
+
+    async function newService() {
       const { WorktreeService } = await import(`../worktree-service.js?v=${++importCounter}`);
-      const service = new WorktreeService({
+      return new WorktreeService({
         worktreeRepository: mockRepo,
         runAsUserImpl: runAsUserMock.runAsUserImpl,
       });
+    }
 
-      await service.bootstrapSafeDirectoryForUser('shared-acct', "/wt/it's");
-      await service.bootstrapSafeDirectoryForUser('shared-acct', "/wt/it's");
+    it('best-effort: runs the guarded add as the given user with the FULL escaped path in the lookup and in the add', async () => {
+      const service = await newService();
+
+      await service.bootstrapSafeDirectoryForUser('shared-acct', TRICKY_PATH);
+      await service.bootstrapSafeDirectoryForUser('shared-acct', TRICKY_PATH);
 
       const calls = runAsUserMock.calls.filter((c) => c.command.includes('safe.directory'));
       expect(calls).toHaveLength(2);
       for (const call of calls) {
         expect(call.username).toBe('shared-acct');
-        // The add only runs when the exact path is not already listed.
-        expect(call.command).toMatch(/^if ! git config --global --get-all safe\.directory .*grep -Fxq .*; then git config --global --add safe\.directory .*; fi$/);
-        expect(call.command).toContain("'/wt/it'");
+        // Exact command: a truncated or wrong path in either position cannot satisfy it.
+        expect(call.command).toBe(
+          `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${ESCAPED}; then git config --global --add safe.directory ${ESCAPED}; fi`,
+        );
       }
+    });
+
+    it('best-effort: a spawn failure and a non-zero exit are tolerated (worktree creation continues)', async () => {
+      const service = await newService();
+
+      runAsUserMock.responder.fn = async () => {
+        throw new Error('spawn exploded');
+      };
+      await expect(service.bootstrapSafeDirectoryForUser('shared-acct', '/wt/a')).resolves.toBeUndefined();
+
+      runAsUserMock.responder.fn = async () => ({ stdout: '', stderr: 'denied', exitCode: 1, timedOut: false, cwdFailed: false });
+      await expect(service.bootstrapSafeDirectoryForUser('shared-acct', '/wt/a')).resolves.toBeUndefined();
+    });
+
+    it('strict: succeeds on exit 0 and sends the same command as the best-effort variant', async () => {
+      const service = await newService();
+
+      await expect(service.ensureSafeDirectoryForUser('shared-acct', TRICKY_PATH)).resolves.toBeUndefined();
+
+      const call = runAsUserMock.calls.find((c) => c.command.includes('safe.directory'))!;
+      expect(call.username).toBe('shared-acct');
+      expect(call.command).toBe(
+        `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${ESCAPED}; then git config --global --add safe.directory ${ESCAPED}; fi`,
+      );
+    });
+
+    it('strict: a non-zero exit throws an InternalError naming the cause', async () => {
+      const service = await newService();
+      runAsUserMock.responder.fn = async () => ({ stdout: '', stderr: 'permission denied\n', exitCode: 1, timedOut: false, cwdFailed: false });
+
+      const err = await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a').catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(InternalError);
+      expect((err as InternalError).statusCode).toBe(500);
+      expect((err as InternalError).message).toContain('safe.directory');
+      expect((err as InternalError).message).toContain('exit code 1: permission denied');
+    });
+
+    it('strict: a timeout and a spawn failure also throw', async () => {
+      const service = await newService();
+
+      runAsUserMock.responder.fn = async () => ({ stdout: '', stderr: '', exitCode: 137, timedOut: true, cwdFailed: false });
+      const timedOut = await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a').catch((e: unknown) => e);
+      expect(timedOut).toBeInstanceOf(InternalError);
+      expect((timedOut as InternalError).message).toContain('timed out');
+
+      runAsUserMock.responder.fn = async () => {
+        throw new Error('spawn exploded');
+      };
+      const spawnFailed = await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a').catch((e: unknown) => e);
+      expect(spawnFailed).toBeInstanceOf(InternalError);
+      expect((spawnFailed as InternalError).message).toContain('spawn exploded');
     });
   });
 });

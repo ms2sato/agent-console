@@ -322,7 +322,7 @@ function buildSessionOwnershipConversionService(deps: {
     resumeSession: (sessionId) => sessionManager.resumeSession(sessionId),
     readMemo: (sessionId) => sessionManager.readMemoOfLiveOrPausedSession(sessionId),
     conditionalWakeups: conditionalWakeupManager,
-    bootstrapSafeDirectory: (username, path) => worktreeService.bootstrapSafeDirectoryForUser(username, path),
+    bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
   });
 }
 

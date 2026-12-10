@@ -28,6 +28,10 @@ import { WorkerManager } from '../worker-manager.js';
 import { SingleUserMode } from '../user-mode.js';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
 import { SessionOwnershipConversionService } from '../session-ownership-conversion-service.js';
+import { SessionConverterService } from '../session-converter-service.js';
+import { NULL_USERNAME_LOOKUP } from '../username-lookup.js';
+import type { MessageService } from '../message-service.js';
+import type { runAsUser } from '../privilege-elevation.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
@@ -41,10 +45,17 @@ const PREV = 'user-prev';
 const SHARED = 'user-shared';
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
 
+// MessageService is a class with private fields; the stub is typed as Partial<> so the provided
+// method is checked against the real class, and bridged once here.
+function asMessageService(stub: Partial<MessageService>): MessageService {
+  return stub as MessageService;
+}
+
 describe('SessionOwnershipConversionService: rendered agent commands', () => {
   const ptyFactory = createMockPtyFactory(30000);
   let agentManager: AgentManager;
   let promptWrites: string[];
+  let workerManager: WorkerManager;
 
   beforeEach(async () => {
     await closeDatabase();
@@ -63,6 +74,11 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: ts, updated_at: ts })
         .execute();
     }
+    await db.insertInto('shared_accounts').values({ user_id: SHARED, created_by: null }).execute();
+    await db
+      .insertInto('repositories')
+      .values({ id: 'repo-1', name: 'repo-1', path: '/repo-1', shared_account_user_id: SHARED })
+      .execute();
     await new SqliteSessionRepository(db).save(
       buildPersistedWorktreeSession({
         id: SID,
@@ -99,37 +115,47 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
 
   /** A real worker manager whose prompt-file write goes through a recording fake (no subprocess). */
   function buildWorkerManager(): WorkerManager {
-    const fake = (async (callOpts: { command: string; stdin?: string }) => {
-      if (callOpts.command.includes('cat >')) promptWrites.push(callOpts.stdin ?? '');
+    const fake: typeof runAsUser = async (callOpts) => {
+      if (callOpts.command.includes('cat >')) promptWrites.push(typeof callOpts.stdin === 'string' ? callOpts.stdin : new TextDecoder().decode(callOpts.stdin));
       return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
-    }) as unknown as typeof import('../privilege-elevation.js').runAsUser;
+    };
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
-    return new WorkerManager(userMode, agentManager, new WorkerOutputFileManager(), undefined, undefined, fake);
+    workerManager = new WorkerManager(userMode, agentManager, new WorkerOutputFileManager(), undefined, undefined, fake);
+    return workerManager;
   }
 
   /** The real resume service over the real repository and the real worker manager. */
   function buildResumeService(): SessionPauseResumeService {
     const sessions = new Map<string, InternalSession>();
     const sessionRepository = new SqliteSessionRepository(getDatabase());
+    const workers = buildWorkerManager();
+    const converter = new SessionConverterService({
+      repositoryDisplayLookup: { getRepositoryDisplayInfo: () => undefined },
+      sharedAccountLookup: { isSharedUserId: (id) => id === SHARED },
+      usernameLookup: NULL_USERNAME_LOOKUP,
+      toPublicWorker: (w) => workers.toPublicWorker(w),
+      toPersistedWorker: (w) => workers.toPersistedWorker(w),
+      getServerPid: () => 4242,
+    });
     const deps: SessionPauseResumeDeps = {
       getSession: (id) => sessions.get(id),
       setSession: (id, session) => { sessions.set(id, session); },
       deleteSession: (id) => { sessions.delete(id); },
       sessionRepository,
-      workerManager: buildWorkerManager(),
+      workerManager: workers,
       deactivateEmbeddedAgentWorker: async () => {},
       activateEmbeddedAgentWorker: async () => {},
       pathExists: async () => true,
       getRepositoryEnvVars: async () => ({}),
       getPathResolverForSession: () => new SessionDataPathResolver(`${CONFIG_DIR}/_quick`, CONFIG_DIR),
-      toPublicSession: (s) => buildWorktreeSession({ id: s.id }) as Session,
-      toPersistedSessionWithServerPid: (s, serverPid) => buildPersistedWorktreeSession({ id: s.id, locationPath: s.locationPath, serverPid, workers: [] }),
+      toPublicSession: (s) => converter.toPublicSession(s),
+      toPersistedSessionWithServerPid: (s, serverPid) => converter.toPersistedSessionWithServerPid(s, serverPid),
       persistedToPublicSession: (p) => buildWorktreeSession({ id: p.id }) as Session,
       getWorkerActivityState: () => undefined,
       getSessionLifecycleCallbacks: () => undefined,
       getWebSocketCallbacks: () => null,
       notificationManager: null,
-      messageService: { clearSession: mock(() => {}) } as unknown as SessionPauseResumeDeps['messageService'],
+      messageService: asMessageService({ clearSession: mock(() => {}) }),
       userRepository: null,
       resolveSpawnUsername: async () => 'testuser',
       startBranchWatching: async () => {},
@@ -214,28 +240,55 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   it('an ordinary resume after a stop between the commit and the resume produces the same fresh start and handoff', async () => {
     // The server "dies" inside the conversion's resume: the commit is done, nothing else is.
     let resumeReached!: () => void;
-    const reached = new Promise<void>((resolve) => { resumeReached = resolve; });
+    let failBarrier!: (err: unknown) => void;
+    const reached = new Promise<void>((resolve, reject) => { resumeReached = resolve; failBarrier = reject; });
+    let releaseResume!: () => void;
+    const pendingResume = new Promise<null>((resolve) => { releaseResume = () => resolve(null); });
     const service = buildConversionService(() => {
       resumeReached();
-      return new Promise<never>(() => {}); // never settles
+      return pendingResume;
     });
-    void service.convert(SID, { id: PREV, username: 'alice' });
-    await reached;
+    // Keep the conversion promise: an early rejection must reach the barrier wait, not vanish.
+    const conversion = service.convert(SID, { id: PREV, username: 'alice' });
+    conversion.catch(failBarrier);
 
-    // What the database holds now is what a restarted server finds.
-    const row = await getDatabase().selectFrom('sessions').where('id', '=', SID).selectAll().executeTakeFirstOrThrow();
-    expect(row.created_by).toBe(SHARED);
-    const workers = await getDatabase().selectFrom('workers').where('session_id', '=', SID).select(['id', 'sdk_session_id']).execute();
-    expect(workers.map((w) => w.sdk_session_id)).toEqual([FRESH_START_SDK_SESSION_ID, FRESH_START_SDK_SESSION_ID]);
-    expect(ptyFactory.instances).toHaveLength(0);
+    try {
+      await reached;
 
-    // Ordinary resume, by a brand-new resume service and worker manager.
-    const resumed = await buildResumeService().resumeSession(SID, false);
+      // What the database holds now is what a restarted server finds.
+      const row = await getDatabase().selectFrom('sessions').where('id', '=', SID).selectAll().executeTakeFirstOrThrow();
+      expect(row.created_by).toBe(SHARED);
+      const workers = await getDatabase().selectFrom('workers').where('session_id', '=', SID).select(['id', 'sdk_session_id']).execute();
+      expect(workers.map((w) => w.sdk_session_id)).toEqual([FRESH_START_SDK_SESSION_ID, FRESH_START_SDK_SESSION_ID]);
+      expect(ptyFactory.instances).toHaveLength(0);
 
-    expect(resumed).not.toBeNull();
-    expectFreshConversationCommands(renderedCommands());
-    expect(promptWrites).toHaveLength(1);
-    expect(promptWrites[0]).toContain('converted from a personal session');
-    expect(renderedCommands().filter((c) => c.includes('$(cat'))).toHaveLength(1);
+      // Ordinary resume, by a brand-new resume service and worker manager.
+      const resumed = await buildResumeService().resumeSession(SID, false);
+
+      expect(resumed).not.toBeNull();
+      const commands = renderedCommands();
+      expectFreshConversationCommands(commands);
+      expect(promptWrites).toHaveLength(1);
+      expect(promptWrites[0]).toContain('converted from a personal session');
+      expect(commands.filter((c) => c.includes('$(cat'))).toHaveLength(1);
+
+      // Both minted ids and the handoff state survive a reload from the repository.
+      const mintedIds = commands.map((c) => c.match(/--session-id '([^']+)'/)![1]).sort();
+      const reloaded = await new SqliteSessionRepository(getDatabase()).findById(SID);
+      expect(reloaded).not.toBeNull();
+      const agentWorkers = reloaded!.workers.filter((w) => w.type === 'agent');
+      expect(agentWorkers.map((w) => w.sdkSessionId).sort()).toEqual(mintedIds);
+      // The delivered mark is written by SessionManager's injected-prompt callback, which this
+      // fixture does not wire; so the reloaded state is the committed handoff, still owed to the
+      // first worker only.
+      expect(reloaded!.initialPrompt).toContain('converted from a personal session');
+      expect(reloaded!.initialPromptDelivered).toBe(false);
+      const byCreation = [...agentWorkers].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      expect(byCreation.map((w) => w.deliverInitialPromptOnActivation)).toEqual([true, false]);
+    } finally {
+      releaseResume();
+      // The conversion now finishes (its resume reported failure, so it rolls back); settle it.
+      await conversion.catch(() => {});
+    }
   });
 });

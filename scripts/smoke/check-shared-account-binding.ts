@@ -295,15 +295,23 @@ function resolveLeafPid(pid: number, maxDepth = 10): number {
 
 /**
  * Polls the first-child chain + owner until two consecutive readings agree
- * (the fork/exec chain has settled) or `timeoutMs` elapses, returning the
- * last reading either way.
+ * (the fork/exec chain has settled), returning that owner, or `undefined` when
+ * `timeoutMs` elapses without two agreeing readings. The last sample of an
+ * owner that never stabilised is NOT returned: it would be reported as a
+ * stable owner when it is only the last thing seen mid fork/exec.
  */
-export async function waitForStableOwner(pid: number, timeoutMs: number): Promise<string | undefined> {
+export async function waitForStableOwner(
+  pid: number,
+  timeoutMs: number,
+  // Test seams: the owner reader and the poll interval.
+  readOwner: (pid: number) => string | undefined = (p) => getProcOwnerUsername(resolveLeafPid(p)),
+  pollMs = 300,
+): Promise<string | undefined> {
   const deadline = Date.now() + timeoutMs;
   let lastOwner: string | undefined;
   let stableCount = 0;
   while (Date.now() < deadline) {
-    const owner = getProcOwnerUsername(resolveLeafPid(pid));
+    const owner = readOwner(pid);
     if (owner !== undefined && owner === lastOwner) {
       stableCount++;
       if (stableCount >= 2) return owner;
@@ -311,9 +319,9 @@ export async function waitForStableOwner(pid: number, timeoutMs: number): Promis
       stableCount = 0;
     }
     lastOwner = owner;
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, pollMs));
   }
-  return lastOwner;
+  return undefined;
 }
 
 async function main(): Promise<void> {

@@ -69,7 +69,11 @@
  *                       instances on a paused session so both reach the
  *                       compare-and-set. Exactly one succeeds, the other gets
  *                       the conflict error, and the winner's artifact file
- *                       still serves.
+ *                       still serves. In (e2) a barrier holds both racers until
+ *                       both snapshotted and a gate holds the winner before its
+ *                       resume until the loser settled; the loser's message
+ *                       must be the zero-row `another conversion won`, not the
+ *                       live-session guard's or the early owner check's.
  *
  * safe.directory (the one account-side effect): the conversion, and the
  * production worktree creation, add `safe.directory` lines to the accounts'
@@ -83,7 +87,14 @@
  *     suffix), so the first print carries a pattern scoped to this run's own
  *     disposable home, and the exact per-worktree command is printed again the
  *     moment each worktree exists, before the conversion that adds its entry.
- *   - Cleanup (always: try/finally and SIGINT) removes ONLY values this smoke
+ *   - The INVOKING user is a target too: repository registration runs the
+ *     server-side bootstrap, which adds the scratch repository path to the
+ *     server process user's own global git config. It is handled like A and B,
+ *     except that nothing switches account (a local `git config --global`, read
+ *     and removed through `runAsUser` with no username).
+ *   - Cleanup (always: try/finally and SIGINT; the SIGINT handler stays
+ *     installed until the cleanup ends, a second signal does not skip it, one
+ *     target failing does not skip the others) removes ONLY values this smoke
  *     added, each with the value-exact command (`--unset-all` with a regular
  *     expression that is anchored and escaped, so it matches that one value
  *     only), run through the real elevation helper `runAsUser`.
@@ -166,7 +177,7 @@ import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { chmod, rm, writeFile } from 'node:fs/promises';
 import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
 import { waitForStableOwner } from './check-shared-account-binding.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
@@ -271,6 +282,73 @@ export function findSafeDirectoryResidue(
     }
   }
   return [...found];
+}
+
+/**
+ * Which guard of the conversion service produced a `session_conversion_conflict`,
+ * read from the detail the service appends to the message. Only 'compare-and-set'
+ * is the zero-row update; the others reject earlier with the same error code.
+ */
+export type ConflictSource = 'compare-and-set' | 'live-session-guard' | 'owner-changed' | 'in-progress' | 'other';
+
+export function classifyConversionConflict(message: string): ConflictSource {
+  if (message.includes('another conversion won')) return 'compare-and-set';
+  if (message.includes('the session was resumed during the conversion')) return 'live-session-guard';
+  if (message.includes('the owner changed')) return 'owner-changed';
+  if (message.includes('another conversion of this session is in progress')) return 'in-progress';
+  return 'other';
+}
+
+/**
+ * Where this smoke may leave a `safe.directory` line. Account A and B are
+ * reached through the elevation helper. The INVOKING user (the server's service
+ * user) is not elevated: repository registration writes the scratch path to the
+ * server process user's own global git config.
+ */
+export interface SafeDirectoryTarget {
+  label: 'account A' | 'account B' | 'invoking user';
+  username: string;
+  elevated: boolean;
+}
+
+export function buildSafeDirectoryTargets(accountA: string, accountB: string, invokingUser: string): SafeDirectoryTarget[] {
+  return [
+    { label: 'account A', username: accountA, elevated: true },
+    { label: 'account B', username: accountB, elevated: true },
+    { label: 'invoking user', username: invokingUser, elevated: false },
+  ];
+}
+
+/** The manual command for a target: switched to the account for A and B, run as-is for the invoking user. */
+export function buildManualRemovalCommandForTarget(target: SafeDirectoryTarget, command: string): string {
+  return target.elevated ? buildManualRemovalCommand(target.username, command) : command;
+}
+
+/** Anchored, escaped pattern for any value under `root` (this run's scratch root). */
+export function buildScratchRootScopePattern(root: string): string {
+  return `^${escapeEre(root)}/.+$`;
+}
+
+export type GitConfigRead = { ok: true; lines: string[] } | { ok: false; reason: string };
+
+/**
+ * Interprets a `git config --global --get-all <key>` run. Only two outcomes are
+ * a real answer: exit 0 (the lines) and exit 1 with NOTHING on either stream
+ * (git's "key not present", an empty list). A timeout, any other exit code, or
+ * exit 1 that wrote anything (an unreadable or invalid config file) is a failed
+ * read, never an empty list: reading a failure as "no residue" would let the
+ * residue check pass on a config it could not see.
+ */
+export function interpretGitConfigGetAll(run: {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}): GitConfigRead {
+  if (run.timedOut) return { ok: false, reason: 'the read timed out' };
+  if (run.exitCode === 0) return { ok: true, lines: parseConfigLines(run.stdout) };
+  if (run.exitCode === 1 && run.stdout.trim().length === 0 && run.stderr.trim().length === 0) return { ok: true, lines: [] };
+  return { ok: false, reason: `git config exited ${run.exitCode}${run.stderr.trim() ? `: ${run.stderr.trim()}` : ''}` };
 }
 
 /** Parses `git config --get-all` stdout into its lines. */
@@ -385,9 +463,9 @@ async function main(): Promise<number> {
 
   // Read-only precondition (no account is touched): the invoking user and both
   // accounts must be members of the one group they have in common.
+  const whoami = Bun.spawnSync(['id', '-un']);
+  const invokingName = whoami.exitCode === 0 ? whoami.stdout.toString().trim() : os.userInfo().username;
   {
-    const whoami = Bun.spawnSync(['id', '-un']);
-    const invokingName = whoami.exitCode === 0 ? whoami.stdout.toString().trim() : os.userInfo().username;
     for (const [label, name] of [
       ['the invoking user', invokingName],
       ['account A', accountA],
@@ -423,10 +501,20 @@ async function main(): Promise<number> {
   }
   const scratchRoot = scratchResult.path;
   const prevUmask = scratchResult.prevUmask; // the umask from before this process changed it
-  const homeResult = await createDisposableMultiUserHome('ac-session-conversion-smoke-home-', { group: SHARED_GROUP });
+  // The scratch root exists from here on: any failure or throw while acquiring the
+  // second directory must release the first and restore the umask.
+  let homeResult: Awaited<ReturnType<typeof createDisposableMultiUserHome>>;
+  try {
+    homeResult = await createDisposableMultiUserHome('ac-session-conversion-smoke-home-', { group: SHARED_GROUP });
+  } catch (err) {
+    process.umask(prevUmask);
+    await rm(scratchRoot, { recursive: true, force: true }).catch(() => {});
+    console.error(`cannot run: building the disposable AGENT_CONSOLE_HOME threw: ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
   if (!homeResult.ok) {
     process.umask(prevUmask);
-    await rm(scratchRoot, { recursive: true, force: true });
+    await rm(scratchRoot, { recursive: true, force: true }).catch(() => {});
     console.error(`cannot run: cannot build a disposable AGENT_CONSOLE_HOME satisfying the multi-user data-root 2775 contract with group '${SHARED_GROUP}': ${homeResult.reason}`);
     return 2;
   }
@@ -440,20 +528,27 @@ async function main(): Promise<number> {
   // ---- FIRST OUTPUT: the manual removal commands, before any account is touched ----
   console.log('==> safe.directory lines this smoke may add, and the manual commands that remove them');
   console.log('    (value-exact: anchored, regex-escaped; each matches only that one value)');
-  for (const account of [accountA, accountB]) {
-    console.log(`  account ${account === accountA ? 'A' : 'B'} (${account}):`);
-    console.log(`    worktrees of this run (pattern scoped to this run's disposable home):`);
-    console.log(
-      `      ${buildManualRemovalCommand(account, buildUnsetCommandForPattern(buildWorktreeScopePattern(home)))}`,
-    );
+  const targets = buildSafeDirectoryTargets(accountA, accountB, invokingName);
+  for (const target of targets) {
+    console.log(`  ${target.label} (${target.username}${target.elevated ? '' : '; run locally, no account switch'}):`);
+    if (target.elevated) {
+      console.log(`    worktrees of this run (pattern scoped to this run's disposable home):`);
+      console.log(`      ${buildManualRemovalCommandForTarget(target, buildUnsetCommandForPattern(buildWorktreeScopePattern(home)))}`);
+    } else {
+      // Repository registration writes the scratch repository path here (server-side bootstrap).
+      console.log(`    scratch repositories of this run (pattern scoped to this run's scratch root):`);
+      for (const root of variantsOf(scratchRoot)) {
+        console.log(`      ${buildManualRemovalCommandForTarget(target, buildUnsetCommandForPattern(buildScratchRootScopePattern(root)))}`);
+      }
+    }
   }
   console.log('    the source repository path is printed exactly as soon as the scratch repository exists;');
   console.log('    each worktree path is printed exactly as soon as its worktree exists.');
   const printExactRemoval = (what: string, value: string): void => {
     for (const v of variantsOf(value)) {
       exactSafeDirPaths.add(v);
-      for (const account of [accountA, accountB]) {
-        console.log(`    [${what}] ${buildManualRemovalCommand(account, buildSafeDirectoryUnsetCommand(v))}`);
+      for (const target of targets) {
+        console.log(`    [${what}] [${target.label}] ${buildManualRemovalCommandForTarget(target, buildSafeDirectoryUnsetCommand(v))}`);
       }
     }
   };
@@ -465,18 +560,20 @@ async function main(): Promise<number> {
   const createdSessionIds: string[] = [];
   let scratchRepoCleanup: (() => Promise<void>) | undefined;
 
-  const readSafeDirectoryLines = async (account: string): Promise<string[] | null> => {
-    if (!runAsUserFn) return null;
-    const result = await runAsUserFn({
-      username: account,
-      command: 'git config --global --get-all safe.directory',
-      cwd: '/',
-      timeoutMs: 30_000,
-    });
-    if (result.timedOut) return null;
-    if (result.exitCode === 0) return parseConfigLines(result.stdout);
-    if (result.exitCode === 1 && result.stdout.trim().length === 0) return []; // git: key not present
-    return null;
+  /** The invoking user is read with `username: null`, the exact path the server's own bootstrap wrote it through (no account switch). */
+  const readSafeDirectoryLines = async (target: SafeDirectoryTarget): Promise<GitConfigRead> => {
+    if (!runAsUserFn) return { ok: false, reason: 'the elevation helper is not loaded' };
+    try {
+      const result = await runAsUserFn({
+        username: target.elevated ? target.username : null,
+        command: 'git config --global --get-all safe.directory',
+        cwd: '/',
+        timeoutMs: 30_000,
+      });
+      return interpretGitConfigGetAll(result);
+    } catch (err) {
+      return { ok: false, reason: `the read threw: ${err instanceof Error ? err.message : String(err)}` };
+    }
   };
 
   let cleanupPromise: Promise<string[]> | undefined;
@@ -501,25 +598,38 @@ async function main(): Promise<number> {
       }
 
       // Remove ONLY this run's safe.directory values, each by the value-exact command.
+      // One target failing (a throw, a failed read, a failed removal) must not skip
+      // the others: failures are collected and reported, and the residue check below
+      // still runs for every target.
       const residue: string[] = [];
-      if (accountsTouched && runAsUserFn) {
-        for (const account of [accountA, accountB]) {
-          const before = await readSafeDirectoryLines(account);
-          if (before === null) {
-            console.warn(`  cleanup: could not read ${account}'s safe.directory list; the residue check will report it`);
-          } else {
-            for (const value of findSafeDirectoryResidue(before, [...exactSafeDirPaths], scopeDirs)) {
+      const removalFailures: string[] = [];
+      const touched = accountsTouched && runAsUserFn !== undefined;
+      if (touched && runAsUserFn) {
+        for (const target of targets) {
+          try {
+            const before = await readSafeDirectoryLines(target);
+            if (!before.ok) {
+              console.warn(`  cleanup: could not read ${target.label} ${target.username}'s safe.directory list (${before.reason}); the residue check will report it`);
+              continue;
+            }
+            for (const value of findSafeDirectoryResidue(before.lines, [...exactSafeDirPaths], scopeDirs)) {
               const result = await runAsUserFn({
-                username: account,
+                username: target.elevated ? target.username : null,
                 command: buildSafeDirectoryUnsetCommand(value),
                 cwd: '/',
                 timeoutMs: 30_000,
               });
               // git exits 5 when nothing matched: nothing left to remove.
               if (result.exitCode !== 0 && result.exitCode !== 5) {
-                console.warn(`  cleanup: removing ${value} for ${account} failed (exit ${result.exitCode}): ${result.stderr.trim()}`);
+                const msg = `removing ${value} for ${target.label} ${target.username} failed (exit ${result.exitCode}): ${result.stderr.trim()}`;
+                console.warn(`  cleanup: ${msg}`);
+                removalFailures.push(msg);
               }
             }
+          } catch (err) {
+            const msg = `${target.label} ${target.username}: cleanup threw: ${err instanceof Error ? err.message : String(err)}`;
+            console.warn(`  cleanup: ${msg}`);
+            removalFailures.push(msg);
           }
         }
       }
@@ -533,39 +643,50 @@ async function main(): Promise<number> {
         await rm(dir, { recursive: true, force: true }).catch(() => {});
         for (const account of accountsTouched ? [accountA, accountB] : []) {
           if (!existsSync(dir) || !rmRecursiveAsUserFn) break;
-          await rmRecursiveAsUserFn(dir, account, { timeoutMs: 60_000 }).catch(() => {});
+          await rmRecursiveAsUserFn(dir, account, { timeoutMs: 60_000 }).catch((err: unknown) => {
+            console.warn(`  cleanup: removing ${dir} as ${account} failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
           await rm(dir, { recursive: true, force: true }).catch(() => {});
         }
         if (existsSync(dir)) console.warn(`  cleanup: could not remove ${dir}; remove it manually`);
       }
       await scratchRepoCleanup?.().catch(() => {});
 
-      // Residue check: read-only (`--get-all`), adds nothing.
-      if (accountsTouched && runAsUserFn) {
-        for (const account of [accountA, accountB]) {
-          const after = await readSafeDirectoryLines(account);
-          if (after === null) {
-            residue.push(`${account}: could not read the safe.directory list to verify the cleanup`);
+      // Residue check: read-only (`--get-all`), adds nothing. Runs for every target.
+      if (touched) {
+        for (const target of targets) {
+          const after = await readSafeDirectoryLines(target);
+          if (!after.ok) {
+            residue.push(`${target.label} ${target.username}: could not read the safe.directory list to verify the cleanup (${after.reason})`);
             continue;
           }
-          for (const value of findSafeDirectoryResidue(after, [...exactSafeDirPaths], scopeDirs)) {
-            residue.push(`${account}: ${value}`);
+          for (const value of findSafeDirectoryResidue(after.lines, [...exactSafeDirPaths], scopeDirs)) {
+            residue.push(`${target.label} ${target.username}: ${value}`);
           }
         }
       }
+      for (const failure of removalFailures) residue.push(`cleanup failure: ${failure}`);
       return residue;
     })();
     return cleanupPromise;
   };
 
+  // Installed for the whole run INCLUDING the cleanup: a second signal while the
+  // cleanup is running must neither kill the process nor skip the cleanup.
+  let interrupted = false;
   const onSigint = (): void => {
+    if (interrupted) {
+      console.error('\n==> interrupted again: cleanup is already running; waiting for it to finish');
+      return;
+    }
+    interrupted = true;
     console.error('\n==> interrupted (SIGINT): cleaning up');
     void cleanup().then((residue) => {
       for (const r of residue) console.error(`  RESIDUE ${r}`);
       process.exit(130);
     });
   };
-  process.once('SIGINT', onSigint);
+  process.on('SIGINT', onSigint);
 
   let exitCode = 0;
   try {
@@ -576,8 +697,7 @@ async function main(): Promise<number> {
 
     // ---- Preconditions: no account is modified by these checks ----
     console.log('==> checking the accounts (read-only)');
-    const invoking = Bun.spawnSync(['id', '-un']);
-    const invokingUsername = invoking.exitCode === 0 ? invoking.stdout.toString().trim() : os.userInfo().username;
+    const invokingUsername = invokingName;
     for (const [label, name] of [
       ['account A', accountA],
       ['account B', accountB],
@@ -706,9 +826,21 @@ async function main(): Promise<number> {
     await context.worktreeService.bootstrapSafeDirectoryForUser(accountB, repo.path);
 
     // Plain custom agent (recorded proxy 1). The templates make the session id observable.
+    // The agent CONSUMES the prompt it is given: the wrapper script appends its
+    // first argument (the rendered prompt) to a file in the scratch root, then
+    // execs `cat`. A script FILE, not `sh -c`, so the rendered command carries no
+    // `-c` token (checked as forbidden for a fresh start) and no `$` reaches the
+    // elevation argv. The check reads what the process under B actually received.
+    const receivedPath = path.join(scratchRoot, 'received-prompts.txt');
+    const wrapperPath = path.join(scratchRoot, 'consume-prompt.sh');
+    await writeFile(
+      wrapperPath,
+      `#!/bin/sh\nprintf 'RECEIVED-BEGIN\\n%s\\nRECEIVED-END\\n' "$1" >> ${shellQuote(receivedPath)}\nexec cat\n`,
+    );
+    await chmod(wrapperPath, 0o755);
     const customAgent = await context.agentManager.registerAgent({
       name: 'Smoke conversion cat agent',
-      commandTemplate: 'cat # {{conversationId:+--session-id}}{{prompt}}',
+      commandTemplate: `sh ${shellQuote(wrapperPath)} {{prompt}} # {{conversationId:+--session-id}}`,
       continueTemplate: 'cat # {{conversationId:+--resume}}{{continueFallback}}',
     });
 
@@ -914,6 +1046,13 @@ async function main(): Promise<number> {
           { exitCode: read.exitCode, head: read.stdout.slice(0, 80) },
         );
         check(promptPath.includes(s.workerIds[0]), "the prompt file belongs to the first-created worker", promptPath);
+        // Delivery, observed at the receiving process: the agent (running as B) read the prompt.
+        const received = await waitFor(async () => {
+          const r = await privilegeElevation.runAsUser({ username: accountB, command: `cat ${shellQuote(receivedPath)}`, cwd: '/', timeoutMs: 30_000 });
+          return r.exitCode === 0 && r.stdout.includes('This session was converted') ? r.stdout : undefined;
+        }, 30_000);
+        const receivedCount = typeof received === 'string' ? received.split('This session was converted from a personal session to a shared session.').length - 1 : 0;
+        check(receivedCount === 1, 'the agent process under B received the handoff prompt exactly once (it read the prompt it was given)', { receivedCount });
       } else {
         check(false, 'a prompt file path could be read from the recipient command', withPrompt?.command);
       }
@@ -990,8 +1129,10 @@ async function main(): Promise<number> {
       const resumedAsA = spawnLog.slice(mark).filter((r) => r.type === 'agent' && r.username === accountA);
       const resumeIds = resumedAsA.map((r) => extractConversationIdArg(r.command ?? '', 'resume'));
       check(
-        resumedAsA.length === 2 && resumeIds.every((id) => id !== null && preIds.includes(id)),
-        "A's agents resumed the PREVIOUS conversations (--resume <the pre-conversion ids>)",
+        resumedAsA.length === 2 &&
+          new Set(preIds).size === 2 &&
+          JSON.stringify([...resumeIds].sort()) === JSON.stringify([...preIds].sort()),
+        "each of A's two agents resumed ITS OWN previous conversation (the two --resume ids equal the two pre-conversion ids, one each)",
         { resumeIds, preIds },
       );
       const ptyUp = await waitForPtys(s);
@@ -1069,17 +1210,70 @@ async function main(): Promise<number> {
       const artifact = await createArtifact(s, 'e2');
       const paused = await context.sessionManager.pauseSession(s.sessionId);
       check(paused.paused === true, 'the session is paused first, so both racers skip the pause and reach the compare-and-set', paused.paused);
-      const deps = Reflect.get(context.sessionOwnershipConversionService, 'deps');
-      const first: SessionOwnershipConversionService = context.sessionOwnershipConversionService;
-      const second: SessionOwnershipConversionService = new ConversionServiceClass(deps);
+      // Two gates make the loser's conflict provably the zero-row compare-and-set:
+      //  1. A barrier on `bootstrapSafeDirectory` (called after the snapshot,
+      //     before the commit) holds both racers until BOTH have snapshotted, so
+      //     neither can fail early with "the owner changed".
+      //  2. A gate on `resumeSession` holds the winner's resume until the loser
+      //     has settled, so the live-session guard in the commit (which throws
+      //     the same error code with a different message) cannot be what rejects it.
+      const baseDeps = Reflect.get(context.sessionOwnershipConversionService, 'deps');
+      let reachedBarrier = 0;
+      let openBarrier: () => void = () => {};
+      const barrier = new Promise<void>((resolve) => {
+        openBarrier = resolve;
+      });
+      let openResumeGate: () => void = () => {};
+      const resumeGate = new Promise<void>((resolve) => {
+        openResumeGate = resolve;
+      });
+      const gatedDeps = {
+        ...baseDeps,
+        bootstrapSafeDirectory: async (username: string, dir: string): Promise<void> => {
+          reachedBarrier++;
+          if (reachedBarrier >= 2) openBarrier();
+          await barrier;
+          return baseDeps.bootstrapSafeDirectory(username, dir);
+        },
+        resumeSession: async (sessionId: string) => {
+          await resumeGate;
+          return baseDeps.resumeSession(sessionId);
+        },
+      };
+      const first: SessionOwnershipConversionService = new ConversionServiceClass(gatedDeps);
+      const second: SessionOwnershipConversionService = new ConversionServiceClass(gatedDeps);
       const caller = { id: userA.id, username: accountA };
-      const settled = await Promise.allSettled([first.convert(s.sessionId, caller), second.convert(s.sessionId, caller)]);
+      const outcomes: Array<{ status: 'fulfilled'; value: { outcome: string } } | { status: 'rejected'; reason: unknown }> = [];
+      const racers = [first, second].map((svc) =>
+        svc.convert(s.sessionId, caller).then(
+          (value) => void outcomes.push({ status: 'fulfilled', value }),
+          (reason: unknown) => void outcomes.push({ status: 'rejected', reason }),
+        ),
+      );
+      // The loser settles while the winner is still held before its resume.
+      const loserSettled = await waitFor(() => (outcomes.length > 0 ? true : undefined), 60_000);
+      const heldSnapshot = [...outcomes];
+      openResumeGate();
+      await Promise.all(racers);
+      check(
+        loserSettled === true && heldSnapshot.length === 1 && heldSnapshot[0].status === 'rejected',
+        'the first racer to settle is the loser, rejected while the winner is still held before its resume',
+        heldSnapshot.map((r) => r.status),
+      );
+      const settled = outcomes;
       const won = settled.filter((r) => r.status === 'fulfilled' && r.value.outcome === 'converted');
       const lost = settled.filter((r) => r.status === 'rejected' && isConflict(r.reason));
       check(
         won.length === 1 && lost.length === 1,
         'exactly one conversion succeeds and the other is rejected with the conflict error',
         settled.map((r) => (r.status === 'fulfilled' ? `fulfilled:${r.value.outcome}` : `rejected:${r.reason instanceof Error ? r.reason.message : String(r.reason)}`)),
+      );
+      const loserReason = settled.find((r) => r.status === 'rejected');
+      const loserMessage = loserReason && loserReason.status === 'rejected' && loserReason.reason instanceof Error ? loserReason.reason.message : '';
+      check(
+        classifyConversionConflict(loserMessage) === 'compare-and-set',
+        "the loser's conflict came from the zero-row compare-and-set ('another conversion won'), not from the live-session guard or an early owner check",
+        loserMessage,
       );
       const owned = await waitFor(() => (context.sessionManager.getSession(s.sessionId)?.createdBy === userB.id ? true : undefined), 30_000);
       check(owned === true, 'the session ends up running under B', owned);
@@ -1094,18 +1288,21 @@ async function main(): Promise<number> {
       failures.push('unexpected exception during the smoke run');
     }
   } finally {
-    process.removeListener('SIGINT', onSigint);
     const residue = await cleanup();
+    process.removeListener('SIGINT', onSigint);
     if (accountsTouched) {
       if (residue.length === 0) {
-        console.log('  PASS  residue check: neither account has a safe.directory line for this run (read-only --get-all)');
+        console.log('  PASS  residue check: account A, account B and the invoking user have no safe.directory line for this run (read-only --get-all)');
         passes++;
       } else {
         for (const r of residue) console.error(`  RESIDUE ${r}`);
-        console.error('  FAIL  residue check: remove the lines above by hand, per account:');
-        for (const account of [accountA, accountB]) {
-          console.error(`    ${buildManualRemovalCommand(account, buildUnsetCommandForPattern(buildWorktreeScopePattern(home)))}`);
-          for (const p of exactSafeDirPaths) console.error(`    ${buildManualRemovalCommand(account, buildSafeDirectoryUnsetCommand(p))}`);
+        console.error('  FAIL  residue check: remove the lines above by hand, per target:');
+        for (const target of targets) {
+          console.error(`  ${target.label} (${target.username}):`);
+          const scope = target.elevated ? buildWorktreeScopePattern(home) : undefined;
+          if (scope !== undefined) console.error(`    ${buildManualRemovalCommandForTarget(target, buildUnsetCommandForPattern(scope))}`);
+          else for (const root of variantsOf(scratchRoot)) console.error(`    ${buildManualRemovalCommandForTarget(target, buildUnsetCommandForPattern(buildScratchRootScopePattern(root)))}`);
+          for (const p of exactSafeDirPaths) console.error(`    ${buildManualRemovalCommandForTarget(target, buildSafeDirectoryUnsetCommand(p))}`);
         }
         failures.push('safe.directory residue');
       }

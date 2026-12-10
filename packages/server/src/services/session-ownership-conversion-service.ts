@@ -68,7 +68,10 @@ export interface SessionOwnershipConversionDeps {
     listWakeups(sessionId?: string): ConditionalWakeupInfo[];
     deleteWakeupsBySession(sessionId: string): number;
   };
-  /** Idempotent `safe.directory` entry for `path` in the given OS user's global git config. */
+  /**
+   * Idempotent `safe.directory` entry for `path` in the given OS user's global git config.
+   * STRICT: must throw when the entry cannot be established, so the conversion aborts before the commit.
+   */
   bootstrapSafeDirectory: (username: string, path: string) => Promise<void>;
   copyArtifactFileImpl?: typeof copyArtifactFile;
   deleteArtifactFileImpl?: typeof deleteArtifactFile;
@@ -320,7 +323,7 @@ export class SessionOwnershipConversionService {
       // Step 4: one transaction.
       const recipient = selectHandoffRecipient(snapshot.workers);
       handoffWorkerId = recipient?.id ?? null;
-      await this.commit(sessionId, previousOwnerId, sharedUserId, caller.id, snapshot, handoff, recipient?.id ?? null);
+      await this.commit(sessionId, session.repositoryId, previousOwnerId, sharedUserId, caller.id, snapshot, handoff, recipient?.id ?? null);
     } catch (err) {
       return await this.failBeforeCommit(sessionId, wasRunning, err);
     }
@@ -334,7 +337,11 @@ export class SessionOwnershipConversionService {
         logger.warn({ sessionId, artifactId, err }, 'Failed to delete the previous owner copy of a moved artifact');
       }
     }
-    const cancelledWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
+    // The records are removed by the cancellation below; report them as what the
+    // cancellation made them, not as the snapshot ('suspended') they were read in.
+    const cancelledWakeups = this.deps.conditionalWakeups
+      .listWakeups(sessionId)
+      .map((wakeup): ConditionalWakeupInfo => ({ ...wakeup, status: 'cancelled' }));
     this.deps.conditionalWakeups.deleteWakeupsBySession(sessionId);
 
     const report: ConversionReport = {
@@ -457,6 +464,7 @@ export class SessionOwnershipConversionService {
   /** Step 4. Every database write of the conversion, in one transaction. */
   private async commit(
     sessionId: string,
+    repositoryId: string,
     previousOwnerId: string,
     sharedUserId: string,
     convertedById: string,
@@ -469,6 +477,20 @@ export class SessionOwnershipConversionService {
       // Someone resumed the paused session since step 1: its in-memory owner would no longer match the row.
       if (this.deps.isSessionLive(sessionId)) {
         throw new SessionConversionConflictError(sessionId, 'the session was resumed during the conversion');
+      }
+
+      // The repository may have been rebound to another account since `authorize`
+      // captured the binding; read it inside the transaction, before any write.
+      const repositoryRow = await trx
+        .selectFrom('repositories')
+        .where('id', '=', repositoryId)
+        .select('shared_account_user_id')
+        .executeTakeFirst();
+      if ((repositoryRow?.shared_account_user_id ?? null) !== sharedUserId) {
+        throw new SessionConversionConflictError(
+          sessionId,
+          "the repository's shared account binding changed during the conversion",
+        );
       }
 
       // The handoff only has a recipient when the session has an agent worker.
@@ -560,7 +582,12 @@ export class SessionOwnershipConversionService {
 
       const copy = this.deps.copyArtifactFileImpl ?? copyArtifactFile;
       for (const artifactId of sharedCopies) {
-        await copy(sharedUserId, previousOwnerId, artifactId);
+        const copied = await copy(sharedUserId, previousOwnerId, artifactId);
+        // The copy checks the destination first, so 'source-missing' means the
+        // file is at neither path: restoring the row would point it at nothing.
+        if (copied === 'source-missing') {
+          return failed(`the file of artifact ${artifactId} exists neither under the shared account nor under the previous owner`);
+        }
       }
 
       await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot);

@@ -4,6 +4,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   UsageError,
+  buildManualRemovalCommandForTarget,
+  buildSafeDirectoryTargets,
+  buildScratchRootScopePattern,
+  classifyConversionConflict,
+  interpretGitConfigGetAll,
   buildManualRemovalCommand,
   buildSafeDirectoryUnsetCommand,
   buildUnsetCommandForPattern,
@@ -244,5 +249,66 @@ describe('isMemberOfGroup', () => {
     expect(isMemberOfGroup('acct-a agent-console-users2', SHARED_GROUP)).toBe(false);
     expect(isMemberOfGroup('acct-a console-users', SHARED_GROUP)).toBe(false);
     expect(isMemberOfGroup('', SHARED_GROUP)).toBe(false);
+  });
+});
+
+describe('safe.directory targets (the invoking user is handled too)', () => {
+  it('lists account A, account B and the invoking user; only the invoking user is not switched to', () => {
+    const targets = buildSafeDirectoryTargets('acct-a', 'acct-b', 'svc-user');
+    expect(targets.map((t) => [t.label, t.username, t.elevated])).toEqual([
+      ['account A', 'acct-a', true],
+      ['account B', 'acct-b', true],
+      ['invoking user', 'svc-user', false],
+    ]);
+  });
+
+  it('the manual command for the invoking user is the bare local command; accounts get the switch wrapper', () => {
+    const [a, , invoking] = buildSafeDirectoryTargets('acct-a', 'acct-b', 'svc-user');
+    const cmd = buildSafeDirectoryUnsetCommand('/tmp/x');
+    expect(buildManualRemovalCommandForTarget(invoking, cmd)).toBe(cmd);
+    expect(buildManualRemovalCommandForTarget(a, cmd)).toBe(buildManualRemovalCommand('acct-a', cmd));
+  });
+
+  it('the scratch-root pattern removes only values under this run\'s scratch root, from the invoking user\'s config', () => {
+    const root = '/tmp/ac-session-conversion-smoke-Ab12Cd';
+    const mine = [`${root}/repo/tmpX1`, `${root}/repo/tmpX1/.git`];
+    const notMine = [root, `${root}-other/repo/x`, '/home/svc/other-repo', '/tmp/ac-session-conversion-smoke-ZZZZZZ/repo/x'];
+    withConfigFile([...mine, ...notMine], (file) => {
+      removeFromFile(file, buildUnsetCommandForPattern(buildScratchRootScopePattern(root)));
+      expect(remaining(file)).toEqual(notMine);
+    });
+  });
+});
+
+describe('interpretGitConfigGetAll: a failed read is not an empty list', () => {
+  it('exit 0 gives the lines', () => {
+    expect(interpretGitConfigGetAll({ exitCode: 0, stdout: '/a\n/b\n', stderr: '', timedOut: false })).toEqual({ ok: true, lines: ['/a', '/b'] });
+  });
+
+  it('exit 1 with nothing on either stream is git\'s key-not-present: an empty list', () => {
+    expect(interpretGitConfigGetAll({ exitCode: 1, stdout: '', stderr: '', timedOut: false })).toEqual({ ok: true, lines: [] });
+  });
+
+  it('a timeout, exit 1 with stderr, or any other exit code is a failed read', () => {
+    for (const run of [
+      { exitCode: 137, stdout: '', stderr: '', timedOut: true },
+      { exitCode: 1, stdout: '', stderr: 'fatal: unable to read config file', timedOut: false },
+      { exitCode: 128, stdout: '', stderr: '', timedOut: false },
+      { exitCode: 3, stdout: '', stderr: 'error: invalid config', timedOut: false },
+    ]) {
+      expect(interpretGitConfigGetAll(run).ok).toBe(false);
+    }
+  });
+});
+
+describe('classifyConversionConflict', () => {
+  it('tells the zero-row compare-and-set apart from the guards that share its error code', () => {
+    const wrap = (detail: string) => `Session s1 was changed by another request while it was being converted: ${detail}`;
+    expect(classifyConversionConflict(wrap('another conversion won'))).toBe('compare-and-set');
+    expect(classifyConversionConflict(wrap('the session was resumed during the conversion'))).toBe('live-session-guard');
+    expect(classifyConversionConflict(wrap('the owner changed'))).toBe('owner-changed');
+    expect(classifyConversionConflict(wrap('another conversion of this session is in progress'))).toBe('in-progress');
+    expect(classifyConversionConflict('something else')).toBe('other');
+    expect(classifyConversionConflict('')).toBe('other');
   });
 });

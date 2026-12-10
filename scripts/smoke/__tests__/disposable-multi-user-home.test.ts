@@ -9,6 +9,7 @@
 import { describe, it, expect, afterEach } from 'bun:test';
 import { mkdir, lstat, rm } from 'node:fs/promises';
 import { isMemfsActive } from '../../../packages/server/src/__tests__/utils/memfs-detection.js';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createDisposableMultiUserHome } from '../disposable-multi-user-home.js';
 
@@ -160,13 +161,14 @@ describe('createDisposableMultiUserHome (real fs, Linux only)', () => {
     }
     const before = process.umask(process.umask());
     const result = await createDisposableMultiUserHome('disposable-multi-user-home-badgroup-test-', { group: 'no-such-group-xyz' });
+    // Register teardown BEFORE asserting, so a failing assertion cannot leak the directory.
+    cleanupPaths.push(result.path);
+    if (result.ok) umaskRestores.push(result.prevUmask);
     expect(result.ok).toBe(false);
-    if (result.ok) {
-      umaskRestores.push(result.prevUmask);
-      cleanupPaths.push(result.path);
-      return;
-    }
+    if (result.ok) return;
     expect(result.reason).toContain("group 'no-such-group-xyz' does not resolve");
+    // The failed setup removed the temporary home it had created.
+    expect(existsSync(result.path)).toBe(false);
     expect(process.umask(process.umask())).toBe(before);
   });
 });
