@@ -26,6 +26,7 @@ import { initializeDatabase, closeDatabase, getDatabase } from '../../database/c
 import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { WorkerManager } from '../worker-manager.js';
+import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode, SpawnCwdMissingError } from '../user-mode.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import type { assertSpawnCwdExists } from '../user-mode.js';
@@ -628,6 +629,177 @@ describe('WorkerManager', () => {
         const commandWrite = mockPty.writtenData.find((d) => d.endsWith('\r'));
         expect(commandWrite).toBeDefined();
         expect(commandWrite).toBe("claude '-c'\r");
+      });
+    });
+
+    // Fresh-start sentinel (#2384): a converted terminal agent worker must start a
+    // NEW conversation under the new OS account. Every assertion reads the command
+    // the PTY was actually given, not an internal flag.
+    describe('fresh-start sentinel (#2384)', () => {
+      const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
+      const HANDOFF = 'HANDOFF-TEXT-for-the-new-account';
+
+      /** A manager whose prompt-file write goes through a recording fake (no real subprocess). */
+      function buildPromptCapturingManager(): { wm: WorkerManager; writes: string[] } {
+        const writes: string[] = [];
+        const fake = (async (callOpts: { command: string; stdin?: string }) => {
+          if (callOpts.command.includes('cat >')) writes.push(callOpts.stdin ?? '');
+          return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        }) as unknown as typeof import('../privilege-elevation.js').runAsUser;
+        const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
+        const wm = new WorkerManager(userMode, agentManager, new WorkerOutputFileManager(), undefined, undefined, fake);
+        return { wm, writes };
+      }
+
+      function lastCommand(): string {
+        const pty = ptyFactory.instances[ptyFactory.instances.length - 1];
+        const cmd = pty.writtenData.find((d) => d.endsWith('\r'));
+        expect(cmd).toBeDefined();
+        return cmd!;
+      }
+
+      function expectFreshIdCommand(command: string, worker: InternalAgentWorker) {
+        expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+        expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
+        expect(command).not.toContain('--resume');
+        expect(worker.sdkSessionId).toMatch(UUID_RE);
+        expect(worker.sdkSessionId).not.toBe(FRESH_START_SDK_SESSION_ID);
+        expect(command).toContain(`--session-id '${worker.sdkSessionId}'`);
+      }
+
+      it('resume-style activation (continue, no initialPrompt) of the first worker starts a new conversation and delivers the handoff', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('sentinel-first');
+        worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+          revived: true,
+        });
+
+        const command = lastCommand();
+        expectFreshIdCommand(command, worker);
+        expect(writes).toEqual([HANDOFF]);
+        expect(command).toContain(`"$(cat '`);
+      });
+
+      it('a second-or-later worker (deliverInitialPromptOnActivation=false) starts fresh with a new id and gets NO prompt', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('sentinel-second');
+        worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+        worker.deliverInitialPromptOnActivation = false;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+          revived: true,
+        });
+
+        const command = lastCommand();
+        expectFreshIdCommand(command, worker);
+        expect(writes).toEqual([]);
+        expect(command).not.toContain('$(cat');
+        expect(command).not.toContain(HANDOFF);
+        expect(worker.promptFile).toBeNull();
+      });
+
+      it('an already-delivered session prompt is not redelivered', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('sentinel-delivered');
+        worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: true });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+        });
+
+        expectFreshIdCommand(lastCommand(), worker);
+        expect(writes).toEqual([]);
+      });
+
+      it('an empty-string initialPrompt param is specified, NOT unspecified: it does not fall back to session.initialPrompt', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('sentinel-empty-prompt');
+        worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+          initialPrompt: '',
+        });
+
+        const command = lastCommand();
+        expectFreshIdCommand(command, worker);
+        expect(writes).toEqual([]);
+        expect(command).not.toContain(HANDOFF);
+      });
+
+      it('an explicitly handed initialPrompt is used as-is, not replaced by the session prompt', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('sentinel-explicit-prompt');
+        worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+          initialPrompt: 'explicit prompt',
+        });
+
+        expectFreshIdCommand(lastCommand(), worker);
+        expect(writes).toEqual(['explicit prompt']);
+      });
+
+      it('without the sentinel the pre-change path is unchanged: legacy null id + continue renders the bare -c fallback', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('nosentinel-legacy');
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+        });
+
+        // Even though a prompt is owed, a non-sentinel worker is NOT re-resolved.
+        expect(lastCommand()).toBe("claude '-c'\r");
+        expect(worker.sdkSessionId).toBeNull();
+        expect(writes).toEqual([]);
+      });
+
+      it('without the sentinel the pre-change path is unchanged: real id + continue renders --resume <id>', async () => {
+        const { wm, writes } = buildPromptCapturingManager();
+        const worker = createTestAgentWorker('nosentinel-real-id');
+        worker.sdkSessionId = 'real-conversation-id';
+        worker.deliverInitialPromptOnActivation = true;
+        const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        await wm.activateAgentWorkerPty(worker, {
+          ...defaultAgentActivationParams,
+          session,
+          startupIntent: 'continue',
+        });
+
+        const command = lastCommand();
+        expect(command).toContain("--resume 'real-conversation-id'");
+        expect(command).not.toContain('--session-id');
+        expect(worker.sdkSessionId).toBe('real-conversation-id');
+        expect(writes).toEqual([]);
       });
     });
   });

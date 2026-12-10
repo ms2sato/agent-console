@@ -817,6 +817,13 @@ export class WorkerLifecycleManager {
       // understand the id or even support --resume) -- the next activation mints
       // a fresh one since startupIntent will not be 'continue' for a fresh agent
       // change.
+      //
+      // The fresh-start sentinel (startup-intent.ts, set when a personal
+      // session is converted to a shared one) is carried into the new worker
+      // object here and is resolved -- replaced by a real id, intent forced to
+      // a fresh start -- by the activateAgentWorkerPty call just below. That
+      // ordering is load-bearing: nothing between this literal and that
+      // activation may render a command from this worker.
       sdkSessionId: isAgentChanged ? null : existingWorker.sdkSessionId,
     });
     // Adopt the epoch minted by resetWorkerOutput so the manifest and the

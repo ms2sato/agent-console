@@ -48,7 +48,7 @@ import type {
   Disposable,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import type { StartupIntent } from './startup-intent.js';
+import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntent } from './startup-intent.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
@@ -536,7 +536,30 @@ export class WorkerManager {
       return;
     }
 
-    const { sessionId, locationPath, agentId, startupIntent, initialPrompt, repositoryEnvVars, repositoryId, context } = params;
+    const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
+    let startupIntent = params.startupIntent;
+    let initialPrompt = params.initialPrompt;
+
+    // Fresh-start sentinel (converted session): the worker must start a NEW
+    // conversation, whatever the caller resolved. Resume-style callers resolve
+    // 'continue' and pass no prompt, so re-resolve the intent as a fresh start
+    // from the session's own prompt state. Only `resolveStartupIntent` decides
+    // whether anything is delivered; this branch merely corrects the intent
+    // and the prompt it was handed. `undefined`/`null` means "not handed"; an
+    // empty string is a specified value and is kept. The sentinel is replaced
+    // by a real id in the mint step below (the effective intent is never
+    // 'continue' here), so it never reaches a rendered command.
+    if (isFreshStartSdkSessionId(worker.sdkSessionId)) {
+      const promptNotHanded = params.initialPrompt === undefined || params.initialPrompt === null;
+      startupIntent = resolveStartupIntent('fresh', {
+        deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
+        initialPrompt: promptNotHanded ? params.session.initialPrompt : params.initialPrompt,
+        initialPromptDelivered: params.session.initialPromptDelivered,
+      });
+      if (promptNotHanded) {
+        initialPrompt = startupIntent === 'deliver-initial-prompt' ? params.session.initialPrompt : undefined;
+      }
+    }
 
     // Align outputOffset with file-absolute semantic on revived
     // activation. Must run BEFORE PTY spawn so the very first onData chunk
