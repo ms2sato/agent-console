@@ -862,7 +862,7 @@ export function toArtifact(row: ArtifactRow): Artifact {
  * Convert a database artifact row to the server-internal `ArtifactRecord`
  * (the wire `Artifact` summary plus `userId`). Used by route handlers that
  * need the owning user's id -- e.g. to locate the on-disk file
- * (`lib/artifact-storage.ts`) or to enforce owner-only deletion -- but MUST
+ * (`lib/artifact-storage.ts`) or to enforce deletion (owner or registered shared account) -- but MUST
  * NEVER forward `userId` into a client-visible response.
  *
  * @param row - The database artifact row

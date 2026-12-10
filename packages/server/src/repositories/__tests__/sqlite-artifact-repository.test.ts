@@ -61,7 +61,7 @@ describe('SqliteArtifactRepository', () => {
     // `artifacts.user_id` carries a real FK to `users.id` -- seed the two
     // synthetic users this file's tests attribute artifacts to.
     const now = new Date().toISOString();
-    for (const id of ['user-1', 'user-2']) {
+    for (const id of ['user-1', 'user-2', 'user-3', 'shared-1', 'shared-a', 'shared-b']) {
       await db
         .insertInto('users')
         .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: now, updated_at: now })
@@ -222,7 +222,7 @@ describe('SqliteArtifactRepository', () => {
     });
   });
 
-  describe('findByUserIdAndSourceSessionId', () => {
+  describe('findByUserIdsAndSourceSessionId (single owner)', () => {
     it('returns only the given user\'s artifacts within the given session, newest first', async () => {
       await repository.create({
         id: 'artifact-session-old',
@@ -248,7 +248,7 @@ describe('SqliteArtifactRepository', () => {
         sourceSessionId: 'session-2',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((a) => a.id)).toEqual(['artifact-session-new', 'artifact-session-old']);
     });
 
@@ -268,7 +268,7 @@ describe('SqliteArtifactRepository', () => {
         sourceSessionId: 'session-1',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((a) => a.id)).toEqual(['artifact-mine']);
     });
 
@@ -288,7 +288,7 @@ describe('SqliteArtifactRepository', () => {
         sourceSessionId: 'session-2',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((a) => a.id)).toEqual(['artifact-session-1']);
     });
 
@@ -304,7 +304,7 @@ describe('SqliteArtifactRepository', () => {
       // 10 other-user artifacts in the SAME session, all created AFTER the
       // caller's own artifact -- if the session filter were a post-fetch JS
       // .filter() applied to an already-capped user-scoped fetch, these
-      // newer rows would be irrelevant here (findByUserId('user-1') never
+      // newer rows would be irrelevant here (findByUserIds(['user-1']) never
       // sees user-2's rows in the first place). The real risk this test
       // guards against is a query shaped as an unscoped session fetch
       // filtered by user afterward -- this proves the implementation is
@@ -320,12 +320,84 @@ describe('SqliteArtifactRepository', () => {
         });
       }
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((a) => a.id)).toEqual(['artifact-caller-own']);
     });
 
     it('returns an empty array for a user/session combination with no artifacts', async () => {
-      expect(await repository.findByUserIdAndSourceSessionId('user-1', 'session-does-not-exist')).toEqual([]);
+      expect(await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-does-not-exist')).toEqual([]);
+    });
+  });
+
+  describe('findByUserIds (caller plus shared accounts)', () => {
+    it('returns rows owned by ANY of the given user ids, newest first, and excludes every other owner', async () => {
+      await repository.create({ id: 'artifact-caller-old', userId: 'user-1', title: 'artifact-caller-old', content: '<p>x</p>', sourceSessionId: null });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'artifact-shared-mid', userId: 'shared-1', title: 'artifact-shared-mid', content: '<p>x</p>', sourceSessionId: null });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'artifact-caller-new', userId: 'user-1', title: 'artifact-caller-new', content: '<p>x</p>', sourceSessionId: null });
+      await repository.create({ id: 'artifact-stranger', userId: 'user-3', title: 'artifact-stranger', content: '<p>x</p>', sourceSessionId: null });
+
+      const results = await repository.findByUserIds(['user-1', 'shared-1']);
+      expect(results.map((r) => r.id)).toEqual(['artifact-caller-new', 'artifact-shared-mid', 'artifact-caller-old']);
+    });
+
+    it('returns rows of two registered shared accounts together with the caller\'s', async () => {
+      await repository.create({ id: 'artifact-caller', userId: 'user-1', title: 'artifact-caller', content: '<p>x</p>', sourceSessionId: null });
+      await repository.create({ id: 'artifact-shared-a', userId: 'shared-a', title: 'artifact-shared-a', content: '<p>x</p>', sourceSessionId: null });
+      await repository.create({ id: 'artifact-shared-b', userId: 'shared-b', title: 'artifact-shared-b', content: '<p>x</p>', sourceSessionId: null });
+      await repository.create({ id: 'artifact-stranger', userId: 'user-3', title: 'artifact-stranger', content: '<p>x</p>', sourceSessionId: null });
+
+      const results = await repository.findByUserIds(['user-1', 'shared-a', 'shared-b']);
+      expect(results.map((r) => r.id).sort()).toEqual(['artifact-caller', 'artifact-shared-a', 'artifact-shared-b']);
+    });
+
+    it('returns an empty array for an empty id list (no invalid `in ()` SQL)', async () => {
+      await repository.create({ id: 'artifact-caller', userId: 'user-1', title: 'artifact-caller', content: '<p>x</p>', sourceSessionId: null });
+      expect(await repository.findByUserIds([])).toEqual([]);
+    });
+
+    it('is SQL-scoped: many NEWER rows of an unrelated user do not push the caller\'s or the shared account\'s older rows out', async () => {
+      await repository.create({ id: 'artifact-caller-old', userId: 'user-1', title: 'artifact-caller-old', content: '<p>x</p>', sourceSessionId: null });
+      await repository.create({ id: 'artifact-shared-old', userId: 'shared-1', title: 'artifact-shared-old', content: '<p>x</p>', sourceSessionId: null });
+      await new Promise((r) => setTimeout(r, 2));
+      for (let i = 0; i < 60; i++) {
+        await repository.create({ id: `artifact-stranger-${i}`, userId: 'user-3', title: 't', content: '<p>x</p>', sourceSessionId: null });
+      }
+
+      const results = await repository.findByUserIds(['user-1', 'shared-1']);
+      expect(results.map((r) => r.id).sort()).toEqual(['artifact-caller-old', 'artifact-shared-old']);
+    });
+  });
+
+  describe('findByUserIdsAndSourceSessionId (caller plus shared accounts)', () => {
+    it('returns rows of any given owner within the session, newest first; excludes other owners and other sessions', async () => {
+      await repository.create({ id: 'artifact-caller-old', userId: 'user-1', title: 'artifact-caller-old', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'artifact-shared-new', userId: 'shared-1', title: 'artifact-shared-new', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      await repository.create({ id: 'artifact-caller-other-session', userId: 'user-1', title: 'artifact-caller-other-session', content: '<p>x</p>', sourceSessionId: 'session-2' });
+      await repository.create({ id: 'artifact-shared-other-session', userId: 'shared-1', title: 'artifact-shared-other-session', content: '<p>x</p>', sourceSessionId: 'session-2' });
+      await repository.create({ id: 'artifact-stranger-same-session', userId: 'user-3', title: 'artifact-stranger-same-session', content: '<p>x</p>', sourceSessionId: 'session-1' });
+
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1', 'shared-1'], 'session-1');
+      expect(results.map((r) => r.id)).toEqual(['artifact-shared-new', 'artifact-caller-old']);
+    });
+
+    it('returns an empty array for an empty id list', async () => {
+      await repository.create({ id: 'artifact-caller', userId: 'user-1', title: 'artifact-caller', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      expect(await repository.findByUserIdsAndSourceSessionId([], 'session-1')).toEqual([]);
+    });
+
+    it('is SQL-scoped: many NEWER rows of an unrelated user in the same session do not push the caller\'s or the shared account\'s rows out', async () => {
+      await repository.create({ id: 'artifact-caller-old', userId: 'user-1', title: 'artifact-caller-old', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      await repository.create({ id: 'artifact-shared-old', userId: 'shared-1', title: 'artifact-shared-old', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      await new Promise((r) => setTimeout(r, 2));
+      for (let i = 0; i < 60; i++) {
+        await repository.create({ id: `artifact-stranger-${i}`, userId: 'user-3', title: 't', content: '<p>x</p>', sourceSessionId: 'session-1' });
+      }
+
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1', 'shared-1'], 'session-1');
+      expect(results.map((r) => r.id).sort()).toEqual(['artifact-caller-old', 'artifact-shared-old']);
     });
   });
 

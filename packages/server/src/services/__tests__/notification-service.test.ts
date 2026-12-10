@@ -9,7 +9,12 @@
  * `repositories/__tests__/sqlite-notification-cursor-repository.test.ts`,
  * and the real wire-boundary in `packages/integration/`.
  */
-import { describe, it, expect } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import type { Kysely } from 'kysely';
+import type { Database } from '../../database/schema.js';
+import { createDatabaseForTest } from '../../database/connection.js';
+import { SqliteArtifactRepository } from '../../repositories/sqlite-artifact-repository.js';
+import { SqliteSharedAccountRepository } from '../../repositories/sqlite-shared-account-repository.js';
 import type { Artifact, NotificationItem, WorktreeDeletePayload } from '@agent-console/shared';
 import { JOB_TYPES, JOB_STATUS } from '@agent-console/shared';
 import type { ArtifactRepository } from '../../repositories/artifact-repository.js';
@@ -471,5 +476,53 @@ describe('NotificationService.getFeed', () => {
     const byId = new Map(result.items.map((i) => [i.id, i]));
     expect(byId.get('completed-job')?.outcome).toBe('completed');
     expect(byId.get('stalled-job')?.outcome).toBe('failed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Unchanged behaviour: the feed stays personal (docs/design/notification-center.md
+// section 8). Artifacts owned by a registered shared account are visible in the
+// artifact LIST and deletable by everyone, but must NOT enter another user's feed.
+// This pins the real repository path (`findByUserId`), not a fake.
+// ---------------------------------------------------------------------------
+
+describe('NotificationService.getFeed -- unchanged behaviour: shared-account artifacts', () => {
+  let db: Kysely<Database>;
+
+  beforeEach(async () => {
+    db = await createDatabaseForTest();
+    const now = new Date().toISOString();
+    for (const id of ['user-1', 'shared-1']) {
+      await db
+        .insertInto('users')
+        .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: now, updated_at: now })
+        .execute();
+    }
+    // Register shared-1 as a shared account, so this pin distinguishes "exclude registered
+    // shared-account owners" from ordinary other-owner exclusion.
+    await new SqliteSharedAccountRepository(db).register('shared-1', null);
+    for (const [id, userId] of [['own-artifact', 'user-1'], ['shared-artifact', 'shared-1']] as const) {
+      await db
+        .insertInto('artifacts')
+        .values({ id, user_id: userId, title: id, created_at: '2026-08-18T00:00:00.000Z', size_bytes: 1, source_session_id: null })
+        .execute();
+    }
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  it("returns only the caller's own artifacts, not those owned by a shared account", async () => {
+    const service = new NotificationService({
+      artifactRepository: new SqliteArtifactRepository(db),
+      jobs: makeJobsSource([]),
+      todoRepository: makeTodoRepo({}),
+      cursorRepository: makeCursorRepo(),
+    });
+
+    const result = await service.getFeed(IDENTITY);
+
+    expect(result.items.map((i) => i.id)).toEqual(['own-artifact']);
   });
 });

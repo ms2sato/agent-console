@@ -589,7 +589,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
         expect(rec!.sourceSessionId).toBe(ids.sessionId);
       },
       assertNoEffect: async (ids) => {
-        expect(await bookmarkRepository.findByUserId(ids.userId)).toHaveLength(0);
+        expect(await bookmarkRepository.findByUserIds([ids.userId])).toHaveLength(0);
       },
     },
     {

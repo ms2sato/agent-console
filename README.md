@@ -21,7 +21,7 @@ A web application for managing multiple AI coding agent instances running in dif
 - **Session Memo**: Agents write Markdown memos for a session; fenced code blocks have a one-click Copy control, and the memo's command blocks can be run in the session's terminal after a confirmation
 - **Human Todo List**: A Todo page, a per-item detail page (`/todos/:id`) and a per-session panel where agents leave questions and actions that need a human, and humans resolve, dismiss or reply on them (the agent answers on the same item), and move an item to another session
 - **Inbound Webhook Endpoints**: Per-repository settings pages (`/settings/repositories/<id>/inbound-webhooks`, linked from the repository page) to create signed webhook endpoints, each with an operator-written multi-line instruction and a signing secret that is either generated (shown once) or entered by you, and can be rotated with a 24-hour overlap; a Slack message posted through the dispatcher to an endpoint's receive URL (`/webhooks/in/<id>`) is delivered, as a notification plus a message file and an instruction file, to the repository's designated Orchestrator sessions (live, or on resume for paused ones); Slack attachments are fetched from the one allowed storage host (size, time and count capped, best effort) and handed to each Orchestrator as files next to the message; an endpoint can also carry an optional Reply URL (an https address, set on the create and edit pages; the list row shows "Replies enabled" while it is set), the address a signed reply to a delivery will be posted to (put `{{in_reply_to}}` as a path segment and the server fills in the id of the message being answered). An agent that received a message answers the sender with the `reply_to_inbound_webhook` MCP tool: the server signs the reply with the endpoint's secret and posts it to the Reply URL, so the agent never sees the secret or a signature, and the tool returns the sender's status and a bounded response text
-- **Bookmarks and HTML Artifacts**: Agents register URLs as session bookmarks and publish self-contained HTML pages that you open from the session sidebar or the Artifacts page
+- **Bookmarks and HTML Artifacts**: Agents register URLs as session bookmarks and publish self-contained HTML pages that you open from the session sidebar or the Artifacts page; items created by a shared session belong to the shared account and are visible to, and deletable by, the whole team
 - **Timers and Conditional Wakeups**: Periodic timers (with optional exponential backoff) and silent polling wakeups that notify an agent only when a shell condition becomes true; both pause with their session, and notifications (including inbound GitHub webhook events) that arrive while a session is paused are delivered to its workers as one digest on resume
 - **Notifications and Integrations**: A notification center, per-repository Slack notifications, and inbound GitHub webhook events (see [GitHub Webhook Integration](#github-webhook-integration-inbound-events))
 - **Custom Agents and Jobs**: Manage agent definitions on the Agents page and watch background jobs on the Jobs page, both reached from the header's user menu
@@ -348,10 +348,10 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | Tool | Description |
 |------|-------------|
 | `create_bookmark` | Register an http(s) URL (with an optional title) as a bookmark in the session sidebar |
-| `delete_bookmark` | Permanently delete a bookmark |
+| `delete_bookmark` | Permanently delete a bookmark; the owner may delete it, and so may anyone when it belongs to a shared account |
 | `create_html_artifact` | Upload an HTML document (optionally with inline JavaScript/CSS) and receive a URL to view it in a browser; stored per user until deleted |
 | `update_html_artifact` | Replace the content of an artifact in place (same id and URL); only the owner may update it |
-| `delete_html_artifact` | Permanently delete an artifact; any URL already shared for it stops working |
+| `delete_html_artifact` | Permanently delete an artifact; any URL already shared for it stops working. The owner may delete it, and so may anyone when it belongs to a shared account |
 
 #### Agent & Repository Registry
 

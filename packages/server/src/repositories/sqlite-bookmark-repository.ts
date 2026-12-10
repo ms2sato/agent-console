@@ -41,20 +41,23 @@ export class SqliteBookmarkRepository implements BookmarkRepository {
     return row ? toBookmarkRecord(row) : null;
   }
 
-  async findByUserId(userId: string): Promise<Bookmark[]> {
+  async findByUserIds(userIds: string[]): Promise<Bookmark[]> {
+    // An empty `in ()` list is invalid SQL; no owner ids means no rows.
+    if (userIds.length === 0) return [];
     const rows = await this.db
       .selectFrom('bookmarks')
-      .where('user_id', '=', userId)
+      .where('user_id', 'in', userIds)
       .selectAll()
       .orderBy('created_at', 'desc')
       .execute();
     return rows.map(toBookmark);
   }
 
-  async findByUserIdAndSourceSessionId(userId: string, sessionId: string): Promise<Bookmark[]> {
+  async findByUserIdsAndSourceSessionId(userIds: string[], sessionId: string): Promise<Bookmark[]> {
+    if (userIds.length === 0) return [];
     const rows = await this.db
       .selectFrom('bookmarks')
-      .where('user_id', '=', userId)
+      .where('user_id', 'in', userIds)
       .where('source_session_id', '=', sessionId)
       .selectAll()
       .orderBy('created_at', 'desc')

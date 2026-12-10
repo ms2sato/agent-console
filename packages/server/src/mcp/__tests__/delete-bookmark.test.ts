@@ -41,6 +41,7 @@ import { SingleUserMode } from '../../services/user-mode.js';
 import { EmbeddedAgentManager } from '../../services/embedded-agent-manager.js';
 import { SqliteEmbeddedAgentRepository } from '../../repositories/sqlite-embedded-agent-repository.js';
 import { createMcpApp } from '../mcp-server.js';
+import { SharedAccountRegistry } from '../../services/shared-account-registry.js';
 import { McpTokenRegistry, type McpAuthMode } from '../mcp-auth.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
 import { createWorktreeWithSession } from '../../services/worktree-creation-service.js';
@@ -65,6 +66,8 @@ describe('delete_bookmark', () => {
   let bookmarkRepository: SqliteBookmarkRepository;
   let testJobQueue: JobQueue;
   let mcpSessionId: string;
+  /** The live registry handed to the MCP app; tests register/unregister on it at runtime. */
+  let sharedAccountRegistry: SharedAccountRegistry;
   let nextId: number;
   let worktreeService: WorktreeService;
   let agentDirectory: AgentDirectory;
@@ -73,6 +76,8 @@ describe('delete_bookmark', () => {
     mcpAuthMode?: McpAuthMode;
     mcpTokenRegistry?: McpTokenRegistry;
     broadcastToApp?: (msg: AppServerMessage) => void;
+    /** Leave the optional `sharedAccountRegistry` dependency absent (production always passes it). */
+    omitSharedAccountRegistry?: boolean;
   }): Promise<void> {
     const mcpApp = createMcpApp({
       sessionManager,
@@ -91,6 +96,7 @@ describe('delete_bookmark', () => {
       userRepository,
       artifactRepository,
       bookmarkRepository,
+      sharedAccountRegistry: authOpts?.omitSharedAccountRegistry ? undefined : sharedAccountRegistry,
       broadcastToApp: authOpts?.broadcastToApp ?? (() => {}),
       findOpenPullRequest: async () => null,
       fetchPullRequestUrl: async () => null,
@@ -175,6 +181,7 @@ describe('delete_bookmark', () => {
     worktreeService = new WorktreeService({ db });
     agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: embeddedAgentManager });
 
+    sharedAccountRegistry = SharedAccountRegistry.createDisabled();
     await mountMcpApp({ mcpAuthMode: 'off' });
     nextId = 10;
   });
@@ -313,6 +320,123 @@ describe('delete_bookmark', () => {
     expect(data.error.toLowerCase()).toContain('not found');
   });
 
+  // ---------- Shared-account items ----------
+  //
+  // An item owned by a registered shared account is deletable by any caller;
+  // an item owned by another person is not. The calling session's `createdBy`
+  // is "the caller" (docs/design/shared-orchestrator-session.md, Permission Model).
+
+  async function seedSharedOwnedItem(osUid: number): Promise<{ id: string; sharedUserId: string }> {
+    const shared = await createOwnedSession(osUid, `shared-acct-${osUid}`);
+    const id = await createBookmarkViaTool(shared.sessionId);
+    return { id, sharedUserId: shared.userId };
+  }
+
+  function registerShared(userId: string, resolvable = true): void {
+    sharedAccountRegistry.register({ userId, username: `shared-${userId}`, resolvable });
+  }
+
+  async function deleteAs(sessionId: string, id: string) {
+    const response = await callTool(app, mcpSessionId, 'delete_bookmark', { bookmarkId: id, sessionId }, nextId++);
+    return response;
+  }
+
+  async function exists(id: string): Promise<boolean> {
+    return (await bookmarkRepository.findById(id)) !== null;
+  }
+
+  describe('shared-account items', () => {
+    it('lets any caller delete an item owned by a registered shared account', async () => {
+      const { id, sharedUserId } = await seedSharedOwnedItem(7100);
+      const caller = await createOwnedSession(7101, 'shared-caller');
+      registerShared(sharedUserId);
+
+      const response = await deleteAs(caller.sessionId, id);
+
+      expect(response.result?.isError).toBeUndefined();
+      expect((parseToolResult(response) as { deleted: boolean }).deleted).toBe(true);
+      expect(await exists(id)).toBe(false);
+
+    });
+
+    it('lets a caller delete an item of a registered shared account that is not resolvable (resolvable: false)', async () => {
+      const { id, sharedUserId } = await seedSharedOwnedItem(7102);
+      const caller = await createOwnedSession(7103, 'shared-caller-unresolvable');
+      registerShared(sharedUserId, false);
+
+      const response = await deleteAs(caller.sessionId, id);
+
+      expect(response.result?.isError).toBeUndefined();
+      expect(await exists(id)).toBe(false);
+    });
+
+    it('lets a caller delete items of either of two registered shared accounts', async () => {
+      const a = await seedSharedOwnedItem(7104);
+      const b = await seedSharedOwnedItem(7105);
+      const caller = await createOwnedSession(7106, 'shared-caller-two');
+      registerShared(a.sharedUserId);
+      registerShared(b.sharedUserId);
+
+      expect((await deleteAs(caller.sessionId, a.id)).result?.isError).toBeUndefined();
+      expect((await deleteAs(caller.sessionId, b.id)).result?.isError).toBeUndefined();
+      expect(await exists(a.id)).toBe(false);
+      expect(await exists(b.id)).toBe(false);
+    });
+
+    it('takes registration and unregistration at runtime into effect on the next call', async () => {
+      const { id, sharedUserId } = await seedSharedOwnedItem(7107);
+      const caller = await createOwnedSession(7108, 'shared-caller-runtime');
+
+      expect((await deleteAs(caller.sessionId, id)).result?.isError).toBe(true);
+      registerShared(sharedUserId);
+      sharedAccountRegistry.unregister(sharedUserId);
+      expect((await deleteAs(caller.sessionId, id)).result?.isError).toBe(true);
+      expect(await exists(id)).toBe(true);
+      registerShared(sharedUserId);
+      expect((await deleteAs(caller.sessionId, id)).result?.isError).toBeUndefined();
+      expect(await exists(id)).toBe(false);
+    });
+
+    describe('unchanged behaviour', () => {
+      it("another person's item is refused and survives while a different account is registered", async () => {
+        const owner = await createOwnedSession(7110, 'plain-owner');
+        const id = await createBookmarkViaTool(owner.sessionId);
+        const shared = await createOwnedSession(7111, 'some-shared-account');
+        const caller = await createOwnedSession(7112, 'plain-caller');
+        registerShared(shared.userId);
+
+        const response = await deleteAs(caller.sessionId, id);
+
+        expect(response.result?.isError).toBe(true);
+        expect((parseToolResult(response) as { error: string }).error).toContain('do not own');
+        expect(await exists(id)).toBe(true);
+      });
+
+      it('a shared-owner item is refused when no shared account is registered (same result as before)', async () => {
+        const { id } = await seedSharedOwnedItem(7113);
+        const caller = await createOwnedSession(7114, 'caller-no-registry');
+
+        const response = await deleteAs(caller.sessionId, id);
+
+        expect(response.result?.isError).toBe(true);
+        expect((parseToolResult(response) as { error: string }).error).toContain('do not own');
+        expect(await exists(id)).toBe(true);
+      });
+
+      it('without the optional sharedAccountRegistry dependency, a shared-owner item is refused and an own item is deleted', async () => {
+        await mountMcpApp({ mcpAuthMode: 'off', omitSharedAccountRegistry: true });
+        const { id } = await seedSharedOwnedItem(7115);
+        const caller = await createOwnedSession(7116, 'caller-omitted-registry');
+        const own = await createBookmarkViaTool(caller.sessionId);
+
+        expect((await deleteAs(caller.sessionId, id)).result?.isError).toBe(true);
+        expect(await exists(id)).toBe(true);
+        expect((await deleteAs(caller.sessionId, own)).result?.isError).toBeUndefined();
+        expect(await exists(own)).toBe(false);
+      });
+    });
+  });
+
   // ---------- Authorization: checkCallerOwnsSession (session-claiming tool) ----------
   //
   // Issue #1696: the impersonation case below is now refused by
@@ -435,8 +559,8 @@ describe('delete_bookmark', () => {
       const throwingBookmarkRepository: BookmarkRepository = {
         create: bookmarkRepository.create.bind(bookmarkRepository),
         findById: bookmarkRepository.findById.bind(bookmarkRepository),
-        findByUserId: bookmarkRepository.findByUserId.bind(bookmarkRepository),
-        findByUserIdAndSourceSessionId: bookmarkRepository.findByUserIdAndSourceSessionId.bind(bookmarkRepository),
+        findByUserIds: bookmarkRepository.findByUserIds.bind(bookmarkRepository),
+        findByUserIdsAndSourceSessionId: bookmarkRepository.findByUserIdsAndSourceSessionId.bind(bookmarkRepository),
         delete: async () => {
           throw new Error('simulated disk failure');
         },

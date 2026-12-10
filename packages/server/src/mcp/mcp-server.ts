@@ -107,8 +107,13 @@ import {
   RepositoryDisplayNameSchema,
 } from '@agent-console/shared';
 import { resolvePermissionDecisions } from '../lib/mcp-server-permissions.js';
+import { canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
+import type { SharedAccountRegistry } from '../services/shared-account-registry.js';
 
 const logger = createLogger('mcp');
+
+/** Stand-in when `McpDependencies.sharedAccountRegistry` is absent: no shared accounts, so deletion stays owner-only. */
+const NO_SHARED_ACCOUNTS: Pick<SharedAccountRegistry, 'isSharedUserId'> = { isSharedUserId: () => false };
 
 /**
  * `create_timer` is refused for a session with a running `run_process` when the
@@ -523,6 +528,14 @@ export interface McpDependencies {
   /** Bookmark repository, backing `create_bookmark` / `delete_bookmark` (see docs/design/session-bookmarks.md). */
   bookmarkRepository: BookmarkRepository;
   /**
+   * Shared-account registry, backing the delete rule of `delete_html_artifact` /
+   * `delete_bookmark` (an item owned by a registered shared account is
+   * deletable by any caller; see `lib/shared-account-item-access.ts`). Optional
+   * so the many MCP tests that never touch shared accounts keep their deps;
+   * absent means "no shared accounts", i.e. owner-only deletion.
+   */
+  sharedAccountRegistry?: Pick<SharedAccountRegistry, 'isSharedUserId'>;
+  /**
    * Human TODO list repository, backing `create_todo` / `list_todos` (see
    * docs/design/human-todo-list.md). Optional so the many MCP tests that never
    * touch the list keep their deps; the tools return an error result without it.
@@ -581,7 +594,7 @@ export interface McpDependencies {
  * All MCP tool handlers use the provided dependencies instead of singleton getters.
  */
 export function createMcpApp(deps: McpDependencies): Hono {
-  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook } = deps;
+  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook } = deps;
 
   /**
    * Message when no scheduler entry may be created for the session now: the
@@ -3467,9 +3480,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
         if (!artifact) {
           return errorResult(`Artifact not found: ${artifactId}`);
         }
-        if (artifact.userId !== session.createdBy) {
+        if (!canDeleteOwnedItem(artifact.userId, session.createdBy, sharedAccountRegistry)) {
           return errorResult(
-            `You do not own this artifact (${artifactId}); only the owner can delete it`,
+            `You do not own this artifact (${artifactId}); only the owner can delete it, unless it belongs to a shared account`,
           );
         }
 
@@ -3628,9 +3641,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
         if (!bookmark) {
           return errorResult(`Bookmark not found: ${bookmarkId}`);
         }
-        if (bookmark.userId !== session.createdBy) {
+        if (!canDeleteOwnedItem(bookmark.userId, session.createdBy, sharedAccountRegistry)) {
           return errorResult(
-            `You do not own this bookmark (${bookmarkId}); only the owner can delete it`,
+            `You do not own this bookmark (${bookmarkId}); only the owner can delete it, unless it belongs to a shared account`,
           );
         }
 

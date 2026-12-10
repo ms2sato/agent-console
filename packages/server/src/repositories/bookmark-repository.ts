@@ -11,7 +11,7 @@ export interface CreateBookmarkParams {
   title: string | null;
   /**
    * Provenance (nullable). Used only as a secondary list filter in
-   * `findByUserIdAndSourceSessionId`; never as an authorization check.
+   * `findByUserIdsAndSourceSessionId`; never as an authorization check.
    */
   sourceSessionId: string | null;
   /**
@@ -28,7 +28,8 @@ export interface CreateBookmarkParams {
  * `userId`, the owning user's id. `userId` MUST NEVER be forwarded into a
  * wire response (see `packages/shared/src/schemas/bookmark.ts`'s wire-shape
  * JSDoc, which deliberately excludes it) -- it exists here only so route
- * handlers can enforce owner-only deletion.
+ * handlers can enforce deletion (owner or registered shared account, see
+ * `lib/shared-account-item-access.ts`).
  *
  * `sourceSessionId` is the OWNING session -- the session whose panel query
  * (`bookmarkKeys.listBySession`) this bookmark appears under -- never the
@@ -56,26 +57,26 @@ export interface BookmarkRepository {
   /** Find a bookmark's metadata (including owning `userId`) by its id. */
   findById(id: string): Promise<BookmarkRecord | null>;
 
-  /** Find all bookmarks owned by a user, newest first (wire shape -- no `userId`). */
-  findByUserId(userId: string): Promise<Bookmark[]>;
+  /**
+   * Find all bookmarks owned by ANY of `userIds`, newest first (wire shape --
+   * no `userId`). Callers pass the id set from `visibleOwnerIds`
+   * (`lib/shared-account-item-access.ts`): the caller plus every registered
+   * shared account. The scope is applied in the SQL query itself
+   * (`user_id in (...)`), never as a post-fetch filter -- see
+   * docs/design/html-artifacts.md §4.2 (single writer of the "why", shared
+   * with `ArtifactRepository`'s identical pattern). An empty array returns `[]`.
+   */
+  findByUserIds(userIds: string[]): Promise<Bookmark[]>;
 
   /**
-   * Find all bookmarks owned by a user AND originating from a given
-   * session, newest first (wire shape -- no `userId`). Both conditions are
-   * scoped in the SQL query itself, never as a post-fetch filter -- see
-   * docs/design/html-artifacts.md §4.2 (single writer of the "why", shared
-   * with `ArtifactRepository`'s identical pattern) for the full rationale.
-   * In short: a user-scoped fetch has no other users' rows to be crowded
-   * out by; a post-fetch filter would instead lose the caller's own older
-   * rows in this session, pushed out by the caller's own newer rows from
-   * other sessions.
-   *
-   * Session ownership is deliberately NOT checked here: `userId` already
-   * constrains the result set to the caller's own bookmarks, so
-   * `sourceSessionId` is a pure secondary filter, not an authorization
-   * check.
+   * `findByUserIds` narrowed to bookmarks originating from a given session,
+   * newest first (wire shape -- no `userId`). Both conditions are scoped in the
+   * SQL query itself, never as a post-fetch filter; the rationale, and the
+   * statement that `sessionId` is a secondary filter rather than an
+   * authorization check, live in docs/design/html-artifacts.md §4.2 (single
+   * writer of the "why", shared with `ArtifactRepository`'s identical pattern).
    */
-  findByUserIdAndSourceSessionId(userId: string, sessionId: string): Promise<Bookmark[]>;
+  findByUserIdsAndSourceSessionId(userIds: string[], sessionId: string): Promise<Bookmark[]>;
 
   /**
    * Delete a bookmark. Returns `true` if a bookmark was found and deleted,

@@ -80,10 +80,23 @@ export class SqliteArtifactRepository implements ArtifactRepository {
     return rows.map(toArtifact);
   }
 
-  async findByUserIdAndSourceSessionId(userId: string, sessionId: string): Promise<Artifact[]> {
+  async findByUserIds(userIds: string[]): Promise<Artifact[]> {
+    // An empty `in ()` list is invalid SQL; no owner ids means no rows.
+    if (userIds.length === 0) return [];
     const rows = await this.db
       .selectFrom('artifacts')
-      .where('user_id', '=', userId)
+      .where('user_id', 'in', userIds)
+      .selectAll()
+      .orderBy('created_at', 'desc')
+      .execute();
+    return rows.map(toArtifact);
+  }
+
+  async findByUserIdsAndSourceSessionId(userIds: string[], sessionId: string): Promise<Artifact[]> {
+    if (userIds.length === 0) return [];
+    const rows = await this.db
+      .selectFrom('artifacts')
+      .where('user_id', 'in', userIds)
       .where('source_session_id', '=', sessionId)
       .selectAll()
       .orderBy('created_at', 'desc')

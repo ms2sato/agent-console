@@ -184,6 +184,7 @@ const mcpApp = createMcpApp({
   userRepository: appContext.userRepository,
   artifactRepository: appContext.artifactRepository,
   bookmarkRepository: appContext.bookmarkRepository,
+  sharedAccountRegistry: appContext.sharedAccountRegistry,
   todoRepository: appContext.todoRepository,
   broadcastToApp: appContext.broadcastToApp,
   fetchPullRequestUrl: appContext.fetchPullRequestUrl,
