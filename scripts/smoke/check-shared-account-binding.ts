@@ -298,7 +298,7 @@ function resolveLeafPid(pid: number, maxDepth = 10): number {
  * (the fork/exec chain has settled) or `timeoutMs` elapses, returning the
  * last reading either way.
  */
-async function waitForStableOwner(pid: number, timeoutMs: number): Promise<string | undefined> {
+export async function waitForStableOwner(pid: number, timeoutMs: number): Promise<string | undefined> {
   const deadline = Date.now() + timeoutMs;
   let lastOwner: string | undefined;
   let stableCount = 0;
