@@ -6,11 +6,14 @@
  * comes ONLY from that middleware, so this route relies on it for
  * `authUser` rather than asserting its own auth.
  *
- * A bookmark is owned by its creator: only the owner may list (`GET /`,
- * scoped to the caller's own bookmarks) or delete (`DELETE /:id`) it.
- * There is no MCP tool for bookmarks and no server-side URL fetch -- the
- * client's `<title>` is never resolved server-side (SSRF surface, not
- * requested).
+ * A bookmark is owned by its creator. Listing (`GET /`) and deleting
+ * (`DELETE /:id`) are open to the owner and, for a bookmark owned by a
+ * registered shared account, to every authenticated user -- one rule, written
+ * in `lib/shared-account-item-access.ts`. A bookmark owned by any other
+ * person is neither listed nor deletable by the caller. Agents register and
+ * remove bookmarks through the MCP tools `create_bookmark` / `delete_bookmark`
+ * (mcp/mcp-server.ts). There is no server-side URL fetch -- the client's
+ * `<title>` is never resolved server-side (SSRF surface, not requested).
  */
 import { Hono } from 'hono';
 import type { AppBindings } from '../app-context.js';
@@ -19,21 +22,24 @@ import { vValidator } from '../middleware/validation.js';
 import { CreateBookmarkRequestSchema } from '@agent-console/shared';
 import { emitBookmarkCreated, emitBookmarkDeleted } from '../lib/artifact-bookmark-triggers.js';
 import { toWireBookmark } from '../lib/bookmark-wire.js';
+import { visibleOwnerIds, canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
 
 const bookmarks = new Hono<AppBindings>()
-  // List the authenticated user's own bookmarks, newest first.
+  // List the bookmarks visible to the authenticated user -- their own plus
+  // those owned by a registered shared account -- newest first.
   //
   // Optional `?sessionId=` narrows the list to bookmarks originating from
-  // that session. Session ownership is NOT checked -- the `authUser.id`
-  // user-scope already constrains the result set, so `sessionId` is a
-  // pure secondary filter, not an authorization check.
+  // that session. Session ownership is NOT checked -- the owner-id scope
+  // (caller + shared accounts) already constrains the result set, so
+  // `sessionId` is a pure secondary filter, not an authorization check.
   .get('/', async (c) => {
-    const { bookmarkRepository } = c.get('appContext');
+    const { bookmarkRepository, sharedAccountRegistry } = c.get('appContext');
     const authUser = c.get('authUser');
     const sessionId = c.req.query('sessionId');
+    const ownerIds = visibleOwnerIds(authUser.id, sharedAccountRegistry);
     const list = sessionId
-      ? await bookmarkRepository.findByUserIdAndSourceSessionId(authUser.id, sessionId)
-      : await bookmarkRepository.findByUserId(authUser.id);
+      ? await bookmarkRepository.findByUserIdsAndSourceSessionId(ownerIds, sessionId)
+      : await bookmarkRepository.findByUserIds(ownerIds);
     return c.json({ bookmarks: list });
   })
   // Register a new bookmark. `url` is scheme-allowlisted (http:/https:
@@ -66,19 +72,20 @@ const bookmarks = new Hono<AppBindings>()
     const bookmark = toWireBookmark(created);
     return c.json({ bookmark }, 201);
   })
-  // Delete a bookmark -- owner only. A non-owner gets 403 and the bookmark
-  // survives untouched; deleting a nonexistent id is 404.
+  // Delete a bookmark -- allowed for its owner and for any authenticated
+  // user when the owner is a registered shared account. Anyone else gets 403
+  // and the bookmark survives untouched; deleting a nonexistent id is 404.
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
-    const { bookmarkRepository, broadcastToApp } = c.get('appContext');
+    const { bookmarkRepository, broadcastToApp, sharedAccountRegistry } = c.get('appContext');
     const authUser = c.get('authUser');
 
     const bookmark = await bookmarkRepository.findById(id);
     if (!bookmark) {
       throw new NotFoundError('Bookmark');
     }
-    if (bookmark.userId !== authUser.id) {
-      throw new ForbiddenError('Only the owner can delete this bookmark');
+    if (!canDeleteOwnedItem(bookmark.userId, authUser.id, sharedAccountRegistry)) {
+      throw new ForbiddenError('Only the owner can delete this bookmark, unless it belongs to a shared account');
     }
 
     const deleted = await bookmarkRepository.delete(id);

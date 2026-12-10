@@ -155,7 +155,7 @@ describe('Client-Server Boundary: GET /api/artifacts', () => {
 
     // Real client function -> real Hono RPC `$get({ query: { sessionId } })`
     // -> real HTTP request with a `?sessionId=` query string -> server's
-    // `c.req.query('sessionId')` -> `findByUserIdAndSourceSessionId` ->
+    // `c.req.query('sessionId')` -> `findByUserIdsAndSourceSessionId` ->
     // back through `ArtifactsListResponseSchema`. Neither side's unit tests
     // exercise this connection: the client's mocks `fetch`, the server's
     // route test builds the URL by hand.

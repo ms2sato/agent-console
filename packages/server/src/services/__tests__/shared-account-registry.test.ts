@@ -58,6 +58,29 @@ describe('SharedAccountRegistry', () => {
     });
   });
 
+  describe('listUserIds', () => {
+    it('is empty for a disabled registry', () => {
+      expect(SharedAccountRegistry.createDisabled().listUserIds()).toEqual([]);
+    });
+
+    it('lists every registered user id, including an unresolvable account, and reflects register / unregister', () => {
+      const registry = SharedAccountRegistry.createDisabled();
+      registry.register({ userId: 'shared-a', username: 'a', resolvable: true });
+      registry.register({ userId: 'shared-b', username: 'b', resolvable: false });
+      expect(registry.listUserIds().sort()).toEqual(['shared-a', 'shared-b']);
+
+      registry.unregister('shared-a');
+      expect(registry.listUserIds()).toEqual(['shared-b']);
+    });
+
+    it('answers for exactly the set isSharedUserId answers for', () => {
+      const registry = SharedAccountRegistry.createDisabled();
+      registry.register({ userId: 'shared-a', username: 'a', resolvable: false });
+      for (const id of registry.listUserIds()) expect(registry.isSharedUserId(id)).toBe(true);
+      expect(registry.isSharedUserId('someone-else')).toBe(false);
+    });
+  });
+
   describe('createFromDb (empty set)', () => {
     it('returns a disabled registry when the repository lists no rows', async () => {
       const lookup: LookupOsUserFn = async () => {

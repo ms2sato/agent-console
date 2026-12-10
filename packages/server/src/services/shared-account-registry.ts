@@ -34,6 +34,9 @@
  * - `routes/sessions.ts`: NOT consulted — quick sessions can never be shared
  *   (Release 2; a binding is a repository property and a quick session has
  *   no repository to bind against).
+ * - `lib/shared-account-item-access.ts`, via `isSharedUserId` / `listUserIds`:
+ *   artifacts and bookmarks owned by a registered shared account are visible
+ *   to, and deletable by, every authenticated user.
  * - `session-access.ts` / `SessionConverterService` / MCP's assignee
  *   authorisation, via `isSharedUserId(userId)` — SET membership only, never
  *   which repository an account is bound to.
@@ -126,6 +129,16 @@ export class SharedAccountRegistry {
   /** True when the given users.id refers to a registered shared account. */
   isSharedUserId(userId: string): boolean {
     return this.accountsByUserId.has(userId);
+  }
+
+  /**
+   * The users.id of every registered shared account, read from the live map on
+   * each call (so `register` / `unregister` take effect immediately). Includes
+   * accounts whose OS user no longer resolves -- the same set `isSharedUserId`
+   * answers for.
+   */
+  listUserIds(): string[] {
+    return [...this.accountsByUserId.keys()];
   }
 
   /**

@@ -479,7 +479,8 @@ describe('create_html_artifact', () => {
         },
         findById: artifactRepository.findById.bind(artifactRepository),
         findByUserId: artifactRepository.findByUserId.bind(artifactRepository),
-        findByUserIdAndSourceSessionId: artifactRepository.findByUserIdAndSourceSessionId.bind(artifactRepository),
+        findByUserIds: artifactRepository.findByUserIds.bind(artifactRepository),
+        findByUserIdsAndSourceSessionId: artifactRepository.findByUserIdsAndSourceSessionId.bind(artifactRepository),
         update: artifactRepository.update.bind(artifactRepository),
         delete: artifactRepository.delete.bind(artifactRepository),
       };

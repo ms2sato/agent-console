@@ -80,7 +80,7 @@ describe('API route mounting', () => {
 
   it('should mount artifacts route at /api/artifacts', async () => {
     app = await createTestApp({
-      artifactRepository: { findByUserId: async () => [] } as Pick<ArtifactRepository, 'findByUserId'> as ArtifactRepository,
+      artifactRepository: { findByUserIds: async () => [] } as Pick<ArtifactRepository, 'findByUserIds'> as ArtifactRepository,
     });
     const res = await app.request('/api/artifacts');
 
@@ -91,7 +91,7 @@ describe('API route mounting', () => {
 
   it('should mount bookmarks route at /api/bookmarks', async () => {
     app = await createTestApp({
-      bookmarkRepository: { findByUserId: async () => [] } as Pick<BookmarkRepository, 'findByUserId'> as BookmarkRepository,
+      bookmarkRepository: { findByUserIds: async () => [] } as Pick<BookmarkRepository, 'findByUserIds'> as BookmarkRepository,
     });
     const res = await app.request('/api/bookmarks');
 

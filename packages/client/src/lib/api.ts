@@ -1356,7 +1356,8 @@ export async function reorderMessageTemplates(orderedIds: string[]): Promise<Suc
 // ===========================================================================
 
 /**
- * Fetch the caller's own HTML artifacts, newest first (server contract --
+ * Fetch the HTML artifacts visible to the caller (their own plus those owned
+ * by a registered shared account), newest first (server contract --
  * do not client-side re-sort). Parsed through `ArtifactsListResponseSchema`
  * at the wire boundary rather than blindly cast, so a server/client field
  * drift fails loudly instead of silently dropping data (see
@@ -1392,7 +1393,8 @@ export async function deleteArtifact(id: string): Promise<void> {
 // ===========================================================================
 
 /**
- * Fetch the caller's own bookmarks, newest first (server contract -- do not
+ * Fetch the bookmarks visible to the caller (their own plus those owned by a
+ * registered shared account), newest first (server contract -- do not
  * client-side re-sort). Parsed through `BookmarksListResponseSchema` at the
  * wire boundary rather than blindly cast, so a server/client field drift
  * fails loudly instead of silently dropping data (see

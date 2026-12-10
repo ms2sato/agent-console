@@ -278,7 +278,7 @@ describe('create_bookmark', () => {
       expect(data.error).toBeDefined();
 
       // No bookmark was created for the rejected scheme, for the session's actual owner.
-      expect(await bookmarkRepository.findByUserId(userId)).toHaveLength(0);
+      expect(await bookmarkRepository.findByUserIds([userId])).toHaveLength(0);
     });
 
     it('accepts a title exactly at the 200-character cap', async () => {
@@ -294,7 +294,7 @@ describe('create_bookmark', () => {
       );
 
       expect(response.result?.isError).toBeUndefined();
-      const owned = await bookmarkRepository.findByUserId(userId);
+      const owned = await bookmarkRepository.findByUserIds([userId]);
       expect(owned[0]?.title).toBe(title);
     });
 
@@ -328,7 +328,7 @@ describe('create_bookmark', () => {
       const data = parseToolResult(response) as { title: string | null };
       expect(data.title).toBeNull();
 
-      const owned = await bookmarkRepository.findByUserId(userId);
+      const owned = await bookmarkRepository.findByUserIds([userId]);
       expect(owned[0]?.title).toBeNull();
     });
   });
@@ -377,8 +377,8 @@ describe('create_bookmark', () => {
         expect(data.error).toContain(sessionAId);
         expect(data.error).toContain(sessionBId);
 
-        expect(await bookmarkRepository.findByUserId(userAId)).toHaveLength(0);
-        expect(await bookmarkRepository.findByUserId(userBId)).toHaveLength(0);
+        expect(await bookmarkRepository.findByUserIds([userAId])).toHaveLength(0);
+        expect(await bookmarkRepository.findByUserIds([userBId])).toHaveLength(0);
       },
     );
 
@@ -399,7 +399,7 @@ describe('create_bookmark', () => {
       );
 
       expect(response.result?.isError).toBeUndefined();
-      const owned = await bookmarkRepository.findByUserId(userId);
+      const owned = await bookmarkRepository.findByUserIds([userId]);
       expect(owned).toHaveLength(1);
     });
   });
@@ -440,8 +440,8 @@ describe('create_bookmark', () => {
           throw new Error('simulated disk failure');
         },
         findById: bookmarkRepository.findById.bind(bookmarkRepository),
-        findByUserId: bookmarkRepository.findByUserId.bind(bookmarkRepository),
-        findByUserIdAndSourceSessionId: bookmarkRepository.findByUserIdAndSourceSessionId.bind(bookmarkRepository),
+        findByUserIds: bookmarkRepository.findByUserIds.bind(bookmarkRepository),
+        findByUserIdsAndSourceSessionId: bookmarkRepository.findByUserIdsAndSourceSessionId.bind(bookmarkRepository),
         delete: bookmarkRepository.delete.bind(bookmarkRepository),
       };
       const mcpApp = createMcpApp({

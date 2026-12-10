@@ -13,7 +13,8 @@ interface SessionArtifactsPanelProps {
 /**
  * Session-scoped HTML artifact list, presented like `MemoPanel` (Issue
  * #1370 -- owner request: "surface a session's own artifacts, like the Memo
- * feature"). Structurally mirrors `MemoPanel`'s collapse/expand sidebar and
+ * feature"). The list is the artifacts the server returns for the session:
+ * the caller's own plus those owned by a registered shared account. Structurally mirrors `MemoPanel`'s collapse/expand sidebar and
  * its "render nothing while pending or empty" behavior; content differs
  * (an artifact list instead of rendered markdown).
  *

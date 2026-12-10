@@ -14,7 +14,7 @@ export interface CreateArtifactParams {
   content: string;
   /**
    * Provenance (nullable). Used only as a secondary list filter in
-   * `findByUserIdAndSourceSessionId`; never as an authorization check.
+   * `findByUserIdsAndSourceSessionId`; never as an authorization check.
    */
   sourceSessionId: string | null;
 }
@@ -33,8 +33,8 @@ export interface UpdateArtifactParams {
  * wire response (see `packages/shared/src/schemas/artifact.ts`'s wire-shape
  * JSDoc, which deliberately excludes it) -- it exists here only so route
  * handlers can resolve the on-disk file location (`lib/artifact-storage.ts`
- * keys files by `userId`) and enforce owner-only deletion
- * (docs/design/html-artifacts.md §5.1).
+ * keys files by `userId`) and enforce deletion (owner or registered shared account, see
+ * `lib/shared-account-item-access.ts`; docs/design/html-artifacts.md §5.1).
  *
  * `sourceSessionId` is the OWNING session -- the session whose panel query
  * (`artifactKeys.listBySession`) this artifact appears under -- never the
@@ -65,25 +65,39 @@ export interface ArtifactRepository {
   /** Find an artifact's metadata (including owning `userId`) by its id. */
   findById(id: string): Promise<ArtifactRecord | null>;
 
-  /** Find all artifacts owned by a user, newest first (wire shape -- no `userId`). */
+  /**
+   * Find all artifacts owned by exactly one user, newest first (wire shape --
+   * no `userId`). Used by the personal notification feed, which deliberately
+   * does NOT include shared-account artifacts; the list routes use
+   * `findByUserIds` instead.
+   */
   findByUserId(userId: string): Promise<Artifact[]>;
 
   /**
-   * Find all artifacts owned by a user AND originating from a given
-   * session, newest first (wire shape -- no `userId`). Both conditions are
-   * scoped in the SQL query itself, never as a post-fetch filter -- see
-   * docs/design/html-artifacts.md §4.2 (single writer of the "why") for the
-   * full rationale. In short: a user-scoped fetch has no other users' rows
-   * to be crowded out by; a post-fetch filter would instead lose the
-   * caller's own older rows in this session, pushed out by the caller's own
-   * newer rows from other sessions.
-   *
-   * Session ownership is deliberately NOT checked here: `userId` already
-   * constrains the result set to the caller's own artifacts, so
-   * `sourceSessionId` is a pure secondary filter, not an authorization
-   * check.
+   * Find all artifacts owned by ANY of `userIds`, newest first (wire shape --
+   * no `userId`). Callers pass the id set from `visibleOwnerIds`
+   * (`lib/shared-account-item-access.ts`): the caller plus every registered
+   * shared account. The scope is applied in the SQL query itself
+   * (`user_id in (...)`), never as a post-fetch filter -- see
+   * docs/design/html-artifacts.md §4.2 (single writer of the "why"). An empty
+   * array returns `[]`.
    */
-  findByUserIdAndSourceSessionId(userId: string, sessionId: string): Promise<Artifact[]>;
+  findByUserIds(userIds: string[]): Promise<Artifact[]>;
+
+  /**
+   * `findByUserIds` narrowed to artifacts originating from a given session,
+   * newest first (wire shape -- no `userId`). Both conditions are scoped in the
+   * SQL query itself, never as a post-fetch filter: the owner-id set is
+   * already small (the caller plus the registered shared accounts), so no
+   * unrelated user's rows can crowd the result out, whereas a post-fetch
+   * filter would lose older rows of this session behind newer rows from other
+   * sessions.
+   *
+   * Session ownership is deliberately NOT checked here: `userIds` already
+   * constrains the result set, so `sourceSessionId` is a pure secondary
+   * filter, not an authorization check.
+   */
+  findByUserIdsAndSourceSessionId(userIds: string[], sessionId: string): Promise<Artifact[]>;
 
   /**
    * Replace an artifact's content in place (same id, same URL): checks the

@@ -7,10 +7,13 @@
  * route relies on that middleware for `authUser` rather than asserting its
  * own auth.
  *
- * Any logged-in user VIEWS an artifact (`GET /:id`, requirement 3, §4);
- * only the owner may DELETE (`DELETE /:id` below) or list (`GET /`, scoped
- * to the caller's own artifacts). This asymmetry is deliberate -- see the
- * design doc's §1 requirement 3 and §7.
+ * Any logged-in user VIEWS an artifact (`GET /:id`, requirement 3, §4).
+ * LISTING (`GET /`) and DELETING (`DELETE /:id`) are scoped to the caller's
+ * own artifacts plus artifacts owned by a registered shared account -- one
+ * rule, written in `lib/shared-account-item-access.ts`. An artifact owned by
+ * any other person is neither listed nor deletable by the caller. This
+ * asymmetry between viewing and listing is deliberate -- see the design doc's
+ * §1 requirement 3 and §7.
  */
 import { Hono } from 'hono';
 import type { AppBindings } from '../app-context.js';
@@ -18,6 +21,7 @@ import { NotFoundError, ForbiddenError } from '../lib/errors.js';
 import { readArtifactFile } from '../lib/artifact-storage.js';
 import { consumeArtifactViewerToken } from '../lib/artifact-viewer-tokens.js';
 import { emitArtifactDeleted } from '../lib/artifact-bookmark-triggers.js';
+import { visibleOwnerIds, canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
 
 /**
  * Response headers that reconstruct the blob-URL-equivalent boundary for a
@@ -53,27 +57,29 @@ export const ARTIFACT_SERVING_CSP =
   "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'";
 
 const artifacts = new Hono<AppBindings>()
-  // List the authenticated user's own artifacts, newest first. Other users'
-  // artifacts are reachable by direct URL only (GET /:id below) -- v1 has
-  // no global browse (docs/design/html-artifacts.md §7).
+  // List the artifacts visible to the authenticated user -- their own plus
+  // those owned by a registered shared account -- newest first. Other
+  // people's artifacts are reachable by direct URL only (GET /:id below) --
+  // v1 has no global browse (docs/design/html-artifacts.md §7).
   //
   // Optional `?sessionId=` narrows the list to artifacts originating from
-  // that session. Session ownership is NOT checked -- the `authUser.id`
-  // user-scope already constrains the result set, so `sessionId` is a
-  // pure secondary filter, not an authorization check.
+  // that session. Session ownership is NOT checked -- the owner-id scope
+  // (caller + shared accounts) already constrains the result set, so
+  // `sessionId` is a pure secondary filter, not an authorization check.
   .get('/', async (c) => {
-    const { artifactRepository } = c.get('appContext');
+    const { artifactRepository, sharedAccountRegistry } = c.get('appContext');
     const authUser = c.get('authUser');
     const sessionId = c.req.query('sessionId');
+    const ownerIds = visibleOwnerIds(authUser.id, sharedAccountRegistry);
     const list = sessionId
-      ? await artifactRepository.findByUserIdAndSourceSessionId(authUser.id, sessionId)
-      : await artifactRepository.findByUserId(authUser.id);
+      ? await artifactRepository.findByUserIdsAndSourceSessionId(ownerIds, sessionId)
+      : await artifactRepository.findByUserIds(ownerIds);
     return c.json({ artifacts: list });
   })
   // Serve an artifact's raw HTML bytes, byte-verbatim -- no sanitizer, no
   // parsing, no transformation anywhere in this path. Any authenticated
   // user may view any artifact (requirement 3); ownership is not checked
-  // here, only on DELETE below.
+  // here, only on DELETE below (and listing is scoped, see `GET /`).
   .get('/:id', async (c) => {
     const id = c.req.param('id');
     const { artifactRepository } = c.get('appContext');
@@ -146,19 +152,21 @@ const artifacts = new Hono<AppBindings>()
       'Cache-Control': 'no-store',
     });
   })
-  // Delete an artifact -- owner only. A non-owner gets 403 and the artifact
-  // (row AND file) survives untouched; deleting a nonexistent id is 404.
+  // Delete an artifact -- allowed for its owner and for any authenticated
+  // user when the owner is a registered shared account. Anyone else gets 403
+  // and the artifact (row AND file) survives untouched; deleting a
+  // nonexistent id is 404.
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
-    const { artifactRepository, broadcastToApp } = c.get('appContext');
+    const { artifactRepository, broadcastToApp, sharedAccountRegistry } = c.get('appContext');
     const authUser = c.get('authUser');
 
     const artifact = await artifactRepository.findById(id);
     if (!artifact) {
       throw new NotFoundError('Artifact');
     }
-    if (artifact.userId !== authUser.id) {
-      throw new ForbiddenError('Only the owner can delete this artifact');
+    if (!canDeleteOwnedItem(artifact.userId, authUser.id, sharedAccountRegistry)) {
+      throw new ForbiddenError('Only the owner can delete this artifact, unless it belongs to a shared account');
     }
 
     const deleted = await artifactRepository.delete(id);

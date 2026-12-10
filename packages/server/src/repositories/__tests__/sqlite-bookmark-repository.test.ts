@@ -19,10 +19,10 @@ describe('SqliteBookmarkRepository', () => {
     db = await createDatabaseForTest();
     repository = new SqliteBookmarkRepository(db);
 
-    // `bookmarks.user_id` carries a real FK to `users.id` -- seed the two
+    // `bookmarks.user_id` carries a real FK to `users.id` -- seed the
     // synthetic users this file's tests attribute bookmarks to.
     const now = new Date().toISOString();
-    for (const id of ['user-1', 'user-2']) {
+    for (const id of ['user-1', 'user-2', 'user-3', 'shared-1', 'shared-a', 'shared-b']) {
       await db
         .insertInto('users')
         .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: now, updated_at: now })
@@ -127,7 +127,7 @@ describe('SqliteBookmarkRepository', () => {
     });
   });
 
-  describe('findByUserId', () => {
+  describe('findByUserIds (single owner)', () => {
     it('returns only the given user\'s bookmarks, newest first', async () => {
       await repository.create({
         id: 'bookmark-old',
@@ -155,16 +155,16 @@ describe('SqliteBookmarkRepository', () => {
         origin: 'user',
       });
 
-      const results = await repository.findByUserId('user-1');
+      const results = await repository.findByUserIds(['user-1']);
       expect(results.map((b) => b.id)).toEqual(['bookmark-new', 'bookmark-old']);
     });
 
     it('returns an empty array for a user with no bookmarks', async () => {
-      expect(await repository.findByUserId('nobody')).toEqual([]);
+      expect(await repository.findByUserIds(['nobody'])).toEqual([]);
     });
   });
 
-  describe('findByUserIdAndSourceSessionId', () => {
+  describe('findByUserIdsAndSourceSessionId (single owner)', () => {
     it('returns only the given user\'s bookmarks within the given session, newest first', async () => {
       await repository.create({
         id: 'bookmark-session-old',
@@ -193,7 +193,7 @@ describe('SqliteBookmarkRepository', () => {
         origin: 'user',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((b) => b.id)).toEqual(['bookmark-session-new', 'bookmark-session-old']);
     });
 
@@ -215,7 +215,7 @@ describe('SqliteBookmarkRepository', () => {
         origin: 'user',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((b) => b.id)).toEqual(['bookmark-mine']);
     });
 
@@ -237,7 +237,7 @@ describe('SqliteBookmarkRepository', () => {
         origin: 'user',
       });
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((b) => b.id)).toEqual(['bookmark-session-1']);
     });
 
@@ -254,7 +254,7 @@ describe('SqliteBookmarkRepository', () => {
       // 10 of the SAME user's bookmarks in OTHER sessions, all created
       // AFTER the caller's own target-session bookmark. If the session
       // filter were a post-fetch JS .filter() applied to an already-capped
-      // `findByUserId('user-1')` fetch (rather than a single
+      // `findByUserIds(['user-1'])` fetch (rather than a single
       // `WHERE user_id = ? AND source_session_id = ?` SQL query), these 10
       // newer same-user rows from other sessions could push the older
       // target-session row out of a capped window before the session
@@ -272,12 +272,84 @@ describe('SqliteBookmarkRepository', () => {
         });
       }
 
-      const results = await repository.findByUserIdAndSourceSessionId('user-1', 'session-1');
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-1');
       expect(results.map((b) => b.id)).toEqual(['bookmark-caller-target-old']);
     });
 
     it('returns an empty array for a user/session combination with no bookmarks', async () => {
-      expect(await repository.findByUserIdAndSourceSessionId('user-1', 'session-does-not-exist')).toEqual([]);
+      expect(await repository.findByUserIdsAndSourceSessionId(['user-1'], 'session-does-not-exist')).toEqual([]);
+    });
+  });
+
+  describe('findByUserIds (caller plus shared accounts)', () => {
+    it('returns rows owned by ANY of the given user ids, newest first, and excludes every other owner', async () => {
+      await repository.create({ id: 'bookmark-caller-old', userId: 'user-1', url: 'https://example.com/bookmark-caller-old', title: 'bookmark-caller-old', sourceSessionId: null, origin: 'user' });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'bookmark-shared-mid', userId: 'shared-1', url: 'https://example.com/bookmark-shared-mid', title: 'bookmark-shared-mid', sourceSessionId: null, origin: 'user' });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'bookmark-caller-new', userId: 'user-1', url: 'https://example.com/bookmark-caller-new', title: 'bookmark-caller-new', sourceSessionId: null, origin: 'user' });
+      await repository.create({ id: 'bookmark-stranger', userId: 'user-3', url: 'https://example.com/bookmark-stranger', title: 'bookmark-stranger', sourceSessionId: null, origin: 'user' });
+
+      const results = await repository.findByUserIds(['user-1', 'shared-1']);
+      expect(results.map((r) => r.id)).toEqual(['bookmark-caller-new', 'bookmark-shared-mid', 'bookmark-caller-old']);
+    });
+
+    it('returns rows of two registered shared accounts together with the caller\'s', async () => {
+      await repository.create({ id: 'bookmark-caller', userId: 'user-1', url: 'https://example.com/bookmark-caller', title: 'bookmark-caller', sourceSessionId: null, origin: 'user' });
+      await repository.create({ id: 'bookmark-shared-a', userId: 'shared-a', url: 'https://example.com/bookmark-shared-a', title: 'bookmark-shared-a', sourceSessionId: null, origin: 'user' });
+      await repository.create({ id: 'bookmark-shared-b', userId: 'shared-b', url: 'https://example.com/bookmark-shared-b', title: 'bookmark-shared-b', sourceSessionId: null, origin: 'user' });
+      await repository.create({ id: 'bookmark-stranger', userId: 'user-3', url: 'https://example.com/bookmark-stranger', title: 'bookmark-stranger', sourceSessionId: null, origin: 'user' });
+
+      const results = await repository.findByUserIds(['user-1', 'shared-a', 'shared-b']);
+      expect(results.map((r) => r.id).sort()).toEqual(['bookmark-caller', 'bookmark-shared-a', 'bookmark-shared-b']);
+    });
+
+    it('returns an empty array for an empty id list (no invalid `in ()` SQL)', async () => {
+      await repository.create({ id: 'bookmark-caller', userId: 'user-1', url: 'https://example.com/bookmark-caller', title: 'bookmark-caller', sourceSessionId: null, origin: 'user' });
+      expect(await repository.findByUserIds([])).toEqual([]);
+    });
+
+    it('is SQL-scoped: many NEWER rows of an unrelated user do not push the caller\'s or the shared account\'s older rows out', async () => {
+      await repository.create({ id: 'bookmark-caller-old', userId: 'user-1', url: 'https://example.com/bookmark-caller-old', title: 'bookmark-caller-old', sourceSessionId: null, origin: 'user' });
+      await repository.create({ id: 'bookmark-shared-old', userId: 'shared-1', url: 'https://example.com/bookmark-shared-old', title: 'bookmark-shared-old', sourceSessionId: null, origin: 'user' });
+      await new Promise((r) => setTimeout(r, 2));
+      for (let i = 0; i < 60; i++) {
+        await repository.create({ id: `bookmark-stranger-${i}`, userId: 'user-3', url: 'https://example.com/x', title: 't', sourceSessionId: null, origin: 'user' });
+      }
+
+      const results = await repository.findByUserIds(['user-1', 'shared-1']);
+      expect(results.map((r) => r.id).sort()).toEqual(['bookmark-caller-old', 'bookmark-shared-old']);
+    });
+  });
+
+  describe('findByUserIdsAndSourceSessionId (caller plus shared accounts)', () => {
+    it('returns rows of any given owner within the session, newest first; excludes other owners and other sessions', async () => {
+      await repository.create({ id: 'bookmark-caller-old', userId: 'user-1', url: 'https://example.com/bookmark-caller-old', title: 'bookmark-caller-old', sourceSessionId: 'session-1', origin: 'user' });
+      await new Promise((r) => setTimeout(r, 2));
+      await repository.create({ id: 'bookmark-shared-new', userId: 'shared-1', url: 'https://example.com/bookmark-shared-new', title: 'bookmark-shared-new', sourceSessionId: 'session-1', origin: 'user' });
+      await repository.create({ id: 'bookmark-caller-other-session', userId: 'user-1', url: 'https://example.com/bookmark-caller-other-session', title: 'bookmark-caller-other-session', sourceSessionId: 'session-2', origin: 'user' });
+      await repository.create({ id: 'bookmark-shared-other-session', userId: 'shared-1', url: 'https://example.com/bookmark-shared-other-session', title: 'bookmark-shared-other-session', sourceSessionId: 'session-2', origin: 'user' });
+      await repository.create({ id: 'bookmark-stranger-same-session', userId: 'user-3', url: 'https://example.com/bookmark-stranger-same-session', title: 'bookmark-stranger-same-session', sourceSessionId: 'session-1', origin: 'user' });
+
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1', 'shared-1'], 'session-1');
+      expect(results.map((r) => r.id)).toEqual(['bookmark-shared-new', 'bookmark-caller-old']);
+    });
+
+    it('returns an empty array for an empty id list', async () => {
+      await repository.create({ id: 'bookmark-caller', userId: 'user-1', url: 'https://example.com/bookmark-caller', title: 'bookmark-caller', sourceSessionId: 'session-1', origin: 'user' });
+      expect(await repository.findByUserIdsAndSourceSessionId([], 'session-1')).toEqual([]);
+    });
+
+    it('is SQL-scoped: many NEWER rows of an unrelated user in the same session do not push the caller\'s or the shared account\'s rows out', async () => {
+      await repository.create({ id: 'bookmark-caller-old', userId: 'user-1', url: 'https://example.com/bookmark-caller-old', title: 'bookmark-caller-old', sourceSessionId: 'session-1', origin: 'user' });
+      await repository.create({ id: 'bookmark-shared-old', userId: 'shared-1', url: 'https://example.com/bookmark-shared-old', title: 'bookmark-shared-old', sourceSessionId: 'session-1', origin: 'user' });
+      await new Promise((r) => setTimeout(r, 2));
+      for (let i = 0; i < 60; i++) {
+        await repository.create({ id: `bookmark-stranger-${i}`, userId: 'user-3', url: 'https://example.com/x', title: 't', sourceSessionId: 'session-1', origin: 'user' });
+      }
+
+      const results = await repository.findByUserIdsAndSourceSessionId(['user-1', 'shared-1'], 'session-1');
+      expect(results.map((r) => r.id).sort()).toEqual(['bookmark-caller-old', 'bookmark-shared-old']);
     });
   });
 

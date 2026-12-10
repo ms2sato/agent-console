@@ -335,6 +335,21 @@ Mechanics, in one place:
 - **Write (stdin)** — any authenticated user may send input to any shared session's worker PTY.
 - **Delete** — any authenticated user may delete any shared session they can see. **This is an intentional consequence of the open model and a real operational risk worth naming.** Today's session-delete handler (`packages/server/src/routes/sessions.ts:88`) has no ownership guard, so the policy described here is what already happens — the design does not introduce the risk, it acknowledges it. Mitigating it (e.g., restricting deletion to the original `initiated_by` user, or to operators) is a follow-up that fits naturally with the deferred `participants` table; it is not in scope for the initial implementation.
 
+### Artifacts and bookmarks owned by a shared account
+
+Artifacts and bookmarks created by a shared session belong to the shared account (`user_id` = the shared account's `users.id`). The same open rule applies to them: a row owned by a **registered** shared account is visible in the list of, and deletable by, every authenticated user. A row owned by any other person stays out of the lists and keeps returning 403 (REST) / the not-owner error (MCP) on delete. Membership is read from the live shared-account registry on every request (a registered account whose OS user no longer resolves still counts), and the scope is applied in the SQL query, never as a post-fetch filter. With no registered shared account (including `AUTH_MODE=none`) behaviour is identical to the personal-only rule. The single writer of the rule is `packages/server/src/lib/shared-account-item-access.ts`.
+
+| Operation | UI | REST | MCP |
+|---|---|---|---|
+| List artifacts / bookmarks | do: existing pages and session panels, unchanged components, more rows | do: `GET /api/artifacts`, `GET /api/bookmarks`, with and without `?sessionId=` | not here: no list tool exists for either |
+| Delete artifact / bookmark | do: existing delete controls | do: `DELETE /api/artifacts/:id`, `DELETE /api/bookmarks/:id` | do: `delete_html_artifact`, `delete_bookmark` |
+| Create artifact | not here: agents create artifacts | not here: no REST create exists | do: `create_html_artifact`, unchanged |
+| Update artifact | not here: agents update artifacts | not here: no REST update exists | do: `update_html_artifact`, unchanged; an agent in the shared session already matches the owner |
+| Create bookmark | do: unchanged, attributed to the logged-in user | do: `POST /api/bookmarks`, unchanged | do: `create_bookmark`, unchanged |
+| Notification feed entry for a shared artifact | not here: the feed is personal by an owner decision of 2026-08-18 (`docs/design/notification-center.md` section 8) | not here: same reason | not here: no notification tool exists |
+
+No user-facing component is added or moved. See [`html-artifacts.md`](html-artifacts.md) §7a.
+
 This open model matches the "small-team coordination hub" usage described in `docs/strategy/strategy-overview.md` §5 (small-team orchestration). Participant restrictions, role-based access, and admin-only creation can be layered on later via a `sessions.visibility` / `participants` table extension — out of scope for the initial design.
 
 ## Data Storage (Unchanged)

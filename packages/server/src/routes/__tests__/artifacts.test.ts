@@ -33,6 +33,7 @@ import { artifacts, ARTIFACT_SERVING_CSP } from '../artifacts.js';
 import { authMiddleware } from '../../middleware/auth.js';
 import { onApiError } from '../../lib/error-handler.js';
 import type { AppBindings, AppContext } from '../../app-context.js';
+import { SharedAccountRegistry } from '../../services/shared-account-registry.js';
 import type { UserMode, PtySpawnRequest } from '../../services/user-mode.js';
 import type { PtyInstance } from '../../lib/pty-provider.js';
 
@@ -42,6 +43,10 @@ import type { PtyInstance } from '../../lib/pty-provider.js';
 
 const OWNER: AuthUser = { id: 'owner-1', username: 'owner', homeDir: '/home/owner' };
 const OTHER: AuthUser = { id: 'other-1', username: 'other', homeDir: '/home/other' };
+// Owners of shared-session items. They are ordinary users rows; only the
+// registry decides whether an item they own is visible to everyone.
+const SHARED_A: AuthUser = { id: 'shared-a', username: 'shared-a', homeDir: '/home/shared-a' };
+const SHARED_B: AuthUser = { id: 'shared-b', username: 'shared-b', homeDir: '/home/shared-b' };
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -66,11 +71,13 @@ function buildApp(
   artifactRepository: SqliteArtifactRepository,
   authenticateResult: AuthUser | null,
   broadcastToApp: (msg: AppServerMessage) => void = () => {},
+  sharedAccountRegistry: SharedAccountRegistry = SharedAccountRegistry.createDisabled(),
 ): Hono<AppBindings> {
   const partialContext: Partial<AppContext> = {
     artifactRepository,
     userMode: mockUserMode(authenticateResult),
     broadcastToApp,
+    sharedAccountRegistry,
   };
   const app = new Hono<AppBindings>();
   app.use('*', async (c, next) => {
@@ -100,7 +107,7 @@ describe('Artifact routes', () => {
     // `artifacts.user_id` carries a real FK to `users.id` -- seed the two
     // test users this file's tests attribute artifacts to.
     const now = new Date().toISOString();
-    for (const user of [OWNER, OTHER]) {
+    for (const user of [OWNER, OTHER, SHARED_A, SHARED_B]) {
       await db
         .insertInto('users')
         .values({ id: user.id, os_uid: null, username: user.username, home_dir: user.homeDir, created_at: now, updated_at: now })
@@ -685,6 +692,185 @@ describe('Artifact routes', () => {
 
         expect(res.status).toBe(404);
         expect(mockBroadcastToApp).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  // =========================================================================
+  // Shared-account items (docs/design/shared-orchestrator-session.md, Permission Model)
+  // =========================================================================
+
+  describe('shared-account artifacts', () => {
+  async function seed(userId: string, title: string, sessionId: string | null = null) {
+    return repository.create({ id: randomUUID(), userId, title, content: `<p>${title}</p>`, sourceSessionId: sessionId });
+  }
+  async function listTitles(app: Hono<AppBindings>, query = ''): Promise<string[]> {
+    const res = await app.request(`/api/artifacts${query}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { artifacts: { title: string }[] };
+    return body.artifacts.map((a) => a.title).sort();
+  }
+  async function survives(id: string, ownerId: string): Promise<boolean> {
+    return (await repository.findById(id)) !== null && (await readArtifactFile(ownerId, id)) !== null;
+  }
+
+    function registryWith(...accounts: { user: AuthUser; resolvable: boolean }[]): SharedAccountRegistry {
+      const registry = SharedAccountRegistry.createDisabled();
+      for (const { user, resolvable } of accounts) {
+        registry.register({ userId: user.id, username: user.username, resolvable });
+      }
+      return registry;
+    }
+
+    // sessionId variants of every list form: the same rule must hold for both.
+    for (const withSession of [false, true]) {
+      const query = withSession ? '?sessionId=session-1' : '';
+      const sess = 'session-1';
+      const form = withSession ? 'with ?sessionId=' : 'without ?sessionId=';
+
+      describe(`GET /api/artifacts ${form}`, () => {
+        it("lists the caller's own and a registered shared account's items, not another person's", async () => {
+          await seed(OWNER.id, 'mine', sess);
+          await seed(SHARED_A.id, 'shared', sess);
+          await seed(OTHER.id, 'theirs', sess);
+
+          const app = buildApp(repository, OWNER, () => {}, registryWith({ user: SHARED_A, resolvable: true }));
+          expect(await listTitles(app, query)).toEqual(['mine', 'shared']);
+        });
+
+        it('lists a shared account item for a caller who owns nothing', async () => {
+          await seed(SHARED_A.id, 'shared', sess);
+
+          const app = buildApp(repository, OTHER, () => {}, registryWith({ user: SHARED_A, resolvable: true }));
+          expect(await listTitles(app, query)).toEqual(['shared']);
+        });
+
+        it('lists items of a registered shared account that is not resolvable (resolvable: false)', async () => {
+          await seed(SHARED_A.id, 'shared', sess);
+
+          const app = buildApp(repository, OWNER, () => {}, registryWith({ user: SHARED_A, resolvable: false }));
+          expect(await listTitles(app, query)).toEqual(['shared']);
+        });
+
+        it('lists items of two registered shared accounts together with the caller\'s', async () => {
+          await seed(OWNER.id, 'mine', sess);
+          await seed(SHARED_A.id, 'shared-a', sess);
+          await seed(SHARED_B.id, 'shared-b', sess);
+          await seed(OTHER.id, 'theirs', sess);
+
+          const registry = registryWith({ user: SHARED_A, resolvable: true }, { user: SHARED_B, resolvable: true });
+          const app = buildApp(repository, OWNER, () => {}, registry);
+          expect(await listTitles(app, query)).toEqual(['mine', 'shared-a', 'shared-b']);
+        });
+
+        it('takes registration and unregistration at runtime into effect on the next request', async () => {
+          await seed(SHARED_A.id, 'shared', sess);
+          const registry = SharedAccountRegistry.createDisabled();
+          const app = buildApp(repository, OWNER, () => {}, registry);
+
+          expect(await listTitles(app, query)).toEqual([]);
+          registry.register({ userId: SHARED_A.id, username: SHARED_A.username, resolvable: true });
+          expect(await listTitles(app, query)).toEqual(['shared']);
+          registry.unregister(SHARED_A.id);
+          expect(await listTitles(app, query)).toEqual([]);
+        });
+      });
+    }
+
+    describe('unchanged behaviour', () => {
+      for (const withSession of [false, true]) {
+        const query = withSession ? '?sessionId=session-1' : '';
+        const form = withSession ? 'with ?sessionId=' : 'without ?sessionId=';
+
+        it(`list ${form}: with no registered shared account, only the caller's items are returned`, async () => {
+          await seed(OWNER.id, 'mine', 'session-1');
+          await seed(SHARED_A.id, 'shared-owner-row', 'session-1');
+          await seed(OTHER.id, 'theirs', 'session-1');
+
+          const app = buildApp(repository, OWNER);
+          expect(await listTitles(app, query)).toEqual(['mine']);
+        });
+
+        it(`list ${form}: another person's item is never listed even while a different account is registered`, async () => {
+          await seed(OTHER.id, 'theirs', 'session-1');
+
+          const app = buildApp(repository, OWNER, () => {}, registryWith({ user: SHARED_A, resolvable: true }));
+          expect(await listTitles(app, query)).toEqual([]);
+        });
+      }
+
+      it('delete: the owner deletes their own item with no shared account registered', async () => {
+        const item = await seed(OWNER.id, 'mine');
+        const res = await buildApp(repository, OWNER).request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(200);
+        expect(await repository.findById(item.id)).toBeNull();
+      });
+
+      it("delete: another person's item returns 403 and survives, even while a different account is registered", async () => {
+        const item = await seed(OWNER.id, 'not-yours');
+        const app = buildApp(repository, OTHER, () => {}, registryWith({ user: SHARED_A, resolvable: true }));
+        const res = await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(403);
+        expect(await survives(item.id, OWNER.id)).toBe(true);
+      });
+
+      it('delete: a shared-owner row returns 403 when no shared account is registered (same result as before)', async () => {
+        const item = await seed(SHARED_A.id, 'shared-owner-row');
+        const res = await buildApp(repository, OTHER).request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(403);
+        expect(await survives(item.id, SHARED_A.id)).toBe(true);
+      });
+    });
+
+    describe('DELETE /api/artifacts/:id', () => {
+      it('lets any authenticated user delete an item owned by a registered shared account', async () => {
+        const item = await seed(SHARED_A.id, 'shared');
+        const app = buildApp(repository, OTHER, () => {}, registryWith({ user: SHARED_A, resolvable: true }));
+        const res = await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(200);
+        expect(await repository.findById(item.id)).toBeNull();
+        expect(await readArtifactFile(SHARED_A.id, item.id)).toBeNull();
+      });
+
+      it('lets a caller delete an item of a shared account that is not resolvable (resolvable: false)', async () => {
+        const item = await seed(SHARED_A.id, 'shared');
+        const app = buildApp(repository, OWNER, () => {}, registryWith({ user: SHARED_A, resolvable: false }));
+        const res = await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(200);
+        expect(await repository.findById(item.id)).toBeNull();
+      });
+
+      it('lets a caller delete items of either of two registered shared accounts', async () => {
+        const a = await seed(SHARED_A.id, 'shared-a');
+        const b = await seed(SHARED_B.id, 'shared-b');
+        const registry = registryWith({ user: SHARED_A, resolvable: true }, { user: SHARED_B, resolvable: true });
+        const app = buildApp(repository, OTHER, () => {}, registry);
+        expect((await app.request(`/api/artifacts/${a.id}`, { method: 'DELETE' })).status).toBe(200);
+        expect((await app.request(`/api/artifacts/${b.id}`, { method: 'DELETE' })).status).toBe(200);
+        expect(await repository.findById(a.id)).toBeNull();
+        expect(await repository.findById(b.id)).toBeNull();
+      });
+
+      it('takes registration and unregistration at runtime into effect on the next request', async () => {
+        const item = await seed(SHARED_A.id, 'shared');
+        const registry = SharedAccountRegistry.createDisabled();
+        const app = buildApp(repository, OTHER, () => {}, registry);
+
+        expect((await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' })).status).toBe(403);
+        registry.register({ userId: SHARED_A.id, username: SHARED_A.username, resolvable: true });
+        registry.unregister(SHARED_A.id);
+        expect((await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' })).status).toBe(403);
+        registry.register({ userId: SHARED_A.id, username: SHARED_A.username, resolvable: true });
+        expect((await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' })).status).toBe(200);
+      });
+
+      it('emits the deleted trigger for a shared-account item delete', async () => {
+        const item = await seed(SHARED_A.id, 'shared', 'session-z');
+        const mockBroadcastToApp = mock((_msg: AppServerMessage) => {});
+        const app = buildApp(repository, OTHER, mockBroadcastToApp, registryWith({ user: SHARED_A, resolvable: true }));
+        const res = await app.request(`/api/artifacts/${item.id}`, { method: 'DELETE' });
+        expect(res.status).toBe(200);
+        expect(mockBroadcastToApp).toHaveBeenCalledTimes(1);
       });
     });
   });
