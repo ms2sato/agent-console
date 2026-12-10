@@ -17,7 +17,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { $ } from 'bun';
-import type { ConditionalWakeupInfo, Session } from '@agent-console/shared';
+import type { AgentWorker, ConditionalWakeupInfo, Session } from '@agent-console/shared';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
@@ -270,6 +270,10 @@ describe('SessionOwnershipConversionService', () => {
         if (result === 'null') return null;
         live.add(id);
         return { session: buildWorktreeSession({ id }) as Session };
+      },
+      publishPausedSession: async (id) => {
+        const row = await db.selectFrom('sessions').where('id', '=', id).select('created_by').executeTakeFirst();
+        calls.push(`publish-paused:${row?.created_by ?? 'none'}`);
       },
       readMemo: async () => memo,
       conditionalWakeups: {
@@ -780,6 +784,7 @@ describe('SessionOwnershipConversionService', () => {
 
       expect(result.outcome).toBe('rolled-back');
       if (result.outcome !== 'rolled-back') throw new Error('unreachable');
+      expect(calls.some((c) => c.startsWith('publish-paused'))).toBe(false); // the ordinary resumed event covers it
       expect(result.message).toContain('not restored');
       expect(result.cancelledWakeupsRestored).toBe(false);
       expect(result.cancelledWakeups.map((w) => w.id)).toEqual(['wk-1']);
@@ -850,6 +855,7 @@ describe('SessionOwnershipConversionService', () => {
       if (result.outcome !== 'rollback-failed') throw new Error('unreachable');
       expect(result.message).toContain('art-1');
       expect(result.message).toContain('NOT be reverted');
+      expect(calls.filter((c) => c.startsWith('publish-paused'))).toEqual([`publish-paused:${SHARED}`]);
       // Ownership was not claimed back: the row still follows the file's last known home.
       expect((await sessionRow()).created_by).toBe(SHARED);
       expect(await ownerOf('artifacts', 'art-1')).toBe(SHARED);
@@ -883,9 +889,50 @@ describe('SessionOwnershipConversionService', () => {
       expect(result.message).toContain('could NOT be reverted');
       expect(result.message).toContain('paused');
       expect(result.message).toContain('shared account');
+      expect(calls).toContain(`publish-paused:${SHARED}`);
       expect((await sessionRow()).created_by).toBe(SHARED);
       // A rollback that did not get to the rows leaves the files where the rows point.
       expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
+    });
+  });
+
+  // ---------- recipient did not start ----------
+
+  describe('the handoff recipient did not start', () => {
+    function resumedWith(workerId: string, activated: boolean) {
+      const worker: AgentWorker = { id: workerId, name: workerId, type: 'agent', agentId: 'claude-code', createdAt: '2026-01-01T00:00:01.000Z', activated };
+      return async (id: string) => {
+        calls.push('resume');
+        live.add(id);
+        return { session: buildWorktreeSession({ id, workers: [worker] }) as Session };
+      };
+    }
+
+    it('reports converted-handoff-pending, keeps the ownership change and rolls nothing back', async () => {
+      await seedWorktreeSession({ initialPrompt: 'task', initialPromptDelivered: false });
+      const result = await makeService({ resumeSession: resumedWith('w-agent-1', false) }).convert(SID, CALLER);
+
+      expect(result.outcome).toBe('converted-handoff-pending');
+      if (result.outcome !== 'converted-handoff-pending') throw new Error('unreachable');
+      expect(result.message).toContain('still pending');
+      expect(result.handoffWorkerId).toBe('w-agent-1');
+      expect(result.session.id).toBe(SID);
+      expect((await sessionRow()).created_by).toBe(SHARED);
+      expect(calls.filter((c) => c === 'resume')).toHaveLength(1);
+      // The handoff stays owed to that worker.
+      expect((await sessionRow()).initial_prompt_delivered).toBe(0);
+    });
+
+    it('reports converted when the recipient did start', async () => {
+      await seedWorktreeSession({ initialPrompt: 'task', initialPromptDelivered: false });
+      const result = await makeService({ resumeSession: resumedWith('w-agent-1', true) }).convert(SID, CALLER);
+      expect(result.outcome).toBe('converted');
+    });
+
+    it('a worker that is not the recipient being idle does not matter', async () => {
+      await seedWorktreeSession({ initialPrompt: 'task', initialPromptDelivered: false });
+      const result = await makeService({ resumeSession: resumedWith('some-other-worker', false) }).convert(SID, CALLER);
+      expect(result.outcome).toBe('converted');
     });
   });
 

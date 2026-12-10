@@ -190,6 +190,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       isSessionLive: () => false, // paused: nothing is live in memory
       pauseSession: async () => ({ paused: true }),
       resumeSession: resume,
+      publishPausedSession: async () => {},
       readMemo: async () => 'memo for the new account',
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: () => 0 },
       bootstrapSafeDirectory: async () => {},

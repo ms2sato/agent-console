@@ -321,6 +321,7 @@ function buildSessionOwnershipConversionService(deps: {
     pauseSession: (sessionId) => sessionManager.pauseSession(sessionId),
     resumeSession: (sessionId) => sessionManager.resumeSession(sessionId),
     readMemo: (sessionId) => sessionManager.readMemoOfLiveOrPausedSession(sessionId),
+    publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
   });

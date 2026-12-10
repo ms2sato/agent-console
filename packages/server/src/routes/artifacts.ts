@@ -132,7 +132,17 @@ const artifacts = new Hono<AppBindings>()
       throw new NotFoundError('Artifact');
     }
 
-    const content = await readArtifactFile(artifact.userId, artifact.id);
+    let content = await readArtifactFile(artifact.userId, artifact.id);
+    if (content === null) {
+      // A request that raced an ownership switch (a session converted to a shared
+      // account moves the row and the file) can hold the old owner while the file
+      // is already under the new one, or the reverse. Re-read the row once; only a
+      // changed owner earns one more read. Who may read is not touched.
+      const current = await artifactRepository.findById(id);
+      if (current && current.userId !== artifact.userId) {
+        content = await readArtifactFile(current.userId, current.id);
+      }
+    }
     if (content === null) {
       // Row survives without its backing file (see artifact-storage.ts's
       // own JSDoc on this partially-consistent state); treat it the same

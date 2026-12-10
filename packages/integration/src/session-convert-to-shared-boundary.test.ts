@@ -143,6 +143,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       isSessionLive: (id) => ctx.sessionManager.getSession(id) !== undefined,
       pauseSession: (id) => ctx.sessionManager.pauseSession(id),
       resumeSession: (id) => ctx.sessionManager.resumeSession(id),
+      publishPausedSession: (id) => ctx.sessionManager.publishPersistedSessionAsPaused(id),
       readMemo: (id) => ctx.sessionManager.readMemoOfLiveOrPausedSession(id),
       conditionalWakeups: ctx.conditionalWakeupManager,
       bootstrapSafeDirectory: async () => {},

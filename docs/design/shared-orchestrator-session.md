@@ -420,9 +420,10 @@ The text says the session was converted, by whom and when, includes the memo con
 ### Response and status codes
 
 - `200` with `outcome: 'converted'`, the resumed session, the moved artifact and bookmark ids, the cancelled wakeups (`cancelledWakeupsRestored: false`) and the id of the worker that received the handoff.
+- `200` with `outcome: 'converted-handoff-pending'` and a `message` when ownership changed and the session resumed, but the worker that is to receive the handoff did not start. Nothing is rolled back: the handoff text stays pending and is delivered when that worker next activates.
 - `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks, `403` for a caller who is not `createdBy`, `404` for an unknown session.
 - `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race or a conversion already running in this process (nothing was changed or deleted).
-- `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent.
+- `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent, and the existing `session-paused` event is broadcast for the session as persisted then, so clients stop showing the previous owner.
 
 ### Decision table
 

@@ -1389,8 +1389,12 @@ export class WorkerManager {
     sessionId: string,
     resolver: SessionDataPathResolver,
     restoredAt: Date,
+    freshConversation = false,
   ): Promise<void> {
-    const text = `\r\n── restored after server restart (${formatIsoWithLocalOffset(restoredAt)}) — new process, conversation continued ──\r\n`;
+    // A worker that held the fresh-start sentinel before this activation (a converted session)
+    // started a NEW conversation; saying "continued" would mislead the reader of the scrollback.
+    const ending = freshConversation ? 'new process, new conversation' : 'new process, conversation continued';
+    const text = `\r\n── restored after server restart (${formatIsoWithLocalOffset(restoredAt)}) — ${ending} ──\r\n`;
     this.appendSyntheticOutput(worker, sessionId, resolver, text);
     await this.workerOutputFileManager.forceFlush(sessionId, worker.id);
   }

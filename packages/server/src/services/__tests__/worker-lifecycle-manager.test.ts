@@ -882,6 +882,38 @@ describe('WorkerLifecycleManager', () => {
       }
     });
 
+    it('a worker holding the fresh-start sentinel keeps it across an agent-changing restart, so even a continue-style restart renders a new session id (no bare -c, no --resume, no sentinel)', async () => {
+      const first = await agentManager.registerAgent({
+        name: 'Conv Agent A',
+        commandTemplate: 'cliA {{conversationId:+--session-id}}{{prompt}}',
+        continueTemplate: 'cliA {{conversationId:+--resume}}{{continueFallback}}',
+      });
+      const second = await agentManager.registerAgent({
+        name: 'Conv Agent B',
+        commandTemplate: 'cliB {{conversationId:+--session-id}}{{prompt}}',
+        continueTemplate: 'cliB {{conversationId:+--resume}}{{continueFallback}}',
+      });
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: first.id });
+      const internal = session.workers.get(worker!.id);
+      if (internal?.type !== 'agent') throw new Error('expected an agent worker');
+      // The state a converted session leaves behind.
+      internal.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+
+      await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'continue', second.id);
+
+      const command = lastPtyInstanceWrittenCommand();
+      expect(command).toContain('cliB');
+      expect(command).toMatch(/--session-id '?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i);
+      expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
+      expect(command).not.toContain('--resume');
+      expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+      expect(command).not.toContain('reserved:');
+      const after = session.workers.get(worker!.id);
+      expect(after?.type === 'agent' && after.sdkSessionId).toMatch(/^[0-9a-f-]{36}$/);
+    });
+
     it("restart pin: a 'continue' restart preserves the worker's console-minted conversation id verbatim (Issue #1387)", async () => {
       const session = createTestSession();
       sessions.set(session.id, session);

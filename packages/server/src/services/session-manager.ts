@@ -23,7 +23,7 @@ import {
   EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES,
   EMBEDDED_AGENT_IMAGE_MIME_TYPES,
 } from '@agent-console/shared';
-import type { PtyNotificationKind } from '@agent-console/shared';
+import type { PausedSession, PtyNotificationKind } from '@agent-console/shared';
 import type {
   PersistedSession,
 } from '../repositories/persisted-types.js';
@@ -839,8 +839,8 @@ export class SessionManager {
       hasSessionHookCommand: (kind, session) => this.configuredHookCommand(kind, session) !== undefined,
       runSessionHookCommand: (kind, session, username, callerSessionId) =>
         this.runSessionHookCommand(kind, session, username, callerSessionId),
-      appendRestoreBoundaryMarker: (worker, sessionId, resolver, restoredAt) =>
-        this.workerManager.appendRestoreBoundaryMarker(worker, sessionId, resolver, restoredAt),
+      appendRestoreBoundaryMarker: (worker, sessionId, resolver, restoredAt, freshConversation) =>
+        this.workerManager.appendRestoreBoundaryMarker(worker, sessionId, resolver, restoredAt, freshConversation),
     });
   }
 
@@ -2024,6 +2024,19 @@ export class SessionManager {
     // response carries createdByUsername.
     await this.primeUsernameCache(persisted.createdBy);
     return this.persistedToPublicSession(persisted);
+  }
+
+  /**
+   * Broadcast `session-paused` for a session that is paused as it is persisted NOW
+   * (e.g. after a failed ownership conversion left it paused under another owner),
+   * through the same lifecycle callback an ordinary pause uses. No-op when the
+   * session is not persisted or is live in memory.
+   */
+  async publishPersistedSessionAsPaused(sessionId: string): Promise<void> {
+    if (this.sessions.has(sessionId)) return;
+    const persisted = await this.getPersistedSession(sessionId);
+    if (!persisted) return;
+    this.sessionLifecycleCallbacks?.onSessionPaused?.(persisted as PausedSession);
   }
 
   /**

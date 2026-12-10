@@ -1827,6 +1827,15 @@ describe('WorkerManager', () => {
       expect(onDisk).toContain('restored after server restart');
     });
 
+    it('says a NEW conversation started, not "continued", when the worker held the fresh-start sentinel', async () => {
+      const worker = createTestAgentWorker('restore-marker-fresh');
+
+      await workerManager.appendRestoreBoundaryMarker(worker, 'restore-marker-session-fresh', defaultResolver, new Date(), true);
+
+      expect(worker.outputBuffer).toContain('new process, new conversation');
+      expect(worker.outputBuffer).not.toContain('conversation continued');
+    });
+
     it('advances outputOffset by the marker text\'s byte length', async () => {
       const worker = createTestTerminalWorker('restore-marker-terminal');
       const sessionId = 'restore-marker-session-2';

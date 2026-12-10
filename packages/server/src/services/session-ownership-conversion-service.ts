@@ -62,6 +62,12 @@ export interface SessionOwnershipConversionDeps {
   isSessionLive: (sessionId: string) => boolean;
   pauseSession: (sessionId: string) => Promise<{ paused: boolean }>;
   resumeSession: (sessionId: string) => Promise<{ session: Session } | null>;
+  /**
+   * Broadcast the existing `session-paused` event for the session as persisted now. Used when a
+   * failed conversion leaves it paused under the shared account, so clients stop showing the
+   * personal owner.
+   */
+  publishPausedSession: (sessionId: string) => Promise<void>;
   /** Memo content of a live or paused session; null when there is none. */
   readMemo: (sessionId: string) => Promise<string | null>;
   conditionalWakeups: {
@@ -99,6 +105,15 @@ interface ConversionReport {
 
 export type ConvertToSharedResult =
   | ({ outcome: 'converted'; session: Session } & ConversionReport)
+  | ({
+      /**
+       * Ownership changed and the session resumed, but the worker that is to receive the handoff did not
+       * start. The handoff text stays pending and is delivered when that worker next activates.
+       */
+      outcome: 'converted-handoff-pending';
+      session: Session;
+      message: string;
+    } & ConversionReport)
   | ({
       /** The resume under the shared account failed; ownership was reverted and the session runs as the previous owner. */
       outcome: 'rolled-back';
@@ -358,6 +373,17 @@ export class SessionOwnershipConversionService {
     try {
       const resumed = await this.deps.resumeSession(sessionId);
       if (resumed) {
+        const recipient = handoffWorkerId === null ? undefined : resumed.session.workers.find((w) => w.id === handoffWorkerId);
+        if (recipient && 'activated' in recipient && !recipient.activated) {
+          return {
+            outcome: 'converted-handoff-pending',
+            session: resumed.session,
+            message:
+              'The ownership change is complete and the session is running, but the worker that receives the handoff did not start. ' +
+              'The handoff text is still pending and will be delivered when that worker next activates.',
+            ...report,
+          };
+        }
         return { outcome: 'converted', session: resumed.session, ...report };
       }
       resumeError = new Error('the session could not be resumed');
@@ -565,7 +591,18 @@ export class SessionOwnershipConversionService {
   }): Promise<ConvertToSharedResult> {
     const { sessionId, previousOwnerId, sharedUserId, snapshot, sharedCopies, report, resumeFailure } = args;
     const wakeupNote = 'Cancelled conditional wakeups were not restored.';
-    const failed = (reason: string): ConvertToSharedResult => ({
+    const failed = async (reason: string, publish = true): Promise<ConvertToSharedResult> => {
+      if (publish) {
+        // The session stays paused under the shared account; tell clients, who still show the previous owner.
+        try {
+          await this.deps.publishPausedSession(sessionId);
+        } catch (err) {
+          logger.warn({ sessionId, err }, 'Could not publish the paused session after a failed revert');
+        }
+      }
+      return failedResult(reason);
+    };
+    const failedResult = (reason: string): ConvertToSharedResult => ({
       outcome: 'rollback-failed',
       message:
         `Converting the session failed (${resumeFailure}) and ownership could NOT be reverted (${reason}). ` +
@@ -577,7 +614,7 @@ export class SessionOwnershipConversionService {
       // The failed resume already removed the session from memory; make sure.
       if (this.deps.isSessionLive(sessionId)) {
         const { paused } = await this.deps.pauseSession(sessionId);
-        if (!paused) return failed('the session could not be paused');
+        if (!paused) return await failed('the session could not be paused', false);
       }
 
       const copy = this.deps.copyArtifactFileImpl ?? copyArtifactFile;
@@ -586,14 +623,14 @@ export class SessionOwnershipConversionService {
         // The copy checks the destination first, so 'source-missing' means the
         // file is at neither path: restoring the row would point it at nothing.
         if (copied === 'source-missing') {
-          return failed(`the file of artifact ${artifactId} exists neither under the shared account nor under the previous owner`);
+          return await failed(`the file of artifact ${artifactId} exists neither under the shared account nor under the previous owner`);
         }
       }
 
       await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot);
     } catch (err) {
       logger.error({ sessionId, err }, 'Reverting the ownership conversion failed');
-      return failed(err instanceof Error ? err.message : 'unknown error');
+      return await failed(err instanceof Error ? err.message : 'unknown error');
     }
 
     const remove = this.deps.deleteArtifactFileImpl ?? deleteArtifactFile;

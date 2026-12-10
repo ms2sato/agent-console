@@ -236,7 +236,7 @@ const sessions = new Hono<AppBindings>()
       id: authUser.id,
       username: authUser.username,
     });
-    return c.json(result, result.outcome === 'converted' ? 200 : 500);
+    return c.json(result, result.outcome === 'converted' || result.outcome === 'converted-handoff-pending' ? 200 : 500);
   })
   // Update session metadata (title)
   .patch('/:id', vValidator(UpdateSessionRequestSchema), async (c) => {

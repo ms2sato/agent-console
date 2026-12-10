@@ -5287,6 +5287,32 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('publishPersistedSessionAsPaused', () => {
+    it('emits session-paused for a paused session as persisted now, and is a no-op for a live or unknown session', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      const onSessionPaused = mock((_session: unknown) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionPaused });
+
+      await manager.publishPersistedSessionAsPaused(created.id); // live
+      await manager.publishPersistedSessionAsPaused('unknown');
+      expect(onSessionPaused).not.toHaveBeenCalled();
+
+      await manager.pauseSession(created.id);
+      onSessionPaused.mockClear();
+      await manager.publishPersistedSessionAsPaused(created.id);
+
+      expect(onSessionPaused).toHaveBeenCalledTimes(1);
+      expect(onSessionPaused.mock.calls[0]![0]).toMatchObject({ id: created.id, activationState: 'hibernated' });
+    });
+  });
+
   describe('setSessionLifecycleCallbacks', () => {
     it('should call onSessionCreated when a session is created', async () => {
       const manager = await getSessionManager();
