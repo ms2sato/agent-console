@@ -841,11 +841,12 @@ export class WorktreeService {
     | { kind: 'non-zero'; result: RunAsUserResult }
   > {
     const escapedPath = shellEscape(repoPath);
-    // `--get-all` returns one line per entry, exit 0 even if none match the
-    // value. We post-filter rather than relying on `--get` (which would only
-    // return the first match and could mis-report when the user has multiple
-    // entries).
-    const command = `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${escapedPath}; then git config --global --add safe.directory ${escapedPath}; fi`;
+    // `--fixed-value` makes git compare the whole stored value with the given
+    // one literally (exit 0 on an exact match, 1 when absent). Filtering the
+    // line-per-entry output with grep instead would split a path that contains
+    // a newline into several patterns, and an entry for one of them would
+    // wrongly skip the add.
+    const command = `if ! git config --global --fixed-value --get-all safe.directory ${escapedPath} >/dev/null 2>&1; then git config --global --add safe.directory ${escapedPath}; fi`;
     let result: RunAsUserResult;
     try {
       result = await this._runAsUser({

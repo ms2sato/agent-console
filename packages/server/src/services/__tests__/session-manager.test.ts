@@ -5311,6 +5311,41 @@ describe('SessionManager', () => {
       expect(onSessionPaused).toHaveBeenCalledTimes(1);
       expect(onSessionPaused.mock.calls[0]![0]).toMatchObject({ id: created.id, activationState: 'hibernated' });
     });
+
+    it('publishes nothing when the session is resumed while the persisted state is being read', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      await manager.pauseSession(created.id);
+      const onSessionPaused = mock((_session: unknown) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionPaused });
+
+      // Hold the lookup that publishPersistedSessionAsPaused awaits until the resume has landed.
+      const realLookup = manager.getPersistedSession.bind(manager);
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+      const lookupSpy = spyOn(manager, 'getPersistedSession').mockImplementation(async (id: string) => {
+        const persisted = await realLookup(id);
+        await lookupGate;
+        return persisted;
+      });
+      try {
+        const publishing = manager.publishPersistedSessionAsPaused(created.id);
+        await manager.resumeSession(created.id);
+        releaseLookup();
+        await publishing;
+      } finally {
+        lookupSpy.mockRestore();
+      }
+
+      expect(manager.getSession(created.id)).toBeDefined();
+      expect(onSessionPaused).not.toHaveBeenCalled();
+    });
   });
 
   describe('setSessionLifecycleCallbacks', () => {

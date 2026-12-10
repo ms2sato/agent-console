@@ -198,4 +198,19 @@ describe('artifact-storage', () => {
       expect(await readArtifactFile('user-c3-dest', 'a-c3')).toBeNull();
     });
   });
+
+  describe('readArtifactFile (file removed between the check and the read)', () => {
+    it('returns null instead of rejecting when the file vanishes after the existence check', async () => {
+      written.push({ userId: 'user-v1', artifactId: 'a-v1' });
+      await writeArtifactFile('user-v1', 'a-v1', '<p>x</p>');
+
+      const content = await readArtifactFile('user-v1', 'a-v1', {
+        afterExistenceCheck: async () => {
+          await deleteArtifactFile('user-v1', 'a-v1');
+        },
+      });
+
+      expect(content).toBeNull();
+    });
+  });
 });

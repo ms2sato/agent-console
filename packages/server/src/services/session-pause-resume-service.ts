@@ -404,6 +404,7 @@ export class SessionPauseResumeService {
               parentWorkerId: internalSession.parentWorkerId,
             },
             revived: true,
+            createdByUserId: internalSession.createdBy,
           });
           activatedWorkers.push(worker);
           await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, freshConversation);

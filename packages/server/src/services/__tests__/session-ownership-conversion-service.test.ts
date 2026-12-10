@@ -899,12 +899,12 @@ describe('SessionOwnershipConversionService', () => {
   // ---------- recipient did not start ----------
 
   describe('the handoff recipient did not start', () => {
-    function resumedWith(workerId: string, activated: boolean) {
+    function resumedWith(workerId: string, activated: boolean, initialPromptDelivered?: boolean) {
       const worker: AgentWorker = { id: workerId, name: workerId, type: 'agent', agentId: 'claude-code', createdAt: '2026-01-01T00:00:01.000Z', activated };
       return async (id: string) => {
         calls.push('resume');
         live.add(id);
-        return { session: buildWorktreeSession({ id, workers: [worker] }) as Session };
+        return { session: buildWorktreeSession({ id, workers: [worker], initialPromptDelivered }) as Session };
       };
     }
 
@@ -921,6 +921,12 @@ describe('SessionOwnershipConversionService', () => {
       expect(calls.filter((c) => c === 'resume')).toHaveLength(1);
       // The handoff stays owed to that worker.
       expect((await sessionRow()).initial_prompt_delivered).toBe(0);
+    });
+
+    it('reports converted when the recipient took the handoff and then went down (it is delivered, so nothing is pending)', async () => {
+      await seedWorktreeSession({ initialPrompt: 'task', initialPromptDelivered: false });
+      const result = await makeService({ resumeSession: resumedWith('w-agent-1', false, true) }).convert(SID, CALLER);
+      expect(result.outcome).toBe('converted');
     });
 
     it('reports converted when the recipient did start', async () => {

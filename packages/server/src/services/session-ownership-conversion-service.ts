@@ -374,7 +374,9 @@ export class SessionOwnershipConversionService {
       const resumed = await this.deps.resumeSession(sessionId);
       if (resumed) {
         const recipient = handoffWorkerId === null ? undefined : resumed.session.workers.find((w) => w.id === handoffWorkerId);
-        if (recipient && 'activated' in recipient && !recipient.activated) {
+        // Pending only while the handoff is still owed: an embedded worker can take it and exit
+        // before this session is built, and a delivered prompt is never delivered again.
+        if (recipient && 'activated' in recipient && !recipient.activated && resumed.session.initialPromptDelivered !== true) {
           return {
             outcome: 'converted-handoff-pending',
             session: resumed.session,

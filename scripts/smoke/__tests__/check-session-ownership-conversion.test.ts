@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   UsageError,
+  assessReceiptFile,
   buildManualRemovalCommandForTarget,
   buildSafeDirectoryTargets,
   buildScratchRootScopePattern,
@@ -310,5 +311,19 @@ describe('classifyConversionConflict', () => {
     expect(classifyConversionConflict(wrap('another conversion of this session is in progress'))).toBe('in-progress');
     expect(classifyConversionConflict('something else')).toBe('other');
     expect(classifyConversionConflict('')).toBe('other');
+  });
+});
+
+describe('assessReceiptFile', () => {
+  it('accepts a group-writable file carrying the shared group', () => {
+    expect(assessReceiptFile('664 agent-console-users\n', SHARED_GROUP)).toBeNull();
+    expect(assessReceiptFile('660 agent-console-users', SHARED_GROUP)).toBeNull();
+  });
+
+  it('rejects the umask-0022 shape (0644), a wrong group, a world-writable file and garbage', () => {
+    expect(assessReceiptFile('644 agent-console-users', SHARED_GROUP)).toContain('no group-write bit');
+    expect(assessReceiptFile('664 acct-a', SHARED_GROUP)).toContain("expected 'agent-console-users'");
+    expect(assessReceiptFile('666 agent-console-users', SHARED_GROUP)).toContain('world-writable');
+    expect(assessReceiptFile('', SHARED_GROUP)).toContain('unreadable');
   });
 });

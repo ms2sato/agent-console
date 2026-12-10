@@ -56,6 +56,8 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   let agentManager: AgentManager;
   let promptWrites: string[];
   let workerManager: WorkerManager;
+  let minted: Array<{ sessionId: string; workerId: string; userId: string }>;
+  const originalAuthMode = process.env.AUTH_MODE;
 
   beforeEach(async () => {
     await closeDatabase();
@@ -66,6 +68,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
     agentManager = await AgentManager.create(new SqliteAgentRepository(db));
     ptyFactory.reset();
     promptWrites = [];
+    minted = [];
 
     const ts = new Date().toISOString();
     for (const id of [PREV, SHARED]) {
@@ -109,6 +112,8 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   });
 
   afterEach(async () => {
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
     await closeDatabase();
     cleanupMemfs();
   });
@@ -120,7 +125,25 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
     };
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
-    workerManager = new WorkerManager(userMode, agentManager, new WorkerOutputFileManager(), undefined, undefined, fake);
+    const mcpTokenRegistry = {
+      mint: (args: { sessionId: string; workerId: string; userId: string }) => {
+        minted.push(args);
+        return `token-${args.workerId}`;
+      },
+      revokeByWorker: () => {},
+    };
+    workerManager = new WorkerManager(
+      userMode,
+      agentManager,
+      new WorkerOutputFileManager(),
+      mcpTokenRegistry,
+      async () => ({ uid: 1000, homeDir: '/home/testuser' }),
+      fake,
+      undefined,
+      undefined,
+      undefined,
+      async () => {}, // the elevated cwd check would otherwise run a real `test -d`
+    );
     return workerManager;
   }
 
@@ -291,5 +314,18 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       // The conversion now finishes (its resume reported failure, so it rolls back); settle it.
       await conversion.catch(() => {});
     }
+  });
+
+  it('an ordinary resume of a session owned by the shared account mints each agent worker\'s MCP token for that owner', async () => {
+    process.env.AUTH_MODE = 'multi-user';
+    await getDatabase().updateTable('sessions').set({ created_by: SHARED }).where('id', '=', SID).execute();
+
+    const resumed = await buildResumeService().resumeSession(SID, false);
+
+    expect(resumed).not.toBeNull();
+    expect(minted.map((m) => ({ ...m })).sort((a, b) => a.workerId.localeCompare(b.workerId))).toEqual([
+      { sessionId: SID, workerId: 'w-agent-1', userId: SHARED },
+      { sessionId: SID, workerId: 'w-agent-2', userId: SHARED },
+    ]);
   });
 });

@@ -16,6 +16,11 @@
  * password on the reference host. With no arguments it prints a usage line and
  * SKIPS (exit 0).
  *
+ * Where it runs: Tier 2, in the verification container's `--smokes` run
+ * (`scripts/verify-multiuser-docker.sh --smokes`, as `agentconsole` with account
+ * A = alice and account B = shared1), or directly on a host with two
+ * pre-existing accounts, as the service user.
+ *
  * Group requirement: A and B do NOT share a primary group. The only group all
  * three users (the invoking service user, A and B) have in common is the
  * supplementary group `agent-console-users`, exactly as in production, whose
@@ -349,6 +354,23 @@ export function interpretGitConfigGetAll(run: {
   if (run.exitCode === 0) return { ok: true, lines: parseConfigLines(run.stdout) };
   if (run.exitCode === 1 && run.stdout.trim().length === 0 && run.stderr.trim().length === 0) return { ok: true, lines: [] };
   return { ok: false, reason: `git config exited ${run.exitCode}${run.stderr.trim() ? `: ${run.stderr.trim()}` : ''}` };
+}
+
+/**
+ * Judges the `stat -c '%a %G'` line of the precreated receipt file: the file
+ * must be group-writable and carry the shared group, or a recipient agent running
+ * as another account (umask 0022 would otherwise make A's own file 0644) cannot
+ * append to it and a valid conversion would fail with nothing received.
+ * Returns null when fine, else the reason.
+ */
+export function assessReceiptFile(statLine: string, group: string): string | null {
+  const match = statLine.trim().match(/^([0-7]{3,4}) (\S+)$/);
+  if (!match) return `unreadable stat output ${JSON.stringify(statLine)}`;
+  const mode = parseInt(match[1], 8);
+  if ((mode & 0o020) === 0) return `mode ${match[1]} has no group-write bit`;
+  if ((mode & 0o002) !== 0) return `mode ${match[1]} is world-writable (group only is intended)`;
+  if (match[2] !== group) return `group is '${match[2]}', expected '${group}' (the scratch root is not setgid with that group)`;
+  return null;
 }
 
 /** Parses `git config --get-all` stdout into its lines. */
@@ -838,6 +860,15 @@ async function main(): Promise<number> {
       `#!/bin/sh\nprintf 'RECEIVED-BEGIN\\n%s\\nRECEIVED-END\\n' "$1" >> ${shellQuote(receivedPath)}\nexec cat\n`,
     );
     await chmod(wrapperPath, 0o755);
+    // Precreated BEFORE any session exists, group-writable by an explicit chmod
+    // (umask-proof: with umask 0022 the file the recipient would create as A is
+    // 0644 and B could not append). Group agent-console-users comes from setgid.
+    await writeFile(receivedPath, '');
+    await chmod(receivedPath, 0o664);
+    const receiptStat = Bun.spawnSync(['stat', '-c', '%a %G', receivedPath]).stdout.toString().trim();
+    const receiptProblem = assessReceiptFile(receiptStat, SHARED_GROUP);
+    console.log(`  receipt file mode/group: ${receiptStat}`);
+    if (receiptProblem !== null) throw new SmokeSetupError(`the receipt file is not appendable by the recipient account: ${receiptProblem}`);
     const customAgent = await context.agentManager.registerAgent({
       name: 'Smoke conversion cat agent',
       commandTemplate: `sh ${shellQuote(wrapperPath)} {{prompt}} # {{conversationId:+--session-id}}`,

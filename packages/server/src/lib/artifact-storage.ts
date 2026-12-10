@@ -98,13 +98,26 @@ export async function replaceArtifactFile(
  * Read an artifact's HTML content. Returns `null` when the file does not
  * exist (e.g. a DB row survives without its file, or vice versa).
  */
-export async function readArtifactFile(userId: string, artifactId: string): Promise<string | null> {
+export async function readArtifactFile(
+  userId: string,
+  artifactId: string,
+  deps: { afterExistenceCheck?: () => Promise<void> } = {},
+): Promise<string | null> {
   const filePath = getArtifactFilePath(userId, artifactId);
   const file = Bun.file(filePath);
   if (!(await file.exists())) {
     return null;
   }
-  return file.text();
+  await deps.afterExistenceCheck?.();
+  try {
+    return await file.text();
+  } catch (err) {
+    // A file removed between the check and the read (an ownership switch moves it) is "absent".
+    if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
 }
 
 /**

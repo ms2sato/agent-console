@@ -2036,6 +2036,8 @@ export class SessionManager {
     if (this.sessions.has(sessionId)) return;
     const persisted = await this.getPersistedSession(sessionId);
     if (!persisted) return;
+    // The lookup awaited: the session may have been resumed meanwhile. No await below.
+    if (this.sessions.has(sessionId)) return;
     this.sessionLifecycleCallbacks?.onSessionPaused?.(persisted as PausedSession);
   }
 
