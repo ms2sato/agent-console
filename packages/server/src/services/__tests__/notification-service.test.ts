@@ -14,6 +14,7 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteArtifactRepository } from '../../repositories/sqlite-artifact-repository.js';
+import { SqliteSharedAccountRepository } from '../../repositories/sqlite-shared-account-repository.js';
 import type { Artifact, NotificationItem, WorktreeDeletePayload } from '@agent-console/shared';
 import { JOB_TYPES, JOB_STATUS } from '@agent-console/shared';
 import type { ArtifactRepository } from '../../repositories/artifact-repository.js';
@@ -497,6 +498,9 @@ describe('NotificationService.getFeed -- unchanged behaviour: shared-account art
         .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: now, updated_at: now })
         .execute();
     }
+    // Register shared-1 as a shared account, so this pin distinguishes "exclude registered
+    // shared-account owners" from ordinary other-owner exclusion.
+    await new SqliteSharedAccountRepository(db).register('shared-1', null);
     for (const [id, userId] of [['own-artifact', 'user-1'], ['shared-artifact', 'shared-1']] as const) {
       await db
         .insertInto('artifacts')

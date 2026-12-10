@@ -158,7 +158,7 @@ ALTER TABLE artifacts ADD COLUMN updated_at TEXT
 
 **Storage.** The file at the existing path (section 5.1) is replaced by write-to-temp-then-rename inside the same per-user directory, following the conventions of `lib/artifact-storage.ts`. The rename is atomic, so a reader mid-request sees either the old file or the new one, never a torn file.
 
-**Authorization.** Same chain as delete: the session ownership chain of section 5.2 resolves the user, and only the owning `user_id` may update (the shared-account rule of §7a deliberately does not extend to update). The template is `DELETE /:id` in `routes/artifacts.ts`, which loads the record and compares `artifact.userId` against the caller before acting; `delete_html_artifact` does the same against `session.createdBy`.
+**Authorization.** Same chain as delete: the session ownership chain of section 5.2 resolves the user, and only the owning `user_id` may update (the shared-account rule of §7a deliberately does not extend to update). The template is the owner-only equality check in `update_html_artifact` (`mcp/mcp-server.ts`), which loads the record and compares `artifact.userId` against `session.createdBy` before acting. The delete paths (`DELETE /:id` in `routes/artifacts.ts` and `delete_html_artifact`) are NOT the template: they go through `canDeleteOwnedItem`, whose shared-account exception is for deletion only.
 
 **Title.** Unchanged unless the update passes `title`. When the update passes none, the stored title stays: it is NOT re-derived from the new document (section 5.3's chain runs at create only). A re-derivation would silently rename the entry a user is tracking in the history list.
 
