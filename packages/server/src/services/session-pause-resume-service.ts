@@ -134,9 +134,36 @@ export interface SessionPauseResumeDeps {
 }
 
 export class SessionPauseResumeService {
-  private resumingSessionIds = new Set<string>();
+  /**
+   * One shared exclusion per session, across both an ordinary resume and an
+   * ownership conversion (Issue #2390): `SessionOwnershipConversionService`
+   * acquires this for `'conversion'` for the whole duration of its `convert`
+   * call (including its own step-6 continuation resume), so a concurrent
+   * ordinary resume that is still waiting inside its resume hook -- and has
+   * therefore not yet called `setSession()` -- cannot be overtaken by a
+   * conversion that would otherwise commit underneath it and then mistake
+   * the ordinary resume's later `setSession()` for its own successful resume.
+   */
+  private lifecycleLockHolders = new Map<string, 'resume' | 'conversion'>();
 
   constructor(private readonly deps: SessionPauseResumeDeps) {}
+
+  /** Acquire the shared session-lifecycle exclusion. False when another holder already has it. */
+  acquireLifecycleLock(id: string, holder: 'resume' | 'conversion'): boolean {
+    if (this.lifecycleLockHolders.has(id)) return false;
+    this.lifecycleLockHolders.set(id, holder);
+    return true;
+  }
+
+  /** Release the lock this caller acquired. */
+  releaseLifecycleLock(id: string): void {
+    this.lifecycleLockHolders.delete(id);
+  }
+
+  /** Who currently holds the lock for a session, if anyone. */
+  peekLifecycleLockHolder(id: string): 'resume' | 'conversion' | undefined {
+    return this.lifecycleLockHolders.get(id);
+  }
 
   /**
    * Pause a session: kill all PTY workers, remove from memory, preserve persistence.
@@ -265,19 +292,46 @@ export class SessionPauseResumeService {
       return { session: this.deps.toPublicSession(existingSession) };
     }
 
-    // Prevent concurrent resume attempts for the same session
-    if (this.resumingSessionIds.has(id)) {
-      logger.warn({ sessionId: id }, 'Resume already in progress');
+    // Prevent concurrent resume attempts for the same session, and reject
+    // immediately (no wait) when an ownership conversion of this session
+    // holds the shared lock (Issue #2390).
+    const holder = this.peekLifecycleLockHolder(id);
+    if (holder) {
+      logger.warn(
+        { sessionId: id },
+        holder === 'conversion'
+          ? 'Resume rejected: an ownership conversion of this session is in progress'
+          : 'Resume already in progress',
+      );
       return null;
     }
 
-    this.resumingSessionIds.add(id);
+    // Same tick as the check above (no `await` in between), so this cannot
+    // race with another acquirer between the peek and the acquire.
+    this.acquireLifecycleLock(id, 'resume');
 
     try {
       return await this.resumeSessionInternal(id, runResumeCommand, callerSessionId);
     } finally {
-      this.resumingSessionIds.delete(id);
+      this.releaseLifecycleLock(id);
     }
+  }
+
+  /**
+   * Resume used only by `SessionOwnershipConversionService`'s own
+   * continuation (its step 6): the conversion already holds the shared
+   * lifecycle lock for this session for its entire run (see
+   * `SessionOwnershipConversionService.convert`), so no concurrent resume
+   * can be in flight. This intentionally bypasses the `acquireLifecycleLock`
+   * guard in `resumeSession()` above, which would otherwise reject this very
+   * call as "busy" on the lock the conversion itself holds.
+   */
+  async resumeAsLifecycleLockHolder(id: string): Promise<ResumeSessionOutcome | null> {
+    const existingSession = this.deps.getSession(id);
+    if (existingSession) {
+      return { session: this.deps.toPublicSession(existingSession) };
+    }
+    return await this.resumeSessionInternal(id, true, undefined);
   }
 
   /**

@@ -2242,6 +2242,29 @@ export class SessionManager {
   }
 
   /**
+   * Acquire the shared session-lifecycle exclusion (Issue #2390) as the
+   * ownership-conversion holder, so a concurrent ordinary resume is rejected
+   * immediately for the whole duration of a conversion.
+   */
+  acquireSessionLifecycleLock(sessionId: string): boolean {
+    return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, 'conversion');
+  }
+
+  /** Release the lock a conversion acquired via {@link acquireSessionLifecycleLock}. */
+  releaseSessionLifecycleLock(sessionId: string): void {
+    this.sessionPauseResumeService.releaseLifecycleLock(sessionId);
+  }
+
+  /**
+   * Resume used only by `SessionOwnershipConversionService`'s own
+   * continuation, bypassing the ordinary resume's lifecycle-lock guard
+   * because the conversion itself already holds that lock.
+   */
+  resumeSessionAsConversionContinuation(sessionId: string): Promise<ResumeSessionOutcome | null> {
+    return this.sessionPauseResumeService.resumeAsLifecycleLockHolder(sessionId);
+  }
+
+  /**
    * Force delete a session, whether it's in memory or only in persistence.
    * Used for orphaned sessions that exist only in sessions.json.
    * @returns true if session was deleted, false if not found

@@ -27,7 +27,10 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { WorkerManager } from '../worker-manager.js';
 import { SingleUserMode } from '../user-mode.js';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
-import { SessionOwnershipConversionService } from '../session-ownership-conversion-service.js';
+import {
+  SessionOwnershipConversionService,
+  type SessionOwnershipConversionDeps,
+} from '../session-ownership-conversion-service.js';
 import { SessionConverterService } from '../session-converter-service.js';
 import { NULL_USERNAME_LOOKUP } from '../username-lookup.js';
 import type { MessageService } from '../message-service.js';
@@ -35,8 +38,10 @@ import type { runAsUser } from '../privilege-elevation.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
+import { SessionConversionConflictError } from '../../lib/errors.js';
 import type { InternalSession } from '../internal-types.js';
 import type { Session } from '@agent-console/shared';
+import type { HookCommandResult } from '@agent-console/shared';
 
 const CONFIG_DIR = '/test/config';
 const LOCATION = '/test/project';
@@ -150,7 +155,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   }
 
   /** The real resume service over the real repository and the real worker manager. */
-  function buildResumeService(): SessionPauseResumeService {
+  function buildResumeService(overrides: Partial<SessionPauseResumeDeps> = {}): SessionPauseResumeService {
     const sessions = new Map<string, InternalSession>();
     const sessionRepository = new SqliteSessionRepository(getDatabase());
     const workers = buildWorkerManager();
@@ -192,12 +197,22 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       hasSessionHookCommand: () => false,
       runSessionHookCommand: async () => undefined,
       appendRestoreBoundaryMarker: async () => {},
+      ...overrides,
     };
     return new SessionPauseResumeService(deps);
   }
 
-  function buildConversionService(resume: () => Promise<{ session: Session } | null>): SessionOwnershipConversionService {
+  function buildConversionService(
+    resume: () => Promise<{ session: Session } | null>,
+    overrides: Partial<SessionOwnershipConversionDeps> = {},
+  ): SessionOwnershipConversionService {
     const db = getDatabase();
+    // Default in-process stand-in for the shared lifecycle lock (production:
+    // `SessionManager.acquireSessionLifecycleLock` / `.releaseSessionLifecycleLock`).
+    // The Issue #2390 race-reproduction test below overrides both to share the
+    // REAL lock a `SessionPauseResumeService` instance owns, since the race
+    // being reproduced is specifically about that shared lock.
+    const lifecycleLocks = new Set<string>();
     return new SessionOwnershipConversionService({
       db,
       getAuthMode: () => 'multi-user',
@@ -215,10 +230,19 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       isSessionLive: () => false, // paused: nothing is live in memory
       pauseSession: async () => ({ paused: true }),
       resumeSession: resume,
+      acquireLifecycleLock: (id) => {
+        if (lifecycleLocks.has(id)) return false;
+        lifecycleLocks.add(id);
+        return true;
+      },
+      releaseLifecycleLock: (id) => {
+        lifecycleLocks.delete(id);
+      },
       publishPausedSession: async () => {},
       readMemo: async () => 'memo for the new account',
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: () => 0 },
       bootstrapSafeDirectory: async () => {},
+      ...overrides,
     });
   }
 
@@ -330,4 +354,116 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       { sessionId: SID, workerId: 'w-agent-2', userId: SHARED },
     ]);
   });
+
+  it(
+    '[Issue #2390] an ordinary resume held in its resume hook cannot be overtaken by a concurrent conversion ' +
+      'that reports converted while workers run as the previous owner',
+    async () => {
+      // 1. Hold the ordinary resume inside its resume hook, BEFORE setSession() is
+      //    called: the session is not yet live in memory, and the DB row is still
+      //    owned by PREV.
+      let hookReached!: () => void;
+      const hookGate = new Promise<void>((resolve) => { hookReached = resolve; });
+      let releaseHook!: () => void;
+      const hookRelease = new Promise<HookCommandResult | undefined>((resolve) => {
+        releaseHook = () => resolve(undefined);
+      });
+      const spawnedAsCreatedBy: Array<string | undefined> = [];
+      const resumeService = buildResumeService({
+        hasSessionHookCommand: () => true,
+        runSessionHookCommand: async () => {
+          hookReached();
+          return await hookRelease;
+        },
+        resolveSpawnUsername: async (createdBy) => {
+          spawnedAsCreatedBy.push(createdBy);
+          return 'testuser';
+        },
+      });
+      const resumePromise = resumeService.resumeSession(SID, true);
+      await hookGate;
+
+      // 2. Start the conversion. Its own step-6 resume call is the SAME guarded
+      //    `resumeSession` the ordinary external resume uses -- this is the exact
+      //    production wiring the race exploits before the #2390 fix (the fixed
+      //    wiring instead bypasses this guard via `resumeAsLifecycleLockHolder`,
+      //    but that call site is unreachable once the fix's up-front lock check
+      //    rejects the conversion before `run()` is ever entered -- see below).
+      let convResumeReached!: () => void;
+      const convResumeReachedGate = new Promise<void>((resolve) => { convResumeReached = resolve; });
+      let releaseConvResume!: () => void;
+      const convResumeRelease = new Promise<void>((resolve) => { releaseConvResume = resolve; });
+      const service = buildConversionService(
+        async () => {
+          convResumeReached();
+          await convResumeRelease;
+          return resumeService.resumeSession(SID, true);
+        },
+        {
+          // Share the REAL lock `resumeService` owns, matching production's
+          // `SessionManager.acquireSessionLifecycleLock` / `.releaseSessionLifecycleLock`
+          // wiring (`app-context.ts`): the race under test is specifically about
+          // the two paths sharing ONE lock instance.
+          acquireLifecycleLock: (id) => resumeService.acquireLifecycleLock(id, 'conversion'),
+          releaseLifecycleLock: (id) => resumeService.releaseLifecycleLock(id),
+        },
+      );
+
+      const convertPromise = service.convert(SID, { id: PREV, username: 'alice' });
+      convertPromise.then(() => {}, () => {}); // never let this race entry become an unhandled rejection
+
+      const raceOutcome = await Promise.race([
+        convertPromise.then(() => 'resolved' as const, () => 'rejected' as const),
+        convResumeReachedGate.then(() => 'reached-own-resume' as const),
+      ]);
+
+      if (raceOutcome === 'reached-own-resume') {
+        // BUG REPRODUCED (expected on main without the #2390 fix): the conversion
+        // committed and reached its own resume call before the ordinary resume
+        // released its hook. Let the ordinary resume finish first (as the previous
+        // owner, since its in-memory InternalSession was built before the commit),
+        // then let the conversion's own resume observe that already-live session
+        // and mistake it for its own successful resume.
+        releaseHook();
+        const resumed = await resumePromise;
+        expect(resumed).not.toBeNull();
+        // The ordinary resume activated its workers using the identity captured
+        // BEFORE the conversion's commit -- the previous owner, not the shared
+        // account the row now (incorrectly, from the ordinary resume's PoV) holds.
+        // (Called once for the resume hook and once for the PTY activation.)
+        expect(spawnedAsCreatedBy.length).toBeGreaterThan(0);
+        expect(spawnedAsCreatedBy.every((c) => c === PREV)).toBe(true);
+
+        releaseConvResume();
+        const convertResult = await convertPromise;
+        expect(convertResult.outcome).toBe('converted');
+        throw new Error(
+          'BUG REPRODUCED (expected on main without the #2390 fix): the conversion reported `converted` ' +
+            'while the resumed session is still owned by the previous owner, with its workers running as ' +
+            'that previous owner. This branch must never be reached once the shared lifecycle lock is implemented.',
+        );
+      }
+
+      // Fixed behaviour: the conversion is rejected immediately (no wait), before
+      // it ever reaches its own resume call -- `convResumeReachedGate` never wins
+      // the race.
+      expect(raceOutcome).toBe('rejected');
+      await expect(convertPromise).rejects.toBeInstanceOf(SessionConversionConflictError);
+
+      // The rejected conversion committed nothing: the row is still owned by PREV.
+      const row = await getDatabase()
+        .selectFrom('sessions')
+        .where('id', '=', SID)
+        .select('created_by')
+        .executeTakeFirstOrThrow();
+      expect(row.created_by).toBe(PREV);
+
+      // The ordinary resume, undisturbed, completes normally as the previous owner.
+      releaseHook();
+      const resumed = await resumePromise;
+      expect(resumed).not.toBeNull();
+      expect(spawnedAsCreatedBy.length).toBeGreaterThan(0);
+      expect(spawnedAsCreatedBy.every((c) => c === PREV)).toBe(true);
+    },
+  );
 });

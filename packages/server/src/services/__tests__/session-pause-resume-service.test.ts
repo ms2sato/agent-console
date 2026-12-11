@@ -1124,6 +1124,52 @@ describe('SessionPauseResumeService', () => {
       await resume1;
     });
 
+    describe('[Issue #2390] shared lifecycle lock with an ownership conversion', () => {
+      it('rejects an ordinary resume immediately (no wait) while a conversion holds the lock', async () => {
+        const deps = createMockDeps();
+        const service = new SessionPauseResumeService(deps);
+        expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
+
+        // Resolved synchronously (well within a macrotask): a guarded resume that
+        // waited for the conversion to finish would still be pending here.
+        const resultPromise = service.resumeSession('session-1');
+        const raceOutcome = await Promise.race([
+          resultPromise.then(() => 'settled' as const),
+          new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 20)),
+        ]);
+        expect(raceOutcome).toBe('settled');
+        expect(await resultPromise).toBeNull();
+        // `sessionRepository.findById` is only reached once the guard clears --
+        // a rejection that had actually started the resume would have called it.
+        expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
+      });
+
+      it('still rejects a second concurrent ordinary resume when neither holds a conversion lock (unchanged)', async () => {
+        const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
+        let resolveResume!: () => void;
+        const slowPromise = new Promise<void>((resolve) => { resolveResume = resolve; });
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => {
+              await slowPromise;
+              return persisted;
+            }),
+          },
+        });
+        const service = new SessionPauseResumeService(deps);
+
+        const resume1 = service.resumeSession('session-1');
+        const result2 = await service.resumeSession('session-1');
+        expect(result2).toBeNull();
+        expect(service.peekLifecycleLockHolder('session-1')).toBe('resume');
+
+        resolveResume();
+        await resume1;
+        expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+      });
+    });
+
     describe('schedule re-arm on resume', () => {
       function resumableDeps(overrides?: Partial<SessionPauseResumeDeps>) {
         const agentWorker = buildInternalAgentWorker({ id: 'w1' });
