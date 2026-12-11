@@ -1,0 +1,299 @@
+import { describe, it, expect, mock, afterEach, afterAll } from 'bun:test';
+import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ConvertToSharedDialog, type ConvertToSharedDialogProps } from '../ConvertToSharedDialog';
+import { artifactKeys, bookmarkKeys } from '../../../lib/query-keys';
+import { completeWireBody } from '../../../test/wire-fixtures';
+
+const originalFetch = globalThis.fetch;
+
+interface PendingRequest {
+  respond: (status: number, body: unknown) => void;
+}
+let pending: PendingRequest[] = [];
+const mockFetch = mock(
+  () =>
+    new Promise<Response>((resolve) => {
+      pending.push({
+        respond: (status, body) =>
+          resolve(
+            new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }),
+          ),
+      });
+    }),
+);
+globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} });
+
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+});
+
+afterEach(() => {
+  cleanup();
+  mockFetch.mockClear();
+  pending = [];
+});
+
+const session = completeWireBody({
+  session: {
+    type: 'worktree',
+    id: 'session-1',
+    isShared: true,
+    repositoryId: 'repo-1',
+    repositoryName: 'repo',
+    worktreeId: 'feat/x',
+    isMainWorktree: false,
+  },
+}) as { session: unknown };
+
+const report = {
+  cancelledWakeups: [] as unknown[],
+  movedArtifactIds: ['a1'],
+  movedBookmarkIds: ['b1'],
+  handoffWorkerId: 'w1',
+};
+
+const wakeup = {
+  id: 'wake-1',
+  sessionId: 'session-1',
+  workerId: 'w1',
+  intervalSeconds: 60,
+  conditionScript: 'gh pr checks 12',
+  onTrueMessage: 'checks done',
+  createdAt: '2026-01-01T00:00:00Z',
+  checkCount: 0,
+  status: 'active',
+};
+
+function renderDialog(props: Partial<ConvertToSharedDialogProps> = {}) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidate = mock((_filters: { queryKey: unknown }) => Promise.resolve());
+  queryClient.invalidateQueries = invalidate as unknown as typeof queryClient.invalidateQueries;
+  const onOpenChange = mock(() => {});
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <ConvertToSharedDialog
+        open
+        onOpenChange={onOpenChange}
+        sessionId="session-1"
+        sessionTitle="My session"
+        sharedAccountUsername="team-shared"
+        {...props}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...view, onOpenChange, invalidate };
+}
+
+async function clickConvert() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Convert to shared session' }));
+  });
+}
+
+async function answer(status: number, body: unknown) {
+  await waitFor(() => expect(pending.length).toBeGreaterThan(0));
+  await act(async () => {
+    pending[pending.length - 1].respond(status, body);
+  });
+}
+
+describe('ConvertToSharedDialog', () => {
+  describe('content', () => {
+    it('names the target account and states every point from the design', () => {
+      renderDialog();
+      expect(screen.getByText('team-shared')).toBeTruthy();
+      expect(screen.getByText('Every team member will be able to operate the session.')).toBeTruthy();
+      expect(screen.getByText('The output already on screen stays visible.')).toBeTruthy();
+      expect(
+        screen.getByText('Claude agents start a new conversation from the session memo, so update the memo first.'),
+      ).toBeTruthy();
+      expect(screen.getByText('Artifacts and bookmarks move too.')).toBeTruthy();
+      expect(screen.getByText('Conditional wakeups are cancelled and must be created again.')).toBeTruthy();
+      expect(screen.getByText('There is no way back to a personal session in this version.')).toBeTruthy();
+    });
+
+    it('Cancel changes nothing: no request is sent and the dialog is asked to close', () => {
+      const { onOpenChange } = renderDialog();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+  });
+
+  describe('submitting', () => {
+    it('sends the request once and blocks a second send while it runs', async () => {
+      renderDialog();
+      await clickConvert();
+
+      const button = screen.getByRole('button', { name: 'Converting...' }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => {
+        fireEvent.click(button);
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await answer(200, { outcome: 'converted', ...session, ...report });
+    });
+
+    it('guards against a double click that lands before the next render', async () => {
+      renderDialog();
+      const button = screen.getByRole('button', { name: 'Convert to shared session' });
+      await act(async () => {
+        fireEvent.click(button);
+        fireEvent.click(button);
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await answer(200, { outcome: 'converted', ...session, ...report });
+    });
+
+    it('does not close while the request runs', async () => {
+      const { onOpenChange } = renderDialog();
+      await clickConvert();
+      await act(async () => {
+        fireEvent.keyDown(document.body, { key: 'Escape' });
+      });
+      expect(onOpenChange).not.toHaveBeenCalled();
+      await answer(200, { outcome: 'converted', ...session, ...report });
+    });
+  });
+
+  describe('outcome messages', () => {
+    it('converted: says so, lists none cancelled, and refreshes artifact and bookmark lists', async () => {
+      const { invalidate } = renderDialog();
+      await clickConvert();
+      await answer(200, { outcome: 'converted', ...session, ...report });
+
+      expect(await screen.findByText('Converted. This session now runs as team-shared.')).toBeTruthy();
+      expect(screen.getByText('No conditional wakeups were cancelled.')).toBeTruthy();
+      const keys = invalidate.mock.calls.map(([arg]) => JSON.stringify(arg.queryKey));
+      expect(keys).toContain(JSON.stringify(artifactKeys.listBySession('session-1')));
+      expect(keys).toContain(JSON.stringify(bookmarkKeys.listBySession('session-1')));
+      expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+    });
+
+    it('lists the cancelled wakeups from the response', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(200, { outcome: 'converted', ...session, ...report, cancelledWakeups: [wakeup] });
+
+      expect(await screen.findByText(/Cancelled conditional wakeups \(1\)/)).toBeTruthy();
+      expect(screen.getByText('gh pr checks 12')).toBeTruthy();
+      expect(screen.queryByText('No conditional wakeups were cancelled.')).toBeNull();
+    });
+
+    it('converted-handoff-pending: says the agent has not started and the handoff arrives when it does', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(200, {
+        outcome: 'converted-handoff-pending',
+        ...session,
+        ...report,
+        message: 'The recipient did not start.',
+      });
+
+      expect(await screen.findByText('Converted to team-shared, but the agent has not started yet.')).toBeTruthy();
+      expect(screen.getByText(/delivered when the agent starts\. The recipient did not start\./)).toBeTruthy();
+    });
+
+    it('rejection: shows the server message', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(403, { error: 'Only the session owner can convert it', code: 'forbidden' });
+
+      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      expect(screen.getByText('Only the session owner can convert it')).toBeTruthy();
+    });
+
+    it('conflict (another conversion won): says nothing was changed', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Session s was changed by another request', code: 'session_conversion_conflict' });
+
+      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(screen.getByText(/Nothing was changed by this request/)).toBeTruthy();
+    });
+
+    it('conflict (already shared): says the session is already shared', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Session s is already a shared session', code: 'session_already_shared' });
+
+      expect(await screen.findByText('This session is already a shared session.')).toBeTruthy();
+    });
+
+    it('rolled-back: reverted, the session keeps running as before, wakeups still reported', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(500, {
+        outcome: 'rolled-back',
+        ...session,
+        ...report,
+        cancelledWakeups: [wakeup],
+        message: 'Resume failed',
+      });
+
+      expect(
+        await screen.findByText('The conversion failed and was reverted. The session keeps running as before.'),
+      ).toBeTruthy();
+      expect(screen.getByText('Resume failed')).toBeTruthy();
+      expect(screen.getByText('gh pr checks 12')).toBeTruthy();
+    });
+
+    it('rolled-back-paused: reverted, session paused', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(500, { outcome: 'rolled-back-paused', ...report, message: 'Second resume failed' });
+
+      expect(
+        await screen.findByText('The conversion failed and was reverted, but the session is paused.'),
+      ).toBeTruthy();
+    });
+
+    it('rollback-failed: left paused under the shared account', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(500, { outcome: 'rollback-failed', ...report, message: 'Could not write back' });
+
+      expect(
+        await screen.findByText(
+          'The conversion failed and could not be reverted. The session is left paused under the shared account team-shared.',
+        ),
+      ).toBeTruthy();
+    });
+
+    it('a 500 without an outcome body is an error message, not a conversion result', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(500, { error: 'Internal error' });
+
+      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      expect(screen.getByText('Internal error')).toBeTruthy();
+    });
+
+    it('shows each outcome with a different headline', async () => {
+      const headlines = new Set<string>();
+      const cases: Array<[number, Record<string, unknown>]> = [
+        [200, { outcome: 'converted', ...session, ...report }],
+        [200, { outcome: 'converted-handoff-pending', ...session, ...report, message: 'm' }],
+        [500, { outcome: 'rolled-back', ...session, ...report, message: 'm' }],
+        [500, { outcome: 'rolled-back-paused', ...report, message: 'm' }],
+        [500, { outcome: 'rollback-failed', ...report, message: 'm' }],
+        [409, { error: 'm', code: 'session_already_shared' }],
+        [409, { error: 'm', code: 'session_conversion_conflict' }],
+        [403, { error: 'm' }],
+      ];
+      for (const [status, body] of cases) {
+        renderDialog();
+        await clickConvert();
+        await answer(status, body);
+        const region = await screen.findByRole('status');
+        headlines.add(region.querySelector('p')?.textContent ?? '');
+        cleanup();
+        pending = [];
+      }
+      expect(headlines.size).toBe(cases.length);
+    });
+  });
+});

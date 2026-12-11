@@ -143,6 +143,7 @@ import type {
   SuccessResponse,
   RegisterSharedAccountResponse,
   PauseSessionResponse,
+  ConditionalWakeupInfo,
   CreateInboundWebhookEndpointRequest,
   UpdateInboundWebhookEndpointRequest,
   InboundWebhookEndpointsListResponse,
@@ -481,6 +482,72 @@ export async function pauseSession(sessionId: string): Promise<PauseSessionRespo
     await handleApiError(res, 'Failed to pause session');
   }
   return v.parse(PauseSessionResponseSchema, await res.json());
+}
+
+/** Facts every convert-to-shared outcome reports. */
+interface ConvertToSharedReport {
+  /** Conditional wakeups cancelled by the conversion; never recreated, not even by a revert. */
+  cancelledWakeups: ConditionalWakeupInfo[];
+  movedArtifactIds: string[];
+  movedBookmarkIds: string[];
+  handoffWorkerId: string | null;
+}
+
+/**
+ * Body of the convert-to-shared endpoint. Defined here (not in packages/shared)
+ * because it is a result the server returns for this one action, not a wire
+ * message that is broadcast. `converted*` come with HTTP 200; the `rolled-back*`
+ * and `rollback-failed` outcomes come with HTTP 500 and are returned, not thrown,
+ * so the caller can say what state the session was left in.
+ */
+export type ConvertToSharedResponse =
+  | ({ outcome: 'converted'; session: Session } & ConvertToSharedReport)
+  | ({ outcome: 'converted-handoff-pending'; session: Session; message: string } & ConvertToSharedReport)
+  | ({ outcome: 'rolled-back'; session: Session; message: string } & ConvertToSharedReport)
+  | ({ outcome: 'rolled-back-paused'; message: string } & ConvertToSharedReport)
+  | ({ outcome: 'rollback-failed'; message: string } & ConvertToSharedReport);
+
+const CONVERT_TO_SHARED_OUTCOMES: readonly ConvertToSharedResponse['outcome'][] = [
+  'converted',
+  'converted-handoff-pending',
+  'rolled-back',
+  'rolled-back-paused',
+  'rollback-failed',
+];
+
+function isConvertToSharedResponse(body: unknown): body is ConvertToSharedResponse {
+  if (typeof body !== 'object' || body === null) return false;
+  const { outcome, cancelledWakeups } = body as { outcome?: unknown; cancelledWakeups?: unknown };
+  return (
+    typeof outcome === 'string' &&
+    (CONVERT_TO_SHARED_OUTCOMES as readonly string[]).includes(outcome) &&
+    Array.isArray(cancelledWakeups)
+  );
+}
+
+/**
+ * Convert a personal worktree session into a shared-account session.
+ * Resolves with the outcome for HTTP 200 and for the 500 outcomes that describe
+ * what state the session was left in. Any other failure (409 `session_already_shared`
+ * / `session_conversion_conflict`, 403, 404, 400, ...) throws an `ApiError` carrying
+ * the server's message and `code`.
+ */
+export async function convertSessionToShared(sessionId: string): Promise<ConvertToSharedResponse> {
+  const res = await api.sessions[':id']['convert-to-shared'].$post({ param: { id: sessionId } });
+  const body: unknown = await res.json().catch(() => null);
+  if (isConvertToSharedResponse(body) && (res.ok || res.status === 500)) {
+    return body;
+  }
+  if (res.ok) {
+    throw new ApiError('Unexpected response from the server', res.status);
+  }
+  const error = body as { error?: string; message?: string; code?: string } | null;
+  const serverMessage = error?.error?.trim() || error?.message?.trim() || undefined;
+  throw new ApiError(
+    serverMessage ?? (res.statusText ? `Failed to convert session: ${res.statusText}` : 'Failed to convert session'),
+    res.status,
+    error?.code,
+  );
 }
 
 /**
