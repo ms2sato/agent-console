@@ -69,6 +69,8 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
     ptyFactory.reset();
     promptWrites = [];
     minted = [];
+    // Independent of an ambient AUTH_MODE: only the token test opts into multi-user.
+    process.env.AUTH_MODE = 'none';
 
     const ts = new Date().toISOString();
     for (const id of [PREV, SHARED]) {
@@ -121,7 +123,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   /** A real worker manager whose prompt-file write goes through a recording fake (no subprocess). */
   function buildWorkerManager(): WorkerManager {
     const fake: typeof runAsUser = async (callOpts) => {
-      if (callOpts.command.includes('cat >')) promptWrites.push(typeof callOpts.stdin === 'string' ? callOpts.stdin : new TextDecoder().decode(callOpts.stdin));
+      if (callOpts.command.includes('cat >') && !callOpts.command.includes('mcp-tokens')) promptWrites.push(typeof callOpts.stdin === 'string' ? callOpts.stdin : new TextDecoder().decode(callOpts.stdin));
       return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
     };
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });

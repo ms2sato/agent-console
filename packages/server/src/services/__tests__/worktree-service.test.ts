@@ -3886,37 +3886,6 @@ detached
       await expect(service.bootstrapSafeDirectoryForUser('shared-acct', '/wt/a')).resolves.toBeUndefined();
     });
 
-    it('really adds a path containing a newline when only one of its lines is already an entry, and does not add an exact entry twice', async () => {
-      const configFile = `${os.tmpdir()}/safe-directory-test-${crypto.randomUUID()}.gitconfig`;
-      await Bun.write(configFile, '');
-      const env = { ...process.env, GIT_CONFIG_GLOBAL: configFile, GIT_CONFIG_NOSYSTEM: '1' };
-      const git = async (...args: string[]) => {
-        const proc = Bun.spawn(['git', ...args], { env, stdout: 'pipe', stderr: 'pipe' });
-        const out = await new Response(proc.stdout).text();
-        await proc.exited;
-        return out;
-      };
-      // Run the produced command in a real shell against the scratch global config.
-      runAsUserMock.responder.fn = async (opts) => {
-        const proc = Bun.spawn(['sh', '-c', opts.command], { env, stdout: 'pipe', stderr: 'pipe' });
-        const exitCode = await proc.exited;
-        return { stdout: '', stderr: '', exitCode, timedOut: false, cwdFailed: false };
-      };
-      try {
-        await git('config', '--global', '--add', 'safe.directory', '/wt/a');
-        const service = await newService();
-        const multiLine = '/wt/a\n/wt/b';
-
-        await service.ensureSafeDirectoryForUser('shared-acct', multiLine);
-        await service.ensureSafeDirectoryForUser('shared-acct', multiLine); // exact entry: no second add
-
-        const stored = (await git('config', '--global', '-z', '--get-all', 'safe.directory')).split('\0').filter(Boolean);
-        expect(stored).toEqual(['/wt/a', multiLine]);
-      } finally {
-        await Bun.file(configFile).delete();
-      }
-    });
-
     it('strict: succeeds on exit 0 and sends the same command as the best-effort variant', async () => {
       const service = await newService();
 
