@@ -136,7 +136,7 @@ export interface SessionPauseResumeDeps {
 export class SessionPauseResumeService {
   /**
    * One shared exclusion per session, across both an ordinary resume and an
-   * ownership conversion (Issue #2390): `SessionOwnershipConversionService`
+   * ownership conversion: `SessionOwnershipConversionService`
    * acquires this for `'conversion'` for the whole duration of its `convert`
    * call (including its own step-6 continuation resume), so a concurrent
    * ordinary resume that is still waiting inside its resume hook -- and has
@@ -294,7 +294,7 @@ export class SessionPauseResumeService {
 
     // Prevent concurrent resume attempts for the same session, and reject
     // immediately (no wait) when an ownership conversion of this session
-    // holds the shared lock (Issue #2390).
+    // holds the shared lock.
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
       logger.warn(

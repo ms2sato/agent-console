@@ -64,7 +64,7 @@ export interface SessionOwnershipConversionDeps {
   /**
    * Resume as the "continuation" the conversion itself acquired the shared
    * session-lifecycle lock for (step 6). In production this is wired to a
-   * resume that BYPASSES the ordinary resume's lock guard (Issue #2390) --
+   * resume that BYPASSES the ordinary resume's lock guard --
    * the conversion already holds the lock for its whole run, so routing this
    * call through the ordinary guarded resume would reject it as "busy" on
    * the lock the conversion itself holds.
@@ -232,7 +232,7 @@ export class SessionOwnershipConversionService {
   async convert(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
     const target = await this.authorize(sessionId, caller);
 
-    // One lifecycle exclusion shared with ordinary resume (Issue #2390): rejects
+    // One lifecycle exclusion shared with ordinary resume: rejects
     // immediately (no wait) whether the lock is held by another conversion or by
     // an in-flight ordinary resume -- closing the race where an ordinary resume,
     // still reading a personal session inside its resume hook, would otherwise

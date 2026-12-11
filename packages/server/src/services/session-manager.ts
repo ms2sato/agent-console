@@ -2242,7 +2242,7 @@ export class SessionManager {
   }
 
   /**
-   * Acquire the shared session-lifecycle exclusion (Issue #2390) as the
+   * Acquire the shared session-lifecycle exclusion as the
    * ownership-conversion holder, so a concurrent ordinary resume is rejected
    * immediately for the whole duration of a conversion.
    */
