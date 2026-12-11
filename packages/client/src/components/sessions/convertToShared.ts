@@ -26,3 +26,9 @@ export function canConvertToShared(args: {
 export function becameShared(previous: Session | undefined, next: Session): boolean {
   return previous !== undefined && !previous.isShared && next.isShared;
 }
+
+/** What the dialog needs to be shown; captured when the menu item is chosen. */
+export interface ConvertToSharedRequest {
+  sharedAccountUsername: string | null;
+  sessionTitle?: string;
+}

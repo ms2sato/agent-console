@@ -596,14 +596,22 @@ describe('SessionSettings - Convert to shared session visibility', () => {
     expect(repositoryRequests).toBeGreaterThan(0);
   });
 
-  it('opens the confirmation dialog naming the target account when the item is chosen', async () => {
-    await renderSettings(worktreeSession());
+  it('asks the page to open the dialog with the target account when the item is chosen', async () => {
+    const onRequestConvertToShared = mock(() => {});
+    await renderWithRouterAndContext(
+      <SessionSettings {...baseProps} currentTitle="My session" session={worktreeSession()} onRequestConvertToShared={onRequestConvertToShared} />,
+      createMockDeletionTasks(),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await openMenu();
     await act(async () => {
       fireEvent.click(screen.getByText('Convert to shared session...'));
     });
-    await waitFor(() => {
-      expect(screen.getByText('Convert to shared session', { selector: 'h2' })).toBeTruthy();
+    expect(onRequestConvertToShared).toHaveBeenCalledWith({
+      sharedAccountUsername: 'team-shared',
+      sessionTitle: 'My session',
     });
-    expect(screen.getByText('team-shared')).toBeTruthy();
   });
 });

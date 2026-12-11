@@ -7,8 +7,7 @@ import { DeleteWorktreeDialog } from './sessions/DeleteWorktreeDialog';
 import { PauseSessionDialog } from './sessions/PauseSessionDialog';
 import { EndSessionDialog } from './sessions/EndSessionDialog';
 import { InitialPromptDialog } from './sessions/InitialPromptDialog';
-import { ConvertToSharedDialog } from './sessions/ConvertToSharedDialog';
-import { canConvertToShared } from './sessions/convertToShared';
+import { canConvertToShared, type ConvertToSharedRequest } from './sessions/convertToShared';
 import { fetchRepositories } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { repositoryKeys } from '../lib/query-keys';
@@ -44,6 +43,12 @@ interface SessionSettingsProps {
   workerActivityStates?: Record<string, AgentActivityState>;
   /** Disables the "Pause" menu entry, e.g. while a stop/pause task is already in flight */
   pauseDisabled?: boolean;
+  /**
+   * Asks the owner of the page to open the convert-to-shared dialog. The dialog
+   * is not rendered here: this component is unmounted while the page shows the
+   * paused state, which a conversion passes through.
+   */
+  onRequestConvertToShared?: (request: ConvertToSharedRequest) => void;
   onBranchChange?: (newBranch: string) => void;
   onTitleChange?: (newTitle: string) => void;
   onSessionRestart?: () => void;
@@ -62,6 +67,7 @@ export function SessionSettings({
   session,
   workerActivityStates,
   pauseDisabled,
+  onRequestConvertToShared,
   onBranchChange,
   onTitleChange,
   onSessionRestart,
@@ -87,6 +93,10 @@ export function SessionSettings({
   });
 
   const handleMenuAction = (action: MenuAction) => {
+    if (action === 'convert-to-shared') {
+      onRequestConvertToShared?.({ sharedAccountUsername, sessionTitle: currentTitle });
+      return;
+    }
     setActiveDialog(action);
   };
 
@@ -141,14 +151,6 @@ export function SessionSettings({
         sessionTitle={currentTitle}
         session={session}
         workerActivityStates={workerActivityStates}
-      />
-
-      <ConvertToSharedDialog
-        open={activeDialog === 'convert-to-shared'}
-        onOpenChange={(open) => !open && closeDialog()}
-        sessionId={sessionId}
-        sessionTitle={currentTitle}
-        sharedAccountUsername={sharedAccountUsername}
       />
 
       <EndSessionDialog
