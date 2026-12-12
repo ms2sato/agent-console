@@ -54,7 +54,7 @@ import type { McpServerPermissionRepository } from '../repositories/mcp-server-p
 import { listAllowedProjectMcpServerPairs, resolveMcpPermissionScope } from '../lib/mcp-server-permissions.js';
 import { serverConfig } from '../lib/server-config.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
-import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionLifecycleBusyError, SessionPausingError } from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import { filterRepositoryEnvVars } from './env-filter.js';
@@ -536,6 +536,7 @@ export class SessionManager {
   private timerCleanupCallback?: (sessionId: string) => void;
   private pauseParticipants = new Map<string, PauseParticipant>();
   private conditionalWakeupCleanupCallback?: (sessionId: string) => Promise<void>;
+  private persistedTimerCleanupCallback?: (sessionId: string) => Promise<void>;
   private processCleanupCallback?: (sessionId: string) => void;
   private branchWatcherCallbacks?: {
     startWatching: (sessionId: string, locationPath: string, currentBranch: string) => Promise<void>;
@@ -799,6 +800,7 @@ export class SessionManager {
       getSessionLifecycleCallbacks: () => this.sessionLifecycleCallbacks,
       getWebSocketCallbacks: () => this.webSocketCallbacks,
       getTimerCleanupCallback: () => this.timerCleanupCallback,
+      getPersistedTimerCleanupCallback: () => this.persistedTimerCleanupCallback,
       getConditionalWakeupCleanupCallback: () => this.conditionalWakeupCleanupCallback,
       getProcessCleanupCallback: () => this.processCleanupCallback,
       stopBranchWatching: (sessionId) => this.branchWatcherCallbacks?.stopWatching(sessionId),
@@ -1744,6 +1746,14 @@ export class SessionManager {
   }
 
   /**
+   * Set a callback to remove a session's persisted timer rows when a session
+   * that is not in memory is deleted.
+   */
+  setPersistedTimerCleanupCallback(callback: (sessionId: string) => Promise<void>): void {
+    this.persistedTimerCleanupCallback = callback;
+  }
+
+  /**
    * Register a named participant that suspends / resumes its per-session
    * scheduled work around a session pause. Wired in app-context. Participants
    * run in registration order; registering the same name twice throws.
@@ -2050,11 +2060,44 @@ export class SessionManager {
     return this.sessionDeletionService.killSessionWorkers(id);
   }
 
+  /**
+   * Delete a session. Holds the lifecycle lock as a deletion for the whole run.
+   * @throws SessionLifecycleBusyError while a resume or a conversion holds it
+   */
   async deleteSession(id: string): Promise<boolean> {
+    return this.withDeletionLock(id, () => this.deleteSessionAsDeletionLockHolder(id));
+  }
+
+  /** {@link deleteSession} once the deletion lock is held. */
+  private async deleteSessionAsDeletionLockHolder(id: string): Promise<boolean> {
     // Any run in flight (a force is a superset of a delete) already covers this request: join it.
     const inFlight = this.deleting.get(id);
     if (inFlight) return inFlight.promise;
     return this.runDeletion(id, 'delete', () => this.sessionDeletionService.deleteSession(id));
+  }
+
+  /**
+   * Acquire the lifecycle lock as a deletion, for a caller that must refuse
+   * before it touches anything the session depends on. False while a resume or
+   * a conversion holds it. Pair every true with one release.
+   */
+  acquireSessionDeletionLock(sessionId: string): boolean {
+    return this.sessionPauseResumeService.acquireDeletionLock(sessionId);
+  }
+
+  /** Release one hold taken by {@link acquireSessionDeletionLock}. */
+  releaseSessionDeletionLock(sessionId: string): void {
+    this.sessionPauseResumeService.releaseDeletionLock(sessionId);
+  }
+
+  private async withDeletionLock(id: string, run: () => Promise<boolean>): Promise<boolean> {
+    // No await before this: the lock is held from the caller's own tick.
+    if (!this.acquireSessionDeletionLock(id)) throw new SessionLifecycleBusyError(id);
+    try {
+      return await run();
+    } finally {
+      this.releaseSessionDeletionLock(id);
+    }
   }
 
   /** True while a deletion for the session is in flight (see {@link deleting}). */
@@ -2272,9 +2315,16 @@ export class SessionManager {
   /**
    * Force delete a session, whether it's in memory or only in persistence.
    * Used for orphaned sessions that exist only in sessions.json.
+   * Holds the lifecycle lock as a deletion for the whole run.
    * @returns true if session was deleted, false if not found
+   * @throws SessionLifecycleBusyError while a resume or a conversion holds it
    */
   async forceDeleteSession(id: string): Promise<boolean> {
+    return this.withDeletionLock(id, () => this.forceDeleteSessionAsDeletionLockHolder(id));
+  }
+
+  /** {@link forceDeleteSession} for a caller that already holds the deletion lock. */
+  async forceDeleteSessionAsDeletionLockHolder(id: string): Promise<boolean> {
     const inFlight = this.deleting.get(id);
     if (inFlight?.kind === 'force') return inFlight.promise;
     // A delete in flight does not cover a force (the orphaned-row cleanup): replace its entry, then run after it.

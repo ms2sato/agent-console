@@ -402,6 +402,17 @@ describe('SessionOwnershipConversionService', () => {
 
   // ---------- success ----------
 
+  describe('the lifecycle lock is already held', () => {
+    it('refuses with a conflict that names a deletion among the possible holders, and runs nothing', async () => {
+      await seedWorktreeSession();
+      lifecycleLocks.add(SID);
+      const err = await makeService().convert(SID, CALLER).catch((e) => e);
+      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(err.message).toContain('a deletion of this session is already in progress');
+      expect(calls).toEqual([]);
+    });
+  });
+
   describe('a successful conversion', () => {
     it('keeps id, worktree, TODOs, timers and worker rows; sets owner, initiator and running', async () => {
       await seedWorktreeSession({

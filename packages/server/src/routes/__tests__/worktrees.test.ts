@@ -5,7 +5,17 @@ import { api } from '../api.js';
 import type { AppBindings } from '../../app-context.js';
 import type { WorktreeService } from '../../services/worktree-service.js';
 import type { RepositoryManager } from '../../services/repository-manager.js';
-import type { SessionManager } from '../../services/session-manager.js';
+import { SessionManager } from '../../services/session-manager.js';
+import { SingleUserMode } from '../../services/user-mode.js';
+import { AgentManager as AgentManagerClass } from '../../services/agent-manager.js';
+import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
+import { JsonSessionRepository } from '../../repositories/index.js';
+import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
+import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
+import {
+  defaultRepositoryLookup,
+  defaultRepositoryEnvLookup,
+} from '../../__tests__/utils/repository-lookup-mock.js';
 import type { AgentManager } from '../../services/agent-manager.js';
 import type { EmbeddedAgentManager } from '../../services/embedded-agent-manager.js';
 import type { SuggestSessionMetadataFn } from '../../services/session-metadata-suggester.js';
@@ -1823,6 +1833,60 @@ describe('Worktrees API', () => {
 
       const body = (await res.json()) as { error: string };
       expect(body.error).toContain('Deletion already in progress');
+    });
+
+    it('should return 409 with a retry message, and keep the worktree, while a conversion holds one of its sessions', async () => {
+      const db = await createDatabaseForTest();
+      const jobQueue = new JobQueue(db);
+      try {
+        const sessionManager = await SessionManager.create({
+          userMode: new SingleUserMode(createMockPtyFactory(40000).provider, {
+            id: 'test-user-id',
+            username: 'testuser',
+            homeDir: '/home/testuser',
+          }),
+          pathExists: async () => true,
+          sessionRepository: new JsonSessionRepository(`${TEST_CONFIG_DIR}/sessions.json`),
+          jobQueue,
+          agentManager: await AgentManagerClass.create(new SqliteAgentRepository(db)),
+          mcpTokenRegistry: new McpTokenRegistry(),
+          repositoryLookup: defaultRepositoryLookup,
+          repositoryEnvLookup: defaultRepositoryEnvLookup,
+        });
+        const session = await sessionManager.createSession({
+          type: 'worktree',
+          locationPath: WORKTREE_PATH,
+          repositoryId: TEST_REPO.id,
+          worktreeId: 'feature-branch',
+          agentId: CLAUDE_CODE_AGENT_ID,
+        });
+        expect(sessionManager.acquireSessionLifecycleLock(session.id)).toBe(true);
+        app = new Hono<AppBindings>();
+        app.use('*', async (c, next) => {
+          c.set('appContext', asAppContext({
+            repositoryManager: mockRepositoryManager,
+            worktreeService: mockWorktreeService,
+            sessionManager,
+          }));
+          await next();
+        });
+        app.onError(onApiError);
+        app.route('/api', api);
+
+        const res = await app.request(
+          `/api/repositories/${TEST_REPO.id}/worktrees/${encodedPath(WORKTREE_PATH)}?force=true`,
+          { method: 'DELETE' },
+        );
+
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as { error: string };
+        expect(body.error).toContain('Retry once that finishes');
+        expect(mockWorktreeService.removeWorktree).not.toHaveBeenCalled();
+        expect(sessionManager.getSession(session.id)).toBeDefined();
+      } finally {
+        await jobQueue.stop();
+        await db.destroy();
+      }
     });
 
     it('should return 409 when pull is in progress', async () => {

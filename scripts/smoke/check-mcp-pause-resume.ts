@@ -60,6 +60,12 @@
  *      gone, and U's worktree directory on disk still exists (close_session
  *      never touches the worktree).
  *
+ *   SCENARIOS 7 and 8 first give the session a message file, a timer, a
+ *   conditional wakeup and a `run_process` `sleep`, then pause it, then
+ *   delete it, and assert that none of them survives: `list_timers` and the
+ *   `timers` table are empty for it, the wakeup cannot be deleted any more,
+ *   the `sleep` pid is dead and the message directory is gone.
+ *
  * ============================================================================
  * WHAT IS REAL HERE
  * ============================================================================
@@ -313,6 +319,9 @@ async function main(): Promise<void> {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   let proc: ReturnType<typeof Bun.spawn> | undefined;
+  // `sleep` processes started via `run_process` in SCENARIOS 7/8; killed in the
+  // teardown so a failing (or pre-fix) run does not leak them.
+  const armedPids: number[] = [];
 
   try {
     // -----------------------------------------------------------------
@@ -559,6 +568,130 @@ async function main(): Promise<void> {
       } finally {
         sqliteHandle.close();
       }
+    }
+
+    /** Run one read-only query against the server's database, retrying on `SQLITE_BUSY`. */
+    async function queryRows<T>(sql: string, ...params: string[]): Promise<T[]> {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          try {
+            return sqliteHandle.query(sql).all(...params) as T[];
+          } finally {
+            sqliteHandle.close();
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (attempt >= 10 || !message.includes('database is locked')) throw err;
+          await Bun.sleep(100);
+        }
+      }
+    }
+
+    function isPidAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function timerRowCount(sessionId: string): Promise<number> {
+      return (await queryRows('SELECT id FROM timers WHERE session_id = ?', sessionId)).length;
+    }
+
+    async function listedTimerCount(sessionId: string): Promise<number> {
+      const res = await callMcpTool(baseUrl, mcpSessionId, 'list_timers', { sessionId });
+      if (res.isError) bail(`list_timers failed: ${JSON.stringify(res.data)}`);
+      return (res.data as { timers: unknown[] }).timers.length;
+    }
+
+    async function messagesDirOf(sessionId: string): Promise<string> {
+      const [row] = await queryRows<{ data_scope: 'quick' | 'repository' | null; data_scope_slug: string | null }>(
+        'SELECT data_scope, data_scope_slug FROM sessions WHERE id = ?',
+        sessionId,
+      );
+      if (!row?.data_scope) bail(`session ${sessionId} has no data_scope row`);
+      const baseDir = computeSessionDataBaseDir(disposableHome, row.data_scope, row.data_scope_slug);
+      return path.join(new SessionDataPathResolver(baseDir, disposableHome).getMessagesDir(), sessionId);
+    }
+
+    interface ArmedResources {
+      wakeupId: string;
+      pid: number;
+      messagesDir: string;
+    }
+
+    /** Give a live session a message file, a timer, a conditional wakeup and a `run_process` process. */
+    async function armResources(sessionId: string, workerId: string, label: string): Promise<ArmedResources> {
+      const messagesDir = await messagesDirOf(sessionId);
+      const sent = await callMcpTool(baseUrl, mcpSessionId, 'send_session_message', {
+        toSessionId: sessionId,
+        content: `${label}: message file to be removed with the session`,
+        fromSessionId: sessionP.id,
+      });
+      if (sent.isError) bail(`${label}: send_session_message failed: ${JSON.stringify(sent.data)}`);
+
+      const timer = await callMcpTool(baseUrl, mcpSessionId, 'create_timer', {
+        sessionId,
+        workerId,
+        intervalSeconds: 3600,
+        action: `${label} smoke timer`,
+      });
+      if (timer.isError) bail(`${label}: create_timer failed: ${JSON.stringify(timer.data)}`);
+
+      const wakeup = await callMcpTool(baseUrl, mcpSessionId, 'create_conditional_wakeup', {
+        sessionId,
+        workerId,
+        intervalSeconds: 3600,
+        conditionScript: 'false',
+        onTrueMessage: `${label} smoke wakeup`,
+      });
+      const wakeupId = (wakeup.data as { wakeupId?: string }).wakeupId;
+      if (wakeup.isError || !wakeupId) bail(`${label}: create_conditional_wakeup failed: ${JSON.stringify(wakeup.data)}`);
+
+      const pidFile = path.join(scratchRoot, `${sessionId}.sleep.pid`);
+      const run = await callMcpTool(baseUrl, mcpSessionId, 'run_process', {
+        sessionId,
+        workerId,
+        command: `echo $$ > '${pidFile}'; exec sleep 600`,
+        timeoutSeconds: 3600,
+      });
+      if (run.isError) bail(`${label}: run_process failed: ${JSON.stringify(run.data)}`);
+      const pidWritten = await waitFor(() => /^\d+\s*$/.test(readOutputFileSafe(pidFile)), 10_000, `${label}: the sleep pid file`);
+      if (!pidWritten) bail(`${label}: run_process never wrote its pid (result=${JSON.stringify(run.data)})`);
+      const pid = Number(readOutputFileSafe(pidFile).trim());
+      armedPids.push(pid);
+
+      return { wakeupId, pid, messagesDir };
+    }
+
+    /** Positive control: everything armed on a PAUSED session is still there before it is deleted. */
+    async function expectArmed(sessionId: string, armed: ArmedResources, label: string): Promise<void> {
+      expect((await listedTimerCount(sessionId)) === 1, `${label} (positive control): list_timers has the session's timer before the delete`);
+      expect((await timerRowCount(sessionId)) === 1, `${label} (positive control): the timer row exists before the delete`);
+      expect(isPidAlive(armed.pid), `${label} (positive control): the run_process sleep survives the pause`, `pid=${armed.pid}`);
+      expect(existsSync(armed.messagesDir), `${label} (positive control): the message directory exists before the delete`, armed.messagesDir);
+    }
+
+    /** Everything armed on the session is gone after it was deleted. */
+    async function expectCleanedUp(sessionId: string, armed: ArmedResources, label: string): Promise<void> {
+      // Timer row deletion and process signalling are asynchronous to the tool result.
+      await waitFor(
+        async () => (await timerRowCount(sessionId)) === 0 && !isPidAlive(armed.pid),
+        5_000,
+        `${label}: the timer row and the sleep process to go away`,
+      );
+      const listed = await listedTimerCount(sessionId);
+      expect(listed === 0, `${label}: list_timers has no timer for the deleted session`, `count=${listed}`);
+      const rows = await timerRowCount(sessionId);
+      expect(rows === 0, `${label}: no timer row is left in the database`, `count=${rows}`);
+      // There is no list tool for wakeups: a delete that SUCCEEDS proves the wakeup was still there.
+      const probe = await callMcpTool(baseUrl, mcpSessionId, 'delete_conditional_wakeup', { wakeupId: armed.wakeupId });
+      expect(probe.isError, `${label}: the conditional wakeup is gone`, JSON.stringify(probe.data));
+      expect(!isPidAlive(armed.pid), `${label}: the run_process sleep is dead`, `pid=${armed.pid}`);
+      expect(!existsSync(armed.messagesDir), `${label}: the message directory is gone`, armed.messagesDir);
     }
 
     // C's agent-worker PTY starts a real login shell and only TYPES the
@@ -855,6 +988,7 @@ async function main(): Promise<void> {
     // worktree directory are both gone, without ever resuming C.
     // ===================================================================
     console.log('\n==> SCENARIO 7: remove_worktree on a paused session (force:true) removes both the worktree and the row');
+    const armedC = await armResources(sessionC.id, agentWorkerC.id, 'SCENARIO 7');
     const pauseAgainRes = await callMcpTool(baseUrl, mcpSessionId, 'pause_session', {
       sessionId: sessionC.id,
       fromSessionId: sessionP.id,
@@ -866,6 +1000,8 @@ async function main(): Promise<void> {
       'SCENARIO 7 (positive control): C is paused before remove_worktree is called',
       JSON.stringify(rowBeforeRemove),
     );
+
+    await expectArmed(sessionC.id, armedC, 'SCENARIO 7');
 
     const removeRes = await callMcpTool(baseUrl, mcpSessionId, 'remove_worktree', {
       sessionId: sessionC.id,
@@ -880,6 +1016,7 @@ async function main(): Promise<void> {
 
     const statusAfterRemove = await callMcpTool(baseUrl, mcpSessionId, 'get_session_status', { sessionId: sessionC.id });
     expect(statusAfterRemove.isError, 'SCENARIO 7: get_session_status on C afterward answers not found (isError)', JSON.stringify(statusAfterRemove.data));
+    await expectCleanedUp(sessionC.id, armedC, 'SCENARIO 7');
 
     // ===================================================================
     // SCENARIO 8: close_session reaches a paused session (Issue #2316): U
@@ -887,6 +1024,9 @@ async function main(): Promise<void> {
     // gone, but the worktree directory is left untouched.
     // ===================================================================
     console.log('\n==> SCENARIO 8: close_session on a paused session deletes the row and keeps the worktree directory');
+    const agentWorkerU = sessionU.workers.find((w) => w.type === 'agent');
+    if (!agentWorkerU) bail('session U has no agent worker');
+    const armedU = await armResources(sessionU.id, agentWorkerU.id, 'SCENARIO 8');
     const restPauseRes = await fetch(`${baseUrl}/api/sessions/${sessionU.id}/pause`, { method: 'POST' });
     expect(restPauseRes.ok, 'SCENARIO 8 (setup): REST POST /api/sessions/:id/pause on U succeeds', `status=${restPauseRes.status}`);
     const rowBeforeClose = readSessionRow(sessionU.id);
@@ -896,6 +1036,8 @@ async function main(): Promise<void> {
       JSON.stringify(rowBeforeClose),
     );
 
+    await expectArmed(sessionU.id, armedU, 'SCENARIO 8');
+
     const closeRes = await callMcpTool(baseUrl, mcpSessionId, 'close_session', { sessionId: sessionU.id });
     expect(!closeRes.isError, 'SCENARIO 8: close_session on paused U succeeds', JSON.stringify(closeRes.data));
     const closeData = closeRes.data as { deleted?: boolean };
@@ -903,10 +1045,18 @@ async function main(): Promise<void> {
 
     expect(!(await sessionRowExists(sessionU.id)), 'SCENARIO 8: U\'s sessions row is gone', `sessionId=${sessionU.id}`);
     expect(existsSync(worktreeUDir), 'SCENARIO 8: U\'s worktree directory still exists on disk', worktreeUDir);
+    await expectCleanedUp(sessionU.id, armedU, 'SCENARIO 8');
   } finally {
     if (proc) {
       proc.kill();
       await proc.exited;
+    }
+    for (const pid of armedPids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone, which is the expected outcome.
+      }
     }
     if (scenario5DigestFailed) {
       console.log(`\n==> KEEPING scratch root for inspection (SCENARIO 5 digest failure): ${scratchRoot}`);

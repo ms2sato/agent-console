@@ -6,6 +6,7 @@ import {
   ConflictError,
   InternalError,
   SessionDeletingError,
+  SessionLifecycleBusyError,
   SessionPausingError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
@@ -164,6 +165,20 @@ describe('Error Classes', () => {
     it('uses a different code from SessionAlreadySharedError so a client can tell them apart', () => {
       expect(new SessionConversionConflictError('s-1').code).not.toBe(
         new SessionAlreadySharedError('s-1').code,
+      );
+    });
+  });
+
+  describe('SessionLifecycleBusyError', () => {
+    it('is a 409 with its own code and tells the caller to retry', () => {
+      const error = new SessionLifecycleBusyError('s-1');
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('session_lifecycle_busy');
+      expect(error.name).toBe('SessionLifecycleBusyError');
+      expect(error.message).toBe(
+        'Session s-1 is being resumed or converted; retry the deletion once that finishes',
       );
     });
   });

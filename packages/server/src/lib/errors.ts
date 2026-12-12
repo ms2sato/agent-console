@@ -137,3 +137,19 @@ export class SessionDeletingError extends ApiError {
     this.name = 'SessionDeletingError';
   }
 }
+
+/**
+ * 409 Conflict - A deletion was requested while a resume or an ownership
+ * conversion holds the session's lifecycle lock. Nothing was deleted; the
+ * caller retries once that operation finishes.
+ */
+export class SessionLifecycleBusyError extends ApiError {
+  constructor(sessionId: string) {
+    super(
+      `Session ${sessionId} is being resumed or converted; retry the deletion once that finishes`,
+      409,
+      'session_lifecycle_busy',
+    );
+    this.name = 'SessionLifecycleBusyError';
+  }
+}

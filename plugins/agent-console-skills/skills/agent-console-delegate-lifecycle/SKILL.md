@@ -24,7 +24,3 @@ When you have work for a paused delegate, call `send_session_message` first, the
 ## 5. Seeing paused delegates in your list
 
 Rebuild your list with `list_sessions { includePaused: true }` rather than relying on a summary of the conversation so far or your own memory of who is still running. This also shows a delegate a human paused from the UI.
-
-## 6. Current limit: removing a paused delegate
-
-As of this writing, `remove_worktree` and `close_session` do not reach a paused session -- resume it first, then remove it. (Delete this section once AgentConsole's own tools reach a paused session directly; do not leave it as a stale note.)
