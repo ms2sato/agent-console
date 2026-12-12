@@ -35,7 +35,7 @@ describe('queueConversionMessage', () => {
   it('writes the message file and stores a deferred internal message pointing at it', async () => {
     const { deps, sent, notified } = makeDeps();
 
-    await queueConversionMessage(deps, 'session-1', 'w-1', 'the content');
+    await queueConversionMessage(deps, 'session-1', 'w-1', 'the content').stored;
 
     expect(sent).toMatchObject([
       { toSessionId: 'session-1', toWorkerId: 'w-1', fromSessionId: 'session-conversion', content: 'the content' },
@@ -63,7 +63,8 @@ describe('queueConversionMessage', () => {
   it('discard removes the stored entry, identified by its file', async () => {
     const { deps, discarded } = makeDeps();
 
-    const queued = await queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    await queued.stored;
     expect(discarded).toEqual([]);
     await queued.discard();
 
@@ -73,7 +74,7 @@ describe('queueConversionMessage', () => {
   it('refuses a session that is not paused: a live worker would take the message ahead of the resume', async () => {
     const { deps, sent, notified } = makeDeps({ resolvePausedMessageTarget: async () => null });
 
-    await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c')).rejects.toThrow('not paused');
+    await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c').stored).rejects.toThrow('not paused');
 
     expect(sent).toEqual([]);
     expect(notified).toEqual([]);
@@ -84,6 +85,39 @@ describe('queueConversionMessage', () => {
       deliverWorkerNotification: async () => ({ ok: false, error: 'disk full', reason: 'deferral-failed' }),
     });
 
-    await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c')).rejects.toThrow('disk full');
+    await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c').stored).rejects.toThrow('disk full');
+  });
+
+  it('publishes nothing when it is discarded while the message file is being written', async () => {
+    const written = Promise.withResolvers<{ messageId: string; path: string }>();
+    const { deps, notified, discarded } = makeDeps({ sendMessage: () => written.promise });
+    const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+
+    await queued.discard();
+    written.resolve({ messageId: 'm-1', path: PATH });
+
+    await expect(queued.stored).rejects.toThrow('discarded');
+    expect(notified).toEqual([]);
+    expect(discarded).toEqual([]);
+  });
+
+  it('removes an entry that is stored after it was discarded', async () => {
+    const delivering = Promise.withResolvers<void>();
+    const delivered = Promise.withResolvers<{ ok: true }>();
+    const { deps, discarded } = makeDeps({
+      deliverWorkerNotification: () => {
+        delivering.resolve();
+        return delivered.promise;
+      },
+    });
+    const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    await delivering.promise;
+
+    await queued.discard();
+    expect(discarded).toEqual([['session-1', PATH]]);
+    delivered.resolve({ ok: true });
+    await queued.stored;
+
+    expect(discarded).toEqual([['session-1', PATH], ['session-1', PATH]]);
   });
 });

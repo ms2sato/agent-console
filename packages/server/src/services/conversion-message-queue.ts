@@ -4,6 +4,9 @@
  * deferred notification, which the resume delivers in its digest once the
  * worker is ready (an embedded worker is started by that delivery). It survives
  * a server restart. A delivery that fails is not retried.
+ *
+ * The caller may give up on the write before it finishes: after `discard`,
+ * no later step publishes anything, and what was already stored is removed.
  */
 
 import type { SessionManager } from './session-manager.js';
@@ -19,41 +22,70 @@ export interface ConversionMessageQueueDeps {
 /** The sender named on the message; not a session, so there is nothing to reply to. */
 const SENDER = 'session-conversion';
 
-export async function queueConversionMessage(
+export interface QueuedConversionMessage {
+  /** Settles when the message is stored; rejects when it could not be, or was discarded first. */
+  stored: Promise<void>;
+  /** Withdraw the message, whether or not it has been stored yet. */
+  discard: () => Promise<void>;
+}
+
+export function queueConversionMessage(
   deps: ConversionMessageQueueDeps,
   sessionId: string,
   workerId: string,
   content: string,
-): Promise<{ discard: () => Promise<void> }> {
-  const target = await deps.resolvePausedMessageTarget(sessionId);
-  // A live session would take the message now, ahead of the resume it belongs to.
-  if (!target) throw new Error('the session is not paused');
+): QueuedConversionMessage {
+  let discarded = false;
+  let messagePath: string | null = null;
+  const remove = async (): Promise<void> => {
+    if (messagePath !== null) await deps.discardDeferredNotifications(sessionId, messagePath);
+  };
+  const assertWanted = () => {
+    if (discarded) throw new Error('the message was discarded before it was stored');
+  };
 
-  const { path } = await deps.sendMessage({
-    toSessionId: sessionId,
-    toWorkerId: workerId,
-    fromSessionId: SENDER,
-    content,
-    resolver: target.resolver,
-  });
-  const result = await deps.deliverWorkerNotification(
-    sessionId,
-    workerId,
-    {
-      kind: 'internal-message',
-      tag: 'internal:message',
-      fields: {
-        source: 'system',
-        from: SENDER,
-        summary: 'About the conversion of this session to a shared session. Read the file at path.',
-        path,
+  const store = async (): Promise<void> => {
+    const target = await deps.resolvePausedMessageTarget(sessionId);
+    // A live session would take the message now, ahead of the resume it belongs to.
+    if (!target) throw new Error('the session is not paused');
+    assertWanted();
+
+    const { path } = await deps.sendMessage({
+      toSessionId: sessionId,
+      toWorkerId: workerId,
+      fromSessionId: SENDER,
+      content,
+      resolver: target.resolver,
+    });
+    assertWanted();
+    messagePath = path;
+    const result = await deps.deliverWorkerNotification(
+      sessionId,
+      workerId,
+      {
+        kind: 'internal-message',
+        tag: 'internal:message',
+        fields: {
+          source: 'system',
+          from: SENDER,
+          summary: 'About the conversion of this session to a shared session. Read the file at path.',
+          path,
+        },
+        intent: 'triage',
       },
-      intent: 'triage',
-    },
-    // The file identifies this entry, so that it can be removed again.
-    { sourceId: path },
-  );
-  if (!result.ok) throw new Error(result.error);
+      // The file identifies this entry, so that it can be removed again.
+      { sourceId: path },
+    );
+    if (!result.ok) throw new Error(result.error);
+    // Discarded while this was being stored: what `discard` removed may not have been there yet.
+    if (discarded) await remove();
+  };
 
-  return { discard: () => deps.discardDeferredNotifications(sessionId, path) };
+  return {
+    stored: store(),
+    discard: () => {
+      discarded = true;
+      return remove();
+    },
+  };
 }

@@ -352,6 +352,7 @@ function buildSessionOwnershipConversionService(deps: {
       return worker?.type === 'agent' ? (worker.pty?.pid ?? null) : null;
     },
     readLiveConversations: (input) => carryOver.readLiveConversations(input),
+    refuseUnresolvableConversations: (input) => carryOver.refuseUnresolvable(input),
     carryOverConversations: (input) => carryOver.carry(input),
     countLiveProcesses: (sessionId) =>
       interactiveProcessManager.listProcesses(sessionId).filter((process) => process.status === 'running').length +

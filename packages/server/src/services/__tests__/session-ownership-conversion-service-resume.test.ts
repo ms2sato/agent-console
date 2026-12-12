@@ -253,14 +253,16 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
           ['w-agent-2', FRESH_START_SDK_SESSION_ID],
         ]),
         remove: async () => {},
+        keep: async () => {},
       }),
+      refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
       readLiveConversations: async () => new Map(),
       countLiveProcesses: () => 0,
-      queueAgentMessage: async (_sessionId, workerId, content) => {
+      queueAgentMessage: (_sessionId, workerId, content) => {
         messages.push({ workerId, content });
-        return { discard: async () => {} };
+        return { stored: Promise.resolve(), discard: async () => {} };
       },
       wasPreparePromptSent: () => false,
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },

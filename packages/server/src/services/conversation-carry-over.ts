@@ -31,7 +31,9 @@ import {
   SCRIPT_END_MARKER,
   resolveConversationTip,
   runMarkedScript,
+  type ConversationTip,
 } from './claude-conversation-tip.js';
+import { ConversionManifestStore } from './conversion-manifest.js';
 import { readLiveConversation } from './claude-live-session.js';
 import {
   SDK_SESSION_PROBE_ARG,
@@ -39,7 +41,7 @@ import {
   type SdkSessionProbe,
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
-import { ValidationError } from '../lib/errors.js';
+import { InternalError, ValidationError } from '../lib/errors.js';
 
 const logger = createLogger('conversation-carry-over');
 
@@ -54,9 +56,20 @@ const KILL_POLL_MS = 100;
 const CONVERSATION_ID_PLACEHOLDER = /\{\{conversationId(:\+[^}]*)?\}\}/;
 
 /** A 4xx, so that the client reads it as a refusal and shows the reason. */
-export class ConversationCarryOverError extends ValidationError {
+const notCarried = (reason: string) => `The conversation could not be carried over (${reason}). Nothing was converted.`;
+
+/** Decided before the session is paused: the session as it is cannot be converted. */
+export class ConversationRefusedError extends ValidationError {
   constructor(reason: string) {
-    super(`The conversation could not be carried over (${reason}). Nothing was converted.`);
+    super(notCarried(reason));
+    this.name = 'ConversationRefusedError';
+  }
+}
+
+/** Carrying over failed: the request was fine and the server could not do it. */
+export class ConversationCarryOverError extends InternalError {
+  constructor(reason: string) {
+    super(notCarried(reason));
     this.name = 'ConversationCarryOverError';
   }
 }
@@ -74,6 +87,7 @@ export interface CarryOverWorker {
 }
 
 export interface CarryOverInput {
+  sessionId: string;
   workers: CarryOverWorker[];
   fromUsername: string;
   toUsername: string;
@@ -84,8 +98,14 @@ export interface CarryOverInput {
 export interface CarriedConversations {
   /** The `sdk_session_id` each worker must hold under the receiving account. */
   sdkSessionIds: Map<string, string | null>;
-  /** Remove what this run copied from the receiving account. Never throws. */
+  /** Remove what this run installed in the receiving account. Never throws. */
   remove: () => Promise<void>;
+  /**
+   * The conversion stands: drop the staging directories, which are the proof of
+   * what this run installed, and the record of it. `remove` can do nothing
+   * afterwards. Never throws.
+   */
+  keep: () => Promise<void>;
 }
 
 export interface ConversationCarryOverDeps {
@@ -96,6 +116,7 @@ export interface ConversationCarryOverDeps {
   getEmbeddedProbeCommand: () => { bunPath: string; entryPath: string };
   runAsUserImpl?: typeof runAsUser;
   spawnAsUserImpl?: typeof spawnAsUser;
+  manifest?: ConversionManifestStore;
   timeouts?: {
     /** Each locate, scan, listing, verification and cleanup script. */
     scriptMs?: number;
@@ -113,13 +134,33 @@ interface Conversation {
   sessionId: string;
 }
 
+/** One archive unpacked into one staging directory. */
+interface Copy {
+  staging: string;
+  items: string[];
+  /** False once a process of the copy could not be confirmed to have ended. */
+  ended: boolean;
+}
+
+/** What one `carry` has put into the receiving account. */
+interface Run {
+  sessionId: string;
+  attemptId: string;
+  account: string;
+  copies: Copy[];
+}
+
 /** The transcript's path relative to a Claude home. */
 function transcriptPath(conversation: Conversation): string {
   return `projects/${conversation.projectDirName}/${conversation.sessionId}.jsonl`;
 }
 
 export class ConversationCarryOver {
-  constructor(private readonly deps: ConversationCarryOverDeps) {}
+  private readonly manifest: ConversionManifestStore;
+
+  constructor(private readonly deps: ConversationCarryOverDeps) {
+    this.manifest = deps.manifest ?? new ConversionManifestStore();
+  }
 
   private get scriptTimeoutMs(): number {
     return this.deps.timeouts?.scriptMs ?? SCRIPT_TIMEOUT_MS;
@@ -162,31 +203,78 @@ export class ConversationCarryOver {
         timeoutMs: this.scriptTimeoutMs,
         runAsUserImpl: this.deps.runAsUserImpl,
       });
-      if (record.kind === 'refused') throw new ConversationCarryOverError(`worker ${worker.id}: ${record.reason}`);
+      if (record.kind === 'refused') throw new ConversationRefusedError(`worker ${worker.id}: ${record.reason}`);
       if (record.kind === 'live') live.set(worker.id, record.sessionId);
     }
     return live;
   }
 
+  /**
+   * Throws `ConversationRefusedError` when a terminal worker's conversation
+   * cannot be told. Run before the pause; `carry` resolves again afterwards,
+   * when the transcripts no longer change.
+   */
+  async refuseUnresolvable(input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>): Promise<void> {
+    for (const worker of input.workers) {
+      if (worker.type !== 'agent' || isFreshStartSdkSessionId(worker.sdkSessionId)) continue;
+      const tip = await this.resolveWorker(worker, input);
+      if (tip.kind !== 'failed') continue;
+      const reason = `worker ${worker.id}: ${tip.reason}`;
+      throw tip.unreadable ? new ConversationCarryOverError(reason) : new ConversationRefusedError(reason);
+    }
+  }
+
+  private async resolveWorker(
+    worker: CarryOverWorker,
+    input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>,
+  ): Promise<ConversationTip> {
+    if (worker.sdkSessionId === null) return { kind: 'failed', reason: 'it has no recorded conversation id' };
+    return resolveConversationTip({
+      storedSessionId: worker.sdkSessionId,
+      username: input.fromUsername,
+      ...(worker.type === 'agent'
+        ? {
+            liveSessionId: worker.liveSessionId,
+            unexplainedCheck: {
+              // What the other workers are accounted for: their stored ids and what their CLIs record.
+              otherStoredIds: input.workers
+                .filter((other) => other.id !== worker.id)
+                .flatMap((other) => [other.sdkSessionId, other.liveSessionId])
+                .filter((id): id is string => typeof id === 'string'),
+              workerSpawnedAt: worker.createdAt,
+              cwd: input.cwd,
+            },
+          }
+        : {}),
+      timeoutMs: this.scriptTimeoutMs,
+      runAsUserImpl: this.deps.runAsUserImpl,
+    });
+  }
+
   async carry(input: CarryOverInput): Promise<CarriedConversations> {
-    const copied: string[] = [];
-    const remove = () => this.removeCopied(input.toUsername, copied);
+    const run: Run = { sessionId: input.sessionId, attemptId: crypto.randomUUID(), account: input.toUsername, copies: [] };
     const sdkSessionIds = new Map<string, string | null>();
+    // Outside the `try`: its cleanup forgets the record, which must survive a failure to clear it.
+    await this.clearLeftovers(input.sessionId);
     try {
       for (const worker of input.workers) {
-        sdkSessionIds.set(worker.id, await this.carryWorker(worker, input, copied));
+        sdkSessionIds.set(worker.id, await this.carryWorker(worker, input, run));
       }
     } catch (err) {
-      await remove();
+      await this.removeRun(run);
       if (err instanceof ConversationCarryOverError) throw err;
       logger.error({ err }, 'Carrying a conversation over failed unexpectedly');
       throw new ConversationCarryOverError(err instanceof Error ? err.message : 'unknown error');
     }
-    return { sdkSessionIds, remove };
+    return {
+      sdkSessionIds,
+      remove: () => this.removeRun(run),
+      keep: () => this.keepRun(run),
+    };
   }
 
-  /** Returns the id the worker must hold; appends what it copied to `copied`. */
-  private async carryWorker(worker: CarryOverWorker, input: CarryOverInput, copied: string[]): Promise<string | null> {
+  /** Returns the id the worker must hold; records what it copied in `run`. */
+  private async carryWorker(worker: CarryOverWorker, input: CarryOverInput, run: Run): Promise<string | null> {
     const storedId = worker.sdkSessionId;
     const fail = (reason: string) => new ConversationCarryOverError(`worker ${worker.id}: ${reason}`);
     // Already marked to start a new conversation: there is nothing to copy.
@@ -205,27 +293,8 @@ export class ConversationCarryOver {
       const reason = this.findUncarriableReason([worker]);
       if (reason !== null) throw new ConversationCarryOverError(reason);
     }
-    // Ruled out above for both kinds of worker.
-    if (storedId === null) throw fail('it has no recorded conversation id');
 
-    const tip = await resolveConversationTip({
-      storedSessionId: storedId,
-      username: input.fromUsername,
-      liveSessionId: worker.liveSessionId,
-      // An embedded worker's id is reported to the server by the running session itself.
-      unexplainedCheck:
-        engine === 'terminal'
-          ? {
-              otherStoredIds: input.workers
-                .filter((other) => other.id !== worker.id)
-                .flatMap((other) => (other.sdkSessionId === null ? [] : [other.sdkSessionId])),
-              workerSpawnedAt: worker.createdAt,
-              cwd: input.cwd,
-            }
-          : undefined,
-      timeoutMs: this.scriptTimeoutMs,
-      runAsUserImpl: this.deps.runAsUserImpl,
-    });
+    const tip = await this.resolveWorker(worker, input);
     if (tip.kind === 'failed') throw fail(tip.reason);
     if (tip.kind === 'no-conversation') {
       // A missing transcript of an embedded worker's reported id is a loss.
@@ -233,7 +302,7 @@ export class ConversationCarryOver {
       return FRESH_START_SDK_SESSION_ID;
     }
 
-    await this.copyConversation(input, tip, copied, fail);
+    await this.copyConversation(input, tip, run, fail);
 
     if (engine === 'terminal') {
       const verdict = await this.probeTerminalSession(input.toUsername, tip);
@@ -281,7 +350,10 @@ export class ConversationCarryOver {
     return listed.lines.filter((line) => line.startsWith('AC_ITEM:')).map((line) => line.slice('AC_ITEM:'.length));
   }
 
-  /** The members of `items` the receiving account already has; cleanup must leave those alone. */
+  /**
+   * The members of `items` the receiving account already has: anything but an
+   * empty directory tree, which can be filled without replacing anything.
+   */
   private async findExisting(
     username: string,
     items: string[],
@@ -290,7 +362,13 @@ export class ConversationCarryOver {
     const script = [
       CLAUDE_HOME_ASSIGNMENT,
       `for p in ${items.map(shellEscape).join(' ')}; do`,
-      `  if [ -e "$H/$p" ]; then printf 'AC_EXISTS:%s\\n' "$p"; fi`,
+      '  t="$H/$p"',
+      '  [ -e "$t" ] || [ -L "$t" ] || continue',
+      '  if [ -d "$t" ] && [ ! -L "$t" ]; then',
+      '    found=$(find "$t" ! -type d -print) || exit 3',
+      '    [ -n "$found" ] || continue',
+      '  fi',
+      `  printf 'AC_EXISTS:%s\\n' "$p"`,
       'done',
       `echo ${SCRIPT_END_MARKER}`,
     ].join('\n');
@@ -304,40 +382,105 @@ export class ConversationCarryOver {
   private async copyConversation(
     input: CarryOverInput,
     conversation: Conversation,
-    copied: string[],
+    run: Run,
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<void> {
     const listed = await this.listConversationItems(input.fromUsername, conversation, fail);
     // Two workers can refer to the same shell snapshot.
-    const items = listed.filter((item) => !copied.includes(item));
+    const items = listed.filter((item) => !run.copies.some((copy) => copy.items.includes(item)));
     if (items.length === 0) return;
     const existing = await this.findExisting(input.toUsername, items, fail);
     if (existing.size > 0) {
       throw fail(`the shared account already has ${[...existing][0]}, which is not overwritten`);
     }
-    const staging = `.ac-carry-${crypto.randomUUID()}`;
-    // Recorded before the copy, so that a copy cut short is still removed.
-    const recorded = [staging, ...items];
-    copied.push(...recorded);
-    const forget = (entries: string[]) => {
-      for (const entry of entries) copied.splice(copied.indexOf(entry), 1);
-    };
+    const copy: Copy = { staging: `.ac-carry-${run.attemptId}-${run.copies.length}`, items, ended: true };
+    // Before anything is created, for a server that stops during or after the copy.
+    await this.manifest.append(
+      items.map((item) => ({
+        sessionId: run.sessionId,
+        attemptId: run.attemptId,
+        account: run.account,
+        staging: copy.staging,
+        path: item,
+      })),
+    );
+    run.copies.push(copy);
 
     const archive = [CLAUDE_HOME_ASSIGNMENT, 'cd "$H" || exit 3', `tar -cf - -- ${items.map(shellEscape).join(' ')}`];
     const result = await this.pipeBetweenAccounts(
       { username: input.fromUsername, command: archive.join('\n') },
-      { username: input.toUsername, command: extractScript(staging, items) },
+      { username: input.toUsername, command: extractScript(copy.staging, items) },
     );
     if (result === null) return;
     // Removing under a process that may still be writing would leave files behind unnoticed.
-    if (!result.stopped) {
-      forget(recorded);
-    } else {
-      // What was already there is not ours to remove.
-      forget(result.output.split('\n').flatMap((line) => (line.startsWith('AC_EXISTS:') ? [line.slice('AC_EXISTS:'.length)] : [])));
-    }
+    copy.ended = result.stopped;
     const leftover = result.stopped ? '' : '; a copy process could not be confirmed to have ended, so its files were left in place';
     throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
+  }
+
+  /** What an attempt that never finished left, as far as its record and staging directories tell. */
+  private async clearLeftovers(sessionId: string): Promise<void> {
+    const entries = await this.manifest.read(sessionId);
+    if (entries.length === 0) return;
+    const copies = new Map<string, { account: string; copy: Copy }>();
+    for (const entry of entries) {
+      const key = `${entry.account}\n${entry.staging}`;
+      const known = copies.get(key) ?? { account: entry.account, copy: { staging: entry.staging, items: [], ended: true } };
+      known.copy.items.push(entry.path);
+      copies.set(key, known);
+    }
+    let cleared = true;
+    for (const { account, copy } of copies.values()) {
+      cleared = (await this.runAsReceiver(account, uninstallScript(copy.staging, copy.items))) && cleared;
+    }
+    if (!cleared) throw new ConversationCarryOverError('what an earlier attempt left in the shared account could not be removed');
+    await this.forgetManifest(sessionId);
+  }
+
+  private async removeRun(run: Run): Promise<void> {
+    let cleared = true;
+    for (const copy of run.copies) {
+      // Its record stays, so that the next attempt clears it.
+      if (!copy.ended) cleared = false;
+      else cleared = (await this.runAsReceiver(run.account, uninstallScript(copy.staging, copy.items))) && cleared;
+    }
+    if (cleared) await this.forgetManifest(run.sessionId);
+  }
+
+  private async keepRun(run: Run): Promise<void> {
+    await this.dropStaging(run);
+    await this.forgetManifest(run.sessionId);
+  }
+
+  private async dropStaging(run: Run): Promise<void> {
+    const staging = run.copies.filter((copy) => copy.ended).map((copy) => copy.staging);
+    if (staging.length === 0) return;
+    const script = [
+      CLAUDE_HOME_ASSIGNMENT,
+      `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s"; done`,
+      `echo ${SCRIPT_END_MARKER}`,
+    ].join('\n');
+    await this.runAsReceiver(run.account, script);
+  }
+
+  /** True when the script completed. Never throws. */
+  private async runAsReceiver(username: string, script: string): Promise<boolean> {
+    try {
+      const result = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
+      if (!result.ok) logger.warn({ username, reason: result.reason }, 'Could not clean up copied conversation files');
+      return result.ok;
+    } catch (err) {
+      logger.warn({ username, err }, 'Could not clean up copied conversation files');
+      return false;
+    }
+  }
+
+  private async forgetManifest(sessionId: string): Promise<void> {
+    try {
+      await this.manifest.delete(sessionId);
+    } catch (err) {
+      logger.warn({ sessionId, err }, 'Could not remove the conversion manifest');
+    }
   }
 
   /**
@@ -348,7 +491,7 @@ export class ConversationCarryOver {
   private async pipeBetweenAccounts(
     from: { username: string; command: string },
     to: { username: string; command: string },
-  ): Promise<{ error: string; stopped: boolean; output: string } | null> {
+  ): Promise<{ error: string; stopped: boolean } | null> {
     const spawn = this.deps.spawnAsUserImpl ?? spawnAsUser;
     const spawned: Array<{ child: SpawnAsUserResult; username: string }> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -398,17 +541,17 @@ export class ConversationCarryOver {
       const outcome = await Promise.race([finished, deadline]);
       if (outcome === 'timeout') {
         finished.catch(() => {});
-        return { error: 'timed out', stopped: await killAll(), output: '' };
+        return { error: 'timed out', stopped: await killAll() };
       }
-      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr, output] = outcome;
+      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = outcome;
       // Both processes have exited by here.
-      const failure = (error: string) => ({ error, stopped: true, output });
+      const failure = (error: string) => ({ error, stopped: true });
       if (sinkExit !== 0) return failure(`extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`);
       if (sourceExit !== 0) return failure(`archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`);
       return pumpError === null ? null : failure(pumpError);
     } catch (err) {
       const stopped = await killAll();
-      return { error: err instanceof Error ? err.message : String(err), stopped, output: '' };
+      return { error: err instanceof Error ? err.message : String(err), stopped };
     } finally {
       clearTimeout(timer);
     }
@@ -527,30 +670,17 @@ export class ConversationCarryOver {
     }
     return parseSdkSessionProbeOutput(result.stderr);
   }
-
-  private async removeCopied(username: string, items: string[]): Promise<void> {
-    if (items.length === 0) return;
-    const script = [
-      CLAUDE_HOME_ASSIGNMENT,
-      `for p in ${items.map(shellEscape).join(' ')}; do`,
-      '  rm -rf -- "$H/$p"',
-      'done',
-      `echo ${SCRIPT_END_MARKER}`,
-    ].join('\n');
-    try {
-      const result = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
-      if (!result.ok) logger.warn({ username, items, reason: result.reason }, 'Could not remove the copied conversation files');
-    } catch (err) {
-      logger.warn({ username, items, err }, 'Could not remove the copied conversation files');
-    }
-  }
 }
 
 /**
  * Unpack the archive on stdin into a fresh staging directory, refuse everything
  * but singly-linked regular files and directories inside `items`, then put each
- * item in place without ever replacing anything. `-p` keeps the archived modes;
- * the umask covers the directories created on the way.
+ * item in place without ever replacing anything: directories are created, and
+ * every file is linked from the staging directory with `link`, which fails when
+ * the name is taken (also by a directory, where `ln` would link inside it). The
+ * staging directory is left: a destination that is the same file as its staging
+ * counterpart is what this copy installed (`uninstallScript`). `-p` keeps the
+ * archived modes; the umask covers the directories created on the way.
  */
 function extractScript(staging: string, items: string[]): string {
   const patterns = items.flatMap((item) => [shellEscape(item), `${shellEscape(item)}/*`]).join('|');
@@ -560,7 +690,6 @@ function extractScript(staging: string, items: string[]): string {
     'mkdir -p -- "$H" || exit 3',
     `S="$H/"${shellEscape(staging)}`,
     'mkdir -- "$S" || exit 3',
-    `trap 'rm -rf -- "$S"' EXIT`,
     // tar strips a leading "/" and carries on, so its messages are read too.
     'messages=$(LC_ALL=C tar -C "$S" -xpf - 2>&1) || { printf \'%s\\n\' "$messages" >&2; exit 4; }',
     'case "$messages" in *"Removing leading"*) printf \'refused entry: %s\\n\' "$messages" >&2; exit 5 ;; esac',
@@ -570,12 +699,52 @@ function extractScript(staging: string, items: string[]): string {
     `  case "\${f#"$S"/}" in ${patterns}) ;; *) printf 'refused entry outside the conversation: %s\\n' "$f" >&2; exit 5 ;; esac`,
     'done || exit 5',
     `for p in ${items.map(shellEscape).join(' ')}; do`,
-    '  if [ -e "$H/$p" ] || [ -L "$H/$p" ]; then printf \'AC_EXISTS:%s\\n\' "$p"; echo "destination exists: $p" >&2; exit 6; fi',
     '  mkdir -p -- "$(dirname -- "$H/$p")" || exit 3',
-    // `mkdir` and `ln` both fail when the name is taken.
-    '  if [ -d "$S/$p" ]; then mkdir -- "$H/$p" && cp -Rp -- "$S/$p/." "$H/$p/" || exit 3',
-    '  else ln -- "$S/$p" "$H/$p" || exit 3; fi',
+    '  if [ -d "$S/$p" ]; then',
+    '    ( cd "$S/$p" && find . -type d ) | while IFS= read -r d; do',
+    '      t="$H/$p${d#.}"',
+    '      [ ! -L "$t" ] || { echo "destination exists: $p" >&2; exit 6; }',
+    '      [ -d "$t" ] || mkdir -- "$t" || { echo "destination exists: $p" >&2; exit 6; }',
+    '    done || exit 6',
+    '    ( cd "$S/$p" && find . -type f ) | while IFS= read -r f; do',
+    '      link "$S/$p/$f" "$H/$p${f#.}" || { echo "destination exists: $p${f#.}" >&2; exit 6; }',
+    '    done || exit 6',
+    '  else',
+    '    link "$S/$p" "$H/$p" || { echo "destination exists: $p" >&2; exit 6; }',
+    '  fi',
     'done',
+  ].join('\n');
+}
+
+/**
+ * Remove what the copy with this staging directory installed, and the staging
+ * directory. A destination is removed only when it is the same file as its
+ * staging counterpart, so anything else at a listed path stays; a directory is
+ * pruned only when a file of this copy was removed from it.
+ */
+function uninstallScript(staging: string, items: string[]): string {
+  return [
+    CLAUDE_HOME_ASSIGNMENT,
+    `S="$H/"${shellEscape(staging)}`,
+    'if [ -d "$S" ]; then',
+    `  for p in ${items.map(shellEscape).join(' ')}; do`,
+    '    if [ -d "$S/$p" ]; then',
+    '      ( cd "$S/$p" && find . -type f ) | {',
+    '        removed=0',
+    '        while IFS= read -r f; do',
+    '          if [ "$S/$p/$f" -ef "$H/$p/$f" ]; then rm -f -- "$H/$p/$f" || exit 3; removed=1; fi',
+    '        done',
+    // `rmdir` refuses a directory that still holds something.
+    '        if [ "$removed" -eq 1 ]; then find "$H/$p" -depth -type d -exec rmdir -- {} \\; 2>/dev/null; fi',
+    '        :',
+    '      } || exit 3',
+    '    elif [ "$S/$p" -ef "$H/$p" ]; then',
+    '      rm -f -- "$H/$p" || exit 3',
+    '    fi',
+    '  done',
+    '  rm -rf -- "$S" || exit 3',
+    'fi',
+    `echo ${SCRIPT_END_MARKER}`,
   ].join('\n');
 }
 

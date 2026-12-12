@@ -43,17 +43,48 @@ describe('readLiveConversation', () => {
     await homes.cleanup();
   });
 
-  /** A shell running `body`, which must print one line of pids. */
-  async function tree(body = 'sleep 30 & echo $!; wait'): Promise<Tree> {
+  /**
+   * A shell running `body`, which must print one line of `count` pids. Nothing
+   * is kept, so nothing is ever signalled, unless the whole line arrived.
+   */
+  async function tree(body = 'sleep 30 & echo $!; wait', count = 1): Promise<Tree> {
     const shell = Bun.spawn(['sh', '-c', body], { stdout: 'pipe' });
     const reader = shell.stdout.getReader();
-    const { value } = await reader.read();
+    const decoder = new TextDecoder();
+    let text = '';
+    while (!text.includes('\n')) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error(`the shell ended before printing its pids: ${JSON.stringify(text)}`);
+      text += decoder.decode(value, { stream: true });
+    }
     reader.releaseLock();
-    const children = new TextDecoder().decode(value).trim().split(/\s+/).map(Number);
+    const children = text.slice(0, text.indexOf('\n')).trim().split(/\s+/).map(Number);
+    if (children.length !== count || !children.every((pid) => Number.isInteger(pid) && pid > 1)) {
+      throw new Error(`expected ${count} pid(s), got ${JSON.stringify(text)}`);
+    }
     const started = { root: shell.pid, children };
     trees.push(started);
     return started;
   }
+
+  describe('the process-tree fixture', () => {
+    it('waits for the whole line', async () => {
+      const { children } = await tree(`sleep 30 & a=$!; printf '%s' "$a"; sleep 0.2; echo " $a"; wait`, 2);
+      expect(children[1]).toBe(children[0]!);
+    });
+
+    for (const [what, body] of [
+      ['the shell ends without a line', 'printf 12'],
+      ['the line is empty', 'echo; sleep 30'],
+      ['a value is not a pid above 1', 'echo 1; sleep 30'],
+    ] as const) {
+      it(`fails, keeping nothing to signal, when ${what}`, async () => {
+        const before = trees.length;
+        await expect(tree(body)).rejects.toThrow(/pid/);
+        expect(trees).toHaveLength(before);
+      });
+    }
+  });
 
   /** Field 22 of the process's stat line. */
   async function startTime(pid: number): Promise<string> {
@@ -191,6 +222,7 @@ describe('readLiveConversation', () => {
   it('takes the worker\'s own CLI over a `claude` it started itself', async () => {
     const { root, children } = await tree(
       `sh -c 'sleep 30 & echo $$ $!; wait' & wait`,
+      2,
     );
     const [outer, nested] = children as [number, number];
     await record(outer);
@@ -199,7 +231,7 @@ describe('readLiveConversation', () => {
   });
 
   it('refuses when two unrelated processes of the PTY each have a record', async () => {
-    const { root, children } = await tree('sleep 30 & a=$!; sleep 30 & echo $a $!; wait');
+    const { root, children } = await tree('sleep 30 & a=$!; sleep 30 & echo $a $!; wait', 2);
     await record(children[0]!);
     await record(children[1]!, { sessionId: 'second' });
     expect(await read(root)).toEqual({ kind: 'refused', reason: expect.stringContaining('more than one Claude process') });

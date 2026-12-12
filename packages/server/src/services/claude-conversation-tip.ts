@@ -35,7 +35,8 @@ export type ConversationTip =
   | { kind: 'found'; projectDirName: string; sessionId: string }
   /** Cleanly confirmed: there is no transcript to carry. */
   | { kind: 'no-conversation' }
-  | { kind: 'failed'; reason: string };
+  /** `unreadable`: a look-up did not run or did not finish, so nothing is known either way. */
+  | { kind: 'failed'; reason: string; unreadable?: true };
 
 export interface ResolveConversationTipInput {
   storedSessionId: string;
@@ -256,12 +257,13 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   const { storedSessionId, username, liveSessionId, unexplainedCheck, runAsUserImpl = runAsUser } = input;
   const timeoutMs = input.timeoutMs ?? RESOLVE_TIMEOUT_MS;
   const failed = (reason: string): ConversationTip => ({ kind: 'failed', reason });
+  const unreadable = (reason: string): ConversationTip => ({ kind: 'failed', reason, unreadable: true });
   const startId = liveSessionId ?? storedSessionId;
   if (!CONVERSATION_ID_PATTERN.test(startId)) return failed('the conversation id is not a valid id');
   const run = (script: string) => runMarkedScript(username, script, timeoutMs, runAsUserImpl);
 
   const located = await run(locateScript(startId));
-  if (!located.ok) return failed(`the conversation transcript could not be looked up (${located.reason})`);
+  if (!located.ok) return unreadable(`the conversation transcript could not be looked up (${located.reason})`);
   const matches = located.lines.filter((line) => line.startsWith('AC_MATCH:'));
   if (matches.length > 1) return failed(`conversation ${startId} has more than one transcript file`);
   const startDir = matches.length === 1 ? matches[0].split('/').at(-2)! : null;
@@ -273,7 +275,7 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
 
   // Without the file there is no directory to look in, so look in all of them.
   const scanned = await run(derivedFromScript(startDir));
-  if (!scanned.ok) return failed(`the neighbouring transcripts could not be read (${scanned.reason})`);
+  if (!scanned.ok) return unreadable(`the neighbouring transcripts could not be read (${scanned.reason})`);
   let edges = parseDerivedEdges(scanned.lines);
   if (!edges) return failed('a transcript has a malformed derived-from line');
   const subprocessChildren = new Set(edges.filter((edge) => edge.via === 'subprocess').map((edge) => edge.child));
@@ -300,7 +302,7 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
 
   if (unexplainedCheck) {
     const listed = await run(lastEntryScript(projectDirName, unexplainedCheck.cwd));
-    if (!listed.ok) return failed(`the neighbouring transcripts could not be read (${listed.reason})`);
+    if (!listed.ok) return unreadable(`the neighbouring transcripts could not be read (${listed.reason})`);
     const entries = parseLastEntries(listed.lines);
     const reference =
       (hasFile ? entries.find((entry) => entry.id === tipId)?.at : null) ??

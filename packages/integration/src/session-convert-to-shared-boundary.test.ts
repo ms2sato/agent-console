@@ -160,7 +160,9 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       carryOverConversations: async (input) => ({
         sdkSessionIds: new Map(input.workers.map((w) => [w.id, w.sdkSessionId])),
         remove: async () => {},
+        keep: async () => {},
       }),
+      refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
       readLiveConversations: async () => new Map(),

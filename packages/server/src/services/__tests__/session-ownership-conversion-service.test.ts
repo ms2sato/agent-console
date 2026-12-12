@@ -11,7 +11,7 @@
  * The part that needs the real WorkerManager (what the rendered agent commands
  * contain) is in `session-ownership-conversion-service-resume.test.ts`.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { sql, type Kysely } from 'kysely';
 import * as path from 'path';
 import * as os from 'os';
@@ -30,8 +30,11 @@ import {
 import {
   ConversationCarryOver,
   ConversationCarryOverError,
+  ConversationRefusedError,
   type CarryOverInput,
 } from '../conversation-carry-over.js';
+import { ConversionManifestStore } from '../conversion-manifest.js';
+import { rootLogger } from '../../lib/logger.js';
 import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from '../conversion-prompts.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
@@ -313,19 +316,26 @@ describe('SessionOwnershipConversionService', () => {
           remove: async () => {
             calls.push('remove-carried');
           },
+          keep: async () => {
+            calls.push('keep-carried');
+          },
         };
       },
+      refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
       readLiveConversations: async () => new Map(),
       countLiveProcesses: () => processCount,
-      queueAgentMessage: async (id, workerId, content) => {
+      queueAgentMessage: (id, workerId, content) => {
         const paused = !live.has(id);
-        const row = await db.selectFrom('sessions').where('id', '=', id).select('created_by').executeTakeFirst();
-        queued.push({ workerId, content, owner: row?.created_by ?? null, paused });
         const label = content === CONVERSION_ROLLED_BACK_MESSAGE ? 'rolled-back-notice' : 'completion';
-        calls.push(`queue:${label}`);
+        const store = async () => {
+          const row = await db.selectFrom('sessions').where('id', '=', id).select('created_by').executeTakeFirst();
+          queued.push({ workerId, content, owner: row?.created_by ?? null, paused });
+          calls.push(`queue:${label}`);
+        };
         return {
+          stored: store(),
           discard: async () => {
             calls.push(`discard:${label}`);
           },
@@ -870,6 +880,65 @@ describe('SessionOwnershipConversionService', () => {
       });
     }
 
+    it('removes only the artifact copies this conversion wrote, and restores every file', async () => {
+      await seedForRollback();
+      // art-1 was already under the shared account.
+      await writeArtifactFile(SHARED, 'art-1', '<p>one</p>');
+      resumeResults = ['null', 'ok'];
+
+      expect((await makeRollbackService().convert(SID, CALLER)).outcome).toBe('rolled-back');
+
+      expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
+      expect(await readArtifactFile(SHARED, 'art-2')).toBeNull();
+      expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
+      expect(await readArtifactFile(PREV, 'art-2')).toBe('<p>two</p>');
+    });
+
+    it('withdraws a completion message that was still being stored, before resuming the previous owner', async () => {
+      await seedForRollback();
+      resumeResults = ['null', 'ok'];
+      const service = makeRollbackService({
+        queueAgentMessage: () => ({
+          stored: new Promise<never>(() => {}),
+          discard: async () => {
+            calls.push('discard:completion');
+          },
+        }),
+        timeouts: { deliveryMs: 50 },
+      });
+
+      expect((await service.convert(SID, CALLER)).outcome).toBe('rolled-back');
+
+      // Once when the bound passed, once more for the rollback.
+      expect(calls.filter((c) => c === 'discard:completion' || c === 'resume')).toEqual([
+        'discard:completion',
+        'resume',
+        'discard:completion',
+        'resume',
+      ]);
+    });
+
+    it('a notice of the rollback that cannot be queued changes nothing, and is logged as an error', async () => {
+      await seedForRollback();
+      prepareSent = true;
+      resumeResults = ['null', 'ok'];
+      const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        const service = makeRollbackService({
+          queueAgentMessage: () => ({ stored: Promise.reject(new Error('disk full')), discard: async () => {} }),
+        });
+
+        expect((await service.convert(SID, CALLER)).outcome).toBe('rolled-back');
+
+        const logged = errorSpy.mock.calls.filter((call) => String(call[1]).includes('without being told that its account changed'));
+        // The completion message and the notice.
+        expect(logged).toHaveLength(2);
+        expect(logged.map((call) => (call[0] as unknown as { sessionId: string }).sessionId)).toEqual([SID, SID]);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
     it('restores the exact snapshot, resumes as the previous owner, and says cancelled wakeups were not restored', async () => {
       await seedForRollback();
       const before = await dump();
@@ -895,6 +964,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(ownerSeenByResume).toEqual([SHARED, PREV]);
       // The copied conversations and the queued completion message are removed.
       expect(calls.filter((c) => c === 'remove-carried')).toHaveLength(1);
+      expect(calls).not.toContain('keep-carried');
       expect(calls).toContain('discard:completion');
       expect(queued.map((q) => q.content)).toEqual([composeConversionCompleteMessage(SHARED_USERNAME)]);
     });
@@ -971,6 +1041,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(await ownerOf('artifacts', 'art-1')).toBe(SHARED);
       expect(attempt).toBe(1); // no resume as the previous owner was attempted
       // The session still belongs to the shared account: it keeps what it needs.
+      expect(calls).toContain('keep-carried');
       expect(calls).not.toContain('remove-carried');
       expect(calls).not.toContain('discard:completion');
     });
@@ -1014,13 +1085,13 @@ describe('SessionOwnershipConversionService', () => {
   // ---------- refused before anything is paused ----------
 
   describe('refused before anything is paused', () => {
-    async function expectRefused(overrides: Partial<SessionOwnershipConversionDeps>, message: string) {
+    async function expectRefused(overrides: Partial<SessionOwnershipConversionDeps>, message: string, status = 400) {
       const before = await dump();
 
       const err = await makeService(overrides).convert(SID, CALLER).catch((e) => e);
 
-      expect(err).toBeInstanceOf(ValidationError);
-      expect(err.statusCode).toBe(400);
+      expect(err).toBeInstanceOf(status === 400 ? ValidationError : ConversationCarryOverError);
+      expect(err.statusCode).toBe(status);
       expect(err.message).toContain(message);
       expect(calls).not.toContain('pause');
       expect(calls).not.toContain('carry');
@@ -1058,21 +1129,38 @@ describe('SessionOwnershipConversionService', () => {
         {
           getAgentPtyPid: () => 4321,
           readLiveConversations: async () => {
-            throw new ConversationCarryOverError('a dialog is open');
+            throw new ConversationRefusedError('a dialog is open');
           },
         },
         'a dialog is open',
       );
     });
 
+    it('when a conversation cannot be told, asked with what each running CLI recorded', async () => {
+      await seedWorktreeSession();
+      const asked: Array<Array<string | undefined>> = [];
+      await expectRefused(
+        {
+          getAgentPtyPid: () => 4321,
+          readLiveConversations: async ({ workers }) => new Map([[workers[0]!.id, 'live-id']]),
+          refuseUnresolvableConversations: async ({ workers }) => {
+            asked.push(workers.map((worker) => worker.liveSessionId));
+            throw new ConversationRefusedError('it may have moved');
+          },
+        },
+        'it may have moved',
+      );
+      expect(asked).toEqual([['live-id']]);
+    });
+
     it("when the previous owner has no resolvable OS account", async () => {
       await seedWorktreeSession();
-      await expectRefused({ resolveUsername: async () => null }, 'could not be resolved');
+      await expectRefused({ resolveUsername: async () => null }, 'could not be resolved', 500);
     });
 
     it("when looking up the previous owner's account hangs, and the lock is released", async () => {
       await seedWorktreeSession();
-      await expectRefused({ resolveUsername: () => new Promise<never>(() => {}), timeouts: { usernameMs: 50 } }, 'could not be resolved');
+      await expectRefused({ resolveUsername: () => new Promise<never>(() => {}), timeouts: { usernameMs: 50 } }, 'could not be resolved', 500);
       expect(lifecycleLocks.size).toBe(0);
     });
   });
@@ -1084,6 +1172,7 @@ describe('SessionOwnershipConversionService', () => {
       carryOverConversations: async (input) => ({
         sdkSessionIds: new Map(input.workers.map((w) => [w.id, FRESH_START_SDK_SESSION_ID])),
         remove: async () => {},
+        keep: async () => {},
       }),
     };
 
@@ -1235,15 +1324,55 @@ describe('SessionOwnershipConversionService', () => {
       expect(queued).toEqual([]);
     });
 
-    it('a message that cannot be queued does not undo or hide the committed conversion', async () => {
+    it('a message that cannot be queued does not undo or hide the committed conversion, and is logged as an error', async () => {
       await seedWorktreeSession();
-      const result = await makeService({
-        queueAgentMessage: async () => {
-          throw new Error('boom');
+      const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        const result = await makeService({
+          queueAgentMessage: () => ({
+            stored: Promise.reject(new Error('boom')),
+            discard: async () => {},
+          }),
+        }).convert(SID, CALLER);
+
+        expect(result.outcome).toBe('converted');
+        expect((await sessionRow()).created_by).toBe(SHARED);
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: SID }),
+          expect.stringContaining('the agent may continue without being told that its account changed'),
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('keeps the carried conversations, after the resume, when the conversion stands', async () => {
+      await seedWorktreeSession();
+
+      await makeService().convert(SID, CALLER);
+
+      expect(calls.filter((c) => ['resume', 'keep-carried', 'remove-carried'].includes(c))).toEqual(['resume', 'keep-carried']);
+    });
+
+    it('fails before the commit when a process was started for the session after the first check', async () => {
+      await seedWorktreeSession();
+      const before = await dump();
+      // Started while the session is paused, by another session's caller.
+      const service = makeService({
+        bootstrapSafeDirectory: async () => {
+          processCount = 1;
+          return { added: false };
         },
-      }).convert(SID, CALLER);
-      expect(result.outcome).toBe('converted');
-      expect((await sessionRow()).created_by).toBe(SHARED);
+      });
+
+      const err = await service.convert(SID, CALLER).catch((e) => e);
+
+      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(err.statusCode).toBe(409);
+      expect(err.message).toContain('run_process');
+      expect(await dump()).toEqual(before);
+      expect(ownerSeenByResume).toEqual([PREV]);
+      expect(calls).toContain('remove-carried');
     });
 
     it('reads which conversation each running terminal CLI is in before pausing, and passes it to the carry-over', async () => {
@@ -1303,6 +1432,7 @@ describe('SessionOwnershipConversionService', () => {
         getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
         runAsUserImpl: homes.runAsUserImpl,
         spawnAsUserImpl: homes.spawnAsUserImpl,
+        manifest: new ConversionManifestStore(path.join(homes.root, 'manifests')),
       });
       return (input) => carryOver.carry(input);
     }
@@ -1310,7 +1440,8 @@ describe('SessionOwnershipConversionService', () => {
     /** Nothing was converted: the request fails with the reason and the session runs as before. */
     async function expectNotConverted(service: SessionOwnershipConversionService, before: unknown) {
       const err = await withinTwoSeconds(service.convert(SID, CALLER).then(() => null, (e) => e));
-      expect(err).toBeInstanceOf(ValidationError);
+      expect(err).toBeInstanceOf(ConversationCarryOverError);
+      expect(err.statusCode).toBe(500);
       expect(err.message).toContain('Nothing was converted');
       expect(await dump()).toEqual(before as Awaited<ReturnType<typeof dump>>);
       expect(ownerSeenByResume).toEqual([PREV]);
@@ -1381,7 +1512,7 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await makeService(failingCarry).convert(SID, CALLER).catch((e) => e);
 
-      expect(err.statusCode).toBe(400);
+      expect(err.statusCode).toBe(500);
       expect(err.message).toContain('nope');
       expect(err.message).toContain('could not be resumed');
       expect(await dump()).toEqual(before);
@@ -1393,7 +1524,7 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await makeService(failingCarry).convert(SID, CALLER).catch((e) => e);
 
-      expect(err).toBeInstanceOf(ValidationError);
+      expect(err).toBeInstanceOf(ConversationCarryOverError);
       expect(calls).not.toContain('resume');
     });
 
@@ -1449,9 +1580,15 @@ describe('SessionOwnershipConversionService', () => {
 
     it('is still converted when queueing the message hangs', async () => {
       await seed();
-      const service = makeService({ queueAgentMessage: never, timeouts: { deliveryMs: 50 } });
+      let discards = 0;
+      const service = makeService({
+        queueAgentMessage: () => ({ stored: never(), discard: async () => void (discards += 1) }),
+        timeouts: { deliveryMs: 50 },
+      });
 
       expect((await withinTwoSeconds(service.convert(SID, CALLER))).outcome).toBe('converted');
+      // A write still in flight must not publish later.
+      expect(discards).toBe(1);
     });
 
     it('removes the conversations, artifact copies and safe.directory entry when a later step fails before the commit', async () => {

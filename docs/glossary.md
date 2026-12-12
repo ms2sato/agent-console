@@ -243,8 +243,8 @@ A reserved string stored in `workers.sdk_session_id` of a terminal [AgentWorker]
 - **See:** [Fresh start under the new account in shared-orchestrator-session.md](design/shared-orchestrator-session.md#carrying-the-conversation-over)
 
 ### Conversation Carry-over
-The part of a [Session Ownership Conversion](#session-ownership-conversion) that resolves which conversation each agent is in, copies its Claude conversation files from the previous owner's Claude home to the shared account's and verifies them there, so that only the account changes and the work goes on. It replaces the earlier memo-based handoff text.
-- **Key code:** `ConversationCarryOver` ([conversation-carry-over.ts](../packages/server/src/services/conversation-carry-over.ts)); which conversation: [claude-live-session.ts](../packages/server/src/services/claude-live-session.ts) and [claude-conversation-tip.ts](../packages/server/src/services/claude-conversation-tip.ts)
+The part of a [Session Ownership Conversion](#session-ownership-conversion) that resolves which conversation each agent is in, copies its Claude conversation files from the previous owner's Claude home to the shared account's and verifies them there, so that only the account changes and the work goes on. It replaces the earlier memo-based handoff text. What it is about to create is first recorded in a server-side write-ahead manifest, so that the next attempt can clear what a stopped server left.
+- **Key code:** `ConversationCarryOver` ([conversation-carry-over.ts](../packages/server/src/services/conversation-carry-over.ts)), `ConversionManifestStore` ([conversion-manifest.ts](../packages/server/src/services/conversion-manifest.ts)); which conversation: [claude-live-session.ts](../packages/server/src/services/claude-live-session.ts) and [claude-conversation-tip.ts](../packages/server/src/services/claude-conversation-tip.ts)
 - **See:** [Carrying the conversation over in shared-orchestrator-session.md](design/shared-orchestrator-session.md#carrying-the-conversation-over)
 
 ### WorktreeSession

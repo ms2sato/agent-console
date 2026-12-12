@@ -42,10 +42,12 @@ import type { AuthMode, ConditionalWakeupInfo, Session } from '@agent-console/sh
 import type { Database } from '../database/schema.js';
 import {
   ConversationCarryOverError,
+  ConversationRefusedError,
   type CarriedConversations,
   type CarryOverInput,
   type CarryOverWorker,
 } from './conversation-carry-over.js';
+import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import { isFreshStartSdkSessionId } from './startup-intent.js';
 import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from './conversion-prompts.js';
 import {
@@ -117,6 +119,8 @@ export interface SessionOwnershipConversionDeps {
     cwd: string;
   }) => Promise<Map<string, string>>;
   /** Copy every agent worker's conversation and verify it; see `ConversationCarryOver`. */
+  /** Throws when a running or stored conversation cannot be told. Called before the pause. */
+  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>) => Promise<void>;
   carryOverConversations: (input: CarryOverInput) => Promise<CarriedConversations>;
   /** `run_process` processes of the session that are running or being started. */
   countLiveProcesses: (sessionId: string) => number;
@@ -124,7 +128,7 @@ export interface SessionOwnershipConversionDeps {
    * Store a message for a worker of the PAUSED session; the resume delivers it.
    * `discard` removes it again.
    */
-  queueAgentMessage: (sessionId: string, workerId: string, content: string) => Promise<{ discard: () => Promise<void> }>;
+  queueAgentMessage: (sessionId: string, workerId: string, content: string) => QueuedConversionMessage;
   /** Whether this conversion's agent was asked to prepare for it (so a rollback must tell it). */
   wasPreparePromptSent: (sessionId: string) => boolean;
   /**
@@ -250,6 +254,10 @@ const OWNERSHIP_TIMEOUT_MS = 10_000;
 const DELIVERY_TIMEOUT_MS = 60_000;
 
 /** `work`, or a rejection once `ms` has passed. The work itself is not cancelled. */
+function runningProcessesRefusal(count: number): string {
+  return `This session has ${count} running process(es) started with run_process. Stop them before converting.`;
+}
+
 async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -357,14 +365,10 @@ export class SessionOwnershipConversionService {
 
     // `run_process` processes survive a pause.
     const liveProcesses = this.deps.countLiveProcesses(sessionId);
-    if (liveProcesses > 0) {
-      throw new ValidationError(
-        `This session has ${liveProcesses} running process(es) started with run_process. Stop them before converting.`,
-      );
-    }
+    if (liveProcesses > 0) throw new ValidationError(runningProcessesRefusal(liveProcesses));
     const agentWorkers = await this.readAgentWorkers(sessionId);
     const uncarriable = this.deps.findUncarriableReason(agentWorkers);
-    if (uncarriable !== null) throw new ConversationCarryOverError(uncarriable);
+    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
 
     // Step 1: what each running CLI is in can only be read while it runs.
     let fromUsername: string | null = null;
@@ -391,6 +395,11 @@ export class SessionOwnershipConversionService {
           cwd: session.locationPath,
         });
       }
+      await this.deps.refuseUnresolvableConversations({
+        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
+        fromUsername,
+        cwd: session.locationPath,
+      });
     }
 
     let snapshot: Snapshot | undefined;
@@ -418,6 +427,7 @@ export class SessionOwnershipConversionService {
       // Step 3: carry the conversations over. A session with no agent worker has none.
       if (snapshot.workers.length > 0 && fromUsername !== null) {
         carried = await this.deps.carryOverConversations({
+          sessionId,
           workers: snapshot.workers.map((worker) => ({
             ...worker,
             liveSessionId: liveConversations.get(worker.id),
@@ -520,6 +530,8 @@ export class SessionOwnershipConversionService {
       const resumed = await this.deps.resumeSession(sessionId);
       if (resumed) {
         const started = recipient === null ? undefined : resumed.session.workers.find((w) => w.id === recipient.id);
+        // The conversion stands.
+        await carried?.keep();
         // Pending only while the prompt is still owed: a delivered prompt is never delivered again.
         if (freshPrompt !== null && started && 'activated' in started && !started.activated && resumed.session.initialPromptDelivered !== true) {
           return {
@@ -548,6 +560,7 @@ export class SessionOwnershipConversionService {
       queued,
       recipientWorkerId: recipient?.id ?? null,
       sharedCopies,
+      newSharedCopies,
       report,
       resumeFailure: resumeError instanceof Error ? resumeError.message : 'the session could not be resumed',
     });
@@ -557,19 +570,32 @@ export class SessionOwnershipConversionService {
    * A failure to store a message must not change what the conversion reports:
    * the database fact already stands. It is not retried.
    */
-  private async queueMessage(
-    sessionId: string,
-    workerId: string,
-    content: string,
-  ): Promise<{ discard: () => Promise<void> } | undefined> {
+  private async queueMessage(sessionId: string, workerId: string, content: string): Promise<QueuedConversionMessage | undefined> {
+    let message: QueuedConversionMessage | undefined;
     try {
-      return await withinBound(
-        this.deps.queueAgentMessage(sessionId, workerId, content),
-        this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS,
-      );
+      message = this.deps.queueAgentMessage(sessionId, workerId, content);
+      await withinBound(message.stored, this.deliveryMs);
     } catch (err) {
-      logger.warn({ sessionId, workerId, err }, 'Could not queue the conversion message for the agent');
-      return undefined;
+      logger.error(
+        { sessionId, workerId, err },
+        'Could not queue the conversion message; the agent may continue without being told that its account changed',
+      );
+      // A write still in flight must not publish later.
+      await this.discardMessage(sessionId, message);
+    }
+    return message;
+  }
+
+  private get deliveryMs(): number {
+    return this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS;
+  }
+
+  private async discardMessage(sessionId: string, message: QueuedConversionMessage | undefined): Promise<void> {
+    if (!message) return;
+    try {
+      await withinBound(message.discard(), this.deliveryMs);
+    } catch (err) {
+      logger.warn({ sessionId, err }, 'Failed to discard the queued conversion message');
     }
   }
 
@@ -720,6 +746,9 @@ export class SessionOwnershipConversionService {
       if (this.deps.isSessionLive(sessionId)) {
         throw new SessionConversionConflictError(sessionId, 'the session was resumed during the conversion');
       }
+      // Another session's caller can start a process for this one while it is paused.
+      const liveProcesses = this.deps.countLiveProcesses(sessionId);
+      if (liveProcesses > 0) throw new SessionConversionConflictError(sessionId, runningProcessesRefusal(liveProcesses));
 
       // The repository may have been rebound to another account since `authorize`
       // captured the binding; read it inside the transaction, before any write.
@@ -801,15 +830,21 @@ export class SessionOwnershipConversionService {
     sharedUserId: string;
     snapshot: Snapshot;
     carried: CarriedConversations | undefined;
-    queued: { discard: () => Promise<void> } | undefined;
+    queued: QueuedConversionMessage | undefined;
     recipientWorkerId: string | null;
+    /** Every artifact whose file the shared account holds: copied back to the previous owner. */
     sharedCopies: string[];
+    /** The subset this conversion wrote: the only ones removed from the shared account. */
+    newSharedCopies: string[];
     report: ConversionReport;
     resumeFailure: string;
   }): Promise<ConvertToSharedResult> {
     const { sessionId, previousOwnerId, sharedUserId, snapshot, carried, queued, sharedCopies, report, resumeFailure } = args;
+    const { newSharedCopies } = args;
     const wakeupNote = 'Cancelled conditional wakeups were not restored.';
     const failed = async (reason: string, publish = true): Promise<ConvertToSharedResult> => {
+      // The session stays with the shared account, and so do its conversations.
+      await carried?.keep();
       if (publish) {
         // The session stays paused under the shared account; tell clients, who still show the previous owner.
         try {
@@ -852,13 +887,9 @@ export class SessionOwnershipConversionService {
     }
 
     // Only now: while the session belongs to the shared account it needs the copies and the message.
-    try {
-      await queued?.discard();
-    } catch (err) {
-      logger.warn({ sessionId, err }, 'Failed to discard the queued conversion message');
-    }
+    await this.discardMessage(sessionId, queued);
     await carried?.remove();
-    await this.deleteCopies(sessionId, sharedUserId, sharedCopies);
+    await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
     await this.queueRolledBackNotice(sessionId, args.recipientWorkerId);
 
     try {

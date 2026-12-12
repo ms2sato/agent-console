@@ -372,37 +372,36 @@ On success `initiated_by` becomes the converting user.
 
 ### Refused before anything is paused
 
-Each is a 400 with its reason; the session is not paused and nothing is changed.
+Each leaves the session running and nothing changed. A refusal is a 400 with its reason: the session as it is cannot be converted. A look-up that could not be run (the previous owner's account, their transcripts) is a server failure, a 500.
 
 - The session has a conditional wakeup.
 - The session has a `run_process` process that is running or being started. A pause does not stop these, so one would keep running as the previous owner in a worktree the whole team can write. A process an agent backgrounds inside its own terminal is invisible to the server.
 - A terminal agent has no recorded conversation id, or its continue command does not take `{{conversationId}}`: it cannot be resumed by id.
-- The previous owner's OS account cannot be resolved (only when the session has an agent worker).
-- A running terminal CLI says its conversation cannot be told (see [Which conversation](#which-conversation)).
+- A terminal agent's conversation cannot be told, from the running CLI's record or from the transcripts (see [Which conversation](#which-conversation)).
 
 ### Sequence
 
 The conversion verifies first and commits second: nothing about the session changes until the shared account is shown to hold the conversation.
 
-1. Read which conversation each running terminal CLI is in (only possible while it runs), then pause the session if it is running.
+1. Read which conversation each running terminal CLI is in (only possible while it runs), refuse if any terminal agent's conversation cannot be told, then pause the session if it is running.
 2. Snapshot the exact previous values: session `createdBy`, `initiatedBy`, `initialPrompt`, `initialPromptDelivered`; per agent or embedded worker `sdkSessionId` and `deliverInitialPromptOnActivation`; and the ids of the artifacts and bookmarks to move.
-3. **Carry the conversation over** for every agent and embedded worker: copy it to the shared account and verify it there (see [Carrying the conversation over](#carrying-the-conversation-over)). One failure fails the whole conversion.
+3. **Carry the conversation over** for every agent and embedded worker: clear what an earlier attempt left, resolve the conversation again now that nothing writes to it, copy it to the shared account and verify it there (see [Carrying the conversation over](#carrying-the-conversation-over)). One failure fails the whole conversion.
 4. Establish the shared account's `safe.directory` entry for the worktree, strictly (a failure is a 500), then **copy** (not move) each artifact file to the shared account's directory. Only rows with this `source_session_id` and a `user_id` equal to the previous owner are eligible. A copy whose destination exists is skipped.
-5. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write each worker's `sdkSessionId` (the id of the conversation that was carried). In the same transaction, before any write, the repository's `shared_account_user_id` is read and must still equal the account captured at authorization, otherwise the request fails with the same conflict error as a lost race and the transaction rolls back. Initial-prompt fields are written only for a terminal recipient with no conversation yet.
+5. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write each worker's `sdkSessionId` (the id of the conversation that was carried). In the same transaction, before any write, the repository's `shared_account_user_id` is read and must still equal the account captured at authorization, otherwise the request fails with the same conflict error as a lost race and the transaction rolls back. The `run_process` processes of the session are also counted again: the pause stops the session's own agents, but another session's caller can have started one since, and that is a conflict too. Initial-prompt fields are written only for a terminal recipient with no conversation yet.
 6. After commit: delete the old artifact files, cancel the session's conditional wakeups (queried at this point; the response reports the set actually cancelled), and queue the [completion message](#messages-to-the-agent) while the session is still paused.
-7. Resume as the shared account, which delivers what was queued.
+7. Resume as the shared account, which delivers what was queued. Once the conversion stands, the copy's staging directories and its manifest are removed.
 
-**A failure before the commit** changes no row. What this conversion wrote is removed: the copied conversation files, the artifact copies it made, and the `safe.directory` entry if it added it (an entry that was already there stays; the command that adds it reports whether it did). The session is resumed as the previous owner and the request fails with the reason. There is no outcome value: `rolled-back` means that ownership was changed and reverted.
+**A failure before the commit** changes no row. What this conversion wrote is removed: the copied conversation files, the artifact copies it made, and the `safe.directory` entry if it added it (an entry that was already there stays; the command that adds it reports whether it did). The session is resumed as the previous owner and the request fails with the reason: a 409 for a conflict, otherwise a 500 (the request was fine and the server could not do it). There is no outcome value: `rolled-back` means that ownership was changed and reverted.
 
 **Lost race.** When the compare-and-set updates zero rows, the request returns a conflict error. When the session is by then owned by the same shared account, the winner copied to the same paths, so nothing is removed.
 
-**Resume failure.** The snapshot is written back for exactly the recorded ids, never from a new query; artifact files are copied back before their rows are reassigned; then the queued completion message and the copies in the shared account are removed, and the session resumes as the previous owner. Cancelled wakeups are not restored, and the response says so. If that second resume also fails, the response reports that ownership was reverted and the session is paused. If the revert itself fails, the copies and the queued message are kept, because the session still belongs to the shared account. A resume that succeeds while the CLI inside a worker fails its own `--resume` is not visible to the server: ownership stays with the shared account and the CLI's own error is what the terminal shows.
+**Resume failure.** The snapshot is written back for exactly the recorded ids, never from a new query; artifact files are copied back before their rows are reassigned; then the queued completion message, the conversation files and artifact copies this conversion wrote in the shared account are removed (an artifact copy that was already there stays), and the session resumes as the previous owner. Cancelled wakeups are not restored, and the response says so. If that second resume also fails, the response reports that ownership was reverted and the session is paused. If the revert itself fails, the copies and the queued message are kept, because the session still belongs to the shared account. A resume that succeeds while the CLI inside a worker fails its own `--resume` is not visible to the server: ownership stays with the shared account and the CLI's own error is what the terminal shows.
 
-**Server stops midway.** Before the commit, files already copied stay in the shared account. A repeated request refuses to overwrite an existing file and fails, naming it, until the file is removed by hand. After the commit, an ordinary resume resumes the carried conversation, because the workers' ids were committed with the ownership, and delivers the completion message if it was queued, because queued messages are persisted.
+**Server stops midway.** Before the commit, files already copied stay in the shared account, and the next conversion of that session clears them (see [Leftover copies](#leftover-copies)). After the commit, an ordinary resume resumes the carried conversation, because the workers' ids were committed with the ownership, and delivers the completion message if it was queued, because queued messages are persisted.
 
 ### Carrying the conversation over
 
-No step runs as root and nothing is `chown`ed. The previous owner's files are read with `tar` as the previous owner and streamed into the shared account (one elevated process's stdout into the other's stdin, never held in server memory). Each side resolves its own Claude home inside its login shell as `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. The archive is unpacked into a staging directory first: an entry that is a symlink, a hard link, absolute, contains `..` or lies outside the conversation's files is refused, and an existing destination is never overwritten. File modes are preserved; created directories are `0700`. The previous owner's originals stay.
+No step runs as root and nothing is `chown`ed. The previous owner's files are read with `tar` as the previous owner and streamed into the shared account (one elevated process's stdout into the other's stdin, never held in server memory). Each side resolves its own Claude home inside its login shell as `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. The archive is unpacked into a staging directory first: an entry that is a symlink, a hard link, absolute, contains `..` or lies outside the conversation's files is refused, and an existing destination is never overwritten: each file is put in place by hard-linking it from the staging directory with `link`, which fails when the name is taken, including by a directory. File modes are preserved; created directories are `0700`. The previous owner's originals stay.
 
 | Worker | What is carried | Verification, as the shared account |
 |---|---|---|
@@ -410,7 +409,16 @@ No step runs as root and nothing is `chown`ed. The previous owner's files are re
 | Embedded, claude-sdk engine | the conversation's files | the SDK's own lookup answers that it found the session (run by the embedded-agent entry, the same build the server spawns) |
 | Embedded, openai-api engine | nothing; it is rebuilt from the server transcript | none |
 
-**Files of one conversation.** The transcript `projects/<dir>/<id>.jsonl` and, when present, `projects/<dir>/<id>/`, `file-history/<id>/`, `tasks/<id>/`, the `todos/` entries of that id, and only those `shell-snapshots/` files the transcript names. `<dir>` is the directory name found under the previous owner, mirrored under the same name. The project directory is never copied or removed as a whole, because it holds other conversations and the auto-memory. Removal takes away only what this run copied.
+**Files of one conversation.** The transcript `projects/<dir>/<id>.jsonl` and, when present, `projects/<dir>/<id>/`, `file-history/<id>/`, `tasks/<id>/`, the `todos/` entries of that id, and only those `shell-snapshots/` files the transcript names. `<dir>` is the directory name found under the previous owner, mirrored under the same name. The project directory is never copied or removed as a whole, because it holds other conversations and the auto-memory. Removal takes away only what this run installed.
+
+#### Leftover copies
+
+A server that stops between the first copy and the commit must not leave a session unconvertible until someone deletes files by hand as another account.
+
+- **Write-ahead manifest.** Before any destination is created, the server appends it to a manifest in its own data directory (`conversion-manifests/<sessionId>.jsonl`: session id, attempt id, the receiving account, the staging directory and the destination). Neither account can write it. No marker is put inside the copies, where an agent could forge or copy one.
+- **The next conversion of that session** removes what its manifest lists, as the shared account, then removes the manifest and continues. If that removal cannot be run, the conversion fails and the manifest stays.
+- **Listed is not the same as installed.** The manifest is written before the copy, so a listed destination may never have been created by it, for example when something else took the name and the copy then stopped. A destination is removed only when it is the same file as its counterpart in that attempt's staging directory. The staging directory therefore stays until the conversion stands (or until the cleanup removes it together with what it installed). Anything else at a listed path, and any destination no manifest lists, stays and makes the conversion refuse.
+- The manifest is removed when the conversion stands, and after a cleanup that removed everything it lists. Empty directories left behind do not count as an existing destination.
 
 #### Which conversation
 
@@ -418,7 +426,7 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 
 1. **The running CLI's own record**, `<claude home>/sessions/<pid>.json`, read before the pause (the file is removed when the process exits). It is accepted when its `pid` is alive and in the worker's process tree, `procStart` equals field 22 of `/proc/<pid>/stat`, and `cwd` is the worker's cwd. Its `sessionId` is then carried, whether or not it equals the stored id. A record with `status: "waiting"` and `waitingFor: "dialog open"` (the `/resume` picker, for example) refuses the conversion: close the dialog and retry. Any other status is accepted. When more than one unrelated Claude process runs in the worker's terminal, the conversion is refused.
 2. **A `/clear` link.** Without an accepted record, a `derived-from` line with `via: "clear"` in a sibling transcript is followed from the stored id to the end of the chain. `via: "subprocess"` and self-references are not successors. Anything that leaves the end uncertain (another link type, two successors, a cycle, an unreadable or malformed sibling, more than one transcript with the id) ends the conversion.
-3. **No unexplained newer conversation.** The stored id (or the end of its chain) is carried only if no top-level transcript in the project directory has a later last entry than it (or, when it has no file, than the worker's creation), other than another worker's stored id and `subprocess` children. A transcript whose time cannot be read counts as newer. Otherwise the conversion ends: the conversation may have moved and cannot be identified.
+3. **No unexplained newer conversation.** The stored id (or the end of its chain) is carried only if no top-level transcript in the project directory has a later last entry than it (or, when it has no file, than the worker's creation), other than another worker's stored id and `subprocess` children. A transcript whose time cannot be read counts as newer. The id another worker's running CLI records counts as that worker's too. The worker's creation is the `created_at` of its row, which is earlier than the start of the current process for a worker that has been restarted or resumed: this widens what counts as unexplained, so it refuses more, never less. Otherwise the conversion ends: the conversation may have moved and cannot be identified.
 
 **No conversation yet.** A terminal agent has never been spoken to when the resolved id has no transcript and step 3 finds no unexplained one: it starts fresh (see the sentinel below) and, if it is the recipient, the completion message is its first prompt, followed by the session's original prompt if that is still undelivered. An embedded claude-sdk worker without an id has no conversation either; with an id whose transcript is missing, the conversion ends. An embedded worker's id follows the SDK's own session events, so steps 1 to 3 do not apply to it.
 
@@ -435,7 +443,7 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 - A `/clear` between the read of the CLI's record and the pause is not seen.
 - The CLI's record is an undocumented file and reading it needs `/proc`. Without it (another shape, no `/proc`) steps 2 and 3 decide, and a conversation switched with `/resume` to an earlier one then carries the recorded conversation.
 - An embedded claude-sdk worker converted between a `/clear` and its next turn carries the conversation from before the `/clear`, because the new id is reported with the next turn.
-- A queued message whose delivery fails is not retried.
+- A queued message whose delivery fails or takes too long is withdrawn, logged as an error and not retried: the agent may continue without being told that its account changed. The outcome of the conversion stays what it was.
 - The folder-trust dialog is not handled. When the shared account has not opened the worktree folder before, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready, and a message typed into it with Enter exits the CLI without reaching the model. How to handle this is not decided.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
@@ -446,12 +454,12 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 | Reading the running CLIs' records (before the pause) | 30 s | the record is treated as unreadable |
 | Each locate, scan, transcript-time, listing, existing-file and terminal verification script | 30 s | conversion ends; the process tree is killed |
 | One archive-and-extract pair | 120 s | conversion ends; both process groups are killed and their stdin closed |
-| Confirming that a killed copy has ended | 5 s | that copy's files are left in place, and logged |
+| Confirming that a killed copy has ended | 5 s | that copy's files are left in place, and logged; its manifest entries stay for the next attempt |
 | The embedded probe process | 30 s | conversion ends; the process tree is killed |
-| Each cleanup script | 30 s | logged; the copies may remain in the shared account |
+| Each cleanup script | 30 s | logged; the copies may remain in the shared account until the next attempt clears them |
 | Adding and removing the `safe.directory` entry | 10 s | adding: conversion ends; removing: logged |
 | The owner check before cleanup | 10 s | the copies are kept |
-| Queueing a message | 60 s | logged; the message may not be delivered |
+| Queueing a message | 60 s | logged as an error; the message is withdrawn, so that it is not published later |
 
 The resume calls themselves and the artifact file copies have no bound of their own.
 
@@ -474,8 +482,9 @@ Each goes to exactly one worker: the first-created agent worker, with an embedde
 
 - `200` with `outcome: 'converted'`, the resumed session, the moved artifact and bookmark ids, the cancelled wakeups (`cancelledWakeupsRestored: false`) and the id of the worker the completion message is addressed to (`handoffWorkerId`).
 - `200` with `outcome: 'converted-handoff-pending'` and a `message` when ownership changed and the session resumed, but the terminal worker that had no conversation yet, and receives the completion message as its first prompt, did not start. Nothing is rolled back: the prompt is delivered when that worker next activates.
-- `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks, for everything [refused before anything is paused](#refused-before-anything-is-paused) and for a conversation that cannot be carried over (nothing was converted), `403` for a caller who is not `createdBy`, `404` for an unknown session.
-- `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race or a conversion already running in this process (nothing was changed or deleted).
+- `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks and for every refusal [before anything is paused](#refused-before-anything-is-paused), `403` for a caller who is not `createdBy`, `404` for an unknown session.
+- `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race a conversion already running in this process, or a `run_process` process started during the conversion (nothing was changed).
+- `500` without an `outcome` when something else failed before the commit (a look-up, the copy, its verification, a time bound): nothing was converted and the error says why. The dialog reads any 5xx without an outcome as "not known whether the session was converted" and then reads the session.
 - `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, the `message` says why, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent, and the existing `session-paused` event is broadcast for the session as persisted then, so clients stop showing the previous owner.
 
 ### Decision table
