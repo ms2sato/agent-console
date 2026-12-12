@@ -2754,7 +2754,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // resolve a settings.json hierarchy from (explicit, accepted gap).
         // The resolver's own failure must never fail this call by throwing
         // out of this handler -- it refuses the `run_process` call instead:
-        // an unresolved settings read may be hiding a `deny` rule, so
+        // an unresolved policy may be hiding a `deny` rule, so
         // `bashRules = 'unresolved'` carries that
         // refusal through `spawnCallerCommand` (`BashPolicyUnresolvedError`)
         // rather than defaulting to empty rules. A settings file that is

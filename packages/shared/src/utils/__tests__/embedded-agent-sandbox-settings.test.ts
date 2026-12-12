@@ -672,3 +672,67 @@ describe('content that JSON does not allow', () => {
     expect(() => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toThrow(SandboxSettingsError);
   });
 });
+
+// The runtime does not enforce a read deny with `..` after a glob, and resolving
+// the `..` lexically would turn the pattern into a different literal path.
+// Measured reach, mutation "no check for `..` after a glob":
+// - this describe: every "deny %s throws" case under "denyRead" and "denyWrite", every
+//   "allow %s is ignored" case under "allowRead" and "allowWrite", and every
+//   "Read(...) deny %s throws" case. The "denyWrite" cases fail on the message only: the
+//   write-side glob check still refuses them.
+describe('a `..` after a glob segment', () => {
+  const CLIMBING = [
+    '/srv/builds/*/..',
+    '/srv/a/*/../b',
+    'a/*/../b',
+    './a/?/..',
+    '~/a/[ab]/../b',
+    '/srv/a/**/../b/**',
+  ];
+  const fs = (key: string, entry: string) => ({ sandbox: { filesystem: { [key]: [entry] } } });
+
+  describe.each(['denyRead', 'denyWrite'] as const)('%s', (key) => {
+    test.each(CLIMBING)('deny %s throws', (entry) => {
+      expect(() => parse(fs(key, entry))).toThrow(SandboxSettingsError);
+      expect(() => parse(fs(key, entry))).toThrow('".." after a glob');
+    });
+  });
+
+  describe.each(['allowRead', 'allowWrite'] as const)('%s', (key) => {
+    test.each(CLIMBING)('allow %s is ignored', (entry) => {
+      expect(parse(fs(key, entry)).filesystem[key]).toEqual([]);
+    });
+  });
+
+  test.each(['//srv/a/*/../b', '/a/*/../b', 'a/*/..', '~/a/?/../b'])('Read(...) deny %s throws', (path) => {
+    const run = () => parse({ permissions: { deny: [`Read(${path})`] } });
+    expect(run).toThrow(SandboxSettingsError);
+    expect(run).toThrow(`Read(${path})`);
+  });
+
+  describe.each(['denyRead', 'denyWrite', 'allowRead', 'allowWrite'] as const)('%s', (key) => {
+    test.each([
+      ['../x', '/home/dev/x'],
+      ['~/a/../b', '/home/dev/b'],
+      ['/a/b/..', '/a'],
+    ])('a plain `..` entry %s still resolves to %s', (entry, resolved) => {
+      expect(parse(fs(key, entry)).filesystem[key]).toEqual([resolved]);
+    });
+
+    test('a trailing /** still works', () => {
+      expect(parse(fs(key, '/srv/a/**')).filesystem[key]).toEqual([key === 'denyWrite' ? '/srv/a' : '/srv/a/**']);
+    });
+
+    test('a glob only in the base directory does not affect a relative `..` entry', () => {
+      const anchors = { ...PROJECT_ANCHORS, cwd: '/home/dev/app[1]' };
+      expect(parse(fs(key, '../x'), 'project', anchors).filesystem[key]).toEqual(['/home/dev/x']);
+    });
+  });
+
+  test('a plain `..` in a Read(...) deny is passed through, also beneath a base with glob characters', () => {
+    const anchors = { ...PROJECT_ANCHORS, cwd: '/home/dev/app[1]' };
+    expect(parse({ permissions: { deny: ['Read(../x)'] } }, 'project', anchors).filesystem.denyRead).toEqual([
+      '/home/dev/app[1]/../x',
+    ]);
+  });
+});

@@ -124,6 +124,19 @@ A restriction the resolver cannot enforce is either translated or the resolution
 
 Hence a trailing `/**` in a write-side deny becomes the directory itself, any other glob fails, read-side globs pass through, and allow-side globs are left alone (an unenforced allow only narrows). "Glob character" is the runtime's own definition, copied into `packages/shared` and compared with the original by a server test.
 
+A `..` after a glob is a separate case. Measured: a read deny of that shape is **not** enforced, while a plain `..`, a `..` before a glob, and a `..` after a directory whose own name has glob characters are. Resolving it lexically would be worse: `/srv/builds/*/..` would become a grant or deny on `/srv/builds`. So, judged on the entry as written, such a read deny fails, such a `sandbox.filesystem` allow entry is ignored (an allow rule of that shape grants nothing), and the write side already fails through the glob rule.
+
+```
+--- read, no deny (control): out='S'
+--- read, denyRead R/w/sub/../b/secret (plain ..): out=''
+--- read, denyRead R/w/sub/../*/secret (.. before a glob): out=''
+--- read, denyRead R/w/*/secret (control): out=''
+--- read, denyRead R/w/*/../b/secret (.. after a glob): out='S'
+--- read, denyRead R/[slug]/../w/b/secret (.. after a bracketed directory that exists): out=''
+--- write, allowWrite R/w (control): out='written'
+--- write, allowWrite R/w/*/.. as written: out='blocked'
+```
+
 The check applies to the entry as written, not to the resolved path, because a directory whose own name has glob characters does not weaken an exact-path deny:
 
 ```
@@ -185,6 +198,7 @@ Check every host user's settings for these before deploying. Each one makes `run
 3. **A restriction that cannot be translated.**
    - A `permissions.deny` or `permissions.ask` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
    - A `sandbox.filesystem.denyRead` or `denyWrite` entry with no resolvable path: an empty string, `~user/...`, or a relative path in managed settings.
+   - A read deny (`Read(...)` or `sandbox.filesystem.denyRead`) with a `..` after a glob, such as `/srv/a/*/../b`.
 4. **A glob in a write-side deny** (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
 5. **A bare `Bash` in deny or ask** now refuses every command.
 
@@ -658,7 +672,7 @@ Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has r
 
 The Final-state table's row 4 "fallback" above, and the identical fallback on row 2/row 1's own `bashRules` plumbing (`bash.ts`'s `execute`, `sdk-engine.ts`'s `PreToolUse` hook), all shared one assumption: when a settings resolution could not be obtained, degrade to an empty `{deny:[],ask:[],allow:[]}` rules object and let the command run unchecked. Issue #2370 replaces that assumption with a fail-closed refusal, on the strength of one distinction that holds everywhere `EmbeddedAgentSandboxConfig` / `EmbeddedAgentSandboxResolution` is produced:
 
-**`undefined` (or a wire `null`) means the resolver genuinely failed (`'unresolved'`), never "no settings exist".** `resolveEmbeddedAgentSandboxConfig` (`packages/server/src/services/embedded-agent-sandbox-config.ts`) reads four layers (managed, project-local, project-shared, user) and returns a real, non-null `EmbeddedAgentSandboxConfig` -- with empty `bashRules` -- whenever every layer is simply ABSENT (ENOENT at each read). It throws only on a genuine read failure: a non-ENOENT fs error, or `resolveHomeDir`'s throw when the target OS user cannot be resolved. So "absent settings" and "a resolution that failed" are never the same value anywhere in this chain; a caller that sees `undefined` / `null` / `'unresolved'` is observing the second case exclusively, and an unresolved policy may be hiding a `deny` rule it never got to apply -- refusing is the only safe default. This is stated once here, in `bash.ts`'s inline comment, in `types.ts`'s `BuiltinToolContext.bashRules` doc comment, and in `caller-command-execution.ts`'s `BashPolicyUnresolvedError`.
+**`undefined` (or a wire `null`) means the resolver genuinely failed (`'unresolved'`), never "no settings exist".** `resolveEmbeddedAgentSandboxConfig` (`packages/server/src/services/embedded-agent-sandbox-config.ts`) reads four layers (managed, project-local, project-shared, user) and returns a real, non-null `EmbeddedAgentSandboxConfig` -- with empty `bashRules` -- whenever every layer is simply ABSENT (ENOENT at each read). It throws when a file cannot be read (a non-ENOENT fs error, or `resolveHomeDir`'s throw when the target OS user cannot be resolved) or its content cannot be parsed or enforced (see "Resolution never drops a restriction"). So "absent settings" and "a resolution that failed" are never the same value anywhere in this chain; a caller that sees `undefined` / `null` / `'unresolved'` is observing the second case exclusively, and an unresolved policy may be hiding a `deny` rule it never got to apply -- refusing is the only safe default. This is stated once here, in `bash.ts`'s inline comment, in `types.ts`'s `BuiltinToolContext.bashRules` doc comment, and in `caller-command-execution.ts`'s `BashPolicyUnresolvedError`.
 
 **Refusal messages are category-only, never the raw resolver failure string.** `BashPolicyUnresolvedError` (`caller-command-execution.ts`) and the embedded-agent builtin `Bash` tool's own refusal both use a fixed message ("This agent's Bash permission policy could not be resolved; refusing to run this command.") -- the underlying `resolveEmbeddedAgentSandboxConfig` throw reason never reaches the caller, matching how `BashPermissionDeniedError` already surfaces only the matched rule, never arbitrary internal state.
 

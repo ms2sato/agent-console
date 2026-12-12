@@ -41,9 +41,9 @@ export interface EmbeddedAgentSandboxConfig {
 
 /**
  * Caches the outcome of resolving a worker's sandbox policy at activation.
- * `'unresolved'` means the underlying read/merge failed (managed file
- * unreadable for a reason other than absence, elevation mechanism failure,
- * or an ambiguous "exists but cannot be read" result) -- NOT the same as
+ * `'unresolved'` means resolution failed (a settings file
+ * unreadable for a reason other than absence, an elevation or OS-user lookup
+ * failure, or content that cannot be parsed or enforced) -- NOT the same as
  * a successfully resolved config with `enabled: false`. Both are treated
  * identically by any future enforcement gate: neither unblocks the
  * tool-policy block that currently withholds six MCP tools from
@@ -312,6 +312,18 @@ function resolveFilesystemPath(entry: string, kind: SettingsLayerKind, anchors: 
 const TRAILING_GLOBSTAR = /\/\*\*$/;
 
 /**
+ * Whether a `..` segment follows a segment with glob characters, in the entry as
+ * written. The runtime does not enforce a read deny of that shape, and
+ * resolving the `..` lexically would turn the pattern into a different literal
+ * path. Glob characters that come from the base directory are not involved.
+ */
+function climbsOutOfGlob(written: string): boolean {
+  const segments = written.split('/');
+  const firstGlob = segments.findIndex(containsGlobChars);
+  return firstGlob !== -1 && segments.indexOf('..', firstGlob + 1) !== -1;
+}
+
+/**
  * The path to hand the sandbox runtime for a write-side deny. The runtime does
  * not enforce a glob in a write deny, so only a trailing `/**` is accepted (it
  * becomes the directory itself).
@@ -426,6 +438,9 @@ function applyPermissionRule(
 
   const readMatch = READ_RULE.exec(rule);
   if (readMatch) {
+    if (kind === 'deny' && climbsOutOfGlob(readMatch[1])) {
+      throw new SandboxSettingsError(filePath, `the deny rule "${rule}" has ".." after a glob and cannot be enforced`);
+    }
     const path = resolveRulePath(readMatch[1], anchors);
     if (path === null) return;
     if (kind === 'deny') layer.filesystem.denyRead.push(path);
@@ -504,6 +519,9 @@ export function parseClaudeSettingsLayer(
       for (const key of ['denyRead', 'denyWrite'] as const) {
         const name = `sandbox.filesystem.${key}`;
         for (const entry of readDenyList(f[key], name, filePath)) {
+          if (climbsOutOfGlob(entry)) {
+            throw new SandboxSettingsError(filePath, `the "${name}" entry "${entry}" has ".." after a glob and cannot be enforced`);
+          }
           const resolved = resolveFilesystemPath(entry, kind, anchors);
           if (resolved === null) {
             throw new SandboxSettingsError(filePath, `the "${name}" entry "${entry}" has no resolvable path`);
@@ -515,6 +533,7 @@ export function parseClaudeSettingsLayer(
       }
       for (const key of ['allowRead', 'allowWrite'] as const) {
         for (const entry of readAllowList(f[key])) {
+          if (climbsOutOfGlob(entry)) continue;
           const resolved = resolveFilesystemPath(entry, kind, anchors);
           if (resolved !== null) layer.filesystem[key].push(resolved);
         }
