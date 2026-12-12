@@ -653,6 +653,39 @@ describe('ConversationCarryOver', () => {
       expect((err as Error).message).toContain('cannot be identified');
     });
 
+    it('refuses, as a bad request, a running CLI whose record cannot be accepted', async () => {
+      const shell = Bun.spawn(['sh', '-c', 'sleep 30 & echo $!; wait'], { stdout: 'pipe' });
+      const reader = shell.stdout.getReader();
+      const child = Number(new TextDecoder().decode((await reader.read()).value).trim());
+      reader.releaseLock();
+      try {
+        expect(child).toBeGreaterThan(1);
+        const stat = await Bun.file(`/proc/${child}/stat`).text();
+        await homes.write(
+          FROM,
+          `sessions/${child}.json`,
+          JSON.stringify({
+            pid: child,
+            sessionId: ID,
+            cwd: homes.root,
+            procStart: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19],
+            kind: 'interactive',
+            status: 'waiting',
+            waitingFor: 'dialog open',
+          }),
+        );
+
+        const err = await refusal(
+          carryOver().readLiveConversations({ workers: [{ id: 'w1', ptyPid: shell.pid }], username: FROM, cwd: homes.root }),
+        );
+
+        expect(err).toBeInstanceOf(ConversationRefusedError);
+      } finally {
+        if (child > 1) process.kill(child, 'SIGKILL');
+        shell.kill('SIGKILL');
+      }
+    });
+
     it('reports a look-up that did not run as a server failure', async () => {
       await seedConversation();
       const service = carryOver({ runAsUserImpl: (opts) => homes.runAsUserImpl({ ...opts, command: 'exit 9' }) });
