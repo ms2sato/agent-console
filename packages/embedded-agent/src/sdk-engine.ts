@@ -358,6 +358,22 @@ export function spawnClaudeCodeProcess(options: SpawnOptions): SpawnedProcess {
 /** Bound on `Query.accountInfo()` for the `credential-source` event. */
 const ACCOUNT_INFO_TIMEOUT_MS = 5000;
 
+/** `accountInfo()` did not answer within its bound. */
+class AccountInfoTimeoutError extends Error {}
+
+/** A constructor name that may be written to stderr as it is. */
+const SAFE_ERROR_NAME_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
+
+/**
+ * All that is ever said about a failed `accountInfo()`: its kind. The message,
+ * stack and cause may quote account data, so none of them is read.
+ */
+function accountInfoFailureKind(err: unknown): string {
+  if (err instanceof AccountInfoTimeoutError) return 'timeout';
+  const name: unknown = err === null || err === undefined ? undefined : err.constructor?.name;
+  return typeof name === 'string' && SAFE_ERROR_NAME_PATTERN.test(name) ? name : 'Error';
+}
+
 /**
  * `Query.accountInfo()` under a bound. Its own timer rather than the engine's
  * `sleep` seam because this one has to be cleared once the call answers.
@@ -365,7 +381,7 @@ const ACCOUNT_INFO_TIMEOUT_MS = 5000;
 async function accountInfoWithin(query: Query, timeoutMs: number): Promise<AccountInfo> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`accountInfo() did not answer within ${timeoutMs}ms`)), timeoutMs);
+    timer = setTimeout(() => reject(new AccountInfoTimeoutError()), timeoutMs);
   });
   try {
     return await Promise.race([query.accountInfo(), timeout]);
@@ -1615,8 +1631,7 @@ export class SdkEngine implements ClaudeSdkEngine {
       const info = await accountInfoWithin(this.query, this.deps.accountInfoTimeoutMs ?? ACCOUNT_INFO_TIMEOUT_MS);
       account = { accountInfo: 'ok', ...pickAccountFields(info) };
     } catch (err) {
-      // stderr only: the event says `unavailable` and carries no error text.
-      console.warn(`[sdk-engine] accountInfo() unavailable: ${errorMessage(err)}`);
+      console.warn(`accountInfo unavailable: ${accountInfoFailureKind(err)}`);
       account = { accountInfo: 'unavailable' };
     }
     this.deps.emit({ v: 1, type: 'credential-source', ...fromInit, ...account });
@@ -1651,8 +1666,9 @@ export class SdkEngine implements ClaudeSdkEngine {
     // failing `accountInfo()` must never delay or fail the turn. Started before
     // the containment checks below so a fatal does not close the query first.
     if (isFirstInit) {
-      this.reportCredentialSource(message).catch((err) => {
-        console.warn(`[sdk-engine] could not report the credential source: ${errorMessage(err)}`);
+      this.reportCredentialSource(message).catch(() => {
+        // Fixed text: no error that passes through here is safe to quote.
+        console.warn('[sdk-engine] could not report the credential source');
       });
     }
 

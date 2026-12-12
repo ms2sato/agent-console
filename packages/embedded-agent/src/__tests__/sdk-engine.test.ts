@@ -5126,6 +5126,11 @@ describe('SdkEngine — credential-source event', () => {
     ]);
   });
 
+  /** The stderr lines that speak of a failed accountInfo(). */
+  function failureLines(calls: unknown[][]): string[] {
+    return calls.map((c) => c.map(String).join(' ')).filter((line) => line.includes('accountInfo'));
+  }
+
   it("reports accountInfo 'unavailable' with the init fields when the call rejects, and the turn completes", async () => {
     const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
     try {
@@ -5140,8 +5145,7 @@ describe('SdkEngine — credential-source event', () => {
       expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'unavailable' }]);
       expect(eventsOfType(events, 'turn-error')).toHaveLength(0);
       expect(eventsOfType(events, 'state').at(-1)?.state).toBe('idle');
-      // The error text goes to stderr, never into the event.
-      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('account probe failed'))).toBe(true);
+      expect(failureLines(warnSpy.mock.calls)).toEqual(['accountInfo unavailable: Error']);
     } finally {
       warnSpy.mockRestore();
     }
@@ -5164,6 +5168,7 @@ describe('SdkEngine — credential-source event', () => {
 
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'unavailable' }]);
+      expect(failureLines(warnSpy.mock.calls)).toEqual(['accountInfo unavailable: timeout']);
     } finally {
       warnSpy.mockRestore();
     }
@@ -5224,5 +5229,75 @@ describe('SdkEngine — credential-source event', () => {
       },
     ]);
     expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, reported[0]).success).toBe(true);
+  });
+
+  // Mutation measured: writing the error's message to stderr fails this test
+  // ("writes only the error's kind ...").
+  it("writes only the error's kind, never its message, stack or cause", async () => {
+    const marker = 'account-error-marker-91c2';
+    const written: unknown[][] = [];
+    const spies = [
+      spyOn(console, 'warn'),
+      spyOn(console, 'error'),
+      spyOn(console, 'log'),
+      spyOn(console, 'info'),
+      spyOn(console, 'debug'),
+    ].map((spy) => spy.mockImplementation((...args: unknown[]) => void written.push(args)));
+    const stderrSpy = spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      written.push([String(chunk)]);
+      return true;
+    });
+    const stdoutSpy = spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
+      written.push([String(chunk)]);
+      return true;
+    });
+    try {
+      const { engine, events, reported } = start({
+        accountInfo: async () => {
+          const error = new TypeError(`probe ${marker}`, { cause: new Error(`cause ${marker}`) });
+          error.stack = `TypeError: ${marker}\n    at ${marker}`;
+          throw error;
+        },
+      });
+      await engine.runTurn('t1', 'hi');
+      await flush();
+
+      expect(failureLines(written)).toEqual(['accountInfo unavailable: TypeError']);
+      // `Bun.inspect` renders an Error's message, stack and cause.
+      expect(Bun.inspect(written).includes(marker)).toBe(false);
+      expect(JSON.stringify([events, reported]).includes(marker)).toBe(false);
+    } finally {
+      stderrSpy.mockRestore();
+      stdoutSpy.mockRestore();
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  /** An error whose constructor is called `name`. */
+  function errorNamed(name: string): Error {
+    class Renamed extends Error {}
+    Object.defineProperty(Renamed, 'name', { value: name });
+    return new Renamed('unused');
+  }
+
+  // Mutation measured: writing the constructor name unfiltered fails the
+  // 'Error' rows of this table (other characters, empty, over-long).
+  it.each([
+    ['a name with other characters', errorNamed('bad name: x@y'), 'Error'],
+    ['an empty name', errorNamed(''), 'Error'],
+    ['an over-long name', errorNamed('N'.repeat(65)), 'Error'],
+    ['a name at the limit', errorNamed('N'.repeat(64)), 'N'.repeat(64)],
+    ['a rejection with no value', undefined, 'Error'],
+  ])('names the kind for %s', async (_label, rejection, kind) => {
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { reported } = start({ source: [systemInit()], accountInfo: () => Promise.reject(rejection) });
+      await flush();
+
+      expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'unavailable' }]);
+      expect(failureLines(warnSpy.mock.calls)).toEqual([`accountInfo unavailable: ${kind}`]);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
