@@ -9,7 +9,14 @@ import {
   AlertDialogFooter,
   AlertDialogCancel,
 } from '../ui/alert-dialog';
-import { ApiError, ConvertOutcomeUnknownError, convertSessionToShared, getSession, type ConvertToSharedResponse } from '../../lib/api';
+import {
+  ApiError,
+  ConversionFailedError,
+  ConvertOutcomeUnknownError,
+  convertSessionToShared,
+  getSession,
+  type ConvertToSharedResponse,
+} from '../../lib/api';
 import { artifactKeys, bookmarkKeys } from '../../lib/query-keys';
 
 export interface ConvertToSharedDialogProps {
@@ -24,7 +31,10 @@ export interface ConvertToSharedDialogProps {
 type Result =
   | { kind: 'outcome'; response: ConvertToSharedResponse }
   | { kind: 'rejected'; message: string }
-  | { kind: 'conflict'; code: string | undefined; message: string }
+  // `runningAsPreviousOwner` is set only for a conflict raised after the session was paused.
+  | { kind: 'conflict'; code: string | undefined; message: string; runningAsPreviousOwner: boolean | undefined }
+  // The conversion failed and the owner is unchanged.
+  | { kind: 'not-completed'; reason: string; runningAsPreviousOwner: boolean | undefined }
   // The request got no HTTP response, so nobody knows whether the server converted
   // the session. `ownership` is what a follow-up read of the session found.
   | { kind: 'unknown'; cause: 'connection' | 'response'; ownership: 'checking' | 'shared' | 'not-shared' | 'unverified' };
@@ -35,20 +45,42 @@ interface Presentation {
   tone: Tone;
   title: string;
   detail: string;
+  note?: string;
+}
+
+const PAUSED_NOTE = 'The session is paused. Resume it by hand from the dashboard.';
+
+function notCompletedNote(runningAsPreviousOwner: boolean | undefined): string | undefined {
+  if (runningAsPreviousOwner === true) return undefined;
+  return runningAsPreviousOwner === false
+    ? PAUSED_NOTE
+    : 'It is not known whether the session is running. Check it, and resume it by hand if it is paused.';
 }
 
 function presentResult(result: Result, account: string): Presentation {
   if (result.kind === 'rejected') {
     return { tone: 'error', title: 'The session was not converted.', detail: result.message };
   }
+  if (result.kind === 'not-completed') {
+    return {
+      tone: 'error',
+      title: 'The conversion did not complete. The session is still a personal session.',
+      detail: result.reason,
+      note: notCompletedNote(result.runningAsPreviousOwner),
+    };
+  }
   if (result.kind === 'conflict') {
-    return result.code === 'session_already_shared'
-      ? { tone: 'warning', title: 'This session is already a shared session.', detail: result.message }
-      : {
-          tone: 'warning',
-          title: 'Another request changed this session at the same time.',
-          detail: `Nothing was changed by this request. Check the session and try again. (${result.message})`,
-        };
+    if (result.code === 'session_already_shared') {
+      return { tone: 'warning', title: 'This session is already a shared session.', detail: result.message };
+    }
+    const retry = `Check the session and try again. (${result.message})`;
+    return {
+      tone: 'warning',
+      title: 'Another request changed this session at the same time.',
+      // Once the session has been paused, "nothing was changed" is no longer true to say.
+      detail: result.runningAsPreviousOwner === undefined ? `Nothing was changed by this request. ${retry}` : retry,
+      note: result.runningAsPreviousOwner === false ? PAUSED_NOTE : undefined,
+    };
   }
   if (result.kind === 'unknown') {
     const title =
@@ -82,12 +114,12 @@ function presentResult(result: Result, account: string): Presentation {
       return {
         tone: 'warning',
         title: `Converted to ${account}, but the agent has not started yet.`,
-        detail: `The handoff is delivered when the agent starts. ${response.message}`,
+        detail: response.message,
       };
     case 'rolled-back':
       return {
         tone: 'error',
-        title: 'The conversion failed and was reverted. The session keeps running as before.',
+        title: 'The session was not converted. It keeps running as before.',
         detail: response.message,
       };
     case 'rolled-back-paused':
@@ -173,8 +205,12 @@ export function ConvertToSharedDialog({
     try {
       response = await convertSessionToShared(sessionId);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setResult({ kind: 'conflict', code: err.code, message: err.message });
+      if (err instanceof ConversionFailedError && err.code === 'conversion_not_completed') {
+        setResult({ kind: 'not-completed', reason: err.message, runningAsPreviousOwner: err.runningAsPreviousOwner });
+        release();
+      } else if (err instanceof ApiError && err.status === 409) {
+        const runningAsPreviousOwner = err instanceof ConversionFailedError ? err.runningAsPreviousOwner : undefined;
+        setResult({ kind: 'conflict', code: err.code, message: err.message, runningAsPreviousOwner });
         release();
       } else if (err instanceof ApiError) {
         setResult({ kind: 'rejected', message: err.message });
@@ -240,8 +276,10 @@ export function ConvertToSharedDialog({
                 <li>Every team member will be able to operate the session.</li>
                 <li>The output already on screen stays visible.</li>
                 <li>
-                  Claude agents start a new conversation from the session memo, so update the memo first.
+                  Each agent’s conversation is carried over to the shared account, and the team can read it.
                 </li>
+                <li>If a conversation cannot be carried over, the session is not converted.</li>
+                <li>The agent receives a message when the conversion is complete.</li>
                 <li>Artifacts and bookmarks move too.</li>
                 <li>Conditional wakeups are cancelled and must be created again.</li>
                 <li>There is no way back to a personal session in this version.</li>
@@ -253,7 +291,8 @@ export function ConvertToSharedDialog({
         {presentation && (
           <div role="status" className={`mb-4 rounded border p-3 text-sm space-y-2 ${TONE_CLASS[presentation.tone]}`}>
             <p className="font-medium">{presentation.title}</p>
-            <p>{presentation.detail}</p>
+            <p className="break-words">{presentation.detail}</p>
+            {presentation.note && <p>{presentation.note}</p>}
             {cancelledWakeups && (
               <div>
                 {cancelledWakeups.length === 0 ? (

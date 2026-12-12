@@ -243,6 +243,10 @@ service user (`agentconsole`), against target user `alice`:
   session owned by `alice` is converted to the shared account `shared1`; the
   service user, `alice` and `shared1` are all in `agent-console-users`, the one
   group they have in common)
+- `check-conversion-conversation-carry-over.ts alice shared1` (the image's
+  pinned `claude` CLI in `/opt/claude-cli`, against a stub API on loopback: a
+  turn, `/clear`, one turn, conversion to `shared1`, and the resumed CLI sends
+  only the turn after `/clear`; nothing is billed and no login is used)
 
 `--elevation-turn` (requires `--smokes`) additionally runs
 `check-embedded-agent-elevation.ts --turn`: **billable, one real provider turn as

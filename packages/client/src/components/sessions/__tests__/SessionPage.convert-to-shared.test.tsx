@@ -251,6 +251,33 @@ describe('SessionPage convert-to-shared dialog', () => {
     });
   });
 
+  it('a conversion that did not complete shows its reason, and the session stays personal', async () => {
+    await openDialogAndConvert();
+    // The server pauses the session and resumes it as its previous owner.
+    sendAppMessage({ type: 'session-paused', session: pausedSession() });
+    sendAppMessage({ type: 'session-resumed', session: worktreeSession(), activityStates: [] });
+    await act(async () => {
+      finishConvert!(409, {
+        error: 'The conversation could not be carried over (the copy timed out).',
+        code: 'conversion_not_completed',
+        runningAsPreviousOwner: true,
+      });
+    });
+    expect(await screen.findByText(/the copy timed out/)).toBeTruthy();
+    expect(screen.getByText('The conversion did not complete. The session is still a personal session.')).toBeTruthy();
+    expect(screen.queryByText('Another request changed this session at the same time.')).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    });
+    await waitForAbsent(() => screen.queryByText('Every team member will be able to operate the session.'));
+    await act(async () => {
+      fireEvent.click(screen.getByTitle('Session settings'));
+    });
+    // Offered only for a session that is not shared.
+    expect(await screen.findByText('Convert to shared session...')).toBeTruthy();
+  });
+
   it('Close dismisses the result dialog', async () => {
     await openDialogAndConvert();
     await act(async () => {

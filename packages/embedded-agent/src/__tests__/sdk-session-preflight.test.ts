@@ -21,7 +21,8 @@
  */
 import { describe, it, expect } from 'bun:test';
 import type { getSessionInfo, SDKSessionInfo } from '@anthropic-ai/claude-agent-sdk';
-import { probeSdkSession } from '../sdk-session-preflight.js';
+import { probeSdkSession, runProbeSessionMode } from '../sdk-session-preflight.js';
+import { parseSdkSessionProbeOutput } from '@agent-console/shared';
 
 /**
  * A real `SDKSessionInfo`, so the stubs below satisfy `typeof getSessionInfo`
@@ -77,5 +78,31 @@ describe('probeSdkSession', () => {
     const probe = await probeSdkSession('sess-1', '/tmp/work', stub);
     expect(probe).toBe('error');
     expect(probe).not.toBe('not-found');
+  });
+});
+
+describe('runProbeSessionMode', () => {
+  it('writes the verdict line for the requested id and directory', async () => {
+    const lines: string[] = [];
+    const asked: string[][] = [];
+
+    const code = await runProbeSessionMode(
+      ['--probe-session', 'sess-1', '/wt'],
+      (line) => lines.push(line),
+      async (id, cwd) => {
+        asked.push([id, cwd]);
+        return 'not-found';
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(asked).toEqual([['sess-1', '/wt']]);
+    expect(parseSdkSessionProbeOutput(lines.join('\n'))).toBe('not-found');
+  });
+
+  it('exits 2 without probing when an argument is missing', async () => {
+    const lines: string[] = [];
+    expect(await runProbeSessionMode(['--probe-session', 'sess-1'], (line) => lines.push(line))).toBe(2);
+    expect(lines).toEqual([]);
   });
 });

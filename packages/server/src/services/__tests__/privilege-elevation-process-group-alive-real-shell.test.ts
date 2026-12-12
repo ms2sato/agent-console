@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 import {
   isProcessGroupAliveAsUser,
+  probeProcessGroupAsUser,
   type RunAsUserOpts,
   type RunAsUserResult,
   type runAsUser,
@@ -118,6 +119,26 @@ describe.skipIf(Bun.which('setsid') === null || Bun.which('dash') === null)(
     // is written out explicitly here as the polarity comparison.
     const oldFormExit = await runRealShell(`kill -0 -- -${pgid}`);
     expect(oldFormExit).not.toBe(0);
+  });
+
+  it('probeProcessGroupAsUser tells a live group from an ended one by what the real shell says', async () => {
+    const dash = (async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
+      const proc = Bun.spawn(['dash', '-c', opts.command], { stdout: 'pipe', stderr: 'pipe' });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode, timedOut: false, cwdFailed: false };
+    }) as typeof runAsUser;
+
+    expect(await probeProcessGroupAsUser(pgid, null, { runAsUserImpl: dash })).toEqual({ state: 'alive' });
+
+    groupLeader.kill('SIGKILL');
+    await groupLeader.exited;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(await probeProcessGroupAsUser(pgid, null, { runAsUserImpl: dash })).toEqual({ state: 'gone' });
   });
 
   it('kill -s 0 -- -<pgid> fails once the group has actually exited', async () => {

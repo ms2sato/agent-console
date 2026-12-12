@@ -119,8 +119,11 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText('Every team member will be able to operate the session.')).toBeTruthy();
       expect(screen.getByText('The output already on screen stays visible.')).toBeTruthy();
       expect(
-        screen.getByText('Claude agents start a new conversation from the session memo, so update the memo first.'),
+        screen.getByText('Each agent’s conversation is carried over to the shared account, and the team can read it.'),
       ).toBeTruthy();
+      expect(screen.getByText('If a conversation cannot be carried over, the session is not converted.')).toBeTruthy();
+      expect(screen.getByText('The agent receives a message when the conversion is complete.')).toBeTruthy();
+      expect(screen.queryByText(/memo|new conversation/)).toBeNull();
       expect(screen.getByText('Artifacts and bookmarks move too.')).toBeTruthy();
       expect(screen.getByText('Conditional wakeups are cancelled and must be created again.')).toBeTruthy();
       expect(screen.getByText('There is no way back to a personal session in this version.')).toBeTruthy();
@@ -222,18 +225,19 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.queryByText('No conditional wakeups were cancelled.')).toBeNull();
     });
 
-    it('converted-handoff-pending: says the agent has not started and the handoff arrives when it does', async () => {
+    it('converted-handoff-pending: says the agent has not started and shows the server message as is', async () => {
       renderDialog();
       await clickConvert();
       await answer(200, {
         outcome: 'converted-handoff-pending',
         ...session,
         ...report,
-        message: 'The recipient did not start.',
+        message: 'The message will be sent when it next starts, unless the server restarts first.',
       });
 
       expect(await screen.findByText('Converted to team-shared, but the agent has not started yet.')).toBeTruthy();
-      expect(screen.getByText(/delivered when the agent starts\. The recipient did not start\./)).toBeTruthy();
+      expect(screen.getByText('The message will be sent when it next starts, unless the server restarts first.')).toBeTruthy();
+      expect(screen.queryByText(/handoff/i)).toBeNull();
     });
 
     it('rejection: shows the server message', async () => {
@@ -254,6 +258,42 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText(/Nothing was changed by this request/)).toBeTruthy();
     });
 
+    const CONFLICT_TITLE = 'Another request changed this session at the same time.';
+
+    async function answerConflict(extra: Record<string, unknown>) {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Session s was changed', code: 'session_conversion_conflict', ...extra });
+      return screen.findByRole('status');
+    }
+
+    it('conflict before the pause (no running flag): the generic text, with nothing about a pause', async () => {
+      const region = await answerConflict({});
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(
+        screen.getByText('Nothing was changed by this request. Check the session and try again. (Session s was changed)'),
+      ).toBeTruthy();
+      expect(region.textContent).not.toMatch(/paused/);
+    });
+
+    it('conflict after the pause, running again: keeps the cause, claims neither unchanged nor paused', async () => {
+      const region = await answerConflict({ runningAsPreviousOwner: true });
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(screen.getByText('Check the session and try again. (Session s was changed)')).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Nothing was changed|paused/);
+    });
+
+    it('conflict after the pause, not running again: says it is paused and must be resumed by hand', async () => {
+      const region = await answerConflict({ runningAsPreviousOwner: false });
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(screen.getByText('Check the session and try again. (Session s was changed)')).toBeTruthy();
+      expect(screen.getByText('The session is paused. Resume it by hand from the dashboard.')).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Nothing was changed/);
+    });
+
     it('conflict (already shared): says the session is already shared', async () => {
       renderDialog();
       await clickConvert();
@@ -262,7 +302,70 @@ describe('ConvertToSharedDialog', () => {
       expect(await screen.findByText('This session is already a shared session.')).toBeTruthy();
     });
 
-    it('rolled-back: reverted, the session keeps running as before, wakeups still reported', async () => {
+    const REASON = 'Could not copy the conversation: no space left on device';
+    const STILL_PERSONAL = 'The conversion did not complete. The session is still a personal session.';
+    const PAUSED_NOTE = 'The session is paused. Resume it by hand from the dashboard.';
+    const UNCONFIRMED_NOTE =
+      'It is not known whether the session is running. Check it, and resume it by hand if it is paused.';
+
+    async function answerNotCompleted(extra: Record<string, unknown>) {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: REASON, code: 'conversion_not_completed', ...extra });
+      return screen.findByRole('status');
+    }
+
+    it('conversion not completed, running again: the server reason and still personal, no paused or conflict text', async () => {
+      const region = await answerNotCompleted({ runningAsPreviousOwner: true });
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(REASON)).toBeTruthy();
+      expect(region.textContent).not.toMatch(/paused|Another request changed|Nothing was changed/);
+      expect(pending.length).toBe(1);
+    });
+
+    it('conversion refused after an earlier attempt did not stop cleanly: shows that reason as the server sent it', async () => {
+      const reason =
+        'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still ' +
+        'running for it and then remove only /var/lib/agent-console/conversion-manifests/s.stop-unconfirmed on the server before it can be moved.';
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: reason, code: 'conversion_not_completed', runningAsPreviousOwner: true });
+
+      expect(await screen.findByText(reason)).toBeTruthy();
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+    });
+
+    it('conversion not completed, not running again: also says it is paused and must be resumed by hand', async () => {
+      const region = await answerNotCompleted({ runningAsPreviousOwner: false });
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(REASON)).toBeTruthy();
+      expect(screen.getByText(PAUSED_NOTE)).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Another request changed|Nothing was changed/);
+    });
+
+    it.each([
+      ['missing', {}],
+      ['non-boolean', { runningAsPreviousOwner: 'false' }],
+    ])('conversion not completed with a %s running flag: asks to check instead of claiming either state', async (_label, extra) => {
+      await answerNotCompleted(extra);
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(UNCONFIRMED_NOTE)).toBeTruthy();
+      expect(screen.queryByText(PAUSED_NOTE)).toBeNull();
+    });
+
+    it('a 409 without a code keeps the generic conflict text', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Conflict' });
+
+      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(screen.getByText('Nothing was changed by this request. Check the session and try again. (Conflict)')).toBeTruthy();
+    });
+
+    it('rolled-back: not converted, the session keeps running as before, wakeups still reported', async () => {
       renderDialog();
       await clickConvert();
       await answer(500, {
@@ -274,7 +377,7 @@ describe('ConvertToSharedDialog', () => {
       });
 
       expect(
-        await screen.findByText('The conversion failed and was reverted. The session keeps running as before.'),
+        await screen.findByText('The session was not converted. It keeps running as before.'),
       ).toBeTruthy();
       expect(screen.getByText('Resume failed')).toBeTruthy();
       expect(screen.getByText('gh pr checks 12')).toBeTruthy();

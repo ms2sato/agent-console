@@ -56,7 +56,7 @@ import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
-import { expandTemplate } from '../lib/template.js';
+import { agentWorkerEnvVars, expandTemplate } from '../lib/template.js';
 import { computeDefaultBaseSpec } from './git-diff-service.js';
 import { serverConfig } from '../lib/server-config.js';
 import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
@@ -765,10 +765,7 @@ export class WorkerManager {
       // additionalEnvVars: repository + template env vars
       // Base env (getCleanChildProcessEnv) and AGENT_CONSOLE_* conversion
       // are handled internally by UserMode.spawnPty()
-      const additionalEnvVars: Record<string, string> = {
-        ...repositoryEnvVars,
-        ...templateEnv,
-      };
+      const additionalEnvVars = agentWorkerEnvVars(repositoryEnvVars, templateEnv);
 
       // Multi-user mode: mint an MCP bearer token for this worker, write it to
       // a user-owned 0600 file, and inject only the FILE PATH via env. The raw

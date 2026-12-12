@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as fs from 'fs';
+import * as os from 'os';
+import { writeAccountGitConfig } from '../account-git-config.js';
 import * as path from 'path';
 import type { Repository } from '@agent-console/shared';
 import type { CleanupRepositoryPayload } from '@agent-console/shared';
@@ -754,8 +756,47 @@ describe('RepositoryManager', () => {
         );
         expect(bootstrap.command).toContain(`grep -Fxq '${TEST_REPO_DIR}'`);
         expect(bootstrap.command).toContain(
-          `git config --global --add safe.directory '${TEST_REPO_DIR}'`,
+          `LC_ALL=C git config --global --add safe.directory '${TEST_REPO_DIR}'`,
         );
+      });
+
+      it('takes its turn among the other writes to the server account\'s git config', async () => {
+        process.env.AUTH_MODE = 'multi-user';
+        const manager = await getRepositoryManager();
+        let release = () => {};
+        const held = writeAccountGitConfig(
+          os.userInfo().username,
+          () =>
+            new Promise<RunAsUserResult>((resolve) => {
+              release = () => resolve({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false });
+            }),
+        );
+        const bootstraps = () => runAsUserMock.calls.filter((c) => c.command.includes('safe.directory'));
+
+        const registration = manager.registerRepository(TEST_REPO_DIR);
+        await Bun.sleep(50);
+        expect(bootstraps()).toHaveLength(0);
+        release();
+
+        await Promise.all([held, registration]);
+        expect(bootstraps()).toHaveLength(1);
+      });
+
+      it('tries the server\'s write again while the config file is locked', async () => {
+        process.env.AUTH_MODE = 'multi-user';
+        let attempts = 0;
+        runAsUserMock.responder.fn = async (opts) => {
+          if (opts.command.includes('safe.directory') && attempts++ === 0) {
+            const stderr = 'error: could not lock config file /home/server/.gitconfig: File exists\n';
+            return { stdout: '', stderr, exitCode: 255, timedOut: false, cwdFailed: false };
+          }
+          return defaultResponder(opts);
+        };
+        const manager = await getRepositoryManager();
+
+        await manager.registerRepository(TEST_REPO_DIR);
+
+        expect(attempts).toBe(2);
       });
 
       it('does not invoke the safe.directory bootstrap in single-user mode', async () => {

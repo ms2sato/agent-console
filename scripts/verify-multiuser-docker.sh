@@ -71,6 +71,8 @@
 #   - check-shared-account-binding.ts (alice + bob)
 #   - check-session-ownership-conversion.ts (alice = account A owns the personal
 #     session, shared1 = account B, the repository's bound shared account; Issue #2384)
+#   - check-conversion-conversation-carry-over.ts (alice + shared1: the pinned
+#     claude CLI in /opt/claude-cli against a stub API, converted to shared1)
 #   - check-hook-command-elevated-delivery.ts
 #   - check-run-as-user-delivery.ts
 #   - check-spawn-as-user-delivery.ts
@@ -2114,6 +2116,10 @@ if [ "$SMOKES" -eq 1 ]; then
   # members of agent-console-users, docker/sudoers-agentconsole lets the service
   # user switch to them without a password, and git is installed.
   run_smoke "check-session-ownership-conversion" "check-session-ownership-conversion.ts" alice shared1
+  # The conversation follows the conversion: the image's pinned claude CLI
+  # against a stub API (nothing billed), and an embedded claude-sdk worker.
+  # Stdout is shown: it records the CLI versions and what was observed.
+  RUN_SMOKE_SHOW_STDOUT=1 run_smoke "check-conversion-conversation-carry-over" "check-conversion-conversation-carry-over.ts" alice shared1
   # Repository hook commands on the elevated path: newlines, shell variables
   # and a stdin-reading command survive the elevated login shell.
   run_smoke "check-hook-command-elevated-delivery" "check-hook-command-elevated-delivery.ts" alice

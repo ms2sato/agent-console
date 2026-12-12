@@ -1,0 +1,23 @@
+# Expected SHA256 of the Claude Code release binary, per version and
+# architecture, for the verification image only (docker/Dockerfile). Its
+# smokes drive this CLI in the accounts' terminals; the embedded-agent engine
+# keeps the CLI bundled with the Agent SDK.
+#
+# The version is the one the production host's terminals run. docker/fetch-claude.sh
+# downloads ONLY the version listed here, from
+# https://downloads.claude.ai/claude-code-releases/, and refuses to continue if
+# the binary does not hash to the value written below. The manifest.json
+# published next to the release is NOT trusted at build time (it is served from
+# the same place as the binary).
+#
+# Upgrade procedure:
+#   1. Download linux-x64/claude and linux-arm64/claude of the new version from
+#      https://downloads.claude.ai/claude-code-releases/<version>/ and compute
+#      `sha256sum` yourself.
+#   2. Compare with the `checksum` fields of that version's manifest.json; write
+#      the values here only when they agree.
+#   3. Replace the two data lines below (keep exactly ONE version in this file).
+#
+# Format: <version> <arch: x64|aarch64> <sha256>
+2.1.346 x64 b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06
+2.1.346 aarch64 da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb

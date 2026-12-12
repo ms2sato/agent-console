@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import {
+  agentWorkerEnvVars,
   expandTemplate,
   TemplateExpansionError,
 } from '../template.js';
@@ -737,5 +738,15 @@ describe('TemplateExpansionError', () => {
   it('should have correct message', () => {
     const error = new TemplateExpansionError('test message');
     expect(error.message).toBe('test message');
+  });
+});
+
+describe('agentWorkerEnvVars', () => {
+  it("keeps both sources, the agent command's value winning", () => {
+    expect(agentWorkerEnvVars({ A: 'repository', B: 'repository' }, { B: 'template', C: 'template' })).toEqual({
+      A: 'repository',
+      B: 'template',
+      C: 'template',
+    });
   });
 });

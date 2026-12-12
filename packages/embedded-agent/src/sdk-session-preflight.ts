@@ -30,6 +30,11 @@
  * refusal path downstream of it stays reachable.
  */
 import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
+import {
+  SDK_SESSION_PROBE_ARG,
+  formatSdkSessionProbeLine,
+  type SdkSessionProbe,
+} from '@agent-console/shared';
 
 /**
  * The three outcomes of the pre-flight, kept distinct all the way to the
@@ -46,7 +51,7 @@ import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
  * `not-found` is a verdict about the session, `error` is a verdict about
  * nothing at all.
  */
-export type SdkSessionProbe = 'found' | 'not-found' | 'error';
+export type { SdkSessionProbe };
 
 /**
  * Ask the SDK whether it still has `sdkSessionId`.
@@ -83,4 +88,20 @@ export async function probeSdkSession(
     );
     return 'error';
   }
+}
+
+/**
+ * The entry's `--probe-session <id> <cwd>` mode: the same pre-flight, run on
+ * behalf of the server as whichever OS user started this process. Returns the
+ * process exit code. No LLM turn and no loop.
+ */
+export async function runProbeSessionMode(
+  argv: string[],
+  write: (line: string) => void,
+  probe: typeof probeSdkSession = probeSdkSession,
+): Promise<number> {
+  const [flag, sdkSessionId, cwd] = argv;
+  if (flag !== SDK_SESSION_PROBE_ARG || !sdkSessionId || !cwd) return 2;
+  write(formatSdkSessionProbeLine(await probe(sdkSessionId, cwd)));
+  return 0;
 }

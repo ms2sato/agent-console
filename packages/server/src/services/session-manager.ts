@@ -1360,6 +1360,14 @@ export class SessionManager {
     return { ok: true, deferred: true };
   }
 
+  /** Remove the stored notifications of one source before the resume that would deliver them. */
+  async discardDeferredNotifications(sessionId: string, sourceId: string): Promise<void> {
+    const repository = this.deferredNotificationRepository;
+    if (!repository) return;
+    const rows = await repository.listBySession(sessionId);
+    await repository.deleteByIds(rows.filter((row) => row.sourceId === sourceId).map((row) => row.id));
+  }
+
   /**
    * Public form of the paused-target check for producers that look the target
    * session up before reaching the seam (`send_session_message`): the paused
@@ -2599,22 +2607,6 @@ export class SessionManager {
   }
 
   /**
-   * Read a session's memo whether the session is live or paused. `readMemo`
-   * needs the in-memory session; the owner conversion reads the memo of a
-   * session that may already be paused. Null when there is no memo or no such
-   * session.
-   */
-  async readMemoOfLiveOrPausedSession(sessionId: string): Promise<string | null> {
-    const live = this.sessions.get(sessionId);
-    if (live) {
-      return this.memoService.readMemo(sessionId, this.getPathResolverForSession(live));
-    }
-    const persisted = await this.sessionRepository.findById(sessionId);
-    if (!persisted) return null;
-    return this.memoService.readMemo(sessionId, this.getPathResolverForPersistedSession(persisted));
-  }
-
-  /**
    * Update session metadata (title)
    */
   async updateSessionMetadata(
@@ -2649,7 +2641,17 @@ export class SessionManager {
   // resolveSpawnUsername is now an imported standalone function from ./resolve-spawn-username.ts
 
   private async getRepositoryEnvVars(sessionId: string): Promise<Record<string, string>> {
-    const session = this.sessions.get(sessionId);
+    return this.repositoryEnvVarsOf(this.sessions.get(sessionId));
+  }
+
+  /** What a PTY worker of this session gets from its repository, also while the session is paused. */
+  async getWorkerRepositoryEnvVars(sessionId: string): Promise<Record<string, string>> {
+    return this.repositoryEnvVarsOf(this.sessions.get(sessionId) ?? (await this.sessionRepository.findById(sessionId)) ?? undefined);
+  }
+
+  private async repositoryEnvVarsOf(
+    session: InternalSession | PersistedSession | undefined,
+  ): Promise<Record<string, string>> {
     if (!session) {
       return {};
     }
@@ -2690,7 +2692,7 @@ export class SessionManager {
    * and the pause / resume commands.
    */
   private async resolveTemplateVars(
-    session: Extract<InternalSession, { type: 'worktree' }>,
+    session: Pick<Extract<InternalSession, { type: 'worktree' }>, 'locationPath' | 'createdBy'>,
     repositoryPath: string,
   ): Promise<{ worktreeNum: number; branch: string; repo: string; worktreePath: string }> {
     const worktreeNum = await this.repositoryEnvLookup.getWorktreeIndexNumber(session.locationPath);

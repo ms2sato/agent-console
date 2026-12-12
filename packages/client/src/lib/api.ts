@@ -184,6 +184,21 @@ export class ApiError extends Error {
   }
 }
 
+/** A 409 of the convert-to-shared endpoint that reports the state the session was left in. */
+export class ConversionFailedError extends ApiError {
+  /**
+   * `false` means the session is paused. `undefined` means the server did not
+   * say; a conflict raised before the session was paused carries no value.
+   */
+  public readonly runningAsPreviousOwner: boolean | undefined;
+
+  constructor(message: string, status: number, code: string, runningAsPreviousOwner: boolean | undefined) {
+    super(message, status, code);
+    this.name = 'ConversionFailedError';
+    this.runningAsPreviousOwner = runningAsPreviousOwner;
+  }
+}
+
 /**
  * Extract an error message from a failed API response and throw.
  * Attempts to parse JSON with `error` or `message` fields;
@@ -558,13 +573,20 @@ export async function convertSessionToShared(sessionId: string): Promise<Convert
   if (res.ok || res.status >= 500) {
     throw new ConvertOutcomeUnknownError(res.status);
   }
-  const error = body as { error?: string; message?: string; code?: string } | null;
+  const error = body as { error?: string; message?: string; code?: string; runningAsPreviousOwner?: unknown } | null;
   const serverMessage = error?.error?.trim() || error?.message?.trim() || undefined;
-  throw new ApiError(
-    serverMessage ?? (res.statusText ? `Failed to convert session: ${res.statusText}` : 'Failed to convert session'),
-    res.status,
-    error?.code,
-  );
+  const message =
+    serverMessage ?? (res.statusText ? `Failed to convert session: ${res.statusText}` : 'Failed to convert session');
+  // Widened: the 409s are thrown by the route, so its inferred type does not list them.
+  const status: number = res.status;
+  if (
+    status === 409 &&
+    (error?.code === 'conversion_not_completed' || error?.code === 'session_conversion_conflict')
+  ) {
+    const running = error.runningAsPreviousOwner;
+    throw new ConversionFailedError(message, res.status, error.code, typeof running === 'boolean' ? running : undefined);
+  }
+  throw new ApiError(message, res.status, error?.code);
 }
 
 /**

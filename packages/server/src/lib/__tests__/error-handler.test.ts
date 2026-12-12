@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { rootLogger } from '../logger.js';
 import { onApiError } from '../error-handler.js';
-import { ValidationError, NotFoundError, ConflictError, InternalError } from '../errors.js';
+import { ValidationError, NotFoundError, ConflictError, InternalError, ApiError, ConversionNotCompletedError } from '../errors.js';
 
 class ForeignHttpException extends Error {
   readonly status: number;
@@ -113,6 +113,35 @@ describe('Error Handler', () => {
       const body = await res.json() as { error: string };
       expect(body.error).toBe('Type error occurred');
       // Error is logged via Pino logger (not console.error)
+    });
+  });
+
+  describe('a conversion that did not complete', () => {
+    it.each([true, false])('answers the reason, the code and runningAsPreviousOwner=%p', async (running) => {
+      app.get('/test', () => {
+        const error = new ConversionNotCompletedError('the copy failed');
+        error.runningAsPreviousOwner = running;
+        throw error;
+      });
+
+      const res = await app.request('/test');
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error: 'the copy failed',
+        code: 'conversion_not_completed',
+        runningAsPreviousOwner: running,
+      });
+    });
+
+    it('adds the field to no other error', async () => {
+      app.get('/test', () => {
+        throw new ApiError('conflict', 409, 'session_conversion_conflict');
+      });
+
+      const res = await app.request('/test');
+
+      expect(await res.json()).toEqual({ error: 'conflict', code: 'session_conversion_conflict' });
     });
   });
 

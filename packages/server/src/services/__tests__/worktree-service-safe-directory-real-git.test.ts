@@ -62,4 +62,36 @@ describe('WorktreeService safe.directory bootstrap against real git', () => {
       await Bun.file(configFile).delete();
     }
   });
+
+  it('reports an entry as added only when this call added it, and removing it leaves every other value', async () => {
+    await assertRealFs('worktree-service-safe-directory-real-git: added and removed');
+
+    const configFile = `${os.tmpdir()}/safe-directory-test-${crypto.randomUUID()}.gitconfig`;
+    await Bun.write(configFile, '');
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: configFile, GIT_CONFIG_NOSYSTEM: '1' };
+    const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
+      const proc = Bun.spawn(['sh', '-c', opts.command], { env, stdout: 'pipe', stderr: 'pipe' });
+      const stdout = await new Response(proc.stdout).text();
+      const exitCode = await proc.exited;
+      return { stdout, stderr: '', exitCode, timedOut: false, cwdFailed: false };
+    };
+    const stored = async () => {
+      const proc = Bun.spawn(['git', 'config', '--global', '--get-all', 'safe.directory'], { env, stdout: 'pipe' });
+      return (await new Response(proc.stdout).text()).split('\n').filter(Boolean);
+    };
+    try {
+      const service = new WorktreeService({ worktreeRepository: unusedRepository, runAsUserImpl });
+      // A value that the removed path is a prefix of, and a path with pattern characters.
+      await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a.b/child');
+
+      expect(await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a.b')).toEqual({ added: true });
+      expect(await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a.b')).toEqual({ added: false });
+
+      await service.removeSafeDirectoryForUser('shared-acct', '/wt/a.b');
+
+      expect(await stored()).toEqual(['/wt/a.b/child']);
+    } finally {
+      await Bun.file(configFile).delete();
+    }
+  });
 });

@@ -8,37 +8,56 @@
  * session's repository, and the session resumes as that account. Artifacts and
  * bookmarks created by this session move with it; artifact URLs do not change.
  *
- * Precondition (checked before anything else in `run`, before even pausing):
- *   the session must have ZERO conditional wakeups. A session with any
- *   wakeup refuses the conversion outright -- the owner deletes them via
- *   `delete_conditional_wakeup` first. A condition-check process tree's
- *   cancellation on the previous owner's behalf is only best-effort;
- *   refusing to convert while any wakeup exists avoids ever needing to
- *   prove a process tree is gone before handing the worktree to the shared
- *   account.
+ * Preconditions (checked first in `run`, before even pausing):
+ *   - ZERO conditional wakeups. A condition-check process tree's cancellation
+ *     on the previous owner's behalf is only best-effort; refusing to convert
+ *     while any wakeup exists avoids ever needing to prove a process tree is
+ *     gone before handing the worktree to the shared account.
+ *   - no live `run_process` process: pausing does not stop them, so one would
+ *     keep running as the previous owner in a worktree the team can write.
+ *   - every terminal agent worker can be carried over at all (it has a stored
+ *     conversation id and a continue command that takes one).
+ *
+ * The conversation of every agent worker is carried over to the shared account
+ * (`conversation-carry-over.ts`), or the conversion does not happen.
  *
  * Sequence (each numbered step is marked in `run`):
- *   1. pause if running, list the conditional wakeups (read only; always
- *      empty by the precondition above unless one was created in the gap
- *      between the precondition check and this read), compose the handoff
+ *   1. read which conversation each running terminal CLI is in, then pause
  *   2. snapshot the exact previous values (raw rows) and the ids of the rows to move
- *   3. copy (never move) the artifact files to the shared account's directory
- *   4. one transaction: compare-and-set on `created_by`, move rows, write worker fields
- *   5. after commit: delete the old files, cancel the CURRENT wakeup set
- *   6. resume as the shared account
- * A resume failure writes the snapshot back (recorded ids only) and resumes as
- * the previous owner. The agent's conversation is not carried over: terminal agent
- * workers get the fresh-start sentinel, embedded workers a null id.
+ *   3. copy each conversation to the shared account and verify it there as that account
+ *   4. copy (never move) the artifact files to the shared account's directory
+ *   5. one transaction: compare-and-set on `created_by`, move rows, write each worker's conversation id
+ *   6. after commit: delete the old artifact files, cancel the CURRENT wakeup set,
+ *      queue the completion message for the paused session
+ *   7. resume as the shared account, which delivers what was queued
+ * A failure before the commit removes what was copied (conversations, artifact
+ * files, the `safe.directory` entry), resumes as the previous owner and throws.
+ * A failure known to have left the ownership unchanged is a 409 with its reason;
+ * a 5xx means it is not known whether the commit happened.
+ * A resume failure after the commit writes the snapshot back (recorded ids
+ * only), removes the copies and the queued message, and resumes as the previous
+ * owner.
  */
 
 import type { Kysely } from 'kysely';
 import type { AuthMode, ConditionalWakeupInfo, Session } from '@agent-console/shared';
 import type { Database } from '../database/schema.js';
-import { FRESH_START_SDK_SESSION_ID } from './startup-intent.js';
+import {
+  ConversationCarryOverError,
+  ConversationRefusedError,
+  type CarriedConversations,
+  type CarryOverInput,
+  type CarryOverWorker,
+  type ClaudeDirectories,
+  type LiveConversations,
+} from './conversation-carry-over.js';
+import type { QueuedConversionMessage } from './conversion-message-queue.js';
+import { isFreshStartSdkSessionId } from './startup-intent.js';
+import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from './conversion-prompts.js';
 import {
   ApiError,
+  ConversionNotCompletedError,
   ForbiddenError,
-  InternalError,
   NotFoundError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
@@ -91,8 +110,58 @@ export interface SessionOwnershipConversionDeps {
    * personal owner.
    */
   publishPausedSession: (sessionId: string) => Promise<void>;
-  /** Memo content of a live or paused session; null when there is none. */
-  readMemo: (sessionId: string) => Promise<string | null>;
+  /** OS username of the previous owner; null when it cannot be resolved. */
+  resolveUsername: (userId: string) => Promise<string | null>;
+  /** Why a worker cannot be carried over at all, or null; see `ConversationCarryOver`. */
+  findUncarriableReason: (workers: Array<Pick<CarryOverWorker, 'id' | 'type' | 'sdkSessionId' | 'agentId'>>) => string | null;
+  /** Root process of an agent worker's running PTY, or null when it has none. */
+  getAgentPtyPid: (sessionId: string, workerId: string) => number | null;
+  /** Where each side keeps what Claude wrote; throws when that cannot be told. Called before the pause. */
+  resolveClaudeDirectories: (input: {
+    sessionId: string;
+    workers: AgentWorkerSnapshot[];
+    fromUsername: string;
+    toUsername: string;
+    cwd: string;
+  }) => Promise<ClaudeDirectories>;
+  /** The conversation each running CLI records for itself. Throws when one says it cannot be told. */
+  readLiveConversations: (input: {
+    workers: Array<{ id: string; ptyPid: number }>;
+    username: string;
+    cwd: string;
+    directories: ClaudeDirectories;
+  }) => Promise<LiveConversations>;
+  /** Throws unless each running CLI still says what `earlier` holds. The last step before the pause. */
+  confirmLiveConversations: (input: {
+    sessionId: string;
+    workers: Array<{ id: string; ptyPid: number | null }>;
+    username: string;
+    cwd: string;
+    directories: ClaudeDirectories;
+    earlier: LiveConversations;
+  }) => Promise<void>;
+  /** Copy every agent worker's conversation and verify it; see `ConversationCarryOver`. */
+  /** Throws when a running or stored conversation cannot be told. Called before the pause. */
+  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd' | 'directories'>) => Promise<void>;
+  carryOverConversations: (input: CarryOverInput) => Promise<CarriedConversations>;
+  /** `run_process` processes of the session that are running or being started. */
+  countLiveProcesses: (sessionId: string) => number;
+  /**
+   * Store a message for a worker of the PAUSED session; the resume delivers it.
+   * `discard` removes it again.
+   */
+  queueAgentMessage: (sessionId: string, workerId: string, content: string) => QueuedConversionMessage;
+  /** Whether this conversion's agent was asked to prepare for it (so a rollback must tell it). */
+  wasPreparePromptSent: (sessionId: string) => boolean;
+  /**
+   * Bounds of the waits this service makes while the lifecycle lock is held
+   * (the carry-over bounds its own processes).
+   */
+  timeouts?: {
+    usernameMs?: number;
+    ownershipMs?: number;
+    deliveryMs?: number;
+  };
   conditionalWakeups: {
     listWakeups(sessionId?: string): ConditionalWakeupInfo[];
     // ConditionalWakeupManager.deleteWakeupsBySession is async so it can
@@ -103,7 +172,9 @@ export interface SessionOwnershipConversionDeps {
    * Idempotent `safe.directory` entry for `path` in the given OS user's global git config.
    * STRICT: must throw when the entry cannot be established, so the conversion aborts before the commit.
    */
-  bootstrapSafeDirectory: (username: string, path: string) => Promise<void>;
+  bootstrapSafeDirectory: (username: string, path: string) => Promise<{ added: boolean }>;
+  /** Remove the entry again; only called when `bootstrapSafeDirectory` reported it added it. */
+  removeSafeDirectory: (username: string, path: string) => Promise<void>;
   copyArtifactFileImpl?: typeof copyArtifactFile;
   deleteArtifactFileImpl?: typeof deleteArtifactFile;
   now?: () => Date;
@@ -116,7 +187,7 @@ export interface ConversionCaller {
 
 /** Facts every outcome reports, so a caller never has to guess what happened to wakeups or rows. */
 interface ConversionReport {
-  /** Wakeups cancelled after the commit (the set actually cancelled, not only the one the handoff names). */
+  /** Wakeups cancelled after the commit (the set actually cancelled). */
   cancelledWakeups: ConditionalWakeupInfo[];
   /** Always false: a cancelled wakeup is never recreated, not even by a rollback. */
   cancelledWakeupsRestored: false;
@@ -124,7 +195,7 @@ interface ConversionReport {
   movedBookmarkIds: string[];
   /** Artifact rows whose file was missing at copy time (nothing to copy). */
   artifactsWithoutFile: string[];
-  /** The worker that received the handoff, or null when the session has no agent worker. */
+  /** The worker the completion message is addressed to, or null when the session has no agent worker. */
   handoffWorkerId: string | null;
 }
 
@@ -132,21 +203,21 @@ export type ConvertToSharedResult =
   | ({ outcome: 'converted'; session: Session } & ConversionReport)
   | ({
       /**
-       * Ownership changed and the session resumed, but the worker that is to receive the handoff did not
-       * start. The handoff text stays pending and is delivered when that worker next activates.
+       * Ownership changed and the session resumed, but the worker that had no conversation yet, and
+       * receives the completion message as its first prompt, did not start.
        */
       outcome: 'converted-handoff-pending';
       session: Session;
       message: string;
     } & ConversionReport)
   | ({
-      /** The resume under the shared account failed; ownership was reverted and the session runs as the previous owner. */
+      /** The resume under the shared account failed and ownership was reverted. The session runs as the previous owner. */
       outcome: 'rolled-back';
       session: Session;
       message: string;
     } & ConversionReport)
   | ({
-      /** Ownership was reverted, and the second resume failed too: the session is paused. */
+      /** As `rolled-back`, but the session is paused: it could not be resumed. */
       outcome: 'rolled-back-paused';
       message: string;
     } & ConversionReport)
@@ -168,6 +239,8 @@ interface AgentWorkerSnapshot {
   type: 'agent' | 'embedded-agent';
   createdAt: string;
   sdkSessionId: string | null;
+  agentId: string | null;
+  embeddedAgentId: string | null;
   deliverInitialPromptOnActivation: number | null;
 }
 
@@ -179,7 +252,16 @@ interface Snapshot {
 }
 
 /**
- * The worker that receives the handoff: the first-created embedded agent
+ * A new conversation's first prompt: `message`, followed by the session's
+ * original prompt when that is still waiting to be delivered.
+ */
+function composeInitialPrompt(message: string, originalPrompt: string | null, originalDelivered: number | null): string {
+  const pending = originalDelivered !== 1 && originalPrompt !== null && originalPrompt.trim().length > 0;
+  return pending ? `${message}\n\n---\n\n${originalPrompt}` : message;
+}
+
+/**
+ * The worker the conversion's messages are addressed to: the first-created embedded agent
  * worker when there is one, else the first-created terminal agent worker.
  * `workers` must already be in creation order.
  */
@@ -189,61 +271,60 @@ export function selectHandoffRecipient<T extends { id: string; type: 'agent' | '
   return workers.find((w) => w.type === 'embedded-agent') ?? workers.find((w) => w.type === 'agent') ?? null;
 }
 
-export interface HandoffInput {
-  convertedByUsername: string;
-  convertedAt: Date;
-  memo: string | null;
-  /** The list read in step 1, before the pause's effect on it matters. */
-  wakeups: ConditionalWakeupInfo[];
-}
+const USERNAME_TIMEOUT_MS = 10_000;
+const OWNERSHIP_TIMEOUT_MS = 10_000;
+const DELIVERY_TIMEOUT_MS = 60_000;
 
-/** The handoff text delivered to the new conversation (spec: "Handoff"). */
-export function composeConversionHandoff(input: HandoffInput): string {
-  const memo = input.memo !== null && input.memo.trim().length > 0 ? input.memo : '(none left)';
-  const wakeups =
-    input.wakeups.length === 0
-      ? '(none)'
-      : input.wakeups
-          .map(
-            (w) =>
-              `- ${w.id} (worker ${w.workerId}, every ${w.intervalSeconds}s${w.timeoutSeconds ? `, timeout ${w.timeoutSeconds}s` : ''}): ` +
-              `condition ${JSON.stringify(w.conditionScript)}, on true ${JSON.stringify(w.onTrueMessage)}`,
-          )
-          .join('\n');
-  return [
-    'This session was converted from a personal session to a shared session.',
-    `Converted by ${input.convertedByUsername} at ${input.convertedAt.toISOString()}.`,
-    'It now runs as the shared account of this repository. The previous conversation with the agent is not carried over: you are starting a new conversation, and the memo below is the handoff.',
-    '',
-    '## Session memo',
-    memo,
-    '',
-    '## Conditional wakeups that were cancelled (they are not restored; recreate any you still need)',
-    wakeups,
-    '',
-    'Known limit: files the previous owner created in the worktree with mode 0600 or 0700 were not changed, so the shared account may not be able to read or write them.',
-  ].join('\n');
+/** `work`, or a rejection once `ms` has passed. The work itself is not cancelled. */
+function runningProcessesRefusal(count: number): string {
+  return `This session has ${count} running process(es) started with run_process. Stop them before converting.`;
 }
 
 /**
- * The initial prompt after the conversion: if the original prompt was already
- * delivered the handoff replaces it; if it is still pending the handoff goes
- * before it.
+ * For a failure that left the ownership unchanged: the caller's mistakes and
+ * conflicts (4xx) as they are, anything else as `ConversionNotCompletedError`.
  */
-export function composeInitialPromptWithHandoff(
-  handoff: string,
-  originalPrompt: string | null,
-  originalDelivered: number | null,
-): string {
-  const pending = originalDelivered !== 1 && originalPrompt !== null && originalPrompt.trim().length > 0;
-  return pending ? `${handoff}\n\n---\n\n${originalPrompt}` : handoff;
+function asNotCompleted(err: unknown): unknown {
+  if (err instanceof ApiError && err.statusCode < 500) return err;
+  return new ConversionNotCompletedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
+}
+
+/** The conversation that was carried for a worker: null when none was, or it starts a new one. */
+function carriedConversationId(sdkSessionIds: Map<string, string | null>, workerId: string): string | null {
+  const id = sdkSessionIds.get(workerId) ?? null;
+  return id === null || isFreshStartSdkSessionId(id) ? null : id;
+}
+
+async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class SessionOwnershipConversionService {
   constructor(private readonly deps: SessionOwnershipConversionDeps) {}
 
   async convert(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
-    const target = await this.authorize(sessionId, caller);
+    try {
+      return await this.convertExclusively(sessionId, caller);
+    } catch (err) {
+      if (err instanceof ConversionNotCompletedError) {
+        logger.error({ sessionId, err }, 'The session was not converted');
+      }
+      throw err;
+    }
+  }
+
+  private async convertExclusively(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
+    const target = await this.authorize(sessionId, caller).catch((err: unknown) => {
+      throw asNotCompleted(err);
+    });
 
     // One lifecycle exclusion shared with ordinary resume: rejects
     // immediately (no wait) whether the lock is held by another conversion or by
@@ -257,6 +338,11 @@ export class SessionOwnershipConversionService {
     }
     try {
       return await this.run(target, caller);
+    } catch (err) {
+      if (err instanceof ConversionNotCompletedError) {
+        err.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, target.session.createdBy!);
+      }
+      throw err;
     } finally {
       this.deps.releaseLifecycleLock(sessionId);
     }
@@ -317,53 +403,82 @@ export class SessionOwnershipConversionService {
     const sessionId = session.id;
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
-    const now = this.deps.now ?? (() => new Date());
 
-    // Precondition: refuse outright while the session has any conditional
-    // wakeup, before pausing or touching anything else. The owner deletes
-    // wakeups via `delete_conditional_wakeup` first. Checked here (inside
-    // `run`), not in `authorize`: a wakeup can be created in the gap between
-    // `authorize` resolving the target and `run` actually starting, and this
-    // check must see the LIVE state at the moment the conversion commits to
-    // proceeding.
-    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
-    if (existingWakeups.length > 0) {
-      throw new ValidationError(
-        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
-      );
-    }
+    const { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
+      session,
+      previousOwnerId,
+      sharedUsername,
+    ).catch((err: unknown) => {
+      throw asNotCompleted(err);
+    });
 
     let snapshot: Snapshot | undefined;
-    let handoffWorkerId: string | null = null;
+    let carried: CarriedConversations | undefined;
+    let recipient: AgentWorkerSnapshot | null = null;
+    let freshPrompt: string | null = null;
+    let addedSafeDirectory = false;
     const artifactsWithoutFile: string[] = [];
     const sharedCopies: string[] = [];
+    /** The subset of `sharedCopies` this run wrote; only these are removed when nothing is converted. */
+    const newSharedCopies: string[] = [];
+    let commitAttempted = false;
+    let pastPause = false;
 
     try {
-      // Step 1: pause if running, list wakeups (read only), compose the handoff.
+      // A `/clear` needs a running CLI: nothing started after this is one.
+      const resolvedUntil = this.clockMs();
       if (wasRunning) {
         const { paused } = await this.deps.pauseSession(sessionId);
         if (!paused) {
           throw new SessionConversionConflictError(sessionId, 'the session could not be paused');
         }
       }
-      const memo = await this.deps.readMemo(sessionId);
-      const listedWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
-      const handoff = composeConversionHandoff({
-        convertedByUsername: caller.username,
-        convertedAt: now(),
-        memo,
-        wakeups: listedWakeups,
-      });
+      pastPause = true;
 
       // Step 2: snapshot the exact previous values and the ids to move.
       snapshot = await this.readSnapshot(sessionId, previousOwnerId);
+      recipient = selectHandoffRecipient(snapshot.workers);
+      // Nothing was checked for a worker that appeared since: its conversation would be left behind.
+      if (snapshot.workers.some((worker) => !readWorkerIds.has(worker.id))) {
+        throw new ConversationCarryOverError('a worker was added while the conversion was starting; retry');
+      }
+
+      // Step 3: carry the conversations over. A session with no agent worker has none.
+      if (snapshot.workers.length > 0 && fromUsername !== null) {
+        carried = await this.deps.carryOverConversations({
+          sessionId,
+          workers: snapshot.workers.map((worker) => ({
+            ...worker,
+            liveSessionId: liveConversations.get(worker.id)?.sessionId,
+          })),
+          fromUsername,
+          toUsername: sharedUsername,
+          cwd: session.locationPath,
+          directories,
+          resolvedSince,
+          resolvedUntil,
+          isOwnedByPreviousOwner: () =>
+            withinBound(
+              this.isOwnedBy(sessionId, previousOwnerId),
+              this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+            ),
+        });
+      }
+      // A terminal recipient with no conversation yet gets the message as its first prompt.
+      if (recipient?.type === 'agent' && isFreshStartSdkSessionId(carried?.sdkSessionIds.get(recipient.id) ?? null)) {
+        freshPrompt = composeInitialPrompt(
+          composeConversionCompleteMessage(sharedUsername),
+          snapshot.session.initialPrompt,
+          snapshot.session.initialPromptDelivered,
+        );
+      }
 
       // The shared account needs git's ownership check to pass in the worktree
       // (idempotent). Done before the commit so that an ordinary resume after
       // a stop between the commit and our own resume finds it in place.
-      await this.deps.bootstrapSafeDirectory(sharedUsername, session.locationPath);
+      ({ added: addedSafeDirectory } = await this.deps.bootstrapSafeDirectory(sharedUsername, session.locationPath));
 
-      // Step 3: copy, never move.
+      // Step 4: copy, never move.
       const copy = this.deps.copyArtifactFileImpl ?? copyArtifactFile;
       for (const artifactId of snapshot.artifactIds) {
         const result = await copy(previousOwnerId, sharedUserId, artifactId);
@@ -371,26 +486,62 @@ export class SessionOwnershipConversionService {
           artifactsWithoutFile.push(artifactId);
         } else {
           sharedCopies.push(artifactId);
+          if (result === 'copied') newSharedCopies.push(artifactId);
         }
       }
 
-      // Step 4: one transaction.
-      const recipient = selectHandoffRecipient(snapshot.workers);
-      handoffWorkerId = recipient?.id ?? null;
-      await this.commit(sessionId, session.repositoryId, previousOwnerId, sharedUserId, caller.id, snapshot, handoff, recipient?.id ?? null);
+      // Step 5: one transaction.
+      commitAttempted = true;
+      await this.commit({
+        sessionId,
+        repositoryId: session.repositoryId,
+        previousOwnerId,
+        sharedUserId,
+        convertedById: caller.id,
+        snapshot,
+        sdkSessionIds: carried?.sdkSessionIds ?? new Map(),
+        freshRecipient: freshPrompt === null || recipient === null ? null : { workerId: recipient.id, prompt: freshPrompt },
+      });
     } catch (err) {
-      return await this.failBeforeCommit(sessionId, wasRunning, err);
-    }
-
-    // Step 5: after commit, delete the old files, then cancel the CURRENT wakeup set.
-    const remove = this.deps.deleteArtifactFileImpl ?? deleteArtifactFile;
-    for (const artifactId of sharedCopies) {
+      // First, and before the session is resumed: what is resumed is what the row says.
+      if (carried && snapshot) await this.keepCarriedIds(sessionId, previousOwnerId, snapshot.workers, carried.sdkSessionIds);
+      // A lost race: the winner copied to the same paths, so what is there may be its own.
+      // Unknown counts as owned: leaving copies behind is better than removing a winner's.
+      const owned = await withinBound(
+        this.isOwnedBy(sessionId, sharedUserId),
+        this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+      ).catch((ownershipErr: unknown) => {
+        logger.warn({ sessionId, err: ownershipErr }, 'Could not check the owner; keeping what was copied');
+        return true;
+      });
+      if (!owned) {
+        await carried?.remove();
+        await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
+        if (addedSafeDirectory) {
+          try {
+            await this.deps.removeSafeDirectory(sharedUsername, session.locationPath);
+          } catch (removeErr) {
+            logger.warn({ sessionId, err: removeErr }, "Failed to remove the shared account's safe.directory entry");
+          }
+        }
+      }
+      // While still paused, so that the resume delivers it.
+      await this.queueRolledBackNotice(sessionId, recipient?.id ?? null, fromUsername);
+      // A commit that threw while the row no longer names the previous owner
+      // (or cannot be read) may have happened.
+      const ownershipUnchanged = !(commitAttempted && owned);
       try {
-        await remove(previousOwnerId, artifactId);
-      } catch (err) {
-        logger.warn({ sessionId, artifactId, err }, 'Failed to delete the previous owner copy of a moved artifact');
+        return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
+      } catch (failure) {
+        if (pastPause && failure instanceof SessionConversionConflictError) {
+          failure.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, previousOwnerId);
+        }
+        throw failure;
       }
     }
+
+    // Step 6: after commit, delete the old files, then cancel the CURRENT wakeup set.
+    await this.deleteCopies(sessionId, previousOwnerId, sharedCopies);
     // The records are removed by the cancellation below; report them as what the
     // cancellation made them, not as the snapshot ('suspended') they were read in.
     const cancelledWakeups = this.deps.conditionalWakeups
@@ -404,24 +555,31 @@ export class SessionOwnershipConversionService {
       movedArtifactIds: snapshot.artifactIds,
       movedBookmarkIds: snapshot.bookmarkIds,
       artifactsWithoutFile,
-      handoffWorkerId,
+      handoffWorkerId: recipient?.id ?? null,
     };
 
-    // Step 6: resume as the shared account.
+    // The resume delivers what is stored now.
+    const queued =
+      recipient !== null && freshPrompt === null
+        ? await this.queueMessage(sessionId, recipient.id, composeConversionCompleteMessage(sharedUsername))
+        : undefined;
+
+    // Step 7: resume as the shared account.
     let resumeError: unknown = null;
     try {
       const resumed = await this.deps.resumeSession(sessionId);
       if (resumed) {
-        const recipient = handoffWorkerId === null ? undefined : resumed.session.workers.find((w) => w.id === handoffWorkerId);
-        // Pending only while the handoff is still owed: an embedded worker can take it and exit
-        // before this session is built, and a delivered prompt is never delivered again.
-        if (recipient && 'activated' in recipient && !recipient.activated && resumed.session.initialPromptDelivered !== true) {
+        const started = recipient === null ? undefined : resumed.session.workers.find((w) => w.id === recipient.id);
+        // The conversion stands.
+        await carried?.keep();
+        // Pending only while the prompt is still owed: a delivered prompt is never delivered again.
+        if (freshPrompt !== null && started && 'activated' in started && !started.activated && resumed.session.initialPromptDelivered !== true) {
           return {
             outcome: 'converted-handoff-pending',
             session: resumed.session,
             message:
-              'The ownership change is complete and the session is running, but the worker that receives the handoff did not start. ' +
-              'The handoff text is still pending and will be delivered when that worker next activates.',
+              'The ownership change is complete and the session is running, but the agent that receives the completion message did not start. ' +
+              'The message is still pending and will be delivered when that agent next starts.',
             ...report,
           };
         }
@@ -438,10 +596,193 @@ export class SessionOwnershipConversionService {
       previousOwnerId,
       sharedUserId,
       snapshot,
+      carried,
+      queued,
+      recipientWorkerId: recipient?.id ?? null,
+      previousOwnerName: fromUsername,
       sharedCopies,
+      newSharedCopies,
       report,
       resumeFailure: resumeError instanceof Error ? resumeError.message : 'the session could not be resumed',
     });
+  }
+
+  /** Everything decided while the session is still untouched. */
+  private async preflight(
+    session: ConvertibleSessionInfo,
+    previousOwnerId: string,
+    sharedUsername: string,
+  ): Promise<{
+    fromUsername: string | null;
+    /** The agent workers the checks here were made for. */
+    readWorkerIds: Set<string>;
+    liveConversations: LiveConversations;
+    resolvedSince: number;
+    directories: ClaudeDirectories;
+  }> {
+    const sessionId = session.id;
+
+    // Precondition: refuse outright while the session has any conditional
+    // wakeup, before pausing or touching anything else. The owner deletes
+    // wakeups via `delete_conditional_wakeup` first. Checked here, after
+    // and not in `authorize`: a wakeup can be created in the gap between
+    // `authorize` resolving the target and the conversion starting, and this
+    // check must see the LIVE state at the moment the conversion commits to
+    // proceeding.
+    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
+    if (existingWakeups.length > 0) {
+      throw new ValidationError(
+        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
+      );
+    }
+
+    // `run_process` processes survive a pause.
+    const liveProcesses = this.deps.countLiveProcesses(sessionId);
+    if (liveProcesses > 0) throw new ValidationError(runningProcessesRefusal(liveProcesses));
+    const agentWorkers = await this.readAgentWorkers(sessionId);
+    const uncarriable = this.deps.findUncarriableReason(agentWorkers);
+    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
+
+    let fromUsername: string | null = null;
+    let lookupError: unknown;
+    let liveConversations: LiveConversations = new Map();
+    let directories: ClaudeDirectories = {};
+    // Step 1: what each running CLI is in can only be read while it runs.
+    // Taken before the read.
+    let resolvedSince = this.clockMs();
+    if (agentWorkers.length > 0) {
+      fromUsername = await withinBound(
+        this.deps.resolveUsername(previousOwnerId),
+        this.deps.timeouts?.usernameMs ?? USERNAME_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        lookupError = err;
+        return null;
+      });
+      if (fromUsername === null) {
+        throw new ConversationCarryOverError("the previous owner's OS account could not be resolved", { cause: lookupError });
+      }
+      directories = await this.deps.resolveClaudeDirectories({
+        sessionId,
+        workers: agentWorkers,
+        fromUsername,
+        toUsername: sharedUsername,
+        cwd: session.locationPath,
+      });
+      resolvedSince = this.clockMs();
+      const running = agentWorkers.flatMap((worker) => {
+        const ptyPid = worker.type === 'agent' ? this.deps.getAgentPtyPid(sessionId, worker.id) : null;
+        return ptyPid === null ? [] : [{ id: worker.id, ptyPid }];
+      });
+      if (running.length > 0) {
+        liveConversations = await this.deps.readLiveConversations({
+          workers: running,
+          username: fromUsername,
+          cwd: session.locationPath,
+          directories,
+        });
+      }
+      await this.deps.refuseUnresolvableConversations({
+        sessionId,
+        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id)?.sessionId })),
+        fromUsername,
+        cwd: session.locationPath,
+        directories,
+      });
+      // Last, right before the pause: a conversation switched since the first read is refused.
+      await this.deps.confirmLiveConversations({
+        sessionId,
+        workers: agentWorkers.flatMap((worker) =>
+          worker.type === 'agent' ? [{ id: worker.id, ptyPid: this.deps.getAgentPtyPid(sessionId, worker.id) }] : [],
+        ),
+        username: fromUsername,
+        cwd: session.locationPath,
+        directories,
+        earlier: liveConversations,
+      });
+    }
+
+    const readWorkerIds = new Set(agentWorkers.map((worker) => worker.id));
+    return { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories };
+  }
+
+  /** The system clock in production, which the CLI stamps its transcripts from. */
+  private clockMs(): number {
+    return (this.deps.now ?? (() => new Date()))().getTime();
+  }
+
+  /**
+   * A failure to store a message must not change what the conversion reports:
+   * the database fact already stands. It is not retried.
+   */
+  private async queueMessage(sessionId: string, workerId: string, content: string): Promise<QueuedConversionMessage | undefined> {
+    let message: QueuedConversionMessage | undefined;
+    try {
+      message = this.deps.queueAgentMessage(sessionId, workerId, content);
+      await withinBound(message.stored, this.deliveryMs);
+    } catch (err) {
+      logger.error(
+        { sessionId, workerId, err },
+        'Could not queue the conversion message; the agent may continue without being told that its account changed',
+      );
+      // A write still in flight must not publish later.
+      await this.discardMessage(sessionId, message);
+    }
+    return message;
+  }
+
+  private get deliveryMs(): number {
+    return this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS;
+  }
+
+  private async discardMessage(sessionId: string, message: QueuedConversionMessage | undefined): Promise<void> {
+    if (!message) return;
+    try {
+      await withinBound(message.discard(), this.deliveryMs);
+    } catch (err) {
+      logger.warn({ sessionId, err }, 'Failed to discard the queued conversion message');
+    }
+  }
+
+  private async queueRolledBackNotice(sessionId: string, workerId: string | null, previousOwnerName: string | null): Promise<void> {
+    // There is a name whenever there is a worker to tell.
+    if (workerId === null || previousOwnerName === null || !this.deps.wasPreparePromptSent(sessionId)) return;
+    await this.queueMessage(sessionId, workerId, composeConversionRolledBackMessage(previousOwnerName));
+  }
+
+  /** Best effort: a copy left behind is logged, never a reason to fail. */
+  private async deleteCopies(sessionId: string, userId: string, artifactIds: string[]): Promise<void> {
+    const remove = this.deps.deleteArtifactFileImpl ?? deleteArtifactFile;
+    for (const artifactId of artifactIds) {
+      try {
+        await remove(userId, artifactId);
+      } catch (err) {
+        logger.warn({ sessionId, userId, artifactId, err }, 'Failed to delete a copy of a moved artifact');
+      }
+    }
+  }
+
+  private async isOwnedBy(sessionId: string, userId: string): Promise<boolean> {
+    const row = await this.deps.db
+      .selectFrom('sessions')
+      .where('id', '=', sessionId)
+      .select('created_by')
+      .executeTakeFirst();
+    return row?.created_by === userId;
+  }
+
+  /**
+   * Whether the session is running as the previous owner: undefined unless its
+   * row is read and still names that owner.
+   */
+  private async runningAsPreviousOwner(sessionId: string, previousOwnerId: string): Promise<boolean | undefined> {
+    const owns = await withinBound(
+      this.isOwnedBy(sessionId, previousOwnerId),
+      this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+    ).catch((err: unknown) => {
+      logger.warn({ sessionId, err }, 'Could not check the owner of a session that was not converted');
+      return false;
+    });
+    return owns ? this.deps.isSessionLive(sessionId) : undefined;
   }
 
   /** A failure before the commit changed no row: resume what we paused, then surface the error. */
@@ -458,13 +799,49 @@ export class SessionOwnershipConversionService {
     }
     if (resumeNote === '') throw err;
     if (err instanceof SessionConversionConflictError) {
-      throw new SessionConversionConflictError(sessionId, `${err.message}; ${resumeNote}`);
+      // The message already names the session and the conflict; a new one would say both again.
+      err.message = `${err.message}; ${resumeNote}`;
+      throw err;
     }
     const message = err instanceof Error ? err.message : 'unknown error';
+    if (err instanceof ConversionNotCompletedError) {
+      throw new ConversionNotCompletedError(`${message}; ${resumeNote}`, { cause: err.cause ?? err });
+    }
     if (err instanceof ApiError) {
       throw new ApiError(`${message}; ${resumeNote}`, err.statusCode, err.code);
     }
-    throw new InternalError(`${message}; ${resumeNote}`);
+    // The server does not know whether it committed: stays a 5xx.
+    throw new Error(`${message}; ${resumeNote}`, { cause: err });
+  }
+
+  /** The session's agent workers, in creation order. */
+  private async readAgentWorkers(sessionId: string): Promise<AgentWorkerSnapshot[]> {
+    const workerRows = await this.deps.db
+      .selectFrom('workers')
+      .where('session_id', '=', sessionId)
+      .where('type', 'in', ['agent', 'embedded-agent'])
+      .select([
+        'id',
+        'type',
+        'created_at',
+        'sdk_session_id',
+        'agent_id',
+        'embedded_agent_id',
+        'deliver_initial_prompt_on_activation',
+      ])
+      .execute();
+    return workerRows
+      .map((w, index) => ({ w, index }))
+      .sort((a, b) => (a.w.created_at < b.w.created_at ? -1 : a.w.created_at > b.w.created_at ? 1 : a.index - b.index))
+      .map(({ w }) => ({
+        id: w.id,
+        type: w.type as 'agent' | 'embedded-agent',
+        createdAt: w.created_at,
+        sdkSessionId: w.sdk_session_id,
+        agentId: w.agent_id,
+        embeddedAgentId: w.embedded_agent_id,
+        deliverInitialPromptOnActivation: w.deliver_initial_prompt_on_activation,
+      }));
   }
 
   /** Step 2. Raw rows, so that a rollback writes back exactly what was there. */
@@ -481,22 +858,7 @@ export class SessionOwnershipConversionService {
       throw new SessionConversionConflictError(sessionId, 'the owner changed');
     }
 
-    const workerRows = await db
-      .selectFrom('workers')
-      .where('session_id', '=', sessionId)
-      .where('type', 'in', ['agent', 'embedded-agent'])
-      .select(['id', 'type', 'created_at', 'sdk_session_id', 'deliver_initial_prompt_on_activation'])
-      .execute();
-    const workers: AgentWorkerSnapshot[] = workerRows
-      .map((w, index) => ({ w, index }))
-      .sort((a, b) => (a.w.created_at < b.w.created_at ? -1 : a.w.created_at > b.w.created_at ? 1 : a.index - b.index))
-      .map(({ w }) => ({
-        id: w.id,
-        type: w.type as 'agent' | 'embedded-agent',
-        createdAt: w.created_at,
-        sdkSessionId: w.sdk_session_id,
-        deliverInitialPromptOnActivation: w.deliver_initial_prompt_on_activation,
-      }));
+    const workers = await this.readAgentWorkers(sessionId);
 
     const artifactIds = (
       await db
@@ -528,23 +890,31 @@ export class SessionOwnershipConversionService {
     };
   }
 
-  /** Step 4. Every database write of the conversion, in one transaction. */
-  private async commit(
-    sessionId: string,
-    repositoryId: string,
-    previousOwnerId: string,
-    sharedUserId: string,
-    convertedById: string,
-    snapshot: Snapshot,
-    handoff: string,
-    recipientWorkerId: string | null,
-  ): Promise<void> {
+  /**
+   * Step 5. Every database write of the conversion, in one transaction. The
+   * initial prompt is left alone unless the recipient starts a new conversation
+   * (`freshRecipient`): a carried conversation is continued, not prompted.
+   */
+  private async commit(args: {
+    sessionId: string;
+    repositoryId: string;
+    previousOwnerId: string;
+    sharedUserId: string;
+    convertedById: string;
+    snapshot: Snapshot;
+    sdkSessionIds: Map<string, string | null>;
+    freshRecipient: { workerId: string; prompt: string } | null;
+  }): Promise<void> {
+    const { sessionId, repositoryId, previousOwnerId, sharedUserId, convertedById, snapshot, sdkSessionIds, freshRecipient } = args;
     const updatedAt = (this.deps.now ?? (() => new Date()))().toISOString();
     await this.deps.db.transaction().execute(async (trx) => {
       // Someone resumed the paused session since step 1: its in-memory owner would no longer match the row.
       if (this.deps.isSessionLive(sessionId)) {
         throw new SessionConversionConflictError(sessionId, 'the session was resumed during the conversion');
       }
+      // Another session's caller can start a process for this one while it is paused.
+      const liveProcesses = this.deps.countLiveProcesses(sessionId);
+      if (liveProcesses > 0) throw new ConversionNotCompletedError(runningProcessesRefusal(liveProcesses));
 
       // The repository may have been rebound to another account since `authorize`
       // captured the binding; read it inside the transaction, before any write.
@@ -560,18 +930,8 @@ export class SessionOwnershipConversionService {
         );
       }
 
-      // The handoff only has a recipient when the session has an agent worker.
       const promptFields =
-        recipientWorkerId === null
-          ? {}
-          : {
-              initial_prompt: composeInitialPromptWithHandoff(
-                handoff,
-                snapshot.session.initialPrompt,
-                snapshot.session.initialPromptDelivered,
-              ),
-              initial_prompt_delivered: 0,
-            };
+        freshRecipient === null ? {} : { initial_prompt: freshRecipient.prompt, initial_prompt_delivered: 0 };
       const updated = await trx
         .updateTable('sessions')
         .set({ created_by: sharedUserId, initiated_by: convertedById, updated_at: updatedAt, ...promptFields })
@@ -601,15 +961,24 @@ export class SessionOwnershipConversionService {
           .execute();
       }
 
-      for (const worker of snapshot.workers) {
+      // The session has one initial prompt: only its new recipient may take it.
+      if (freshRecipient !== null) {
+        for (const worker of snapshot.workers) {
+          await trx
+            .updateTable('workers')
+            .set({ deliver_initial_prompt_on_activation: worker.id === freshRecipient.workerId ? 1 : 0 })
+            .where('id', '=', worker.id)
+            .where('session_id', '=', sessionId)
+            .execute();
+        }
+      }
+
+      // The id of the carried conversation: a `/clear` may have moved it past the stored one.
+      for (const [workerId, sdkSessionId] of sdkSessionIds) {
         await trx
           .updateTable('workers')
-          .set({
-            // Terminal agent: the sentinel (a null id would render a bare `-c`). Embedded: plain null.
-            sdk_session_id: worker.type === 'agent' ? FRESH_START_SDK_SESSION_ID : null,
-            deliver_initial_prompt_on_activation: worker.id === recipientWorkerId ? 1 : 0,
-          })
-          .where('id', '=', worker.id)
+          .set({ sdk_session_id: sdkSessionId })
+          .where('id', '=', workerId)
           .where('session_id', '=', sessionId)
           .execute();
       }
@@ -626,13 +995,23 @@ export class SessionOwnershipConversionService {
     previousOwnerId: string;
     sharedUserId: string;
     snapshot: Snapshot;
+    carried: CarriedConversations | undefined;
+    queued: QueuedConversionMessage | undefined;
+    recipientWorkerId: string | null;
+    previousOwnerName: string | null;
+    /** Every artifact whose file the shared account holds: copied back to the previous owner. */
     sharedCopies: string[];
+    /** The subset this conversion wrote: the only ones removed from the shared account. */
+    newSharedCopies: string[];
     report: ConversionReport;
     resumeFailure: string;
   }): Promise<ConvertToSharedResult> {
-    const { sessionId, previousOwnerId, sharedUserId, snapshot, sharedCopies, report, resumeFailure } = args;
+    const { sessionId, previousOwnerId, sharedUserId, snapshot, carried, queued, sharedCopies, report, resumeFailure } = args;
+    const { newSharedCopies } = args;
     const wakeupNote = 'Cancelled conditional wakeups were not restored.';
     const failed = async (reason: string, publish = true): Promise<ConvertToSharedResult> => {
+      // The session stays with the shared account, and so do its conversations.
+      await carried?.keep();
       if (publish) {
         // The session stays paused under the shared account; tell clients, who still show the previous owner.
         try {
@@ -668,20 +1047,17 @@ export class SessionOwnershipConversionService {
         }
       }
 
-      await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot);
+      await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot, carried?.sdkSessionIds ?? new Map());
     } catch (err) {
       logger.error({ sessionId, err }, 'Reverting the ownership conversion failed');
       return await failed(err instanceof Error ? err.message : 'unknown error');
     }
 
-    const remove = this.deps.deleteArtifactFileImpl ?? deleteArtifactFile;
-    for (const artifactId of sharedCopies) {
-      try {
-        await remove(sharedUserId, artifactId);
-      } catch (err) {
-        logger.warn({ sessionId, artifactId, err }, 'Failed to delete the shared copy of a reverted artifact');
-      }
-    }
+    // Only now: while the session belongs to the shared account it needs the copies and the message.
+    await this.discardMessage(sessionId, queued);
+    await carried?.remove();
+    await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
+    await this.queueRolledBackNotice(sessionId, args.recipientWorkerId, args.previousOwnerName);
 
     try {
       const resumed = await this.deps.resumeSession(sessionId);
@@ -705,12 +1081,67 @@ export class SessionOwnershipConversionService {
     };
   }
 
-  /** Writes the snapshot back, for the recorded ids only. */
+  /**
+   * After a failure before the commit: the conversations were carried over, so
+   * which one each worker was in is known, and the resume as the previous owner
+   * continues it. Writes only that column, all workers or none, and only where
+   * the previous owner still owns the session and the row still holds the id
+   * read at the pause. Never throws: the conversion has failed already, for its
+   * own reason. A write still running at the bound may commit afterwards, under
+   * the same conditions.
+   */
+  private async keepCarriedIds(
+    sessionId: string,
+    previousOwnerId: string,
+    workers: AgentWorkerSnapshot[],
+    sdkSessionIds: Map<string, string | null>,
+  ): Promise<void> {
+    const moved = workers.flatMap((worker) => {
+      const carriedId = carriedConversationId(sdkSessionIds, worker.id);
+      return carriedId === null || carriedId === worker.sdkSessionId ? [] : [{ worker, carriedId }];
+    });
+    if (moved.length === 0) return;
+    const write = (): Promise<void> =>
+      this.deps.db.transaction().execute(async (trx) => {
+        for (const { worker, carriedId } of moved) {
+          await trx
+            .updateTable('workers')
+            .set({ sdk_session_id: carriedId })
+            .where('id', '=', worker.id)
+            .where('session_id', '=', sessionId)
+            // `is`, so that a row read with no id matches.
+            .where('sdk_session_id', 'is', worker.sdkSessionId)
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom('sessions')
+                  .select('sessions.id')
+                  .where('sessions.id', '=', sessionId)
+                  .where('sessions.created_by', '=', previousOwnerId),
+              ),
+            )
+            .execute();
+        }
+      });
+    try {
+      await withinBound(write(), this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS);
+    } catch (err) {
+      logger.error({ sessionId, err }, 'Could not record which conversation the previous owner was in');
+    }
+  }
+
+  /**
+   * Writes the snapshot back, for the recorded ids only. A carried conversation
+   * id stays (`sdkSessionIds`, as the commit wrote them): it names the
+   * conversation the previous owner was in at the pause, whose transcript is
+   * still theirs, as the carry-over only copies.
+   */
   private async restore(
     sessionId: string,
     previousOwnerId: string,
     sharedUserId: string,
     snapshot: Snapshot,
+    sdkSessionIds: Map<string, string | null>,
   ): Promise<void> {
     const updatedAt = (this.deps.now ?? (() => new Date()))().toISOString();
     await this.deps.db.transaction().execute(async (trx) => {
@@ -750,7 +1181,7 @@ export class SessionOwnershipConversionService {
         await trx
           .updateTable('workers')
           .set({
-            sdk_session_id: worker.sdkSessionId,
+            sdk_session_id: carriedConversationId(sdkSessionIds, worker.id) ?? worker.sdkSessionId,
             deliver_initial_prompt_on_activation: worker.deliverInitialPromptOnActivation,
           })
           .where('id', '=', worker.id)

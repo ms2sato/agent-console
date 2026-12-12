@@ -22,6 +22,7 @@ export * from './types/message-contracts.js';
 export * from './types/todo.js';
 export * from './types/inbound-webhook-endpoint.js';
 export * from './utils/ndjson-lines.js';
+export * from './utils/sdk-session-probe.js';
 export * from './utils/agent-capabilities.js';
 export * from './utils/worker-predicates.js';
 export * from './utils/prism-language-for-path.js';

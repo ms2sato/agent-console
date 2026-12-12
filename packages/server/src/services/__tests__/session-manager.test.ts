@@ -139,6 +139,37 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('getWorkerRepositoryEnvVars', () => {
+    const repositoryEnvLookup = {
+      ...defaultRepositoryEnvLookup,
+      getRepositoryInfo: () => ({ name: 'test-repo', path: '/test/repo', envVars: 'CLAUDE_CONFIG_DIR=/srv/claude' }),
+    };
+
+    it('gives what a PTY worker gets, also while the session is paused', async () => {
+      const manager = await getSessionManager({ repositoryEnvLookup });
+      const session = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+
+      expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
+
+      await manager.pauseSession(session.id);
+
+      expect(manager.getSession(session.id)).toBeUndefined();
+      expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
+    });
+
+    it('is empty for a session there is none of', async () => {
+      const manager = await getSessionManager({ repositoryEnvLookup });
+
+      expect(await manager.getWorkerRepositoryEnvVars('absent')).toEqual({});
+    });
+  });
+
   describe('createSession data-scope persistence', () => {
     it('persists (scope=repository, slug=<name>) for worktree sessions', async () => {
       const manager = await getSessionManager();
@@ -3527,33 +3558,6 @@ describe('SessionManager', () => {
       const session = await manager.createSession(sessionRequest);
       const result = await manager.deleteWorker(session.id, 'non-existent');
       expect(result).toBe(false);
-    });
-  });
-
-  describe('readMemoOfLiveOrPausedSession (Issue #2384)', () => {
-    it('reads the memo of a live session and of the same session after it is paused', async () => {
-      const manager = await getSessionManager();
-      const created = await manager.createSession({
-        type: 'worktree',
-        locationPath: '/test/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'main',
-        agentId: 'claude-code',
-      });
-      await manager.writeMemo(created.id, 'remember this');
-
-      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
-
-      const paused = await manager.pauseSession(created.id);
-      expect(paused.paused).toBe(true);
-      expect(manager.getSession(created.id)).toBeUndefined();
-      // `readMemo` needs the in-memory session; this variant must still find it.
-      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
-    });
-
-    it('returns null for an unknown session', async () => {
-      const manager = await getSessionManager();
-      expect(await manager.readMemoOfLiveOrPausedSession('nope')).toBeNull();
     });
   });
 

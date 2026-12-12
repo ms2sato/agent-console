@@ -44,8 +44,9 @@
  *                       workers' rendered commands carry a NEW session id and
  *                       contain neither a bare `-c`, nor `--resume`, nor the
  *                       fresh-start sentinel; exactly one worker's command
- *                       carries the handoff (its prompt file holds the handoff
- *                       text); both PTYs run as B (unprivileged stat of
+ *                       carries the completion message (neither has a transcript,
+ *                       so the recipient starts fresh and gets it as its first
+ *                       prompt); both PTYs run as B (unprivileged stat of
  *                       /proc/<pid> on the deepest descendant); the artifact
  *                       moved with the session and the artifact URL serves the
  *                       same bytes before and after.
@@ -79,6 +80,9 @@
  *                       resume until the loser settled; the loser's message
  *                       must be the zero-row `another conversion won`, not the
  *                       live-session guard's or the early owner check's.
+ *   (f) same account    two different sessions converted to B at the same
+ *                       moment: both succeed, although both write B's global
+ *                       git config.
  *
  * safe.directory (the one account-side effect): the conversion, and the
  * production worktree creation, add `safe.directory` lines to the accounts'
@@ -187,6 +191,7 @@ import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
 import { waitForStableOwner } from './check-shared-account-binding.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { SessionOwnershipConversionService } from '../../packages/server/src/services/session-ownership-conversion-service.js';
+import type { PtySpawnRequest } from '../../packages/server/src/services/user-mode.js';
 
 const USAGE =
   'usage: bun scripts/smoke/check-session-ownership-conversion.ts <account-A-username> <account-B-username>';
@@ -455,11 +460,44 @@ function variantsOf(p: string): string[] {
 // The smoke
 // ---------------------------------------------------------------------------
 
-interface SpawnRecord {
+export interface SpawnRecord {
   type: 'agent' | 'terminal';
   username: string;
   command: string | null;
   cwd: string;
+}
+
+/** Scenario (c): the nth spawn of a worker as `username` fails. */
+export interface SpawnFailPlan {
+  username: string;
+  failOnNth: number;
+  seen: number;
+}
+
+/**
+ * Records a worker's spawn and applies the failure plan to it. The conversion
+ * also spawns a PTY to read each account's Claude config directory; that one is
+ * no worker, so it is neither recorded nor counted.
+ */
+export function noteWorkerSpawn(
+  request: PtySpawnRequest,
+  isProbe: (request: PtySpawnRequest) => boolean,
+  log: SpawnRecord[],
+  failPlan: SpawnFailPlan | null,
+): void {
+  if (isProbe(request)) return;
+  log.push({
+    type: request.type,
+    username: request.username,
+    command: request.type === 'agent' ? request.command : null,
+    cwd: request.cwd,
+  });
+  if (failPlan && request.username === failPlan.username) {
+    failPlan.seen++;
+    if (failPlan.seen === failPlan.failOnNth) {
+      throw new Error('smoke: injected PTY spawn failure (scenario c)');
+    }
+  }
 }
 
 async function main(): Promise<number> {
@@ -580,6 +618,10 @@ async function main(): Promise<number> {
   let runAsUserFn: typeof import('../../packages/server/src/services/privilege-elevation.js').runAsUser | undefined;
   let rmRecursiveAsUserFn: typeof import('../../packages/server/src/services/privilege-elevation.js').rmRecursiveAsUser | undefined;
   const createdSessionIds: string[] = [];
+  /** Set when this run made B's Claude directory, which the conversion requires to exist. */
+  let madeClaudeDir = false;
+  /** Settles once `madeClaudeDir` says what became of that attempt; an interrupted cleanup waits for it. */
+  let claudeDirAttempt: Promise<unknown> | undefined;
   let scratchRepoCleanup: (() => Promise<void>) | undefined;
 
   /** The invoking user is read with `username: null`, the exact path the server's own bootstrap wrote it through (no account switch). */
@@ -653,6 +695,23 @@ async function main(): Promise<number> {
             console.warn(`  cleanup: ${msg}`);
             removalFailures.push(msg);
           }
+        }
+      }
+
+      await claudeDirAttempt?.catch(() => {});
+      if (madeClaudeDir && runAsUserFn) {
+        // `rmdir`, so that a directory something else has written to stays.
+        try {
+          const removed = await runAsUserFn({ username: accountB, command: 'rmdir "$HOME/.claude"', cwd: '/', timeoutMs: 30_000 });
+          if (removed.exitCode !== 0) {
+            const msg = `${accountB}'s ~/.claude, made by this run, was not removed: ${removed.stderr.trim()}`;
+            console.warn(`  cleanup: ${msg}`);
+            failures.push(msg);
+          }
+        } catch (err) {
+          const msg = `removing ${accountB}'s ~/.claude threw: ${err instanceof Error ? err.message : String(err)}`;
+          console.warn(`  cleanup: ${msg}`);
+          failures.push(msg);
         }
       }
 
@@ -757,11 +816,13 @@ async function main(): Promise<number> {
     const { SqliteUserRepository } = await import('../../packages/server/src/repositories/sqlite-user-repository.js');
     const { createWorktreeWithSession } = await import('../../packages/server/src/services/worktree-creation-service.js');
     const { FRESH_START_SDK_SESSION_ID } = await import('../../packages/server/src/services/startup-intent.js');
+    const { composeConversionCompleteMessage } = await import('../../packages/server/src/services/conversion-prompts.js');
     const { SessionOwnershipConversionService: ConversionServiceClass } = await import(
       '../../packages/server/src/services/session-ownership-conversion-service.js'
     );
     const { getArtifactFilePath } = await import('../../packages/server/src/lib/config.js');
     const { readArtifactFile } = await import('../../packages/server/src/lib/artifact-storage.js');
+    const { isConfigDirProbe } = await import('../../packages/server/src/services/claude-config-dir.js');
     const serverSrcDir = path.join(import.meta.dir, '../../packages/server/src');
     const honoEntryPath = Bun.resolveSync('hono', serverSrcDir);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -781,21 +842,10 @@ async function main(): Promise<number> {
     context.userMode.authenticate = () => currentCaller;
 
     const spawnLog: SpawnRecord[] = [];
-    let failPlan: { username: string; failOnNth: number; seen: number } | null = null;
+    let failPlan: SpawnFailPlan | null = null;
     const realSpawnPty = context.userMode.spawnPty.bind(context.userMode);
     context.userMode.spawnPty = (request) => {
-      spawnLog.push({
-        type: request.type,
-        username: request.username,
-        command: request.type === 'agent' ? request.command : null,
-        cwd: request.cwd,
-      });
-      if (failPlan && request.username === failPlan.username) {
-        failPlan.seen++;
-        if (failPlan.seen === failPlan.failOnNth) {
-          throw new Error('smoke: injected PTY spawn failure (scenario c)');
-        }
-      }
+      noteWorkerSpawn(request, isConfigDirProbe, spawnLog, failPlan);
       return realSpawnPty(request);
     };
 
@@ -843,6 +893,19 @@ async function main(): Promise<number> {
       body: JSON.stringify({ sharedAccountUsername: accountB }),
     });
     if (bind.status !== 200) throw new SmokeSetupError(`PATCH /api/repositories/:id returned ${bind.status}: ${await bind.text()}`);
+
+    const attempt = runAsUserFn({
+      username: accountB,
+      command: 'if [ ! -e "$HOME/.claude" ]; then mkdir -m 700 "$HOME/.claude" && echo AC_MADE; fi',
+      cwd: '/',
+      timeoutMs: 30_000,
+    }).then((result) => {
+      madeClaudeDir = result.stdout.includes('AC_MADE');
+      return result;
+    });
+    claudeDirAttempt = attempt;
+    const madeDir = await attempt;
+    if (madeDir.exitCode !== 0) throw new SmokeSetupError(`${accountB}'s ~/.claude could not be created: ${madeDir.stderr.trim()}`);
 
     // Recorded proxy 6: B already trusts the SOURCE repository, as it does in production.
     await context.worktreeService.bootstrapSafeDirectoryForUser(accountB, repo.path);
@@ -1009,9 +1072,11 @@ async function main(): Promise<number> {
         check(forbidden.length === 0, `${label}: command has no bare -c, no --resume, no fresh-start sentinel`, { forbidden, command: r.command });
       }
       const withPrompt = spawns.filter((r) => extractPromptFilePath(r.command ?? '') !== null);
-      check(withPrompt.length === 1, `${label}: exactly one worker's command carries the handoff prompt`, withPrompt.length);
+      check(withPrompt.length === 1, `${label}: exactly one worker's command carries the completion message prompt`, withPrompt.length);
       return spawns;
     };
+
+    const completionMessage = composeConversionCompleteMessage(accountB);
 
     const gitStatusAs = (account: string, cwd: string) =>
       privilegeElevation.runAsUser({ username: account, command: 'git status --porcelain', cwd, timeoutMs: 60_000 });
@@ -1072,18 +1137,18 @@ async function main(): Promise<number> {
       if (promptPath) {
         const read = await privilegeElevation.runAsUser({ username: accountB, command: `cat ${shellQuote(promptPath)}`, cwd: '/', timeoutMs: 30_000 });
         check(
-          read.exitCode === 0 && read.stdout.includes('This session was converted from a personal session to a shared session.'),
-          "the recipient's prompt file (written as B) holds the handoff text",
+          read.exitCode === 0 && read.stdout.includes(completionMessage),
+          "the recipient's prompt file (written as B) holds the completion message",
           { exitCode: read.exitCode, head: read.stdout.slice(0, 80) },
         );
         check(promptPath.includes(s.workerIds[0]), "the prompt file belongs to the first-created worker", promptPath);
         // Delivery, observed at the receiving process: the agent (running as B) read the prompt.
         const received = await waitFor(async () => {
           const r = await privilegeElevation.runAsUser({ username: accountB, command: `cat ${shellQuote(receivedPath)}`, cwd: '/', timeoutMs: 30_000 });
-          return r.exitCode === 0 && r.stdout.includes('This session was converted') ? r.stdout : undefined;
+          return r.exitCode === 0 && r.stdout.includes(completionMessage) ? r.stdout : undefined;
         }, 30_000);
-        const receivedCount = typeof received === 'string' ? received.split('This session was converted from a personal session to a shared session.').length - 1 : 0;
-        check(receivedCount === 1, 'the agent process under B received the handoff prompt exactly once (it read the prompt it was given)', { receivedCount });
+        const receivedCount = typeof received === 'string' ? received.split(completionMessage).length - 1 : 0;
+        check(receivedCount === 1, 'the agent process under B received the completion message exactly once (it read the prompt it was given)', { receivedCount });
       } else {
         check(false, 'a prompt file path could be read from the recipient command', withPrompt?.command);
       }
@@ -1188,6 +1253,15 @@ async function main(): Promise<number> {
       void convert(s.sessionId).catch(() => {}); // intentionally never awaited
       const reached = await waitFor(() => (suspended ? true : undefined), 60_000);
       context.sessionManager.resumeSessionAsConversionContinuation = realResume;
+      // While the conversion holds the lock, an ordinary resume is refused.
+      currentCaller = userA;
+      const refused = await jsonPost(`/api/sessions/${s.sessionId}/resume`);
+      check(refused.status !== 200, '(d) an ordinary resume is refused while the conversion holds the lock', refused.status);
+      check(
+        context.sessionManager.getSession(s.sessionId) === undefined && spawnLog.length === mark,
+        '(d) the refused resume loaded no session and started no PTY',
+        spawnLog.length - mark,
+      );
       // The shared session-lifecycle lock (PR #2401) that convert() acquired
       // for this call is never released by it: convert()'s own finally only
       // runs after run() returns, and run() is stuck forever on the
@@ -1206,7 +1280,6 @@ async function main(): Promise<number> {
       check(context.sessionManager.getSession(s.sessionId) === undefined, 'the session is paused (not in memory) under B', 'paused');
       check(spawnLog.slice(mark).filter((r) => r.type === 'agent' && r.username === accountB).length === 0, 'no PTY has been started as B yet', 0);
 
-      currentCaller = userA;
       const resume = await jsonPost(`/api/sessions/${s.sessionId}/resume`);
       check(resume.status === 200, 'the ordinary resume route returns 200', resume.status);
       checkFreshStartSpawns('(d)', mark, 2, preIds);
@@ -1272,7 +1345,7 @@ async function main(): Promise<number> {
       });
       const gatedDeps = {
         ...baseDeps,
-        bootstrapSafeDirectory: async (username: string, dir: string): Promise<void> => {
+        bootstrapSafeDirectory: async (username: string, dir: string) => {
           reachedBarrier++;
           if (reachedBarrier >= 2) openBarrier();
           await barrier;
@@ -1345,6 +1418,23 @@ async function main(): Promise<number> {
       const owned = await waitFor(() => (context.sessionManager.getSession(s.sessionId)?.createdBy === userB.id ? true : undefined), 30_000);
       check(owned === true, 'the session ends up running under B', owned);
       await checkWinnerArtifact('(e2)', artifact);
+    }
+
+    console.log('\n==> (f) two sessions converted to the same shared account at the same moment');
+    {
+      const sessions = [await createPersonalSession('f1', 1), await createPersonalSession('f2', 1)];
+      const results = await Promise.all(sessions.map((s) => convert(s.sessionId)));
+      const bodies = await Promise.all(results.map((r) => r.json() as Promise<Record<string, unknown>>));
+      check(
+        results.every((r) => r.status === 200) && bodies.every((b) => b.outcome === 'converted'),
+        '(f) both conversions succeed',
+        { statuses: results.map((r) => r.status), outcomes: bodies.map((b) => b.outcome ?? b.error) },
+      );
+      // Both wrote the shared account's git config at once: neither entry may be lost.
+      for (const s of sessions) {
+        const git = await gitStatusAs(accountB, s.worktreePath);
+        check(git.exitCode === 0, '(f) `git status` as B works in each converted worktree', git.stderr.trim());
+      }
     }
   } catch (err) {
     if (err instanceof SmokeSetupError) {

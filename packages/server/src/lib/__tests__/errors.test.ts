@@ -10,6 +10,7 @@ import {
   SessionPausingError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
+  ConversionNotCompletedError,
 } from '../errors.js';
 
 describe('Error Classes', () => {
@@ -180,6 +181,20 @@ describe('Error Classes', () => {
       expect(error.message).toBe(
         'Session s-1 is being resumed or converted; retry the deletion once that finishes',
       );
+    });
+  });
+
+  describe('ConversionNotCompletedError', () => {
+    it('is a 409 ApiError with the conversion_not_completed code that says why and keeps the cause', () => {
+      const cause = new Error('disk full');
+      const error = new ConversionNotCompletedError('The conversation could not be copied', { cause });
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('conversion_not_completed');
+      expect(error.name).toBe('ConversionNotCompletedError');
+      expect(error.message).toBe('The conversation could not be copied');
+      expect(error.cause).toBe(cause);
     });
   });
 });

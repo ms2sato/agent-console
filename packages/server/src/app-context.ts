@@ -90,6 +90,11 @@ import { renameLegacyMessageFiles } from './lib/message-file-migration.js';
 import { WorkerOutputFileManager } from './lib/worker-output-file.js';
 import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
+import { ConversationCarryOver } from './services/conversation-carry-over.js';
+import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
+import { queueConversionMessage } from './services/conversion-message-queue.js';
+import { resolveRequestUsername } from './services/resolve-spawn-username.js';
+import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
 import { suggestSessionMetadata } from './services/session-metadata-suggester.js';
 import { fetchPullRequestUrl, findOpenPullRequest } from './services/github-pr-service.js';
@@ -297,6 +302,9 @@ export interface AppContext {
   sessionOwnershipConversionService: SessionOwnershipConversionService;
 }
 
+/** Under the carry-over's bound on each step, so that a probe's shell is ended by the probe itself. */
+const CONFIG_DIR_TIMEOUT_MS = 20_000;
+
 /**
  * Wire the personal-to-shared session conversion to the services it drives.
  * Shared by the production and the test context so both build it identically.
@@ -308,8 +316,42 @@ function buildSessionOwnershipConversionService(deps: {
   sharedAccountRegistry: SharedAccountRegistry;
   conditionalWakeupManager: ConditionalWakeupManager;
   worktreeService: WorktreeService;
+  agentManager: AgentManager;
+  embeddedAgentManager: EmbeddedAgentManager;
+  userRepository: UserRepository;
+  interactiveProcessManager: InteractiveProcessManager;
+  interSessionMessageService: InterSessionMessageService;
+  userMode: UserMode;
 }): SessionOwnershipConversionService {
   const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
+  const { agentManager, embeddedAgentManager, userRepository } = deps;
+  const { interactiveProcessManager, interSessionMessageService, userMode } = deps;
+  const carryOver = new ConversationCarryOver({
+    // Within the carry-over's own bound on each step.
+    readConfigDir: async (engine, { sessionId, username, cwd }) =>
+      engine === 'terminal'
+        ? readAgentWorkerConfigDir({
+            spawnPty: (request) => userMode.spawnPty(request),
+            sessionId,
+            username,
+            cwd,
+            repositoryEnvVars: await sessionManager.getWorkerRepositoryEnvVars(sessionId),
+            // `expandTemplate` yields no variables for any command.
+            templateEnv: {},
+            timeoutMs: CONFIG_DIR_TIMEOUT_MS,
+          })
+        : readEmbeddedConfigDir({ username, cwd, timeoutMs: CONFIG_DIR_TIMEOUT_MS }),
+    // The same fallback to the default agent the activation applies.
+    getContinueTemplate: (agentId) =>
+      ((agentId !== null ? agentManager.getAgent(agentId) : undefined) ?? agentManager.getDefaultAgent()).continueTemplate,
+    getEmbeddedEngine: (embeddedAgentId) =>
+      embeddedAgentId !== null ? embeddedAgentManager.getEmbeddedAgent(embeddedAgentId)?.engine : undefined,
+    // Resolved exactly as the embedded-agent worker service resolves them for its own spawns.
+    getEmbeddedProbeCommand: () => ({
+      bunPath: serverConfig.EMBEDDED_AGENT_BUN_PATH,
+      entryPath: resolveConstructorEntryPath(undefined, serverConfig.EMBEDDED_AGENT_ENTRY_PATH),
+    }),
+  });
   return new SessionOwnershipConversionService({
     db,
     getAuthMode: () => serverConfig.AUTH_MODE,
@@ -322,10 +364,39 @@ function buildSessionOwnershipConversionService(deps: {
     resumeSession: (sessionId) => sessionManager.resumeSessionAsConversionContinuation(sessionId),
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
-    readMemo: (sessionId) => sessionManager.readMemoOfLiveOrPausedSession(sessionId),
+    resolveUsername: (userId) => resolveRequestUsername(userId, userRepository, { toolName: 'convert-to-shared' }),
+    findUncarriableReason: (workers) => carryOver.findUncarriableReason(workers),
+    getAgentPtyPid: (sessionId, workerId) => {
+      const worker = sessionManager.getWorker(sessionId, workerId);
+      return worker?.type === 'agent' ? (worker.pty?.pid ?? null) : null;
+    },
+    resolveClaudeDirectories: (input) => carryOver.resolveDirectories(input),
+    readLiveConversations: (input) => carryOver.readLiveConversations(input),
+    confirmLiveConversations: (input) => carryOver.confirmLiveConversations(input),
+    refuseUnresolvableConversations: (input) => carryOver.refuseUnresolvable(input),
+    carryOverConversations: (input) => carryOver.carry(input),
+    countLiveProcesses: (sessionId) =>
+      interactiveProcessManager.listProcesses(sessionId).filter((process) => process.status === 'running').length +
+      interactiveProcessManager.getPendingSpawnCountForSession(sessionId),
+    queueAgentMessage: (sessionId, workerId, content) =>
+      queueConversionMessage(
+        {
+          resolvePausedMessageTarget: (id) => sessionManager.resolvePausedMessageTarget(id),
+          sendMessage: (params) => interSessionMessageService.sendMessage(params),
+          deliverWorkerNotification: (s, w, params, options) => sessionManager.deliverWorkerNotification(s, w, params, options),
+          discardDeferredNotifications: (id, sourceId) => sessionManager.discardDeferredNotifications(id, sourceId),
+          removeMessageFile: (path) => fsPromises.rm(path, { force: true }),
+        },
+        sessionId,
+        workerId,
+        content,
+      ),
+    // No prepare step exists, so no agent is ever asked to prepare.
+    wasPreparePromptSent: () => false,
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
+    removeSafeDirectory: (username, path) => worktreeService.removeSafeDirectoryForUser(username, path),
   });
 }
 
@@ -840,6 +911,12 @@ export async function createAppContext(
       sharedAccountRegistry,
       conditionalWakeupManager,
       worktreeService,
+      agentManager,
+      embeddedAgentManager,
+      userRepository,
+      interactiveProcessManager,
+      interSessionMessageService,
+      userMode,
     }),
   };
 }
@@ -1253,6 +1330,12 @@ export async function createTestContext(
       sharedAccountRegistry,
       conditionalWakeupManager,
       worktreeService,
+      agentManager,
+      embeddedAgentManager,
+      userRepository,
+      interactiveProcessManager,
+      interSessionMessageService,
+      userMode,
     }),
   };
 }

@@ -104,6 +104,13 @@ export class SessionAlreadySharedError extends ApiError {
  * the compare-and-set on `sessions.created_by`; this request changed nothing.
  */
 export class SessionConversionConflictError extends ApiError {
+  /**
+   * As on `ConversionNotCompletedError`. Left undefined, and so out of the
+   * response, when the conflict was met before the pause or the previous owner
+   * no longer owns the session.
+   */
+  runningAsPreviousOwner?: boolean;
+
   constructor(sessionId: string, detail?: string) {
     super(
       `Session ${sessionId} was changed by another request while it was being converted${detail ? `: ${detail}` : ''}`,
@@ -111,6 +118,25 @@ export class SessionConversionConflictError extends ApiError {
       'session_conversion_conflict',
     );
     this.name = 'SessionConversionConflictError';
+  }
+}
+
+/**
+ * 409 Conflict - A conversion failed and the server knows the ownership did not
+ * change; the message says why. A 5xx is left for when it does not know.
+ */
+export class ConversionNotCompletedError extends ApiError {
+  /**
+   * Whether the session is running under the previous owner as the failure is
+   * reported; `false` means it is paused. The conversion service sets it, and
+   * leaves it undefined when it cannot tell that owner still has the session.
+   */
+  runningAsPreviousOwner?: boolean;
+
+  constructor(reason: string, options: { cause?: unknown } = {}) {
+    super(reason, 409, 'conversion_not_completed');
+    this.name = 'ConversionNotCompletedError';
+    this.cause = options.cause;
   }
 }
 

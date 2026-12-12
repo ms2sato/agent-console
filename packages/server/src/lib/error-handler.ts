@@ -1,5 +1,5 @@
 import type { Context, MiddlewareHandler } from 'hono';
-import { ApiError } from './errors.js';
+import { ApiError, ConversionNotCompletedError, SessionConversionConflictError } from './errors.js';
 import { createLogger } from './logger.js';
 
 const logger = createLogger('error-handler');
@@ -10,6 +10,8 @@ const logger = createLogger('error-handler');
 interface ErrorResponse {
   error: string;
   code?: string;
+  /** Only with the `conversion_not_completed` and `session_conversion_conflict` codes. */
+  runningAsPreviousOwner?: boolean;
 }
 
 /**
@@ -73,6 +75,12 @@ function handleError(c: Context, error: unknown): Response {
     };
     if (error.code !== undefined) {
       body.code = error.code;
+    }
+    if (
+      (error instanceof ConversionNotCompletedError || error instanceof SessionConversionConflictError) &&
+      error.runningAsPreviousOwner !== undefined
+    ) {
+      body.runningAsPreviousOwner = error.runningAsPreviousOwner;
     }
     return c.json(body, error.statusCode as 400 | 404 | 409 | 500);
   }

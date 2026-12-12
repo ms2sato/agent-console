@@ -26,8 +26,11 @@
  *
  * NOTE: packages/integration uses a FLAT sibling test layout (no __tests__/).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+// Before every import whose graph reaches `fs`: what is loaded ahead of it keeps the real one.
+import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import * as path from 'path';
+import * as fsPromises from 'fs/promises';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
@@ -38,15 +41,18 @@ import {
   ensureTestAuthUser,
   TEST_AUTH_USER,
 } from '@agent-console/server/src/__tests__/test-utils';
-import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import { createTestContext, shutdownAppContext } from '@agent-console/server/src/app-context';
 import type { AppContext } from '@agent-console/server/src/app-context';
-import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
+import { createMockPtyFactory, createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
+import { queueConversionMessage } from '@agent-console/server/src/services/conversion-message-queue';
+import { composeConversionCompleteMessage } from '@agent-console/server/src/services/conversion-prompts';
 import { SessionOwnershipConversionService } from '@agent-console/server/src/services/session-ownership-conversion-service';
 import { SingleUserMode } from '@agent-console/server/src/services/user-mode';
 import { SharedAccountRegistry } from '@agent-console/server/src/services/shared-account-registry';
 import { serverConfig } from '@agent-console/server/src/lib/server-config';
 import { CLAUDE_CODE_AGENT_ID } from '@agent-console/server/src/services/agent-manager';
+import { ConversationCarryOverError } from '@agent-console/server/src/services/conversation-carry-over';
+import { ConversionFailedError, convertSessionToShared } from '@agent-console/client/src/lib/api';
 
 const REPO_PATH = '/test/repo-convert';
 const WORKTREE_PATH = '/test/repo-convert-wt';
@@ -68,6 +74,13 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
   let repositoryId: string;
   let testHome: string;
   let registry: SharedAccountRegistry;
+  let ptyFactory: ReturnType<typeof createMockPtyFactory>;
+  /** When set, the carry-over fails with this reason. */
+  let carryOverFailure: string | null;
+  /** When set, a paused session cannot be resumed. */
+  let resumeFails: boolean;
+  /** Contents of the messages the conversion stored for an agent. */
+  let sentMessages: string[];
 
   async function createWorktreeSession(createdBy: string): Promise<string> {
     const session = await ctx.sessionManager.createSession(
@@ -108,8 +121,14 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     });
 
     registry = SharedAccountRegistry.createDisabled();
+    ptyFactory = createMockPtyFactory();
+    sentMessages = [];
+    carryOverFailure = null;
+    resumeFails = false;
     ctx = await createTestContext({
-      ptyProvider: createMockPtyProvider(),
+      ptyProvider: ptyFactory.provider,
+      // Production constants wait seconds for a real CLI's output.
+      readiness: { minOutputBytes: 1, settleMs: 10, capMs: 2_000 },
       sharedAccountRegistry: registry,
       assertSpawnCwdFn: async () => {},
     });
@@ -142,13 +161,48 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
         ctx.sessionManager.getSession(id) ?? (await ctx.sessionManager.getPersistedSession(id)),
       isSessionLive: (id) => ctx.sessionManager.getSession(id) !== undefined,
       pauseSession: (id) => ctx.sessionManager.pauseSession(id),
-      resumeSession: (id) => ctx.sessionManager.resumeSessionAsConversionContinuation(id),
+      resumeSession: async (id) => (resumeFails ? null : ctx.sessionManager.resumeSessionAsConversionContinuation(id)),
       acquireLifecycleLock: (id) => ctx.sessionManager.acquireSessionLifecycleLock(id),
       releaseLifecycleLock: (id) => ctx.sessionManager.releaseSessionLifecycleLock(id),
       publishPausedSession: (id) => ctx.sessionManager.publishPersistedSessionAsPaused(id),
-      readMemo: (id) => ctx.sessionManager.readMemoOfLiveOrPausedSession(id),
+      resolveUsername: async () => TEST_AUTH_USER.username,
+      // No second OS account here; the carry-over is covered by the server's own tests.
+      carryOverConversations: async (input) => {
+        if (carryOverFailure !== null) throw new ConversationCarryOverError(carryOverFailure);
+        return {
+          sdkSessionIds: new Map(input.workers.map((w) => [w.id, w.sdkSessionId])),
+          remove: async () => {},
+          keep: async () => {},
+        };
+      },
+      resolveClaudeDirectories: async () => ({}),
+      refuseUnresolvableConversations: async () => {},
+      findUncarriableReason: () => null,
+      getAgentPtyPid: () => null,
+      readLiveConversations: async () => new Map(),
+      confirmLiveConversations: async () => {},
+      countLiveProcesses: () => 0,
+      queueAgentMessage: (sessionId, workerId, content) =>
+        queueConversionMessage(
+          {
+            resolvePausedMessageTarget: (id) => ctx.sessionManager.resolvePausedMessageTarget(id),
+            sendMessage: (params) => {
+              sentMessages.push(params.content);
+              return ctx.interSessionMessageService.sendMessage(params);
+            },
+            deliverWorkerNotification: (s, w, params, options) =>
+              ctx.sessionManager.deliverWorkerNotification(s, w, params, options),
+            discardDeferredNotifications: (id, sourceId) => ctx.sessionManager.discardDeferredNotifications(id, sourceId),
+            removeMessageFile: (file) => fsPromises.rm(file, { force: true }),
+          },
+          sessionId,
+          workerId,
+          content,
+        ),
+      wasPreparePromptSent: () => false,
       conditionalWakeups: ctx.conditionalWakeupManager,
-      bootstrapSafeDirectory: async () => {},
+      bootstrapSafeDirectory: async () => ({ added: false }),
+      removeSafeDirectory: async () => {},
     });
     // The caller is TEST_AUTH_USER: ctx.userMode authenticates as the process user.
     app = await createTestApp({
@@ -186,6 +240,74 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     expect(row.created_by).toBe(SHARED.id);
     expect(row.initiated_by).toBe(TEST_AUTH_USER.id);
   });
+
+  /** Waits for `condition`, producing output on the PTY meanwhile as a running CLI would. */
+  async function until(pty: () => ReturnType<typeof createMockPtyFactory>['instances'][number] | undefined, condition: () => boolean) {
+    for (let i = 0; i < 300 && !condition(); i++) {
+      pty()?.simulateData('.');
+      await Bun.sleep(20);
+    }
+    expect(condition()).toBe(true);
+  }
+
+  it('delivers the completion message to the resumed agent, and Restart All continues the same conversation and injects nothing', async () => {
+    const sessionId = await createWorktreeSession(TEST_AUTH_USER.id);
+    const { sdk_session_id: conversationId } = await ctx.db
+      .selectFrom('workers')
+      .select('sdk_session_id')
+      .where('session_id', '=', sessionId)
+      .where('type', '=', 'agent')
+      .executeTakeFirstOrThrow();
+    expect(conversationId).not.toBeNull();
+    const spawnedBefore = ptyFactory.instances.length;
+
+    const res = await convert(sessionId);
+    expect(((await res.json()) as ConvertBody).outcome).toBe('converted');
+
+    const resumed = () => ptyFactory.instances[spawnedBefore];
+    const typed = (pty: ReturnType<typeof resumed>) => pty?.writtenData.join('') ?? '';
+    await until(resumed, () => typed(resumed()).includes('About the conversion of this session'));
+    expect(sentMessages).toEqual([composeConversionCompleteMessage(SHARED.username)]);
+    expect(typed(resumed())).toContain(`--resume '${conversationId}'`);
+
+    const spawnedBeforeRestart = ptyFactory.instances.length;
+    await ctx.sessionManager.restartAllAgentWorkers({ kind: 'all' });
+
+    const restarted = () => ptyFactory.instances[spawnedBeforeRestart];
+    await until(restarted, () => typed(restarted()).includes(`--resume '${conversationId}'`));
+    // Long enough for a queued message to have been flushed at this readiness setting.
+    await Bun.sleep(200);
+    expect(ptyFactory.instances).toHaveLength(spawnedBeforeRestart + 1);
+    expect(typed(restarted())).not.toContain('About the conversion');
+    expect(typed(restarted())).not.toContain('conversion is complete');
+    expect(sentMessages).toHaveLength(1);
+  }, 15_000);
+
+  for (const running of [true, false]) {
+    it(`reports a conversion that did not complete to the client's parser, with its reason and runningAsPreviousOwner ${running}`, async () => {
+      const sessionId = await createWorktreeSession(TEST_AUTH_USER.id);
+      carryOverFailure = 'the disk is full';
+      resumeFails = !running;
+      // The client's own request and parsing, answered by the real route.
+      const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(
+        Object.assign(async (input: string | URL | Request, init?: RequestInit) => app.request(input, init), {
+          preconnect: globalThis.fetch.preconnect,
+        }),
+      );
+      try {
+        const err = await convertSessionToShared(sessionId).then(
+          () => null,
+          (e: unknown) => e,
+        );
+
+        expect(err).toBeInstanceOf(ConversionFailedError);
+        expect(err).toMatchObject({ status: 409, code: 'conversion_not_completed', runningAsPreviousOwner: running });
+        expect((err as ConversionFailedError).message).toContain('the disk is full');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  }
 
   it("refuses a caller who is not the session's owner with 403 and leaves the row unchanged", async () => {
     const sessionId = await createWorktreeSession(OTHER.id);
