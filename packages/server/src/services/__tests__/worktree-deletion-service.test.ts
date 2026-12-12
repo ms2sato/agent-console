@@ -1458,6 +1458,17 @@ describe('deleteWorktree session deletion locks', () => {
     expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
   });
 
+  it('locks and deletes a session that left memory while the paused list was being read, in neither later read', async () => {
+    const deps = createMockDeps();
+    deps.sessionManager.getAllSessions.mockImplementationOnce(() => [DEFAULT_WORKTREE_SESSION]);
+
+    const result = await deleteWorktree(params, deps);
+
+    expect(result.sessionIds).toEqual(['sess-1']);
+    expect(deps.sessionManager.acquireSessionDeletionLock.mock.calls).toEqual([['sess-1']]);
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+  });
+
   it('kills the workers of a session that was listed as paused but is live once locked', async () => {
     const paused = [DEFAULT_WORKTREE_SESSION];
     const deps = createMockDeps({ pausedSessions: paused });

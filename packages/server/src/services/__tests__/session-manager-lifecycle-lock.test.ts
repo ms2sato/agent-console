@@ -609,6 +609,39 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
         expectLockFree(harness, sessionId);
         expectLockFree(harness, liveId);
       });
+
+      it(`refuses when a resume puts the session into memory while the paused list is being read (${label})`, async () => {
+        const harness = await createHarness();
+        const { manager, sessionRepository } = harness;
+        fs.mkdirSync(worktreePath(), { recursive: true });
+        const sessionId = await createPausedSession(harness, worktreePath());
+        // The resume parks at its save: the session is in memory and the lock is held.
+        const gate = createGate();
+        harness.hooks.save = gate.wait;
+        let resume: Promise<unknown> | undefined;
+        const readPaused = manager.getAllPausedSessions.bind(manager);
+        manager.getAllPausedSessions = async () => {
+          if (!resume) {
+            gate.arm();
+            resume = manager.resumeSession(sessionId);
+            await gate.entered;
+          }
+          return readPaused();
+        };
+        const { deps, removals } = worktreeDeps(harness, registered);
+
+        const result = await deleteWorktree({ repoId: 'repo-1', worktreePath: worktreePath(), force: true }, deps);
+
+        expect(resume).toBeDefined();
+        expect(result).toMatchObject({ success: false, errorType: 'conflict' });
+        expect(removals).toEqual([]);
+        expect(fs.existsSync(worktreePath())).toBe(true);
+        expect(manager.getSession(sessionId)).toBeDefined();
+        expect(await sessionRepository.findById(sessionId)).not.toBeNull();
+
+        gate.release();
+        await resume;
+      });
     }
   });
 });

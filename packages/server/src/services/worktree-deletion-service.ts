@@ -41,6 +41,25 @@ function clearDeletionInProgress(worktreePath: string): void {
   deletionsInProgress.delete(worktreePath);
 }
 
+// ---------- Session lookup ----------
+
+/**
+ * Every session at the path, live or paused. A paused session is not in
+ * `getAllSessions()` (removed from memory while it waits), so it has its own
+ * lookup. A resume or a pause can move a session between the two while that
+ * lookup is awaited, so the live sessions are read both before and after it.
+ */
+async function findSessionsAtPath(sessionManager: SessionManager, worktreePath: string): Promise<Session[]> {
+  const readLive = () =>
+    sessionManager.getAllSessions().filter((session: Session) => session.locationPath === worktreePath);
+  const liveBefore = readLive();
+  const paused = (await sessionManager.getAllPausedSessions()).filter(
+    (session: Session) => session.type === 'worktree' && session.locationPath === worktreePath,
+  );
+  const found = [...liveBefore, ...paused, ...readLive()];
+  return [...new Map(found.map((session) => [session.id, session])).values()];
+}
+
 // ---------- Session locking ----------
 
 const SESSION_BUSY_ERROR =
@@ -259,24 +278,15 @@ async function cleanupOrphanedWorktree(
     return { success: false, error: 'Worktree path is outside managed directory', errorType: 'validation' };
   }
 
-  // 2. Find matching sessions (same pattern as the registered path), live
-  //    and paused. A paused session is not in `sessionManager.getAllSessions()`
-  //    (removed from memory while it waits), so it needs its own lookup --
-  //    without it, a paused session at this path is neither protected by
-  //    the main-worktree check below nor cleaned up after a successful
-  //    removal.
-  const matchingSessions = sessionManager.getAllSessions().filter(
-    (session: Session) => session.locationPath === worktreePath,
-  );
-  const pausedSessions = (await sessionManager.getAllPausedSessions()).filter(
-    (session: Session) => session.type === 'worktree' && session.locationPath === worktreePath,
-  );
-  const allSessionIds = [...matchingSessions, ...pausedSessions].map(s => s.id);
+  // 2. Find matching sessions (same lookup as the registered path), live
+  //    and paused.
+  const sessions = await findSessionsAtPath(sessionManager, worktreePath);
+  const allSessionIds = sessions.map(s => s.id);
 
   // 2a. Main-worktree protection: even on the orphan path, do not allow
   //     removing the main worktree of a registered worktree-session (live
   //     or paused).
-  for (const session of [...matchingSessions, ...pausedSessions]) {
+  for (const session of sessions) {
     if (session.type === 'worktree' && session.isMainWorktree) {
       return {
         success: false,
@@ -417,22 +427,13 @@ export async function deleteWorktree(
     return { success: false, error: validationError, errorType: 'validation' };
   }
 
-  // 3. Find all matching sessions, live and paused. A paused session is not
-  //    in `sessionManager.getAllSessions()` (removed from memory while it
-  //    waits), so it needs its own lookup -- without it, a paused session
-  //    at this path is neither protected by the main-worktree check below
-  //    nor cleaned up after a successful removal.
-  const matchingSessions = sessionManager.getAllSessions().filter(
-    (session: Session) => session.locationPath === worktreePath,
-  );
-  const pausedSessions = (await sessionManager.getAllPausedSessions()).filter(
-    (session: Session) => session.type === 'worktree' && session.locationPath === worktreePath,
-  );
-  const allSessionIds = [...matchingSessions, ...pausedSessions].map(s => s.id);
+  // 3. Find all matching sessions, live and paused.
+  const sessions = await findSessionsAtPath(sessionManager, worktreePath);
+  const allSessionIds = sessions.map(s => s.id);
 
   // 3a. Main worktree protection: check if any matching session (live or
   // paused) is the main worktree
-  for (const session of [...matchingSessions, ...pausedSessions]) {
+  for (const session of sessions) {
     if (session.type === 'worktree' && session.isMainWorktree) {
       return {
         success: false,
