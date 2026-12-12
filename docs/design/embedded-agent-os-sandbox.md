@@ -86,7 +86,7 @@ The fix resolves `homeDir` in the CALLER (`spawnCallerCommand`), before `buildAs
 - **Non-elevated** (`shouldElevateForUser(opts.username)` false -- no elevation ever engages for this command): `os.homedir()`, unchanged from the original cut's actual (correct, for this one branch) value -- there is no "other" identity to resolve.
 - **Elevated**: `lookupOsUser(opts.username)` (`packages/server/src/services/os-user-lookup.ts`, the same OS-user-lookup helper `resolveEmbeddedAgentSandboxConfig`'s own `resolveHomeDir` already uses for exactly this "resolve or fail closed" shape). A `null` result (the OS user cannot be resolved) **throws** -- `spawnCallerCommand`'s returned promise rejects, the command never runs, and `spawnAsUserImpl` is never called. Fail-closed, the same shape `resolveAsrtCliPath`'s own failure already uses in this same function, never a silent fallback to the server's own home.
 
-**Why these two paths, and why they are not already covered.** `resolveEmbeddedAgentSandboxConfig`'s own self-widening mitigation (see [EmbeddedAgentSandboxConfig](../glossary.md#embeddedagentsandboxconfig)) only protects the settings files it actually read -- `~/.claude/settings.json`, project `.claude/settings.json` / `.claude/settings.local.json`, and the managed-layer files. It does not cover `~/.claude.json` (Claude Code's top-level config/credentials file, a sibling of the `~/.claude/` directory, not inside it) or `~/.ssh` (never a Claude Code settings path at all). Measured on this host, 2026-11-30: neither path is in Claude Code's own default deny set either (native "Protected paths" is a `~/.claude`-and-friends allowlist-of-what's-protected, and both these paths fall outside the literal set it names). Without this overlay, a compromised or malicious command running inside an *enabled* sandbox could still read the operating OS user's live Claude Code credentials or SSH private keys and exfiltrate them over whatever network access the sandbox's `network.allowedDomains` happens to permit -- the sandbox would be enforcing filesystem and network isolation everywhere except the two places that would make the isolation pointless. Before the fix, that "operating OS user" was wrong on the elevated branch; the fix closes exactly that gap.
+**Why these two paths, and why they are not already covered.** `resolveEmbeddedAgentSandboxConfig`'s own self-widening mitigation (see [EmbeddedAgentSandboxConfig](../glossary.md#embeddedagentsandboxconfig)) protects only the settings paths -- `~/.claude/settings.json`, project `.claude/settings.json` / `.claude/settings.local.json`, the managed base file and its drop-in directory. It does not cover `~/.claude.json` (Claude Code's top-level config/credentials file, a sibling of the `~/.claude/` directory, not inside it) or `~/.ssh` (never a Claude Code settings path at all). Measured on this host, 2026-11-30: neither path is in Claude Code's own default deny set either (native "Protected paths" is a `~/.claude`-and-friends allowlist-of-what's-protected, and both these paths fall outside the literal set it names). Without this overlay, a compromised or malicious command running inside an *enabled* sandbox could still read the operating OS user's live Claude Code credentials or SSH private keys and exfiltrate them over whatever network access the sandbox's `network.allowedDomains` happens to permit -- the sandbox would be enforcing filesystem and network isolation everywhere except the two places that would make the isolation pointless. Before the fix, that "operating OS user" was wrong on the elevated branch; the fix closes exactly that gap.
 
 **Boundary values tested (unit, `embedded-agent-sandbox-runtime.test.ts`):** the same three-case matrix as Overlay 2 (no existing denies; one already present -- no duplicate; an allow entry for the same path -- deny still wins), plus a fixture asserting a DIFFERENT `homeDir` value changes the denied paths accordingly (the mapper does not hard-code any particular home). **`caller-command-execution.test.ts`** additionally pins the resolution itself: the non-elevated branch resolves to this process's real `os.homedir()`, pinned explicitly; the elevated branch with a successful `lookupOsUser` resolves to THAT user's home, asserted to differ from the server's own; and the elevated branch with `lookupOsUser` returning `null` makes `spawnCallerCommand` reject with `spawnAsUserImpl` never called -- the same fail-closed proof shape as the `resolveAsrtCliPath`-failure test.
 
@@ -97,6 +97,56 @@ Per the Issue's premise 2: the managed layer's `slashAnchorDir` (the anchor a `/
 This PR does not re-measure it (still no safe way to write to `/etc/claude-code` from any environment available to this delegate) and instead adds the **mechanical consequence** the Issue asks for: a `logger.warn`, emitted **once per `resolveEmbeddedAgentSandboxConfig` call**, whenever a rule parsed from the managed layer (base file OR any `.d/*.json` drop-in) uses a relative form -- either a single-leading-slash `/path` rule or a bare (no-leading-`~`/`/`) `path` rule. A `//abs` (double-slash, literal absolute) or `~/path` rule is NOT relative in this sense (it does not depend on the unmeasured anchor at all) and does not trigger the warning. The warning names the OFFENDING FILE (managed base vs. the specific drop-in path) and the raw rule string, so an operator who sees it in the logs knows exactly which managed-layer rule's effective path is resting on an unverified assumption, without this PR claiming to know whether that assumption is right or wrong.
 
 **Why this is "once per resolution" and not "once per rule".** A managed-layer file with many relative-form rules would otherwise flood the log on every worker activation; one summary line per `resolveEmbeddedAgentSandboxConfig` call (which already runs once per activation) is enough to alert an operator that *some* managed-layer relative rule exists, without being proportional to how many such rules there are. The line lists every offending rule's raw text (bounded: the managed layer is operator-authored and small by construction, so no truncation is needed in practice), so the warning is still actionable, not just a boolean flag.
+
+## Resolution never drops a restriction
+
+A restriction the resolver cannot enforce is either translated or the resolution fails, and every enforcement point refuses on a failed resolution. Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
+
+**Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
+
+**What fails the resolution.**
+
+- A settings file that is not a JSON object. An absent, empty or whitespace-only file is an empty layer.
+- A present deny-side key that is not an array of strings: `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite`, `sandbox.network.deniedDomains`. Wrong shapes on allow-side keys are ignored.
+- A `permissions.deny` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognized form, including the bare tool name (except `Bash`). Bare `Bash` in deny or ask matches every command; `Write(<path>)` is translated like `Edit(<path>)`. Denies for other tools are ignored.
+- A `sandbox.filesystem` deny entry with no resolvable path.
+- A write-side deny (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) with a glob other than a trailing `/**`.
+
+**`sandbox.filesystem` path prefixes** follow the settings reference ("Sandbox path prefixes"), not the permission-rule anchors. Results are absolute and normalized.
+
+| Form | user | project | project-local | managed |
+|---|---|---|---|---|
+| `/path`, `//path` | absolute | absolute | absolute | absolute |
+| `~/path` | user's home | same | same | same |
+| `./path`, `path` | `<home>/.claude` | project root | project root (our choice; not covered by the reference) | no base: a deny fails, an allow is ignored |
+
+### Globs and the sandbox runtime (measured)
+
+`@anthropic-ai/sandbox-runtime` 0.0.83, Linux. **Re-measure when the runtime is upgraded** (the gateway smoke pins the first two).
+
+- A read deny with a glob (`<dir>/**/<name>`) is enforced.
+- A write deny with the same glob is silently not enforced: all writes succeed, with no error and no warning.
+- An exact-path write deny is enforced, also for a path that does not exist.
+
+Hence a trailing `/**` in a write-side deny becomes the directory itself, any other glob fails, read-side globs pass through, and allow-side globs are left alone (an unenforced allow only narrows). "Glob character" is the runtime's own definition, copied into `packages/shared` and compared with the original by a server test.
+
+The check applies to the entry as written, not to the resolved path, because a directory whose own name has glob characters does not weaken an exact-path deny:
+
+```
+--- app[1] no deny (control): out='d/exact.txt=written d/other.txt=written d/absent.txt=written'
+--- app[1] exact write deny on exact.txt and absent.txt: out='d/exact.txt=blocked d/other.txt=written d/absent.txt=blocked'
+--- plain exact write deny (comparison): out='d/exact.txt=blocked d/other.txt=written d/absent.txt=blocked'
+--- app[1] exact read deny on exact.txt: out='d/exact.txt= d/other.txt=SECRET'
+--- app[1] directory read deny on d: out='d/exact.txt= d/other.txt='
+```
+
+### User-visible behaviour changes
+
+Check every host user's settings for these before deploying. Each makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse:
+
+1. A settings file with broken JSON (previously: no rules from that file were applied).
+2. A bare `Read` / `Edit` / `Write` / `WebFetch` in deny, or another untranslatable deny form or wrong shape.
+3. A glob in an `Edit` / `Write` / `denyWrite` deny, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
 
 ## The per-command config file's lifetime
 

@@ -207,6 +207,8 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
  * and degrading gracefully (see `EmbeddedAgentWorkerService.activate`'s
  * try/catch). Never swallows an error itself.
  *
+ * - **Unusable content** (not a JSON object, or a restriction that cannot be
+ *   enforced): throws; see `parseClaudeSettingsLayer`.
  * - **Managed layer**: read directly via `fs`, never elevated (host-global,
  *   not user-specific -- same process identity as the server). ENOENT ->
  *   absent, continue. Any other read error (EACCES, etc.) -> throws. The

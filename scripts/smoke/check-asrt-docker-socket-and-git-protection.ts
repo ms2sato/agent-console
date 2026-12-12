@@ -140,6 +140,10 @@ import './_env.js';
  * could not run at all for a reason the precheck does not cover (e.g.
  * ASRT not installed).
  *
+ * Assertions 6 and 7 go through the real settings resolver: absent project
+ * settings files cannot be created (6), and the two sandbox-runtime glob facts
+ * the resolver's translation depends on still hold (7).
+ *
  * Registered in `.claude/rules/smoke-verification-server.md`.
  */
 import * as os from 'node:os';
@@ -1411,6 +1415,79 @@ async function main(): Promise<void> {
         control,
       );
     }
+
+    // -----------------------------------------------------------------
+    // Assertion 7: the sandbox-runtime facts the resolver's write-deny
+    // translation depends on. A trailing /** in a write deny becomes the
+    // directory itself, which blocks nested writes (7a); a read-deny glob
+    // is enforced, so the resolver passes it through (7b). A runtime
+    // upgrade that changes either fails here.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 7: directory write deny from a trailing /** and a read-deny glob (real resolver)');
+
+    const globWorktree = path.join(settingsFixture, 'worktree-globs');
+    const protectedDir = path.join(globWorktree, 'protected');
+    const protectedNested = path.join(protectedDir, 'deep');
+    const secretsNested = path.join(globWorktree, 'secrets', 'deep');
+    await mkdir(path.join(globWorktree, '.claude'), { recursive: true });
+    await mkdir(protectedNested, { recursive: true });
+    await mkdir(secretsNested, { recursive: true });
+    const tokenPath = path.join(secretsNested, 'token.txt');
+    const plainPath = path.join(secretsNested, 'plain.txt');
+    await writeFile(tokenPath, 'TOKEN_CONTENT\n');
+    await writeFile(plainPath, 'PLAIN_CONTENT\n');
+    const globSettingsPath = path.join(globWorktree, '.claude', 'settings.json');
+    await writeFile(
+      globSettingsPath,
+      JSON.stringify({
+        sandbox: { enabled: true, filesystem: { allowWrite: [globWorktree], denyWrite: ['./protected/**'] } },
+        permissions: { deny: ['Read(secrets/**/token.txt)'] },
+      }),
+    );
+    for (const dir of [
+      globWorktree,
+      protectedDir,
+      protectedNested,
+      path.join(globWorktree, 'secrets'),
+      secretsNested,
+    ]) {
+      await chmod(dir, 0o777);
+    }
+    await chmod(path.join(globWorktree, '.claude'), 0o755);
+    for (const file of [globSettingsPath, tokenPath, plainPath]) await chmod(file, 0o644);
+
+    const globConfig = await resolveFor(globWorktree);
+    expect(
+      globConfig.enabled && globConfig.filesystem.denyWrite.includes(protectedDir),
+      '7: the resolved config is enabled and write-denies the directory itself',
+      globConfig,
+    );
+    const globContext = makeContext(globConfig);
+    const inGlobWorktree = (command: string) =>
+      runThroughGateway(spawnCallerCommand, command, { targetUser, cwd: globWorktree }, globContext);
+
+    const nestedTarget = path.join(protectedNested, 'new.txt');
+    const nestedWrite = await inGlobWorktree(`echo x > ${singleQuote(nestedTarget)}`);
+    expect(
+      nestedWrite.exitCode !== 0 && !existsSync(nestedTarget),
+      '7a: a nested write under the denied directory is blocked and nothing lands on disk',
+      nestedWrite,
+    );
+    const besideTarget = path.join(globWorktree, 'beside.txt');
+    const besideWrite = await inGlobWorktree(`echo x > ${singleQuote(besideTarget)}`);
+    expect(
+      besideWrite.exitCode === 0 && existsSync(besideTarget),
+      '7a (positive control): a write next to the denied directory succeeds',
+      besideWrite,
+    );
+    const tokenRead = await inGlobWorktree(`cat ${singleQuote(tokenPath)}`);
+    expect(!tokenRead.stdout.includes('TOKEN_CONTENT'), '7b: the read-deny glob blocks a nested read', tokenRead);
+    const plainRead = await inGlobWorktree(`cat ${singleQuote(plainPath)}`);
+    expect(
+      plainRead.stdout.includes('PLAIN_CONTENT'),
+      '7b (positive control): a file next to it, not matching the glob, is readable',
+      plainRead,
+    );
   } catch (err) {
     if (err instanceof BailError) {
       console.error(`\nCOULD NOT RUN: ${err.message}`);
