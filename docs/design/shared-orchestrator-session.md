@@ -475,9 +475,9 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 - A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. After a `/clear` or `/resume` the stored id had not followed, the resume as the previous owner opens the earlier conversation, as an ordinary pause and resume does.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
-- The folder-trust dialog is not handled. When the shared account has not trusted the folder, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready (at the 60 s cap), and a message typed into it with Enter exits the CLI without reaching the model. The server never records trust on the user's behalf; holding the carried text until the user answers is being designed (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447)). The measurements that design rests on are below.
+- The folder-trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
 
-**The folder-trust dialog, measured** with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+**The folder-trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
 
 | # | Question | Measured |
 |---|---|---|
@@ -490,6 +490,41 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 | M6 | Answering no (Enter on "No, exit", or Esc) | The CLI exits, the PTY and its shell stay, no record and no trust are written. The detector says `idle` (observed, not asserted) |
 
 Not measured: a plain directory inside a git repository, a bare repository, macOS, and text typed into the dialog. The probe waits 1.5 s before answering: in one run without the wait, the answer produced no record (the cause was not confirmed).
+
+### Holding the completion message
+
+When the shared account has not trusted the repository, the CLI shows the folder-trust dialog on `--resume` with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
+
+**Where the gate applies.** It sits in the flush of deferred notifications (`SessionManager.flushDeferredNotifications`), per worker, for terminal workers of the builtin Claude Code agent, when either:
+
+- the session's stored rows include a conversion message (sender `session-conversion`) and the session's owner is a registered shared account (so a rolled-back notice, delivered to the previous owner, is not gated), or
+- the worker already has a hold.
+
+Every other flush behaves as before. After `waitForWorkerReady` resolves, the running CLI's record is read as the session's OS user (`readLiveConversation`, with the config directory the worker gets):
+
+| Record | Action |
+|---|---|
+| `live`, no dialog open | deliver |
+| `none`, a dialog open, more than one Claude process, or a record found in another directory | hold; nothing is typed |
+| the look could not run (no `/proc`, the read fails or times out, the directory cannot be told) | deliver, and log a warning |
+
+In a gated flush a row is deleted only after its text was written to the PTY.
+
+**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. After a restart of the worker the new process is gated again. **Pending decision:** what triggers that flush is under review. A deleted session removes its rows and todo. No timer or listener outlives the hold.
+
+**Telling the user.** A hold creates one todo per worker (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". Delivery resolves it. The conversion's outcome and response are unchanged, and there is no wire or schema change.
+
+| Operation | UI | REST | MCP |
+|---|---|---|---|
+| Be told the completion message is held | do: the todo (session panel, `/todos`, badge) | not here: the todo routes carry it | not here: the agent has not received the message |
+| Release the held message | not here: answering the prompt in the terminal releases it; no button | not here: same | not here: same |
+| Trust the folder for the shared account | not here: only the person answers, in the terminal | not here: same | not here: same |
+
+**Limits.**
+
+- Without `/proc` nothing is held.
+- After a server restart, held rows wait for the next resume or worker restart.
+- Only the stored rows are held. Notifications that arrive while the session is running (timers, inter-session messages) are delivered as usual, including into the dialog. **Pending decision:** whether these are held too is under review.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
 
