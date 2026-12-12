@@ -19,8 +19,8 @@ export function formatSdkSessionProbeLine(probe: SdkSessionProbe): string {
 }
 
 /** `error` for output carrying no recognised verdict line. */
-export function parseSdkSessionProbeOutput(stdout: string): SdkSessionProbe {
+export function parseSdkSessionProbeOutput(output: string): SdkSessionProbe {
   const verdicts: readonly SdkSessionProbe[] = ['found', 'not-found', 'error'];
-  const lines = stdout.split('\n');
+  const lines = output.split('\n');
   return verdicts.find((verdict) => lines.includes(formatSdkSessionProbeLine(verdict))) ?? 'error';
 }

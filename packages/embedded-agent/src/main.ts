@@ -960,7 +960,8 @@ function writeEvent(event: EmbeddedAgentEvent): void {
 }
 
 if (import.meta.main && process.argv[2] === SDK_SESSION_PROBE_ARG) {
-  runProbeSessionMode(process.argv.slice(2), (line) => process.stdout.write(`${line}\n`))
+  // The verdict goes to stderr: stdout is the wire protocol's channel only.
+  runProbeSessionMode(process.argv.slice(2), (line) => process.stderr.write(`${line}\n`))
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error(err instanceof Error ? err.message : String(err));

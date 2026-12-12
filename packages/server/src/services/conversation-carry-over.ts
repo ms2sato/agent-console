@@ -348,7 +348,7 @@ export class ConversationCarryOver {
       logger.warn({ username, exitCode: result.exitCode, stderr: result.stderr }, 'SDK session probe did not run');
       return 'error';
     }
-    return parseSdkSessionProbeOutput(result.stdout);
+    return parseSdkSessionProbeOutput(result.stderr);
   }
 
   private async removeCopied(username: string, items: string[]): Promise<void> {
