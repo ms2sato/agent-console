@@ -61,7 +61,19 @@ export interface SessionOwnershipConversionDeps {
   findSession: (sessionId: string) => Promise<ConvertibleSessionInfo | null>;
   isSessionLive: (sessionId: string) => boolean;
   pauseSession: (sessionId: string) => Promise<{ paused: boolean }>;
+  /**
+   * Resume as the "continuation" the conversion itself acquired the shared
+   * session-lifecycle lock for (step 6). In production this is wired to a
+   * resume that BYPASSES the ordinary resume's lock guard --
+   * the conversion already holds the lock for its whole run, so routing this
+   * call through the ordinary guarded resume would reject it as "busy" on
+   * the lock the conversion itself holds.
+   */
   resumeSession: (sessionId: string) => Promise<{ session: Session } | null>;
+  /** Acquire the shared session-lifecycle exclusion as the conversion holder. False when an ordinary resume (or another conversion) already holds it. */
+  acquireLifecycleLock: (sessionId: string) => boolean;
+  /** Release the lock this conversion acquired. */
+  releaseLifecycleLock: (sessionId: string) => void;
   /**
    * Broadcast the existing `session-paused` event for the session as persisted now. Used when a
    * failed conversion leaves it paused under the shared account, so clients stop showing the
@@ -215,25 +227,25 @@ export function composeInitialPromptWithHandoff(
 }
 
 export class SessionOwnershipConversionService {
-  /** Sessions whose conversion is in flight in this process. */
-  private readonly inFlight = new Set<string>();
-
   constructor(private readonly deps: SessionOwnershipConversionDeps) {}
 
   async convert(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
     const target = await this.authorize(sessionId, caller);
 
-    // A second request for the same session in this process would pause and
-    // copy for nothing; refuse it up front. The compare-and-set below is the
-    // guard that also holds across processes and across service instances.
-    if (this.inFlight.has(sessionId)) {
-      throw new SessionConversionConflictError(sessionId, 'another conversion of this session is in progress');
+    // One lifecycle exclusion shared with ordinary resume: rejects
+    // immediately (no wait) whether the lock is held by another conversion or by
+    // an in-flight ordinary resume -- closing the race where an ordinary resume,
+    // still reading a personal session inside its resume hook, would otherwise
+    // let a conversion commit underneath it. The compare-and-set in `commit`
+    // below is a second, DB-level guard that also holds across processes and
+    // across service instances; this lock is this process's up-front refusal.
+    if (!this.deps.acquireLifecycleLock(sessionId)) {
+      throw new SessionConversionConflictError(sessionId, 'an ordinary resume or another conversion of this session is already in progress');
     }
-    this.inFlight.add(sessionId);
     try {
       return await this.run(target, caller);
     } finally {
-      this.inFlight.delete(sessionId);
+      this.deps.releaseLifecycleLock(sessionId);
     }
   }
 
