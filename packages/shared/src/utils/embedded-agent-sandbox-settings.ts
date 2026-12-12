@@ -16,8 +16,8 @@
  * is an empty layer), a present `permissions`, `sandbox`,
  * `sandbox.filesystem` or `sandbox.network` that is not an object, a present
  * `sandbox.enabled` that is not a boolean, a deny-side key with the wrong
- * shape, a deny or ask rule for a modeled tool in an unrecognized form, a
- * filesystem deny with no resolvable base, and a write-side deny using a glob
+ * shape, a deny rule for a modeled tool or a Bash ask rule in an unrecognized
+ * form, a filesystem deny with no resolvable base, and a write-side deny using a glob
  * the sandbox runtime does not enforce. Allow-side entries that cannot be used
  * are ignored, which only makes the policy narrower.
  */
@@ -390,6 +390,9 @@ const BASH_RULE = /^Bash\((.+)\)$/;
 
 /** Tools whose deny rules this module translates; a deny for any other tool is out of its reach. */
 const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
+/** Modeled tools whose `ask` entries have no sandbox counterpart. */
+const ASK_UNTRANSLATED_TOOLS = new Set(['Read', 'Edit', 'Write', 'WebFetch']);
+const toolNameOf = (rule: string): string => rule.split('(')[0].trim();
 
 /**
  * Translates one `permissions.allow` / `permissions.deny` / `permissions.ask`
@@ -408,10 +411,10 @@ const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
  * | `allow: ["Bash(<pattern>)"]` | `bashRules.allow += <pattern>` |
  * | `ask: ["Bash(<pattern>)"]` | `bashRules.ask += <pattern>` |
  *
- * A well-formed `permissions.ask` rule for Read/Edit/Write/WebFetch is ignored
- * (no `ask`-side mapping is defined for them). An unrecognized `deny` or `ask`
- * entry for a modeled tool throws. Unrecognized `allow` entries, and entries
- * for other tools, are ignored.
+ * A `permissions.ask` entry for Read/Edit/Write/WebFetch is ignored in any
+ * form (the sandbox has no `ask`-side counterpart for them). An unrecognized
+ * `deny` entry for a modeled tool, or `ask` entry for Bash, throws.
+ * Unrecognized `allow` entries, and entries for other tools, are ignored.
  */
 function applyPermissionRule(
   layer: ParsedSettingsLayer,
@@ -432,10 +435,9 @@ function applyPermissionRule(
     else layer.bashRules.ask.push(pattern);
     return;
   }
-  // Read/Edit/Write/WebFetch have no ask-side mapping, so a well-formed rule
-  // is ignored. Any other form falls through to the check at the end.
-  if (kind === 'ask' && [READ_RULE, EDIT_RULE, WRITE_RULE, WEBFETCH_DOMAIN_RULE].some((re) => re.test(rule))) return;
-
+  // The file and web tools have no ask-side counterpart in the sandbox, so an
+  // ask for them is not translated, whatever its form.
+  if (kind === 'ask' && ASK_UNTRANSLATED_TOOLS.has(toolNameOf(rule))) return;
   const readMatch = READ_RULE.exec(rule);
   if (readMatch) {
     if (kind === 'deny' && climbsOutOfGlob(readMatch[1])) {
@@ -466,7 +468,7 @@ function applyPermissionRule(
     else layer.network.allowedDomains.push(domain);
     return;
   }
-  if (kind !== 'allow' && MODELED_TOOLS.has(rule.split('(')[0].trim())) {
+  if (kind !== 'allow' && MODELED_TOOLS.has(toolNameOf(rule))) {
     throw new SandboxSettingsError(filePath, `the ${kind} rule "${rule}" is not in a form that can be enforced`);
   }
 }

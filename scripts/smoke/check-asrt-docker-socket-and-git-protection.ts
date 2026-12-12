@@ -1769,6 +1769,62 @@ async function main(): Promise<void> {
       bracketPlainRead,
     );
 
+    // 7d: a permission-rule write deny holding a `..` reaches the runtime as
+    // written, which must still refuse the write it names.
+    const dotsWorktree = path.join(settingsFixture, 'worktree-dotdot');
+    const dotsDenied = path.join(dotsWorktree, 'b');
+    await mkdir(path.join(dotsWorktree, '.claude'), { recursive: true });
+    await mkdir(path.join(dotsWorktree, 'sub'), { recursive: true });
+    await mkdir(dotsDenied, { recursive: true });
+    const unnormalizedDeny = `${dotsWorktree}/sub/../b`;
+    const dotsSettings = path.join(dotsWorktree, '.claude', 'settings.json');
+    await writeFile(
+      dotsSettings,
+      JSON.stringify({
+        sandbox: { enabled: true, filesystem: { allowWrite: [dotsWorktree] } },
+        permissions: { deny: [`Edit(/${unnormalizedDeny}/**)`] },
+      }),
+    );
+    for (const dir of [dotsWorktree, path.join(dotsWorktree, 'sub'), dotsDenied]) await chmod(dir, 0o777);
+    await chmod(path.join(dotsWorktree, '.claude'), 0o755);
+    await chmod(dotsSettings, 0o644);
+
+    const dotsConfig = await resolveFor(dotsWorktree);
+    // Presence control: without the `..` in the resolved entry, the write check
+    // below would say nothing about how the runtime treats one.
+    expect(
+      dotsConfig.filesystem.denyWrite.includes(unnormalizedDeny),
+      '7d: the resolved write deny still holds the `..`',
+      dotsConfig,
+    );
+    const deniedTarget = path.join(dotsDenied, 'new.txt');
+    const writeUnder = (config: EmbeddedAgentSandboxConfig, target: string) =>
+      runThroughGateway(
+        spawnCallerCommand,
+        `echo x > ${singleQuote(target)}`,
+        { targetUser, cwd: dotsWorktree },
+        makeContext(config),
+      );
+    // As resolved, the rule's read deny also covers the directory with a
+    // throwaway mount: the command can see success while nothing reaches disk.
+    const resolvedWrite = await writeUnder(dotsConfig, deniedTarget);
+    expect(!existsSync(deniedTarget), '7d: under the resolved config nothing lands on disk', resolvedWrite);
+    // Without the read deny, the refusal can only come from the write deny.
+    const writeDenyOnly = { ...dotsConfig, filesystem: { ...dotsConfig.filesystem, denyRead: [] } };
+    const deniedWrite = await writeUnder(writeDenyOnly, deniedTarget);
+    expect(
+      deniedWrite.exitCode !== 0 && !existsSync(deniedTarget),
+      '7d: the write deny holding a `..` refuses the write on its own',
+      deniedWrite,
+    );
+    const allowedTarget = path.join(dotsWorktree, 'beside.txt');
+    const allowedWrite = await writeUnder(writeDenyOnly, allowedTarget);
+    expect(
+      allowedWrite.exitCode === 0 && existsSync(allowedTarget),
+      '7d (positive control): a write elsewhere succeeds under the same config',
+      allowedWrite,
+    );
+
     await runDormantEmbeddedTargetScenario(fixtureRoot);
   } catch (err) {
     if (err instanceof BailError) {

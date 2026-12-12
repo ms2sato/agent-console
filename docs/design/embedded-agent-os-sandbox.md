@@ -98,13 +98,15 @@ This PR does not re-measure it (still no safe way to write to `/etc/claude-code`
 
 **Why this is "once per resolution" and not "once per rule".** A managed-layer file with many relative-form rules would otherwise flood the log on every worker activation; one summary line per `resolveEmbeddedAgentSandboxConfig` call (which already runs once per activation) is enough to alert an operator that *some* managed-layer relative rule exists, without being proportional to how many such rules there are. The line lists every offending rule's raw text (bounded: the managed layer is operator-authored and small by construction, so no truncation is needed in practice), so the warning is still actionable, not just a boolean flag.
 
-## Resolution never drops a restriction
+## Resolution never drops a restriction silently
 
-A restriction the resolver cannot enforce is either translated or the resolution fails, and every enforcement point refuses on a failed resolution. Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
+A restriction is translated, or the resolution fails and every enforcement point refuses. The one documented exception is an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, which is not translated (below). Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
-**What fails the resolution** is listed once, under "User-visible behaviour changes" below. Bare `Bash` in deny or ask matches every command, `Write(<path>)` is translated like `Edit(<path>)`, a well-formed `ask` rule for Read/Edit/Write/WebFetch is ignored (there is no ask-side mapping), and rules for other tools, such as MCP tools, are ignored.
+**What fails the resolution** is listed once, under "User-visible behaviour changes" below. Bare `Bash` in deny or ask matches every command, `Write(<path>)` is translated like `Edit(<path>)`, and rules for other tools, such as MCP tools, are ignored.
+
+**`ask` on file and web tools is not translated.** A `permissions.ask` entry for `Read`, `Edit`, `Write` or `WebFetch` has no counterpart in the sandbox, which can only permit or refuse, so it is left out in any form. This is a documented non-translation: the sandbox policy gets no restriction from it. The embedded engines add no handling of their own either: the openai-api engine ignores it (`tools/read.ts`, `tools/edit.ts` and `tools/write.ts` consult no permission rules), and the claude-sdk engine leaves its file tools to the SDK (`sdk-engine.ts` hooks only `Bash`, runs `bypassPermissions` and supplies no `canUseTool`); what the SDK itself does there with a user's `ask` has not been measured.
 
 **`sandbox.filesystem` path prefixes** follow the settings reference ("Sandbox path prefixes"), not the permission-rule anchors. Results are absolute and normalized.
 
@@ -135,6 +137,21 @@ A `..` after a glob is a separate case. Measured: a read deny of that shape is *
 --- read, denyRead R/[slug]/../w/b/secret (.. after a bracketed directory that exists): out=''
 --- write, allowWrite R/w (control): out='written'
 --- write, allowWrite R/w/*/.. as written: out='blocked'
+```
+
+A plain `..` in a write deny is enforced too (the gateway smoke pins this), so permission-rule paths are passed on as written. The runtime resolves the `..` lexically: after a symlinked segment (`link -> R/elsewhere/deep`) a deny of `R/link/../b` protects `R/b`, not the `R/elsewhere/b` that the same path reaches through the filesystem. Write the real path in such a deny. An allow with a `..` after a glob grants nothing.
+
+```
+--- write, no deny (control): out='b/x=written elsewhere/b/x=written'
+--- write, denyWrite R/b (exact control): out='b/x=blocked'
+--- write, denyWrite R/sub/../b: out='b/x=blocked'
+--- write, denyWrite R/nothing/../b (.. over a missing name): out='b/x=blocked'
+--- write, denyWrite R/sub/../b/x (file, absent): out='b/x=blocked b/other=written'
+--- write, denyWrite R/link/../b (link -> R/elsewhere/deep): out='b/x=blocked elsewhere/b/x=written link/../b/x=written'
+--- read, denyRead R, no allow (control): out='a/b/secret= b/secret='
+--- read, denyRead R, allowRead R/b (control): out='a/b/secret= b/secret=S'
+--- read, denyRead R, allowRead R/a/b (control): out='a/b/secret=S b/secret='
+--- read, denyRead R, allowRead R/a/**/../b: out='a/b/secret= b/secret='
 ```
 
 The check applies to the entry as written, not to the resolved path, because a directory whose own name has glob characters does not weaken an exact-path deny:
@@ -196,7 +213,8 @@ Check every host user's settings for these before deploying. Each one makes `run
    - A `sandbox.enabled` that is not a boolean, such as `"true"`.
    - `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite` or `sandbox.network.deniedDomains` that is not an array of strings.
 3. **A restriction that cannot be translated.**
-   - A `permissions.deny` or `permissions.ask` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
+   - A `permissions.deny` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
+   - A `permissions.ask` entry for `Bash` in an unrecognised form: `Bash()` or `" Bash(rm:*)"`.
    - A `sandbox.filesystem.denyRead` or `denyWrite` entry with no resolvable path: an empty string, `~user/...`, or a relative path in managed settings.
    - A read deny (`Read(...)` or `sandbox.filesystem.denyRead`) with a `..` after a glob, such as `/srv/a/*/../b`.
 4. **A glob in a write-side deny** (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
@@ -672,7 +690,7 @@ Rows 6 and 7 stay open after this PR, in both ON and OFF states; the owner has r
 
 The Final-state table's row 4 "fallback" above, and the identical fallback on row 2/row 1's own `bashRules` plumbing (`bash.ts`'s `execute`, `sdk-engine.ts`'s `PreToolUse` hook), all shared one assumption: when a settings resolution could not be obtained, degrade to an empty `{deny:[],ask:[],allow:[]}` rules object and let the command run unchecked. Issue #2370 replaces that assumption with a fail-closed refusal, on the strength of one distinction that holds everywhere `EmbeddedAgentSandboxConfig` / `EmbeddedAgentSandboxResolution` is produced:
 
-**`undefined` (or a wire `null`) means the resolver genuinely failed (`'unresolved'`), never "no settings exist".** `resolveEmbeddedAgentSandboxConfig` (`packages/server/src/services/embedded-agent-sandbox-config.ts`) reads four layers (managed, project-local, project-shared, user) and returns a real, non-null `EmbeddedAgentSandboxConfig` -- with empty `bashRules` -- whenever every layer is simply ABSENT (ENOENT at each read). It throws when a file cannot be read (a non-ENOENT fs error, or `resolveHomeDir`'s throw when the target OS user cannot be resolved) or its content cannot be parsed or enforced (see "Resolution never drops a restriction"). So "absent settings" and "a resolution that failed" are never the same value anywhere in this chain; a caller that sees `undefined` / `null` / `'unresolved'` is observing the second case exclusively, and an unresolved policy may be hiding a `deny` rule it never got to apply -- refusing is the only safe default. This is stated once here, in `bash.ts`'s inline comment, in `types.ts`'s `BuiltinToolContext.bashRules` doc comment, and in `caller-command-execution.ts`'s `BashPolicyUnresolvedError`.
+**`undefined` (or a wire `null`) means the resolver genuinely failed (`'unresolved'`), never "no settings exist".** `resolveEmbeddedAgentSandboxConfig` (`packages/server/src/services/embedded-agent-sandbox-config.ts`) reads four layers (managed, project-local, project-shared, user) and returns a real, non-null `EmbeddedAgentSandboxConfig` -- with empty `bashRules` -- whenever every layer is simply ABSENT (ENOENT at each read). It throws when a file cannot be read (a non-ENOENT fs error, or `resolveHomeDir`'s throw when the target OS user cannot be resolved) or its content cannot be parsed or enforced (see "Resolution never drops a restriction silently"). So "absent settings" and "a resolution that failed" are never the same value anywhere in this chain; a caller that sees `undefined` / `null` / `'unresolved'` is observing the second case exclusively, and an unresolved policy may be hiding a `deny` rule it never got to apply -- refusing is the only safe default. This is stated once here, in `bash.ts`'s inline comment, in `types.ts`'s `BuiltinToolContext.bashRules` doc comment, and in `caller-command-execution.ts`'s `BashPolicyUnresolvedError`.
 
 **Refusal messages are category-only, never the raw resolver failure string.** `BashPolicyUnresolvedError` (`caller-command-execution.ts`) and the embedded-agent builtin `Bash` tool's own refusal both use a fixed message ("This agent's Bash permission policy could not be resolved; refusing to run this command.") -- the underlying `resolveEmbeddedAgentSandboxConfig` throw reason never reaches the caller, matching how `BashPermissionDeniedError` already surfaces only the matched rule, never arbitrary internal state.
 
