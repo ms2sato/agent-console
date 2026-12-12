@@ -7,6 +7,8 @@ import { FileViewerWorkerView } from '../workers/FileViewerWorkerView';
 import { EmbeddedAgentWorkerView } from '../workers/EmbeddedAgentWorkerView';
 import { AddAgentWorkerMenu } from './AddAgentWorkerMenu';
 import { SessionSettings } from '../SessionSettings';
+import { ConvertToSharedDialog } from './ConvertToSharedDialog';
+import type { ConvertToSharedRequest } from './convertToShared';
 import { QuickSessionSettings } from '../QuickSessionSettings';
 import { ErrorDialog, useErrorDialog } from '../ui/error-dialog';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
@@ -223,7 +225,36 @@ export function resolveShouldStripScrollback(
   return activeAgent?.stripScrollbackClear ?? false;
 }
 
-export function SessionPage({ sessionId, workerId: urlWorkerId }: SessionPageProps) {
+/**
+ * Owns the convert-to-shared dialog. The page body below is replaced by the
+ * paused state while a conversion pauses and resumes the session, which
+ * unmounts everything in it; the dialog (and the result it is showing) has to
+ * live above that to survive.
+ */
+export function SessionPage(props: SessionPageProps) {
+  const [convertRequest, setConvertRequest] = useState<ConvertToSharedRequest | null>(null);
+  return (
+    <>
+      <SessionPageBody {...props} onRequestConvertToShared={setConvertRequest} />
+      <ConvertToSharedDialog
+        key={props.sessionId}
+        open={convertRequest !== null}
+        onOpenChange={(open) => {
+          if (!open) setConvertRequest(null);
+        }}
+        sessionId={props.sessionId}
+        sessionTitle={convertRequest?.sessionTitle}
+        sharedAccountUsername={convertRequest?.sharedAccountUsername ?? null}
+      />
+    </>
+  );
+}
+
+function SessionPageBody({
+  sessionId,
+  workerId: urlWorkerId,
+  onRequestConvertToShared,
+}: SessionPageProps & { onRequestConvertToShared: (request: ConvertToSharedRequest) => void }) {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [exitInfo, setExitInfo] = useState<{ code: number; signal: string | null } | undefined>();
   const { errorDialogProps, showError } = useErrorDialog();
@@ -898,6 +929,7 @@ export function SessionPage({ sessionId, workerId: urlWorkerId }: SessionPagePro
               session={session}
               workerActivityStates={workerActivityStates}
               pauseDisabled={Boolean(stopTask)}
+              onRequestConvertToShared={onRequestConvertToShared}
             />
           ) : (
             <QuickSessionSettings

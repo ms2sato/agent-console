@@ -11,7 +11,7 @@ import type { UseWorktreeCreationTasksReturn } from '../useWorktreeCreationTasks
 import type { UseWorktreeDeletionTasksReturn } from '../useWorktreeDeletionTasks';
 import type { UseSessionStopTasksReturn, SessionStopTask } from '../useSessionStopTasks';
 import { useSessionSideEffects, worktreeInvalidationKeyFor } from '../useSessionSideEffects';
-import { worktreeKeys, repositoryKeys } from '../../lib/query-keys';
+import { worktreeKeys, repositoryKeys, artifactKeys, bookmarkKeys } from '../../lib/query-keys';
 import { clearDraftsForSession, _getDraftsMap } from '../useDraftMessage';
 import { _reset as resetWebSocket } from '../../lib/app-websocket';
 import { MockWebSocket, installMockWebSocket } from '../../test/mock-websocket';
@@ -77,6 +77,7 @@ interface DefaultOptions {
   handleSessionPaused: ReturnType<typeof mock>;
   handleSessionResumed: ReturnType<typeof mock>;
   handleWorkerActivity: ReturnType<typeof mock>;
+  sessionsRef: { current: Session[] };
   workerActivityStates: Record<string, Record<string, AgentActivityState>>;
   worktreeCreationTasks: UseWorktreeCreationTasksReturn;
   worktreeDeletionTasks: UseWorktreeDeletionTasksReturn;
@@ -92,6 +93,7 @@ function createDefaultOptions(overrides: Partial<DefaultOptions> = {}): DefaultO
     handleSessionPaused: mock(() => {}),
     handleSessionResumed: mock(() => {}),
     handleWorkerActivity: mock(() => {}),
+    sessionsRef: { current: [] },
     workerActivityStates: {},
     worktreeCreationTasks: createMockWorktreeCreationTasks(),
     worktreeDeletionTasks: createMockWorktreeDeletionTasks(),
@@ -858,5 +860,141 @@ describe('useSessionSideEffects - orchestrator-designation-changed cache patch (
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
     expect(queryFn).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * A conversion to a shared session announces the new owner through the
+ * existing session-paused / session-resumed messages. The artifacts and
+ * bookmarks moved with the session, so their per-session lists are refreshed
+ * when a session the client held as personal arrives as shared.
+ *
+ * The messages go through the real app WebSocket parse path (schema included)
+ * into the hook.
+ */
+describe('useSessionSideEffects - artifact and bookmark refresh on conversion to shared', () => {
+  let restoreWebSocket: () => void;
+  let originalLocation: Location;
+
+  beforeEach(() => {
+    originalLocation = window.location;
+    restoreWebSocket = installMockWebSocket();
+    Object.defineProperty(window, 'location', {
+      value: { protocol: 'http:', host: 'localhost:3000' },
+      writable: true,
+    });
+    resetWebSocket();
+  });
+
+  afterEach(() => {
+    restoreWebSocket();
+    Object.defineProperty(window, 'location', { value: originalLocation, writable: true });
+  });
+
+  function worktreeSession(overrides: Partial<Session> = {}): Session {
+    return createMockSession({
+      id: 'session-1',
+      type: 'worktree',
+      repositoryId: 'repo-1',
+      repositoryName: 'repo-one',
+      worktreeId: 'feature-branch',
+      isMainWorktree: false,
+      isShared: false,
+      recoveryState: 'healthy',
+      activationState: 'running',
+      ...overrides,
+    } as Partial<Session>);
+  }
+
+  // Seeds the two query shapes that hold a session's artifacts / bookmarks: the
+  // unscoped list the artifacts page reads and the per-session list the side
+  // panels read. Invalidation is observed as cache state, so a key that does not
+  // match (e.g. the per-session key alone) leaves the page query fresh.
+  function renderSeeded(options: DefaultOptions) {
+    const rendered = renderWithQueryClient(options);
+    rendered.queryClient.setQueryData(artifactKeys.list(), []);
+    rendered.queryClient.setQueryData(artifactKeys.listBySession('session-1'), []);
+    rendered.queryClient.setQueryData(bookmarkKeys.list(), []);
+    rendered.queryClient.setQueryData(bookmarkKeys.listBySession('session-1'), []);
+    return rendered;
+  }
+
+  function invalidated(client: QueryClient) {
+    const is = (key: readonly unknown[]) => client.getQueryState(key)?.isInvalidated === true;
+    return {
+      artifacts: [is(artifactKeys.list()), is(artifactKeys.listBySession('session-1'))],
+      bookmarks: [is(bookmarkKeys.list()), is(bookmarkKeys.listBySession('session-1'))],
+    };
+  }
+
+  function send(message: unknown) {
+    const ws = MockWebSocket.getLastInstance();
+    act(() => {
+      ws?.simulateOpen();
+      ws?.simulateMessage(JSON.stringify(message));
+    });
+  }
+
+  it('session-resumed showing isShared false -> true invalidates that session\'s artifact and bookmark lists', () => {
+    const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
+
+    expect(invalidated(client)).toEqual({ artifacts: [true, true], bookmarks: [true, true] });
+  });
+
+  it('session-paused showing isShared false -> true invalidates both lists too (a failed conversion leaves the session paused under the shared account)', () => {
+    const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({
+      type: 'session-paused',
+      session: worktreeSession({ isShared: true, status: 'inactive', activationState: 'hibernated', pausedAt: '2026-01-01T00:00:00Z' }),
+    });
+
+    expect(invalidated(client)).toEqual({ artifacts: [true, true], bookmarks: [true, true] });
+  });
+
+  it('reads the previous session BEFORE the state handler replaces it', () => {
+    const sessionsRef = { current: [worktreeSession({ isShared: false })] };
+    // Mirrors useSessionState: the handler upserts into the same ref synchronously.
+    const handleSessionResumed = mock((session: Session) => {
+      sessionsRef.current = sessionsRef.current.map((s) => (s.id === session.id ? session : s));
+    });
+    const options = createDefaultOptions({ sessionsRef, handleSessionResumed });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
+
+    expect(handleSessionResumed).toHaveBeenCalledTimes(1);
+    expect(invalidated(client).artifacts).toEqual([true, true]);
+  });
+
+  it('does not invalidate when the session was already shared', () => {
+    const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: true })] } });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
+
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
+  });
+
+  it('does not invalidate when the session stays personal', () => {
+    const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({ type: 'session-resumed', session: worktreeSession({ isShared: false }), activityStates: [] });
+
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
+  });
+
+  it('does not invalidate for a session the client did not know before', () => {
+    const options = createDefaultOptions({ sessionsRef: { current: [] } });
+    const { queryClient: client } = renderSeeded(options);
+
+    send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
+
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
   });
 });
