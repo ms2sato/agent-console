@@ -12,12 +12,14 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import {
   resolveEmbeddedAgentSandboxConfig,
+  inspectEmbeddedAgentSandboxConfig,
   DEFAULT_MANAGED_SETTINGS_PATH,
   DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
 } from '../embedded-agent-sandbox-config.js';
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import { rootLogger } from '../../lib/logger.js';
+import { SandboxSettingsError } from '@agent-console/shared';
 
 const HOME = '/home/other-user';
 
@@ -386,14 +388,15 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       });
 
     for (const [layer, filePath] of LAYERS) {
-      it(`invalid JSON in the ${layer} file fails the resolution, naming the file and not its content`, async () => {
-        setupMemfs({ [filePath]: '{"env": "very-secret-value"' });
+      it(`invalid JSON in the ${layer} file fails the resolution, naming the file`, async () => {
+        setupMemfs({ [filePath]: '{"env": "value"' });
         const error = await resolve().then(
           () => null,
           (e: unknown) => (e instanceof Error ? e : null),
         );
         expect(error?.message).toContain(filePath);
-        expect(error?.message).not.toContain('very-secret-value');
+        // The parser's message is passed on; it may quote the file (owner decision, 2026-12-13).
+        expect(error?.message).toContain('JSON Parse error');
       });
 
       it(`an empty or whitespace-only ${layer} file is an empty layer`, async () => {
@@ -609,5 +612,189 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         logs.restore();
       }
     });
+  });
+});
+
+describe('inspectEmbeddedAgentSandboxConfig', () => {
+  const originalAuthMode = process.env.AUTH_MODE;
+  const PROJECT_LOCAL = '/project/.claude/settings.local.json';
+  const PROJECT = '/project/.claude/settings.json';
+  const USER = `${HOME}/.claude/settings.json`;
+  const DROP_IN = `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`;
+  const FILES = [DEFAULT_MANAGED_SETTINGS_PATH, PROJECT_LOCAL, PROJECT, USER];
+  const BLOCKS = 'Every command of this user is refused.';
+
+  const opts = {
+    username: 'alice',
+    projectPath: '/project',
+    lookupOsUserFn: fakeLookupOsUser(HOME),
+    runAsUserImpl: failingRunAsUser,
+  };
+  const elevated = (result: Partial<RunAsUserResult>) => {
+    process.env.AUTH_MODE = 'multi-user';
+    return { ...opts, username: 'other-user', runAsUserImpl: async () => runAsUserResult(result) };
+  };
+
+  beforeEach(() => {
+    delete process.env.AUTH_MODE;
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
+  });
+
+  it('no settings file -> no finding, a config, and every path listed as looked at', async () => {
+    setupMemfs({});
+    const inspection = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(inspection.findings).toEqual([]);
+    expect(inspection.config).not.toBeNull();
+    expect(inspection.checkedFiles).toEqual(FILES);
+    expect(inspection.managedSettingsDropInDir).toBe(DEFAULT_MANAGED_SETTINGS_DROPIN_DIR);
+  });
+
+  it('empty objects -> no finding; a drop-in is listed, a non-.json entry is not', async () => {
+    setupMemfs({
+      ...Object.fromEntries(FILES.map((file) => [file, '{}'])),
+      [DROP_IN]: '{}',
+      [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/README.txt`]: 'x',
+    });
+    const inspection = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(inspection.findings).toEqual([]);
+    expect(inspection.checkedFiles).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, DROP_IN, PROJECT_LOCAL, PROJECT, USER]);
+  });
+
+  it('the same defect in two layers gives two findings, ordered by precedence', async () => {
+    const defect = JSON.stringify({ permissions: { deny: ['WebFetch(*)'] } });
+    setupMemfs({ [USER]: defect, [DROP_IN]: defect });
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(findings.map((f) => [f.layer, f.file])).toEqual([
+      ['managed', DROP_IN],
+      ['user', USER],
+    ]);
+    expect(config).toBeNull();
+  });
+
+  it('an unresolvable home is a blocks finding in the user slot and the other layers are still looked at', async () => {
+    setupMemfs({ [PROJECT]: '[]' });
+    const inspection = await inspectEmbeddedAgentSandboxConfig({ ...opts, lookupOsUserFn: async () => null });
+    expect(inspection.findings.map((f) => f.layer)).toEqual(['project', 'user']);
+    expect(inspection.findings[1]).toMatchObject({
+      file: '~alice/.claude/settings.json',
+      class: 'blocks',
+      effect: BLOCKS,
+      problem: "Could not resolve home directory for OS user 'alice'",
+      fix: 'Make sure the OS account "alice" exists and has a home directory (check with: getent passwd alice).',
+    });
+    expect(inspection.checkedFiles).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, PROJECT_LOCAL, PROJECT]);
+    expect(inspection.config).toBeNull();
+  });
+
+  it('a lookup that rejects is the same finding with its message', async () => {
+    setupMemfs({});
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig({
+      ...opts,
+      lookupOsUserFn: async () => {
+        throw new Error('lookup exploded');
+      },
+    });
+    expect(findings).toMatchObject([{ layer: 'user', class: 'blocks', problem: 'lookup exploded' }]);
+    expect(config).toBeNull();
+  });
+
+  it('an unreadable file is a blocks finding and the later layers are still looked at', async () => {
+    setupMemfs({ [DEFAULT_MANAGED_SETTINGS_PATH]: null, [USER]: '[]' });
+    const { findings } = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(findings.map((f) => f.file)).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, USER]);
+    expect(findings[0]).toMatchObject({
+      class: 'blocks',
+      effect: BLOCKS,
+      fix: `Make ${DEFAULT_MANAGED_SETTINGS_PATH} a readable file, for example: chmod 644 ${DEFAULT_MANAGED_SETTINGS_PATH}`,
+    });
+    expect(findings[0].problem).toStartWith('the file cannot be read: ');
+  });
+
+  it('an elevated read failure is one blocks finding per file', async () => {
+    setupMemfs({});
+    const { findings } = await inspectEmbeddedAgentSandboxConfig(
+      elevated({ exitCode: 1, stderr: 'cat: x: Permission denied' }),
+    );
+    expect(findings.map((f) => f.file)).toEqual([PROJECT_LOCAL, PROJECT, USER]);
+    expect(findings[2]).toMatchObject({
+      class: 'blocks',
+      effect: BLOCKS,
+      problem: `the file cannot be read: read ${USER} failed: cat: x: Permission denied`,
+      fix: `Make ${USER} a readable file, for example: chmod u+r ${USER}`,
+    });
+  });
+
+  it('a timed-out read is a blocks finding that says so', async () => {
+    setupMemfs({});
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig(elevated({ timedOut: true, exitCode: 137 }));
+    expect(findings).toHaveLength(3);
+    expect(findings[2]).toMatchObject({
+      class: 'blocks',
+      effect: BLOCKS,
+      problem: `read ${USER} timed out after 10000ms`,
+      fix: `Find out why reading ${USER} hangs (for example an unavailable network home directory), then try again.`,
+    });
+    expect(config).toBeNull();
+  });
+
+  it('a drop-in directory that cannot be listed is a blocks finding', async () => {
+    setupMemfs({ [DEFAULT_MANAGED_SETTINGS_DROPIN_DIR]: 'a file, not a directory', [USER]: '[]' });
+    const { findings } = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(findings.map((f) => f.file)).toEqual([DEFAULT_MANAGED_SETTINGS_DROPIN_DIR, USER]);
+    expect(findings[0]).toMatchObject({
+      layer: 'managed',
+      class: 'blocks',
+      effect: BLOCKS,
+      fix: `Make ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} a directory the server can list, for example: chmod 755 ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}`,
+    });
+  });
+
+  it('a broken managed file is one finding; the relative-rule scan of the other managed files does not throw', async () => {
+    setupMemfs({
+      [DEFAULT_MANAGED_SETTINGS_PATH]: '{ // x',
+      [DROP_IN]: JSON.stringify({ permissions: { deny: ['Read(/relative)'] } }),
+    });
+    const { findings } = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(findings).toMatchObject([{ file: DEFAULT_MANAGED_SETTINGS_PATH, layer: 'managed', class: 'blocks' }]);
+  });
+
+  // The whole fixture set: resolution fails exactly when a `blocks` finding exists.
+  const FIXTURES: Array<[name: string, files: Record<string, string | null>]> = [
+    ['no file', {}],
+    ['empty objects', Object.fromEntries(FILES.map((file) => [file, '{}']))],
+    ['empty files', Object.fromEntries(FILES.map((file) => [file, '']))],
+    ['info only', { [USER]: JSON.stringify({ sandbox: { failIfUnavailable: false } }) }],
+    ['weaker only', { [PROJECT]: JSON.stringify({ permissions: { ask: ['Read'], deny: ['Grep'] } }) }],
+    ['relative managed rule', { [DEFAULT_MANAGED_SETTINGS_PATH]: '{"permissions":{"deny":["Read(/x)"]}}' }],
+    ['broken managed base', { [DEFAULT_MANAGED_SETTINGS_PATH]: '{,}' }],
+    ['broken drop-in', { [DROP_IN]: '[]' }],
+    ['broken project-local', { [PROJECT_LOCAL]: '{' }],
+    ['bad project entry', { [PROJECT]: '{"permissions":{"deny":["Read()"]}}' }],
+    ['bad user shape', { [USER]: '{"sandbox":1}' }],
+    ['unreadable managed base', { [DEFAULT_MANAGED_SETTINGS_PATH]: null }],
+    ['unlistable drop-in dir', { [DEFAULT_MANAGED_SETTINGS_DROPIN_DIR]: 'file' }],
+  ];
+
+  it.each(FIXTURES)('resolution is unresolved iff a blocks finding exists: %s', async (_name, files) => {
+    setupMemfs(files);
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig(opts);
+    const blocked = findings.some((f) => f.class === 'blocks');
+    expect(config === null).toBe(blocked);
+    const outcome = await resolveEmbeddedAgentSandboxConfig(opts).then(
+      (resolved) => ({ resolved, error: null }),
+      (error: unknown) => ({ resolved: null, error }),
+    );
+    expect(outcome.resolved).toEqual(config);
+    if (blocked) {
+      expect(outcome.error).toBeInstanceOf(SandboxSettingsError);
+      expect((outcome.error as SandboxSettingsError).findings).toEqual(findings);
+    } else {
+      expect(outcome.error).toBeNull();
+    }
   });
 });

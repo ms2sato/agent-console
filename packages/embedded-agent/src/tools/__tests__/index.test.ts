@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'bun:test';
+import { EMBEDDED_AGENT_BUILTIN_TOOL_NAMES, EMBEDDED_AGENT_TOOL_NAMES } from '@agent-console/shared';
 import { BUILTIN_TOOLS, resolveEnabledBuiltinTools } from '../index.js';
 import { readTool } from '../read.js';
 import { globTool } from '../glob.js';
@@ -70,5 +71,18 @@ describe('resolveEnabledBuiltinTools', () => {
     // -- it carries per-incarnation state and is constructed fresh by
     // resolveEnabledBuiltinTools instead. See index.ts's header comment.
     expect(BUILTIN_TOOLS.map((t) => t.name)).not.toContain('TodoWrite');
+  });
+});
+
+// The settings findings (packages/shared) need the registry's names and cannot import this package.
+describe('EMBEDDED_AGENT_BUILTIN_TOOL_NAMES', () => {
+  it('equals the names the registry resolves', () => {
+    // TodoWrite is not in BUILTIN_TOOLS; resolving every tool name includes it.
+    const registered = new Set<string>([
+      ...BUILTIN_TOOLS.map((tool) => tool.name),
+      ...resolveEnabledBuiltinTools([...EMBEDDED_AGENT_TOOL_NAMES]).map((tool) => tool.name),
+    ]);
+    const listed: string[] = [...EMBEDDED_AGENT_BUILTIN_TOOL_NAMES];
+    expect(listed.sort()).toEqual([...registered].sort());
   });
 });
