@@ -1598,7 +1598,7 @@ describe('ConditionalWakeupManager', () => {
      * that termination reject.
      */
     function setup(branch: 'elevated' | 'direct') {
-      const gates = { [FIRST_PID]: deferred(), [SECOND_PID]: deferred() };
+      const gates: Record<number, ReturnType<typeof deferred>> = { [FIRST_PID]: deferred(), [SECOND_PID]: deferred() };
       const exits: Array<(code: number) => void> = [];
       let spawned = 0;
       const fn: SpawnAsUserFn = () => {
