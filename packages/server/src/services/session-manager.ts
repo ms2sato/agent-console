@@ -535,7 +535,7 @@ export class SessionManager {
   private sharedAccountLookup: SharedAccountLookup;
   private timerCleanupCallback?: (sessionId: string) => void;
   private pauseParticipants = new Map<string, PauseParticipant>();
-  private conditionalWakeupCleanupCallback?: (sessionId: string) => void;
+  private conditionalWakeupCleanupCallback?: (sessionId: string) => Promise<void>;
   private processCleanupCallback?: (sessionId: string) => void;
   private branchWatcherCallbacks?: {
     startWatching: (sessionId: string, locationPath: string, currentBranch: string) => Promise<void>;
@@ -1765,7 +1765,7 @@ export class SessionManager {
    * Wired in app-context to connect SessionManager with ConditionalWakeupManager
    * without creating a direct dependency.
    */
-  setConditionalWakeupCleanupCallback(callback: (sessionId: string) => void): void {
+  setConditionalWakeupCleanupCallback(callback: (sessionId: string) => Promise<void>): void {
     this.conditionalWakeupCleanupCallback = callback;
   }
 

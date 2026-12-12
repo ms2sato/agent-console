@@ -8,8 +8,19 @@
  * session's repository, and the session resumes as that account. Artifacts and
  * bookmarks created by this session move with it; artifact URLs do not change.
  *
+ * Precondition (checked before anything else in `run`, before even pausing):
+ *   the session must have ZERO conditional wakeups. A session with any
+ *   wakeup refuses the conversion outright -- the owner deletes them via
+ *   `delete_conditional_wakeup` first. A condition-check process tree's
+ *   cancellation on the previous owner's behalf is only best-effort;
+ *   refusing to convert while any wakeup exists avoids ever needing to
+ *   prove a process tree is gone before handing the worktree to the shared
+ *   account.
+ *
  * Sequence (each numbered step is marked in `run`):
- *   1. pause if running, list the conditional wakeups (read only), compose the handoff
+ *   1. pause if running, list the conditional wakeups (read only; always
+ *      empty by the precondition above unless one was created in the gap
+ *      between the precondition check and this read), compose the handoff
  *   2. snapshot the exact previous values (raw rows) and the ids of the rows to move
  *   3. copy (never move) the artifact files to the shared account's directory
  *   4. one transaction: compare-and-set on `created_by`, move rows, write worker fields
@@ -84,7 +95,9 @@ export interface SessionOwnershipConversionDeps {
   readMemo: (sessionId: string) => Promise<string | null>;
   conditionalWakeups: {
     listWakeups(sessionId?: string): ConditionalWakeupInfo[];
-    deleteWakeupsBySession(sessionId: string): number;
+    // ConditionalWakeupManager.deleteWakeupsBySession is async so it can
+    // confirm whole-process-tree termination before returning.
+    deleteWakeupsBySession(sessionId: string): Promise<number>;
   };
   /**
    * Idempotent `safe.directory` entry for `path` in the given OS user's global git config.
@@ -306,6 +319,20 @@ export class SessionOwnershipConversionService {
     const wasRunning = this.deps.isSessionLive(sessionId);
     const now = this.deps.now ?? (() => new Date());
 
+    // Precondition: refuse outright while the session has any conditional
+    // wakeup, before pausing or touching anything else. The owner deletes
+    // wakeups via `delete_conditional_wakeup` first. Checked here (inside
+    // `run`), not in `authorize`: a wakeup can be created in the gap between
+    // `authorize` resolving the target and `run` actually starting, and this
+    // check must see the LIVE state at the moment the conversion commits to
+    // proceeding.
+    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
+    if (existingWakeups.length > 0) {
+      throw new ValidationError(
+        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
+      );
+    }
+
     let snapshot: Snapshot | undefined;
     let handoffWorkerId: string | null = null;
     const artifactsWithoutFile: string[] = [];
@@ -369,7 +396,7 @@ export class SessionOwnershipConversionService {
     const cancelledWakeups = this.deps.conditionalWakeups
       .listWakeups(sessionId)
       .map((wakeup): ConditionalWakeupInfo => ({ ...wakeup, status: 'cancelled' }));
-    this.deps.conditionalWakeups.deleteWakeupsBySession(sessionId);
+    await this.deps.conditionalWakeups.deleteWakeupsBySession(sessionId);
 
     const report: ConversionReport = {
       cancelledWakeups,

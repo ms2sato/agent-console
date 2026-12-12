@@ -9822,7 +9822,7 @@ describe('SessionManager', () => {
       const manager = await getSessionManager();
 
       // Mock cleanup callback
-      const cleanupCallback = mock(() => {});
+      const cleanupCallback = mock(async () => {});
       manager.setConditionalWakeupCleanupCallback(cleanupCallback);
 
       // Create and delete a session to trigger cleanup
@@ -9856,8 +9856,8 @@ describe('SessionManager', () => {
     it('should replace previously set conditional wakeup cleanup callback', async () => {
       const manager = await getSessionManager();
 
-      const firstCallback = mock(() => {});
-      const secondCallback = mock(() => {});
+      const firstCallback = mock(async () => {});
+      const secondCallback = mock(async () => {});
 
       // Set first callback
       manager.setConditionalWakeupCleanupCallback(firstCallback);

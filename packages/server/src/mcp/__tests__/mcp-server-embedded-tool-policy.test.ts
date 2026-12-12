@@ -254,7 +254,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
 
   afterEach(async () => {
     interactiveProcessManager.disposeAll();
-    conditionalWakeupManager.disposeAll();
+    await conditionalWakeupManager.disposeAll();
     await testJobQueue.stop();
     await closeDatabase();
     cleanupMemfs();

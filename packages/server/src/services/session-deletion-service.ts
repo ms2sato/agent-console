@@ -60,7 +60,7 @@ export interface SessionDeletionDeps {
     stopWorkerWatching: (sessionId: string, workerId: string) => void;
   } | null;
   getTimerCleanupCallback: () => ((sessionId: string) => void) | undefined;
-  getConditionalWakeupCleanupCallback: () => ((sessionId: string) => void) | undefined;
+  getConditionalWakeupCleanupCallback: () => ((sessionId: string) => Promise<void>) | undefined;
   getProcessCleanupCallback: () => ((sessionId: string) => void) | undefined;
   stopBranchWatching: (sessionId: string) => void;
   /** Resolve the OS user a session's processes run as (same resolver the startup sweep uses). */
@@ -275,7 +275,7 @@ export class SessionDeletionService {
       this.deps.getTimerCleanupCallback()?.(id);
 
       // 2a1. Clean up conditional wakeups associated with this session
-      this.deps.getConditionalWakeupCleanupCallback()?.(id);
+      await this.deps.getConditionalWakeupCleanupCallback()?.(id);
 
       // 2a2. Clean up interactive processes associated with this session
       this.deps.getProcessCleanupCallback()?.(id);

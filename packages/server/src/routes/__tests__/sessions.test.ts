@@ -2012,4 +2012,14 @@ describe('Sessions API - POST /api/sessions/:id/convert-to-shared (Issue #2384)'
     const body = (await res.json()) as Record<string, unknown> & { message: string };
     expect(body.code).toBe(code);
   });
+
+  it('is 400 with the exact message when the service refuses because the session still has conditional wakeups (Issue #2393)', async () => {
+    const app = buildApp(async () => {
+      throw new ValidationError('This session has 2 conditional wakeup(s). Delete them before converting.');
+    });
+    const res = await app.request('/api/sessions/session-9/convert-to-shared', { method: 'POST' });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, unknown> & { error: string };
+    expect(body.error).toBe('This session has 2 conditional wakeup(s). Delete them before converting.');
+  });
 });

@@ -21,11 +21,13 @@ export type FakeFileSink = Pick<FileSink, 'write' | 'end' | 'flush'>;
  * at its boundary. `kill` is derived from the real member (not hand-typed)
  * for the same drift-safety reason as `FakeFileSink` above.
  *
- * `pid` is optional: two consumers under test (`conditional-wakeup-manager.ts`,
- * `interactive-process-manager.ts`) never read `.subprocess.pid` (grepped,
- * zero hits), while the embedded-agent activation path
- * (`embedded-agent-worker-service.ts`) logs it, so fakes exercising that path
- * populate it and fakes exercising the other two omit it.
+ * `pid` is optional: `interactive-process-manager.ts` never reads
+ * `.subprocess.pid` (grepped, zero hits), while the embedded-agent
+ * activation path (`embedded-agent-worker-service.ts`) logs it and
+ * `conditional-wakeup-manager.ts`'s direct-branch process-tree termination
+ * (Issue #2393) reads it to build the negative-pid group signal, so fakes
+ * exercising either of those two populate it and fakes exercising only
+ * `interactive-process-manager.ts` may omit it.
  */
 export interface FakeSubprocess {
   pid?: number;
@@ -50,12 +52,14 @@ export function toSpawnAsUserResult(fields: {
   stdin: FakeFileSink;
   elevated?: boolean;
   elevatedGroup?: boolean;
+  ownsProcessGroup?: boolean;
 }): SpawnAsUserResult {
-  const result: Pick<SpawnAsUserResult, 'elevated' | 'elevatedGroup'> & { subprocess: FakeSubprocess; stdin: FakeFileSink } = {
+  const result: Pick<SpawnAsUserResult, 'elevated' | 'elevatedGroup' | 'ownsProcessGroup'> & { subprocess: FakeSubprocess; stdin: FakeFileSink } = {
     subprocess: fields.subprocess,
     stdin: fields.stdin,
     elevated: fields.elevated ?? false,
     elevatedGroup: fields.elevatedGroup ?? false,
+    ownsProcessGroup: fields.ownsProcessGroup ?? false,
   };
   return result as SpawnAsUserResult;
 }

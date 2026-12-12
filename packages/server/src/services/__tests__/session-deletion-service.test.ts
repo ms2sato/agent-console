@@ -392,7 +392,7 @@ describe('SessionDeletionService', () => {
 
     it('should call conditional wakeup cleanup callback if set', async () => {
       const session = buildInternalWorktreeSession();
-      const conditionalWakeupCleanup = mock(() => {});
+      const conditionalWakeupCleanup = mock(async () => {});
 
       const deps = createMockDeps({
         getSession: () => session,

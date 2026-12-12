@@ -240,7 +240,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       },
       publishPausedSession: async () => {},
       readMemo: async () => 'memo for the new account',
-      conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: () => 0 },
+      conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
       bootstrapSafeDirectory: async () => {},
       ...overrides,
     });
