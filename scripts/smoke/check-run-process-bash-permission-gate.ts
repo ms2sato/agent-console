@@ -623,49 +623,60 @@ async function main(): Promise<void> {
         embeddedResolution,
       );
 
-      // (a) A command matching the embedded worker's OWN planted deny
-      // rule is rejected with the documented error shape.
-      const embeddedDenied = await callMcpTool(
-        mcpBaseUrl,
-        mcpSessionId,
-        'run_process',
-        { command: EMBEDDED_DENIED_COMMAND },
-        embeddedAuth,
-      );
-      const embeddedDeniedData = embeddedDenied.data as { success?: boolean; error?: string };
-      expect(
-        embeddedDeniedData.success === false && typeof embeddedDeniedData.error === 'string',
-        'run_process (embedded caller, deny match) returns the structured {success:false,error} shape',
-        embeddedDenied.data,
-      );
-      expect(
-        embeddedDeniedData.error === expectedBlockedMessage(EMBEDDED_DENY_PATTERN_PREFIX, EMBEDDED_DENIED_COMMAND),
-        "run_process (embedded caller, deny match) error text matches BashPermissionDeniedError's documented shape exactly",
-        embeddedDeniedData.error,
-      );
-      expect(
-        embeddedDenied.isError !== true,
-        'run_process (embedded caller, deny match) is a successful MCP call carrying a policy decision, not an MCP-protocol error',
-        embeddedDenied,
-      );
+      // Without a resolved sandbox the worker's subprocess exits just after it
+      // is spawned, and whether a call below lands before its token is revoked
+      // is a matter of timing: a rejected call even passes "is NOT blocked".
+      // The failure above stands, so the run still fails, the same way each time.
+      if (embeddedResolution?.status !== 'resolved') {
+        console.log(
+          "  SKIP  the embedded caller's run_process calls (deny match, no match): the sandbox resolution is not" +
+            " 'resolved', so the worker's subprocess does not stay up to make them",
+        );
+      } else {
+        // (a) A command matching the embedded worker's OWN planted deny
+        // rule is rejected with the documented error shape.
+        const embeddedDenied = await callMcpTool(
+          mcpBaseUrl,
+          mcpSessionId,
+          'run_process',
+          { command: EMBEDDED_DENIED_COMMAND },
+          embeddedAuth,
+        );
+        const embeddedDeniedData = embeddedDenied.data as { success?: boolean; error?: string };
+        expect(
+          embeddedDeniedData.success === false && typeof embeddedDeniedData.error === 'string',
+          'run_process (embedded caller, deny match) returns the structured {success:false,error} shape',
+          embeddedDenied.data,
+        );
+        expect(
+          embeddedDeniedData.error === expectedBlockedMessage(EMBEDDED_DENY_PATTERN_PREFIX, EMBEDDED_DENIED_COMMAND),
+          "run_process (embedded caller, deny match) error text matches BashPermissionDeniedError's documented shape exactly",
+          embeddedDeniedData.error,
+        );
+        expect(
+          embeddedDenied.isError !== true,
+          'run_process (embedded caller, deny match) is a successful MCP call carrying a policy decision, not an MCP-protocol error',
+          embeddedDenied,
+        );
 
-      // (b) Positive control, same run: a command matching no rule
-      // succeeds normally -- the gate only blocks what it is told to
-      // block, for the embedded caller too.
-      const embeddedAllowed = await callMcpTool(
-        mcpBaseUrl,
-        mcpSessionId,
-        'run_process',
-        { command: ALLOWED_COMMAND },
-        embeddedAuth,
-      );
-      expect(!isBlockedResult(embeddedAllowed.data), 'run_process (embedded caller, no match) is NOT blocked', embeddedAllowed.data);
-      const embeddedAllowedData = embeddedAllowed.data as { exited?: boolean; exitCode?: number };
-      expect(
-        embeddedAllowedData.exited === true && embeddedAllowedData.exitCode === 0,
-        'run_process (embedded caller, no match) actually ran to completion',
-        embeddedAllowed.data,
-      );
+        // (b) Positive control, same run: a command matching no rule
+        // succeeds normally -- the gate only blocks what it is told to
+        // block, for the embedded caller too.
+        const embeddedAllowed = await callMcpTool(
+          mcpBaseUrl,
+          mcpSessionId,
+          'run_process',
+          { command: ALLOWED_COMMAND },
+          embeddedAuth,
+        );
+        expect(!isBlockedResult(embeddedAllowed.data), 'run_process (embedded caller, no match) is NOT blocked', embeddedAllowed.data);
+        const embeddedAllowedData = embeddedAllowed.data as { exited?: boolean; exitCode?: number };
+        expect(
+          embeddedAllowedData.exited === true && embeddedAllowedData.exitCode === 0,
+          'run_process (embedded caller, no match) actually ran to completion',
+          embeddedAllowed.data,
+        );
+      }
     }
   } catch (err) {
     if (err instanceof BailError) {
