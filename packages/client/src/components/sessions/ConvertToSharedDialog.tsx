@@ -115,7 +115,7 @@ export function ConvertToSharedDialog({
                 <li>If a conversation cannot be carried over, the session is not converted.</li>
                 <li>The agent receives a message when the conversion is complete.</li>
                 <li>Artifacts and bookmarks move too.</li>
-                <li>Conditional wakeups are cancelled and must be created again.</li>
+                {!preparesFirst && <li>Conditional wakeups are cancelled and must be created again.</li>}
                 <li>There is no way back to a personal session in this version.</li>
               </ul>
             </div>

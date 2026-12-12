@@ -642,12 +642,16 @@ describe('ConvertToSharedDialog', () => {
     const AGENT_SENTENCE =
       'The agent is first asked to stop background processes and delete conditional wakeups. You can cancel before converting.';
 
-    it('says that the agent is asked first, only with an agent worker', () => {
+    const WAKEUP_BULLET = 'Conditional wakeups are cancelled and must be created again.';
+
+    it('says that the agent is asked first, in place of the wakeup bullet, only with an agent worker', () => {
       renderDialog({ hasAgentWorker: true });
       expect(screen.getByText(AGENT_SENTENCE)).toBeTruthy();
+      expect(screen.queryByText(WAKEUP_BULLET)).toBeNull();
       cleanup();
       renderDialog();
       expect(screen.queryByText(AGENT_SENTENCE)).toBeNull();
+      expect(screen.getByText(WAKEUP_BULLET)).toBeTruthy();
     });
 
     it('a null answer keeps the dialog open in its no-agent form, and the second confirm converts', async () => {
@@ -661,6 +665,7 @@ describe('ConvertToSharedDialog', () => {
       await answer(200, { prepareForConversion: null });
       expect(onOpenChange).not.toHaveBeenCalled();
       expect(screen.queryByText(AGENT_SENTENCE)).toBeNull();
+      expect(screen.getByText('Conditional wakeups are cancelled and must be created again.')).toBeTruthy();
       expect(urls()).toHaveLength(1);
       expect(urls()[0].endsWith('/convert-to-shared/prepare')).toBe(true);
 
