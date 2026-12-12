@@ -526,6 +526,19 @@ describe('ConversationCarryOver', () => {
       expect(await homes.read(TO, transcriptPathOf(ID))).toBe('written since');
     });
 
+    it('leaves a file inside a listed directory that is not the one the attempt installed', async () => {
+      await seedConversation();
+      await carry([agent()]);
+      const sidecar = `projects/${PROJECT_DIR}/${ID}/subagents/agent-1.jsonl`;
+      await $`rm -f ${path.join(homes.homeOf(TO), sidecar)}`.quiet();
+      await homes.write(TO, sidecar, 'written since');
+
+      expect(await failure(carry([agent()]))).toContain('is not overwritten');
+
+      expect(await homes.files(TO)).toEqual([sidecar]);
+      expect(await homes.read(TO, sidecar)).toBe('written since');
+    });
+
     it('leaves what another session left, and its manifest', async () => {
       await seedConversation();
       // A conversation of its own, referring to nothing the other one refers to.

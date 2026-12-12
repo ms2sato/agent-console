@@ -89,9 +89,16 @@ describe('queueConversionMessage', () => {
   });
 
   it('publishes nothing when it is discarded while the message file is being written', async () => {
+    const writing = Promise.withResolvers<void>();
     const written = Promise.withResolvers<{ messageId: string; path: string }>();
-    const { deps, notified, discarded } = makeDeps({ sendMessage: () => written.promise });
+    const { deps, notified, discarded } = makeDeps({
+      sendMessage: () => {
+        writing.resolve();
+        return written.promise;
+      },
+    });
     const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    await writing.promise;
 
     await queued.discard();
     written.resolve({ messageId: 'm-1', path: PATH });

@@ -32,7 +32,8 @@ describe('readLiveConversation', () => {
 
   afterEach(async () => {
     for (const { root, children } of trees.splice(0)) {
-      for (const pid of [...children, root]) {
+      // 0 and below would signal whole process groups, the test runner's among them.
+      for (const pid of [...children, root].filter((pid) => pid > 1)) {
         try {
           process.kill(pid, 'SIGKILL');
         } catch {
