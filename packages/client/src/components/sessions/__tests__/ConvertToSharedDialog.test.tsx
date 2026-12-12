@@ -119,8 +119,11 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText('Every team member will be able to operate the session.')).toBeTruthy();
       expect(screen.getByText('The output already on screen stays visible.')).toBeTruthy();
       expect(
-        screen.getByText('Claude agents start a new conversation from the session memo, so update the memo first.'),
+        screen.getByText('Each agent’s conversation is carried over to the shared account, and the team can read it.'),
       ).toBeTruthy();
+      expect(screen.getByText('If a conversation cannot be carried over, the session is not converted.')).toBeTruthy();
+      expect(screen.getByText('The agent receives a message when the conversion is complete.')).toBeTruthy();
+      expect(screen.queryByText(/memo|new conversation/)).toBeNull();
       expect(screen.getByText('Artifacts and bookmarks move too.')).toBeTruthy();
       expect(screen.getByText('Conditional wakeups are cancelled and must be created again.')).toBeTruthy();
       expect(screen.getByText('There is no way back to a personal session in this version.')).toBeTruthy();
@@ -222,18 +225,19 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.queryByText('No conditional wakeups were cancelled.')).toBeNull();
     });
 
-    it('converted-handoff-pending: says the agent has not started and the handoff arrives when it does', async () => {
+    it('converted-handoff-pending: says the agent has not started and shows the server message as is', async () => {
       renderDialog();
       await clickConvert();
       await answer(200, {
         outcome: 'converted-handoff-pending',
         ...session,
         ...report,
-        message: 'The recipient did not start.',
+        message: 'The message will be sent when it next starts, unless the server restarts first.',
       });
 
       expect(await screen.findByText('Converted to team-shared, but the agent has not started yet.')).toBeTruthy();
-      expect(screen.getByText(/delivered when the agent starts\. The recipient did not start\./)).toBeTruthy();
+      expect(screen.getByText('The message will be sent when it next starts, unless the server restarts first.')).toBeTruthy();
+      expect(screen.queryByText(/handoff/i)).toBeNull();
     });
 
     it('rejection: shows the server message', async () => {
@@ -262,7 +266,7 @@ describe('ConvertToSharedDialog', () => {
       expect(await screen.findByText('This session is already a shared session.')).toBeTruthy();
     });
 
-    it('rolled-back: reverted, the session keeps running as before, wakeups still reported', async () => {
+    it('rolled-back: not converted, the session keeps running as before, wakeups still reported', async () => {
       renderDialog();
       await clickConvert();
       await answer(500, {
@@ -274,7 +278,7 @@ describe('ConvertToSharedDialog', () => {
       });
 
       expect(
-        await screen.findByText('The conversion failed and was reverted. The session keeps running as before.'),
+        await screen.findByText('The session was not converted. It keeps running as before.'),
       ).toBeTruthy();
       expect(screen.getByText('Resume failed')).toBeTruthy();
       expect(screen.getByText('gh pr checks 12')).toBeTruthy();

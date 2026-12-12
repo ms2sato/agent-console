@@ -82,12 +82,12 @@ function presentResult(result: Result, account: string): Presentation {
       return {
         tone: 'warning',
         title: `Converted to ${account}, but the agent has not started yet.`,
-        detail: `The handoff is delivered when the agent starts. ${response.message}`,
+        detail: response.message,
       };
     case 'rolled-back':
       return {
         tone: 'error',
-        title: 'The conversion failed and was reverted. The session keeps running as before.',
+        title: 'The session was not converted. It keeps running as before.',
         detail: response.message,
       };
     case 'rolled-back-paused':
@@ -240,8 +240,10 @@ export function ConvertToSharedDialog({
                 <li>Every team member will be able to operate the session.</li>
                 <li>The output already on screen stays visible.</li>
                 <li>
-                  Claude agents start a new conversation from the session memo, so update the memo first.
+                  Each agent’s conversation is carried over to the shared account, and the team can read it.
                 </li>
+                <li>If a conversation cannot be carried over, the session is not converted.</li>
+                <li>The agent receives a message when the conversion is complete.</li>
                 <li>Artifacts and bookmarks move too.</li>
                 <li>Conditional wakeups are cancelled and must be created again.</li>
                 <li>There is no way back to a personal session in this version.</li>
