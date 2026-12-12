@@ -129,10 +129,18 @@ export function parsePids(output: string): { shellPid: number; grandchildPid: nu
  * itself never resolves (a stalled stream) -- the loop would block forever
  * on that one await, never reaching the next deadline check. Racing the
  * read against a timer closes that gap.
+ *
+ * On timeout, the pending read is cancelled (so the stream's own read lock
+ * is released rather than left held by a read that will never settle) and,
+ * when `cleanup` is given, the subprocess behind the stalled stream is
+ * killed -- without this, a stalled read throws `ProbeTimeoutError` while
+ * leaving its already-spawned (and, under elevation, cross-user) process
+ * running for the rest of this smoke's life.
  */
 async function readWithDeadline<T>(
-  reader: { read(): Promise<T> },
+  reader: { read(): Promise<T>; cancel?: (reason?: unknown) => Promise<void> },
   deadline: number,
+  cleanup?: { kill(signal?: string | number): void; exited: Promise<number> },
 ): Promise<T> {
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new ProbeTimeoutError('control sleep pid line');
@@ -141,7 +149,24 @@ async function readWithDeadline<T>(
     return await Promise.race([
       reader.read(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new ProbeTimeoutError('control sleep pid line (stalled read)')), remaining);
+        timer = setTimeout(() => {
+          void (async () => {
+            try {
+              await reader.cancel?.();
+            } catch {
+              // already closed/cancelled; nothing to do
+            }
+            if (cleanup) {
+              try {
+                cleanup.kill('SIGKILL');
+                await cleanup.exited;
+              } catch {
+                // best-effort: the process may already be gone
+              }
+            }
+            reject(new ProbeTimeoutError('control sleep pid line (stalled read)'));
+          })();
+        }, remaining);
       }),
     ]);
   } finally {
@@ -149,9 +174,21 @@ async function readWithDeadline<T>(
   }
 }
 
-/** Spawn `exec sleep` outside any group of the manager; returns its pid. */
-async function spawnControlSleep(username: string): Promise<number> {
+/**
+ * Spawn `exec sleep` outside any group of the manager; returns its pid.
+ *
+ * `onSpawned` is invoked with the live subprocess handle IMMEDIATELY after
+ * `spawnAsUser` succeeds, before any attempt to parse its pid from stdout --
+ * a parsing failure (the `throw` below, or `readWithDeadline`'s own timeout)
+ * must not orphan an already-spawned process; the caller uses this callback
+ * to register the handle for cleanup ahead of that risk.
+ */
+async function spawnControlSleep(
+  username: string,
+  onSpawned: (subprocess: Bun.Subprocess<'pipe', 'pipe', 'pipe'>) => void,
+): Promise<number> {
   const { subprocess, stdin } = spawnAsUser({ username, command: 'echo $$; exec sleep 300' });
+  onSpawned(subprocess);
   stdin.end();
   const reader = subprocess.stdout.getReader();
   const decoder = new TextDecoder();
@@ -159,7 +196,7 @@ async function spawnControlSleep(username: string): Promise<number> {
   const deadline = Date.now() + PHASE_TIMEOUT_MS;
   try {
     while (!buffered.includes('\n')) {
-      const { value, done } = await readWithDeadline(reader, deadline);
+      const { value, done } = await readWithDeadline(reader, deadline, subprocess);
       if (done) break;
       buffered += decoder.decode(value, { stream: true });
     }
@@ -230,11 +267,18 @@ async function main(): Promise<void> {
   let grandchildPid: number | undefined;
   let shellPid: number | undefined;
   let controlPid: number | undefined;
+  // Registered as soon as `spawnControlSleep`'s own `spawnAsUser` call
+  // succeeds (item 4a) -- if pid-parsing then fails, `controlPid` stays
+  // `undefined` and the pid-keyed cleanup loop below can never reach this
+  // process, but the handle itself still can.
+  let controlSubprocess: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
   let timedOut = false;
 
   try {
     console.log(`==> control sleep as '${targetUsername}' (outside the group)`);
-    controlPid = await spawnControlSleep(targetUsername);
+    controlPid = await spawnControlSleep(targetUsername, (subprocess) => {
+      controlSubprocess = subprocess;
+    });
     console.log(`  control sleep pid: ${controlPid}`);
 
     console.log(
@@ -269,20 +313,37 @@ async function main(): Promise<void> {
       cwd: '/',
       timeoutMs: KILL_AS_USER_TIMEOUT_MS,
     });
-    const grandchildPgid = Number(pgidResult.stdout.trim());
-    if (expectLeak) {
-      expect(
-        grandchildPgid !== shellPid,
-        'pre-fix shape: the shell does not lead a group of its own',
-        `pgid=${grandchildPgid} shell=${shellPid}`,
-      );
-    } else {
-      expect(
-        grandchildPgid === shellPid,
-        'the shell leads its own group and the grandchild is in it (pgid === shell pid)',
-        `pgid=${grandchildPgid} shell=${shellPid}`,
-      );
+    // Validate the probe itself before trusting its output: `Number('')`
+    // is `0`, so an empty/failed probe could otherwise silently "validate"
+    // the polarity condition (`grandchildPgid !== shellPid`) in
+    // `--expect-leak` mode without the probe having told us anything real.
+    const pgidProbeSucceeded =
+      !pgidResult.timedOut && pgidResult.exitCode === 0 && pgidResult.stdout.trim().length > 0;
+    const grandchildPgid = pgidProbeSucceeded ? Number(pgidResult.stdout.trim()) : NaN;
+    const pgidProbeValid = pgidProbeSucceeded && Number.isInteger(grandchildPgid) && grandchildPgid > 0;
+    expect(
+      pgidProbeValid,
+      'pgid probe succeeded and returned a positive integer',
+      `exitCode=${pgidResult.exitCode} timedOut=${pgidResult.timedOut} stdout=${JSON.stringify(pgidResult.stdout)}`,
+    );
+    if (pgidProbeValid) {
+      if (expectLeak) {
+        expect(
+          grandchildPgid !== shellPid,
+          'pre-fix shape: the shell does not lead a group of its own',
+          `pgid=${grandchildPgid} shell=${shellPid}`,
+        );
+      } else {
+        expect(
+          grandchildPgid === shellPid,
+          'the shell leads its own group and the grandchild is in it (pgid === shell pid)',
+          `pgid=${grandchildPgid} shell=${shellPid}`,
+        );
+      }
     }
+    // Else: the probe-validity assertion above already recorded the
+    // failure; comparing against an unusable pgid would only add a
+    // second, derivative failure for the same root cause.
 
     console.log('==> deleteWakeup');
     const deleted = await manager.deleteWakeup(wakeup.id);
@@ -305,14 +366,43 @@ async function main(): Promise<void> {
     }
   } finally {
     console.log('==> cleanup (SIGKILL of any surviving tracked pids, verified)');
-    await manager.disposeAll();
-    for (const pid of [shellPid, grandchildPid, controlPid]) {
-      if (pid === undefined || !procLive(pid)) continue;
-      const r = await killAsUser(pid, 'SIGKILL', targetUsername, { timeoutMs: KILL_AS_USER_TIMEOUT_MS });
-      if (r.timedOut || r.exitCode !== 0) {
-        console.warn(`  cleanup: killAsUser non-success for pid=${pid} (exit=${r.exitCode}, stderr=${r.stderr})`);
+    // Each cleanup operation below is independently try/caught: a failure
+    // in one (disposeAll, the orphaned-handle fallback, or any single
+    // killAsUser call) must not skip the rest -- otherwise one failing
+    // step leaks every process after it in this block.
+    try {
+      await manager.disposeAll();
+    } catch (err) {
+      console.error('  cleanup: manager.disposeAll() failed:', err instanceof Error ? err.message : String(err));
+      failures.push('cleanup: manager.disposeAll() failed');
+    }
+
+    // `controlSubprocess` is set only when `controlPid` was never
+    // successfully parsed (item 4a) -- the loop below is keyed by pid and
+    // cannot reach this process any other way.
+    if (controlPid === undefined && controlSubprocess !== undefined) {
+      try {
+        controlSubprocess.kill('SIGKILL');
+        await controlSubprocess.exited;
+      } catch (err) {
+        console.error('  cleanup: control subprocess kill failed:', err instanceof Error ? err.message : String(err));
+        failures.push('cleanup: control subprocess kill failed');
       }
-      expect(await waitUntilGone(pid, 3_000), `cleanup left no surviving process for pid=${pid}`);
+    }
+
+    for (const pid of [shellPid, grandchildPid, controlPid]) {
+      if (pid === undefined) continue;
+      try {
+        if (!procLive(pid)) continue;
+        const r = await killAsUser(pid, 'SIGKILL', targetUsername, { timeoutMs: KILL_AS_USER_TIMEOUT_MS });
+        if (r.timedOut || r.exitCode !== 0) {
+          console.warn(`  cleanup: killAsUser non-success for pid=${pid} (exit=${r.exitCode}, stderr=${r.stderr})`);
+        }
+        expect(await waitUntilGone(pid, 3_000), `cleanup left no surviving process for pid=${pid}`);
+      } catch (err) {
+        console.error(`  cleanup: killAsUser/wait failed for pid=${pid}:`, err instanceof Error ? err.message : String(err));
+        failures.push(`cleanup: killAsUser/wait failed for pid=${pid}`);
+      }
     }
   }
 

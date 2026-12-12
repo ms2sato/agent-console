@@ -6349,6 +6349,34 @@ describe('MCP Server Tools', () => {
         }
       });
 
+      it('refuses with a deletion-specific message when the session is being deleted (CodeRabbit, Issue #2402: deleteWakeupsBySession is now async, widening the "being deleted but still exists in memory" window)', async () => {
+        const session = await sessionManager.createSession({
+          type: 'quick',
+          locationPath: '/test/path',
+          agentId: 'claude-code',
+        });
+        const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+        const deletingSpy = jest.spyOn(sessionManager, 'isDeleting').mockReturnValue(true);
+        try {
+          const response = await callTool(app, mcpSessionId, 'create_conditional_wakeup', {
+            sessionId: session.id,
+            workerId,
+            intervalSeconds: 60,
+            conditionScript: 'true',
+            onTrueMessage: 'Condition met',
+          }, nextId++);
+          const data = parseToolResult(response) as { error: string };
+          expect(response.result?.isError).toBe(true);
+          expect(data.error).toContain('is being deleted');
+          // Not the generic "not found" message -- the session is still
+          // resolvable via `getSession` during this window.
+          expect(data.error).not.toContain('not found');
+          expect(conditionalWakeupManager.listWakeups(session.id)).toHaveLength(0);
+        } finally {
+          deletingSpy.mockRestore();
+        }
+      });
+
       it('refuses when the session leaves memory during the username lookup', async () => {
         const h = await startWakeupWithDeferredLookup();
         try {

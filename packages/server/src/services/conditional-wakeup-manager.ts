@@ -1061,8 +1061,12 @@ export class ConditionalWakeupManager {
         // staleness hazard the success path already guards against just
         // above (`stored.epoch !== epoch`). Without this guard, a check that
         // the caller only meant to SUSPEND would be permanently blocked and
-        // deleted instead.
-        if (stored.epoch === epoch) {
+        // deleted instead. The status half mirrors the success path's OWN
+        // status check: a late refusal can also arrive after this SAME
+        // epoch's wakeup already left 'running' via a timeout or deletion
+        // that raced ahead of this refusal, and that completion must not be
+        // overwritten either.
+        if (stored.epoch === epoch && stored.info.status === 'running') {
           await this.completeWakeupBlocked(wakeupId, error);
         }
         return;

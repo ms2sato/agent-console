@@ -12,6 +12,7 @@ import {
 import type {
   SpawnAsUserFn,
   SpawnAsUserOpts,
+  runAsUser,
 } from '../privilege-elevation.js';
 import type { SpawnCallerCommandDeps } from '../caller-command-execution.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
@@ -1094,7 +1095,7 @@ describe('ConditionalWakeupManager', () => {
       let probeCalls = 0;
       const ALIVE_PROBES = 3;
       const killCalls: Array<{ pid: number; signal: unknown }> = [];
-      const killSpy = spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | string) => {
+      const killSpy = spyOn(process, 'kill').mockImplementation((pid: number, signal?: number | string): true => {
         killCalls.push({ pid, signal });
         if (signal === 0) {
           probeCalls++;
@@ -1102,7 +1103,7 @@ describe('ConditionalWakeupManager', () => {
           throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
         }
         return true;
-      }) as unknown as typeof process.kill);
+      });
 
       try {
         const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
@@ -1163,7 +1164,7 @@ describe('ConditionalWakeupManager', () => {
         }
         // kill -s TERM / kill -s KILL
         return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
-      }) as unknown as (...args: Parameters<typeof import('../privilege-elevation.js').runAsUser>) => ReturnType<typeof import('../privilege-elevation.js').runAsUser>;
+      }) as typeof runAsUser;
 
       const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
       const subprocess: FakeSubprocess = {
@@ -1202,7 +1203,7 @@ describe('ConditionalWakeupManager', () => {
 
     it('resolves false when the tree is never confirmed gone within the (shrunk) bound', async () => {
       const PID = 999123;
-      const killSpy = spyOn(process, 'kill').mockImplementation((() => true) as unknown as typeof process.kill);
+      const killSpy = spyOn(process, 'kill').mockImplementation((): true => true);
       try {
         const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
         const subprocess: FakeSubprocess = {
@@ -1218,24 +1219,26 @@ describe('ConditionalWakeupManager', () => {
           onWakeup, fn, undefined, undefined, null, undefined, {},
           { sigtermGraceMs: 5, terminationBoundMs: 60 },
         );
-        const wakeup = manager.createWakeup({
-          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
-        });
-        void manager['checkCondition'](wakeup.id);
-        for (let i = 0; i < 20; i++) await Promise.resolve();
+        try {
+          const wakeup = manager.createWakeup({
+            sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
+          });
+          void manager['checkCondition'](wakeup.id);
+          for (let i = 0; i < 20; i++) await Promise.resolve();
 
-        const record = manager['wakeups'].get(wakeup.id)!.currentProcess!;
-        const confirmed = await manager['terminateProcessTree'](wakeup.id, record);
-        expect(confirmed).toBe(false);
-
-        // This test drives `terminateProcessTree` directly, bypassing
-        // `killCurrentProcess`/`deleteWakeup` -- `stored.currentProcess`
-        // is still set and the earlier `void manager['checkCondition'](...)`
-        // call is still suspended forever on `subprocess.exited` (which
-        // never resolves). Dispose explicitly so the wakeup's `setInterval`
-        // handle and the manager itself don't leak into later tests in
-        // this file.
-        await manager.disposeAll();
+          const record = manager['wakeups'].get(wakeup.id)!.currentProcess!;
+          const confirmed = await manager['terminateProcessTree'](wakeup.id, record);
+          expect(confirmed).toBe(false);
+        } finally {
+          // This test drives `terminateProcessTree` directly, bypassing
+          // `killCurrentProcess`/`deleteWakeup` -- `stored.currentProcess`
+          // is still set and the earlier `void manager['checkCondition'](...)`
+          // call is still suspended forever on `subprocess.exited` (which
+          // never resolves). Dispose explicitly -- even if an assertion
+          // above throws -- so the wakeup's `setInterval` handle and the
+          // manager itself don't leak into later tests in this file.
+          await manager.disposeAll();
+        }
       } finally {
         killSpy.mockRestore();
       }
@@ -1248,7 +1251,7 @@ describe('ConditionalWakeupManager', () => {
       // actually sends SIGTERM); ESRCH on every probe after.
       const ALIVE_PROBES = 1;
       const killCalls: Array<{ pid: number; signal: unknown }> = [];
-      const killSpy = spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | string) => {
+      const killSpy = spyOn(process, 'kill').mockImplementation((pid: number, signal?: number | string): true => {
         killCalls.push({ pid, signal });
         if (signal === 0) {
           probeCalls++;
@@ -1256,7 +1259,7 @@ describe('ConditionalWakeupManager', () => {
           throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
         }
         return true;
-      }) as unknown as typeof process.kill);
+      });
       try {
         const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
         const subprocess: FakeSubprocess = {
@@ -1275,25 +1278,30 @@ describe('ConditionalWakeupManager', () => {
           onWakeup, fn, undefined, undefined, null, undefined, {},
           { sigtermGraceMs: 10, terminationBoundMs: 2000 },
         );
-        const wakeup = manager.createWakeup({
-          sessionId: 's1', workerId: 'w1', intervalSeconds: 30,
-          conditionScript: 'echo $$; sleep 300 & exit 1', onTrueMessage: 'x',
-        });
-        void manager['checkCondition'](wakeup.id);
-        for (let i = 0; i < 20; i++) await Promise.resolve();
+        try {
+          const wakeup = manager.createWakeup({
+            sessionId: 's1', workerId: 'w1', intervalSeconds: 30,
+            conditionScript: 'echo $$; sleep 300 & exit 1', onTrueMessage: 'x',
+          });
+          void manager['checkCondition'](wakeup.id);
+          for (let i = 0; i < 20; i++) await Promise.resolve();
 
-        const stored = manager['wakeups'].get(wakeup.id)!;
-        // The leader's own exit already cleared `currentProcess`; the
-        // group-verification pass runs fire-and-forget against a SEPARATE
-        // copy of the record, tracked on `pendingTermination`.
-        expect(stored.currentProcess).toBeUndefined();
-        const confirmed = await (stored.pendingTermination ?? Promise.resolve(true));
-        expect(confirmed).toBe(true);
+          const stored = manager['wakeups'].get(wakeup.id)!;
+          // The leader's own exit already cleared `currentProcess`; the
+          // group-verification pass runs fire-and-forget against a SEPARATE
+          // copy of the record, tracked on `pendingTermination`.
+          expect(stored.currentProcess).toBeUndefined();
+          const confirmed = await (stored.pendingTermination ?? Promise.resolve(true));
+          expect(confirmed).toBe(true);
 
-        const groupCalls = killCalls.filter((c) => c.pid === -PID);
-        expect(groupCalls.some((c) => c.signal === 'SIGTERM')).toBe(true);
-
-        await manager.disposeAll();
+          const groupCalls = killCalls.filter((c) => c.pid === -PID);
+          expect(groupCalls.some((c) => c.signal === 'SIGTERM')).toBe(true);
+        } finally {
+          // Dispose explicitly -- even if an assertion above throws -- so
+          // the wakeup's `setInterval` handle and the manager itself
+          // don't leak into later tests in this file.
+          await manager.disposeAll();
+        }
       } finally {
         killSpy.mockRestore();
       }
@@ -1301,7 +1309,7 @@ describe('ConditionalWakeupManager', () => {
 
     it('terminateDirectGroup treats EPERM (and any non-ESRCH error) as still alive, never as confirmed gone', async () => {
       const PID = 777123;
-      const killSpy = spyOn(process, 'kill').mockImplementation(((_pid: number, signal?: number | string) => {
+      const killSpy = spyOn(process, 'kill').mockImplementation((_pid: number, signal?: number | string): true => {
         if (signal === 0) {
           // Every liveness probe fails with EPERM, never ESRCH -- the
           // pre-fix logic ("any error means gone") would have confirmed
@@ -1309,7 +1317,7 @@ describe('ConditionalWakeupManager', () => {
           throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
         }
         return true;
-      }) as unknown as typeof process.kill);
+      });
       const manager = new ConditionalWakeupManager(
         onWakeup, undefined, undefined, undefined, null, undefined, {},
         { sigtermGraceMs: 5, terminationBoundMs: 30 },
@@ -1345,7 +1353,7 @@ describe('ConditionalWakeupManager', () => {
         }
         // kill -s TERM / kill -s KILL
         return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
-      }) as unknown as (...args: Parameters<typeof import('../privilege-elevation.js').runAsUser>) => ReturnType<typeof import('../privilege-elevation.js').runAsUser>;
+      }) as typeof runAsUser;
 
       const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
       const subprocess: FakeSubprocess = {
@@ -2819,6 +2827,215 @@ describe('ConditionalWakeupManager', () => {
           }
         },
       );
+    });
+  });
+
+  // CodeRabbit (review of the Issue #2393 PR): the success path's own
+  // `stored.epoch !== epoch || stored.info.status !== 'running'` guard
+  // (just above the exit-0 completion) and the catch block's analogous
+  // guard (just above `completeWakeupBlocked`) both exist to reject a
+  // LATE result for a wakeup that already left 'running' on the SAME
+  // epoch -- not only a suspend (which also bumps `epoch`), but a timeout
+  // (or any other completion) that raced ahead of this result and left
+  // the record's status non-'running' while its epoch is untouched.
+  // `createWakeup`'s own interval timer can only hand a late result to a
+  // `checkCondition` call that is ALREADY in flight when the timeout
+  // fires, so these tests drive `checkCondition` directly and, to make
+  // the race deterministic rather than dependent on microtask-ordering
+  // assumptions, swap in a DECOY termination record (`stored.currentProcess`)
+  // for the timeout's own best-effort process-tree-termination
+  // confirmation. That confirmation is what blocks `this.wakeups.delete(...)`
+  // from running the instant the timeout fires; pausing it on a record the
+  // in-flight check never reads gives full control over exactly when the
+  // wakeup is actually removed from the map, without touching the
+  // in-flight check's own path to its result (which reads the spawned
+  // subprocess directly, never `stored.currentProcess`).
+  describe('late-result races after the wakeup already left "running" (CodeRabbit, Issue #2393 follow-up)', () => {
+    let elevatedManager: ConditionalWakeupManager | undefined;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(async () => {
+      jest.useRealTimers();
+      await elevatedManager?.disposeAll();
+      elevatedManager = undefined;
+    });
+
+    /**
+     * Swaps a controllable decoy onto `stored.currentProcess` (reaching
+     * past the public API -- there is no public knob for pausing a
+     * wakeup's own termination confirmation). Returns the resolver so the
+     * test can let it settle once done observing the paused state.
+     */
+    function pauseTerminationWithDecoy(
+      manager: ConditionalWakeupManager,
+      wakeupId: string,
+    ): { resolveDecoyExited: (code: number) => void } {
+      let resolveDecoyExited!: (code: number) => void;
+      const decoyExited = new Promise<number>((resolve) => {
+        resolveDecoyExited = resolve;
+      });
+      const stored = (
+        manager as unknown as { wakeups: Map<string, { currentProcess?: unknown }> }
+      ).wakeups.get(wakeupId)!;
+      stored.currentProcess = {
+        subprocess: { exited: decoyExited, kill: () => {} },
+        ownsProcessGroup: false,
+        elevatedGroup: false,
+        username: null,
+      };
+      return { resolveDecoyExited };
+    }
+
+    it('does not re-complete via a late exit-0 that arrives after the wakeup already left "running" through a timeout that fired first', async () => {
+      let resolveRealExited!: (code: number) => void;
+      const realExited = new Promise<number>((resolve) => {
+        resolveRealExited = resolve;
+      });
+      const closedStream = () =>
+        new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+      const fn: SpawnAsUserFn = () =>
+        toSpawnAsUserResult({
+          subprocess: {
+            exited: realExited,
+            stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+            stdout: closedStream(),
+            stderr: closedStream(),
+            kill: () => {},
+          },
+          stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+        });
+
+      elevatedManager = new ConditionalWakeupManager(onWakeup, fn);
+
+      const wakeup = elevatedManager.createWakeup({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        intervalSeconds: 30,
+        timeoutSeconds: 40,
+        conditionScript: 'exit 0',
+        onTrueMessage: 'Done',
+        onTimeoutMessage: 'Timed out',
+      });
+
+      // Start the check: spawns, then suspends at the exited/drain await --
+      // `realExited` stays unresolved.
+      jest.advanceTimersByTime(30000);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+
+      const { resolveDecoyExited } = pauseTerminationWithDecoy(elevatedManager, wakeup.id);
+
+      // The timeout fires while the check above is still in flight:
+      // completes the wakeup via timeout (status + notification), then
+      // suspends on the decoy's own termination confirmation above.
+      jest.advanceTimersByTime(10000);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+
+      // The condition script's own natural exit (code 0) arrives late, on
+      // the SAME epoch -- only suspend bumps epoch, and nothing suspended
+      // here.
+      resolveRealExited(0);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+
+      resolveDecoyExited(0);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+
+    it('does not block-and-delete via a late SandboxPreparationError that arrives after the wakeup already left "running" through a timeout that fired first', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+
+      // Resolves immediately with the sandbox ENABLED and no deny rules --
+      // the permission gate passes, so `checkCondition` proceeds into
+      // `spawnCallerCommand`'s ASRT-wrap preparation, which is where this
+      // test injects the eventual failure.
+      const resolveEmbeddedAgentSandboxConfigFn = async () => fakeSandboxConfig({ enabled: true });
+
+      // Held open until this test resolves it -- keeps the ASRT-wrap
+      // preparation's own `Promise.all([identity, gitDirs])` pending, so the
+      // timeout can fire WHILE `spawnCallerCommand` is still in flight, then
+      // ultimately throws instead of resolving (unlike the "Guard B" tests'
+      // identical window, which resolves successfully).
+      let rejectGitDirs!: () => void;
+      const gitDirsFailure = new Promise<void>((_resolve, reject) => {
+        rejectGitDirs = () => reject(new Error('git unavailable (simulated ASRT-wrap preparation failure)'));
+      });
+      const failingGitImpl: GitFn = (async () => {
+        await gitDirsFailure;
+        throw new Error('unreachable');
+      }) as GitFn;
+      const spawnCallerCommandDeps: SpawnCallerCommandDeps = { gitImpl: failingGitImpl };
+
+      const fn: SpawnAsUserFn = () => {
+        throw new Error('spawnAsUserFn must never be reached: the ASRT-wrap preparation fails first');
+      };
+
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+        spawnCallerCommandDeps,
+      );
+
+      const wakeup = elevatedManager.createWakeup({
+        sessionId: 'session-1',
+        workerId: 'worker-1',
+        intervalSeconds: 30,
+        timeoutSeconds: 40,
+        conditionScript: 'exit 0',
+        onTrueMessage: 'Done',
+        onTimeoutMessage: 'Timed out',
+      });
+
+      // Start the check: resolves fast through `resolveCallerContext` and
+      // Guard A (nothing stale yet), then suspends inside
+      // `spawnCallerCommand`'s ASRT-wrap preparation await.
+      jest.advanceTimersByTime(30000);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+
+      const { resolveDecoyExited } = pauseTerminationWithDecoy(elevatedManager, wakeup.id);
+
+      // The timeout fires while `spawnCallerCommand` is still preparing the
+      // ASRT wrap: completes the wakeup via timeout, then suspends on the
+      // decoy's own termination confirmation above.
+      jest.advanceTimersByTime(10000);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+
+      // Now let the ASRT-wrap preparation fail, on the SAME epoch (nothing
+      // suspended here -- only suspend bumps epoch).
+      rejectGitDirs();
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+
+      // The catch block must NOT resurrect a wakeup that already completed:
+      // no second notification, and the record (still present only because
+      // its own termination is paused) still reads 'completed_timeout', not
+      // 'completed_blocked'.
+      expect(onWakeup).toHaveBeenCalledTimes(1);
+      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+
+      resolveDecoyExited(0);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
     });
   });
 });

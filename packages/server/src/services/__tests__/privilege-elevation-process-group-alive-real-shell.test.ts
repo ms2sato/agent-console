@@ -14,7 +14,7 @@
  * (real-fs) `bun test` invocation (`package.json`) and calls `assertRealFs`
  * first.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 import {
   isProcessGroupAliveAsUser,
@@ -65,7 +65,14 @@ describe.skipIf(Bun.which('setsid') === null || Bun.which('dash') === null)(
   let groupLeader: Bun.Subprocess<'ignore', 'pipe', 'ignore'>;
   let pgid: number;
 
-  beforeAll(async () => {
+  // A FRESH group leader per test (beforeEach/afterEach, not
+  // beforeAll/afterAll): the "fails once the group has actually exited"
+  // test kills its own group leader. Sharing one group leader across both
+  // tests made the "live process group" test's result depend on test
+  // ORDER -- under `--randomize`, if the kill-the-group test ran first,
+  // the "live" test would observe an already-dead group and fail, a false
+  // negative unrelated to the command shape under test.
+  beforeEach(async () => {
     await assertRealFs('privilege-elevation-process-group-alive-real-shell');
     groupLeader = Bun.spawn(['setsid', 'sh', '-c', 'echo $$; exec sleep 60'], { stdout: 'pipe', stderr: 'ignore' });
     // Only the first line is read; the stream stays open for the rest of
@@ -90,7 +97,7 @@ describe.skipIf(Bun.which('setsid') === null || Bun.which('dash') === null)(
     }
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     if (!groupLeader.killed) {
       groupLeader.kill('SIGKILL');
       await groupLeader.exited;

@@ -39,7 +39,7 @@ import type { InterSessionMessageService } from '../services/inter-session-messa
 import { buildReplyInstructions, stripControlChars } from '../lib/pty-notification.js';
 import { getRemoteUrl, GitError } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
-import { SessionPausingError, SessionOrphanedError } from '../lib/errors.js';
+import { SessionPausingError, SessionDeletingError, SessionOrphanedError } from '../lib/errors.js';
 import { checkPauseResumeRelationship, type PauseResumeTarget } from './pause-resume-authorization.js';
 import { PROCESS_WAKES_ITSELF, TIMER_REFUSED_PROCESS_RUNNING } from '../services/process-output-router.js';
 import {
@@ -601,8 +601,16 @@ export function createMcpApp(deps: McpDependencies): Hono {
    * pausing flag is set before participants suspend and the session stays in
    * memory until the pause completes, so an entry created in that window (or
    * after the session left memory) would never be suspended or removed.
+   * Deletion is checked FIRST, ahead of pausing: `deleteWakeupsBySession`
+   * now awaits a bounded best-effort process-tree termination, which
+   * widens the window during which a session is being
+   * deleted but still resolves via `getSession` -- a scheduler entry
+   * created in THAT window would outlive the session entirely, since
+   * deletion is the more final state and nothing suspends it later the
+   * way a pause does.
    */
   const unschedulableSessionError = (sessionId: string): string | null => {
+    if (sessionManager.isDeleting(sessionId)) return new SessionDeletingError(sessionId).message;
     if (sessionManager.isPausing(sessionId)) return new SessionPausingError(sessionId).message;
     if (!sessionManager.getSession(sessionId)) return `Session ${sessionId} not found`;
     return null;
