@@ -766,7 +766,7 @@ Order: layers by precedence (managed base, drop-ins, project-local, project, use
 | A file or the drop-in directory does not exist | no finding |
 | A non-`.json` entry in the drop-in directory | no finding (not a settings file) |
 | Managed rule with a relative path | no finding (the existing WARN log) |
-| File of zero bytes or only whitespace ("the file is empty; write {} or delete it") | info (pending confirmation) |
+| File of zero bytes or only whitespace ("the file is empty; write {} or delete it") | info |
 | Not valid JSON; the first byte-order mark, comment or trailing comma is named with line and column | blocks |
 | Top level not an object | blocks |
 | `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` not an object | blocks |
@@ -785,32 +785,34 @@ Order: layers by precedence (managed base, drop-ins, project-local, project, use
 | Deny `Edit(...)` / `Write(...)` with a glob other than a trailing `/**` | blocks |
 | Unrecognised deny entry for a modeled tool, or ask entry for `Bash` | blocks |
 | Unrecognised or unused allow entry (a modeled or another tool) | info |
-| Deny or ask entry for a tool that is not modeled (for example `mcp__server__tool`, `Grep`) | weaker (pending confirmation) |
+| Deny or ask entry for a tool that is not modeled, which an embedded agent can call (a builtin of the embedded tool registry, or any `mcp__*` name). Effect: "not enforced for embedded agents; the Claude Code terminal CLI applies it itself" | weaker |
+| Deny or ask entry for any other tool that is not modeled | info |
 
 Keys the resolver never reads are not branches and produce no finding.
 
 ### Refusal text
 
-`Refused: <file> cannot be applied (<effect of the first blocking finding>: <entry, else problem>). Fix: <fix>. <N> more problem(s); run check_sandbox_settings for the full list.` The last sentence is left out when N is 0. N counts the other `blocks` and `weaker` findings. One builder serves embedded `Bash` in both engines, `run_process`, conditional-wakeup checks and repository hook commands.
+`Refused: <file> cannot be applied (<effect of the first blocking finding>: <entry, else problem>). Fix: <fix>. <N> more problem(s); run check_sandbox_settings for the full list.` The last sentence is left out when N is 0. N counts the other `blocks` and `weaker` findings. Settings text in it (entry, problem) is reduced to one line without control characters and cut to a fixed length, because the text also reaches terminals. One builder serves embedded `Bash` in both engines, `run_process`, conditional-wakeup checks and repository hook commands.
 
-The embedded engines refuse inside the subprocess. The server builds the text and passes it in the spawn environment, not in the `init` command, so no wire schema changes (pending confirmation).
+The embedded engines refuse inside the subprocess. The server builds the text and passes it in one optional field of the `init` command next to `sandboxConfig`, present only when the configuration is unresolved; both engines return it in place of the fixed sentence, and an absent field gives the fixed sentence. The text is fixed for the activation. It never travels through the spawn environment. The field moves `API_SCHEMA_VERSION` and needs the owner's approval; until then the embedded engines keep the fixed sentence.
 
 Where a refused hook command's reason is read today: cleanup (task page, `remove_worktree` result), pause and resume (dialog, `pause_session` / `resume_session` result). A refused setup command reaches no person: the client ignores `setupCommandResult` and `delegate_to_worktree` does not return it. There the todo is the notice.
 
 ### Todo
 
-One open todo per file path: kind `action`, scope `global`, title `Settings file needs a fix: <path>`, body = every `blocks` and `weaker` finding with effect and fix. `info` findings never create one.
+One open todo per file path: kind `action`, scope `global`, title `Settings file needs a fix: <path>`, body = every `blocks` and `weaker` finding with effect and fix. `info` findings never create one. `weaker` findings create or update a todo only when the check was triggered by an embedded worker's activation, a refusal on an embedded surface, or `check_sandbox_settings`; every other trigger reports `blocks` findings only.
 
 - Identity: the id is `sandbox-settings:<hash of path>:<uuid>`; the newest item with that prefix is the current one. No new column, no migration.
 - Same findings (same body): nothing is written. Different: the open item's body is replaced. None left: the open item is resolved as done with "the file no longer has this problem". Dismissed with unchanged findings: not recreated; changed findings create a new one. Done while the findings remain: a new one is created.
-- Only files that this check actually looked at are touched.
+- Only files that this check actually looked at are touched. A managed drop-in that is gone from a listed directory, and the placeholder path of an unresolvable home that resolves again, count as looked at with no finding.
+- The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When it finds no `blocks` finding and the open item had one: the item is updated to the remaining `weaker` findings if it already listed some, else resolved.
 - Assignee: user file, that user. Project and project-local file, the owner of the session whose check found it, or nobody when that owner is a shared account; `sessionId` is provenance. Managed file, nobody.
-- `createdBy` must be a user id (table constraint): it is the user whose action ran the check. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
+- `createdBy` must be a user id (table constraint): it is the user whose action ran the check. Known limit: a managed-file item (and a shared account's project item) has no assignee, so it has no navigation badge and shows by default only to that creator; the refusal text is what reaches everyone. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
 - A failed write is logged at error and changes nothing else.
 
 ### When the check runs
 
-Embedded worker activation (the findings it already has), session create and resume, every refusal in the server, login in multi-user mode (user and managed layers, after `userMode.login` succeeds in `routes/auth.ts`, not awaited), and on demand. An automatic run is bounded by the read timeout and never fails or delays what triggered it. An embedded `Bash` refusal happens in the subprocess; activation has already recorded its findings.
+Embedded worker activation (the findings it already has), session create and resume, every refusal in the server, login in multi-user mode (user and managed layers, `blocks` only, after `userMode.login` succeeds in `routes/auth.ts`, not awaited), and on demand. An automatic run is bounded by the read timeout and never fails or delays what triggered it. An embedded `Bash` refusal happens in the subprocess; activation has already recorded its findings.
 
 ### On demand
 
