@@ -185,6 +185,50 @@ describe('resolveConversationTip', () => {
   });
 
   // A `/clear` does not always leave a `derived-from` line.
+  describe('a conversation started after the pause was requested', () => {
+    const at = (day: string) => `2026-12-${day}T00:00:00.000Z`;
+    const requested = Date.parse(at('05'));
+
+    async function startedAt(id: string, timestamp: string, ...first: string[]) {
+      await homes.write(USER, transcriptPathOf(id), [...first, transcriptLine(id, { timestamp })].join('\n') + '\n');
+    }
+
+    function check(storedId: string) {
+      return resolve(storedId, {
+        ignoreStartedAfter: requested,
+        unexplainedCheck: { otherStoredIds: [], workerSpawnedAt: at('01'), cwd: '/wt/feature' },
+      });
+    }
+
+    it('is no unexplained newer conversation', async () => {
+      await startedAt('a', at('02'));
+      await startedAt('hook', at('06'));
+      expect(await check('a')).toEqual(found('a'));
+    });
+
+    it('is no successor along the /clear links', async () => {
+      await startedAt('a', at('02'));
+      await startedAt('hook', at('06'), derivedFromLine('hook', 'a', 'clear'));
+      expect(await check('a')).toEqual(found('a'));
+    });
+
+    it('is followed along the /clear links when it started by the request', async () => {
+      await startedAt('a', at('02'));
+      await startedAt('cleared', at('05'), derivedFromLine('cleared', 'a', 'clear'));
+      expect(await check('a')).toEqual(found('cleared'));
+    });
+
+    it('leaves one that started before it refused, though written to since', async () => {
+      await startedAt('a', at('02'));
+      await homes.write(
+        USER,
+        transcriptPathOf('other'),
+        [transcriptLine('other', { timestamp: at('03') }), transcriptLine('other', { timestamp: at('06') })].join('\n') + '\n',
+      );
+      expect(await check('a')).toMatchObject({ kind: 'failed', reason: expect.stringContaining('conversation other is newer') });
+    });
+  });
+
   describe('an unexplained newer conversation', () => {
     const SPAWNED = '2026-11-01T00:00:00.000Z';
     const at = (day: string) => `2026-12-${day}T00:00:00.000Z`;

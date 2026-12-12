@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { $ } from 'bun';
 import { readFileSync } from 'node:fs';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   ConversationCarryOver,
@@ -595,6 +595,14 @@ describe('ConversationCarryOver', () => {
       });
     }
 
+    it('resolves a worker without a live record to the stored id when a conversation was started by the shutdown', async () => {
+      await startedAt(UNTIL + 1);
+
+      const carried = await carry([agent()], carryOver(), SESSION, true, SINCE, UNTIL);
+
+      expect(carried.sdkSessionIds.get('w1')).toBe(ID);
+    });
+
     it('refuses before anything is copied', async () => {
       await seedConversation();
       await homes.write(FROM, transcriptPathOf(NEXT_ID), transcriptLine(NEXT_ID, { timestamp: after }) + '\n');
@@ -684,7 +692,7 @@ describe('ConversationCarryOver', () => {
      * What a server that stopped leaves: the installed files and, for each
      * process given, a start with no end.
      */
-    async function leftover(started: Started[], extra: Array<'stop-unconfirmed'> = []) {
+    async function leftover(started: Started[]) {
       await seedConversation();
       await carry([agent()]);
       const destinations = await manifest().read(SESSION);
@@ -694,9 +702,10 @@ describe('ConversationCarryOver', () => {
       await manifest().append([
         ...destinations,
         ...started.map((process_) => ({ kind: 'copy-started' as const, ...copy, ...process_ })),
-        ...extra.map((kind) => ({ kind, ...copy })),
       ]);
     }
+
+    const markerPath = () => manifest().stopMarkerPathOf(SESSION);
 
     /** The next attempt is refused and changes nothing. */
     async function expectRefused(reason: string) {
@@ -794,19 +803,56 @@ describe('ConversationCarryOver', () => {
     });
 
     it('marked as not confirmed stopped need an administrator even when gone', async () => {
-      await leftover([{ side: 'extract', ...(await gone()) }], ['stop-unconfirmed']);
+      await leftover([{ side: 'extract', ...(await gone()) }]);
+      await manifest().markStopUnconfirmed(SESSION, [4242]);
 
+      await expectRefused(`remove only ${markerPath()} on the server`);
+    });
+
+    it('are cleaned and carried once the administrator has removed the marker file', async () => {
+      await leftover([{ side: 'extract', ...(await gone()) }]);
+      await manifest().markStopUnconfirmed(SESSION, [4242]);
       await expectRefused(ADMINISTRATOR);
+
+      await rm(markerPath());
+
+      await expectCleanedAndCarried();
+    });
+
+    it('marked as not confirmed stopped are refused though the manifest is missing', async () => {
+      await seedConversation();
+      await manifest().markStopUnconfirmed(SESSION, [4242]);
+
+      const err = await carry([agent()]).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect((err as Error).message).toContain(`remove only ${markerPath()} on the server`);
+      expect(await homes.files(TO)).toEqual([]);
+      expect(await Bun.file(markerPath()).exists()).toBe(true);
     });
 
     for (const [missing, record] of [
       ['process id', { startTime: '1' }],
       ['start time', { pid: 999_999 }],
     ] as const) {
-      it(`recorded without a ${missing} need an administrator`, async () => {
+      it(`recorded without a ${missing} need an administrator, who removes the marker file`, async () => {
         await leftover([{ side: 'extract', ...record }]);
+        const listed = await manifest().read(SESSION);
+        const files = await homes.files(TO);
 
+        await expect(carry([agent()])).rejects.toThrow(`remove only ${markerPath()} on the server`);
+        expect(await manifest().read(SESSION)).toEqual(listed);
+        expect(await homes.files(TO)).toEqual(files);
+        expect(await Bun.file(markerPath()).exists()).toBe(true);
+        // Until the file is removed, it stays refused.
         await expectRefused(ADMINISTRATOR);
+
+        await rm(markerPath());
+
+        await expectCleanedAndCarried();
       });
     }
 
@@ -1257,12 +1303,13 @@ describe('ConversationCarryOver', () => {
       expect(installed).toContain(transcriptPathOf(ID));
       const recorded = await manifest().read(SESSION);
       const copies = await manifest().readCopyRecords(SESSION);
-      expect(copies.filter((record) => record.kind === 'stop-unconfirmed')).toHaveLength(1);
+      const markerPath = manifest().stopMarkerPathOf(SESSION);
+      expect(await Bun.file(markerPath).json()).toEqual({ pids: hung });
       // Both copies: both sides started; the hung one has no end.
       expect(copies.filter((record) => record.kind === 'copy-started')).toHaveLength(4);
       expect(copies.filter((record) => record.kind === 'copy-ended')).toHaveLength(3);
       const manifestPath = manifest().pathOf(SESSION);
-      expect(logged).toEqual([{ sessionId: SESSION, manifestPath, pids: hung }]);
+      expect(logged).toEqual([{ sessionId: SESSION, manifestPath, markerPath, pids: hung }]);
 
       const healthy = carryOver({ runAsUserImpl: run });
       for (const attempt of [
@@ -1275,14 +1322,57 @@ describe('ConversationCarryOver', () => {
         );
         expect(err).toBeInstanceOf(ConversionNotCompletedError);
         expect((err as Error).message).toBe(
-          'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still running for it and remove ' +
-            `${manifestPath} on the server before it can be moved.`,
+          'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still running for it and then ' +
+            `remove only ${markerPath} on the server before it can be moved.`,
         );
       }
 
       expect(scripts.filter((script) => script.includes('rm -'))).toEqual([]);
       expect(await homes.files(TO)).toEqual(installed);
       expect(await manifest().read(SESSION)).toEqual(recorded);
+    }, 10_000);
+
+    it('logs a marker file that cannot be written, and then judges the copy by its processes', async () => {
+      await seedConversation();
+      const logged: string[] = [];
+      const hung: number[] = [];
+      class Unmarkable extends ConversionManifestStore {
+        override async markStopUnconfirmed(): Promise<void> {
+          throw new Error('disk full');
+        }
+      }
+      const unmarkable = new Unmarkable(path.dirname(manifest().pathOf(SESSION)));
+      const stuck = carryOver({
+        timeouts: { ...timeouts, killMs: 100 },
+        manifest: unmarkable,
+        logError: (_context, message) => logged.push(message),
+        spawnAsUserImpl: (opts) => {
+          const hang = opts.command.includes('-xpf -');
+          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'exec sleep 30' } : opts);
+          if (!hang) return child;
+          const { subprocess } = child;
+          hung.push(subprocess.pid);
+          return {
+            ...child,
+            subprocess: {
+              pid: subprocess.pid,
+              exitCode: null,
+              exited: new Promise<number>(() => {}),
+              stdout: subprocess.stdout,
+              stderr: subprocess.stderr,
+              kill: (signal?: number) => subprocess.kill(signal),
+            } as typeof subprocess,
+          };
+        },
+      });
+
+      expect(await failure(carry([agent({ liveSessionId: ID })], stuck))).toContain('left in place');
+
+      expect(logged).toContain('Could not record a copy process that was not confirmed to have ended');
+      expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(false);
+      // The killed process is gone, which is all that is left to go by.
+      await Bun.sleep(100);
+      expect((await carryKept([agent({ liveSessionId: ID })])).sdkSessionIds.get('w1')).toBe(ID);
     }, 10_000);
 
     it('kills an elevated copy process group as the account it runs as', async () => {

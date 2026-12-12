@@ -39,6 +39,7 @@ import {
   shouldElevateForUser,
   type RunAsUserResult,
 } from './privilege-elevation.js';
+import { writeAccountGitConfig } from './account-git-config.js';
 import { runCallerHookCommand, type CallerCommandContext } from './caller-command-execution.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
@@ -92,30 +93,6 @@ const SAFE_DIRECTORY_ADDED_MARKER = 'AC_SAFE_DIRECTORY_ADDED';
  * a pure local gitconfig write with no network or fs traversal.
  */
 const SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS = 10000;
-const SAFE_DIRECTORY_LOCK_RETRIES = 3;
-const SAFE_DIRECTORY_LOCK_RETRY_DELAY_MS = 100;
-
-/** git's refusal when another writer holds the config file's lock. */
-function isConfigLocked(outcome: { kind: string; result?: RunAsUserResult }): boolean {
-  return /could not lock config file .*: File exists/.test(outcome.result?.stderr ?? '');
-}
-
-/** The last step queued per OS account, which never rejects. */
-const accountTurns = new Map<string, Promise<void>>();
-
-/** Runs `step` after every earlier one for the same account, whether or not they failed. */
-function inTurnFor<T>(username: string, step: () => Promise<T>): Promise<T> {
-  const result = (accountTurns.get(username) ?? Promise.resolve()).then(step);
-  const turn: Promise<void> = result.then(
-    () => undefined,
-    () => undefined,
-  ).then(() => {
-    if (accountTurns.get(username) === turn) accountTurns.delete(username);
-  });
-  accountTurns.set(username, turn);
-  return result;
-}
-
 /**
  * Timeout for each template file materialization step (one `mkdir -p` or
  * `cat > <dst>` invocation) when the worktree is user-owned (elevated
@@ -843,8 +820,7 @@ export class WorktreeService {
    * entry cannot be established.
    */
   async ensureSafeDirectoryForUser(username: string, repoPath: string): Promise<{ added: boolean }> {
-    // Writes to one account's global config take turns: git refuses the second.
-    const outcome = await inTurnFor(username, () => this.runSafeDirectoryBootstrapUnlocked(username, repoPath));
+    const outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
     if (outcome.kind === 'spawn-failed') {
       const cause = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
       throw new InternalError(`Could not set up git trust (safe.directory) for the shared account: ${cause}`);
@@ -867,30 +843,18 @@ export class WorktreeService {
    * there is the user's own.
    */
   async removeSafeDirectoryForUser(username: string, repoPath: string): Promise<void> {
-    const result = await this._runAsUser({
-      username,
-      command: `git config --global --fixed-value --unset-all safe.directory ${shellEscape(repoPath)}`,
-      timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
-    });
+    const result = await writeAccountGitConfig(username, () =>
+      this._runAsUser({
+        username,
+        command: `LC_ALL=C git config --global --fixed-value --unset-all safe.directory ${shellEscape(repoPath)}`,
+        timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
+      }),
+    );
     if (result.timedOut || result.exitCode !== 0) {
       throw new InternalError(
         `Could not remove the safe.directory entry: ${result.timedOut ? 'the command timed out' : `exit code ${result.exitCode}`}`,
       );
     }
-  }
-
-  /**
-   * `runSafeDirectoryBootstrap`, tried again while git finds the config file
-   * locked: a process outside the server, such as the account's own git, can
-   * hold that lock.
-   */
-  private async runSafeDirectoryBootstrapUnlocked(username: string, repoPath: string) {
-    let outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
-    for (let retry = 1; retry <= SAFE_DIRECTORY_LOCK_RETRIES && isConfigLocked(outcome); retry++) {
-      await new Promise((resolve) => setTimeout(resolve, SAFE_DIRECTORY_LOCK_RETRY_DELAY_MS));
-      outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
-    }
-    return outcome;
   }
 
   private async runSafeDirectoryBootstrap(
@@ -911,11 +875,13 @@ export class WorktreeService {
     const command = `if ! git config --global --fixed-value --get-all safe.directory ${escapedPath} >/dev/null 2>&1; then LC_ALL=C git config --global --add safe.directory ${escapedPath} && echo ${SAFE_DIRECTORY_ADDED_MARKER}; fi`;
     let result: RunAsUserResult;
     try {
-      result = await this._runAsUser({
-        username,
-        command,
-        timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
-      });
+      result = await writeAccountGitConfig(username, () =>
+        this._runAsUser({
+          username,
+          command,
+          timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
+        }),
+      );
     } catch (error) {
       return { kind: 'spawn-failed', error };
     }

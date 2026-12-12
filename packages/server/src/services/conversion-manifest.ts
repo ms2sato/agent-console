@@ -6,14 +6,16 @@
  * destination, appended before the destination is created.
  *
  * It also records the processes of each copy, so that a later attempt can tell
- * whether one may still be writing.
+ * whether one may still be writing. A copy that only an administrator can
+ * judge is marked by a file of its own beside the record, which is the one
+ * thing the administrator removes.
  *
  * The record says what MAY exist. Whether a destination was actually installed
  * by the recorded copy is decided on the receiving side (see
  * `conversation-carry-over.ts`).
  */
 
-import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as v from 'valibot';
 import { getConfigDir } from '../lib/config.js';
@@ -58,8 +60,8 @@ const CopyRecordSchema = v.variant('kind', [
   }),
   /** That process is known to have ended. */
   v.strictObject({ kind: v.literal('copy-ended'), ...COPY_FIELDS, side: COPY_SIDE }),
-  /** The server killed the copy and could not confirm it: only an administrator can clear this. */
-  v.strictObject({ kind: v.literal('stop-unconfirmed'), ...COPY_FIELDS }),
+  /** The record cannot say whether that process runs: the marker file holds the question from here on. */
+  v.strictObject({ kind: v.literal('copy-handed-over'), ...COPY_FIELDS, side: COPY_SIDE }),
 ]);
 
 const ManifestLineSchema = v.union([ManifestEntrySchema, CopyRecordSchema]);
@@ -75,6 +77,28 @@ export class ConversionManifestStore {
   pathOf(sessionId: string): string {
     if (!SESSION_ID_PATTERN.test(sessionId)) throw new Error(`not a session id: ${sessionId}`);
     return path.join(this.directory ?? path.join(getConfigDir(), 'conversion-manifests'), `${sessionId}.jsonl`);
+  }
+
+  /** The file whose existence means that an administrator has to confirm no copy is running. */
+  stopMarkerPathOf(sessionId: string): string {
+    return this.pathOf(sessionId).replace(/\.jsonl$/, '.stop-unconfirmed');
+  }
+
+  /** The content only helps the administrator find the processes; nothing reads it. */
+  async markStopUnconfirmed(sessionId: string, pids: number[]): Promise<void> {
+    const file = this.stopMarkerPathOf(sessionId);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, `${JSON.stringify({ pids })}\n`, { mode: 0o600 });
+  }
+
+  async isStopUnconfirmed(sessionId: string): Promise<boolean> {
+    try {
+      await stat(this.stopMarkerPathOf(sessionId));
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
   }
 
   /** Returns only once the entries are written; a failure must stop the copy. */
@@ -126,6 +150,7 @@ export class ConversionManifestStore {
     }
   }
 
+  /** Removes the record; the marker file is the administrator's to remove. */
   async delete(sessionId: string): Promise<void> {
     await rm(this.pathOf(sessionId), { force: true });
   }

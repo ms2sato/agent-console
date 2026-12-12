@@ -3918,7 +3918,7 @@ detached
       const call = runAsUserMock.calls.find((c) => c.command.includes('safe.directory'))!;
       expect(call.username).toBe('shared-acct');
       expect(call.timeoutMs).toBe(10_000);
-      expect(call.command).toBe(`git config --global --fixed-value --unset-all safe.directory ${ESCAPED}`);
+      expect(call.command).toBe(`LC_ALL=C git config --global --fixed-value --unset-all safe.directory ${ESCAPED}`);
 
       runAsUserMock.responder.fn = async () => ({ stdout: '', stderr: '', exitCode: 137, timedOut: true, cwdFailed: false });
       await expect(service.removeSafeDirectoryForUser('shared-acct', '/wt/a')).rejects.toThrow('timed out');
@@ -4019,12 +4019,57 @@ detached
         await expect(second).resolves.toEqual({ added: false });
       });
 
+      it('never writes for a conversion and a worktree creation of one account at once', async () => {
+        const service = await newService();
+        const gate = gated();
+
+        const calls = [
+          service.ensureSafeDirectoryForUser('both-acct', '/wt/a'),
+          service.bootstrapSafeDirectoryForUser('both-acct', '/wt/b'),
+        ];
+        await settle();
+        expect(gate.running).toHaveLength(1);
+        gate.running[0]!.release();
+        await settle();
+        expect(gate.running).toHaveLength(2);
+        gate.running[1]!.release();
+
+        await Promise.all(calls);
+        expect(gate.mostAtOnce()).toBe(1);
+      });
+
+      it('takes the removal of an entry in turn too', async () => {
+        const service = await newService();
+        const gate = gated();
+
+        const calls = [
+          service.bootstrapSafeDirectoryForUser('removing-acct', '/wt/a'),
+          service.removeSafeDirectoryForUser('removing-acct', '/wt/b'),
+        ];
+        await settle();
+        expect(gate.running).toHaveLength(1);
+        gate.running[0]!.release();
+        await settle();
+        gate.running[1]!.release();
+
+        await Promise.all(calls);
+        expect(gate.mostAtOnce()).toBe(1);
+      });
+
       /** Answers with each of `results` in turn, the last one from then on. */
       function answering(...results: Result[]) {
         let attempts = 0;
         runAsUserMock.responder.fn = async () => results[Math.min(attempts++, results.length - 1)]!;
         return () => attempts;
       }
+
+      it('tries a worktree creation\'s write again while locked, and still does not throw', async () => {
+        const service = await newService();
+        const attempts = answering(locked);
+
+        await expect(service.bootstrapSafeDirectoryForUser('lenient-acct', '/wt/a')).resolves.toBeUndefined();
+        expect(attempts()).toBe(4);
+      });
 
       it('tries again while the config file is locked', async () => {
         const service = await newService();

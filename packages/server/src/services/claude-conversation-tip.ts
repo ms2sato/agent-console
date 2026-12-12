@@ -56,6 +56,12 @@ export interface ResolveConversationTipInput {
     /** The worker's working directory, which its transcripts are filed under. */
     cwd: string;
   };
+  /**
+   * Epoch milliseconds: when the session's pause was requested. A transcript
+   * whose first entry is later comes from the shutdown itself (a session-end
+   * hook that runs claude): it is no successor and nothing unexplained.
+   */
+  ignoreStartedAfter?: number;
   /** Bound of each script run; one that exceeds it is a failed step. */
   timeoutMs?: number;
   runAsUserImpl?: typeof runAsUser;
@@ -237,6 +243,20 @@ const ENTRY_TIME_AWK = [
 /** Defines `ac_time <first: 0|1> <file>`; it fails when the file cannot be read. */
 const ENTRY_TIME_FUNCTION = `ac_time() { { grep -a -F -e '"timestamp"' -- "$2"; echo "AC_GREP:$?"; } | awk -v first="$1" ${shellEscape(ENTRY_TIME_AWK)}; }`;
 
+/** `AC_T:<file><TAB><time of its first entry>` for each of `files`, given relative to `projects/`. */
+function startTimesScript(files: string[]): string {
+  return [
+    CLAUDE_HOME_ASSIGNMENT,
+    ENTRY_TIME_FUNCTION,
+    'cd "$H/projects" || exit 3',
+    `for f in ${files.map(shellEscape).join(' ')}; do`,
+    '  at=$(ac_time 1 "$f") || exit 3',
+    `  printf 'AC_T:%s\\t%s\\n' "$f" "$at"`,
+    'done',
+    `echo ${SCRIPT_END_MARKER}`,
+  ].join('\n');
+}
+
 /** A directory that cannot be listed would silently match nothing. */
 const REFUSE_UNLISTABLE_DIRS = '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then exit 3; fi; done';
 
@@ -275,6 +295,8 @@ function lastEntryScript(projectDirName: string | null, cwd: string): string {
 }
 
 interface EntryTime {
+  /** The transcript, relative to `projects/`. */
+  file: string;
   id: string;
   /** Epoch milliseconds; null when the transcript has no entry with a time. */
   at: number | null;
@@ -287,7 +309,7 @@ function parseEntryTimes(lines: string[]): EntryTime[] {
       const [file, stamp] = line.slice('AC_T:'.length).split('\t');
       const id = file.slice(file.lastIndexOf('/') + 1, -'.jsonl'.length);
       const at = Date.parse(stamp ?? '');
-      return { id, at: Number.isNaN(at) ? null : at };
+      return { file, id, at: Number.isNaN(at) ? null : at };
     });
 }
 
@@ -362,6 +384,15 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   const startId = liveSessionId ?? storedSessionId;
   if (!CONVERSATION_ID_PATTERN.test(startId)) return failed('the conversation id is not a valid id');
   const run = (script: string) => runMarkedScript(username, script, timeoutMs, runAsUserImpl);
+  /** Those of `files` that started after the pause was requested. */
+  const startedByShutdown = async (files: string[]): Promise<{ ok: true; files: Set<string> } | { ok: false; reason: string }> => {
+    const { ignoreStartedAfter } = input;
+    if (ignoreStartedAfter === undefined || files.length === 0) return { ok: true, files: new Set() };
+    const listed = await run(startTimesScript(files));
+    if (!listed.ok) return listed;
+    const later = parseEntryTimes(listed.lines).filter((entry) => entry.at !== null && entry.at > ignoreStartedAfter);
+    return { ok: true, files: new Set(later.map((entry) => entry.file)) };
+  };
 
   const located = await run(locateScript(startId));
   if (!located.ok) return unreadable(`the conversation transcript could not be looked up (${located.reason})`);
@@ -380,6 +411,13 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   let edges = parseDerivedEdges(scanned.lines);
   if (!edges) return failed('a transcript has a malformed derived-from line');
   const subprocessChildren = new Set(edges.filter((edge) => edge.via === 'subprocess').map((edge) => edge.child));
+  const childFile = (edge: DerivedEdge) => `${edge.projectDirName ?? startDir}/${edge.child}.jsonl`;
+  const successors = edges.filter((edge) => edge.child !== edge.parent && edge.via !== 'subprocess');
+  const shutdownSuccessors = await startedByShutdown([...new Set(successors.map(childFile))]);
+  if (!shutdownSuccessors.ok) {
+    return unreadable(`the neighbouring transcripts could not be read (${shutdownSuccessors.reason})`);
+  }
+  edges = edges.filter((edge) => edge.child === edge.parent || !shutdownSuccessors.files.has(childFile(edge)));
 
   let projectDirName = startDir;
   let chain = [startId];
@@ -410,7 +448,10 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
       Date.parse(unexplainedCheck.workerSpawnedAt);
     const explained = new Set([...chain, ...unexplainedCheck.otherStoredIds, ...subprocessChildren]);
     // One whose time cannot be read may be the newer one.
-    const moved = entries.find((entry) => !explained.has(entry.id) && !(entry.at !== null && entry.at <= reference));
+    const newer = entries.filter((entry) => !explained.has(entry.id) && !(entry.at !== null && entry.at <= reference));
+    const shutdown = await startedByShutdown(newer.map((entry) => entry.file));
+    if (!shutdown.ok) return unreadable(`the neighbouring transcripts could not be read (${shutdown.reason})`);
+    const moved = newer.find((entry) => !shutdown.files.has(entry.file));
     if (moved) {
       return failed(
         `the worker's conversation may have moved and cannot be identified (conversation ${moved.id} is newer and unaccounted for)`,

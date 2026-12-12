@@ -1,3 +1,4 @@
+import * as os from 'os';
 import * as fs from 'fs';
 import { access, lstat, stat } from 'fs/promises';
 import * as path from 'path';
@@ -15,6 +16,7 @@ import type { RepositoryRepository, RepositoryUpdates } from '../repositories/re
 import { SqliteRepositoryRepository } from '../repositories/sqlite-repository-repository.js';
 import { JOB_TYPES, type JobQueue } from '../jobs/index.js';
 import { isMultiUserAuthMode, runAsUser, shellEscape } from './privilege-elevation.js';
+import { writeAccountGitConfig } from './account-git-config.js';
 import { buildSessionDataCleanupTargets } from './session-data-cleanup-candidates.js';
 import { findClaimedRepositoryDirs, isProtectedByClaim, repositoryDirFromWorktreePath } from './repository-dir-claims.js';
 import type { WorktreeRepository } from '../repositories/worktree-repository.js';
@@ -927,15 +929,18 @@ export class RepositoryManager {
     // value. We post-filter rather than relying on `--get` (which would only
     // return the first match and could mis-report when the server has
     // multiple entries).
-    const command = `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${escapedPath}; then git config --global --add safe.directory ${escapedPath}; fi`;
+    const command = `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${escapedPath}; then LC_ALL=C git config --global --add safe.directory ${escapedPath}; fi`;
 
     let result;
     try {
-      result = await this._runAsUser({
-        username: null, // run as the server process user (e.g. agentconsole)
-        command,
-        timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
-      });
+      // The turn is keyed by the account the file belongs to, here the server's own.
+      result = await writeAccountGitConfig(os.userInfo().username, () =>
+        this._runAsUser({
+          username: null, // run as the server process user (e.g. agentconsole)
+          command,
+          timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
+        }),
+      );
     } catch (err) {
       logger.warn(
         { err, repoPath },

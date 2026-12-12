@@ -1755,38 +1755,32 @@ the processes doing the copying, in
   A copy process is still alive. Nothing needs to be done: retry once it has
   ended.
 - **"An earlier attempt to move this session did not stop cleanly. ..."** The
-  server killed a copy and could not confirm that it ended. It will not remove
-  anything that copy may still be writing, so recover by hand:
+  server killed a copy and could not confirm that it ended, or its record of a
+  copy cannot tell whether that process still runs. It will not remove anything
+  such a copy may still be writing. The message names a marker file,
+  `<AGENT_CONSOLE_HOME>/conversion-manifests/<sessionId>.stop-unconfirmed`.
 
-  1. **Check that no copy is running.** The server log line `A conversation
-     copy process could not be confirmed to have ended` carries the session id,
-     the manifest path and the process ids. Look for those ids and for the copy
-     commands, and stop any that survive:
+  1. **Check that no copy is running for the session.** The marker file and the
+     server log line `A conversation copy process could not be confirmed to have
+     ended` carry the process ids, where they are known. Look for those ids and
+     for the copy commands, and stop any that survive:
 
      ```bash
      ps -o pid,pgid,user,lstart,args -p <pid>,<pid>
      pgrep -af 'tar .*(\.ac-carry-|-cf -)'
      ```
 
-  2. **Remove what the copy left in the shared account.** Do this before
-     removing the manifest: it is the only list of what was created, and a
-     leftover refuses the next conversion ("the shared account already has
-     ..., which is not overwritten"). Each manifest line names the receiving
-     `account` and a `staging` directory. Open a login shell as that account
-     (`sudo -u <account> -i`) and, for each distinct `staging` value, run:
+  2. **Remove the marker file, and only that file**, then convert again.
 
-     ```bash
-     H="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-     S="$H/<staging>"
-     # Only files that are the very same file as the copy in the staging
-     # directory were installed by it; anything else stays.
-     ( cd "$S" && find . -type f ) | while IFS= read -r f; do
-       if [ "$S/$f" -ef "$H/$f" ]; then rm -- "$H/$f"; fi
-     done
-     rm -r -- "$S"
-     ```
+  Do **not** delete the manifest (`<sessionId>.jsonl`, beside the marker), and
+  do not delete anything in the shared account's home. The next conversion
+  removes exactly what the manifest lists and continues; without the manifest
+  the leftovers cannot be told from the account's own files, and they refuse the
+  conversion.
 
-  3. **Remove the manifest file** named in the message, then convert again.
+  If the marker file exists and the manifest does not, the conversion stays
+  refused until the marker file is removed: find out why the manifest is missing
+  first.
 
 ## Post-deploy Verification (smoke tests)
 

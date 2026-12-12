@@ -258,6 +258,8 @@ export class ConversationCarryOver {
   private async resolveWorker(
     worker: CarryOverWorker,
     input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>,
+    /** When the pause was requested, for a resolution made after it. */
+    ignoreStartedAfter?: number,
   ): Promise<ConversationTip> {
     if (worker.sdkSessionId === null) return { kind: 'failed', reason: 'it has no recorded conversation id' };
     return resolveConversationTip({
@@ -277,6 +279,7 @@ export class ConversationCarryOver {
             },
           }
         : {}),
+      ignoreStartedAfter,
       timeoutMs: this.scriptTimeoutMs,
       runAsUserImpl: this.deps.runAsUserImpl,
     });
@@ -326,7 +329,7 @@ export class ConversationCarryOver {
       if (reason !== null) throw new ConversationCarryOverError(reason);
     }
 
-    const tip = await this.resolveWorker(worker, input);
+    const tip = await this.resolveWorker(worker, input, input.resolvedUntil);
     if (tip.kind === 'failed') throw fail(tip.reason);
     if (tip.kind === 'no-conversation') {
       // A missing transcript of an embedded worker's reported id is a loss.
@@ -485,7 +488,7 @@ export class ConversationCarryOver {
     // Removing under a process that may still be writing would leave files behind unnoticed.
     copy.ended = unconfirmed.length === 0;
     await this.recordEnded(copyId, result.processes);
-    if (!copy.ended) await this.recordUnconfirmedStop(copyId, unconfirmed.map((process_) => process_.pid));
+    if (!copy.ended) await this.recordUnconfirmedStop(run.sessionId, unconfirmed.map((process_) => process_.pid));
     if (result.error === null) return;
     const leftover = copy.ended ? '' : '; a copy process could not be confirmed to have ended, so its files were left in place';
     throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
@@ -511,19 +514,41 @@ export class ConversationCarryOver {
     }
   }
 
+  private logError(context: Record<string, unknown>, message: string): void {
+    if (this.deps.logError) this.deps.logError(context, message);
+    else logger.error(context, message);
+  }
+
   /** So that no later attempt takes the copy for one that ended. Never throws. */
-  private async recordUnconfirmedStop(copy: CopyId, pids: number[]): Promise<void> {
-    const { sessionId } = copy;
-    const logError = this.deps.logError ?? ((context, message) => logger.error(context, message));
-    logError(
-      { sessionId, manifestPath: this.manifest.pathOf(sessionId), pids },
+  private async recordUnconfirmedStop(sessionId: string, pids: number[]): Promise<void> {
+    this.logError(
+      {
+        sessionId,
+        manifestPath: this.manifest.pathOf(sessionId),
+        markerPath: this.manifest.stopMarkerPathOf(sessionId),
+        pids,
+      },
       'A conversation copy process could not be confirmed to have ended; the session cannot be converted until an administrator clears it',
     );
+    await this.markStopUnconfirmed(sessionId, pids);
+  }
+
+  /** False when the marker file could not be written, which is logged. */
+  private async markStopUnconfirmed(sessionId: string, pids: number[]): Promise<boolean> {
     try {
-      await this.manifest.append([{ kind: 'stop-unconfirmed', ...copy }]);
+      await this.manifest.markStopUnconfirmed(sessionId, pids);
+      return true;
     } catch (err) {
-      logError({ sessionId, pids, err }, 'Could not record a copy process that was not confirmed to have ended');
+      this.logError({ sessionId, pids, err }, 'Could not record a copy process that was not confirmed to have ended');
+      return false;
     }
+  }
+
+  private needsAdministrator(sessionId: string): ConversionNotCompletedError {
+    return new ConversionNotCompletedError(
+      'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still ' +
+        `running for it and then remove only ${this.manifest.stopMarkerPathOf(sessionId)} on the server before it can be moved.`,
+    );
   }
 
   /**
@@ -532,25 +557,50 @@ export class ConversationCarryOver {
    * removed then.
    */
   private async refuseWhileEarlierCopyMayRun(sessionId: string): Promise<void> {
+    // A kill that was not confirmed says nothing about what the process had started.
+    if (await this.manifest.isStopUnconfirmed(sessionId)) throw this.needsAdministrator(sessionId);
+
     const records = await this.manifest.readCopyRecords(sessionId);
     const key = (record: CopyRecord & { side: CopySide }) => `${record.attemptId}\n${record.staging}\n${record.side}`;
-    const ended = new Set(records.filter((record) => record.kind === 'copy-ended').map(key));
-    const open = records.filter((record) => record.kind === 'copy-started').filter((record) => !ended.has(key(record)));
+    const closed = new Set(records.filter((record) => record.kind !== 'copy-started').map(key));
+    const open = records.filter((record) => record.kind === 'copy-started').filter((record) => !closed.has(key(record)));
 
-    // A kill that was not confirmed says nothing about what the process had started.
-    const needsAdministrator =
-      records.some((record) => record.kind === 'stop-unconfirmed') ||
-      open.some((record) => !record.pid || record.pid <= 1 || !record.startTime);
-    if (needsAdministrator) {
-      throw new ConversionNotCompletedError(
-        'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still ' +
-          `running for it and remove ${this.manifest.pathOf(sessionId)} on the server before it can be moved.`,
-      );
+    const unusable = open.filter((record) => !record.pid || record.pid <= 1 || !record.startTime);
+    if (unusable.length > 0) {
+      await this.handToAdministrator(sessionId, unusable);
+      throw this.needsAdministrator(sessionId);
     }
     for (const { pid, startTime } of open) {
       if (await isStillRunning(pid!, startTime!)) {
         throw new ConversionNotCompletedError('An earlier attempt to move this session is still copying. Retry later.');
       }
+    }
+  }
+
+  /**
+   * Copies the record cannot judge become the marker file's question, so that
+   * removing that one file answers it. Without the marker the records stay as
+   * they are. Never throws.
+   */
+  private async handToAdministrator(
+    sessionId: string,
+    copies: Array<CopyRecord & { kind: 'copy-started' }>,
+  ): Promise<void> {
+    const pids = copies.flatMap((record) => (record.pid ? [record.pid] : []));
+    if (!(await this.markStopUnconfirmed(sessionId, pids))) return;
+    try {
+      await this.manifest.append(
+        copies.map(({ attemptId, account, staging, side }) => ({
+          kind: 'copy-handed-over',
+          sessionId,
+          attemptId,
+          account,
+          staging,
+          side,
+        })),
+      );
+    } catch (err) {
+      this.logError({ sessionId, pids, err }, 'Could not record a copy that was handed to an administrator');
     }
   }
 
