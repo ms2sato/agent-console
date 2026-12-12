@@ -123,8 +123,8 @@ describe('ConditionalWakeupManager', () => {
     manager = new ConditionalWakeupManager(onWakeup);
   });
 
-  afterEach(() => {
-    manager.disposeAll();
+  afterEach(async () => {
+    await manager.disposeAll();
   });
 
   describe('createWakeup', () => {
@@ -226,7 +226,7 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('deleteWakeup', () => {
-    it('should return true and remove an existing wakeup', () => {
+    it('should return true and remove an existing wakeup', async () => {
       const wakeup = manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
@@ -235,17 +235,17 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Test message',
       });
 
-      const result = manager.deleteWakeup(wakeup.id);
+      const result = await manager.deleteWakeup(wakeup.id);
       expect(result).toBe(true);
       expect(manager.getWakeup(wakeup.id)).toBeUndefined();
     });
 
-    it('should return false for a non-existent wakeup', () => {
-      const result = manager.deleteWakeup('non-existent-id');
+    it('should return false for a non-existent wakeup', async () => {
+      const result = await manager.deleteWakeup('non-existent-id');
       expect(result).toBe(false);
     });
 
-    it('should cancel running wakeup', () => {
+    it('should cancel running wakeup', async () => {
       const wakeup = manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
@@ -254,7 +254,7 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Test message',
       });
 
-      manager.deleteWakeup(wakeup.id);
+      await manager.deleteWakeup(wakeup.id);
       const retrieved = manager.getWakeup(wakeup.id);
       expect(retrieved).toBeUndefined();
     });
@@ -325,7 +325,7 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('deleteWakeupsBySession', () => {
-    it('should delete all wakeups for a session and return the count', () => {
+    it('should delete all wakeups for a session and return the count', async () => {
       manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
@@ -348,12 +348,12 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Message C',
       });
 
-      const deleted = manager.deleteWakeupsBySession('session-1');
+      const deleted = await manager.deleteWakeupsBySession('session-1');
       expect(deleted).toBe(2);
       expect(manager.listWakeups('session-1')).toEqual([]);
     });
 
-    it('should not affect other sessions', () => {
+    it('should not affect other sessions', async () => {
       manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
@@ -369,7 +369,7 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Message B',
       });
 
-      manager.deleteWakeupsBySession('session-1');
+      await manager.deleteWakeupsBySession('session-1');
 
       const remaining = manager.listWakeups();
       expect(remaining).toHaveLength(1);
@@ -378,7 +378,7 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('disposeAll', () => {
-    it('should clear all wakeups', () => {
+    it('should clear all wakeups', async () => {
       manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
@@ -394,7 +394,7 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Message B',
       });
 
-      manager.disposeAll();
+      await manager.disposeAll();
 
       expect(manager.listWakeups()).toEqual([]);
     });
@@ -405,8 +405,8 @@ describe('ConditionalWakeupManager', () => {
       jest.useFakeTimers();
     });
 
-    afterEach(() => {
-      manager.disposeAll();
+    afterEach(async () => {
+      await manager.disposeAll();
       jest.useRealTimers();
     });
 
@@ -444,7 +444,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -485,7 +485,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -525,7 +525,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -566,7 +566,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -609,7 +609,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -654,7 +654,7 @@ describe('ConditionalWakeupManager', () => {
         stdout: null,
         stderr: null,
         terminal: null,
-        pid: 123,
+        pid: 2147483000, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT); see comment at terminateDirectGroup
         killed: false,
         ref: mock(),
         unref: mock(),
@@ -703,7 +703,7 @@ describe('ConditionalWakeupManager', () => {
           stdout: null,
           stderr: null,
           terminal: null,
-          pid: 123 + spawnCalls.length,
+          pid: 2147483000 + spawnCalls.length, // guaranteed-invalid PID (exceeds Linux PID_MAX_LIMIT)
           killed: false,
           ref: mock(),
           unref: mock(),
@@ -815,9 +815,22 @@ describe('ConditionalWakeupManager', () => {
       suspendManager = new ConditionalWakeupManager(onWakeup, fake.fn);
     });
 
-    afterEach(() => {
-      suspendManager.disposeAll();
+    afterEach(async () => {
+      // Real timers FIRST: `disposeAll` -> `terminateProcessTree` may await
+      // a bounded wait (Issue #2393) built on the global `setTimeout`,
+      // which `jest.useFakeTimers()` fakes -- under fake timers that wait
+      // never resolves on its own (nothing left in this hook calls
+      // `jest.advanceTimersByTime`), hanging the hook until bun:test's own
+      // timeout fires. Switching to real timers first lets any such wait
+      // resolve for real; it costs no extra time for the fixtures in this
+      // describe whose `exited` promise settles via a microtask (the
+      // termination wait's `Promise.race` picks the microtask branch
+      // before its competing timer ever matters), and the one fixture
+      // whose `exited` promise never settles (the "stuck" one) is
+      // constructed with a shrunk `processTreeOpts` bound for exactly this
+      // reason.
       jest.useRealTimers();
+      await suspendManager.disposeAll();
     });
 
     const create = (overrides: Partial<Parameters<ConditionalWakeupManager['createWakeup']>[0]> = {}) =>
@@ -859,7 +872,7 @@ describe('ConditionalWakeupManager', () => {
 
     it('kills an in-flight check and ignores its result even when it exits 0', async () => {
       const racing = makeControllableSpawn(0);
-      suspendManager.disposeAll();
+      await suspendManager.disposeAll();
       suspendManager = new ConditionalWakeupManager(onWakeup, racing.fn);
       create();
       jest.advanceTimersByTime(30000);
@@ -886,8 +899,21 @@ describe('ConditionalWakeupManager', () => {
           stdin: result.stdin,
         });
       };
-      suspendManager.disposeAll();
-      suspendManager = new ConditionalWakeupManager(onWakeup, stuckFn);
+      await suspendManager.disposeAll();
+      // Tiny processTreeOpts bound: this fixture's `kill` is a no-op and
+      // `exited` never resolves, so the afterEach's real-timer-fallback
+      // termination wait (see that hook's comment) would otherwise block
+      // for the default 2s/15s grace/bound in REAL time.
+      suspendManager = new ConditionalWakeupManager(
+        onWakeup,
+        stuckFn,
+        undefined,
+        undefined,
+        null,
+        undefined,
+        {},
+        { sigtermGraceMs: 10, terminationBoundMs: 30 },
+      );
       create();
       jest.advanceTimersByTime(30000);
       await settle();
@@ -1018,12 +1044,310 @@ describe('ConditionalWakeupManager', () => {
       expect(fake.spawns).toHaveLength(1);
     });
 
-    it('deleteWakeupsBySession removes suspended wakeups', () => {
+    it('deleteWakeupsBySession removes suspended wakeups', async () => {
       create();
       suspendManager.suspendWakeupsBySession('session-1');
 
-      expect(suspendManager.deleteWakeupsBySession('session-1')).toBe(1);
+      expect(await suspendManager.deleteWakeupsBySession('session-1')).toBe(1);
       expect(suspendManager.listWakeups()).toEqual([]);
+    });
+  });
+
+  // Issue #2393: cancelling a wakeup must terminate the WHOLE condition-check
+  // process tree, not just the top-level process. Polarity (measured):
+  // temporarily reverted `killCurrentProcess` to the pre-fix one-liner
+  // (`record.subprocess.kill(); stored.pendingTermination = Promise.resolve(true);`,
+  // bypassing `terminateProcessTree` entirely) with these tests unchanged.
+  // Result: the direct-branch and elevated-branch tests FAIL (no
+  // negative-pid/group signal is ever sent, so the group-signal assertions
+  // find nothing) -- bug-polarity confirmed for those two. The
+  // bounded-timeout test PASSES unchanged in both worlds: it calls
+  // `terminateProcessTree` directly (bypassing `killCurrentProcess`), so it
+  // guards a different contract (the termination bound itself, still intact
+  // pre-revert) rather than the whole-tree-vs-top-level-only fix -- an
+  // invariant-preservation test, not a bug-polarity one (`testing.md`'s
+  // category table). Restored afterward; `git diff --stat` on this file
+  // showed no residue from the round trip.
+  describe('process-tree termination (Issue #2393)', () => {
+    const closedStream = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+
+    /**
+     * Every test in this describe drives `checkCondition` directly via
+     * `void manager['checkCondition'](wakeup.id)` to get a naturally
+     * spawned `currentProcess` record, then exercises group-kill/liveness
+     * termination through SEPARATE primitives (`process.kill` /
+     * `runAsUserImpl`), never through `subprocess.exited` itself. A fake
+     * `exited` that never resolves (`new Promise(() => {})`) therefore
+     * leaves `checkCondition`'s own `await Promise.all([subprocess.exited,
+     * ...])` permanently pending for the rest of this test FILE's process
+     * -- a real leak, not merely an unawaited handle, since nothing can
+     * cancel an in-flight `await`. Resolving after a real short delay
+     * (these tests run under real timers) lets that dangling continuation
+     * settle once the test's own 20-tick window has already captured
+     * `currentProcess`, instead of leaking for the file's remaining
+     * runtime.
+     */
+    const neverCaresExited = () => new Promise<number>((resolve) => setTimeout(() => resolve(1), 50));
+
+    it('direct branch: SIGTERMs the whole group, escalates to SIGKILL after the grace period, and confirms gone', async () => {
+      const PID = 555123;
+      let probeCalls = 0;
+      const ALIVE_PROBES = 3;
+      const killCalls: Array<{ pid: number; signal: unknown }> = [];
+      const killSpy = spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | string) => {
+        killCalls.push({ pid, signal });
+        if (signal === 0) {
+          probeCalls++;
+          if (probeCalls <= ALIVE_PROBES) return true;
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        }
+        return true;
+      }) as unknown as typeof process.kill);
+
+      try {
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: PID,
+          exited: neverCaresExited(),
+          stdin,
+          stdout: closedStream(),
+          stderr: closedStream(),
+          kill: () => {},
+        };
+        const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, ownsProcessGroup: true });
+        const manager = new ConditionalWakeupManager(
+          onWakeup,
+          fn,
+          undefined,
+          undefined,
+          null,
+          undefined,
+          {},
+          { sigtermGraceMs: 10, terminationBoundMs: 2000 },
+        );
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
+        });
+        void manager['checkCondition'](wakeup.id);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+
+        const deleted = await manager.deleteWakeup(wakeup.id);
+        expect(deleted).toBe(true);
+
+        const groupCalls = killCalls.filter((c) => c.pid === -PID);
+        expect(groupCalls.some((c) => c.signal === 'SIGTERM')).toBe(true);
+        expect(groupCalls.some((c) => c.signal === 'SIGKILL')).toBe(true);
+      } finally {
+        killSpy.mockRestore();
+      }
+    });
+
+    it('elevated branch: signals the group via killProcessGroupAsUser, escalates to SIGKILL, and uses isProcessGroupAliveAsUser for liveness', async () => {
+      const WRAPPER_PID = 777;
+      const PGID = 888;
+      const runCalls: Array<{ command: string }> = [];
+      let aliveProbes = 0;
+      // 3, not 2: terminateElevatedGroup's own initial check (before TERM)
+      // plus the grace-window poll's loop-call and final-call each consume
+      // one probe before any escalation decision is made; see the sibling
+      // direct-branch test above for the identical counting rationale.
+      const ALIVE_PROBES = 3;
+      const runFn = (async (o: { command: string }) => {
+        runCalls.push({ command: o.command });
+        if (o.command === 'sh -s') {
+          return { exitCode: 0, stdout: `PGID=${PGID}\n`, stderr: '', timedOut: false, cwdFailed: false };
+        }
+        if (o.command.startsWith('kill -s 0')) {
+          aliveProbes++;
+          return { exitCode: aliveProbes <= ALIVE_PROBES ? 0 : 1, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        }
+        // kill -s TERM / kill -s KILL
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+      }) as unknown as (...args: Parameters<typeof import('../privilege-elevation.js').runAsUser>) => ReturnType<typeof import('../privilege-elevation.js').runAsUser>;
+
+      const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+      const subprocess: FakeSubprocess = {
+        pid: WRAPPER_PID,
+        exited: neverCaresExited(),
+        stdin,
+        stdout: closedStream(),
+        stderr: closedStream(),
+        kill: () => {},
+      };
+      const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, elevated: true, elevatedGroup: true });
+      const manager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        undefined,
+        undefined,
+        null,
+        undefined,
+        {},
+        { sigtermGraceMs: 10, terminationBoundMs: 2000, runAsUserImpl: runFn },
+      );
+      const wakeup = manager.createWakeup({
+        sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x', requestUsername: 'alice',
+      });
+      void manager['checkCondition'](wakeup.id);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+
+      const deleted = await manager.deleteWakeup(wakeup.id);
+      expect(deleted).toBe(true);
+
+      expect(runCalls.some((c) => c.command === 'sh -s')).toBe(true);
+      expect(runCalls.some((c) => c.command.startsWith('kill -s 0'))).toBe(true);
+      expect(runCalls.some((c) => c.command === `kill -s TERM -- -${PGID}`)).toBe(true);
+      expect(runCalls.some((c) => c.command === `kill -s KILL -- -${PGID}`)).toBe(true);
+    });
+
+    it('resolves false when the tree is never confirmed gone within the (shrunk) bound', async () => {
+      const PID = 999123;
+      const killSpy = spyOn(process, 'kill').mockImplementation((() => true) as unknown as typeof process.kill);
+      try {
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: PID,
+          exited: neverCaresExited(),
+          stdin,
+          stdout: closedStream(),
+          stderr: closedStream(),
+          kill: () => {},
+        };
+        const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, ownsProcessGroup: true });
+        const manager = new ConditionalWakeupManager(
+          onWakeup, fn, undefined, undefined, null, undefined, {},
+          { sigtermGraceMs: 5, terminationBoundMs: 60 },
+        );
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
+        });
+        void manager['checkCondition'](wakeup.id);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+
+        const record = manager['wakeups'].get(wakeup.id)!.currentProcess!;
+        const confirmed = await manager['terminateProcessTree'](wakeup.id, record);
+        expect(confirmed).toBe(false);
+
+        // This test drives `terminateProcessTree` directly, bypassing
+        // `killCurrentProcess`/`deleteWakeup` -- `stored.currentProcess`
+        // is still set and the earlier `void manager['checkCondition'](...)`
+        // call is still suspended forever on `subprocess.exited` (which
+        // never resolves). Dispose explicitly so the wakeup's `setInterval`
+        // handle and the manager itself don't leak into later tests in
+        // this file.
+        await manager.disposeAll();
+      } finally {
+        killSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('confirmNoLiveProcesses (Issue #2393)', () => {
+    it('is vacuously true when the session has no wakeups', async () => {
+      const manager = new ConditionalWakeupManager(onWakeup);
+      expect(await manager.confirmNoLiveProcesses('no-such-session')).toBe(true);
+    });
+
+    it('is true when every pendingTermination resolves true', async () => {
+      const manager = new ConditionalWakeupManager(onWakeup);
+      try {
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'x',
+        });
+        manager['wakeups'].get(wakeup.id)!.pendingTermination = Promise.resolve(true);
+        expect(await manager.confirmNoLiveProcesses('s1')).toBe(true);
+      } finally {
+        // This `manager` is local to the test (not the describe-level
+        // shared one the top-level `afterEach` disposes), and its
+        // wakeup's `setInterval` handle would otherwise leak into later
+        // tests in this file.
+        await manager.disposeAll();
+      }
+    });
+
+    it('is false when one pendingTermination resolves false', async () => {
+      const manager = new ConditionalWakeupManager(onWakeup);
+      try {
+        const w1 = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'x',
+        });
+        const w2 = manager.createWakeup({
+          sessionId: 's1', workerId: 'w2', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'y',
+        });
+        manager['wakeups'].get(w1.id)!.pendingTermination = Promise.resolve(true);
+        manager['wakeups'].get(w2.id)!.pendingTermination = Promise.resolve(false);
+        expect(await manager.confirmNoLiveProcesses('s1')).toBe(false);
+      } finally {
+        await manager.disposeAll();
+      }
+    });
+
+    /**
+     * Issue #2393 phase 2: `SessionOwnershipConversionService.run`'s Step 1
+     * pause already signals termination for this session via the
+     * 'conditional-wakeup' PauseParticipant's `suspend` -> this manager's
+     * own `suspendWakeupsBySession` -> `killCurrentProcess`. Unlike the two
+     * tests above (which assign `pendingTermination` by hand), this test
+     * drives that real chain and shows `confirmNoLiveProcesses` awaits the
+     * SAME in-flight `terminateProcessTree` call rather than firing a
+     * second signal -- the "not a second copy" guarantee phase 2's design
+     * relies on.
+     */
+    it('awaits the SAME in-flight termination suspendWakeupsBySession already fired, not a second one', async () => {
+      const PID = 444123;
+      let probeCalls = 0;
+      const ALIVE_PROBES = 3;
+      const killCalls: Array<{ pid: number; signal: unknown }> = [];
+      const killSpy = spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | string) => {
+        killCalls.push({ pid, signal });
+        if (signal === 0) {
+          probeCalls++;
+          if (probeCalls <= ALIVE_PROBES) return true;
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        }
+        return true;
+      }) as unknown as typeof process.kill);
+      try {
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: PID,
+          exited: new Promise<number>((resolve) => setTimeout(() => resolve(1), 50)),
+          stdin,
+          stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+          stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+          kill: () => {},
+        };
+        const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, ownsProcessGroup: true });
+        const manager = new ConditionalWakeupManager(
+          onWakeup, fn, undefined, undefined, null, undefined, {},
+          { sigtermGraceMs: 10, terminationBoundMs: 2000 },
+        );
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
+        });
+        try {
+          void manager['checkCondition'](wakeup.id);
+          for (let i = 0; i < 20; i++) await Promise.resolve();
+
+          // This is what the service's pause step already does, via the
+          // registered PauseParticipant.
+          manager.suspendWakeupsBySession('s1');
+          const termSignalsAfterSuspend = killCalls.filter((c) => c.pid === -PID && c.signal === 'SIGTERM').length;
+          expect(termSignalsAfterSuspend).toBeGreaterThan(0);
+
+          const confirmed = await manager.confirmNoLiveProcesses('s1');
+
+          expect(confirmed).toBe(true);
+          // No additional SIGTERM was sent to re-signal the group: the only
+          // confirmation work was awaiting the promise already in flight.
+          const termSignalsAfterConfirm = killCalls.filter((c) => c.pid === -PID && c.signal === 'SIGTERM').length;
+          expect(termSignalsAfterConfirm).toBe(termSignalsAfterSuspend);
+        } finally {
+          await manager.disposeAll();
+        }
+      } finally {
+        killSpy.mockRestore();
+      }
     });
   });
 
@@ -1093,10 +1417,10 @@ describe('ConditionalWakeupManager', () => {
       jest.useFakeTimers();
     });
 
-    afterEach(() => {
-      elevatedManager?.disposeAll();
+    afterEach(async () => {
+      await elevatedManager?.disposeAll();
       elevatedManager = undefined;
-      manager.disposeAll();
+      await manager.disposeAll();
       jest.useRealTimers();
     });
 
@@ -1188,13 +1512,16 @@ describe('ConditionalWakeupManager', () => {
       // Drive three interval ticks.
       for (let i = 0; i < 3; i++) {
         jest.advanceTimersByTime(30000);
-        // Three microtask flushes per tick: spawn -> drain stdout/stderr ->
-        // exit. With all promises already resolved a single flush would
-        // suffice, but more is harmless and keeps the test robust against
-        // future internal changes.
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        // Ten microtask flushes per tick: spawn -> drain stdout/stderr ->
+        // exit, through the now-deeper await chain `checkCondition` ->
+        // `resolveCallerContext` -> `spawnCallerCommand` ->
+        // `prepareAsrtWrappedCommand` -> `resolveAsrtWrapMaterials` each
+        // add. With all promises already resolved a single flush would
+        // suffice; more is harmless and keeps the test robust against
+        // future internal changes (and against this file's full-suite
+        // run, which has less microtask-queue headroom than running this
+        // test in isolation).
+        for (let j = 0; j < 10; j++) await Promise.resolve();
       }
 
       expect(captured).toHaveLength(3);
@@ -1222,19 +1549,16 @@ describe('ConditionalWakeupManager', () => {
       });
 
       // First tick: spawn -> stdin.end() must fire before exit await.
+      // Ten flushes for the same reason as the sibling test above.
       jest.advanceTimersByTime(30000);
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
 
       expect(captured).toHaveLength(1);
       expect(fake.stdinEndCalls.count).toBe(1);
 
       // Second tick: a fresh spawn -> another stdin.end() must fire.
       jest.advanceTimersByTime(30000);
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
 
       expect(captured).toHaveLength(2);
       expect(fake.stdinEndCalls.count).toBe(2);
@@ -1347,8 +1671,8 @@ describe('ConditionalWakeupManager', () => {
       jest.useFakeTimers();
     });
 
-    afterEach(() => {
-      elevatedManager?.disposeAll();
+    afterEach(async () => {
+      await elevatedManager?.disposeAll();
       elevatedManager = undefined;
       jest.useRealTimers();
     });
@@ -1374,6 +1698,14 @@ describe('ConditionalWakeupManager', () => {
       });
       jest.advanceTimersByTime(30000);
       await delivered;
+      // `onWakeup` now fires BEFORE `completeWakeup`/`completeWakeupBlocked`
+      // await their own `cleanupWakeupResources` call (Issue #2393's
+      // `pendingTermination` confirmation) and delete the record -- so
+      // `delivered` resolving is no longer proof the record is gone from
+      // `this.wakeups`. A few extra microtask flushes let that in-flight
+      // delete catch up before a caller (here, every test using this
+      // helper) inspects `getWakeup(...)`.
+      for (let i = 0; i < 10; i++) await Promise.resolve();
     }
 
     it('still spawns and completes when sessionManager/repositoryManager are omitted entirely (fallback placeholder, unreachable in production)', async () => {
@@ -1776,11 +2108,18 @@ describe('ConditionalWakeupManager', () => {
         onTrueMessage: 'Done',
       });
 
-      // Fire the interval tick: `checkCondition` runs synchronously up to
-      // its `await spawnCallerCommand(...)`, which invokes the fake
+      // Fire the interval tick: `checkCondition` runs up to its
+      // `await spawnCallerCommand(...)`, which invokes the fake
       // (`spawn-invoked`) and then suspends on the fake's own nested
-      // `setTimeout`, not yet resolved.
+      // `setTimeout`, not yet resolved. A handful of microtask flushes
+      // (NOT a timer advance -- `advanceTimersByTime` only fires DUE fake
+      // timers, and flushing microtasks never does) let the awaits in
+      // between (`resolveCallerContext`, `spawnCallerCommand`'s own
+      // `prepareAsrtWrappedCommand` / `resolveAsrtWrapMaterials` chain)
+      // actually settle before asserting; `jest.advanceTimersByTime`
+      // alone does not reliably drain enough of them in a full-suite run.
       jest.advanceTimersByTime(30000);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
       expect(order).toEqual(['spawn-invoked']);
 
       // Fire the fake's nested delay, then wait for `checkCondition`'s
@@ -1809,7 +2148,7 @@ describe('ConditionalWakeupManager', () => {
       expect(order).toEqual(['spawn-invoked', 'spawn-resolved', 'wakeup-called']);
       expect(trackingOnWakeup).toHaveBeenCalledTimes(1);
 
-      elevatedManager.disposeAll();
+      await elevatedManager.disposeAll();
     });
   });
 
@@ -1836,8 +2175,8 @@ describe('ConditionalWakeupManager', () => {
   describe('Bash permission gate + cwd threading (Issue #2376)', () => {
     let elevatedManager: ConditionalWakeupManager | undefined;
 
-    afterEach(() => {
-      elevatedManager?.disposeAll();
+    afterEach(async () => {
+      await elevatedManager?.disposeAll();
       elevatedManager = undefined;
     });
 
@@ -2236,7 +2575,7 @@ describe('ConditionalWakeupManager', () => {
 
         // Delete WHILE `resolveCallerContext` is still in flight: removes
         // the record from `this.wakeups` entirely.
-        const deleted = elevatedManager.deleteWakeup(wakeup.id);
+        const deleted = await elevatedManager.deleteWakeup(wakeup.id);
         expect(deleted).toBe(true);
         expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
 
@@ -2421,7 +2760,7 @@ describe('ConditionalWakeupManager', () => {
 
             // Delete WHILE the ASRT-wrap preparation itself is still in
             // flight -- before `spawnAsUserFn` has even been reached.
-            const deleted = elevatedManager.deleteWakeup(wakeup.id);
+            const deleted = await elevatedManager.deleteWakeup(wakeup.id);
             expect(deleted).toBe(true);
             expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
 

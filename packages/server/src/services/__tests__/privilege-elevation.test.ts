@@ -7,6 +7,7 @@ import {
   writeUserOwnedSecretFile,
   killAsUser,
   killProcessGroupAsUser,
+  isProcessGroupAliveAsUser,
   discoverElevatedPgid,
   spawnAsUser,
   buildSpawnArgs,
@@ -1869,6 +1870,57 @@ describe('privilege-elevation', () => {
       const result = await killProcessGroupAsUser(5, 'SIGTERM', 'alice', { runAsUserImpl: impl });
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toBe('no such process');
+    });
+  });
+
+  // ============================================================
+  // isProcessGroupAliveAsUser (strict thin wrapper, Issue #2393)
+  // ============================================================
+  describe('isProcessGroupAliveAsUser', () => {
+    it('null-user bypass routes through runAsUser directly', async () => {
+      const captured: RunAsUserOpts[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        captured.push(opts);
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+      await isProcessGroupAliveAsUser(4321, null, { runAsUserImpl: impl });
+      expect(captured).toHaveLength(1);
+      expect(captured[0].username).toBeNull();
+    });
+
+    it('builds "kill -s 0 -- -<pgid>", cwd "/", and forwards timeoutMs', async () => {
+      const captured: RunAsUserOpts[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        captured.push(opts);
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+      await isProcessGroupAliveAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
+      expect(captured[0].username).toBe('alice');
+      expect(captured[0].cwd).toBe('/');
+      expect(captured[0].timeoutMs).toBe(777);
+      expect(captured[0].command).toBe('kill -s 0 -- -4321');
+    });
+
+    it('maps exitCode 0 to true (the group has a live member)', async () => {
+      const impl: typeof runAsUser = async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false });
+      expect(await isProcessGroupAliveAsUser(5, 'alice', { runAsUserImpl: impl })).toBe(true);
+    });
+
+    it('maps a non-zero exitCode to false (no member left)', async () => {
+      const impl: typeof runAsUser = async () => ({ stdout: '', stderr: 'No such process', exitCode: 1, timedOut: false, cwdFailed: false });
+      expect(await isProcessGroupAliveAsUser(5, 'alice', { runAsUserImpl: impl })).toBe(false);
+    });
+
+    it.each([0, -1, 1.5, Number.NaN])('rejects a non-positive-integer pgid (%p) before spawning anything', async (bad) => {
+      let called = false;
+      const impl: typeof runAsUser = async () => {
+        called = true;
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+      await expect(isProcessGroupAliveAsUser(bad, 'alice', { runAsUserImpl: impl })).rejects.toThrow(
+        /positive integer/,
+      );
+      expect(called).toBe(false);
     });
   });
 

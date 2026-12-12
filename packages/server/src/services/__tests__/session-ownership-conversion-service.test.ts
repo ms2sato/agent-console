@@ -278,11 +278,15 @@ describe('SessionOwnershipConversionService', () => {
       readMemo: async () => memo,
       conditionalWakeups: {
         listWakeups: () => [...wakeups],
-        deleteWakeupsBySession: () => {
+        deleteWakeupsBySession: async () => {
           calls.push('cancel-wakeups');
           const count = wakeups.length;
           wakeups = [];
           return count;
+        },
+        confirmNoLiveProcesses: async () => {
+          calls.push('confirm-termination');
+          return true;
         },
       },
       bootstrapSafeDirectory: async (username, p) => {
@@ -682,6 +686,130 @@ describe('SessionOwnershipConversionService', () => {
       const err = await service.convert(SID, CALLER).catch((e) => e);
       expect(err).toBeInstanceOf(SessionConversionConflictError);
       expect(await dump()).toEqual(before);
+    });
+  });
+
+  // ---------- process-tree confirmation (Issue #2393 phase 2) ----------
+
+  describe('process-tree confirmation before anything else happens (Issue #2393 phase 2)', () => {
+    it('confirms process-tree termination right after composing the handoff, before the snapshot and the commit, while the session stays paused', async () => {
+      await seedWorktreeSession();
+      const service = makeService({
+        conditionalWakeups: {
+          listWakeups: () => [...wakeups],
+          deleteWakeupsBySession: async () => {
+            calls.push('cancel-wakeups');
+            const n = wakeups.length;
+            wakeups = [];
+            return n;
+          },
+          confirmNoLiveProcesses: async (sessionId) => {
+            calls.push('confirm-termination');
+            // No new check can start in this gap: Step 1's pause already fired
+            // `suspendWakeupsBySession` (the 'conditional-wakeup'
+            // PauseParticipant's `suspend`, see `app-context.ts`), which
+            // clears every wakeup's `setInterval` handle; only `resumeSession`
+            // (Step 6, after the commit) resumes it via the same
+            // participant's `resume`. The session being non-live here is the
+            // observable half of that guarantee.
+            expect(live.has(sessionId)).toBe(false);
+            return true;
+          },
+        },
+      });
+
+      const result = await service.convert(SID, CALLER);
+
+      expect(result.outcome).toBe('converted');
+      expect(calls.indexOf('pause')).toBeLessThan(calls.indexOf('confirm-termination'));
+      const safeDirIndex = calls.findIndex((c) => c.startsWith('safe-directory:'));
+      expect(calls.indexOf('confirm-termination')).toBeLessThan(safeDirIndex);
+      expect(calls.indexOf('confirm-termination')).toBeLessThan(calls.indexOf('resume'));
+    });
+
+    it('a tree that cannot be confirmed terminated aborts before the snapshot: nothing changes, the wakeup records survive uncancelled, and the session resumes as its previous owner', async () => {
+      await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
+      wakeups = [wakeup('wk-1')];
+      const before = await dump();
+      const service = makeService({
+        conditionalWakeups: {
+          listWakeups: () => [...wakeups],
+          deleteWakeupsBySession: async () => {
+            calls.push('cancel-wakeups');
+            const n = wakeups.length;
+            wakeups = [];
+            return n;
+          },
+          confirmNoLiveProcesses: async () => false,
+        },
+      });
+
+      const result = await service.convert(SID, CALLER);
+
+      expect(result.outcome).toBe('rolled-back');
+      if (result.outcome !== 'rolled-back') throw new Error('unreachable');
+      expect(result.message).toContain('could not be confirmed terminated');
+      expect(result.cancelledWakeups).toEqual([]);
+      expect(result.movedArtifactIds).toEqual([]);
+      expect(result.movedBookmarkIds).toEqual([]);
+      expect(result.artifactsWithoutFile).toEqual([]);
+      expect(result.handoffWorkerId).toBeNull();
+      // Nothing was touched: no snapshot was even read, no commit, no cancellation.
+      expect(await dump()).toEqual(before);
+      expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
+      expect(await readArtifactFile(SHARED, 'art-1')).toBeNull();
+      expect(calls).not.toContain('cancel-wakeups');
+      // The wakeup record is untouched -- cancellation is still the post-commit step, unchanged.
+      expect(wakeups.map((w) => w.id)).toEqual(['wk-1']);
+      expect((await sessionRow()).created_by).toBe(PREV);
+      expect(ownerSeenByResume).toEqual([PREV]);
+    });
+
+    it('when the session cannot be resumed after an unconfirmed termination, it is reported paused (rolled-back-paused)', async () => {
+      await seedWorktreeSession();
+      const service = makeService({
+        conditionalWakeups: {
+          listWakeups: () => [...wakeups],
+          deleteWakeupsBySession: async () => {
+            calls.push('cancel-wakeups');
+            return 0;
+          },
+          confirmNoLiveProcesses: async () => false,
+        },
+        resumeSession: async () => null,
+      });
+
+      const result = await service.convert(SID, CALLER);
+
+      expect(result.outcome).toBe('rolled-back-paused');
+      if (result.outcome !== 'rolled-back-paused') throw new Error('unreachable');
+      expect(result.message).toContain('could not be resumed and is paused');
+      expect(result.cancelledWakeups).toEqual([]);
+      expect(calls).not.toContain('cancel-wakeups');
+    });
+
+    it('when the session was already paused before the attempt, an unconfirmed termination leaves it paused without attempting a resume', async () => {
+      live.delete(SID); // not running: `wasRunning` is false
+      await seedWorktreeSession();
+      const service = makeService({
+        conditionalWakeups: {
+          listWakeups: () => [...wakeups],
+          deleteWakeupsBySession: async () => {
+            calls.push('cancel-wakeups');
+            return 0;
+          },
+          confirmNoLiveProcesses: async () => false,
+        },
+      });
+
+      const result = await service.convert(SID, CALLER);
+
+      expect(result.outcome).toBe('rolled-back-paused');
+      if (result.outcome !== 'rolled-back-paused') throw new Error('unreachable');
+      expect(result.message).toContain('already paused and stays paused');
+      expect(calls).not.toContain('resume'); // no resume attempt: it was never paused by this conversion
+      expect(calls).not.toContain('pause');
     });
   });
 
@@ -1116,12 +1244,16 @@ describe('SessionOwnershipConversionService', () => {
         },
         conditionalWakeups: {
           listWakeups: () => [...wakeups],
-          deleteWakeupsBySession: () => {
+          deleteWakeupsBySession: async () => {
             // A synchronous read of the state is not possible here, so remember the order instead.
             calls.push('cancel-wakeups');
             const n = wakeups.length;
             wakeups = [];
             return n;
+          },
+          confirmNoLiveProcesses: async () => {
+            calls.push('confirm-termination');
+            return true;
           },
         },
         resumeSession: async (id) => {

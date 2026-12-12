@@ -794,7 +794,7 @@ describe('MCP Server Tools', () => {
       }
     }
     timerManager.disposeAll();
-    conditionalWakeupManager.disposeAll();
+    await conditionalWakeupManager.disposeAll();
     interactiveProcessManager.disposeAll();
     await testJobQueue.stop();
     await closeDatabase();
@@ -6420,8 +6420,8 @@ describe('MCP Server Tools', () => {
       return { sessionId: session.id, workerId };
     }
 
-    afterEach(() => {
-      conditionalWakeupManager.disposeAll();
+    afterEach(async () => {
+      await conditionalWakeupManager.disposeAll();
       interactiveProcessManager.disposeAll();
     });
 

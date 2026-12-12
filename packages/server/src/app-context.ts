@@ -657,8 +657,8 @@ export async function createAppContext(
   }, undefined, sessionManager, repositoryManager, userRepository);
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
-  sessionManager.setConditionalWakeupCleanupCallback((sessionId) => {
-    conditionalWakeupManager.deleteWakeupsBySession(sessionId);
+  sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
+    await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
   });
 
   // 6.6.4. Suspend / resume timers and wakeups around a session pause
@@ -1258,7 +1258,7 @@ export async function shutdownAppContext(
 ): Promise<void> {
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();
-  context.conditionalWakeupManager.disposeAll();
+  await context.conditionalWakeupManager.disposeAll();
   context.interactiveProcessManager.disposeAll();
   context.branchWatcherService.stopAll();
 

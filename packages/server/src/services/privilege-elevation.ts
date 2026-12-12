@@ -788,6 +788,40 @@ export async function killProcessGroupAsUser(
 }
 
 /**
+ * Check whether process group `pgid` still has any live member, as
+ * `username` (`kill -s 0 -- -<pgid>`, no signal actually sent). Same
+ * strict-thin-wrapper contract as {@link killProcessGroupAsUser}: no
+ * semantic layering beyond the exit-code-to-boolean mapping, the
+ * `RunAsUserResult` details are not otherwise interpreted.
+ *
+ * POSIX: `kill -s 0` on a negative pid succeeds (exit 0) iff at least one
+ * process in that group still exists. The signal is spelled `-s 0`, not the
+ * bare `-0` flag: a target user's login shell may be `dash`, whose `kill`
+ * builtin misparses `-0 -- -<pgid>` (a combined flag immediately before `--`
+ * and a negative number) and always exits 2 regardless of whether the group
+ * is alive -- confirmed by direct reproduction under `dash`; `-s 0` with the
+ * same `--`-guarded negative pgid parses correctly there. `opts.runAsUserImpl`
+ * mirrors the sibling helpers' DI seam for test-correctness.
+ */
+export async function isProcessGroupAliveAsUser(
+  pgid: number,
+  username: string | null | undefined,
+  opts: { timeoutMs?: number; runAsUserImpl?: typeof runAsUser } = {},
+): Promise<boolean> {
+  if (!Number.isInteger(pgid) || pgid <= 0) {
+    throw new Error(`isProcessGroupAliveAsUser: pgid must be a positive integer, got ${pgid}`);
+  }
+  const impl = opts.runAsUserImpl ?? runAsUser;
+  const result = await impl({
+    username,
+    command: `kill -s 0 -- -${pgid}`,
+    cwd: '/',
+    timeoutMs: opts.timeoutMs,
+  });
+  return result.exitCode === 0;
+}
+
+/**
  * Discover the process-group id of the leader an elevated
  * `spawnAsUser({ newProcessGroup: true })` created, given the PID the server
  * holds (the elevation wrapper). Runs as the target user through

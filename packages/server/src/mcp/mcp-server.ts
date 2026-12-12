@@ -2583,7 +2583,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
     },
     async ({ wakeupId }) => {
       try {
-        const deleted = conditionalWakeupManager.deleteWakeup(wakeupId);
+        const deleted = await conditionalWakeupManager.deleteWakeup(wakeupId);
         if (!deleted) {
           return errorResult(`Conditional wakeup not found: ${wakeupId}`);
         }

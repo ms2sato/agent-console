@@ -227,7 +227,7 @@ describe('update_repository MCP boundary: SQLite round-trip', () => {
 
   afterEach(async () => {
     timerManager.disposeAll();
-    conditionalWakeupManager.disposeAll();
+    await conditionalWakeupManager.disposeAll();
     interactiveProcessManager.disposeAll();
     await testJobQueue.stop();
     await closeDatabase();

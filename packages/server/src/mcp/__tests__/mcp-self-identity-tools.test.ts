@@ -314,7 +314,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
 
   afterEach(async () => {
     timerManager.disposeAll();
-    conditionalWakeupManager.disposeAll();
+    await conditionalWakeupManager.disposeAll();
     interactiveProcessManager.disposeAll();
     await testJobQueue.stop();
     await closeDatabase();

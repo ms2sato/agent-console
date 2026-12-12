@@ -286,6 +286,16 @@ Passing the current process user as `<target-user>` runs the degenerate direct b
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run, which invokes BOTH arms).
 
+## Additional Verification: Conditional-Wakeup Elevated Process-Group Kill Smoke
+
+PRs touching `ConditionalWakeupManager`'s process-tree termination (`killCurrentProcess` / `terminateProcessTree` / `confirmNoLiveProcesses` in `packages/server/src/services/conditional-wakeup-manager.ts`, Issue #2393) or the shared `killProcessGroupAsUser` / `discoverElevatedPgid` / `isProcessGroupAliveAsUser` primitives in `packages/server/src/services/privilege-elevation.ts` must run `bun scripts/smoke/check-condition-wakeup-elevated-group-kill.ts <target-user>` locally before pushing. It is modeled directly on the `run_process` smoke above, driving `ConditionalWakeupManager` instead of `InteractiveProcessManager`: it drives the real production manager (real `spawnAsUser`, `discoverElevatedPgid`, `killProcessGroupAsUser`, `isProcessGroupAliveAsUser`) against a real second OS user with a condition script that backgrounds a grandchild (`echo $$; sleep 300 & echo $!; wait`), asserts the shell leads a process group created inside the elevated login shell (grandchild `pgid === shell pid`, the shell's pid read from inside the shell, not from the server's tracked wrapper pid), that the grandchild is gone within 2 s of `deleteWakeup`, and that an unrelated `sleep` of the same user outside the group survives (a group signal, not a user-wide or name-based kill). Liveness is read from `/proc/<pid>/stat` with a zombie counted as gone, same rationale as `conditional-wakeup-manager-real-process.test.ts` (this smoke's direct-branch, in-process counterpart) and the `run_process` smoke above.
+
+**It has a polarity mode.** `bun scripts/smoke/check-condition-wakeup-elevated-group-kill.ts <target-user> --expect-leak` builds the manager with a spawn seam that strips `newProcessGroup` (the pre-fix shape) and asserts the grandchild SURVIVES `deleteWakeup` -- a run that does not leak is a polarity failure. Both arms run in the tier-2 driver, so the default arm's pass is attributable to the fix and not to the environment, per `workflow.md`'s "A check's existence is not its detection power".
+
+Passing the current process user as `<target-user>` runs the degenerate direct branch (a detached group signalled with a negative pid): everything except the cross-user boundary. Free, no `claude` CLI, no provider key.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run, which invokes BOTH arms).
+
 ## Additional Verification: Orphan-Process Sweep Real-Elevation Smoke
 
 PRs touching `spawnAsUser` in `packages/server/src/services/privilege-elevation.ts` or `sweepOrphanProcesses` in `packages/server/src/services/orphan-process-sweeper.ts` must run `bun scripts/smoke/check-orphan-sweep.ts <target-user>` locally before pushing (Issue #1197 Part B). It drives the real production helpers against real long-lived processes spawned as `<target-user>` with an `AGENT_CONSOLE_SESSION_ID` marker, and asserts the real elevated sweep command actually reaps them by that marker.

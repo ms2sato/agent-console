@@ -66,6 +66,8 @@
 #   - check-embedded-agent-elevation.ts --turn (ONLY with --elevation-turn; BILLABLE, Issue #1675)
 #   - check-embedded-agent-bash-env.ts
 #   - check-run-process-elevated-group-kill.ts (default arm + --expect-leak polarity arm, Issue #1953)
+#   - check-condition-wakeup-elevated-group-kill.ts (default arm + --expect-leak
+#     polarity arm, Issue #2393)
 #   - check-shared-account-binding.ts (alice + bob)
 #   - check-session-ownership-conversion.ts (alice = account A owns the personal
 #     session, shared1 = account B, the repository's bound shared account; Issue #2384)
@@ -2093,6 +2095,12 @@ if [ "$SMOKES" -eq 1 ]; then
   # arm's pass is the fix's doing and not the environment's.
   run_smoke "check-run-process-elevated-group-kill" "check-run-process-elevated-group-kill.ts" alice
   run_smoke "check-run-process-elevated-group-kill:expect-leak" "check-run-process-elevated-group-kill.ts" alice --expect-leak
+  # Conditional-wakeup elevated group kill (Issue #2393): deleteWakeup takes
+  # a backgrounded grandchild down with the shell. The polarity arm builds
+  # the pre-fix spawn shape and asserts the grandchild SURVIVES, so the
+  # default arm's pass is the fix's doing and not the environment's.
+  run_smoke "check-condition-wakeup-elevated-group-kill" "check-condition-wakeup-elevated-group-kill.ts" alice
+  run_smoke "check-condition-wakeup-elevated-group-kill:expect-leak" "check-condition-wakeup-elevated-group-kill.ts" alice --expect-leak
   # Shared-accounts Release 2 (Issue #1842): DB-backed set + per-repository
   # binding actually drive shared-session PTY spawn identity. alice/bob
   # double as the two target accounts here (already baked, already members
