@@ -608,3 +608,67 @@ describe('wrong shapes: containers and sandbox.enabled', () => {
     }
   });
 });
+
+// Measured reach, mutation "an ask entry that cannot be translated is ignored":
+// - this describe: every "throws as an ask rule" case (' Bash(rm:*)', 'Bash()', 'Read', 'Edit',
+//   'Write', 'WebFetch', 'WebFetch(*)'). The two "is ignored" cases hold in both worlds.
+describe('ask rules that must not be dropped', () => {
+  test.each([' Bash(rm:*)', 'Bash()', 'Read', 'Edit', 'Write', 'WebFetch', 'WebFetch(*)'])(
+    '%j throws as an ask rule, naming the rule and the file',
+    (rule) => {
+      const run = () => parse({ permissions: { ask: [rule] } });
+      expect(run).toThrow(SandboxSettingsError);
+      expect(run).toThrow(`the ask rule "${rule}"`);
+      expect(run).toThrow('/settings/project.json');
+    },
+  );
+
+  test('an ask for a tool the sandbox does not model is ignored', () => {
+    expect(parse({ permissions: { ask: ['mcp__server__tool', 'mcp__server', 'Task(agent)'] } })).toEqual(emptyLayer());
+  });
+
+  test('a well-formed ask for a tool with no ask-side mapping is ignored', () => {
+    const ask = ['Read(//a)', 'Edit(//d/*)', 'Write(//a)', 'WebFetch(domain:example.com)'];
+    expect(parse({ permissions: { ask } })).toEqual(emptyLayer());
+  });
+});
+
+// The runtime enforces a read glob beneath a directory whose own name holds glob
+// characters, so the resolver passes it through unchanged.
+// Measured reach, mutation "refuse a read glob under a base that has glob characters":
+// - this describe: the three "bracketed base" cases
+describe('read-side globs beneath a base with glob characters', () => {
+  const settings = {
+    sandbox: { filesystem: { denyRead: ['**/.probe'] } },
+    permissions: { deny: ['Read(/**/.probe)'] },
+  };
+  const anchorsAt = (base: string) => ({ slashAnchorDir: base, homeDir: base, cwd: base });
+
+  test.each([
+    ['project root (bracketed base)', 'project', '/home/u/app[1]', '/home/u/app[1]/**/.probe'],
+    ['user settings directory (bracketed base)', 'user', '/home/u[1]', '/home/u[1]/.claude/**/.probe'],
+    ['project-local root (bracketed base)', 'project-local', '/srv/[slug]', '/srv/[slug]/**/.probe'],
+    ['project root (plain base)', 'project', '/home/u/app', '/home/u/app/**/.probe'],
+  ] as const)('%s passes through', (_name, kind, base, expected) => {
+    const anchors = { ...anchorsAt(base), slashAnchorDir: kind === 'user' ? `${base}/.claude` : base };
+    // One entry from the permission rule and one from sandbox.filesystem.
+    expect(parse(settings, kind, anchors).filesystem.denyRead).toEqual([expected, expected]);
+  });
+});
+
+// Measured reach:
+// - mutation "the parser strips a byte order mark": 'a byte order mark throws' here, and 'a byte
+//   order mark in a directly read file fails the resolution' in
+//   embedded-agent-sandbox-config.test.ts
+// - mutation "the parser tolerates comments and trailing commas": 'a line comment throws',
+//   'a block comment throws', 'a trailing comma throws'
+describe('content that JSON does not allow', () => {
+  test.each([
+    ['a byte order mark', '﻿{}'],
+    ['a line comment', '{\n// note\n"permissions": {}\n}'],
+    ['a block comment', '{ /* note */ }'],
+    ['a trailing comma', '{ "permissions": {}, }'],
+  ])('%s throws', (_name, raw) => {
+    expect(() => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toThrow(SandboxSettingsError);
+  });
+});

@@ -16,10 +16,10 @@
  * is an empty layer), a present `permissions`, `sandbox`,
  * `sandbox.filesystem` or `sandbox.network` that is not an object, a present
  * `sandbox.enabled` that is not a boolean, a deny-side key with the wrong
- * shape, a deny rule for a modeled tool in an unrecognized form, a filesystem deny with no resolvable
- * base, and a write-side deny using a glob the sandbox runtime does not
- * enforce. Allow-side entries that cannot be used are ignored, which only
- * makes the policy narrower.
+ * shape, a deny or ask rule for a modeled tool in an unrecognized form, a
+ * filesystem deny with no resolvable base, and a write-side deny using a glob
+ * the sandbox runtime does not enforce. Allow-side entries that cannot be used
+ * are ignored, which only makes the policy narrower.
  */
 
 /** Resolved sandbox policy, after merging every settings layer. */
@@ -396,8 +396,8 @@ const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
  * | `allow: ["Bash(<pattern>)"]` | `bashRules.allow += <pattern>` |
  * | `ask: ["Bash(<pattern>)"]` | `bashRules.ask += <pattern>` |
  *
- * A `permissions.ask` entry that is not `Bash` / `Bash(...)` is ignored (no
- * `ask`-side mapping is defined for the other tools). An unrecognized `deny`
+ * A well-formed `permissions.ask` rule for Read/Edit/Write/WebFetch is ignored
+ * (no `ask`-side mapping is defined for them). An unrecognized `deny` or `ask`
  * entry for a modeled tool throws. Unrecognized `allow` entries, and entries
  * for other tools, are ignored.
  */
@@ -420,8 +420,9 @@ function applyPermissionRule(
     else layer.bashRules.ask.push(pattern);
     return;
   }
-  // No ask-side mapping is defined for Read/Edit/Write/WebFetch.
-  if (kind === 'ask') return;
+  // Read/Edit/Write/WebFetch have no ask-side mapping, so a well-formed rule
+  // is ignored. Any other form falls through to the check at the end.
+  if (kind === 'ask' && [READ_RULE, EDIT_RULE, WRITE_RULE, WEBFETCH_DOMAIN_RULE].some((re) => re.test(rule))) return;
 
   const readMatch = READ_RULE.exec(rule);
   if (readMatch) {
@@ -450,8 +451,8 @@ function applyPermissionRule(
     else layer.network.allowedDomains.push(domain);
     return;
   }
-  if (kind === 'deny' && MODELED_TOOLS.has(rule.split('(')[0].trim())) {
-    throw new SandboxSettingsError(filePath, `the deny rule "${rule}" is not in a form that can be enforced`);
+  if (kind !== 'allow' && MODELED_TOOLS.has(rule.split('(')[0].trim())) {
+    throw new SandboxSettingsError(filePath, `the ${kind} rule "${rule}" is not in a form that can be enforced`);
   }
 }
 

@@ -404,6 +404,20 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       });
     }
 
+    // A direct read keeps the byte order mark, so the content is not JSON. An
+    // elevated read decodes it away and is not covered here.
+    it('a byte order mark in a directly read file fails the resolution', async () => {
+      setupMemfs({ '/project/.claude/settings.json': '\uFEFF{}' });
+      await expect(
+        resolveEmbeddedAgentSandboxConfig({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          runAsUserImpl: failingRunAsUser,
+        }),
+      ).rejects.toThrow('/project/.claude/settings.json');
+    });
+
     it('a bare relative filesystem deny in managed settings fails the resolution', async () => {
       setupMemfs({
         [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ sandbox: { filesystem: { denyRead: ['rel'] } } }),
