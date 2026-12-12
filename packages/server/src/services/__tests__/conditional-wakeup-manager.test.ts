@@ -1460,9 +1460,9 @@ describe('ConditionalWakeupManager', () => {
         jest.useRealTimers();
       });
 
-      // Catches: removing the elevated skip at the natural-exit site (the
-      // check would fall into the leader-gone fallback and signal the exited
-      // wrapper), and restoring the unconditional bounded discovery.
+      // Measured: fails when the elevated skip at the natural-exit site is
+      // removed (the check falls into the leader-gone fallback and signals
+      // the exited wrapper), with or without the discovery loop's exited check.
       it('natural exit: makes no discovery call and settles pendingTermination without any time passing', async () => {
         const t = setup();
         try {
@@ -1487,8 +1487,8 @@ describe('ConditionalWakeupManager', () => {
         }
       });
 
-      // Catches: restoring the unconditional bounded discovery (both the
-      // natural-exit skip and the loop's exited check removed).
+      // Measured: fails only when both the natural-exit skip and the loop's
+      // exited check are removed; either one alone keeps this delete prompt.
       it('delete right after a natural exit completes without any time passing', async () => {
         const t = setup();
         try {
@@ -1509,7 +1509,8 @@ describe('ConditionalWakeupManager', () => {
         }
       });
 
-      // Catches: removing the `wrapperExited` check from the discovery loop.
+      // Measured: fails when the `wrapperExited` check is removed from the
+      // discovery loop.
       it('delete racing the exit: discovery retries stop within one retry interval of the wrapper exiting', async () => {
         const t = setup();
         try {
@@ -1536,8 +1537,9 @@ describe('ConditionalWakeupManager', () => {
         }
       });
 
-      // Catches: removing the `wrapperExited` check from the discovery loop,
-      // and setting `wrapperExited` only after the output drains finish.
+      // Measured: fails when the `wrapperExited` check is removed from the
+      // discovery loop, and when the exit is recorded only after the output
+      // drains finish.
       it('delete after the wrapper exited but before the drains finished: at most one discovery call, then the leader-gone fallback', async () => {
         const t = setup({ stdoutHeldOpen: true });
         try {
