@@ -5288,6 +5288,8 @@ describe('SdkEngine — credential-source event', () => {
     ['an over-long name', errorNamed('N'.repeat(65)), 'Error'],
     ['a name at the limit', errorNamed('N'.repeat(64)), 'N'.repeat(64)],
     ['a rejection with no value', undefined, 'Error'],
+    // A non-Error value is named by its constructor; its content is not read.
+    ['a rejection with a string', 'thrown text', 'String'],
   ])('names the kind for %s', async (_label, rejection, kind) => {
     const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
     try {
