@@ -202,22 +202,23 @@ interface StoredWakeup {
   timeoutHandle?: ReturnType<typeof setTimeout>;
   currentProcess?: CurrentProcessRecord;
   /**
-   * Set by `killCurrentProcess` to the in-flight (fire-and-forget)
-   * `terminateProcessTree` promise for the process it just cleared from
-   * `currentProcess`, so a later cleanup path (`cleanupWakeupResources`)
-   * can await the SAME termination instead of re-signalling an
-   * already-signalled process tree. Also set by `checkCondition`'s
-   * natural-exit path: on the direct branch it runs the same
-   * group-verification-and-terminate pass after the leader exits on its own,
-   * so a backgrounded group member left alive by the exited leader is still
-   * tracked here; on the elevated branch the group cannot be verified then,
-   * and this is set already settled.
+   * Covers every process-tree termination this wakeup has started and that
+   * has not settled, so a cleanup path (`cleanupWakeupResources`) can await
+   * them instead of re-signalling an already-signalled tree. Assigned only
+   * through `trackTermination`, by `killCurrentProcess` and by
+   * `checkCondition`'s natural-exit path: on the direct branch that path runs
+   * the same group-verification-and-terminate pass after the leader exits on
+   * its own, so a backgrounded group member left alive by the exited leader
+   * is still tracked here; on the elevated branch the group cannot be
+   * verified then, and nothing new has to be waited for.
    * `undefined` means "nothing has ever been signalled for this wakeup yet"
    * -- every reader treats that the same as `Promise.resolve(true)` via
    * `stored.pendingTermination ?? Promise.resolve(true)`, rather than this
    * field being eagerly initialized to that value at `createWakeup` time.
    */
   pendingTermination?: Promise<boolean>;
+  /** True once `pendingTermination` has settled; the next one then replaces it. */
+  pendingTerminationSettled?: boolean;
   checking: boolean;
   /**
    * Bumped on every suspend. A check that began in an earlier epoch is stale:
@@ -657,7 +658,7 @@ export class ConditionalWakeupManager {
    * Cancel `stored`'s in-flight condition-check process, SYNCHRONOUSLY:
    * clears `currentProcess` immediately (so a new check can start without
    * waiting) and fires the actual OS-level termination of its whole
-   * process tree in the background, recording the promise on
+   * process tree in the background, tracking the promise on
    * `stored.pendingTermination` so a later async cleanup path
    * (`cleanupWakeupResources`) can await the SAME termination instead of
    * re-signalling an already-signalled tree.
@@ -669,12 +670,39 @@ export class ConditionalWakeupManager {
       return;
     }
     stored.currentProcess = undefined;
-    stored.pendingTermination = this.terminateProcessTree(wakeupId, record).catch((error) => {
-      logger.warn(
-        { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
-        'Error terminating condition check process tree',
-      );
+    this.trackTermination(
+      wakeupId,
+      stored,
+      this.terminateProcessTree(wakeupId, record),
+      'Error terminating condition check process tree',
+    );
+  }
+
+  /**
+   * The only writer of `stored.pendingTermination`. An earlier termination
+   * that has not settled is waited for together with the new one, never
+   * replaced; a settled one is dropped, so the chain does not grow. A
+   * rejection is logged and counts as "not confirmed" for that termination
+   * alone, so it never cuts short the wait for the other.
+   */
+  private trackTermination(
+    wakeupId: string,
+    stored: StoredWakeup,
+    termination: Promise<boolean>,
+    failureMessage: string,
+  ): void {
+    const next = termination.catch((error) => {
+      logger.warn({ wakeupId, error: error instanceof Error ? error.message : 'Unknown error' }, failureMessage);
       return false;
+    });
+    const previous = stored.pendingTerminationSettled ? undefined : stored.pendingTermination;
+    const tracked = previous
+      ? Promise.all([previous, next]).then(([before, after]) => before && after)
+      : next;
+    stored.pendingTermination = tracked;
+    stored.pendingTerminationSettled = false;
+    void tracked.then(() => {
+      if (stored.pendingTermination === tracked) stored.pendingTerminationSettled = true;
     });
   }
 
@@ -1052,15 +1080,19 @@ export class ConditionalWakeupManager {
           { wakeupId, username: finishedRecord.username },
           'Condition check process group not verified after a natural exit under elevation',
         );
-        stored.pendingTermination = Promise.resolve(true);
+        this.trackTermination(
+          wakeupId,
+          stored,
+          Promise.resolve(true),
+          'Error verifying condition check process tree after a natural exit',
+        );
       } else if (finishedRecord) {
-        stored.pendingTermination = this.terminateProcessTree(wakeupId, finishedRecord).catch((error) => {
-          logger.warn(
-            { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
-            'Error verifying condition check process tree after a natural exit',
-          );
-          return false;
-        });
+        this.trackTermination(
+          wakeupId,
+          stored,
+          this.terminateProcessTree(wakeupId, finishedRecord),
+          'Error verifying condition check process tree after a natural exit',
+        );
       }
 
       if (exitCode === 0) {
