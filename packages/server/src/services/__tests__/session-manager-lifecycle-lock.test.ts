@@ -25,6 +25,9 @@ import { JobQueue } from '../../jobs/index.js';
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { createTestSessionRepository } from '../../__tests__/utils/test-session-repository.js';
+import { UsernameLookupService, type UsernameLookup } from '../username-lookup.js';
+import type { UserRepository } from '../../repositories/user-repository.js';
+import type { AuthUser } from '@agent-console/shared';
 
 const TEST_CONFIG_DIR = '/test/config';
 
@@ -78,6 +81,45 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: defaultRepositoryEnvLookup,
     });
+  }
+
+  async function getSessionManagerWithUsernameLookup(usernameLookup: UsernameLookup) {
+    const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
+    return module.SessionManager.create({
+      sessionRepository: await createTestSessionRepository(),
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: mockPathExists,
+      jobQueue: testJobQueue,
+      agentManager,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      repositoryLookup: defaultRepositoryLookup,
+      repositoryEnvLookup: defaultRepositoryEnvLookup,
+      usernameLookup,
+    });
+  }
+
+  /** A fully typed UserRepository whose only live method is `findById`; every other method fails loudly if reached. */
+  function createStubUserRepository(findById: (id: string) => Promise<AuthUser | null>): UserRepository {
+    return {
+      async upsertByOsUid(): Promise<AuthUser> {
+        throw new Error('upsertByOsUid not used by this test');
+      },
+      findById,
+      async findByUsername() { return null; },
+      async findAll() { return []; },
+      async getOsUidById(): Promise<number | null | undefined> {
+        throw new Error('getOsUidById not used by this test');
+      },
+      async refreshOsIdentity(): Promise<AuthUser> {
+        throw new Error('refreshOsIdentity not used by this test');
+      },
+      async getPreferences(): Promise<null> {
+        return null;
+      },
+      async setPreferences(): Promise<boolean> {
+        return true;
+      },
+    };
   }
 
   it(
@@ -165,6 +207,48 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect(ptyFactory.instances.length).toBeGreaterThan(ptyCountBefore);
 
       manager.releaseSessionLifecycleLock(session.id);
+    },
+  );
+
+  it(
+    'resumeSessionAsConversionContinuation primes the username cache, so the returned session ' +
+      "carries createdByUsername even when this process's cache never saw the owner before " +
+      '(CodeRabbit finding on PR #2401: the continuation skipped the same prime ordinary ' +
+      'resumeSession already does)',
+    async () => {
+      const findByIdCalls: string[] = [];
+      const stubUserRepo = createStubUserRepository(async (id) => {
+        findByIdCalls.push(id);
+        return id === 'user-alice-uuid' ? { id, username: 'alice', homeDir: '/home/alice' } : null;
+      });
+
+      // managerA creates and pauses the session WITHOUT a real username
+      // lookup wired (the default NULL_USERNAME_LOOKUP no-ops on priming),
+      // so nothing ever caches a username for 'user-alice-uuid' here.
+      const managerA = await getSessionManager();
+      const session = await managerA.createSession(
+        {
+          type: 'worktree',
+          locationPath: '/test/path',
+          repositoryId: 'repo-1',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        },
+        { createdBy: 'user-alice-uuid' },
+      );
+      await managerA.pauseSession(session.id);
+
+      // managerB is a FRESH SessionManager instance (as if this were a new
+      // server process) with a real UsernameLookupService whose cache has
+      // never seen this owner, reading the SAME persisted session.
+      const usernameLookup = new UsernameLookupService(stubUserRepo);
+      const managerB = await getSessionManagerWithUsernameLookup(usernameLookup);
+
+      const result = await managerB.resumeSessionAsConversionContinuation(session.id);
+
+      expect(result).not.toBeNull();
+      expect(findByIdCalls).toContain('user-alice-uuid');
+      expect(result?.session.createdByUsername).toBe('alice');
     },
   );
 });

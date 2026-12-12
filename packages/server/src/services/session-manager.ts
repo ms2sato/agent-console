@@ -2260,7 +2260,12 @@ export class SessionManager {
    * continuation, bypassing the ordinary resume's lifecycle-lock guard
    * because the conversion itself already holds that lock.
    */
-  resumeSessionAsConversionContinuation(sessionId: string): Promise<ResumeSessionOutcome | null> {
+  async resumeSessionAsConversionContinuation(sessionId: string): Promise<ResumeSessionOutcome | null> {
+    // Same username-cache priming as the ordinary resumeSession() above, so
+    // the returned public Session carries createdByUsername for the NEW
+    // (post-conversion) owner.
+    const persisted = await this.sessionRepository.findById(sessionId);
+    if (persisted) await this.primeUsernameCache(persisted.createdBy);
     return this.sessionPauseResumeService.resumeAsLifecycleLockHolder(sessionId);
   }
 

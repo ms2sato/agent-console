@@ -1168,6 +1168,25 @@ describe('SessionPauseResumeService', () => {
         await resume1;
         expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
       });
+
+      it(
+        'rejects an external resume even when the session still looks live in memory, while a ' +
+          'conversion holds the lock -- the in-memory early return must not be mistaken for a ' +
+          "safe, already-resumed session (pauseSession's DB save happens before it removes the " +
+          'session from memory, so this window is real)',
+        async () => {
+          const deps = createMockDeps();
+          const service = new SessionPauseResumeService(deps);
+          const session = buildInternalWorktreeSession([buildInternalAgentWorker({ id: 'w1' })]);
+          deps.setSession('session-1', session);
+          expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
+
+          const result = await service.resumeSession('session-1');
+
+          expect(result).toBeNull();
+          expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
+        },
+      );
     });
 
     describe('schedule re-arm on resume', () => {

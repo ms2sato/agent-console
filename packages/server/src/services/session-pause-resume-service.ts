@@ -285,6 +285,17 @@ export class SessionPauseResumeService {
     runResumeCommand = true,
     callerSessionId?: string,
   ): Promise<ResumeSessionOutcome | null> {
+    // Reject immediately, before even the in-memory check below: a
+    // conversion that holds the lock may already have called pauseSession()
+    // -- which awaits its DB save BEFORE removing the session from the
+    // in-memory map -- so the session can still be briefly live in memory
+    // while the lock is held. That in-memory hit must not be mistaken for a
+    // safe, already-resumed session.
+    if (this.peekLifecycleLockHolder(id) === 'conversion') {
+      logger.warn({ sessionId: id }, 'Resume rejected: an ownership conversion of this session is in progress');
+      return null;
+    }
+
     // Check if session is already active in memory
     const existingSession = this.deps.getSession(id);
     if (existingSession) {
@@ -292,17 +303,11 @@ export class SessionPauseResumeService {
       return { session: this.deps.toPublicSession(existingSession) };
     }
 
-    // Prevent concurrent resume attempts for the same session, and reject
-    // immediately (no wait) when an ownership conversion of this session
-    // holds the shared lock.
+    // Prevent concurrent resume attempts for the same session. Only 'resume'
+    // can reach here now -- 'conversion' was handled above.
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
-      logger.warn(
-        { sessionId: id },
-        holder === 'conversion'
-          ? 'Resume rejected: an ownership conversion of this session is in progress'
-          : 'Resume already in progress',
-      );
+      logger.warn({ sessionId: id }, 'Resume already in progress');
       return null;
     }
 
