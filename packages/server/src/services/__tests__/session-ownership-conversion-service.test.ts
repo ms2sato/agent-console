@@ -98,6 +98,8 @@ describe('SessionOwnershipConversionService', () => {
   let queued: Array<{ workerId: string; content: string; owner: string | null; paused: boolean }>;
   let processCount: number;
   let prepareSent: boolean;
+  /** The worker the prepare message went to, while `prepareSent`. */
+  let preparedWorker: string;
   /** Sessions whose prepare entry the service ended, with what had been queued by then. */
   let ended: string[];
   let resumeResults: Array<'ok' | 'null' | 'throw'>;
@@ -119,6 +121,7 @@ describe('SessionOwnershipConversionService', () => {
     queued = [];
     processCount = 0;
     prepareSent = false;
+    preparedWorker = 'w-agent-1';
     ended = [];
     resumeResults = [];
     ownerSeenByResume = [];
@@ -361,7 +364,7 @@ describe('SessionOwnershipConversionService', () => {
           },
         };
       },
-      wasPreparePromptSent: () => prepareSent,
+      preparedWorkerId: () => (prepareSent ? preparedWorker : null),
       endPrepare: (id) => {
         ended.push(id);
       },
@@ -1117,6 +1120,8 @@ describe('SessionOwnershipConversionService', () => {
     it('tells a prepared agent about the rollback, with the rollback wording', async () => {
       await seedForRollback();
       prepareSent = true;
+      // As the prepare would have chosen: the embedded agent is preferred.
+      preparedWorker = 'w-embedded';
       resumeResults = ['null', 'ok'];
       await makeRollbackService().convert(SID, CALLER);
       // The completion message is withdrawn before the notice is queued, both before the resume.
@@ -2436,6 +2441,43 @@ describe('SessionOwnershipConversionService', () => {
         return { paused: true };
       },
     };
+
+    /** An embedded worker, which the recipient rule prefers, appears between the prepare and the conversion. */
+    async function addWorkerAfterPrepare(): Promise<void> {
+      await addWorkerDuringPause.pauseSession!(SID);
+      live.add(SID);
+    }
+
+    it('tells the prepared worker, not one added before the conversion, after a failure before the commit', async () => {
+      await addWorkerAfterPrepare();
+
+      await convertIgnoringFailure(failingCarry);
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
+    it('tells the prepared worker, not one added before the conversion, after a rollback', async () => {
+      await addWorkerAfterPrepare();
+      resumeResults = ['null', 'ok'];
+
+      expect(await convertIgnoringFailure()).toMatchObject({ outcome: 'rolled-back' });
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
+    it('tells nobody when the prepared worker, the only agent, was removed before the conversion', async () => {
+      await repo.save({ ...(await repo.findById(SID))!, workers: [] });
+
+      await convertIgnoringFailure({
+        pauseSession: async (id) => {
+          live.delete(id);
+          await db.schema.alterTable('artifacts').renameTo('artifacts_elsewhere').execute();
+          return { paused: true };
+        },
+      });
+
+      expect(notices()).toEqual([]);
+    });
 
     it('tells the worker named before the pause, not one added since, after a failure before the commit', async () => {
       await convertIgnoringFailure({ ...addWorkerDuringPause, ...failingCarry });

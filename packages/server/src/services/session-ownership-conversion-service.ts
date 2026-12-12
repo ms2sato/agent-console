@@ -152,8 +152,11 @@ export interface SessionOwnershipConversionDeps {
    * `discard` removes it again.
    */
   queueAgentMessage: (sessionId: string, workerId: string, content: string) => QueuedConversionMessage;
-  /** Whether this conversion's agent was asked to prepare for it (so a failure must tell it). */
-  wasPreparePromptSent: (sessionId: string) => boolean;
+  /**
+   * The worker that was asked to prepare for this conversion, so that a failure
+   * tells it; null when none was asked.
+   */
+  preparedWorkerId: (sessionId: string) => string | null;
   /**
    * A conversion that got past the pause is over, whatever its outcome: the
    * prepare entry is removed. Called after every message has been decided.
@@ -433,7 +436,7 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, readWorkerIds, recipientWorkerId, liveConversations, resolvedSince, directories } = await this.preflight(
+    const { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
       session,
       previousOwnerId,
       sharedUsername,
@@ -558,8 +561,7 @@ export class SessionOwnershipConversionService {
       const ownershipUnchanged = !(commitAttempted && owned);
       // While still paused, so that the resume delivers it.
       if (progress.pastPause && ownershipUnchanged) {
-        // To the recipient named by the checks before the pause: a worker added since was never asked.
-        await this.queueNotCompletedNotice(sessionId, recipientWorkerId, previousOwnerId, fromUsername);
+        await this.queueNotCompletedNotice(sessionId, previousOwnerId, fromUsername);
       }
       try {
         return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
@@ -629,7 +631,6 @@ export class SessionOwnershipConversionService {
       snapshot,
       carried,
       queued,
-      recipientWorkerId: recipient?.id ?? null,
       previousOwnerName: fromUsername,
       sharedCopies,
       newSharedCopies,
@@ -648,7 +649,6 @@ export class SessionOwnershipConversionService {
     /** The agent workers the checks here were made for. */
     readWorkerIds: Set<string>;
     /** The one of them the conversion's messages are addressed to. */
-    recipientWorkerId: string | null;
     liveConversations: LiveConversations;
     resolvedSince: number;
     directories: ClaudeDirectories;
@@ -734,8 +734,7 @@ export class SessionOwnershipConversionService {
     }
 
     const readWorkerIds = new Set(agentWorkers.map((worker) => worker.id));
-    const recipientWorkerId = selectHandoffRecipient(agentWorkers)?.id ?? null;
-    return { fromUsername, readWorkerIds, recipientWorkerId, liveConversations, resolvedSince, directories };
+    return { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories };
   }
 
   /** The system clock in production, which the CLI stamps its transcripts from. */
@@ -776,15 +775,18 @@ export class SessionOwnershipConversionService {
     }
   }
 
-  /** Tells a prepared agent that the move did not complete, only while its owner is still the previous one. */
+  /**
+   * Tells the agent that was asked to prepare that the move did not complete,
+   * only while the session's owner is still the previous one.
+   */
   private async queueNotCompletedNotice(
     sessionId: string,
-    workerId: string | null,
     previousOwnerId: string,
     previousOwnerName: string | null,
   ): Promise<void> {
-    // There is a name whenever there is a worker to tell.
-    if (workerId === null || previousOwnerName === null || !this.deps.wasPreparePromptSent(sessionId)) return;
+    const workerId = this.deps.preparedWorkerId(sessionId);
+    // No name means the checks saw no agent worker: the prepared one is gone.
+    if (workerId === null || previousOwnerName === null) return;
     const stillPrevious = await withinBound(
       this.isOwnedBy(sessionId, previousOwnerId),
       this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
@@ -1044,7 +1046,6 @@ export class SessionOwnershipConversionService {
     snapshot: Snapshot;
     carried: CarriedConversations | undefined;
     queued: QueuedConversionMessage | undefined;
-    recipientWorkerId: string | null;
     previousOwnerName: string | null;
     /** Every artifact whose file the shared account holds: copied back to the previous owner. */
     sharedCopies: string[];
@@ -1104,7 +1105,7 @@ export class SessionOwnershipConversionService {
     await this.discardMessage(sessionId, queued);
     await carried?.remove();
     await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
-    await this.queueNotCompletedNotice(sessionId, args.recipientWorkerId, previousOwnerId, args.previousOwnerName);
+    await this.queueNotCompletedNotice(sessionId, previousOwnerId, args.previousOwnerName);
 
     try {
       const resumed = await this.deps.resumeSession(sessionId);

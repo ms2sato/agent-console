@@ -405,7 +405,7 @@ function buildSessionConversion(deps: {
     carryOverConversations: (input) => carryOver.carry(input),
     countLiveProcesses: (sessionId) => interactiveProcessManager.countLiveProcesses(sessionId),
     queueAgentMessage: (sessionId, workerId, content) => queueConversionMessage(messageDeps, sessionId, workerId, content),
-    wasPreparePromptSent: (sessionId) => conversionPrepareState.has(sessionId),
+    preparedWorkerId: (sessionId) => conversionPrepareState.recipient(sessionId),
     endPrepare: (sessionId) => conversionPrepareState.remove(sessionId),
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
