@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:te
 // now calls `resolveEmbeddedAgentSandboxConfig`, which reads real settings
 // files; memfs isolation keeps the setup-hook tests independent of the
 // host's own `~/.claude` / `/etc/claude-code` state.
+import * as os from 'node:os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import * as fs from 'fs';
 import type { CreateSessionRequest, HookCommandResult, Session, Worktree } from '@agent-console/shared';
@@ -577,7 +578,9 @@ describe('createWorktreeWithSession', () => {
       // since both sides would compute it identically. The literal is what
       // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
       // empty memfs state `beforeEach` seeds (no managed/project/user settings
-      // files exist, so every layer is absent and every list is empty).
+      // files exist, so every layer is absent and every list is empty except
+      // `denyWrite`, which names each candidate settings path whether or not it
+      // exists).
       expect(mockExecuteHookCommand).toHaveBeenCalledWith(
         'npm install',
         CREATED_PATH,
@@ -590,7 +593,18 @@ describe('createWorktreeWithSession', () => {
             status: 'resolved',
             config: {
               enabled: false,
-              filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+              filesystem: {
+                denyRead: [],
+                allowRead: [],
+                allowWrite: [],
+                denyWrite: [
+                  '/etc/claude-code/managed-settings.json',
+                  '/etc/claude-code/managed-settings.d',
+                  `${CREATED_PATH}/.claude/settings.local.json`,
+                  `${CREATED_PATH}/.claude/settings.json`,
+                  `${os.userInfo().homedir}/.claude/settings.json`,
+                ],
+              },
               network: { allowedDomains: [], deniedDomains: [] },
               bashRules: { deny: [], allow: [], ask: [] },
             },
