@@ -864,6 +864,28 @@ describe('ConversationCarryOver', () => {
     });
   });
 
+  describe('a removal that cannot list what it staged', () => {
+    /** `find` fails in the removal script only. */
+    const failingFind: typeof homes.runAsUserImpl = (opts) =>
+      homes.runAsUserImpl(
+        opts.command.includes('-ef') ? { ...opts, command: `find() { return 1; }\n${opts.command}` } : opts,
+      );
+
+    it('keeps the staging directory and the manifest, so that a later attempt removes what was installed', async () => {
+      await seedConversation();
+      const carried = await carry([agent()], carryOver({ runAsUserImpl: failingFind }));
+      const listed = await manifest().read(SESSION);
+      const staging = path.join(homes.homeOf(TO), listed[0]!.staging);
+
+      await carried.remove();
+
+      expect(await manifest().read(SESSION)).toEqual(listed);
+      expect((await $`find ${staging} -type f`.text()).trim()).not.toBe('');
+      expect((await carryKept([agent()])).sdkSessionIds.get('w1')).toBe(ID);
+      expect(await homes.files(TO)).toEqual(conversationFiles());
+    });
+  });
+
   describe('what an attempt that never finished left', () => {
     const recorded = async (sessionId = SESSION) => (await manifest().read(sessionId)).map((entry) => entry.path).sort();
 

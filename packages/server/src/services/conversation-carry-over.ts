@@ -991,7 +991,9 @@ function uninstallScript(staging: string, items: string[]): string {
     '  left=0',
     `  for p in ${items.map(shellEscape).join(' ')}; do`,
     '    if [ -d "$S/$p" ]; then',
-    '      ( cd "$S/$p" && find . -type f ) | {',
+    // Listed on its own first: in a pipeline a failed `find` would pass for an empty directory.
+    '      files=$(cd "$S/$p" && find . -type f) || { left=1; continue; }',
+    '      printf \'%s\\n\' "$files" | {',
     '        removed=0; kept=0',
     '        while IFS= read -r f; do',
     '          [ "$S/$p/$f" -ef "$H/$p/$f" ] || continue',

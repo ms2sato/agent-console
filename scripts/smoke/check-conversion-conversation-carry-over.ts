@@ -53,7 +53,7 @@
 import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { readdirSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { rm, stat as statFile } from 'node:fs/promises';
 import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
 import { waitForStableOwner } from './check-shared-account-binding.js';
@@ -125,6 +125,26 @@ export function findTurnRequest(
   return { found: true, leaked: forbidden.filter((marker) => matching.some((r) => r.body.includes(marker))) };
 }
 
+/**
+ * The first Messages request whose body has `selector`, judged on its own:
+ * which of `required` it lacks and which of `forbidden` it carries. A later
+ * request that has the history does not make up for the first one.
+ */
+export function checkFirstRequest(
+  requests: ReadonlyArray<{ path: string; body: string }>,
+  selector: string,
+  required: readonly string[],
+  forbidden: readonly string[],
+): { found: false } | { found: true; missing: string[]; leaked: string[] } {
+  const first = requests.find((r) => r.path.endsWith('/v1/messages') && r.body.includes(selector));
+  if (first === undefined) return { found: false };
+  return {
+    found: true,
+    missing: required.filter((marker) => !first.body.includes(marker)),
+    leaked: forbidden.filter((marker) => first.body.includes(marker)),
+  };
+}
+
 /** Written by the verification image: the accounts that exist only to be written to. */
 export const FIXTURE_ACCOUNTS_FILE = '/etc/agent-console-verification-accounts';
 
@@ -166,6 +186,32 @@ export function createTeardownGate(): {
       await Promise.allSettled([...inFlight]);
     },
     isClosed: () => closed,
+  };
+}
+
+/**
+ * Teardown steps that must succeed. A step fails when it throws, or when the
+ * command result it returns exited non-zero or timed out; the failure is kept
+ * and the next step still runs.
+ */
+export function createCleanupSteps(report: (message: string) => void = console.warn): {
+  failed: string[];
+  run: (label: string, step: () => Promise<{ exitCode: number; timedOut: boolean; stderr: string } | void>) => Promise<void>;
+} {
+  const failed: string[] = [];
+  return {
+    failed,
+    async run(label, step) {
+      try {
+        const result = await step();
+        if (result?.timedOut) throw new Error('timed out');
+        if (result && result.exitCode !== 0) throw new Error(`exit code ${result.exitCode}: ${result.stderr.trim()}`);
+      } catch (err) {
+        const message = `${label}: ${errorText(err)}`;
+        failed.push(message);
+        report(`  cleanup: ${message}`);
+      }
+    },
   };
 }
 
@@ -297,6 +343,7 @@ async function main(): Promise<number> {
   /** Accounts this run wrote to, with their `~/.profile` as it was (null: there was none). */
   const touched = new Map<string, string | null>();
 
+  const removals = createCleanupSteps();
   let cleanupPromise: Promise<void> | undefined;
   const cleanup = (): Promise<void> => {
     cleanupPromise ??= (async () => {
@@ -314,39 +361,51 @@ async function main(): Promise<number> {
 
       for (const target of buildSafeDirectoryTargets(accountA, accountB, invokingName)) {
         const username = target.elevated ? target.username : null;
-        try {
+        await removals.run(`safe.directory of ${target.username}`, async () => {
           const read = interpretGitConfigGetAll(
             await runAsUser({ username, command: 'git config --global --get-all safe.directory', cwd: '/', timeoutMs: 30_000 }),
           );
           if (!read.ok) throw new Error(read.reason);
           for (const value of findSafeDirectoryResidue(read.lines, [...safeDirPaths], [scratchRoot, home])) {
-            await runAsUser({ username, command: buildSafeDirectoryUnsetCommand(value), cwd: '/', timeoutMs: 30_000 });
+            await removals.run(`safe.directory entry ${value} of ${target.username}`, () =>
+              runAsUser({ username, command: buildSafeDirectoryUnsetCommand(value), cwd: '/', timeoutMs: 30_000 }),
+            );
           }
-        } catch (err) {
-          console.warn(`  cleanup: safe.directory of ${target.username}: ${errorText(err)}`);
-        }
+        });
       }
 
       for (const [account, profile] of touched) {
-        try {
+        await removals.run(`${account}'s home`, async () => {
           const userHome = (await runOrThrow(account, 'printf %s "$HOME"')).trim();
-          await rmRecursiveAsUser(path.join(userHome, '.claude'), account, { timeoutMs: 60_000 });
-          await rmRecursiveAsUser(path.join(userHome, '.claude.json'), account, { timeoutMs: 60_000 });
-          if (profile === null) await rmRecursiveAsUser(path.join(userHome, '.profile'), account, { timeoutMs: 60_000 });
-          else await runOrThrow(account, 'cat > "$HOME/.profile"', profile);
-        } catch (err) {
-          console.warn(`  cleanup: ${account}'s home: ${errorText(err)}`);
-        }
+          const remove = (name: string) =>
+            removals.run(`${account}'s ${name}`, () =>
+              rmRecursiveAsUser(path.join(userHome, name), account, { timeoutMs: 60_000 }),
+            );
+          await remove('.claude');
+          await remove('.claude.json');
+          if (profile === null) await remove('.profile');
+          else {
+            await removals.run(`${account}'s .profile`, async () => {
+              await runOrThrow(account, 'cat > "$HOME/.profile"', profile);
+            });
+          }
+        });
       }
 
       for (const dir of [home, scratchRoot]) {
+        // Each owner can remove only its own part, so a single attempt may fail; what is left at the end counts.
         await rm(dir, { recursive: true, force: true }).catch(() => {});
         for (const account of [accountA, accountB]) {
           await rmRecursiveAsUser(dir, account, { timeoutMs: 60_000 }).catch(() => {});
           await rm(dir, { recursive: true, force: true }).catch(() => {});
         }
+        await removals.run(`scratch directory ${dir}`, async () => {
+          if (existsSync(dir)) throw new Error('could not be removed');
+        });
       }
-      await scratchRepoCleanup?.().catch(() => {});
+      await removals.run('scratch repository', async () => {
+        await scratchRepoCleanup?.();
+      });
     })();
     return cleanupPromise;
   };
@@ -630,9 +689,12 @@ async function main(): Promise<number> {
     if (!delivered.found) {
       check(false, `(1) ${accountB}'s resumed CLI sends the completion notice`, await screen());
     } else {
-      const history = findTurnRequest(api_.requests.slice(since), [DIGEST_TAG, 'TURN-AFTER-CLEAR'], ['TURN-BEFORE-CLEAR']);
-      check(history.found, `(1) ${accountB}'s first request after conversion carries the post-/clear turn`);
-      check(history.found && history.leaked.length === 0, '(1) and not the turn from before /clear');
+      const first = checkFirstRequest(api_.requests.slice(since), DIGEST_TAG, ['TURN-AFTER-CLEAR'], ['TURN-BEFORE-CLEAR']);
+      check(
+        first.found && first.missing.length === 0,
+        `(1) ${accountB}'s first request after conversion carries the post-/clear turn`,
+      );
+      check(first.found && first.leaked.length === 0, '(1) and not the turn from before /clear');
       observe(
         'the completion text itself is inline in that request',
         findTurnRequest(api_.requests.slice(since), ['The conversion is complete'], []).found,
@@ -754,10 +816,11 @@ async function main(): Promise<number> {
     const interrupted = gate.isClosed();
     await cleanup();
     if (interrupted) return 130;
-    return err instanceof SmokeSetupError && failures.length === 0 ? 2 : 1;
+    return err instanceof SmokeSetupError && failures.length === 0 && removals.failed.length === 0 ? 2 : 1;
   }
 
   await cleanup();
+  failures.push(...removals.failed.map((failure) => `cleanup of ${failure}`));
   console.log(
     failures.length === 0
       ? 'PASSED: the conversation carried over to the shared account'

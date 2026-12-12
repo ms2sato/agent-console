@@ -2,6 +2,8 @@ import { describe, it, expect } from 'bun:test';
 import {
   buildClaudeConfig,
   buildProfileBlock,
+  checkFirstRequest,
+  createCleanupSteps,
   createTeardownGate,
   findTurnRequest,
   fixtureRefusal,
@@ -52,6 +54,70 @@ describe('findTurnRequest and other endpoints', () => {
 
     expect(findTurnRequest(requests, ['ONE'], [])).toEqual({ found: false });
     expect(findTurnRequest(requests, ['TWO'], ['ONE'])).toEqual({ found: true, leaked: [] });
+  });
+});
+
+describe('checkFirstRequest', () => {
+  const message = (body: string, path = '/v1/messages') => ({ path, body });
+  const check = (requests: ReadonlyArray<{ path: string; body: string }>) =>
+    checkFirstRequest(requests, 'DIGEST', ['AFTER'], ['BEFORE']);
+
+  it('judges the first request with the marker, not a later one that has the history', () => {
+    expect(check([message('DIGEST'), message('DIGEST AFTER')])).toEqual({ found: true, missing: ['AFTER'], leaked: [] });
+    expect(check([message('DIGEST AFTER BEFORE'), message('DIGEST AFTER')])).toEqual({
+      found: true,
+      missing: [],
+      leaked: ['BEFORE'],
+    });
+  });
+
+  it('passes over requests without the marker and other endpoints', () => {
+    const requests = [message('AFTER'), message('DIGEST', '/v1/messages/count_tokens'), message('DIGEST AFTER')];
+
+    expect(check(requests)).toEqual({ found: true, missing: [], leaked: [] });
+    expect(check([message('AFTER')])).toEqual({ found: false });
+  });
+});
+
+describe('createCleanupSteps', () => {
+  const result = (overrides: Partial<{ exitCode: number; timedOut: boolean; stderr: string }> = {}) => ({
+    exitCode: 0,
+    timedOut: false,
+    stderr: '',
+    ...overrides,
+  });
+
+  it('records a step that exits non-zero, times out or throws, and runs the ones after it', async () => {
+    const steps = createCleanupSteps(() => {});
+    const ran: string[] = [];
+    const step = (name: string, outcome: () => Promise<unknown>) =>
+      steps.run(name, async () => {
+        ran.push(name);
+        return (await outcome()) as ReturnType<typeof result>;
+      });
+
+    await step('exit', async () => result({ exitCode: 1, stderr: 'rm: cannot remove\n' }));
+    await step('timeout', async () => result({ exitCode: 137, timedOut: true }));
+    await step('throw', async () => {
+      throw new Error('no such user');
+    });
+    await step('last', async () => result());
+
+    expect(ran).toEqual(['exit', 'timeout', 'throw', 'last']);
+    expect(steps.failed).toEqual([
+      'exit: exit code 1: rm: cannot remove',
+      'timeout: timed out',
+      'throw: no such user',
+    ]);
+  });
+
+  it('records nothing for steps that succeed, whatever they print', async () => {
+    const steps = createCleanupSteps(() => {});
+
+    await steps.run('noisy', async () => result({ stderr: 'a warning from the login shell\n' }));
+    await steps.run('silent', async () => {});
+
+    expect(steps.failed).toEqual([]);
   });
 });
 
