@@ -55,7 +55,8 @@ export function createClaudeHomes(): ClaudeHomes {
         .sort();
     },
     async mode(username, relative) {
-      return (await $`stat -c %a ${path.join(homeOf(username), relative)}`.text()).trim();
+      // Not `stat -c`, which only GNU coreutils has.
+      return ((await Bun.file(path.join(homeOf(username), relative)).stat()).mode & 0o7777).toString(8);
     },
     async cleanup() {
       await $`chmod -R u+rwX ${root}`.quiet().nothrow();
