@@ -27,7 +27,7 @@
  *
  * A second, default-mode scenario covers a NATURAL exit: a check that runs
  * `exit 0`, with no grandchild. Once the elevation wrapper has exited its
- * children cannot be walked, so the manager must make 0 elevated discovery
+ * children cannot be walked, so the manager must make 0 elevated
  * calls, and a `deleteWakeup` issued as the condition reports true must
  * return in under 1 s. It uses the real `spawnAsUser` unwrapped (the
  * first scenario's output reader would lock stdout and keep the check from
@@ -235,18 +235,21 @@ async function spawnControlSleep(
  * exists and awaits whatever termination the natural exit left pending.
  */
 async function runNaturalExitScenario(targetUsername: string): Promise<void> {
-  let discoveryCalls = 0;
+  // Every call through the seam, not only discovery: a natural exit under
+  // elevation must run nothing as the target user.
+  let elevatedCalls = 0;
   const countingRunAsUser: typeof runAsUser = (opts) => {
-    // `discoverElevatedPgid` is the only `sh -s` caller in this manager.
-    if (opts.command === 'sh -s') discoveryCalls++;
+    elevatedCalls++;
     return runAsUser(opts);
   };
 
   let deleteElapsedMs: number | undefined;
+  let deleteResult: boolean | undefined;
   const manager = new ConditionalWakeupManager(
     (info) => {
       const startedAt = Date.now();
-      void manager.deleteWakeup(info.id).then(() => {
+      void manager.deleteWakeup(info.id).then((deleted) => {
+        deleteResult = deleted;
         deleteElapsedMs = Date.now() - startedAt;
       });
     },
@@ -278,8 +281,9 @@ async function runNaturalExitScenario(targetUsername: string): Promise<void> {
       'the condition reporting true and deleteWakeup returning',
       PHASE_TIMEOUT_MS + PROCESS_TREE_TERMINATION_BOUND_MS,
     );
-    console.log(`  deleteWakeup took ${elapsed}ms; elevated discovery calls: ${discoveryCalls}`);
-    expect(discoveryCalls === 0, 'natural exit makes no elevated discovery call', `calls=${discoveryCalls}`);
+    console.log(`  deleteWakeup took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
+    expect(elevatedCalls === 0, 'natural exit makes no elevated call', `calls=${elevatedCalls}`);
+    expect(deleteResult === true, 'deleteWakeup reports the wakeup was found and removed', `result=${deleteResult}`);
     expect(
       elapsed < NATURAL_EXIT_DELETE_DEADLINE_MS,
       `deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
