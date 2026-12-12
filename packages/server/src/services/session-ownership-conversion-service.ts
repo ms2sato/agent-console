@@ -289,6 +289,8 @@ export class SessionOwnershipConversionService {
       return await this.convertExclusively(sessionId, caller);
     } catch (err) {
       if (err instanceof ConversionNotCompletedError) {
+        // The ownership is unchanged, so a live session is the previous owner's.
+        err.runningAsPreviousOwner = this.deps.isSessionLive(sessionId);
         logger.error({ sessionId, err }, 'The session was not converted');
       }
       throw err;

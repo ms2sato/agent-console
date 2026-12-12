@@ -17,6 +17,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { $ } from 'bun';
+import { Hono } from 'hono';
 import type { ConditionalWakeupInfo, Session } from '@agent-console/shared';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
@@ -54,6 +55,7 @@ import {
   SessionConversionConflictError,
   ValidationError,
 } from '../../lib/errors.js';
+import { onApiError } from '../../lib/error-handler.js';
 import {
   buildPersistedAgentWorker,
   buildPersistedEmbeddedAgentWorker,
@@ -1582,6 +1584,50 @@ describe('SessionOwnershipConversionService', () => {
       expect(err.message).toContain('nope');
       expect(err.message).toContain('could not be resumed');
       expect(await dump()).toEqual(before);
+    });
+
+    describe('the response a client gets', () => {
+      /** What the app's error handler answers for a failed conversion. */
+      async function responseFor(service: SessionOwnershipConversionService) {
+        const app = new Hono();
+        app.onError(onApiError);
+        app.post('/', async (c) => c.json(await service.convert(SID, CALLER)));
+        const res = await app.request('/', { method: 'POST' });
+        return { status: res.status, body: (await res.json()) as unknown };
+      }
+
+      const notCompleted = (reason: string, runningAsPreviousOwner: boolean) => ({
+        status: 409,
+        body: { error: expect.stringContaining(reason), code: 'conversion_not_completed', runningAsPreviousOwner },
+      });
+
+      it('says the session is running again as the previous owner', async () => {
+        await seed();
+
+        expect(await responseFor(makeService(failingCarry))).toEqual(notCompleted('nope', true));
+      });
+
+      it('says it is not running when it could not be resumed', async () => {
+        await seed();
+        resumeResults = ['null'];
+
+        expect(await responseFor(makeService(failingCarry))).toEqual(notCompleted('could not be resumed', false));
+      });
+
+      it('says it is not running when it was not running before', async () => {
+        await seed();
+        live.clear();
+
+        expect(await responseFor(makeService(failingCarry))).toEqual(notCompleted('nope', false));
+      });
+
+      it('says a session that was never paused is still running', async () => {
+        await seed();
+
+        expect(await responseFor(makeService({ resolveUsername: async () => null }))).toEqual(
+          notCompleted('could not be resolved', true),
+        );
+      });
     });
 
     it('does not resume a session that was not running', async () => {

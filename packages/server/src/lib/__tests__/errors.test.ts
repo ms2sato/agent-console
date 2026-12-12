@@ -185,13 +185,13 @@ describe('Error Classes', () => {
   });
 
   describe('ConversionNotCompletedError', () => {
-    it('is a 409 ApiError that says why, with no code, and keeps the cause', () => {
+    it('is a 409 ApiError with the conversion_not_completed code that says why and keeps the cause', () => {
       const cause = new Error('disk full');
       const error = new ConversionNotCompletedError('The conversation could not be copied', { cause });
 
       expect(error).toBeInstanceOf(ApiError);
       expect(error.statusCode).toBe(409);
-      expect(error.code).toBeUndefined();
+      expect(error.code).toBe('conversion_not_completed');
       expect(error.name).toBe('ConversionNotCompletedError');
       expect(error.message).toBe('The conversation could not be copied');
       expect(error.cause).toBe(cause);
