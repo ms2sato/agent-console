@@ -61,7 +61,7 @@ import './_env.js';
 import { readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { spawnAsUser, killAsUser, runAsUser, type SpawnAsUserFn } from '../../packages/server/src/services/privilege-elevation.js';
-import { ConditionalWakeupManager } from '../../packages/server/src/services/conditional-wakeup-manager.js';
+import { ConditionalWakeupManager, PROCESS_TREE_TERMINATION_BOUND_MS } from '../../packages/server/src/services/conditional-wakeup-manager.js';
 
 const KILL_AS_USER_TIMEOUT_MS = 10_000;
 const PHASE_TIMEOUT_MS = 20_000;
@@ -107,14 +107,14 @@ async function waitUntilGone(pid: number, timeoutMs: number): Promise<boolean> {
   return !procLive(pid);
 }
 
-async function waitFor<T>(read: () => T | undefined, what: string): Promise<T> {
-  const deadline = Date.now() + PHASE_TIMEOUT_MS;
+async function waitFor<T>(read: () => T | undefined, what: string, timeoutMs = PHASE_TIMEOUT_MS): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = read();
     if (value !== undefined) return value;
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new ProbeTimeoutError(`${what} did not happen within ${PHASE_TIMEOUT_MS}ms`);
+  throw new ProbeTimeoutError(`${what} did not happen within ${timeoutMs}ms`);
 }
 
 /**
@@ -271,7 +271,13 @@ async function runNaturalExitScenario(targetUsername: string): Promise<void> {
     });
     void manager['checkCondition'](wakeup.id);
 
-    const elapsed = await waitFor(() => deleteElapsedMs, 'the condition reporting true and deleteWakeup returning');
+    // Longer than the manager's termination bound, so that a delete which
+    // waits out that bound fails the assertion below instead of timing out.
+    const elapsed = await waitFor(
+      () => deleteElapsedMs,
+      'the condition reporting true and deleteWakeup returning',
+      PHASE_TIMEOUT_MS + PROCESS_TREE_TERMINATION_BOUND_MS,
+    );
     console.log(`  deleteWakeup took ${elapsed}ms; elevated discovery calls: ${discoveryCalls}`);
     expect(discoveryCalls === 0, 'natural exit makes no elevated discovery call', `calls=${discoveryCalls}`);
     expect(
