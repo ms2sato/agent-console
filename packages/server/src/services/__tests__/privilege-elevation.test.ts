@@ -1387,6 +1387,14 @@ describe('privilege-elevation', () => {
       expect(result.ownsProcessGroup).toBe(true);
     });
 
+    it('ownSession detaches the spawn on the direct branch, and leaves the command as it is', () => {
+      process.env.AUTH_MODE = 'none';
+      const captured: CapturedSpawn[] = [];
+      spawnAsUser({ username: null, command: 'echo hi', ownSession: true }, makeFakeSpawnForSpawnAsUser(captured));
+      expect(captured[0].options?.detached).toBe(true);
+      expect(captured[0].args).toEqual(['sh', '-c', 'echo hi']);
+    });
+
     it('omitting newProcessGroup leaves the spawn options and result unchanged', () => {
       process.env.AUTH_MODE = 'none';
       const captured: CapturedSpawn[] = [];
@@ -1497,6 +1505,14 @@ describe('privilege-elevation', () => {
         expect(run.result.elevatedGroup).toBe(true);
         expect(run.result.ownsProcessGroup).toBe(false);
         expect(run.spawned.options?.detached).toBeUndefined();
+      });
+
+      it('ownSession detaches the elevation wrapper itself, leaving the delivered command as it is', () => {
+        const run = spawnElevated({ command: 'whoami', ownSession: true });
+
+        expect(run.spawned.options?.detached).toBe(true);
+        expect(run.shellText()).toBe('whoami');
+        expect(run.result.elevatedGroup).toBe(false);
       });
 
       it('without newProcessGroup the command is delivered unwrapped and elevatedGroup is false', () => {

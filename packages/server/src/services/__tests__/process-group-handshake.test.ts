@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'bun:test';
-import { inOwnProcessGroup, readProcessGroupLine } from '../process-group-handshake.js';
+import { afterEach, describe, expect, it } from 'bun:test';
+import {
+  findCopyProcesses,
+  inOwnProcessGroup,
+  newCopyMarker,
+  readProcessGroupLine,
+} from '../process-group-handshake.js';
+import { runAsUser, type RunAsUserResult } from '../privilege-elevation.js';
+
+const MARKER = newCopyMarker();
+const OTHER = newCopyMarker();
+const line = (pgid: number | string, marker = MARKER) => `ac-copy-pgid:${marker}:${pgid}`;
 
 /** A stream that yields `chunks` and then ends, unless `open`. */
 function streamOf(chunks: string[], open = false): ReadableStream<Uint8Array> {
@@ -11,37 +21,117 @@ function streamOf(chunks: string[], open = false): ReadableStream<Uint8Array> {
   });
 }
 
+const read = (chunks: string[], open = false, timeoutMs = 1_000) =>
+  readProcessGroupLine(streamOf(chunks, open), MARKER, timeoutMs);
+
 describe('readProcessGroupLine', () => {
-  it('reads the group from the first line, split over chunks, and keeps the rest', async () => {
-    const group = await readProcessGroupLine(streamOf(['ac-pg', 'id:4321\nta', 'r: oops\n']), 1_000);
+  it("reads the group from this copy's line, split over chunks, and keeps what follows", async () => {
+    const whole = line(4321);
+    const group = await read([whole.slice(0, 9), `${whole.slice(9)}\nta`, 'r: oops\n']);
 
     expect(group.pgid).toBe(4321);
     expect(await group.rest).toBe('tar: oops\n');
   });
 
-  for (const [when, chunks] of [
-    ['nothing is written', []],
-    ['the line has no end', ['ac-pgid:4321']],
-    ['other output comes first', ['Warning: something\nac-pgid:4321\n']],
-    ['something follows the digits', ['ac-pgid:4321 \n']],
-    ['the id is not a number', ['ac-pgid:abc\n']],
-    ['the group is 1', ['ac-pgid:1\n']],
-    ['the group is 0', ['ac-pgid:0\n']],
-    ['the line is too long to be one', ['x'.repeat(5_000), '\nac-pgid:4321\n']],
+  for (const [when, before] of [
+    ['other output', 'profile: one\nprofile: two\nprofile: three\n'],
+    ["another copy's line", `${line(123, OTHER)}\n`],
+    ['a line too long to be one, which is skipped', `${'x'.repeat(10_000)}\n`],
+    ['almost as much as is searched', `${'y'.repeat(100)}\n`.repeat(600)],
   ] as const) {
-    it(`has no group when ${when}`, async () => {
-      expect((await readProcessGroupLine(streamOf([...chunks]), 1_000)).pgid).toBeNull();
+    it(`finds the line after ${when}`, async () => {
+      expect((await read([before, `${line(4321)}\n`])).pgid).toBe(4321);
     });
   }
 
-  it('has no group when the line does not arrive in time', async () => {
-    const group = await readProcessGroupLine(streamOf(['ac-pgid:43'], true), 50);
+  for (const [when, chunks] of [
+    ['nothing is written', []],
+    ['the line has no end', [line(4321)]],
+    ['only another copy wrote a line', [`${line(4321, OTHER)}\n`]],
+    ['something precedes the text on its line', [`+ ${line(4321)}\n`]],
+    ['something follows the digits', [`${line(4321)} \n`]],
+    ['the id is not a number', [`${line('abc')}\n`]],
+    ['the group is 1', [`${line(1)}\n`]],
+    ['the group is 0', [`${line(0)}\n`]],
+    ['it comes after 64 KiB of other output', [`${'y'.repeat(100)}\n`.repeat(700), `${line(4321)}\n`]],
+    ['it comes after a single line of more than 64 KiB', ['x'.repeat(70_000), `\n${line(4321)}\n`]],
+  ] as const) {
+    it(`has no group when ${when}`, async () => {
+      expect((await read([...chunks])).pgid).toBeNull();
+    });
+  }
 
-    expect(group).toMatchObject({ pgid: null, line: 'ac-pgid:43' });
+  it('has no group when only part of the line has arrived in time, and says how stderr began', async () => {
+    const group = await read(['warning: x\n', line(4321)], true, 50);
+
+    expect(group.pgid).toBeNull();
+    expect(group.seen).toStartWith('warning: x\n');
   });
 });
 
-describe.skipIf(Bun.which('setsid') === null)('inOwnProcessGroup, in a real shell', () => {
+describe('findCopyProcesses', () => {
+  const answer = (rows: string[], overrides: Partial<RunAsUserResult> = {}): typeof runAsUser => async () => ({
+    stdout: ['noise from a profile', 'AC_PS_BEGIN', ...rows, 'AC_PS_END', ''].join('\n'),
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+    cwdFailed: false,
+    ...overrides,
+  });
+  const find = (runAsUserImpl: typeof runAsUser, sessions = new Set([100])) =>
+    findCopyProcesses({ marker: MARKER, sessions, username: 'b' }, { runAsUserImpl });
+
+  it('finds what is in the session of the wrapper and what carries the marker, and no zombie', async () => {
+    const rows = [
+      '  100   100 Ss   elevate',
+      '  101   100 S    -bash -c boot',
+      '  102   100 Z    [sleep] <defunct>',
+      `  200   150 S    sh -c ${MARKER}`,
+      '  300   300 S    somebody else',
+    ];
+
+    expect(await find(answer(rows))).toEqual({ state: 'found', pids: [100, 101, 200] });
+  });
+
+  it('takes in the whole session a process with the marker leads, also once that process is gone', async () => {
+    const sessions = new Set([100]);
+
+    const first = await find(answer([`  200   200 Ss   sh -c ${MARKER}`, '  201   200 S    tar -xpf -']), sessions);
+    const later = await find(answer(['  201   200 S    tar -xpf -']), sessions);
+
+    expect(first).toEqual({ state: 'found', pids: [200, 201] });
+    expect(later).toEqual({ state: 'found', pids: [201] });
+  });
+
+  it('says there is none when the whole listing names none', async () => {
+    expect(await find(answer(['  300   300 S    somebody else']))).toEqual({ state: 'none' });
+  });
+
+  for (const [when, overrides] of [
+    ['timed out', { timedOut: true, exitCode: 137 }],
+    ['did not finish', { stdout: 'AC_PS_BEGIN\n  1 1 S init\n', exitCode: 1 }],
+    ['listed nothing at all', { stdout: 'AC_PS_BEGIN\nAC_PS_END\n' }],
+    ['was refused', { stdout: '', stderr: 'a password is required\n', exitCode: 1 }],
+  ] as const) {
+    it(`gives no answer when the listing ${when}`, async () => {
+      expect((await find(answer([], overrides))).state).toBe('unknown');
+    });
+  }
+});
+
+describe.skipIf(Bun.which('setsid') === null)('in a real shell', () => {
+  const groups: number[] = [];
+
+  afterEach(() => {
+    for (const pgid of groups.splice(0)) {
+      try {
+        process.kill(-pgid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+
   /**
    * `detached` makes the outer shell lead a group already, in which case
    * `setsid` has to fork: both launches must be waited for.
@@ -49,10 +139,16 @@ describe.skipIf(Bun.which('setsid') === null)('inOwnProcessGroup, in a real shel
   for (const detached of [false, true]) {
     it(`runs the command as a group leader and waits for it when the outer shell ${detached ? 'already leads' : 'does not lead'} a group`, async () => {
       // The command prints its own process id and group, then takes a moment.
-      const command = inOwnProcessGroup(`echo "$$ $(ps -o pgid= -p $$ | tr -d ' ')"; sleep 0.3; echo done; exit 7`);
+      const command = inOwnProcessGroup(`echo "$$ $(ps -o pgid= -p $$ | tr -d ' ')"; sleep 0.3; echo done; exit 7`, MARKER);
 
-      const child = Bun.spawn(['sh', '-c', command], { cwd: '/', stdout: 'pipe', stderr: 'pipe', detached });
-      const group = await readProcessGroupLine(child.stderr, 5_000);
+      // Unterminated output before the command, as a profile may leave.
+      const child = Bun.spawn(['sh', '-c', `printf 'profile' >&2; ${command}`], {
+        cwd: '/',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        detached,
+      });
+      const group = await readProcessGroupLine(child.stderr, MARKER, 5_000);
       const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
 
       const [ids, finished] = stdout.trim().split('\n');
@@ -66,11 +162,35 @@ describe.skipIf(Bun.which('setsid') === null)('inOwnProcessGroup, in a real shel
   }
 
   it('keeps what the command starts in the group', async () => {
-    const command = inOwnProcessGroup(`sh -c 'sleep 5 >/dev/null 2>&1 & ps -o pgid= -p $!; kill $!'`);
+    const command = inOwnProcessGroup(`sh -c 'sleep 5 >/dev/null 2>&1 & ps -o pgid= -p $!; kill $!'`, MARKER);
 
     const child = Bun.spawn(['sh', '-c', command], { cwd: '/', stdout: 'pipe', stderr: 'pipe' });
-    const group = await readProcessGroupLine(child.stderr, 5_000);
+    const group = await readProcessGroupLine(child.stderr, MARKER, 5_000);
 
     expect(Number((await new Response(child.stdout).text()).trim())).toBe(group.pgid!);
+  });
+
+  it("finds a copy that left its wrapper's session, with what it started", async () => {
+    const marker = newCopyMarker();
+    const command = inOwnProcessGroup('echo started; sleep 30', marker);
+    const wrapper = Bun.spawn(['sh', '-c', command], { cwd: '/', stdout: 'pipe', stderr: 'pipe', detached: true });
+    const group = await readProcessGroupLine(wrapper.stderr, marker, 5_000);
+    groups.push(group.pgid!, wrapper.pid);
+    await wrapper.stdout.getReader().read();
+    const sessions = new Set([wrapper.pid]);
+
+    const found = await findCopyProcesses({ marker, sessions, username: null }, {});
+
+    // The waiting `setsid`, the copy's shell and its `sleep`.
+    expect(found.state).toBe('found');
+    if (found.state !== 'found') return;
+    expect(found.pids).toContain(wrapper.pid);
+    expect(found.pids).toContain(group.pgid!);
+    expect(found.pids).toHaveLength(3);
+    expect(sessions).toEqual(new Set([wrapper.pid, group.pgid!]));
+
+    process.kill(-group.pgid!, 'SIGKILL');
+    await wrapper.exited;
+    expect(await findCopyProcesses({ marker, sessions, username: null }, {})).toEqual({ state: 'none' });
   });
 });

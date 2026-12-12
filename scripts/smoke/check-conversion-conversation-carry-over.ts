@@ -296,13 +296,16 @@ interface CopyGroupCheckInput {
 
 type Side = 'archive' | 'extract';
 
+/** An unusual duration, so that the process can be found by its command line. */
+const UNNAMED_SLEEP_SECONDS = 3217;
+
 /**
  * What becomes of a copy's processes when only their elevation wrappers are
  * killed, and what naming the process group costs a copy. It drives the real
  * `ConversationCarryOver` over a generated conversation, so the elevation, the
  * group line, `tar` and the manifest are production's. What is added: the first
  * write to the receiving side is held, so that a copy is known to be running
- * while its wrappers are killed.
+ * while its wrappers are killed. A last copy never writes its group line.
  */
 async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
   const { ConversationCarryOver } = await import('../../packages/server/src/services/conversation-carry-over.js');
@@ -312,7 +315,7 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
   );
   const { shellEscape } = await import('../../packages/server/src/services/elevation-args.js');
 
-  const carry = async (options: { killWrappers: boolean }): Promise<void> => {
+  const carry = async (options: { killWrappers: boolean; withoutGroupLine?: boolean }): Promise<void> => {
     const sessionId = crypto.randomUUID();
     const conversation = crypto.randomUUID();
     const line = `${JSON.stringify({
@@ -373,7 +376,8 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
       spawnAsUserImpl: (opts) => {
         const side: Side = opts.username === input.accountA ? 'archive' : 'extract';
         spawnedAt.set(side, performance.now());
-        const child = spawnAsUser(opts);
+        const unnamed = options.withoutGroupLine && side === 'extract';
+        const child = spawnAsUser(unnamed ? { ...opts, command: `exec sleep ${UNNAMED_SLEEP_SECONDS}` } : opts);
         wrappers.set(side, child);
         if (side === 'archive') return child;
         const real = child.stdin;
@@ -438,6 +442,22 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
     }
 
     const failure = await copying;
+    if (options.withoutGroupLine) {
+      input.check(
+        failure?.includes('did not report its process group') === true,
+        '(copy) a copy that never names its group fails',
+        failure,
+      );
+      input.check(
+        !(await manifest.isStopUnconfirmed(sessionId)),
+        '(copy) and needs no administrator: nothing of it was found left',
+      );
+      const left = await input.run(input.accountB, `pgrep -f '^sleep ${UNNAMED_SLEEP_SECONDS}$' || true`);
+      input.check(left.trim() === '', '(copy) nothing of the unnamed side is left running', left.trim());
+      await input.run(input.accountA, `rm -f -- ${shellEscape(transcript)}`);
+      await manifest.delete(sessionId);
+      return;
+    }
     if (options.killWrappers) {
       input.check(failure !== null, '(copy) a copy whose wrappers were killed fails', failure);
     } else {
@@ -470,6 +490,22 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
 
   await carry({ killWrappers: false });
   await carry({ killWrappers: true });
+
+  // What the check for a copy without a group line stands on: everything below
+  // the elevation stays in the wrapper's session.
+  const probe = spawnAsUser({ username: input.accountB, command: 'ps -o sid= -p $$', cwd: '/', ownSession: true });
+  await probe.stdin.end();
+  const [printed] = await Promise.all([
+    new Response(probe.subprocess.stdout).text(),
+    new Response(probe.subprocess.stderr).text(),
+    probe.subprocess.exited,
+  ]);
+  input.check(
+    Number(printed.trim().split('\n').at(-1)) === probe.subprocess.pid,
+    "(copy) a command run through the elevation is in the session of the server's own child",
+    { sid: printed.trim(), pid: probe.subprocess.pid },
+  );
+  await carry({ killWrappers: false, withoutGroupLine: true });
 }
 
 async function main(): Promise<number> {
@@ -798,7 +834,8 @@ async function main(): Promise<number> {
     const embeddedTree = await makeWorktree('smoke-carry-embedded');
     const profileDirTree = await makeWorktree('smoke-carry-profile-dir');
     const repoDirTree = await makeWorktree('smoke-carry-repo-dir');
-    const folders = [repo.path, terminalTree.path, embeddedTree.path, profileDirTree.path, repoDirTree.path];
+    const noisyProfileTree = await makeWorktree('smoke-carry-noisy-profile');
+    const folders = [repo.path, terminalTree.path, embeddedTree.path, profileDirTree.path, repoDirTree.path, noisyProfileTree.path];
     const claudeConfig = buildClaudeConfig(STUB_API_KEY, [...new Set(folders.flatMap((f) => [f, realpathSync(f)]))]);
     for (const account of [accountA, accountB]) {
       // The shared account's config directory has to exist, as it does once the account has logged in.
@@ -1086,6 +1123,18 @@ async function main(): Promise<number> {
       to: '$HOME/claude-alt-repo',
     });
     await setEnvVars('');
+
+    // The shared account's login profile writes to stderr before every command run as it.
+    await must(
+      accountB,
+      'cat >> "$HOME/.profile"',
+      "echo 'smoke: profile line one' >&2\necho 'smoke: profile line two' >&2\n",
+    );
+    await carryBetweenConfigDirs("the shared account's login profile writes two lines to stderr", 'TURN-NOISY-PROFILE', noisyProfileTree, {
+      from: '$HOME/.claude',
+      to: '$HOME/.claude',
+    });
+    await must(accountB, 'cat > "$HOME/.profile"', (touched.get(accountB) ?? '') + buildProfileBlock(stub.baseUrl, STUB_API_KEY, CLI_DIR));
 
     // =======================================================================
     console.log('==> a conversation switched while the move is being prepared');

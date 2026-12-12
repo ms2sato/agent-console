@@ -17,6 +17,7 @@
  */
 
 import {
+  killAsUser,
   killProcessGroupAsUser,
   probeProcessGroupAsUser,
   runAsUser,
@@ -24,7 +25,13 @@ import {
   type ProcessGroupState,
   type SpawnAsUserResult,
 } from './privilege-elevation.js';
-import { inOwnProcessGroup, readProcessGroupLine } from './process-group-handshake.js';
+import {
+  findCopyProcesses,
+  inOwnProcessGroup,
+  newCopyMarker,
+  readProcessGroupLine,
+  type CopyProcessesLeft,
+} from './process-group-handshake.js';
 import { shellEscape } from './elevation-args.js';
 import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-intent.js';
 import {
@@ -207,10 +214,12 @@ interface SpawnedSide {
   username: string;
   child: SpawnAsUserResult;
   /** The group it reported; null until then. */
+  /** What the line naming its group is marked with. */
+  marker: string;
   pgid: number | null;
 }
 
-/** Ended means that its process group is gone; the wrapper's exit says nothing about that. */
+/** Ended means that its processes are confirmed gone; the wrapper's exit says nothing about that. */
 type CopyProcess = { side: CopySide; pgid: number | null } & ({ ended: true } | { ended: false; reason: string });
 
 /** What one `carry` has put into the receiving account. */
@@ -936,10 +945,11 @@ export class ConversationCarryOver {
    * Stream the first command's stdout into the second's stdin. `error` is null
    * on success. Each side runs in a process group of its own, which it names
    * before anything else; the group is recorded before any data is passed on,
-   * so that nothing is installed by a process that cannot be found again. The
+   * so that nothing is installed by a process that cannot be found again; a side
+   * whose group line was not seen is looked for by its session and marker. The
    * one deadline covers the start of both sides and the stream: once it has
    * passed, nothing more is spawned or passed on, however late a step returns.
-   * `processes` says, for each side spawned, whether its group is gone.
+   * `processes` says, for each side spawned, whether it is confirmed gone.
    */
   private async pipeBetweenAccounts(
     copy: CopyId,
@@ -957,24 +967,26 @@ export class ConversationCarryOver {
       { username, command }: { username: string; command: string },
     ): Promise<{ child: SpawnAsUserResult; stderr: Promise<string> } | null> => {
       await this.manifest.append([{ kind: 'copy-spawning', ...copy, side, user: username }]);
+      const marker = newCopyMarker();
       let child: SpawnAsUserResult | undefined;
       try {
-        if (!abandoned) child = spawn({ username, command: inOwnProcessGroup(command), cwd: '/' });
+          // A session of its own, so that what did not report a group can still be found.
+        if (!abandoned) child = spawn({ username, command: inOwnProcessGroup(command, marker), cwd: '/', ownSession: true });
       } finally {
         // Never started: there is nothing to look for.
         if (!child) await this.recordEnded(copy, [side]);
       }
       if (!child) return null;
-      const spawned: SpawnedSide = { side, username, child, pgid: null };
+      const spawned: SpawnedSide = { side, username, child, marker, pgid: null };
       sides.push(spawned);
       // The archiving side is fed nothing.
       if (side === 'archive') endStdinSafely(child);
 
-      const group = await readProcessGroupLine(child.subprocess.stderr, pgidMs);
+      const group = await readProcessGroupLine(child.subprocess.stderr, marker, pgidMs);
       if (abandoned) return null;
       if (group.pgid === null) {
         throw new Error(
-          `the ${side} process did not report its process group (first line of its stderr: ${JSON.stringify(group.line)})`,
+          `the ${side} process did not report its process group (its stderr began: ${JSON.stringify(group.seen)})`,
         );
       }
       spawned.pgid = group.pgid;
@@ -1053,8 +1065,8 @@ export class ConversationCarryOver {
    */
   private async endCopyProcess(spawned: SpawnedSide, stop: boolean): Promise<CopyProcess> {
     const { side, pgid, username } = spawned;
+    if (pgid === null) return this.endUnnamedCopyProcess(spawned);
     if (stop) await this.stopCopyProcess(spawned);
-    if (pgid === null) return { side, pgid, ended: false, reason: `the ${side} process did not name its process group` };
     let state = await this.awaitGroupGone(pgid, username);
     if (state.state === 'alive' && !stop) {
       await this.stopCopyProcess(spawned);
@@ -1062,6 +1074,36 @@ export class ConversationCarryOver {
     }
     if (state.state === 'gone') return { side, pgid, ended: true };
     return { side, pgid, ended: false, reason: state.state === 'alive' ? 'it is still running' : state.reason };
+  }
+
+  /**
+   * Stops a side that never named its group, which was given no data, and says
+   * whether nothing of it is left: killing the wrapper does not end what it
+   * started, so the processes are listed and killed until none is found.
+   */
+  private async endUnnamedCopyProcess(spawned: SpawnedSide): Promise<CopyProcess> {
+    const { side, username, child, marker } = spawned;
+    await this.stopCopyProcess(spawned);
+    const sessions = new Set([child.subprocess.pid]);
+    const options = { timeoutMs: this.groupTimeoutMs, runAsUserImpl: this.deps.runAsUserImpl };
+    const deadline = Date.now() + this.groupTimeoutMs;
+    for (;;) {
+      let left: CopyProcessesLeft;
+      try {
+        left = await findCopyProcesses({ marker, sessions, username }, options);
+        if (left.state === 'found') {
+          await Promise.all(left.pids.map((pid) => killAsUser(pid, 'SIGKILL', username, options)));
+        }
+      } catch (err) {
+        left = { state: 'unknown', reason: err instanceof Error ? err.message : String(err) };
+      }
+      if (left.state === 'none') return { side, pgid: null, ended: true };
+      if (Date.now() >= deadline) {
+        const reason = left.state === 'unknown' ? left.reason : 'something it started is still running';
+        return { side, pgid: null, ended: false, reason: `the ${side} process did not name its process group, and ${reason}` };
+      }
+      await new Promise((resolve) => setTimeout(resolve, GROUP_POLL_MS));
+    }
   }
 
   /**

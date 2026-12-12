@@ -149,7 +149,20 @@ describe('ConversationCarryOver', () => {
 
   /** The same spawn running `command` instead, still as the leader of its own group. */
   function running(opts: Parameters<typeof homes.spawnAsUserImpl>[0], command: string) {
-    return { ...opts, command: inOwnProcessGroup(command) };
+    return leading({ ...opts, command: inOwnProcessGroup(command, markerOf(opts.command)) });
+  }
+
+  /**
+   * Without a session of its own the process spawned under no elevation is
+   * itself the copy's group leader, so a test knows the group from its pid.
+   */
+  function leading(opts: Parameters<typeof homes.spawnAsUserImpl>[0]) {
+    return { ...opts, ownSession: false };
+  }
+
+  /** The marker the server made for the copy `command` is. */
+  function markerOf(command: string): string {
+    return /AC_COPY_[0-9a-f]+/.exec(command)![0];
   }
 
   /** The kill commands for these groups do nothing, as when the elevation will not run them. */
@@ -1237,8 +1250,7 @@ describe('ConversationCarryOver', () => {
       const groups: number[] = [];
       const service = carryOver({
         spawnAsUserImpl: (opts) => {
-          const child = homes.spawnAsUserImpl(opts);
-          // Under no elevation the process spawned is itself the group's leader.
+          const child = homes.spawnAsUserImpl(leading(opts));
           groups.push(child.subprocess.pid);
           if (!opts.command.includes('-xpf -')) return child;
           return observingWrites(child, () => {
@@ -1287,43 +1299,126 @@ describe('ConversationCarryOver', () => {
       expect(records.filter((record) => record.kind === 'copy-ended').map((record) => record.side)).toEqual(['archive', 'extract']);
     });
 
-    for (const [when, side, command] of [
-      ['missing', 'extract', 'exit 0'],
-      ['missing on the archiving side', 'archive', 'exec sleep 30'],
-      ['after other output', 'extract', `echo 'profile: hello' >&2; ${inOwnProcessGroup('exec sleep 30')}`],
-      ['not in the exact form', 'extract', `echo 'ac-pgid:12x' >&2; exec sleep 30`],
-      ['late', 'extract', `sleep 5; ${inOwnProcessGroup('exec sleep 30')}`],
+    /** The copy of `side` runs what `alter` makes of its command; writes to the receiving side are counted. */
+    function altered(
+      side: CopySide,
+      alter: (command: string) => string,
+      overrides: Partial<ConversationCarryOverDeps> = {},
+    ) {
+      const seen: { writes: number; wrapper?: ReturnType<typeof homes.spawnAsUserImpl> } = { writes: 0 };
+      const service = carryOver({
+        timeouts: { pgidMs: 1_000, killMs: 2_000 },
+        spawnAsUserImpl: (opts) => {
+          const chosen = opts.command.includes(side === 'extract' ? '-xpf -' : '-cf - --');
+          const child = homes.spawnAsUserImpl(chosen ? { ...opts, command: alter(opts.command) } : opts);
+          if (chosen) seen.wrapper = child;
+          if (!opts.command.includes('-xpf -')) return child;
+          return observingWrites(child, () => {
+            seen.writes += 1;
+          });
+        },
+        ...overrides,
+      });
+      return { service, seen };
+    }
+
+    for (const [what, before] of [
+      ['three lines of profile output', `echo one >&2; echo two >&2; echo three >&2`],
+      ['output a profile left without a newline', `printf 'no newline' >&2`],
+      ["another copy's line", `echo 'ac-copy-pgid:AC_COPY_0123456789abcdef:123' >&2`],
+      ['a very long line, which is skipped', `head -c 20000 /dev/zero | tr '\\0' x >&2; echo >&2`],
     ] as const) {
-      it(`are not given any data when the line naming the group is ${when}, and need an administrator`, async () => {
+      it(`carries when the line naming the group comes after ${what}`, async () => {
         await seedConversation();
-        let writes = 0;
-        let wrapper: ReturnType<typeof homes.spawnAsUserImpl> | undefined;
-        const service = carryOver({
-          timeouts: { pgidMs: 300, killMs: 500 },
-          spawnAsUserImpl: (opts) => {
-            const hang = opts.command.includes(side === 'extract' ? '-xpf -' : '-cf - --');
-            const child = homes.spawnAsUserImpl(hang ? { ...opts, command } : opts);
-            if (hang) wrapper = child;
-            if (!opts.command.includes('-xpf -')) return child;
-            return observingWrites(child, () => {
-              writes += 1;
-            });
-          },
-        });
+        const { service } = altered('extract', (command) => `${before}; ${command}`);
+
+        await carryKept([agent()], service);
+
+        expect(await homes.files(TO)).toEqual(conversationFiles());
+      }, 15_000);
+    }
+
+    /** The line never arrives, or not where it is looked for. */
+    const unnamed: Array<[string, CopySide, (command: string) => string]> = [
+      ['the copy ends without writing it', 'extract', () => 'exit 0'],
+      ['the copy hangs without writing it', 'extract', () => 'exec sleep 30'],
+      ['the copy of the archiving side hangs without writing it', 'archive', () => 'exec sleep 30'],
+      ['it is late', 'extract', (command) => `sleep 30; ${command}`],
+      ['only part of it is written', 'extract', (command) => `printf 'ac-copy-pgid:${markerOf(command)}:4321' >&2; exec sleep 30`],
+      ['it comes after 64 KiB of other output', 'extract', (command) => `head -c 70000 /dev/zero | tr '\\0' x >&2; echo >&2; ${command}`],
+    ];
+    for (const [when, side, alter] of unnamed) {
+      it(`gives no data and needs no administrator, once nothing of the copy is left, when ${when}`, async () => {
+        await seedConversation();
+        const { service, seen } = altered(side, alter);
 
         const message = await failure(carry([agent()], service));
 
         expect(message).toContain(`the ${side} process did not report its process group`);
-        expect(writes).toBe(0);
-        // The wrapper is stopped.
-        await wrapper!.subprocess.exited;
+        expect(seen.writes).toBe(0);
+        await seen.wrapper!.subprocess.exited;
         expect(await homes.files(TO)).toEqual([]);
-        expect(await Bun.file(markerPath()).exists()).toBe(true);
-        await expectRefused(ADMINISTRATOR);
-
-        // Removing the marker is all the administrator has to do.
-        await rm(markerPath());
+        expect(await Bun.file(markerPath()).exists()).toBe(false);
+        expect(await manifest().readCopyRecords(SESSION)).toEqual([]);
+        // The next attempt is an ordinary one.
         await expectCleanedAndCarried();
+      }, 15_000);
+    }
+
+    it("kills what a copy started in a session of its own before it says nothing is left", async () => {
+      await seedConversation();
+      const pidFile = path.join(homes.root, 'escaped-pid');
+      // It leaves a child that does not carry the marker, and only then writes its line, past what is searched.
+      const { service } = altered('extract', (command) =>
+        command
+          .replace(
+            'printf ',
+            `sleep 30 >/dev/null 2>&1 </dev/null & echo $! > "${pidFile}"; head -c 70000 /dev/zero | tr "\\0" x >&2; echo >&2; printf `,
+          )
+          .replace('>&2\n', '>&2\nwait\n'),
+      );
+
+      await failure(carry([agent()], service));
+
+      expect(await isRunning(pidFile)).toBe(false);
+      expect(await Bun.file(markerPath()).exists()).toBe(false);
+    }, 15_000);
+
+    it("kills what is left in the wrapper's session, which carries no marker, before it says nothing is left", async () => {
+      await seedConversation();
+      const pidFile = path.join(homes.root, 'profile-pid');
+      // As a login profile may leave behind: started before the copy's own shell.
+      const { service } = altered('extract', () => `sleep 30 >/dev/null 2>&1 </dev/null & echo $! > "${pidFile}"`);
+
+      await failure(carry([agent()], service));
+
+      expect(await isRunning(pidFile)).toBe(false);
+      expect(await Bun.file(markerPath()).exists()).toBe(false);
+    }, 15_000);
+
+    for (const [when, answer] of [
+      ['the processes cannot be listed', { includes: 'ps -ww', stderr: 'a password is required' }],
+      ['the processes left cannot be killed', { includes: 'kill -s KILL', stderr: 'Operation not permitted' }],
+    ] as const) {
+      it(`needs an administrator when the line is missing and ${when}`, async () => {
+        await seedConversation();
+        const logged: Array<Record<string, unknown>> = [];
+        // What would be left is in a session of its own, so killing the wrapper does not end it.
+        const { service, seen } = altered('extract', (command) => `sleep 6; ${command}`, {
+          timeouts: { pgidMs: 300, killMs: 500 },
+          logError: (context) => logged.push(context),
+          runAsUserImpl: (opts) =>
+            opts.command.includes(answer.includes)
+              ? Promise.resolve({ exitCode: 1, stdout: '', stderr: `${answer.stderr}\n`, timedOut: false, cwdFailed: false })
+              : homes.runAsUserImpl(opts),
+        });
+
+        await failure(carry([agent()], service));
+        await seen.wrapper!.subprocess.exited;
+
+        expect(await Bun.file(markerPath()).exists()).toBe(true);
+        expect(JSON.stringify(logged)).toContain(when === 'the processes cannot be listed' ? 'password' : 'still running');
+        await expectRefused(ADMINISTRATOR);
       }, 15_000);
     }
 
@@ -1979,7 +2074,6 @@ describe('ConversationCarryOver', () => {
       return (opts) => {
         if (!matches(opts.command)) return homes.spawnAsUserImpl(opts);
         const child = homes.spawnAsUserImpl(running(opts, 'exec sleep 30'));
-        // Under no elevation the process spawned is itself the group's leader.
         spared.push(child.subprocess.pid);
         child.subprocess.kill = () => {};
         return child;

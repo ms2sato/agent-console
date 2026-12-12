@@ -1010,6 +1010,12 @@ export interface SpawnAsUserOpts {
    * `killProcessGroupAsUser`. `SpawnAsUserResult.elevatedGroup` reports it.
    */
   newProcessGroup?: boolean;
+  /**
+   * Spawn the process the server holds (the elevation wrapper when elevated) as
+   * the leader of a session of its own, so that everything started below it
+   * stays in that session until it calls `setsid` itself.
+   */
+  ownSession?: boolean;
 }
 
 /**
@@ -1135,6 +1141,9 @@ export function spawnAsUser(
       spawnOptions.env = { ...(opts.baseEnv ?? process.env), ...opts.env };
     }
   }
+
+  // Bun's `detached` is `setsid`.
+  if (opts.ownSession) spawnOptions.detached = true;
 
   // `Bun.spawn`'s discriminated return type narrows on the stdio options we
   // pass. We always request `'pipe'` for all three streams above, so the
