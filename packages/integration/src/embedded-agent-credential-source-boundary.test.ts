@@ -29,6 +29,26 @@ import { SdkEngine, type SdkEngineDeps } from '@agent-console/embedded-agent/src
 const LOCATION_PATH = '/test/credential-source-quick';
 const LOG_MESSAGE = 'Embedded-agent credential source';
 
+// ---------------------------------------------------------------------------
+// Fixture cast escape hatches: every partial fixture in this file is cast here,
+// in one place per type, and nowhere else.
+// ---------------------------------------------------------------------------
+
+/** The server reads only `subprocess`, `stdin` and `elevated` of a spawn result. */
+function asSpawnResult(value: object): SpawnAsUserResult {
+  return value as unknown as SpawnAsUserResult;
+}
+
+/** The engine reads only a few of the fields an `SDKMessage` variant requires. */
+function asSdkMessage(value: Record<string, unknown>): SDKMessage {
+  return value as unknown as SDKMessage;
+}
+
+/** The fake implements only what `SdkEngine` calls on a `Query`. */
+function asQuery(value: object): Query {
+  return value as unknown as Query;
+}
+
 function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) => void } {
   const encoder = new TextEncoder();
   let stdoutController: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -64,7 +84,7 @@ function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) =>
       flush: () => 0,
     };
     const subprocess = { pid: 4242, exited, stdin, stdout, stderr, kill: () => {} };
-    return { subprocess, stdin, elevated: false } as unknown as SpawnAsUserResult;
+    return asSpawnResult({ subprocess, stdin, elevated: false });
   };
   return {
     fn,
@@ -78,9 +98,9 @@ function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) =>
 /** Run the real engine to its first `system:init` and return the lines it would write to stdout. */
 async function engineLinesAtFirstInit(): Promise<string[]> {
   const lines: string[] = [];
-  const queryFn = (() => {
+  const queryFn: SdkEngineDeps['queryFn'] = () => {
     const messages = (async function* () {
-      yield {
+      yield asSdkMessage({
         type: 'system',
         subtype: 'init',
         apiKeySource: 'ANTHROPIC_API_KEY',
@@ -88,14 +108,16 @@ async function engineLinesAtFirstInit(): Promise<string[]> {
         session_id: '22222222-2222-2222-2222-222222222222',
         tools: [],
         mcp_servers: [],
-      } as unknown as SDKMessage;
+      });
       await new Promise<never>(() => {});
     })();
-    return Object.assign(messages, {
-      accountInfo: async () => ({ email: 'email-marker', apiProvider: 'firstParty' as const }),
-      close: () => {},
-    }) as unknown as Query;
-  }) as unknown as SdkEngineDeps['queryFn'];
+    return asQuery(
+      Object.assign(messages, {
+        accountInfo: async () => ({ email: 'email-marker', apiProvider: 'firstParty' as const }),
+        close: () => {},
+      }),
+    );
+  };
 
   const engine = new SdkEngine({
     cwd: LOCATION_PATH,
