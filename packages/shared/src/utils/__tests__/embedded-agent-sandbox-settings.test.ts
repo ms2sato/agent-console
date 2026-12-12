@@ -45,6 +45,14 @@ describe('parseClaudeSettingsLayer', () => {
     expect(parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toEqual(emptyLayer());
   });
 
+  // Measured reach, mutation "a JSON parse error yields an empty layer":
+  // - this describe: 'content that is not a JSON object ({ not json) throws', 'the parse error names the
+  //   file and never carries its content'
+  // - embedded-agent-sandbox-config.test.ts, "unusable settings content": 'invalid JSON in the <layer>
+  //   file fails the resolution, naming the file and not its content' for managed base, managed drop-in,
+  //   project-local, project and user
+  // - mcp-server.test.ts, "resolution from real settings files": 'an unparseable settings.local.json
+  //   refuses the command with the fixed unresolved reason'
   test.each(['{ not json', '42', '[1,2,3]', 'null', '"text"'])('content that is not a JSON object (%s) throws', (raw) => {
     expect(() => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toThrow(SandboxSettingsError);
   });
@@ -406,6 +414,19 @@ describe('deny rules that must not be dropped', () => {
   });
 });
 
+// Measured reach, mutation "resolve sandbox.filesystem entries with the permission-rule resolver":
+// - this describe: every "/abs/p" cell, and the "./p" and "p/q" cells in user and managed settings
+//   (e.g. 'denyRead /abs/p in user settings', 'denyWrite p/q in managed settings');
+//   '/tmp/x in a deny stays /tmp/x (user)', '(project)', '(project-local)', '(managed)';
+//   '../x is normalized to /home/dev/x' and the other three normalization cases;
+//   'the unsupported form "~other/x" ...' and 'the unsupported form "" ...'
+// - "write-side deny globs": 'read-side globs are passed through', 'an allowWrite glob is not an error'
+// - "parseClaudeSettingsLayer": 'parses sandbox.filesystem and sandbox.network arrays (literal, not
+//   rule-path-resolved)', 'an individual invalid entry inside an otherwise-valid ALLOW array is
+//   skipped, not fatal'
+// - embedded-agent-sandbox-config.test.ts, "unusable settings content": 'a bare relative filesystem
+//   deny in managed settings fails the resolution', 'a bare relative filesystem allowWrite in managed
+//   settings is ignored'
 describe('sandbox.filesystem path prefixes', () => {
   const KEYS = ['denyRead', 'denyWrite', 'allowRead', 'allowWrite'] as const;
   const HOME = PROJECT_ANCHORS.homeDir;
@@ -458,6 +479,9 @@ describe('sandbox.filesystem path prefixes', () => {
   });
 });
 
+// Measured reach, mutation "no glob rejection": under each of "Edit deny", "Write deny" and
+// "filesystem.denyWrite": '**/name throws', '~/dir/*.key throws', '~/dir/* throws', '~/a? throws',
+// '~/a[1] throws', '~/**/x/** throws'. No server test fails.
 describe('write-side deny globs', () => {
   const WRITE_DENIES: Array<[name: string, settings: (path: string) => unknown]> = [
     ['Edit deny', (p) => ({ permissions: { deny: [`Edit(${p})`] } })],
@@ -531,6 +555,12 @@ describe('wrong shapes', () => {
   });
 });
 
+// Measured reach, mutation "no container check" (a non-object container is ignored or read through):
+// under each of the "permissions", "sandbox", "sandbox.filesystem" and "sandbox.network" describes:
+// 'an empty array throws, naming the key and the file but not the value' (under "permissions" this is
+// the case where `permissions: []` resolves), 'an array throws, ...', 'null throws, ...',
+// 'a string throws, ...', 'a number throws, ...', 'a boolean throws, ...'.
+// The 'sandbox.enabled as ...' cases do not fail, and no server test fails.
 describe('wrong shapes: containers and sandbox.enabled', () => {
   const CONTAINERS: Array<[key: string, settings: (value: unknown) => unknown]> = [
     ['permissions', (v) => ({ permissions: v })],

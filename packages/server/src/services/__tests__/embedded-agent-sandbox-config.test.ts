@@ -301,6 +301,11 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
     });
   });
 
+  // Measured reach, mutation "protect only the settings files that were read":
+  // - this describe: 'denyWrite covers every candidate settings path when none of the files exist',
+  //   'denyWrite covers every candidate settings path when some of the files exist'
+  // - caller-command-execution.test.ts, "hookCallerContextFromOriginSession": 'absent settings
+  //   everywhere -> resolves successfully to empty bashRules (positive control, not unresolved)'
   describe('self-widening mitigation', () => {
     const CANDIDATES = [
       DEFAULT_MANAGED_SETTINGS_PATH,

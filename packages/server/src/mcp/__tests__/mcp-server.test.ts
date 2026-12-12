@@ -6777,6 +6777,10 @@ describe('MCP Server Tools', () => {
         });
       });
 
+      // Measured reach, mutation "the terminal branch passes an overridden cwd as the project path":
+      // - this describe: 'relative settings paths do not move with an overridden cwd'
+      // - "CallerCommandContext sandboxConfig / bashRules split by caller kind": "resolves bashRules from
+      //   the session's own locationPath, not an overridden cwd"
       describe('resolution from real settings files', () => {
         // The real resolver over memfs; only the OS-user lookup is faked.
         async function createCaller(uid: number, projectPath: string) {
