@@ -1766,6 +1766,18 @@ describe('SessionOwnershipConversionService', () => {
           );
         });
 
+        it('after a failed resume, names the session once and keeps both the reason and the resume note', async () => {
+          await seed();
+          resumeResults = ['null'];
+
+          const { body } = await responseFor(makeService(rebind));
+
+          const { error } = body as { error: string };
+          expect(error.split('was changed by another request while it was being converted')).toHaveLength(2);
+          expect(error).toContain('binding changed');
+          expect(error).toContain('; the session was paused for the conversion and could not be resumed');
+        });
+
         it('says nothing about the previous owner once the shared account owns the session', async () => {
           await seed();
           const lost = duringCopy(() =>

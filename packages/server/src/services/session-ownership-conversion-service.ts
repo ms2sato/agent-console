@@ -763,7 +763,9 @@ export class SessionOwnershipConversionService {
     }
     if (resumeNote === '') throw err;
     if (err instanceof SessionConversionConflictError) {
-      throw new SessionConversionConflictError(sessionId, `${err.message}; ${resumeNote}`);
+      // The message already names the session and the conflict; a new one would say both again.
+      err.message = `${err.message}; ${resumeNote}`;
+      throw err;
     }
     const message = err instanceof Error ? err.message : 'unknown error';
     if (err instanceof ConversionNotCompletedError) {
