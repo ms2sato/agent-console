@@ -1575,6 +1575,8 @@ Every line has `sessionId`, `workerId`, `engine`, `osUser` (the user the subproc
 
 The values come from the subprocess, which runs as the session's user. The line is a record of what the engine reported, not a proof. It never contains an email address, key or token.
 
+A worker stopped right after its first turn may log no credential line, because the account report can be lost when the subprocess exits before it completes.
+
 ## Shared Account Setup (shared sessions)
 
 Optional. A **Shared Account** is a dedicated OS account that runs
