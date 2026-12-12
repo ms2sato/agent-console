@@ -148,7 +148,7 @@ import './_env.js';
  */
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 // `@agent-console/shared` is not resolvable as a bare specifier from a
 // root-level script (only workspace packages get a `node_modules/
@@ -1319,6 +1319,8 @@ async function main(): Promise<void> {
     const worktreeSharedAbsent = path.join(settingsFixture, 'worktree-shared-settings-absent');
     const worktreeOtherCwd = path.join(settingsFixture, 'worktree-attacked-from-elsewhere');
     const elsewhereDir = path.join(settingsFixture, 'elsewhere');
+    const worktreeLinked = path.join(settingsFixture, 'worktree-linked-drop-in');
+    const linkedDropInDir = path.join(settingsFixture, 'linked-managed', 'managed-settings.d');
     await mkdir(path.join(fakeHome, '.claude'), { recursive: true });
     await mkdir(path.join(worktreeWithDir, '.claude'), { recursive: true });
     for (const dir of [worktreeWithoutDir, worktreeOtherCwd, elsewhereDir]) await mkdir(dir, { recursive: true });
@@ -1329,7 +1331,9 @@ async function main(): Promise<void> {
       JSON.stringify({
         sandbox: {
           enabled: true,
-          filesystem: { allowWrite: [worktreeWithDir, worktreeWithoutDir, worktreeSharedAbsent, worktreeOtherCwd] },
+          filesystem: {
+            allowWrite: [worktreeWithDir, worktreeWithoutDir, worktreeSharedAbsent, worktreeOtherCwd, worktreeLinked],
+          },
         },
       }),
     );
@@ -1348,12 +1352,15 @@ async function main(): Promise<void> {
       await chmod(dir, 0o777);
     }
 
-    const resolveFor = (projectPath: string) =>
+    const resolveFor = (
+      projectPath: string,
+      managedSettingsDropInDir = path.join(settingsFixture, 'no-managed', 'managed-settings.d'),
+    ) =>
       resolveEmbeddedAgentSandboxConfig({
         username: targetUser,
         projectPath,
         managedSettingsPath: path.join(settingsFixture, 'no-managed', 'managed-settings.json'),
-        managedSettingsDropInDir: path.join(settingsFixture, 'no-managed', 'managed-settings.d'),
+        managedSettingsDropInDir,
         lookupOsUserFn: async () => ({ uid: process.getuid?.() ?? 0, homeDir: fakeHome }),
       });
 
@@ -1415,6 +1422,46 @@ async function main(): Promise<void> {
         control,
       );
     }
+
+    // 6e: a managed drop-in that is a symlink to a file the command could
+    // otherwise write. The second link is dangling, and must not stop
+    // commands from running.
+    await mkdir(worktreeLinked, { recursive: true });
+    await mkdir(linkedDropInDir, { recursive: true });
+    const linkTarget = path.join(worktreeLinked, 'policy.json');
+    await writeFile(linkTarget, '{}\n');
+    await symlink(linkTarget, path.join(linkedDropInDir, '10-linked.json'));
+    await symlink(path.join(worktreeLinked, 'missing.json'), path.join(linkedDropInDir, '20-dangling.json'));
+    for (const dir of [path.dirname(linkedDropInDir), linkedDropInDir]) await chmod(dir, 0o755);
+    await chmod(worktreeLinked, 0o777);
+    await chmod(linkTarget, 0o666);
+
+    const linkedConfig = await resolveFor(worktreeLinked, linkedDropInDir);
+    expect(linkedConfig.enabled === true, '6e: the resolved config has enabled: true', linkedConfig);
+    const linkedContext = makeContext(linkedConfig);
+    const targetWrite = await runThroughGateway(
+      spawnCallerCommand,
+      `echo changed > ${singleQuote(linkTarget)}`,
+      { targetUser, cwd: worktreeLinked },
+      linkedContext,
+    );
+    expect(
+      targetWrite.exitCode !== 0 && (await readFile(linkTarget, 'utf8')) === '{}\n',
+      '6e: a write to the real file behind a symlinked drop-in is blocked',
+      targetWrite,
+    );
+    const linkedSibling = path.join(worktreeLinked, 'sibling.txt');
+    const siblingWrite = await runThroughGateway(
+      spawnCallerCommand,
+      `echo ok > ${singleQuote(linkedSibling)}`,
+      { targetUser, cwd: worktreeLinked },
+      linkedContext,
+    );
+    expect(
+      siblingWrite.exitCode === 0 && existsSync(linkedSibling),
+      '6e (positive control): a write next to that file succeeds under the same config',
+      siblingWrite,
+    );
 
     // -----------------------------------------------------------------
     // Assertion 7: the sandbox-runtime facts the resolver's write-deny

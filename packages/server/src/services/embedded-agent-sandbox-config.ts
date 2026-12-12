@@ -244,7 +244,9 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
  * directory, project-local, project-shared and user -- whether or not it
  * exists, because creating one changes the effective settings. ASRT blocks
  * creating a listed path that does not exist, so `.claude/` itself needs no
- * entry. This replicates Claude Code's own "Protected paths" sandbox feature
+ * entry. Every listed drop-in file is added as well: a drop-in may be a
+ * symlink, and denying its directory alone leaves the link's target
+ * writable. This replicates Claude Code's own "Protected paths" sandbox feature
  * for the gateway (PR C) / `openai-api` (PR E) paths, which do not go through
  * Claude Code's native sandbox and so get no such protection for free. Two
  * scope gaps, both open items for later PRs: (1) narrower than the native
@@ -299,9 +301,10 @@ export async function resolveEmbeddedAgentSandboxConfig(
   relativeManagedRuleHits.push(...collectRelativeManagedRules(managedRaw, managedSettingsPath));
 
   const dropInAnchors = anchorsFor(path.dirname(managedSettingsDropInDir));
-  const dropInNames = await listManagedDropIns(managedSettingsDropInDir);
-  for (const name of dropInNames) {
-    const dropInPath = path.join(managedSettingsDropInDir, name);
+  const dropInPaths = (await listManagedDropIns(managedSettingsDropInDir)).map((name) =>
+    path.join(managedSettingsDropInDir, name),
+  );
+  for (const dropInPath of dropInPaths) {
     const raw = await readFileDirectOrNull(dropInPath);
     layers.push(parseClaudeSettingsLayer(raw, dropInAnchors, { kind: 'managed', filePath: dropInPath }));
     relativeManagedRuleHits.push(...collectRelativeManagedRules(raw, dropInPath));
@@ -335,6 +338,7 @@ export async function resolveEmbeddedAgentSandboxConfig(
   return mergeClaudeSettingsLayers(layers, [
     managedSettingsPath,
     managedSettingsDropInDir,
+    ...dropInPaths,
     projectLocalPath,
     projectSharedPath,
     userSettingsPath,

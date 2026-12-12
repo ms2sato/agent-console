@@ -128,6 +128,8 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       });
       expect(result.enabled).toBe(true);
       expect(result.filesystem.denyRead).toEqual(['/x']);
+      expect(result.filesystem.denyWrite).toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`);
+      expect(result.filesystem.denyWrite).toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`);
       expect(result.filesystem.denyWrite).not.toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/readme.txt`);
     });
 
@@ -304,6 +306,8 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
   // Measured reach, mutation "protect only the settings files that were read":
   // - this describe: 'denyWrite covers every candidate settings path when none of the files exist',
   //   'denyWrite covers every candidate settings path when some of the files exist'
+  // - "self-widening mitigation: drop-ins": 'denyWrite covers every listed drop-in file as well as
+  //   the five candidates'
   // - caller-command-execution.test.ts, "hookCallerContextFromOriginSession": 'absent settings
   //   everywhere -> resolves successfully to empty bashRules (positive control, not unresolved)'
   describe('self-widening mitigation', () => {
@@ -333,6 +337,35 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         '/project/.claude/settings.json': JSON.stringify({}),
       });
       expect(new Set((await resolve()).filesystem.denyWrite)).toEqual(new Set(CANDIDATES));
+    });
+  });
+
+  // Measured reach, mutation "drop-in files are not added to the protected paths":
+  // - this describe: 'denyWrite covers every listed drop-in file as well as the five candidates'
+  // - "managed layer": 'drop-in directory: .json entries are read in alphabetical order and merged
+  //   after the base file; non-.json entries are ignored'
+  describe('self-widening mitigation: drop-ins', () => {
+    it('denyWrite covers every listed drop-in file as well as the five candidates', async () => {
+      // A drop-in may be a symlink, and denying its directory alone does not
+      // protect the file it points at.
+      const dropIns = [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`, `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`];
+      setupMemfs(Object.fromEntries(dropIns.map((file) => [file, '{}'])));
+      const result = await resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        runAsUserImpl: failingRunAsUser,
+      });
+      expect(new Set(result.filesystem.denyWrite)).toEqual(
+        new Set([
+          DEFAULT_MANAGED_SETTINGS_PATH,
+          DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
+          ...dropIns,
+          '/project/.claude/settings.local.json',
+          '/project/.claude/settings.json',
+          `${HOME}/.claude/settings.json`,
+        ]),
+      );
     });
   });
 

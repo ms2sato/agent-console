@@ -252,6 +252,7 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
   const expectedDenyWrite = [
     managedSettingsPath,
     managedSettingsDropInDir,
+    path.join(managedSettingsDropInDir, '10-dropin.json'),
     path.join(projectPath, '.claude', 'settings.local.json'),
     path.join(projectPath, '.claude', 'settings.json'),
     path.join(root, '.claude', 'settings.json'),
