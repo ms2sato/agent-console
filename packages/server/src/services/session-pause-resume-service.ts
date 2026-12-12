@@ -133,10 +133,19 @@ export interface SessionPauseResumeDeps {
   ) => Promise<void>;
 }
 
+/**
+ * The holder of a session's lifecycle lock. `'deletion'` is reference-counted:
+ * concurrent deletions of one session share it and are serialized or joined by
+ * the manager's own in-flight deletion map, not by this lock.
+ */
+type LifecycleLock =
+  | { holder: 'resume' | 'conversion' }
+  | { holder: 'deletion'; count: number };
+
 export class SessionPauseResumeService {
   /**
-   * One shared exclusion per session, across both an ordinary resume and an
-   * ownership conversion: `SessionOwnershipConversionService`
+   * One shared exclusion per session, across an ordinary resume, an ownership
+   * conversion and a deletion: `SessionOwnershipConversionService`
    * acquires this for `'conversion'` for the whole duration of its `convert`
    * call (including its own step-6 continuation resume), so a concurrent
    * ordinary resume that is still waiting inside its resume hook -- and has
@@ -144,25 +153,49 @@ export class SessionPauseResumeService {
    * conversion that would otherwise commit underneath it and then mistake
    * the ordinary resume's later `setSession()` for its own successful resume.
    */
-  private lifecycleLockHolders = new Map<string, 'resume' | 'conversion'>();
+  private lifecycleLocks = new Map<string, LifecycleLock>();
 
   constructor(private readonly deps: SessionPauseResumeDeps) {}
 
   /** Acquire the shared session-lifecycle exclusion. False when another holder already has it. */
   acquireLifecycleLock(id: string, holder: 'resume' | 'conversion'): boolean {
-    if (this.lifecycleLockHolders.has(id)) return false;
-    this.lifecycleLockHolders.set(id, holder);
+    if (this.lifecycleLocks.has(id)) return false;
+    this.lifecycleLocks.set(id, { holder });
     return true;
   }
 
-  /** Release the lock this caller acquired. */
+  /** Release the lock a resume or conversion acquired. */
   releaseLifecycleLock(id: string): void {
-    this.lifecycleLockHolders.delete(id);
+    this.lifecycleLocks.delete(id);
+  }
+
+  /**
+   * Acquire the lock for a deletion. Succeeds when the lock is free or already
+   * held by a deletion; false while a resume or a conversion holds it. Each
+   * successful call needs one {@link releaseDeletionLock}.
+   */
+  acquireDeletionLock(id: string): boolean {
+    const lock = this.lifecycleLocks.get(id);
+    if (!lock) {
+      this.lifecycleLocks.set(id, { holder: 'deletion', count: 1 });
+      return true;
+    }
+    if (lock.holder !== 'deletion') return false;
+    lock.count += 1;
+    return true;
+  }
+
+  /** Drop one deletion hold; the lock is free when the last one is dropped. */
+  releaseDeletionLock(id: string): void {
+    const lock = this.lifecycleLocks.get(id);
+    if (lock?.holder !== 'deletion') return;
+    lock.count -= 1;
+    if (lock.count === 0) this.lifecycleLocks.delete(id);
   }
 
   /** Who currently holds the lock for a session, if anyone. */
-  peekLifecycleLockHolder(id: string): 'resume' | 'conversion' | undefined {
-    return this.lifecycleLockHolders.get(id);
+  peekLifecycleLockHolder(id: string): LifecycleLock['holder'] | undefined {
+    return this.lifecycleLocks.get(id)?.holder;
   }
 
   /**
@@ -303,11 +336,11 @@ export class SessionPauseResumeService {
       return { session: this.deps.toPublicSession(existingSession) };
     }
 
-    // Prevent concurrent resume attempts for the same session. Only 'resume'
-    // can reach here now -- 'conversion' was handled above.
+    // Prevent concurrent resume attempts for the same session, and resuming
+    // one that is being deleted. 'conversion' was handled above.
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
-      logger.warn({ sessionId: id }, 'Resume already in progress');
+      logger.warn({ sessionId: id, holder }, 'Resume rejected: a resume or deletion is already in progress');
       return null;
     }
 

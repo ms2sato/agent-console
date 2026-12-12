@@ -8531,6 +8531,18 @@ describe('MCP Server Tools', () => {
       }
     });
 
+    it('returns an error result with a retry message while a conversion holds the session', async () => {
+      await remountMcpApp({ mcpAuthMode: 'off' });
+      const { sessionId } = await createOwnedSession('close-owner-busy');
+      expect(sessionManager.acquireSessionLifecycleLock(sessionId)).toBe(true);
+
+      const response = await callTool(app, mcpSessionId, 'close_session', { sessionId }, nextId++);
+
+      expect(response.result?.isError).toBe(true);
+      expect((parseToolResult(response) as { error: string }).error).toContain('retry the deletion');
+      expect(sessionManager.getSession(sessionId)).toBeDefined();
+    });
+
     it('enforce mode lets the owning caller close its own session', async () => {
       const registry = new McpTokenRegistry();
       await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry });

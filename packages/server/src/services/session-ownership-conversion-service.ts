@@ -81,7 +81,7 @@ export interface SessionOwnershipConversionDeps {
    * the lock the conversion itself holds.
    */
   resumeSession: (sessionId: string) => Promise<{ session: Session } | null>;
-  /** Acquire the shared session-lifecycle exclusion as the conversion holder. False when an ordinary resume (or another conversion) already holds it. */
+  /** Acquire the shared session-lifecycle exclusion as the conversion holder. False when an ordinary resume, a deletion or another conversion already holds it. */
   acquireLifecycleLock: (sessionId: string) => boolean;
   /** Release the lock this conversion acquired. */
   releaseLifecycleLock: (sessionId: string) => void;
@@ -253,7 +253,7 @@ export class SessionOwnershipConversionService {
     // below is a second, DB-level guard that also holds across processes and
     // across service instances; this lock is this process's up-front refusal.
     if (!this.deps.acquireLifecycleLock(sessionId)) {
-      throw new SessionConversionConflictError(sessionId, 'an ordinary resume or another conversion of this session is already in progress');
+      throw new SessionConversionConflictError(sessionId, 'a resume, another conversion or a deletion of this session is already in progress');
     }
     try {
       return await this.run(target, caller);

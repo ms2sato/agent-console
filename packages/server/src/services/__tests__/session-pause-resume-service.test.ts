@@ -1189,6 +1189,34 @@ describe('SessionPauseResumeService', () => {
       );
     });
 
+    describe('deletion holder of the lifecycle lock', () => {
+      it('is reference-counted: shared by deletions, freed by the last release, exclusive against the others', () => {
+        const service = new SessionPauseResumeService(createMockDeps());
+
+        expect(service.acquireDeletionLock('session-1')).toBe(true);
+        expect(service.acquireDeletionLock('session-1')).toBe(true);
+        expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
+        expect(service.acquireLifecycleLock('session-1', 'resume')).toBe(false);
+
+        service.releaseDeletionLock('session-1');
+        expect(service.peekLifecycleLockHolder('session-1')).toBe('deletion');
+        service.releaseDeletionLock('session-1');
+        expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+      });
+
+      for (const holder of ['resume', 'conversion'] as const) {
+        it(`is refused while '${holder}' holds the lock, and releasing it leaves that hold alone`, () => {
+          const service = new SessionPauseResumeService(createMockDeps());
+          expect(service.acquireLifecycleLock('session-1', holder)).toBe(true);
+
+          expect(service.acquireDeletionLock('session-1')).toBe(false);
+          service.releaseDeletionLock('session-1');
+
+          expect(service.peekLifecycleLockHolder('session-1')).toBe(holder);
+        });
+      }
+    });
+
     describe('schedule re-arm on resume', () => {
       function resumableDeps(overrides?: Partial<SessionPauseResumeDeps>) {
         const agentWorker = buildInternalAgentWorker({ id: 'w1' });

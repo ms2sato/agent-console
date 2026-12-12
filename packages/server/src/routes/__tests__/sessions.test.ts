@@ -355,6 +355,23 @@ describe('Sessions API - Pause/Resume', () => {
   // ===========================================================================
 
   describe('DELETE /api/sessions/:id', () => {
+    it('answers 409 with a retry message while a conversion holds the session', async () => {
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature',
+        agentId: 'claude-code',
+      });
+      expect(sessionManager.acquireSessionLifecycleLock(session.id)).toBe(true);
+
+      const res = await app.request(`/api/sessions/${session.id}`, { method: 'DELETE' });
+
+      expect(res.status).toBe(409);
+      expect(await res.text()).toContain('retry the deletion');
+      expect(sessionManager.getSession(session.id)).toBeDefined();
+    });
+
     it('should end a live worktree session', async () => {
       const session = await sessionManager.createSession({
         type: 'worktree',

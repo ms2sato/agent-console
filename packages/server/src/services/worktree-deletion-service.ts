@@ -41,6 +41,59 @@ function clearDeletionInProgress(worktreePath: string): void {
   deletionsInProgress.delete(worktreePath);
 }
 
+// ---------- Session locking ----------
+
+const SESSION_BUSY_ERROR =
+  'A session of this worktree is being resumed or converted; nothing was removed. Retry once that finishes.';
+
+/**
+ * Take the deletion lock of every session, all or none. Returns the release
+ * function, or null (holding nothing) when any session is busy. Taken before
+ * the worktree is touched, so a refusal always leaves it in place.
+ */
+function lockSessionsForDeletion(sessionManager: SessionManager, sessionIds: string[]): (() => void) | null {
+  const held: string[] = [];
+  const release = () => {
+    for (const sid of held) sessionManager.releaseSessionDeletionLock(sid);
+  };
+  for (const sid of sessionIds) {
+    if (!sessionManager.acquireSessionDeletionLock(sid)) {
+      release();
+      return null;
+    }
+    held.push(sid);
+  }
+  return release;
+}
+
+/**
+ * Delete the sessions of a removed worktree while their deletion locks are
+ * held. Live or paused is read at the moment of each delete: a pause does not
+ * take the lock, so a session can leave memory during the removal. Returns the
+ * joined failures, if any.
+ */
+async function deleteLockedSessions(
+  sessionManager: SessionManager,
+  sessionIds: string[],
+  logContext: { repoId: string; worktreePath: string },
+): Promise<string | undefined> {
+  const errors: string[] = [];
+  for (const sid of sessionIds) {
+    try {
+      if (sessionManager.getSession(sid)) {
+        await sessionManager.deleteSessionAsDeletionLockHolder(sid);
+      } else {
+        await sessionManager.forceDeleteSessionAsDeletionLockHolder(sid);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.error({ ...logContext, sessionId: sid, error }, 'Failed to delete session after worktree removal');
+      errors.push(`${sid}: ${msg}`);
+    }
+  }
+  return errors.length > 0 ? errors.join('; ') : undefined;
+}
+
 // ---------- Internal validation ----------
 
 /**
@@ -218,8 +271,7 @@ async function cleanupOrphanedWorktree(
   const pausedSessions = (await sessionManager.getAllPausedSessions()).filter(
     (session: Session) => session.type === 'worktree' && session.locationPath === worktreePath,
   );
-  const sessionIds = matchingSessions.map(s => s.id);
-  const pausedSessionIds = pausedSessions.map(s => s.id);
+  const allSessionIds = [...matchingSessions, ...pausedSessions].map(s => s.id);
 
   // 2a. Main-worktree protection: even on the orphan path, do not allow
   //     removing the main worktree of a registered worktree-session (live
@@ -239,7 +291,15 @@ async function cleanupOrphanedWorktree(
     return { success: false, error: 'Deletion already in progress', errorType: 'conflict' };
   }
 
+  let releaseLocks: (() => void) | null = null;
   try {
+    releaseLocks = lockSessionsForDeletion(sessionManager, allSessionIds);
+    if (!releaseLocks) {
+      return { success: false, error: SESSION_BUSY_ERROR, errorType: 'conflict' };
+    }
+    // Which of them are live is read again under the lock: the lists above may be stale.
+    const sessionIds = allSessionIds.filter((sid) => sessionManager.getSession(sid));
+
     // 4. Kill PTYs — best-effort, do not fail the deletion on these errors.
     const killResults = await Promise.allSettled(
       sessionIds.map((sid) => sessionManager.killSessionWorkers(sid)),
@@ -270,47 +330,22 @@ async function cleanupOrphanedWorktree(
       return { success: false, error: message, sessionIds };
     }
 
-    // 6. Delete sessions: live ones through the normal path, paused ones
-    //    force-deleted directly from their persisted row (they have no live
-    //    in-memory session for `deleteSession` to operate on).
-    let sessionDeleteError: string | undefined;
-    if (sessionIds.length > 0 || pausedSessionIds.length > 0) {
-      const deleteErrors: string[] = [];
-      for (const sid of sessionIds) {
-        try {
-          await sessionManager.deleteSession(sid);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          logger.error({ repoId, worktreePath, sessionId: sid, error }, 'Failed to delete session after orphan cleanup');
-          deleteErrors.push(`${sid}: ${msg}`);
-        }
-      }
-      for (const sid of pausedSessionIds) {
-        try {
-          await sessionManager.forceDeleteSession(sid);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          logger.error({ repoId, worktreePath, sessionId: sid, error }, 'Failed to delete paused session after orphan cleanup');
-          deleteErrors.push(`${sid}: ${msg}`);
-        }
-      }
-      if (deleteErrors.length > 0) {
-        sessionDeleteError = deleteErrors.join('; ');
-      }
-    }
+    // 6. Delete the sessions, live and paused.
+    const sessionDeleteError = await deleteLockedSessions(sessionManager, allSessionIds, { repoId, worktreePath });
 
     logger.info(
-      { repoId, worktreePath, sessionIds, pausedSessionIds },
+      { repoId, worktreePath, sessionIds: allSessionIds },
       'Orphaned worktree cleaned up (repository row unregistered)',
     );
     return {
       success: true,
       ...(killErrors.length > 0 ? { killErrors } : {}),
       sessionDeleteError,
-      sessionIds: [...sessionIds, ...pausedSessionIds],
+      sessionIds: allSessionIds,
       openPrCheck: 'skipped-orphan-cleanup',
     };
   } finally {
+    releaseLocks?.();
     clearDeletionInProgress(worktreePath);
   }
 }
@@ -393,8 +428,7 @@ export async function deleteWorktree(
   const pausedSessions = (await sessionManager.getAllPausedSessions()).filter(
     (session: Session) => session.type === 'worktree' && session.locationPath === worktreePath,
   );
-  const sessionIds = matchingSessions.map(s => s.id);
-  const pausedSessionIds = pausedSessions.map(s => s.id);
+  const allSessionIds = [...matchingSessions, ...pausedSessions].map(s => s.id);
 
   // 3a. Main worktree protection: check if any matching session (live or
   // paused) is the main worktree
@@ -452,7 +486,17 @@ export async function deleteWorktree(
     return { success: false, error: 'Deletion already in progress', errorType: 'conflict' };
   }
 
+  let releaseLocks: (() => void) | null = null;
   try {
+    // 5a. Refuse, with the worktree untouched, while any of its sessions is
+    //     being resumed or converted; hold the locks until they are deleted.
+    releaseLocks = lockSessionsForDeletion(sessionManager, allSessionIds);
+    if (!releaseLocks) {
+      return { success: false, error: SESSION_BUSY_ERROR, errorType: 'conflict' };
+    }
+    // Which of them are live is read again under the lock: the lists above may be stale.
+    const sessionIds = allSessionIds.filter((sid) => sessionManager.getSession(sid));
+
     // 6a. Execute cleanup command if configured
     const cleanupCommandResult = await executeCleanupCommandIfConfigured(
       worktreeService,
@@ -498,47 +542,22 @@ export async function deleteWorktree(
       return { success: false, error: result.error || 'Failed to remove worktree', gitStatus, sessionIds, openPrCheck };
     }
 
-    // 6d. Delete sessions after successful worktree removal: live ones
-    //     through the normal path, paused ones force-deleted directly from
-    //     their persisted row (they have no live in-memory session for
-    //     `deleteSession` to operate on). A removal failure above never
-    //     reaches here, so no paused row is deleted when removal fails.
-    let sessionDeleteError: string | undefined;
-    if (sessionIds.length > 0 || pausedSessionIds.length > 0) {
-      const deleteErrors: string[] = [];
-      for (const sid of sessionIds) {
-        try {
-          await sessionManager.deleteSession(sid);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          logger.error({ repoId, worktreePath, sessionId: sid, error }, 'Failed to delete session after worktree removal');
-          deleteErrors.push(`${sid}: ${msg}`);
-        }
-      }
-      for (const sid of pausedSessionIds) {
-        try {
-          await sessionManager.forceDeleteSession(sid);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          logger.error({ repoId, worktreePath, sessionId: sid, error }, 'Failed to delete paused session after worktree removal');
-          deleteErrors.push(`${sid}: ${msg}`);
-        }
-      }
-      if (deleteErrors.length > 0) {
-        sessionDeleteError = deleteErrors.join('; ');
-      }
-    }
+    // 6d. Delete sessions, live and paused, after successful worktree
+    //     removal. A removal failure above never reaches here, so no session
+    //     is deleted when removal fails.
+    const sessionDeleteError = await deleteLockedSessions(sessionManager, allSessionIds, { repoId, worktreePath });
 
-    logger.info({ repoId, worktreePath, sessionIds, pausedSessionIds }, 'Worktree deletion completed');
+    logger.info({ repoId, worktreePath, sessionIds: allSessionIds }, 'Worktree deletion completed');
     return {
       success: true,
       cleanupCommandResult,
       ...(killErrors.length > 0 ? { killErrors } : {}),
       sessionDeleteError,
-      sessionIds: [...sessionIds, ...pausedSessionIds],
+      sessionIds: allSessionIds,
       openPrCheck,
     };
   } finally {
+    releaseLocks?.();
     clearDeletionInProgress(worktreePath);
   }
 }
