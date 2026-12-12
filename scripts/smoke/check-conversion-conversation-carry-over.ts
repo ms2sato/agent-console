@@ -18,7 +18,8 @@
  * and appends a block to each account's `~/.profile` (restored at the end) that
  * points the CLI at the stub. It therefore refuses to run (exit 2) unless the
  * image declares both accounts disposable in `FIXTURE_ACCOUNTS_FILE`, and when
- * either account already has `~/.claude` or `~/.claude.json`.
+ * either account already has `~/.claude`, `~/.claude.json` or one of the
+ * `~/claude-alt-*` directories it uses.
  *
  * What is asserted:
  *   - BEFORE: the previous owner's requests carry the first turn, and the turn
@@ -36,6 +37,11 @@
  *     the turn taken before it, and its subprocess runs as account A before and
  *     account B after. How the completion notice reaches it on resume is
  *     OBSERVED and printed, not asserted.
+ *   - Claude config directories other than `~/.claude`: one conversion with the
+ *     shared account's `CLAUDE_CONFIG_DIR` set by its login profile, and one
+ *     with it set by the repository's environment variables (a literal `$HOME`
+ *     path, so it expands to each account's own home). In both, the resumed
+ *     worker sends the carried turn.
  *
  * Recorded proxies (none is inside the carry-over chain under test):
  *   1. The model: a stub API. Substituted: what answers. Production-real: the
@@ -76,6 +82,8 @@ const USAGE =
 
 const CLI_DIR = '/opt/claude-cli';
 const STUB_API_KEY = 'sk-ant-stub-not-a-key';
+/** Everything under an account's home that Claude Code writes in this run. */
+const CLAUDE_STATE = ['.claude', '.claude.json', 'claude-alt-profile', 'claude-alt-repo'];
 /** What the resume digest is tagged with when it is written to a worker. */
 const DIGEST_TAG = '[internal:paused-digest]';
 
@@ -381,8 +389,7 @@ async function main(): Promise<number> {
             removals.run(`${account}'s ${name}`, () =>
               rmRecursiveAsUser(path.join(userHome, name), account, { timeoutMs: 60_000 }),
             );
-          await remove('.claude');
-          await remove('.claude.json');
+          for (const name of CLAUDE_STATE) await remove(name);
           if (profile === null) await remove('.profile');
           else {
             await removals.run(`${account}'s .profile`, async () => {
@@ -418,7 +425,8 @@ async function main(): Promise<number> {
     if (!osUserA || !osUserB) throw new SmokeSetupError('both accounts must exist; this smoke creates none');
     for (const account of [accountA, accountB]) {
       if (account === invokingName) throw new SmokeSetupError(`'${account}' is the invoking user; nothing would be elevated`);
-      const state = (await must(account, 'ls -d "$HOME/.claude" "$HOME/.claude.json" 2>/dev/null || true')).trim();
+      const listing = `ls -d ${CLAUDE_STATE.map((name) => `"$HOME/${name}"`).join(' ')} 2>/dev/null || true`;
+      const state = (await must(account, listing)).trim();
       if (state !== '') {
         throw new SmokeSetupError(`${account} already has Claude Code state (${state}); this smoke writes and removes it`);
       }
@@ -564,13 +572,13 @@ async function main(): Promise<number> {
     };
     const terminalTree = await makeWorktree('smoke-carry-terminal');
     const embeddedTree = await makeWorktree('smoke-carry-embedded');
-    const folders = [repo.path, terminalTree.path, embeddedTree.path];
+    const profileDirTree = await makeWorktree('smoke-carry-profile-dir');
+    const repoDirTree = await makeWorktree('smoke-carry-repo-dir');
+    const folders = [repo.path, terminalTree.path, embeddedTree.path, profileDirTree.path, repoDirTree.path];
+    const claudeConfig = buildClaudeConfig(STUB_API_KEY, [...new Set(folders.flatMap((f) => [f, realpathSync(f)]))]);
     for (const account of [accountA, accountB]) {
-      await must(
-        account,
-        'umask 077; cat > "$HOME/.claude.json"',
-        buildClaudeConfig(STUB_API_KEY, [...new Set(folders.flatMap((f) => [f, realpathSync(f)]))]),
-      );
+      // The shared account's config directory has to exist, as it does once the account has logged in.
+      await must(account, 'umask 077; mkdir -p "$HOME/.claude" && cat > "$HOME/.claude.json"', claudeConfig);
     }
 
     /** Wait for a request carrying every marker, then report which forbidden ones it also carries. */
@@ -717,6 +725,94 @@ async function main(): Promise<number> {
     check(staging === '', 'no staging is left in the shared account', staging);
     const original = (await must(accountA, `find "$HOME/.claude/projects" -name ${shellQuote(transcript)}`)).trim();
     check(original !== '', "the previous owner's transcript is still there", original !== '');
+
+    // =======================================================================
+    /**
+     * One conversion in which an account keeps its Claude files somewhere other
+     * than `~/.claude`. `dirs` are written as each account's shell expands them.
+     */
+    const carryBetweenConfigDirs = async (
+      label: string,
+      marker: string,
+      tree: { branch: string; path: string },
+      dirs: { from: string; to: string },
+    ): Promise<void> => {
+      console.log(`==> ${label}`);
+      try {
+        for (const [account, dir] of [[accountA, dirs.from], [accountB, dirs.to]] as const) {
+          // Without `CLAUDE_CONFIG_DIR` the CLI reads `~/.claude.json`, written above.
+          if (dir !== '$HOME/.claude') {
+            await must(account, `umask 077; mkdir -p "${dir}" && cat > "${dir}/.claude.json"`, claudeConfig);
+          }
+        }
+        const session = await context.sessionManager.createSession(
+          {
+            type: 'worktree',
+            repositoryId: repo.id,
+            worktreeId: tree.branch,
+            locationPath: tree.path,
+            agentId: 'claude-code-builtin',
+          },
+          { createdBy: userA.id },
+        );
+        sessionIds.push(session.id);
+        const workerId = session.workers.find((w) => w.type === 'agent')?.id;
+        if (!workerId) throw new SmokeSetupError('the session has no agent worker');
+        const running = await waitFor(async () => {
+          const records = await must(accountA, `ls "${dirs.from}/sessions" 2>/dev/null || true`);
+          return records.includes('.json') ? true : undefined;
+        }, 90_000);
+        if (!running) throw new SmokeSetupError(`no CLI of ${accountA} is running with its files in ${dirs.from}`);
+        await delay(6000);
+        const before = api_.requests.length;
+        context.sessionManager.writeWorkerInput(session.id, workerId, marker);
+        await delay(1000);
+        context.sessionManager.writeWorkerInput(session.id, workerId, '\r');
+        if (!(await turnRequest(before, [marker], [])).found) throw new SmokeSetupError(`the CLI never sent '${marker}'`);
+        await delay(6000);
+
+        const since = api_.requests.length;
+        const converted = await request('POST', `/api/sessions/${session.id}/convert-to-shared`);
+        const body = converted.body as { outcome?: string; error?: string } | null;
+        check(converted.status === 200 && body?.outcome === 'converted', `${label}: the conversion reports converted`, {
+          status: converted.status,
+          outcome: body?.outcome,
+          error: body?.error,
+        });
+        await turnRequest(since, [DIGEST_TAG], [], 150_000);
+        const first = checkFirstRequest(api_.requests.slice(since), DIGEST_TAG, [marker], []);
+        check(
+          first.found && first.missing.length === 0,
+          `${label}: the worker resumed as ${accountB} sees the carried conversation`,
+        );
+        const copied = (
+          await must(accountB, `grep -l ${shellQuote(marker)} "${dirs.to}"/projects/*/*.jsonl 2>/dev/null || true`)
+        ).trim();
+        check(copied !== '', `${label}: the conversation is under ${accountB}'s ${dirs.to}`, copied);
+      } catch (err) {
+        check(false, `${label} ran to its end`, errorText(err));
+      }
+    };
+
+    // The shared account's login profile alone: the two accounts then differ.
+    await must(accountB, 'cat >> "$HOME/.profile"', 'export CLAUDE_CONFIG_DIR="$HOME/claude-alt-profile"\n');
+    await carryBetweenConfigDirs("the shared account's config directory set by its login profile", 'TURN-PROFILE-DIR', profileDirTree, {
+      from: '$HOME/.claude',
+      to: '$HOME/claude-alt-profile',
+    });
+    await must(accountB, 'cat > "$HOME/.profile"', (touched.get(accountB) ?? '') + buildProfileBlock(stub.baseUrl, STUB_API_KEY, CLI_DIR));
+
+    // The repository's variable, left literal: the worker's shell expands it in each account.
+    const setEnvVars = async (envVars: string): Promise<void> => {
+      const updated = await request('PATCH', `/api/repositories/${repo.id}`, { envVars });
+      if (updated.status !== 200) throw new SmokeSetupError(`setting the repository variables returned ${updated.status}`);
+    };
+    await setEnvVars('CLAUDE_CONFIG_DIR=$HOME/claude-alt-repo');
+    await carryBetweenConfigDirs('the config directory set by the repository', 'TURN-REPO-DIR', repoDirTree, {
+      from: '$HOME/claude-alt-repo',
+      to: '$HOME/claude-alt-repo',
+    });
+    await setEnvVars('');
 
     // =======================================================================
     console.log('==> embedded claude-sdk worker: a turn, convert, resume, another turn');
