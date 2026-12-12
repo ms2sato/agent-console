@@ -1696,6 +1696,30 @@ that person can do on GitHub.
   when that repository is private and invisible to the token. Read access
   to public repositories is not a scope leak — test a write.
 
+### 3b. Claude's config directory (`CLAUDE_CONFIG_DIR`)
+
+Claude Code keeps its transcripts and settings in `CLAUDE_CONFIG_DIR`, or in
+`~/.claude` when that is unset. Which value a process gets depends on what
+kind of worker runs it, for a user other than the server's own:
+
+| Worker | A login profile and a repository environment variable both set it |
+|---|---|
+| Terminal agent (Claude Code) | the repository variable wins: it is exported after the login profile has run, and the agent's shell is not a login shell |
+| Plain terminal | the login profile wins: the shell is a login shell and reads the profile again, silently overriding the repository variable |
+| Embedded agent | only the login profile applies: repository variables are not given to embedded agents |
+
+What `~/.bashrc` sets overrides both in a terminal agent's shell. For the
+server's own user, a terminal agent also starts through a login shell, so
+there the login profile silently overrides the repository variable.
+
+Converting a session to a shared one reads this value for both accounts the
+way their workers get it, and copies from one directory to the other. It is
+refused, before the session is paused, when the value is not an absolute path,
+when both accounts end up with the same directory, when the running CLI keeps
+its files somewhere else than a new session would, or when the shared
+account's directory does not exist or does not belong to it. Logging the
+account in once (`claude`) creates that directory.
+
 ### 4. Bind repositories to a shared account
 
 Which repository's shared sessions run as which registered account is a
@@ -1743,6 +1767,44 @@ to the shared account (step 4), and create a worktree session with
 repository has a shared account bound). Confirm `whoami` in the session
 terminal reports the shared account and the agent responds via the
 configured vendor.
+
+### 6. A conversion refused after an earlier attempt
+
+Converting a personal session to a shared one copies its conversation into
+the shared account. Each conversion records what it is about to create, and
+the processes doing the copying, in
+`<AGENT_CONSOLE_HOME>/conversion-manifests/<sessionId>.jsonl`.
+
+- **"An earlier attempt to move this session is still copying. Retry later."**
+  A copy process is still alive. Nothing needs to be done: retry once it has
+  ended.
+- **"An earlier attempt to move this session did not stop cleanly. ..."** The
+  server killed a copy and could not confirm that it ended, or its record of a
+  copy cannot tell whether that process still runs. It will not remove anything
+  such a copy may still be writing. The message names a marker file,
+  `<AGENT_CONSOLE_HOME>/conversion-manifests/<sessionId>.stop-unconfirmed`.
+
+  1. **Check that no copy is running for the session.** The marker file and the
+     server log line `A conversation copy process could not be confirmed to have
+     ended` carry the process ids, where they are known. Look for those ids and
+     for the copy commands, and stop any that survive:
+
+     ```bash
+     ps -o pid,pgid,user,lstart,args -p <pid>,<pid>
+     pgrep -af 'tar .*(\.ac-carry-|-cf -)'
+     ```
+
+  2. **Remove the marker file, and only that file**, then convert again.
+
+  Do **not** delete the manifest (`<sessionId>.jsonl`, beside the marker), and
+  do not delete anything in the shared account's home. The next conversion
+  removes exactly what the manifest lists and continues; without the manifest
+  the leftovers cannot be told from the account's own files, and they refuse the
+  conversion.
+
+  If the marker file exists and the manifest does not, the conversion stays
+  refused until the marker file is removed: find out why the manifest is missing
+  first.
 
 ## Post-deploy Verification (smoke tests)
 

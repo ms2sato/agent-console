@@ -8,6 +8,7 @@ import {
   killAsUser,
   killProcessGroupAsUser,
   isProcessGroupAliveAsUser,
+  probeProcessGroupAsUser,
   discoverElevatedPgid,
   spawnAsUser,
   buildSpawnArgs,
@@ -1386,6 +1387,14 @@ describe('privilege-elevation', () => {
       expect(result.ownsProcessGroup).toBe(true);
     });
 
+    it('ownSession detaches the spawn on the direct branch, and leaves the command as it is', () => {
+      process.env.AUTH_MODE = 'none';
+      const captured: CapturedSpawn[] = [];
+      spawnAsUser({ username: null, command: 'echo hi', ownSession: true }, makeFakeSpawnForSpawnAsUser(captured));
+      expect(captured[0].options?.detached).toBe(true);
+      expect(captured[0].args).toEqual(['sh', '-c', 'echo hi']);
+    });
+
     it('omitting newProcessGroup leaves the spawn options and result unchanged', () => {
       process.env.AUTH_MODE = 'none';
       const captured: CapturedSpawn[] = [];
@@ -1496,6 +1505,14 @@ describe('privilege-elevation', () => {
         expect(run.result.elevatedGroup).toBe(true);
         expect(run.result.ownsProcessGroup).toBe(false);
         expect(run.spawned.options?.detached).toBeUndefined();
+      });
+
+      it('ownSession detaches the elevation wrapper itself, leaving the delivered command as it is', () => {
+        const run = spawnElevated({ command: 'whoami', ownSession: true });
+
+        expect(run.spawned.options?.detached).toBe(true);
+        expect(run.shellText()).toBe('whoami');
+        expect(run.result.elevatedGroup).toBe(false);
       });
 
       it('without newProcessGroup the command is delivered unwrapped and elevatedGroup is false', () => {
@@ -1870,6 +1887,86 @@ describe('privilege-elevation', () => {
       const result = await killProcessGroupAsUser(5, 'SIGTERM', 'alice', { runAsUserImpl: impl });
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toBe('no such process');
+    });
+  });
+
+  describe('probeProcessGroupAsUser', () => {
+    /** The token this invocation's status record must carry, written `@T` in the fixtures. */
+    const tokenOf = (command: string) => /AC_KILL(_[0-9a-f]+)?/.exec(command)![0];
+    const answering = (result: Partial<RunAsUserResult>): typeof runAsUser => {
+      return async (opts) => ({
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        cwdFailed: false,
+        ...result,
+        stdout: (result.stdout ?? '').replaceAll('@T', tokenOf(opts.command)),
+      });
+    };
+    const noSuchProcess = '@T:1:sh: 1: kill: No such process\n';
+
+    it('runs "kill -s 0" on the group as the user, with the given bound', async () => {
+      const captured: RunAsUserOpts[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        captured.push(opts);
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      await probeProcessGroupAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0]).toMatchObject({ username: 'alice', cwd: '/', timeoutMs: 777 });
+      expect(captured[0].command).toContain('kill -s 0 -- -4321');
+    });
+
+    for (const [when, result, state] of [
+      ['kill found no such process', { stdout: noSuchProcess }, 'gone'],
+      ['the group has a member', { stdout: '@T:0:\n' }, 'alive'],
+      ['kill may not signal it', { stdout: '@T:1:kill: Operation not permitted\n' }, 'unknown'],
+      ['only a login profile printed a record', { stdout: 'AC_KILL:1:kill: No such process\n' }, 'unknown'],
+      ["a login profile printed a record ahead of the check's", { stdout: 'AC_KILL:1:kill: No such process\n@T:0:\n' }, 'alive'],
+      ['there are two records', { stdout: `${noSuchProcess}@T:0:\n` }, 'unknown'],
+      ['the record is not whole', { stdout: '@T:\n' }, 'unknown'],
+      ['the probe never ran', { exitCode: 1, stderr: 'a password is required\n' }, 'unknown'],
+      ['the refusal names a missing process', { exitCode: 1, stderr: 'No such process\n' }, 'unknown'],
+      ['the probe timed out', { stdout: noSuchProcess, exitCode: 137, timedOut: true }, 'unknown'],
+      [
+        'the login output names a missing process and kill may not signal the group',
+        { stdout: 'motd: foo: No such process\n@T:1:kill: Operation not permitted\n' },
+        'unknown',
+      ],
+    ] as const) {
+      it(`is ${state} when ${when}`, async () => {
+        expect((await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: answering(result) })).state).toBe(state);
+      });
+    }
+
+    it('marks the record of each invocation with a token of its own', async () => {
+      const tokens: string[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        tokens.push(tokenOf(opts.command));
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: impl });
+      await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: impl });
+
+      expect(new Set(tokens).size).toBe(2);
+    });
+
+    it('says why it has no answer', async () => {
+      const refused = answering({ exitCode: 1, stderr: 'a password is required\n' });
+
+      expect(await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: refused })).toEqual({
+        state: 'unknown',
+        reason: 'the check did not run (exit code 1: a password is required)',
+      });
+    });
+
+    it('refuses a group id that is not a positive integer', async () => {
+      for (const bad of [0, -1, 1.5]) {
+        await expect(probeProcessGroupAsUser(bad, 'alice', { runAsUserImpl: answering({}) })).rejects.toThrow('positive integer');
+      }
     });
   });
 

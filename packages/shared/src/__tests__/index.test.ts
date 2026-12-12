@@ -2,6 +2,12 @@ import { describe, it, expect } from 'bun:test';
 import * as v from 'valibot';
 
 describe('shared index exports', () => {
+  it('should re-export the SDK session probe line format', async () => {
+    const mod = await import('../index.js');
+    expect(mod.parseSdkSessionProbeOutput(mod.formatSdkSessionProbeLine('found'))).toBe('found');
+    expect(mod.SDK_SESSION_PROBE_ARG).toBe('--probe-session');
+  });
+
   it('should re-export API_SCHEMA_VERSION as a 16-hex-char content hash', async () => {
     const mod = await import('../index.js');
     expect(typeof mod.API_SCHEMA_VERSION).toBe('string');

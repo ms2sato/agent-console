@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { access, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as v from 'valibot';
-import { EmbeddedAgentCommandSchema, type EmbeddedAgentEvent } from '@agent-console/shared';
+import { EmbeddedAgentCommandSchema, parseSdkSessionProbeOutput, type EmbeddedAgentEvent } from '@agent-console/shared';
 import {
   runLoop,
   readLinesFromReader,
@@ -3279,4 +3279,31 @@ describe('main bootstrap — outbound TLS wiring', () => {
     expect(bootstrap).toMatch(/createAdapter:\s*\(opts\)\s*=>\s*new OpenAIChatAdapter\(\{[^}]*fetchFn:\s*createOutboundFetch\(\)[^}]*\}\)/);
     expect(source).toMatch(/import \{ createOutboundFetch \} from '\.\/outbound-tls\.js';/);
   });
+});
+
+// ---------------------------------------------------------------------------
+// `--probe-session`: the server runs the entry this way as another OS user.
+// ---------------------------------------------------------------------------
+describe('main bootstrap — --probe-session mode', () => {
+  it('writes the SDK verdict to stderr, nothing to the protocol channel, and exits without running the loop', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'probe-session-'));
+    try {
+      const proc = Bun.spawn(
+        [process.execPath, mainPath, '--probe-session', '11111111-1111-4111-8111-111111111111', home],
+        { env: { ...process.env, CLAUDE_CONFIG_DIR: home }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+
+      expect(exitCode).toBe(0);
+      expect(stdout).toBe('');
+      expect(parseSdkSessionProbeOutput(stderr)).toBe('not-found');
+      expect(stderr).toContain('AC_SDK_SESSION_PROBE:not-found');
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

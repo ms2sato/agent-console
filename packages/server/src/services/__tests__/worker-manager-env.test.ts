@@ -230,6 +230,24 @@ describe('WorkerManager - AgentConsole env var injection', () => {
       expect(env!.AGENT_CONSOLE_REPOSITORY_ID).toBe('org/repo-name');
     });
 
+    it('gives the agent process the variables of its repository', async () => {
+      const worker = buildInternalAgentWorker();
+
+      await workerManager.activateAgentWorkerPty(worker, {
+        session: testSession,
+        sessionId: 'session-123',
+        locationPath: '/test/path',
+        repositoryEnvVars: { CLAUDE_CONFIG_DIR: '/srv/claude-config' },
+        username: 'testuser',
+        resolver: new SessionDataPathResolver('/test/config/_quick', '/test/config'),
+        agentId: 'claude-code',
+        startupIntent: 'fresh',
+        revived: false,
+      });
+
+      expect(getLastSpawnEnv()!.CLAUDE_CONFIG_DIR).toBe('/srv/claude-config');
+    });
+
     it('should not overwrite AGENT_CONSOLE vars with repository env vars', async () => {
       const worker = buildInternalAgentWorker({ id: 'real-worker' });
 

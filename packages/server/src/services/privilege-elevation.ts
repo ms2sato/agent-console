@@ -829,6 +829,50 @@ export async function isProcessGroupAliveAsUser(
 }
 
 /**
+ * What `kill -s 0` said about a process group. `gone` only when it ran and
+ * reported that there is no such process. `unknown` when it gave no answer: the
+ * elevation refused, the command timed out, or the group may not be signalled.
+ */
+export type ProcessGroupState = { state: 'gone' } | { state: 'alive' } | { state: 'unknown'; reason: string };
+
+/**
+ * Ask about process group `pgid` as `username`, for a caller that must not act
+ * until the group is gone; {@link isProcessGroupAliveAsUser} reads any non-zero
+ * exit as "no member left".
+ */
+export async function probeProcessGroupAsUser(
+  pgid: number,
+  username: string | null | undefined,
+  opts: { timeoutMs?: number; runAsUserImpl?: typeof runAsUser } = {},
+): Promise<ProcessGroupState> {
+  if (!Number.isInteger(pgid) || pgid <= 0) {
+    throw new Error(`probeProcessGroupAsUser: pgid must be a positive integer, got ${pgid}`);
+  }
+  const impl = opts.runAsUserImpl ?? runAsUser;
+  // The status record carries a token of this invocation, so only the command
+  // itself prints one and its presence says the probe ran; what `kill` said is
+  // taken from that record alone, as the rest of the output may hold anything a
+  // login profile prints.
+  const token = `AC_KILL_${crypto.randomUUID().replace(/-/g, '')}`;
+  const result = await impl({
+    username,
+    command: `LC_ALL=C; export LC_ALL; said=$(kill -s 0 -- -${pgid} 2>&1); status=$?; printf '\\n${token}:%s:%s\\n' "$status" "$(printf %s "$said" | tr '\\n' ' ')"`,
+    cwd: '/',
+    timeoutMs: opts.timeoutMs,
+  });
+  if (result.timedOut) return { state: 'unknown', reason: 'the check timed out' };
+  const records = result.stdout.split('\n').filter((line) => line.startsWith(`${token}:`));
+  const answer = records.length === 1 ? /^[^:]+:(\d+):(.*)$/.exec(records[0]!) : null;
+  if (!answer) {
+    return { state: 'unknown', reason: `the check did not run (exit code ${result.exitCode}: ${result.stderr.trim().slice(0, 200)})` };
+  }
+  const [, status, said] = answer;
+  if (status === '0') return { state: 'alive' };
+  if (said!.includes('No such process')) return { state: 'gone' };
+  return { state: 'unknown', reason: said!.slice(0, 200) };
+}
+
+/**
  * Discover the process-group id of the leader an elevated
  * `spawnAsUser({ newProcessGroup: true })` created, given the PID the server
  * holds (the elevation wrapper). Runs as the target user through
@@ -969,6 +1013,12 @@ export interface SpawnAsUserOpts {
    * `killProcessGroupAsUser`. `SpawnAsUserResult.elevatedGroup` reports it.
    */
   newProcessGroup?: boolean;
+  /**
+   * Spawn the process the server holds (the elevation wrapper when elevated) as
+   * the leader of a session of its own, so that everything started below it
+   * stays in that session until it calls `setsid` itself.
+   */
+  ownSession?: boolean;
 }
 
 /**
@@ -1094,6 +1144,9 @@ export function spawnAsUser(
       spawnOptions.env = { ...(opts.baseEnv ?? process.env), ...opts.env };
     }
   }
+
+  // Bun's `detached` is `setsid`.
+  if (opts.ownSession) spawnOptions.detached = true;
 
   // `Bun.spawn`'s discriminated return type narrows on the stdio options we
   // pass. We always request `'pipe'` for all three streams above, so the

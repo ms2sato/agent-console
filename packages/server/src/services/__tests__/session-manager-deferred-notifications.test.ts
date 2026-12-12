@@ -241,6 +241,25 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect(ptyFactory.instances.reduce((n, p) => n + p.writtenData.length, 0)).toBe(writesBefore);
     });
 
+    it('discardDeferredNotifications removes only the entries of that source, of that session', async () => {
+      const { manager } = await setup();
+      const target = await createSession(manager);
+      const other = await createSession(manager);
+      for (const session of [target, other]) {
+        await manager.pauseSession(session.id);
+        for (const path of ['/messages/drop.md', '/messages/keep.md']) {
+          await manager.deliverWorkerNotification(session.id, workerOfType(session, 'agent').id, messageParams(path), {
+            sourceId: path,
+          });
+        }
+      }
+
+      await manager.discardDeferredNotifications(target.id, '/messages/drop.md');
+
+      expect((await rowsOf(target.id)).map((r) => r.sourceId)).toEqual(['/messages/keep.md']);
+      expect((await rowsOf(other.id)).map((r) => r.sourceId)).toEqual(['/messages/drop.md', '/messages/keep.md']);
+    });
+
     it('a repository insert that throws returns deferral-failed (not not-found) and logs at error level', async () => {
       const failing: DeferredWorkerNotificationRepository = {
         insert: async () => { throw new Error('disk full'); },

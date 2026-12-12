@@ -38,6 +38,17 @@ export class TemplateExpansionError extends Error {
 }
 
 /**
+ * The variables an agent worker gets on top of the account's own environment.
+ * Whatever has to see what the worker sees merges them through here.
+ */
+export function agentWorkerEnvVars(
+  repositoryEnvVars: Record<string, string>,
+  templateEnv: Record<string, string>,
+): Record<string, string> {
+  return { ...repositoryEnvVars, ...templateEnv };
+}
+
+/**
  * Expand a command template by replacing placeholders
  *
  * Placeholders:
