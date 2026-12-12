@@ -3869,7 +3869,7 @@ detached
         expect(call.username).toBe('shared-acct');
         // Exact command: a truncated or wrong path in either position cannot satisfy it.
         expect(call.command).toBe(
-          `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED}; fi`,
+          `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
         );
       }
     });
@@ -3889,12 +3889,12 @@ detached
     it('strict: succeeds on exit 0 and sends the same command as the best-effort variant', async () => {
       const service = await newService();
 
-      await expect(service.ensureSafeDirectoryForUser('shared-acct', TRICKY_PATH)).resolves.toBeUndefined();
+      await expect(service.ensureSafeDirectoryForUser('shared-acct', TRICKY_PATH)).resolves.toEqual({ added: false });
 
       const call = runAsUserMock.calls.find((c) => c.command.includes('safe.directory'))!;
       expect(call.username).toBe('shared-acct');
       expect(call.command).toBe(
-        `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED}; fi`,
+        `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
       );
     });
 
@@ -3908,6 +3908,20 @@ detached
       expect((err as InternalError).statusCode).toBe(500);
       expect((err as InternalError).message).toContain('safe.directory');
       expect((err as InternalError).message).toContain('exit code 1: permission denied');
+    });
+
+    it('remove: unsets exactly that value as the given user, bounded, and throws when it fails', async () => {
+      const service = await newService();
+
+      await service.removeSafeDirectoryForUser('shared-acct', TRICKY_PATH);
+
+      const call = runAsUserMock.calls.find((c) => c.command.includes('safe.directory'))!;
+      expect(call.username).toBe('shared-acct');
+      expect(call.timeoutMs).toBe(10_000);
+      expect(call.command).toBe(`git config --global --fixed-value --unset-all safe.directory ${ESCAPED}`);
+
+      runAsUserMock.responder.fn = async () => ({ stdout: '', stderr: '', exitCode: 137, timedOut: true, cwdFailed: false });
+      await expect(service.removeSafeDirectoryForUser('shared-acct', '/wt/a')).rejects.toThrow('timed out');
     });
 
     it('strict: a timeout and a spawn failure also throw', async () => {

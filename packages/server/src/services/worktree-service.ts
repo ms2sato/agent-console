@@ -84,6 +84,9 @@ const WORKTREE_ADD_TIMEOUT_MS = 120000;
  */
 const WORKTREE_REMOVE_TIMEOUT_MS = 120000;
 
+/** Printed by the bootstrap when it wrote the entry rather than finding it. */
+const SAFE_DIRECTORY_ADDED_MARKER = 'AC_SAFE_DIRECTORY_ADDED';
+
 /**
  * Timeout for the per-user `safe.directory` bootstrap. Short — the command is
  * a pure local gitconfig write with no network or fs traversal.
@@ -816,7 +819,7 @@ export class WorktreeService {
    * callers (session ownership conversion) that must not proceed when the
    * entry cannot be established.
    */
-  async ensureSafeDirectoryForUser(username: string, repoPath: string): Promise<void> {
+  async ensureSafeDirectoryForUser(username: string, repoPath: string): Promise<{ added: boolean }> {
     const outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
     if (outcome.kind === 'spawn-failed') {
       const cause = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
@@ -829,14 +832,34 @@ export class WorktreeService {
         : `exit code ${result.exitCode}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ''}`;
       throw new InternalError(`Could not set up git trust (safe.directory) for the shared account: ${cause}`);
     }
-    logger.info({ username, repoPath }, 'safe.directory entry ensured for user');
+    const added = outcome.result.stdout.split('\n').includes(SAFE_DIRECTORY_ADDED_MARKER);
+    logger.info({ username, repoPath, added }, 'safe.directory entry ensured for user');
+    return { added };
+  }
+
+  /**
+   * Remove the entry again. Only for a caller that was told
+   * {@link ensureSafeDirectoryForUser} added it: an entry that was already
+   * there is the user's own.
+   */
+  async removeSafeDirectoryForUser(username: string, repoPath: string): Promise<void> {
+    const result = await this._runAsUser({
+      username,
+      command: `git config --global --fixed-value --unset-all safe.directory ${shellEscape(repoPath)}`,
+      timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
+    });
+    if (result.timedOut || result.exitCode !== 0) {
+      throw new InternalError(
+        `Could not remove the safe.directory entry: ${result.timedOut ? 'the command timed out' : `exit code ${result.exitCode}`}`,
+      );
+    }
   }
 
   private async runSafeDirectoryBootstrap(
     username: string,
     repoPath: string,
   ): Promise<
-    | { kind: 'ok' }
+    | { kind: 'ok'; result: RunAsUserResult }
     | { kind: 'spawn-failed'; error: unknown }
     | { kind: 'non-zero'; result: RunAsUserResult }
   > {
@@ -846,7 +869,7 @@ export class WorktreeService {
     // line-per-entry output with grep instead would split a path that contains
     // a newline into several patterns, and an entry for one of them would
     // wrongly skip the add.
-    const command = `if ! git config --global --fixed-value --get-all safe.directory ${escapedPath} >/dev/null 2>&1; then git config --global --add safe.directory ${escapedPath}; fi`;
+    const command = `if ! git config --global --fixed-value --get-all safe.directory ${escapedPath} >/dev/null 2>&1; then git config --global --add safe.directory ${escapedPath} && echo ${SAFE_DIRECTORY_ADDED_MARKER}; fi`;
     let result: RunAsUserResult;
     try {
       result = await this._runAsUser({
@@ -860,7 +883,7 @@ export class WorktreeService {
     if (result.timedOut || result.exitCode !== 0) {
       return { kind: 'non-zero', result };
     }
-    return { kind: 'ok' };
+    return { kind: 'ok', result };
   }
 
   /**

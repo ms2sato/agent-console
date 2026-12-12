@@ -41,7 +41,9 @@ import {
 import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import { createTestContext, shutdownAppContext } from '@agent-console/server/src/app-context';
 import type { AppContext } from '@agent-console/server/src/app-context';
-import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
+import { createMockPtyFactory, createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
+import { queueConversionMessage } from '@agent-console/server/src/services/conversion-message-queue';
+import { composeConversionCompleteMessage } from '@agent-console/server/src/services/conversion-prompts';
 import { SessionOwnershipConversionService } from '@agent-console/server/src/services/session-ownership-conversion-service';
 import { SingleUserMode } from '@agent-console/server/src/services/user-mode';
 import { SharedAccountRegistry } from '@agent-console/server/src/services/shared-account-registry';
@@ -68,6 +70,9 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
   let repositoryId: string;
   let testHome: string;
   let registry: SharedAccountRegistry;
+  let ptyFactory: ReturnType<typeof createMockPtyFactory>;
+  /** Contents of the messages the conversion stored for an agent. */
+  let sentMessages: string[];
 
   async function createWorktreeSession(createdBy: string): Promise<string> {
     const session = await ctx.sessionManager.createSession(
@@ -108,8 +113,12 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     });
 
     registry = SharedAccountRegistry.createDisabled();
+    ptyFactory = createMockPtyFactory();
+    sentMessages = [];
     ctx = await createTestContext({
-      ptyProvider: createMockPtyProvider(),
+      ptyProvider: ptyFactory.provider,
+      // Production constants wait seconds for a real CLI's output.
+      readiness: { minOutputBytes: 1, settleMs: 10, capMs: 2_000 },
       sharedAccountRegistry: registry,
       assertSpawnCwdFn: async () => {},
     });
@@ -148,11 +157,34 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       publishPausedSession: (id) => ctx.sessionManager.publishPersistedSessionAsPaused(id),
       resolveUsername: async () => TEST_AUTH_USER.username,
       // No second OS account here; the carry-over is covered by the server's own tests.
-      carryOverConversations: async () => ({ sdkSessionIds: new Map(), remove: async () => {} }),
-      deliverWorkerMessage: (id, workerId, content) => ctx.sessionManager.deliverWorkerMessageOnce(id, workerId, content),
+      carryOverConversations: async (input) => ({
+        sdkSessionIds: new Map(input.workers.map((w) => [w.id, w.sdkSessionId])),
+        remove: async () => {},
+      }),
+      findUncarriableReason: () => null,
+      getAgentPtyPid: () => null,
+      readLiveConversations: async () => new Map(),
+      countLiveProcesses: () => 0,
+      queueAgentMessage: (sessionId, workerId, content) =>
+        queueConversionMessage(
+          {
+            resolvePausedMessageTarget: (id) => ctx.sessionManager.resolvePausedMessageTarget(id),
+            sendMessage: (params) => {
+              sentMessages.push(params.content);
+              return ctx.interSessionMessageService.sendMessage(params);
+            },
+            deliverWorkerNotification: (s, w, params, options) =>
+              ctx.sessionManager.deliverWorkerNotification(s, w, params, options),
+            discardDeferredNotifications: (id, sourceId) => ctx.sessionManager.discardDeferredNotifications(id, sourceId),
+          },
+          sessionId,
+          workerId,
+          content,
+        ),
       wasPreparePromptSent: () => false,
       conditionalWakeups: ctx.conditionalWakeupManager,
-      bootstrapSafeDirectory: async () => {},
+      bootstrapSafeDirectory: async () => ({ added: false }),
+      removeSafeDirectory: async () => {},
     });
     // The caller is TEST_AUTH_USER: ctx.userMode authenticates as the process user.
     app = await createTestApp({
@@ -190,6 +222,48 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     expect(row.created_by).toBe(SHARED.id);
     expect(row.initiated_by).toBe(TEST_AUTH_USER.id);
   });
+
+  /** Waits for `condition`, producing output on the PTY meanwhile as a running CLI would. */
+  async function until(pty: () => ReturnType<typeof createMockPtyFactory>['instances'][number] | undefined, condition: () => boolean) {
+    for (let i = 0; i < 300 && !condition(); i++) {
+      pty()?.simulateData('.');
+      await Bun.sleep(20);
+    }
+    expect(condition()).toBe(true);
+  }
+
+  it('delivers the completion message to the resumed agent, and Restart All continues the same conversation and injects nothing', async () => {
+    const sessionId = await createWorktreeSession(TEST_AUTH_USER.id);
+    const { sdk_session_id: conversationId } = await ctx.db
+      .selectFrom('workers')
+      .select('sdk_session_id')
+      .where('session_id', '=', sessionId)
+      .where('type', '=', 'agent')
+      .executeTakeFirstOrThrow();
+    expect(conversationId).not.toBeNull();
+    const spawnedBefore = ptyFactory.instances.length;
+
+    const res = await convert(sessionId);
+    expect(((await res.json()) as ConvertBody).outcome).toBe('converted');
+
+    const resumed = () => ptyFactory.instances[spawnedBefore];
+    const typed = (pty: ReturnType<typeof resumed>) => pty?.writtenData.join('') ?? '';
+    await until(resumed, () => typed(resumed()).includes('About the conversion of this session'));
+    expect(sentMessages).toEqual([composeConversionCompleteMessage(SHARED.username)]);
+    expect(typed(resumed())).toContain(`--resume '${conversationId}'`);
+
+    const spawnedBeforeRestart = ptyFactory.instances.length;
+    await ctx.sessionManager.restartAllAgentWorkers({ kind: 'all' });
+
+    const restarted = () => ptyFactory.instances[spawnedBeforeRestart];
+    await until(restarted, () => typed(restarted()).includes(`--resume '${conversationId}'`));
+    // Long enough for a queued message to have been flushed at this readiness setting.
+    await Bun.sleep(200);
+    expect(ptyFactory.instances).toHaveLength(spawnedBeforeRestart + 1);
+    expect(typed(restarted())).not.toContain('About the conversion');
+    expect(typed(restarted())).not.toContain('conversion is complete');
+    expect(sentMessages).toHaveLength(1);
+  }, 15_000);
 
   it("refuses a caller who is not the session's owner with 403 and leaves the row unchanged", async () => {
     const sessionId = await createWorktreeSession(OTHER.id);

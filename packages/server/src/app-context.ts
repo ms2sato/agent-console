@@ -91,6 +91,7 @@ import { WorkerOutputFileManager } from './lib/worker-output-file.js';
 import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
+import { queueConversionMessage } from './services/conversion-message-queue.js';
 import { resolveRequestUsername } from './services/resolve-spawn-username.js';
 import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
@@ -314,9 +315,12 @@ function buildSessionOwnershipConversionService(deps: {
   agentManager: AgentManager;
   embeddedAgentManager: EmbeddedAgentManager;
   userRepository: UserRepository;
+  interactiveProcessManager: InteractiveProcessManager;
+  interSessionMessageService: InterSessionMessageService;
 }): SessionOwnershipConversionService {
   const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
   const { agentManager, embeddedAgentManager, userRepository } = deps;
+  const { interactiveProcessManager, interSessionMessageService } = deps;
   const carryOver = new ConversationCarryOver({
     // The same fallback to the default agent the activation applies.
     getContinueTemplate: (agentId) =>
@@ -342,14 +346,34 @@ function buildSessionOwnershipConversionService(deps: {
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
     resolveUsername: (userId) => resolveRequestUsername(userId, userRepository, { toolName: 'convert-to-shared' }),
+    findUncarriableReason: (workers) => carryOver.findUncarriableReason(workers),
+    getAgentPtyPid: (sessionId, workerId) => {
+      const worker = sessionManager.getWorker(sessionId, workerId);
+      return worker?.type === 'agent' ? (worker.pty?.pid ?? null) : null;
+    },
+    readLiveConversations: (input) => carryOver.readLiveConversations(input),
     carryOverConversations: (input) => carryOver.carry(input),
-    deliverWorkerMessage: (sessionId, workerId, content) =>
-      sessionManager.deliverWorkerMessageOnce(sessionId, workerId, content),
+    countLiveProcesses: (sessionId) =>
+      interactiveProcessManager.listProcesses(sessionId).filter((process) => process.status === 'running').length +
+      interactiveProcessManager.getPendingSpawnCountForSession(sessionId),
+    queueAgentMessage: (sessionId, workerId, content) =>
+      queueConversionMessage(
+        {
+          resolvePausedMessageTarget: (id) => sessionManager.resolvePausedMessageTarget(id),
+          sendMessage: (params) => interSessionMessageService.sendMessage(params),
+          deliverWorkerNotification: (s, w, params, options) => sessionManager.deliverWorkerNotification(s, w, params, options),
+          discardDeferredNotifications: (id, sourceId) => sessionManager.discardDeferredNotifications(id, sourceId),
+        },
+        sessionId,
+        workerId,
+        content,
+      ),
     // No prepare step exists, so no agent is ever asked to prepare.
     wasPreparePromptSent: () => false,
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
+    removeSafeDirectory: (username, path) => worktreeService.removeSafeDirectoryForUser(username, path),
   });
 }
 
@@ -867,6 +891,8 @@ export async function createAppContext(
       agentManager,
       embeddedAgentManager,
       userRepository,
+      interactiveProcessManager,
+      interSessionMessageService,
     }),
   };
 }
@@ -1283,6 +1309,8 @@ export async function createTestContext(
       agentManager,
       embeddedAgentManager,
       userRepository,
+      interactiveProcessManager,
+      interSessionMessageService,
     }),
   };
 }

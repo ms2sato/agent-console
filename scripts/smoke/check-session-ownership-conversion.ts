@@ -44,8 +44,9 @@
  *                       workers' rendered commands carry a NEW session id and
  *                       contain neither a bare `-c`, nor `--resume`, nor the
  *                       fresh-start sentinel; exactly one worker's command
- *                       carries the handoff (its prompt file holds the handoff
- *                       text); both PTYs run as B (unprivileged stat of
+ *                       carries the completion message (neither has a transcript,
+ *                       so the recipient starts fresh and gets it as its first
+ *                       prompt); both PTYs run as B (unprivileged stat of
  *                       /proc/<pid> on the deepest descendant); the artifact
  *                       moved with the session and the artifact URL serves the
  *                       same bytes before and after.
@@ -757,6 +758,7 @@ async function main(): Promise<number> {
     const { SqliteUserRepository } = await import('../../packages/server/src/repositories/sqlite-user-repository.js');
     const { createWorktreeWithSession } = await import('../../packages/server/src/services/worktree-creation-service.js');
     const { FRESH_START_SDK_SESSION_ID } = await import('../../packages/server/src/services/startup-intent.js');
+    const { composeConversionCompleteMessage } = await import('../../packages/server/src/services/conversion-prompts.js');
     const { SessionOwnershipConversionService: ConversionServiceClass } = await import(
       '../../packages/server/src/services/session-ownership-conversion-service.js'
     );
@@ -1009,9 +1011,11 @@ async function main(): Promise<number> {
         check(forbidden.length === 0, `${label}: command has no bare -c, no --resume, no fresh-start sentinel`, { forbidden, command: r.command });
       }
       const withPrompt = spawns.filter((r) => extractPromptFilePath(r.command ?? '') !== null);
-      check(withPrompt.length === 1, `${label}: exactly one worker's command carries the handoff prompt`, withPrompt.length);
+      check(withPrompt.length === 1, `${label}: exactly one worker's command carries the completion message prompt`, withPrompt.length);
       return spawns;
     };
+
+    const completionMessage = composeConversionCompleteMessage(accountB);
 
     const gitStatusAs = (account: string, cwd: string) =>
       privilegeElevation.runAsUser({ username: account, command: 'git status --porcelain', cwd, timeoutMs: 60_000 });
@@ -1072,18 +1076,18 @@ async function main(): Promise<number> {
       if (promptPath) {
         const read = await privilegeElevation.runAsUser({ username: accountB, command: `cat ${shellQuote(promptPath)}`, cwd: '/', timeoutMs: 30_000 });
         check(
-          read.exitCode === 0 && read.stdout.includes('This session was converted from a personal session to a shared session.'),
-          "the recipient's prompt file (written as B) holds the handoff text",
+          read.exitCode === 0 && read.stdout.includes(completionMessage),
+          "the recipient's prompt file (written as B) holds the completion message",
           { exitCode: read.exitCode, head: read.stdout.slice(0, 80) },
         );
         check(promptPath.includes(s.workerIds[0]), "the prompt file belongs to the first-created worker", promptPath);
         // Delivery, observed at the receiving process: the agent (running as B) read the prompt.
         const received = await waitFor(async () => {
           const r = await privilegeElevation.runAsUser({ username: accountB, command: `cat ${shellQuote(receivedPath)}`, cwd: '/', timeoutMs: 30_000 });
-          return r.exitCode === 0 && r.stdout.includes('This session was converted') ? r.stdout : undefined;
+          return r.exitCode === 0 && r.stdout.includes(completionMessage) ? r.stdout : undefined;
         }, 30_000);
-        const receivedCount = typeof received === 'string' ? received.split('This session was converted from a personal session to a shared session.').length - 1 : 0;
-        check(receivedCount === 1, 'the agent process under B received the handoff prompt exactly once (it read the prompt it was given)', { receivedCount });
+        const receivedCount = typeof received === 'string' ? received.split(completionMessage).length - 1 : 0;
+        check(receivedCount === 1, 'the agent process under B received the completion message exactly once (it read the prompt it was given)', { receivedCount });
       } else {
         check(false, 'a prompt file path could be read from the recipient command', withPrompt?.command);
       }
@@ -1188,6 +1192,15 @@ async function main(): Promise<number> {
       void convert(s.sessionId).catch(() => {}); // intentionally never awaited
       const reached = await waitFor(() => (suspended ? true : undefined), 60_000);
       context.sessionManager.resumeSessionAsConversionContinuation = realResume;
+      // While the conversion holds the lock, an ordinary resume is refused.
+      currentCaller = userA;
+      const refused = await jsonPost(`/api/sessions/${s.sessionId}/resume`);
+      check(refused.status !== 200, '(d) an ordinary resume is refused while the conversion holds the lock', refused.status);
+      check(
+        context.sessionManager.getSession(s.sessionId) === undefined && spawnLog.length === mark,
+        '(d) the refused resume loaded no session and started no PTY',
+        spawnLog.length - mark,
+      );
       // The shared session-lifecycle lock (PR #2401) that convert() acquired
       // for this call is never released by it: convert()'s own finally only
       // runs after run() returns, and run() is stuck forever on the
@@ -1206,7 +1219,6 @@ async function main(): Promise<number> {
       check(context.sessionManager.getSession(s.sessionId) === undefined, 'the session is paused (not in memory) under B', 'paused');
       check(spawnLog.slice(mark).filter((r) => r.type === 'agent' && r.username === accountB).length === 0, 'no PTY has been started as B yet', 0);
 
-      currentCaller = userA;
       const resume = await jsonPost(`/api/sessions/${s.sessionId}/resume`);
       check(resume.status === 200, 'the ordinary resume route returns 200', resume.status);
       checkFreshStartSpawns('(d)', mark, 2, preIds);
@@ -1272,7 +1284,7 @@ async function main(): Promise<number> {
       });
       const gatedDeps = {
         ...baseDeps,
-        bootstrapSafeDirectory: async (username: string, dir: string): Promise<void> => {
+        bootstrapSafeDirectory: async (username: string, dir: string) => {
           reachedBarrier++;
           if (reachedBarrier >= 2) openBarrier();
           await barrier;

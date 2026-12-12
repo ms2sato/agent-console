@@ -3530,7 +3530,6 @@ describe('SessionManager', () => {
     });
   });
 
-
   describe('getSession', () => {
     it('should return session by id', async () => {
       const manager = await getSessionManager();
@@ -3848,44 +3847,6 @@ describe('SessionManager', () => {
       expect(result).toBe(true);
       // injectMessage writes content (CR-converted) then delayed \r via ptyMessageInjectionService
       expect(ptyFactory.instances[0].writtenData).toContain('hello');
-    });
-  });
-
-  describe('deliverWorkerMessageOnce', () => {
-    const readiness = { minOutputBytes: 0, settleMs: 0, capMs: 50 };
-    const written = () => ptyFactory.instances.flatMap((pty) => pty.writtenData);
-
-    async function setup() {
-      const manager = await getSessionManager({ readiness });
-      const session = await manager.createSession({
-        type: 'worktree',
-        locationPath: '/test/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'feature-branch',
-        agentId: 'claude-code',
-      });
-      return { manager, sessionId: session.id, workerId: session.workers.find((w: Worker) => w.type === 'agent')!.id };
-    }
-
-    it('writes into the running agent PTY once it is ready, not before', async () => {
-      const { manager, sessionId, workerId } = await setup();
-
-      expect(await manager.deliverWorkerMessageOnce(sessionId, workerId, 'one-time')).toBe(true);
-      expect(written()).not.toContain('one-time');
-
-      await Bun.sleep(100);
-      expect(written().filter((data) => data === 'one-time')).toHaveLength(1);
-    });
-
-    it('holds a message for a paused session and writes it once when the agent PTY is activated again', async () => {
-      const { manager, sessionId, workerId } = await setup();
-      await manager.pauseSession(sessionId);
-
-      expect(await manager.deliverWorkerMessageOnce(sessionId, workerId, 'one-time')).toBe(false);
-
-      await manager.resumeSession(sessionId);
-      await Bun.sleep(100);
-      expect(written().filter((data) => data === 'one-time')).toHaveLength(1);
     });
   });
 

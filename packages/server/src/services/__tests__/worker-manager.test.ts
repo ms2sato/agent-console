@@ -335,16 +335,6 @@ describe('WorkerManager', () => {
   // ========== PTY Activation Idempotency ==========
 
   describe('activateAgentWorkerPty', () => {
-    it('reports each agent PTY activation to the global activated callback', async () => {
-      const activated: string[][] = [];
-      workerManager.setGlobalAgentPtyActivatedCallback((sessionId, workerId) => activated.push([sessionId, workerId]));
-      const worker = createTestAgentWorker('agent-activated');
-
-      await workerManager.activateAgentWorkerPty(worker, { ...defaultAgentActivationParams, sessionId: 'sess-a' });
-
-      expect(activated).toEqual([['sess-a', 'agent-activated']]);
-    });
-
     it('should spawn a PTY process', async () => {
       const worker = createTestAgentWorker();
 

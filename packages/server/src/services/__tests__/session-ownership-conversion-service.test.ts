@@ -33,6 +33,7 @@ import {
   type CarryOverInput,
 } from '../conversation-carry-over.js';
 import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from '../conversion-prompts.js';
+import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
   createClaudeHomes,
   transcriptLine,
@@ -80,8 +81,9 @@ describe('SessionOwnershipConversionService', () => {
   let live: Set<string>;
   let wakeups: ConditionalWakeupInfo[];
   let carryInputs: CarryOverInput[];
-  let delivered: Array<{ workerId: string; content: string; owner: string | null }>;
-  let workerStarts: boolean;
+  /** Messages queued for the paused session, with the owner at the time and whether it was paused. */
+  let queued: Array<{ workerId: string; content: string; owner: string | null; paused: boolean }>;
+  let processCount: number;
   let prepareSent: boolean;
   let resumeResults: Array<'ok' | 'null' | 'throw'>;
   let ownerSeenByResume: Array<string | null>;
@@ -99,8 +101,8 @@ describe('SessionOwnershipConversionService', () => {
     live = new Set([SID]);
     wakeups = [];
     carryInputs = [];
-    delivered = [];
-    workerStarts = true;
+    queued = [];
+    processCount = 0;
     prepareSent = false;
     resumeResults = [];
     ownerSeenByResume = [];
@@ -313,10 +315,21 @@ describe('SessionOwnershipConversionService', () => {
           },
         };
       },
-      deliverWorkerMessage: async (id, workerId, content) => {
+      findUncarriableReason: () => null,
+      getAgentPtyPid: () => null,
+      readLiveConversations: async () => new Map(),
+      countLiveProcesses: () => processCount,
+      queueAgentMessage: async (id, workerId, content) => {
+        const paused = !live.has(id);
         const row = await db.selectFrom('sessions').where('id', '=', id).select('created_by').executeTakeFirst();
-        delivered.push({ workerId, content, owner: row?.created_by ?? null });
-        return workerStarts;
+        queued.push({ workerId, content, owner: row?.created_by ?? null, paused });
+        const label = content === CONVERSION_ROLLED_BACK_MESSAGE ? 'rolled-back-notice' : 'completion';
+        calls.push(`queue:${label}`);
+        return {
+          discard: async () => {
+            calls.push(`discard:${label}`);
+          },
+        };
       },
       wasPreparePromptSent: () => prepareSent,
       conditionalWakeups: {
@@ -330,6 +343,10 @@ describe('SessionOwnershipConversionService', () => {
       },
       bootstrapSafeDirectory: async (username, p) => {
         calls.push(`safe-directory:${username}:${p}`);
+        return { added: true };
+      },
+      removeSafeDirectory: async (username, p) => {
+        calls.push(`remove-safe-directory:${username}:${p}`);
       },
       now: () => FIXED_NOW,
       ...overrides,
@@ -625,9 +642,8 @@ describe('SessionOwnershipConversionService', () => {
       expect(String(err.message)).toContain('forced failure');
       expect(await dump()).toEqual(before);
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
-      // An abandoned copy is allowed to remain (it is unreferenced and a retry reuses it); if it is there it is identical.
-      const copy = await readArtifactFile(SHARED, 'art-1');
-      expect(copy === null || copy === '<p>one</p>').toBe(true);
+      // Nothing was converted, so nothing stays with the shared account.
+      expect(await readArtifactFile(SHARED, 'art-1')).toBeNull();
       expect(calls).not.toContain('cancel-wakeups');
       // The session was paused for the conversion and is resumed, as its previous owner.
       expect(calls.filter((c) => c === 'resume')).toHaveLength(1);
@@ -652,14 +668,14 @@ describe('SessionOwnershipConversionService', () => {
       }).convert(SID, CALLER);
 
       expect(result.outcome).toBe('converted');
-      // The first attempt's copy was reused, not rewritten.
-      expect(copies).toEqual(['skipped-exists']);
+      // The first attempt removed its copy, so this one writes it again.
+      expect(copies).toEqual(['copied']);
       expect(await ownerOf('artifacts', 'art-1')).toBe(SHARED);
       expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
       expect(await readArtifactFile(PREV, 'art-1')).toBeNull();
     });
 
-    it('lost race: the compare-and-set updates zero rows, nothing is deleted, and the winner’s files survive', async () => {
+    it('lost race to another account: the compare-and-set updates zero rows, only this request’s own copy is removed, and the winner’s files survive', async () => {
       await seedWorktreeSession();
       await addArtifact('art-1', PREV, SID, '<p>one</p>');
       const deleted: string[] = [];
@@ -682,7 +698,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(err).toBeInstanceOf(SessionConversionConflictError);
       expect(err.statusCode).toBe(409);
       expect(err.code).toBe('session_conversion_conflict');
-      expect(deleted).toEqual([]);
+      expect(deleted).toEqual([`${SHARED}/art-1`]);
       expect(calls).not.toContain('cancel-wakeups');
       expect((await sessionRow()).created_by).toBe(OTHER);
       expect(await ownerOf('artifacts', 'art-1')).toBe(OTHER);
@@ -803,6 +819,7 @@ describe('SessionOwnershipConversionService', () => {
       const service = makeService({
         bootstrapSafeDirectory: async () => {
           await db.updateTable('repositories').set({ shared_account_user_id: null }).where('id', '=', REPO_ID).execute();
+          return { added: false };
         },
       });
       const err = await service.convert(SID, CALLER).catch((e) => e);
@@ -876,9 +893,10 @@ describe('SessionOwnershipConversionService', () => {
       expect(await readArtifactFile(SHARED, 'art-2')).toBeNull();
       // First resume saw the shared account, the second the previous owner.
       expect(ownerSeenByResume).toEqual([SHARED, PREV]);
-      // The copied conversations are removed, and no completion message was sent.
+      // The copied conversations and the queued completion message are removed.
       expect(calls.filter((c) => c === 'remove-carried')).toHaveLength(1);
-      expect(delivered).toEqual([]);
+      expect(calls).toContain('discard:completion');
+      expect(queued.map((q) => q.content)).toEqual([composeConversionCompleteMessage(SHARED_USERNAME)]);
     });
 
     it('tells a prepared agent about the rollback, with the rollback wording', async () => {
@@ -886,7 +904,10 @@ describe('SessionOwnershipConversionService', () => {
       prepareSent = true;
       resumeResults = ['null', 'ok'];
       await makeRollbackService().convert(SID, CALLER);
-      expect(delivered).toEqual([{ workerId: 'w-embedded', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV }]);
+      // The completion message is withdrawn before the notice is queued, both before the resume.
+      expect(queued[1]).toEqual({ workerId: 'w-embedded', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV, paused: true });
+      const order = ['queue:completion', 'resume', 'discard:completion', 'queue:rolled-back-notice', 'resume'];
+      expect(calls.filter((c) => order.includes(c))).toEqual(order);
     });
 
     it('a resume that throws is handled the same way', async () => {
@@ -949,6 +970,9 @@ describe('SessionOwnershipConversionService', () => {
       expect((await sessionRow()).created_by).toBe(SHARED);
       expect(await ownerOf('artifacts', 'art-1')).toBe(SHARED);
       expect(attempt).toBe(1); // no resume as the previous owner was attempted
+      // The session still belongs to the shared account: it keeps what it needs.
+      expect(calls).not.toContain('remove-carried');
+      expect(calls).not.toContain('discard:completion');
     });
 
     it('a failure of the second resume is reported as "ownership reverted, session paused"', async () => {
@@ -982,37 +1006,159 @@ describe('SessionOwnershipConversionService', () => {
       expect((await sessionRow()).created_by).toBe(SHARED);
       // A rollback that did not get to the rows leaves the files where the rows point.
       expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
+      expect(calls).not.toContain('remove-carried');
+      expect(calls).not.toContain('discard:completion');
     });
   });
 
-  // ---------- recipient did not start ----------
+  // ---------- refused before anything is paused ----------
 
-  describe('the recipient of the completion message did not start', () => {
-    it('reports converted-handoff-pending, keeps the ownership change and rolls nothing back', async () => {
+  describe('refused before anything is paused', () => {
+    async function expectRefused(overrides: Partial<SessionOwnershipConversionDeps>, message: string) {
+      const before = await dump();
+
+      const err = await makeService(overrides).convert(SID, CALLER).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ValidationError);
+      expect(err.statusCode).toBe(400);
+      expect(err.message).toContain(message);
+      expect(calls).not.toContain('pause');
+      expect(calls).not.toContain('carry');
+      expect(await dump()).toEqual(before);
+    }
+
+    it('while a run_process process is running, and accepted once it has exited', async () => {
       await seedWorktreeSession();
-      workerStarts = false;
+      processCount = 1;
+      await expectRefused({}, '1 running process(es) started with run_process');
 
-      const result = await makeService().convert(SID, CALLER);
+      processCount = 0;
+      expect((await makeService().convert(SID, CALLER)).outcome).toBe('converted');
+    });
+
+    it('when a terminal agent worker has no stored conversation id', async () => {
+      await seedWorktreeSession({
+        workers: [defaultAgentWorker('w-agent-1', '2026-01-01T00:00:01.000Z', { sdkSessionId: null })],
+      });
+      const carryOver = new ConversationCarryOver({
+        getContinueTemplate: () => 'claude {{conversationId:+--resume}}',
+        getEmbeddedEngine: () => 'claude-sdk',
+        getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
+      });
+
+      await expectRefused(
+        { findUncarriableReason: (workers) => carryOver.findUncarriableReason(workers) },
+        'could not be carried over',
+      );
+    });
+
+    it('when a running CLI says its conversation cannot be told', async () => {
+      await seedWorktreeSession();
+      await expectRefused(
+        {
+          getAgentPtyPid: () => 4321,
+          readLiveConversations: async () => {
+            throw new ConversationCarryOverError('a dialog is open');
+          },
+        },
+        'a dialog is open',
+      );
+    });
+
+    it("when the previous owner has no resolvable OS account", async () => {
+      await seedWorktreeSession();
+      await expectRefused({ resolveUsername: async () => null }, 'could not be resolved');
+    });
+
+    it("when looking up the previous owner's account hangs, and the lock is released", async () => {
+      await seedWorktreeSession();
+      await expectRefused({ resolveUsername: () => new Promise<never>(() => {}), timeouts: { usernameMs: 50 } }, 'could not be resolved');
+      expect(lifecycleLocks.size).toBe(0);
+    });
+  });
+
+  // ---------- a recipient with no conversation yet ----------
+
+  describe('a terminal recipient with no conversation yet', () => {
+    const noConversation: Partial<SessionOwnershipConversionDeps> = {
+      carryOverConversations: async (input) => ({
+        sdkSessionIds: new Map(input.workers.map((w) => [w.id, FRESH_START_SDK_SESSION_ID])),
+        remove: async () => {},
+      }),
+    };
+
+    async function seed() {
+      await seedWorktreeSession({
+        workers: [
+          defaultAgentWorker('w-agent-1', '2026-01-01T00:00:01.000Z', { deliverInitialPromptOnActivation: false }),
+          defaultAgentWorker('w-agent-2', '2026-01-01T00:00:02.000Z'),
+        ],
+        initialPrompt: 'original task',
+        initialPromptDelivered: false,
+      });
+    }
+
+    const resumedWith = (activated: boolean, initialPromptDelivered?: boolean) => async (id: string) => {
+      live.add(id);
+      const workers = [{ id: 'w-agent-1', type: 'agent', activated }] as unknown as Session['workers'];
+      return { session: buildWorktreeSession({ id, workers, initialPromptDelivered }) as Session };
+    };
+
+    it('gets the completion message as its first prompt, with the pending original prompt, and nothing is queued', async () => {
+      await seed();
+
+      const result = await makeService(noConversation).convert(SID, CALLER);
+
+      expect(result.outcome).toBe('converted');
+      const row = await sessionRow();
+      expect(row.initial_prompt).toBe(`${composeConversionCompleteMessage(SHARED_USERNAME)}\n\n---\n\noriginal task`);
+      expect(row.initial_prompt_delivered).toBe(0);
+      const workers = await db.selectFrom('workers').where('session_id', '=', SID).selectAll().orderBy('id').execute();
+      expect(workers.map((w) => w.deliver_initial_prompt_on_activation)).toEqual([1, 0]);
+      expect(queued).toEqual([]);
+    });
+
+    it('a resume failure writes the original prompt fields back', async () => {
+      await seed();
+      const before = await dump();
+      resumeResults = ['null', 'ok'];
+
+      const result = await makeService(noConversation).convert(SID, CALLER);
+
+      expect(result.outcome).toBe('rolled-back');
+      expect(await dump()).toEqual(before);
+    });
+
+    it('reports converted-handoff-pending when it did not start and the prompt is still owed', async () => {
+      await seed();
+
+      const result = await makeService({ ...noConversation, resumeSession: resumedWith(false) }).convert(SID, CALLER);
 
       expect(result.outcome).toBe('converted-handoff-pending');
       if (result.outcome !== 'converted-handoff-pending') throw new Error('unreachable');
-      expect(result.message).toContain('will be sent when it next starts');
+      expect(result.message).toContain('will be delivered when that agent next starts');
       expect(result.handoffWorkerId).toBe('w-agent-1');
-      expect(result.session.id).toBe(SID);
       expect((await sessionRow()).created_by).toBe(SHARED);
-      expect(calls.filter((c) => c === 'resume')).toHaveLength(1);
       expect(calls).not.toContain('remove-carried');
     });
 
-    it('a delivery that throws does not undo or hide the committed conversion', async () => {
-      await seedWorktreeSession();
-      const result = await makeService({
-        deliverWorkerMessage: async () => {
-          throw new Error('boom');
-        },
-      }).convert(SID, CALLER);
-      expect(result.outcome).toBe('converted-handoff-pending');
-      expect((await sessionRow()).created_by).toBe(SHARED);
+    it('is converted when it started, or when the prompt was already delivered', async () => {
+      await seed();
+      expect((await makeService({ ...noConversation, resumeSession: resumedWith(true) }).convert(SID, CALLER)).outcome).toBe('converted');
+
+      await repo.delete(SID);
+      await seed();
+      live.add(SID);
+      expect((await makeService({ ...noConversation, resumeSession: resumedWith(false, true) }).convert(SID, CALLER)).outcome).toBe('converted');
+    });
+
+    it('a recipient that carries a conversation is converted even when it did not start: the message stays queued', async () => {
+      await seed();
+
+      const result = await makeService({ resumeSession: resumedWith(false) }).convert(SID, CALLER);
+
+      expect(result.outcome).toBe('converted');
+      expect(queued).toHaveLength(1);
     });
   });
 
@@ -1070,9 +1216,11 @@ describe('SessionOwnershipConversionService', () => {
       const result = await makeService().convert(SID, CALLER);
 
       expect(result.outcome === 'converted' && result.handoffWorkerId).toBe('w-embedded');
-      expect(delivered).toEqual([
-        { workerId: 'w-embedded', content: composeConversionCompleteMessage(SHARED_USERNAME), owner: SHARED },
+      expect(queued).toEqual([
+        { workerId: 'w-embedded', content: composeConversionCompleteMessage(SHARED_USERNAME), owner: SHARED, paused: true },
       ]);
+      // Queued before the resume, which is what delivers it.
+      expect(calls.indexOf('queue:completion')).toBeLessThan(calls.indexOf('resume'));
     });
 
     it('a session with no agent worker converts with nothing carried and no message, even after a prepare', async () => {
@@ -1084,7 +1232,46 @@ describe('SessionOwnershipConversionService', () => {
       expect(result.outcome === 'converted' && result.handoffWorkerId).toBeNull();
       expect((await sessionRow()).created_by).toBe(SHARED);
       expect(carryInputs).toEqual([]);
-      expect(delivered).toEqual([]);
+      expect(queued).toEqual([]);
+    });
+
+    it('a message that cannot be queued does not undo or hide the committed conversion', async () => {
+      await seedWorktreeSession();
+      const result = await makeService({
+        queueAgentMessage: async () => {
+          throw new Error('boom');
+        },
+      }).convert(SID, CALLER);
+      expect(result.outcome).toBe('converted');
+      expect((await sessionRow()).created_by).toBe(SHARED);
+    });
+
+    it('reads which conversation each running terminal CLI is in before pausing, and passes it to the carry-over', async () => {
+      await seedWorktreeSession({
+        workers: [
+          defaultAgentWorker('w-running', '2026-01-01T00:00:01.000Z'),
+          defaultAgentWorker('w-stopped', '2026-01-01T00:00:02.000Z'),
+          buildPersistedEmbeddedAgentWorker({ id: 'w-embedded', createdAt: '2026-01-01T00:00:03.000Z', sdkSessionId: 'c' }),
+        ],
+      });
+      const reads: unknown[] = [];
+
+      await makeService({
+        getAgentPtyPid: (_sessionId, workerId) => (workerId === 'w-running' ? 4321 : null),
+        readLiveConversations: async (input) => {
+          calls.push('read-live');
+          reads.push(input);
+          return new Map([['w-running', 'live-conversation']]);
+        },
+      }).convert(SID, CALLER);
+
+      expect(reads).toEqual([{ workers: [{ id: 'w-running', ptyPid: 4321 }], username: `os-${PREV}`, cwd: LOCATION }]);
+      expect(calls.indexOf('read-live')).toBeLessThan(calls.indexOf('pause'));
+      expect(carryInputs[0]!.workers.map((w) => [w.id, w.liveSessionId])).toEqual([
+        ['w-running', 'live-conversation'],
+        ['w-stopped', undefined],
+        ['w-embedded', undefined],
+      ]);
     });
 
     it('selectHandoffRecipient prefers the first-created embedded agent, else the first-created terminal agent, else none', () => {
@@ -1120,20 +1307,17 @@ describe('SessionOwnershipConversionService', () => {
       return (input) => carryOver.carry(input);
     }
 
-    async function expectRolledBack(result: Awaited<ReturnType<SessionOwnershipConversionService['convert']>>, before: unknown) {
-      expect(result.outcome).toBe('rolled-back');
-      if (result.outcome !== 'rolled-back') throw new Error('unreachable');
-      expect(result.message).toContain('could not be carried over');
-      expect(result.cancelledWakeups).toEqual([]);
-      expect(result.movedArtifactIds).toEqual([]);
-      expect(result.movedBookmarkIds).toEqual([]);
-      expect(result.handoffWorkerId).toBeNull();
+    /** Nothing was converted: the request fails with the reason and the session runs as before. */
+    async function expectNotConverted(service: SessionOwnershipConversionService, before: unknown) {
+      const err = await withinTwoSeconds(service.convert(SID, CALLER).then(() => null, (e) => e));
+      expect(err).toBeInstanceOf(ValidationError);
+      expect(err.message).toContain('Nothing was converted');
       expect(await dump()).toEqual(before as Awaited<ReturnType<typeof dump>>);
       expect(ownerSeenByResume).toEqual([PREV]);
       expect(calls).not.toContain('cancel-wakeups');
       expect(calls.some((c) => c.startsWith('safe-directory:'))).toBe(false);
       expect(await readArtifactFile(SHARED, 'art-1')).toBeNull();
-      return result.message;
+      return err.message as string;
     }
 
     async function seed() {
@@ -1142,78 +1326,11 @@ describe('SessionOwnershipConversionService', () => {
       return dump();
     }
 
-    it('rolls back with the copy failure as the reason, leaving nothing in the shared account', async () => {
-      const before = await seed();
-      const carry = await realCarryOver();
-      await homes.write(SHARED_USERNAME, 'projects', 'a file where the directory has to be');
-
-      const result = await makeService({ carryOverConversations: carry }).convert(SID, CALLER);
-
-      expect(await expectRolledBack(result, before)).toContain('could not be copied');
-      expect(await homes.files(SHARED_USERNAME)).toEqual(['projects']);
-      expect(delivered).toEqual([]); // no prepare was ever asked for
-    });
-
-    it('rolls back with the verification failure as the reason and removes the copy', async () => {
-      const before = await seed();
-      const carry = await realCarryOver(`${transcriptLine('old-conversation-w-agent-1')}\n{"cut`);
-
-      const result = await makeService({ carryOverConversations: carry }).convert(SID, CALLER);
-
-      expect(await expectRolledBack(result, before)).toContain('could not be verified');
-      expect(await homes.files(SHARED_USERNAME)).toEqual([]);
-    });
-
-    it('tells an agent that was asked to prepare that the conversion was rolled back', async () => {
-      prepareSent = true;
-      await seed();
-
-      await makeService({
-        carryOverConversations: async () => {
-          throw new ConversationCarryOverError('nope');
-        },
-      }).convert(SID, CALLER);
-
-      expect(delivered).toEqual([{ workerId: 'w-agent-1', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV }]);
-    });
-
-    it('is rolled-back-paused when the session cannot be resumed', async () => {
-      const before = await seed();
-      resumeResults = ['null'];
-
-      const result = await makeService({
-        carryOverConversations: async () => {
-          throw new ConversationCarryOverError('nope');
-        },
-      }).convert(SID, CALLER);
-
-      expect(result.outcome).toBe('rolled-back-paused');
-      if (result.outcome !== 'rolled-back-paused') throw new Error('unreachable');
-      expect(result.message).toContain('nope');
-      expect(result.message).toContain('could not be resumed');
-      expect(await dump()).toEqual(before);
-    });
-
-    it('is rolled-back-paused, without resuming, when the session was not running', async () => {
-      await seed();
-      live.clear();
-
-      const result = await makeService({
-        carryOverConversations: async () => {
-          throw new ConversationCarryOverError('nope');
-        },
-      }).convert(SID, CALLER);
-
-      expect(result.outcome).toBe('rolled-back-paused');
-      expect(calls).not.toContain('resume');
-    });
-
-    it('rolls back when the previous owner has no resolvable OS account', async () => {
-      const before = await seed();
-      const result = await makeService({ resolveUsername: async () => null }).convert(SID, CALLER);
-      expect(await expectRolledBack(result, before)).toContain('could not be resolved');
-      expect(carryInputs).toEqual([]);
-    });
+    const failingCarry: Partial<SessionOwnershipConversionDeps> = {
+      carryOverConversations: async () => {
+        throw new ConversationCarryOverError('nope');
+      },
+    };
 
     const never = () => new Promise<never>(() => {});
 
@@ -1226,7 +1343,61 @@ describe('SessionOwnershipConversionService', () => {
         }),
       ]);
 
-    it('rolls back when the copy hangs, and releases the lock for the next resume', async () => {
+    it('fails with the copy failure as the reason, leaving nothing in the shared account', async () => {
+      const before = await seed();
+      const carry = await realCarryOver();
+      await homes.write(SHARED_USERNAME, 'projects', 'a file where the directory has to be');
+
+      const message = await expectNotConverted(makeService({ carryOverConversations: carry }), before);
+
+      expect(message).toContain('could not be copied');
+      expect(await homes.files(SHARED_USERNAME)).toEqual(['projects']);
+      expect(queued).toEqual([]); // no prepare was ever asked for
+    });
+
+    it('fails with the verification failure as the reason and removes the copy', async () => {
+      const before = await seed();
+      const carry = await realCarryOver(`${transcriptLine('old-conversation-w-agent-1')}\n{"cut`);
+
+      const message = await expectNotConverted(makeService({ carryOverConversations: carry }), before);
+
+      expect(message).toContain('could not be verified');
+      expect(await homes.files(SHARED_USERNAME)).toEqual([]);
+    });
+
+    it('tells an agent that was asked to prepare, through the message the resume delivers', async () => {
+      prepareSent = true;
+      const before = await seed();
+
+      await expectNotConverted(makeService(failingCarry), before);
+
+      expect(queued).toEqual([{ workerId: 'w-agent-1', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV, paused: true }]);
+      expect(calls.indexOf('queue:rolled-back-notice')).toBeLessThan(calls.indexOf('resume'));
+    });
+
+    it('says so when the session cannot be resumed', async () => {
+      const before = await seed();
+      resumeResults = ['null'];
+
+      const err = await makeService(failingCarry).convert(SID, CALLER).catch((e) => e);
+
+      expect(err.statusCode).toBe(400);
+      expect(err.message).toContain('nope');
+      expect(err.message).toContain('could not be resumed');
+      expect(await dump()).toEqual(before);
+    });
+
+    it('does not resume a session that was not running', async () => {
+      await seed();
+      live.clear();
+
+      const err = await makeService(failingCarry).convert(SID, CALLER).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ValidationError);
+      expect(calls).not.toContain('resume');
+    });
+
+    it('fails when the copy hangs, and releases the lock for the next resume', async () => {
       const before = await seed();
       await homes.write(`os-${PREV}`, transcriptPathOf('old-conversation-w-agent-1'), `${transcriptLine('old-conversation-w-agent-1')}\n`);
       const hung = new ConversationCarryOver({
@@ -1243,18 +1414,11 @@ describe('SessionOwnershipConversionService', () => {
         releaseLifecycleLock: (id) => released.push(id),
       });
 
-      expect(await expectRolledBack(await service.convert(SID, CALLER), before)).toContain('timed out');
+      expect(await expectNotConverted(service, before)).toContain('timed out');
       expect(released).toEqual([SID]);
     }, 10_000);
 
-    it("rolls back when looking up the previous owner's account hangs", async () => {
-      const before = await seed();
-      const service = makeService({ resolveUsername: never, timeouts: { usernameMs: 50 } });
-
-      expect(await expectRolledBack(await withinTwoSeconds(service.convert(SID, CALLER)), before)).toContain('could not be resolved');
-    });
-
-    it('rolls back, keeping the copies, when the owner check before removing them hangs', async () => {
+    it('keeps the copies when the owner check before removing them hangs', async () => {
       const before = await seed();
       const sessionsRead = db.selectFrom.bind(db);
       let hang = false;
@@ -1283,27 +1447,54 @@ describe('SessionOwnershipConversionService', () => {
       expect(calls).not.toContain('remove-carried');
     });
 
-    it('reports the message as pending when starting its recipient hangs', async () => {
+    it('is still converted when queueing the message hangs', async () => {
       await seed();
-      const service = makeService({ deliverWorkerMessage: never, timeouts: { deliveryMs: 50 } });
+      const service = makeService({ queueAgentMessage: never, timeouts: { deliveryMs: 50 } });
 
-      expect((await withinTwoSeconds(service.convert(SID, CALLER))).outcome).toBe('converted-handoff-pending');
+      expect((await withinTwoSeconds(service.convert(SID, CALLER))).outcome).toBe('converted');
     });
 
-    it('removes the copied conversations when a later step fails before the commit', async () => {
+    it('removes the conversations, artifact copies and safe.directory entry when a later step fails before the commit', async () => {
       await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
       await injectFault('workers-update');
 
       await makeService().convert(SID, CALLER).catch(() => {});
 
       expect(calls).toContain('remove-carried');
+      expect(calls).toContain(`remove-safe-directory:${SHARED_USERNAME}:${LOCATION}`);
+      expect(await readArtifactFile(SHARED, 'art-1')).toBeNull();
     });
 
-    it('leaves them when another conversion won the race: they are at the same paths as its own', async () => {
+    it('keeps a safe.directory entry that was there before this conversion', async () => {
       await seedWorktreeSession();
+      await injectFault('workers-update');
+
+      await makeService({ bootstrapSafeDirectory: async () => ({ added: false }) }).convert(SID, CALLER).catch(() => {});
+
+      expect(calls).toContain('remove-carried');
+      expect(calls.some((c) => c.startsWith('remove-safe-directory:'))).toBe(false);
+    });
+
+    it('keeps an artifact copy that was there before this conversion', async () => {
+      await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
+      await writeArtifactFile(SHARED, 'art-1', '<p>one</p>');
+      await injectFault('workers-update');
+
+      await makeService().convert(SID, CALLER).catch(() => {});
+
+      expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
+    });
+
+    it('leaves everything when another conversion won the race: it is at the same paths as its own', async () => {
+      await seedWorktreeSession();
+      await addArtifact('art-1', PREV, SID, '<p>one</p>');
       const service = makeService({
-        bootstrapSafeDirectory: async () => {
+        copyArtifactFileImpl: async (from, to, id) => {
+          const result = await copyArtifactFile(from, to, id);
           await db.updateTable('sessions').set({ created_by: SHARED }).where('id', '=', SID).execute();
+          return result;
         },
       });
 
@@ -1311,6 +1502,8 @@ describe('SessionOwnershipConversionService', () => {
 
       expect(err).toBeInstanceOf(SessionConversionConflictError);
       expect(calls).not.toContain('remove-carried');
+      expect(calls.some((c) => c.startsWith('remove-safe-directory:'))).toBe(false);
+      expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
     });
   });
 
@@ -1423,6 +1616,7 @@ describe('SessionOwnershipConversionService', () => {
         bootstrapSafeDirectory: async (username, p) => {
           calls.push(`safe-directory:${username}:${p}`);
           req.owner = (await sessionRow()).created_by;
+          return { added: true };
         },
       });
       await service.convert(SID, CALLER);

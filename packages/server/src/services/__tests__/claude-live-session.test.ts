@@ -1,0 +1,207 @@
+/**
+ * The CLI's per-process session record, read by the real script: real record
+ * files (see `claude-home-fixtures.ts`), real processes and the real `/proc`.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { $ } from 'bun';
+import * as path from 'node:path';
+import { readLiveConversation } from '../claude-live-session.js';
+import { createClaudeHomes, type ClaudeHomes } from '../../__tests__/utils/claude-home-fixtures.js';
+import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
+
+const USER = 'alice';
+const ID = '11111111-1111-4111-8111-111111111111';
+
+/** A PTY stand-in: a shell that started some processes and waits for them. */
+interface Tree {
+  root: number;
+  children: number[];
+}
+
+describe('readLiveConversation', () => {
+  let homes: ClaudeHomes;
+  let cwd: string;
+  const trees: Tree[] = [];
+
+  beforeEach(async () => {
+    await assertRealFs('claude-live-session');
+    homes = createClaudeHomes();
+    cwd = path.join(homes.root, 'worktree');
+    await $`mkdir -p ${cwd}`.quiet();
+  });
+
+  afterEach(async () => {
+    for (const { root, children } of trees.splice(0)) {
+      for (const pid of [...children, root]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+    await homes.cleanup();
+  });
+
+  /** A shell running `body`, which must print one line of pids. */
+  async function tree(body = 'sleep 30 & echo $!; wait'): Promise<Tree> {
+    const shell = Bun.spawn(['sh', '-c', body], { stdout: 'pipe' });
+    const reader = shell.stdout.getReader();
+    const { value } = await reader.read();
+    reader.releaseLock();
+    const children = new TextDecoder().decode(value).trim().split(/\s+/).map(Number);
+    const started = { root: shell.pid, children };
+    trees.push(started);
+    return started;
+  }
+
+  /** Field 22 of the process's stat line. */
+  async function startTime(pid: number): Promise<string> {
+    const stat = await Bun.file(`/proc/${pid}/stat`).text();
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!;
+  }
+
+  async function record(pid: number, overrides: Record<string, unknown> = {}, file = `${pid}.json`) {
+    await homes.write(
+      USER,
+      `sessions/${file}`,
+      JSON.stringify({
+        pid,
+        sessionId: ID,
+        cwd,
+        procStart: await startTime(pid).catch(() => '1'),
+        version: '2.1.346',
+        kind: 'interactive',
+        status: 'idle',
+        ...overrides,
+      }),
+    );
+  }
+
+  function read(ptyPid: number, overrides: Partial<Parameters<typeof readLiveConversation>[0]> = {}) {
+    return readLiveConversation({
+      username: USER,
+      ptyPid,
+      cwd,
+      timeoutMs: 5_000,
+      runAsUserImpl: homes.runAsUserImpl,
+      ...overrides,
+    });
+  }
+
+  const live = (sessionId = ID) => ({ kind: 'live' as const, sessionId });
+  const NONE = { kind: 'none' as const };
+
+  it('accepts the record of a process below the PTY root', async () => {
+    const { root, children } = await tree();
+    await record(children[0]!);
+    expect(await read(root)).toEqual(live());
+  });
+
+  it('accepts the record of the PTY root itself', async () => {
+    const { root } = await tree();
+    await record(root);
+    expect(await read(root)).toEqual(live());
+  });
+
+  it('accepts a record that names the directory by its physical path', async () => {
+    const { root, children } = await tree();
+    await $`ln -s ${cwd} ${path.join(homes.root, 'link')}`.quiet();
+    await record(children[0]!);
+    expect(await read(root, { cwd: path.join(homes.root, 'link') })).toEqual(live());
+  });
+
+  it('ignores the record of a dead process', async () => {
+    const { root, children } = await tree();
+    await record(children[0]!);
+    process.kill(children[0]!, 'SIGKILL');
+    await Bun.sleep(100);
+    expect(await read(root)).toEqual(NONE);
+  });
+
+  it('ignores a process outside the PTY tree', async () => {
+    const mine = await tree();
+    const other = await tree();
+    await record(other.children[0]!);
+    expect(await read(mine.root)).toEqual(NONE);
+    // Control: the same record counts for its own tree.
+    expect(await read(other.root)).toEqual(live());
+  });
+
+  for (const [what, overrides] of [
+    ['a start time of another process', { procStart: '1' }],
+    ['another working directory', { cwd: '/somewhere/else' }],
+    ['another pid than its file name', { pid: 1 }],
+    ['no session id', { sessionId: undefined }],
+    ['a session id that is not a plain id', { sessionId: '../x' }],
+    ['a process that is not interactive', { kind: 'print' }],
+  ] as const) {
+    it(`ignores a record with ${what}`, async () => {
+      const { root, children } = await tree();
+      await record(children[0]!, overrides);
+      expect(await read(root)).toEqual(NONE);
+    });
+  }
+
+  it('ignores a record that is not JSON', async () => {
+    const { root, children } = await tree();
+    await homes.write(USER, `sessions/${children[0]}.json`, '{"pid":');
+    expect(await read(root)).toEqual(NONE);
+  });
+
+  it('ignores a record that cannot be read', async () => {
+    const { root, children } = await tree();
+    await record(children[0]!);
+    await $`chmod 000 ${path.join(homes.homeOf(USER), `sessions/${children[0]}.json`)}`.quiet();
+    expect(await read(root)).toEqual(NONE);
+  });
+
+  it('finds nothing when there are no records', async () => {
+    const { root } = await tree();
+    expect(await read(root)).toEqual(NONE);
+  });
+
+  it('finds nothing when the records cannot be read in time', async () => {
+    const { root, children } = await tree();
+    await record(children[0]!);
+    const hang: typeof homes.runAsUserImpl = (opts) => homes.runAsUserImpl({ ...opts, command: 'sleep 30' });
+    expect(await read(root, { timeoutMs: 200, runAsUserImpl: hang })).toEqual(NONE);
+  }, 10_000);
+
+  it('refuses while a dialog is open', async () => {
+    const { root, children } = await tree();
+    await record(children[0]!, { status: 'waiting', waitingFor: 'dialog open' });
+    expect(await read(root)).toEqual({ kind: 'refused', reason: expect.stringContaining('close the dialog and try again') });
+  });
+
+  for (const [what, overrides] of [
+    ['waiting for a permission prompt', { status: 'waiting', waitingFor: 'permission prompt' }],
+    ['waiting for something unknown', { status: 'waiting', waitingFor: 'a new thing' }],
+    ['in an unknown status', { status: 'dreaming', waitingFor: 'dialog open' }],
+    ['without a status', { status: undefined }],
+    ['with a status of another type', { status: 7, waitingFor: {} }],
+  ] as const) {
+    it(`accepts a record ${what}`, async () => {
+      const { root, children } = await tree();
+      await record(children[0]!, overrides);
+      expect(await read(root)).toEqual(live());
+    });
+  }
+
+  it('takes the worker\'s own CLI over a `claude` it started itself', async () => {
+    const { root, children } = await tree(
+      `sh -c 'sleep 30 & echo $$ $!; wait' & wait`,
+    );
+    const [outer, nested] = children as [number, number];
+    await record(outer);
+    await record(nested, { sessionId: 'nested' });
+    expect(await read(root)).toEqual(live());
+  });
+
+  it('refuses when two unrelated processes of the PTY each have a record', async () => {
+    const { root, children } = await tree('sleep 30 & a=$!; sleep 30 & echo $a $!; wait');
+    await record(children[0]!);
+    await record(children[1]!, { sessionId: 'second' });
+    expect(await read(root)).toEqual({ kind: 'refused', reason: expect.stringContaining('more than one Claude process') });
+  });
+});

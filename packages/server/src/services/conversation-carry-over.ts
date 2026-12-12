@@ -6,6 +6,8 @@
  *
  * No root and no chown: the files are archived as the owning account and
  * extracted as the receiving one, streamed from one process into the other.
+ * The receiving side unpacks into a staging directory, refuses anything but
+ * plain files and directories of the conversation, and never overwrites.
  * Either everything is carried and verified, or this throws after removing what
  * it had copied.
  *
@@ -16,6 +18,7 @@
 
 import {
   discoverElevatedPgid,
+  isProcessGroupAliveAsUser,
   killProcessGroupAsUser,
   runAsUser,
   spawnAsUser,
@@ -29,27 +32,31 @@ import {
   resolveConversationTip,
   runMarkedScript,
 } from './claude-conversation-tip.js';
+import { readLiveConversation } from './claude-live-session.js';
 import {
   SDK_SESSION_PROBE_ARG,
   parseSdkSessionProbeOutput,
   type SdkSessionProbe,
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
+import { ValidationError } from '../lib/errors.js';
 
 const logger = createLogger('conversation-carry-over');
 
 const SCRIPT_TIMEOUT_MS = 30_000;
 const COPY_TIMEOUT_MS = 120_000;
 const PROBE_TIMEOUT_MS = 30_000;
-/** Bound of each command that kills a timed-out copy's processes. */
+/** Bound of each command that kills a timed-out copy's processes, and of the wait for them to end. */
 const KILL_TIMEOUT_MS = 5_000;
+const KILL_POLL_MS = 100;
 
 /** A worker's template placeholder through which a resume names the conversation. */
 const CONVERSATION_ID_PLACEHOLDER = /\{\{conversationId(:\+[^}]*)?\}\}/;
 
-export class ConversationCarryOverError extends Error {
-  constructor(message: string) {
-    super(message);
+/** A 4xx, so that the client reads it as a refusal and shows the reason. */
+export class ConversationCarryOverError extends ValidationError {
+  constructor(reason: string) {
+    super(`The conversation could not be carried over (${reason}). Nothing was converted.`);
     this.name = 'ConversationCarryOverError';
   }
 }
@@ -60,6 +67,10 @@ export interface CarryOverWorker {
   sdkSessionId: string | null;
   agentId: string | null;
   embeddedAgentId: string | null;
+  /** When the worker was created (ISO 8601). */
+  createdAt: string;
+  /** What the CLI that was running in the worker recorded for itself; see `readLiveConversations`. */
+  liveSessionId?: string;
 }
 
 export interface CarryOverInput {
@@ -92,6 +103,8 @@ export interface ConversationCarryOverDeps {
     copyMs?: number;
     /** The embedded-agent probe process. */
     probeMs?: number;
+    /** The wait for a killed copy process and its group to end. */
+    killMs?: number;
   };
 }
 
@@ -112,6 +125,49 @@ export class ConversationCarryOver {
     return this.deps.timeouts?.scriptMs ?? SCRIPT_TIMEOUT_MS;
   }
 
+  /**
+   * Why a terminal agent worker cannot be carried over at all, or null. Needs
+   * no process, so it is checked before anything is touched.
+   */
+  findUncarriableReason(workers: Array<Pick<CarryOverWorker, 'id' | 'type' | 'sdkSessionId' | 'agentId'>>): string | null {
+    for (const worker of workers) {
+      if (worker.type !== 'agent' || isFreshStartSdkSessionId(worker.sdkSessionId)) continue;
+      const template = this.deps.getContinueTemplate(worker.agentId);
+      if (!template || !CONVERSATION_ID_PLACEHOLDER.test(template)) {
+        return `worker ${worker.id}: its agent's continue command does not take a conversation id, so the conversation cannot be resumed`;
+      }
+      if (worker.sdkSessionId === null) {
+        return `worker ${worker.id}: it has no recorded conversation id, so the conversation to carry over cannot be determined`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The conversation each running terminal worker's CLI says it is in. Must be
+   * called before the session is paused. A worker without an entry is resolved
+   * from the transcripts.
+   */
+  async readLiveConversations(input: {
+    workers: Array<{ id: string; ptyPid: number }>;
+    username: string;
+    cwd: string;
+  }): Promise<Map<string, string>> {
+    const live = new Map<string, string>();
+    for (const worker of input.workers) {
+      const record = await readLiveConversation({
+        username: input.username,
+        ptyPid: worker.ptyPid,
+        cwd: input.cwd,
+        timeoutMs: this.scriptTimeoutMs,
+        runAsUserImpl: this.deps.runAsUserImpl,
+      });
+      if (record.kind === 'refused') throw new ConversationCarryOverError(`worker ${worker.id}: ${record.reason}`);
+      if (record.kind === 'live') live.set(worker.id, record.sessionId);
+    }
+    return live;
+  }
+
   async carry(input: CarryOverInput): Promise<CarriedConversations> {
     const copied: string[] = [];
     const remove = () => this.removeCopied(input.toUsername, copied);
@@ -122,7 +178,9 @@ export class ConversationCarryOver {
       }
     } catch (err) {
       await remove();
-      throw err;
+      if (err instanceof ConversationCarryOverError) throw err;
+      logger.error({ err }, 'Carrying a conversation over failed unexpectedly');
+      throw new ConversationCarryOverError(err instanceof Error ? err.message : 'unknown error');
     }
     return { sdkSessionIds, remove };
   }
@@ -144,25 +202,33 @@ export class ConversationCarryOver {
       if (storedId === null) return null;
       engine = embeddedEngine;
     } else {
-      const template = this.deps.getContinueTemplate(worker.agentId);
-      if (!template || !CONVERSATION_ID_PLACEHOLDER.test(template)) {
-        throw fail("its agent's continue command does not take a conversation id, so the conversation cannot be resumed");
-      }
-      if (storedId === null) {
-        throw fail('it has no recorded conversation id, so the conversation to carry over cannot be determined');
-      }
+      const reason = this.findUncarriableReason([worker]);
+      if (reason !== null) throw new ConversationCarryOverError(reason);
     }
+    // Ruled out above for both kinds of worker.
+    if (storedId === null) throw fail('it has no recorded conversation id');
 
     const tip = await resolveConversationTip({
       storedSessionId: storedId,
       username: input.fromUsername,
-      requireClearLinkingVersion: engine === 'terminal',
+      liveSessionId: worker.liveSessionId,
+      // An embedded worker's id is reported to the server by the running session itself.
+      unexplainedCheck:
+        engine === 'terminal'
+          ? {
+              otherStoredIds: input.workers
+                .filter((other) => other.id !== worker.id)
+                .flatMap((other) => (other.sdkSessionId === null ? [] : [other.sdkSessionId])),
+              workerSpawnedAt: worker.createdAt,
+              cwd: input.cwd,
+            }
+          : undefined,
       timeoutMs: this.scriptTimeoutMs,
       runAsUserImpl: this.deps.runAsUserImpl,
     });
     if (tip.kind === 'failed') throw fail(tip.reason);
     if (tip.kind === 'no-conversation') {
-      // An embedded worker's id is reported by a running session, so a missing transcript is a loss.
+      // A missing transcript of an embedded worker's reported id is a loss.
       if (engine !== 'terminal') throw fail(`the transcript of conversation ${storedId} was not found`);
       return FRESH_START_SDK_SESSION_ID;
     }
@@ -241,31 +307,54 @@ export class ConversationCarryOver {
     copied: string[],
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<void> {
-    const items = await this.listConversationItems(input.fromUsername, conversation, fail);
+    const listed = await this.listConversationItems(input.fromUsername, conversation, fail);
+    // Two workers can refer to the same shell snapshot.
+    const items = listed.filter((item) => !copied.includes(item));
+    if (items.length === 0) return;
     const existing = await this.findExisting(input.toUsername, items, fail);
+    if (existing.size > 0) {
+      throw fail(`the shared account already has ${[...existing][0]}, which is not overwritten`);
+    }
+    const staging = `.ac-carry-${crypto.randomUUID()}`;
     // Recorded before the copy, so that a copy cut short is still removed.
-    copied.push(...items.filter((item) => !existing.has(item)));
+    const recorded = [staging, ...items];
+    copied.push(...recorded);
+    const forget = (entries: string[]) => {
+      for (const entry of entries) copied.splice(copied.indexOf(entry), 1);
+    };
 
     const archive = [CLAUDE_HOME_ASSIGNMENT, 'cd "$H" || exit 3', `tar -cf - -- ${items.map(shellEscape).join(' ')}`];
-    // `-p` keeps the modes of what is archived; the umask covers the directories created on the way.
-    const extract = [CLAUDE_HOME_ASSIGNMENT, 'umask 077', 'mkdir -p -- "$H" || exit 3', 'tar -C "$H" -xpf -'];
-    const error = await this.pipeBetweenAccounts(
+    const result = await this.pipeBetweenAccounts(
       { username: input.fromUsername, command: archive.join('\n') },
-      { username: input.toUsername, command: extract.join('\n') },
+      { username: input.toUsername, command: extractScript(staging, items) },
     );
-    if (error) throw fail(`the conversation could not be copied to the shared account (${error})`);
+    if (result === null) return;
+    // Removing under a process that may still be writing would leave files behind unnoticed.
+    if (!result.stopped) {
+      forget(recorded);
+    } else {
+      // What was already there is not ours to remove.
+      forget(result.output.split('\n').flatMap((line) => (line.startsWith('AC_EXISTS:') ? [line.slice('AC_EXISTS:'.length)] : [])));
+    }
+    const leftover = result.stopped ? '' : '; a copy process could not be confirmed to have ended, so its files were left in place';
+    throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
   }
 
-  /** Stream the first command's stdout into the second's stdin. Returns what went wrong, or null. */
+  /**
+   * Stream the first command's stdout into the second's stdin. Returns null on
+   * success. `stopped` says whether every process of the copy is known to have
+   * ended.
+   */
   private async pipeBetweenAccounts(
     from: { username: string; command: string },
     to: { username: string; command: string },
-  ): Promise<string | null> {
+  ): Promise<{ error: string; stopped: boolean; output: string } | null> {
     const spawn = this.deps.spawnAsUserImpl ?? spawnAsUser;
     const spawned: Array<{ child: SpawnAsUserResult; username: string }> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const killAll = async (): Promise<void> => {
-      await Promise.all(spawned.map(({ child, username }) => this.killCopyProcess(child, username)));
+    const killAll = async (): Promise<boolean> => {
+      const ended = await Promise.all(spawned.map(({ child, username }) => this.killCopyProcess(child, username)));
+      return ended.every(Boolean);
     };
     try {
       // Each side gets its own process group, so that a kill reaches `tar` and not only the shell around it.
@@ -309,16 +398,17 @@ export class ConversationCarryOver {
       const outcome = await Promise.race([finished, deadline]);
       if (outcome === 'timeout') {
         finished.catch(() => {});
-        await killAll();
-        return 'timed out';
+        return { error: 'timed out', stopped: await killAll(), output: '' };
       }
-      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = outcome;
-      if (sinkExit !== 0) return `extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`;
-      if (sourceExit !== 0) return `archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`;
-      return pumpError;
+      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr, output] = outcome;
+      // Both processes have exited by here.
+      const failure = (error: string) => ({ error, stopped: true, output });
+      if (sinkExit !== 0) return failure(`extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`);
+      if (sourceExit !== 0) return failure(`archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`);
+      return pumpError === null ? null : failure(pumpError);
     } catch (err) {
-      await killAll();
-      return err instanceof Error ? err.message : String(err);
+      const stopped = await killAll();
+      return { error: err instanceof Error ? err.message : String(err), stopped, output: '' };
     } finally {
       clearTimeout(timer);
     }
@@ -327,17 +417,23 @@ export class ConversationCarryOver {
   /**
    * Kill one side of a copy with everything it started, and close its stdin.
    * An elevated side's group belongs to that user, so it is signalled as them.
+   * Resolves true once the process and its group are confirmed gone.
    */
-  private async killCopyProcess(child: SpawnAsUserResult, username: string): Promise<void> {
+  private async killCopyProcess(child: SpawnAsUserResult, username: string): Promise<boolean> {
     const { pid } = child.subprocess;
-    const options = { timeoutMs: KILL_TIMEOUT_MS, runAsUserImpl: this.deps.runAsUserImpl };
+    // The wrapper does not end before what it runs.
+    if (child.subprocess.exitCode !== null) return true;
+    const killMs = this.deps.timeouts?.killMs ?? KILL_TIMEOUT_MS;
+    const options = { timeoutMs: killMs, runAsUserImpl: this.deps.runAsUserImpl };
+    let groupId: number | null = null;
     try {
       if (child.ownsProcessGroup) {
+        groupId = pid;
         process.kill(-pid, 'SIGKILL');
       } else if (child.elevatedGroup) {
-        const pgid = await discoverElevatedPgid(pid, username, options);
-        if (pgid === null) logger.warn({ username, pid }, 'Could not find the process group of a copy process');
-        else await killProcessGroupAsUser(pgid, 'SIGKILL', username, options);
+        groupId = await discoverElevatedPgid(pid, username, options);
+        if (groupId === null) logger.warn({ username, pid }, 'Could not find the process group of a copy process');
+        else await killProcessGroupAsUser(groupId, 'SIGKILL', username, options);
       }
     } catch (err) {
       // ESRCH: the whole group had already ended.
@@ -349,6 +445,37 @@ export class ConversationCarryOver {
       logger.warn({ username, pid, err }, 'Failed to kill a copy process');
     }
     endStdinSafely(child);
+
+    const deadline = Date.now() + killMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exited = await Promise.race([
+      child.subprocess.exited.then(() => true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), killMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!exited || groupId === null) return false;
+    while (await this.isGroupAlive(child, groupId, username, options)) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, KILL_POLL_MS));
+    }
+    return true;
+  }
+
+  private async isGroupAlive(
+    child: SpawnAsUserResult,
+    groupId: number,
+    username: string,
+    options: { timeoutMs: number; runAsUserImpl?: typeof runAsUser },
+  ): Promise<boolean> {
+    if (!child.ownsProcessGroup) return isProcessGroupAliveAsUser(groupId, username, options);
+    try {
+      process.kill(-groupId, 0);
+      return true;
+    } catch (err) {
+      return (err as { code?: string }).code !== 'ESRCH';
+    }
   }
 
   /**
@@ -417,6 +544,39 @@ export class ConversationCarryOver {
       logger.warn({ username, items, err }, 'Could not remove the copied conversation files');
     }
   }
+}
+
+/**
+ * Unpack the archive on stdin into a fresh staging directory, refuse everything
+ * but singly-linked regular files and directories inside `items`, then put each
+ * item in place without ever replacing anything. `-p` keeps the archived modes;
+ * the umask covers the directories created on the way.
+ */
+function extractScript(staging: string, items: string[]): string {
+  const patterns = items.flatMap((item) => [shellEscape(item), `${shellEscape(item)}/*`]).join('|');
+  return [
+    CLAUDE_HOME_ASSIGNMENT,
+    'umask 077',
+    'mkdir -p -- "$H" || exit 3',
+    `S="$H/"${shellEscape(staging)}`,
+    'mkdir -- "$S" || exit 3',
+    `trap 'rm -rf -- "$S"' EXIT`,
+    // tar strips a leading "/" and carries on, so its messages are read too.
+    'messages=$(LC_ALL=C tar -C "$S" -xpf - 2>&1) || { printf \'%s\\n\' "$messages" >&2; exit 4; }',
+    'case "$messages" in *"Removing leading"*) printf \'refused entry: %s\\n\' "$messages" >&2; exit 5 ;; esac',
+    'bad=$(find "$S" -mindepth 1 \\( \\( ! -type d ! -type f \\) -o \\( -type f ! -links 1 \\) \\) -print) || exit 3',
+    '[ -z "$bad" ] || { printf \'refused entry (a link or a special file): %s\\n\' "$bad" >&2; exit 5; }',
+    'find "$S" -type f | while IFS= read -r f; do',
+    `  case "\${f#"$S"/}" in ${patterns}) ;; *) printf 'refused entry outside the conversation: %s\\n' "$f" >&2; exit 5 ;; esac`,
+    'done || exit 5',
+    `for p in ${items.map(shellEscape).join(' ')}; do`,
+    '  if [ -e "$H/$p" ] || [ -L "$H/$p" ]; then printf \'AC_EXISTS:%s\\n\' "$p"; echo "destination exists: $p" >&2; exit 6; fi',
+    '  mkdir -p -- "$(dirname -- "$H/$p")" || exit 3',
+    // `mkdir` and `ln` both fail when the name is taken.
+    '  if [ -d "$S/$p" ]; then mkdir -- "$H/$p" && cp -Rp -- "$S/$p/." "$H/$p/" || exit 3',
+    '  else ln -- "$S/$p" "$H/$p" || exit 3; fi',
+    'done',
+  ].join('\n');
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | null {

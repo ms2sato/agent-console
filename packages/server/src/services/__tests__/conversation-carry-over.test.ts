@@ -25,6 +25,7 @@ import {
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 
 const FROM = 'alice';
+const CREATED = '2026-11-01T00:00:00.000Z';
 const TO = 'shared';
 const ID = '11111111-1111-4111-8111-111111111111';
 const NEXT_ID = '22222222-2222-4222-8222-222222222222';
@@ -55,11 +56,11 @@ describe('ConversationCarryOver', () => {
   }
 
   function agent(overrides: Partial<CarryOverWorker> = {}): CarryOverWorker {
-    return { id: 'w1', type: 'agent', sdkSessionId: ID, agentId: 'claude-code', embeddedAgentId: null, ...overrides };
+    return { id: 'w1', type: 'agent', sdkSessionId: ID, agentId: 'claude-code', embeddedAgentId: null, createdAt: CREATED, ...overrides };
   }
 
   function embedded(overrides: Partial<CarryOverWorker> = {}): CarryOverWorker {
-    return { id: 'e1', type: 'embedded-agent', sdkSessionId: ID, agentId: null, embeddedAgentId: 'def', ...overrides };
+    return { id: 'e1', type: 'embedded-agent', sdkSessionId: ID, agentId: null, embeddedAgentId: 'def', createdAt: CREATED, ...overrides };
   }
 
   function carry(workers: CarryOverWorker[], service = carryOver()) {
@@ -144,16 +145,71 @@ describe('ConversationCarryOver', () => {
     it('remove() takes away what was copied and nothing the shared account already had', async () => {
       await seedConversation();
       const bystanders = await seedSharedBystanders();
-      await homes.write(TO, SNAPSHOT, 'the shared account had this one');
 
       const carried = await carry([agent()]);
       await carried.remove();
 
-      expect(await homes.files(TO)).toEqual([...bystanders, SNAPSHOT].sort());
+      expect(await homes.files(TO)).toEqual(bystanders);
       // The previous owner's side is never touched.
       expect(await homes.files(FROM)).toContain(transcriptPathOf(ID));
     });
 
+    for (const existing of [SNAPSHOT, transcriptPathOf(ID), `tasks/${ID}/own.json`]) {
+      it(`fails, never overwriting, when the shared account already has ${existing.split('/')[0]}`, async () => {
+        await seedConversation();
+        await homes.write(TO, existing, 'the shared account had this one');
+
+        expect(await failure(carry([agent()]))).toContain('is not overwritten');
+
+        expect(await homes.files(TO)).toEqual([existing]);
+        expect(await homes.read(TO, existing)).toBe('the shared account had this one');
+      });
+    }
+
+    it('does not overwrite, or remove, a file that appears after the check', async () => {
+      await seedConversation();
+      const service = carryOver({
+        runAsUserImpl: async (opts) => {
+          const result = await homes.runAsUserImpl(opts);
+          if (opts.command.includes('AC_EXISTS:')) await homes.write(TO, transcriptPathOf(ID), 'late');
+          return result;
+        },
+      });
+
+      expect(await failure(carry([agent()], service))).toContain('destination exists');
+
+      expect(await homes.files(TO)).toEqual([transcriptPathOf(ID)]);
+      expect(await homes.read(TO, transcriptPathOf(ID))).toBe('late');
+    });
+
+    it('carries a shell snapshot two conversations refer to once', async () => {
+      await seedConversation();
+      await seedConversation(NEXT_ID);
+
+      const carried = await carry([agent(), agent({ id: 'w2', sdkSessionId: NEXT_ID })]);
+
+      expect(carried.sdkSessionIds).toEqual(new Map([['w1', ID], ['w2', NEXT_ID]]));
+      expect((await homes.files(TO)).filter((file) => file === SNAPSHOT)).toHaveLength(1);
+    });
+
+    it('carries the id the running CLI recorded, not the stored one', async () => {
+      await seedConversation(NEXT_ID);
+      await homes.write(FROM, transcriptPathOf(ID), transcriptLine(ID) + '\n');
+
+      const carried = await carry([agent({ liveSessionId: NEXT_ID })]);
+
+      expect(carried.sdkSessionIds.get('w1')).toBe(NEXT_ID);
+      expect(await homes.files(TO)).toEqual(conversationFiles(NEXT_ID));
+    });
+
+    it('refuses when the stored conversation may have moved without a link', async () => {
+      await seedConversation();
+      await homes.write(FROM, transcriptPathOf(NEXT_ID), transcriptLine(NEXT_ID, { timestamp: '2026-12-05T00:00:00.000Z' }) + '\n');
+
+      expect(await failure(carry([agent()]))).toContain('cannot be identified');
+
+      expect(await homes.files(TO)).toEqual([]);
+    });
     it('marks a fresh start when the transcript is absent and nothing was cleared into it', async () => {
       const carried = await carry([agent()]);
       expect(carried.sdkSessionIds.get('w1')).toBe(FRESH_START_SDK_SESSION_ID);
@@ -221,6 +277,107 @@ describe('ConversationCarryOver', () => {
     });
   });
 
+  // The archive comes from the previous owner: the receiving side trusts none of it.
+  describe('unsafe archive entries', () => {
+    async function refused(service = carryOver()) {
+      const message = await failure(carry([agent()], service));
+      expect(await homes.files(TO)).toEqual([]);
+      // The staging directory is gone too.
+      expect((await $`ls -A ${homes.homeOf(TO)}`.text()).includes('.ac-carry')).toBe(false);
+      return message;
+    }
+
+    it('refuses a symlink', async () => {
+      await seedConversation();
+      await $`ln -s /etc/hostname ${path.join(homes.homeOf(FROM), `file-history/${ID}/link`)}`.quiet();
+      expect(await refused()).toContain('a link or a special file');
+    });
+
+    it('refuses a hard link', async () => {
+      await seedConversation();
+      const dir = path.join(homes.homeOf(FROM), `file-history/${ID}`);
+      await $`ln ${path.join(dir, 'abc@v1')} ${path.join(dir, 'twin')}`.quiet();
+      expect(await refused()).toContain('a link or a special file');
+    });
+
+    /** The archiving side sends an archive made by `craft` instead. */
+    function sending(craft: string) {
+      return carryOver({
+        spawnAsUserImpl: (opts) =>
+          homes.spawnAsUserImpl(opts.command.includes('-cf - --') ? { ...opts, command: craft } : opts),
+      });
+    }
+
+    async function craftDir() {
+      const dir = path.join(homes.root, 'craft');
+      await $`mkdir -p ${path.join(dir, 'sub')}`.quiet();
+      await Bun.write(path.join(dir, 'evil'), 'evil');
+      return dir;
+    }
+
+    it('refuses an absolute path', async () => {
+      await seedConversation();
+      const dir = await craftDir();
+      expect(await refused(sending(`tar -P -cf - '${dir}/evil'`))).toContain('refused entry');
+    });
+
+    it('refuses an absolute path that would land on a file of the conversation', async () => {
+      await seedConversation();
+      // Extraction drops the leading "/", which leaves exactly an expected name.
+      const craft = `cd '${homes.homeOf(FROM)}' && tar -P --transform='s,^,/,' -cf - -- '${transcriptPathOf(ID)}'`;
+      expect(await refused(sending(craft))).toContain('Removing leading');
+    });
+
+    it('refuses a path with ".."', async () => {
+      await seedConversation();
+      const dir = await craftDir();
+      expect(await refused(sending(`cd '${dir}/sub' && tar -P -cf - ../evil`))).toContain("contains '..'");
+    });
+
+    it('refuses an entry that is not part of the conversation', async () => {
+      await seedConversation();
+      const dir = await craftDir();
+      expect(await refused(sending(`cd '${dir}' && tar -cf - evil`))).toContain('outside the conversation');
+    });
+  });
+
+  it('streams a large transcript and keeps bytes that are not UTF-8', async () => {
+    await seedConversation();
+    const size = 24 * 1024 * 1024;
+    const line = transcriptLine(ID, { message: { role: 'user', content: 'x'.repeat(1024 * 1024) } }) + '\n';
+    await homes.write(FROM, transcriptPathOf(ID), line.repeat(24));
+    const binary = new Uint8Array([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]);
+    const binaryPath = `file-history/${ID}/binary@v1`;
+    await Bun.write(path.join(homes.homeOf(FROM), binaryPath), binary);
+    const chunks: number[] = [];
+    const service = carryOver({
+      spawnAsUserImpl: (opts) => {
+        const child = homes.spawnAsUserImpl(opts);
+        if (!opts.command.includes('-xpf -')) return child;
+        const stdin = child.stdin;
+        return {
+          ...child,
+          stdin: {
+            write: (data: Uint8Array) => {
+              chunks.push(data.byteLength);
+              return stdin.write(data);
+            },
+            flush: () => stdin.flush(),
+            end: () => stdin.end(),
+          } as typeof stdin,
+        };
+      },
+    });
+
+    await carry([agent()], service);
+
+    expect(new Uint8Array(await Bun.file(path.join(homes.homeOf(TO), binaryPath)).arrayBuffer())).toEqual(binary);
+    expect(Bun.file(path.join(homes.homeOf(TO), transcriptPathOf(ID))).size).toBeGreaterThan(size);
+    // Never held whole: it went through in many pieces.
+    expect(Math.max(...chunks)).toBeLessThan(size / 4);
+    expect(chunks.length).toBeGreaterThan(4);
+  }, 30_000);
+
   describe('probeTerminalSession', () => {
     const conversation = { projectDirName: PROJECT_DIR, sessionId: ID };
     const probe = () => carryOver().probeTerminalSession(TO, conversation);
@@ -258,7 +415,7 @@ describe('ConversationCarryOver', () => {
     });
 
     it('is copied and found by the SDK itself, run as the shared account', async () => {
-      // Written by the SDK's older CLI: no version gate applies to an embedded worker.
+      // Written by the SDK's older CLI.
       await homes.write(FROM, transcriptPathOf(ID), transcriptLine(ID, { version: '2.1.238' }) + '\n');
 
       const carried = await carry([embedded()]);
@@ -318,7 +475,7 @@ describe('ConversationCarryOver', () => {
     const scriptSteps = [
       ['locating the transcript', `-name '${ID}.jsonl'`, 'could not be looked up (timed out)'],
       ['walking the /clear chain', 'derived-from', 'neighbouring transcripts could not be read (timed out)'],
-      ['reading the CLI version', '"version":"', 'version could not be read (timed out)'],
+      ['comparing the transcripts\' times', 'AC_T:', 'neighbouring transcripts could not be read (timed out)'],
       ['listing the conversation files', 'AC_ITEM:', 'could not be listed (timed out)'],
       ["checking the shared account's files", 'AC_EXISTS:', 'could not be read (timed out)'],
       ['verifying the terminal conversation', 'AC_LAST:', 'could not be verified (it could not be read: timed out)'],
@@ -383,6 +540,39 @@ describe('ConversationCarryOver', () => {
         expect(await homes.files(TO)).toEqual([]);
       }, 10_000);
     }
+
+    it('leaves the files in place when a copy process cannot be confirmed to have ended', async () => {
+      await seedConversation();
+      const scripts: string[] = [];
+      const service = carryOver({
+        timeouts: { ...timeouts, killMs: 100 },
+        spawnAsUserImpl: (opts) => {
+          const child = homes.spawnAsUserImpl(opts.command.includes('-xpf -') ? { ...opts, command: 'exec sleep 30' } : opts);
+          if (!opts.command.includes('-xpf -')) return child;
+          const { subprocess } = child;
+          return {
+            ...child,
+            // A process that never reports its exit.
+            subprocess: {
+              pid: subprocess.pid,
+              exitCode: null,
+              exited: new Promise<number>(() => {}),
+              stdout: subprocess.stdout,
+              stderr: subprocess.stderr,
+              kill: (signal?: number) => subprocess.kill(signal),
+            } as typeof subprocess,
+          };
+        },
+        runAsUserImpl: (opts) => {
+          scripts.push(opts.command);
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      expect(await failure(carry([agent()], service))).toContain('left in place');
+
+      expect(scripts.filter((script) => script.includes('rm -rf -- '))).toEqual([]);
+    }, 10_000);
 
     it('kills an elevated copy process group as the account it runs as', async () => {
       await seedConversation();

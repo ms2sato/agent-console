@@ -1,17 +1,20 @@
 /**
- * Which Claude conversation does a stored session id lead to today?
+ * Which Claude conversation is a terminal or `claude-sdk` worker's, given the
+ * id the server stored for it?
  *
  * The CLI keeps each conversation as `<claude home>/projects/<key>/<id>.jsonl`
- * under the OS user's own home. A `/clear` moves the conversation to a NEW file
- * whose `derived-from` line names the old id with `via: "clear"`, while the old
- * file stays behind with only the turns before the clear. Anything that resumes
- * or copies a stored id therefore has to walk that chain to its tip first.
+ * under the OS user's own home, and the conversation can move to a new id (a
+ * `/clear`, a `/resume`) without the server hearing of it. So the stored id is
+ * only a candidate: a live record of the running CLI wins (see
+ * `claude-live-session.ts`); otherwise a `derived-from` line with
+ * `via: "clear"` is followed forward; and for a terminal worker the candidate
+ * is refused when a newer transcript exists that nothing explains, because a
+ * `/clear` does not always leave a `derived-from` line. A transcript is never
+ * chosen for being the newest.
  *
  * Everything runs as the account that owns the files (only it can read them),
  * and only the matching lines travel back to the server: transcripts can be
- * large. Any outcome that is not cleanly established is `failed`; the raw
- * stored id is never used as a fallback, because that would silently drop
- * whatever was said after a `/clear`.
+ * large. Any outcome that is not cleanly established is `failed`.
  */
 
 import { runAsUser } from './privilege-elevation.js';
@@ -26,14 +29,11 @@ export const SCRIPT_END_MARKER = 'AC_END';
 /** A conversation id is used in file names and patterns, so its alphabet is restricted. */
 const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
-/** Oldest CLI known to write a `derived-from` line on `/clear`. */
-export const MIN_CLEAR_LINKING_VERSION = '2.1.332';
-
 const RESOLVE_TIMEOUT_MS = 30_000;
 
 export type ConversationTip =
   | { kind: 'found'; projectDirName: string; sessionId: string }
-  /** Cleanly confirmed: the stored id has no transcript and no `/clear` successor. */
+  /** Cleanly confirmed: there is no transcript to carry. */
   | { kind: 'no-conversation' }
   | { kind: 'failed'; reason: string };
 
@@ -41,11 +41,20 @@ export interface ResolveConversationTipInput {
   storedSessionId: string;
   /** OS user who owns the transcripts. */
   username: string;
+  /** The id the CLI now running in the worker records for itself; wins over the stored id. */
+  liveSessionId?: string;
   /**
-   * True when the conversation is written by the installed CLI, whose version
-   * must be new enough to have linked every `/clear`.
+   * Set for a conversation the server cannot follow by itself (a terminal
+   * worker): the candidate is refused when an unexplained newer one exists.
    */
-  requireClearLinkingVersion: boolean;
+  unexplainedCheck?: {
+    /** Stored ids of the session's other agent workers. */
+    otherStoredIds: string[];
+    /** When the worker was created (ISO 8601); the reference for a candidate without a file. */
+    workerSpawnedAt: string;
+    /** The worker's working directory, which its transcripts are filed under. */
+    cwd: string;
+  };
   /** Bound of each script run; one that exceeds it is a failed step. */
   timeoutMs?: number;
   runAsUserImpl?: typeof runAsUser;
@@ -188,100 +197,123 @@ function walkClearChain(edges: DerivedEdge[], start: string): WalkResult {
   }
 }
 
-function parseVersion(value: string): [number, number, number] | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(value);
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+/** The CLI's name for the project directory of `cwd`. */
+function projectKey(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
 }
 
-/** Numeric comparison; `false` for a version that cannot be read. */
-export function isClearLinkingVersion(version: string): boolean {
-  const actual = parseVersion(version);
-  const minimum = parseVersion(MIN_CLEAR_LINKING_VERSION)!;
-  if (!actual) return false;
-  for (let i = 0; i < 3; i++) {
-    if (actual[i] !== minimum[i]) return actual[i] > minimum[i];
-  }
-  return true;
-}
-
-/** The last few lines mentioning a version, per chain file, newest file first. */
-function versionScript(projectDirName: string, chain: string[]): string {
-  const files = [...chain].reverse().map(shellEscape).join(' ');
+/**
+ * `AC_T:<dir>/<id>.jsonl<TAB><last "timestamp" field>` for every top-level
+ * transcript of one project directory, or (for `projectDirName === null`) of
+ * every directory that is the worker's by name or whose transcript names its cwd.
+ */
+function lastEntryScript(projectDirName: string | null, cwd: string): string {
+  const files = projectDirName === null ? '*/*.jsonl' : `${shellEscape(projectDirName)}/*.jsonl`;
+  const ownFilter =
+    projectDirName === null
+      ? [
+          '  case "${f%/*}" in',
+          `    ${shellEscape(projectKey(cwd))}) ;;`,
+          `    *) grep -q -F -e ${shellEscape(`"cwd":${JSON.stringify(cwd)}`)} -- "$f" || continue ;;`,
+          '  esac',
+        ]
+      : [];
   return [
     CLAUDE_HOME_ASSIGNMENT,
-    `cd "$H/projects/"${shellEscape(projectDirName)} || exit 3`,
-    `for f in ${files}; do`,
-    '  [ -e "$f.jsonl" ] || continue',
-    '  [ -r "$f.jsonl" ] || exit 3',
-    '  echo "AC_FILE:$f"',
-    `  grep -F '"version":"' -- "$f.jsonl" | tail -n 20`,
-    'done',
+    'if [ -e "$H/projects" ]; then',
+    '  cd "$H/projects" || exit 3',
+    // A directory that cannot be listed would silently match nothing.
+    '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then exit 3; fi; done',
+    `  for f in ${files}; do`,
+    '  [ -f "$f" ] || continue',
+    '  [ -r "$f" ] || exit 3',
+    ...ownFilter,
+    `  printf 'AC_T:%s\\t%s\\n' "$f" "$(grep -o '"timestamp":"[^"]*"' -- "$f" | tail -n 1)"`,
+    '  done',
+    'fi',
     `echo ${SCRIPT_END_MARKER}`,
   ].join('\n');
 }
 
-/** The newest top-level `version`: the last one of the first file (newest first) that has any. */
-function latestVersion(lines: string[]): string | null {
-  let latest: string | null = null;
-  for (const line of lines) {
-    if (line.startsWith('AC_FILE:')) {
-      if (latest !== null) break;
-      continue;
-    }
-    try {
-      const record: unknown = JSON.parse(line);
-      if (isRecord(record) && typeof record.version === 'string') latest = record.version;
-    } catch {
-      // Not a transcript line (the end marker, or a partial one).
-    }
-  }
-  return latest;
+interface LastEntry {
+  id: string;
+  /** Epoch milliseconds of its last entry; null when none can be read. */
+  at: number | null;
+}
+
+function parseLastEntries(lines: string[]): LastEntry[] {
+  return lines
+    .filter((line) => line.startsWith('AC_T:'))
+    .map((line) => {
+      const [file, stamp] = line.slice('AC_T:'.length).split('\t');
+      const id = file.slice(file.lastIndexOf('/') + 1, -'.jsonl'.length);
+      const at = Date.parse(/"timestamp":"([^"]*)"/.exec(stamp ?? '')?.[1] ?? '');
+      return { id, at: Number.isNaN(at) ? null : at };
+    });
 }
 
 export async function resolveConversationTip(input: ResolveConversationTipInput): Promise<ConversationTip> {
-  const { storedSessionId, username, requireClearLinkingVersion, runAsUserImpl = runAsUser } = input;
+  const { storedSessionId, username, liveSessionId, unexplainedCheck, runAsUserImpl = runAsUser } = input;
   const timeoutMs = input.timeoutMs ?? RESOLVE_TIMEOUT_MS;
   const failed = (reason: string): ConversationTip => ({ kind: 'failed', reason });
-  if (!CONVERSATION_ID_PATTERN.test(storedSessionId)) return failed('the stored conversation id is not a valid id');
+  const startId = liveSessionId ?? storedSessionId;
+  if (!CONVERSATION_ID_PATTERN.test(startId)) return failed('the conversation id is not a valid id');
   const run = (script: string) => runMarkedScript(username, script, timeoutMs, runAsUserImpl);
 
-  const located = await run(locateScript(storedSessionId));
+  const located = await run(locateScript(startId));
   if (!located.ok) return failed(`the conversation transcript could not be looked up (${located.reason})`);
   const matches = located.lines.filter((line) => line.startsWith('AC_MATCH:'));
-  if (matches.length > 1) return failed(`conversation ${storedSessionId} has more than one transcript file`);
-  const storedDir = matches.length === 1 ? matches[0].split('/').at(-2)! : null;
+  if (matches.length > 1) return failed(`conversation ${startId} has more than one transcript file`);
+  const startDir = matches.length === 1 ? matches[0].split('/').at(-2)! : null;
 
-  // Without the stored file there is no directory to look in, so look in all of them.
-  const scanned = await run(derivedFromScript(storedDir));
+  // A live record is the running CLI's own answer: no link has to be followed.
+  if (liveSessionId !== undefined && startDir !== null) {
+    return { kind: 'found', projectDirName: startDir, sessionId: liveSessionId };
+  }
+
+  // Without the file there is no directory to look in, so look in all of them.
+  const scanned = await run(derivedFromScript(startDir));
   if (!scanned.ok) return failed(`the neighbouring transcripts could not be read (${scanned.reason})`);
   let edges = parseDerivedEdges(scanned.lines);
   if (!edges) return failed('a transcript has a malformed derived-from line');
+  const subprocessChildren = new Set(edges.filter((edge) => edge.via === 'subprocess').map((edge) => edge.child));
 
-  let projectDirName = storedDir;
-  if (projectDirName === null) {
-    const dirs = [...new Set(linksFrom(edges, storedSessionId).map((edge) => edge.projectDirName))];
-    if (dirs.length === 0) return { kind: 'no-conversation' };
-    if (dirs.length > 1 || dirs[0] === null) {
-      return failed(`conversation ${storedSessionId} has successors in more than one place`);
+  let projectDirName = startDir;
+  let chain = [startId];
+  if (liveSessionId === undefined) {
+    if (projectDirName === null) {
+      const dirs = [...new Set(linksFrom(edges, startId).map((edge) => edge.projectDirName))];
+      if (dirs.length > 1 || (dirs.length === 1 && dirs[0] === null)) {
+        return failed(`conversation ${startId} has successors in more than one place`);
+      }
+      projectDirName = dirs[0] ?? null;
+      if (projectDirName !== null) edges = edges.filter((edge) => edge.projectDirName === projectDirName);
     }
-    projectDirName = dirs[0];
-    edges = edges.filter((edge) => edge.projectDirName === projectDirName);
+    if (projectDirName !== null) {
+      const walked = walkClearChain(edges, startId);
+      if (!walked.ok) return failed(walked.reason);
+      chain = walked.chain;
+    }
   }
+  const tipId = chain[chain.length - 1];
+  const hasFile = projectDirName !== null;
 
-  const walked = walkClearChain(edges, storedSessionId);
-  if (!walked.ok) return failed(walked.reason);
-
-  if (requireClearLinkingVersion) {
-    const versions = await run(versionScript(projectDirName, walked.chain));
-    if (!versions.ok) return failed(`the transcript version could not be read (${versions.reason})`);
-    const version = latestVersion(versions.lines);
-    if (version === null || !isClearLinkingVersion(version)) {
+  if (unexplainedCheck) {
+    const listed = await run(lastEntryScript(projectDirName, unexplainedCheck.cwd));
+    if (!listed.ok) return failed(`the neighbouring transcripts could not be read (${listed.reason})`);
+    const entries = parseLastEntries(listed.lines);
+    const reference =
+      (hasFile ? entries.find((entry) => entry.id === tipId)?.at : null) ??
+      Date.parse(unexplainedCheck.workerSpawnedAt);
+    const explained = new Set([...chain, ...unexplainedCheck.otherStoredIds, ...subprocessChildren]);
+    // One whose time cannot be read may be the newer one.
+    const moved = entries.find((entry) => !explained.has(entry.id) && !(entry.at !== null && entry.at <= reference));
+    if (moved) {
       return failed(
-        `the conversation was written by Claude Code ${version ?? '(unknown version)'}; ` +
-          `${MIN_CLEAR_LINKING_VERSION} or newer is needed to know it is complete`,
+        `the worker's conversation may have moved and cannot be identified (conversation ${moved.id} is newer and unaccounted for)`,
       );
     }
   }
 
-  return { kind: 'found', projectDirName, sessionId: walked.chain[walked.chain.length - 1] };
+  return projectDirName === null ? { kind: 'no-conversation' } : { kind: 'found', projectDirName, sessionId: tipId };
 }

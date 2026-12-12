@@ -33,6 +33,7 @@ import {
   type SessionOwnershipConversionDeps,
 } from '../session-ownership-conversion-service.js';
 import { composeConversionCompleteMessage } from '../conversion-prompts.js';
+import { ConversationCarryOverError } from '../conversation-carry-over.js';
 import { SessionConverterService } from '../session-converter-service.js';
 import { NULL_USERNAME_LOOKUP } from '../username-lookup.js';
 import type { MessageService } from '../message-service.js';
@@ -253,13 +254,18 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         ]),
         remove: async () => {},
       }),
-      deliverWorkerMessage: async (_sessionId, workerId, content) => {
+      findUncarriableReason: () => null,
+      getAgentPtyPid: () => null,
+      readLiveConversations: async () => new Map(),
+      countLiveProcesses: () => 0,
+      queueAgentMessage: async (_sessionId, workerId, content) => {
         messages.push({ workerId, content });
-        return true;
+        return { discard: async () => {} };
       },
       wasPreparePromptSent: () => false,
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
-      bootstrapSafeDirectory: async () => {},
+      bootstrapSafeDirectory: async () => ({ added: false }),
+      removeSafeDirectory: async () => {},
       ...overrides,
     });
   }
@@ -340,6 +346,24 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       // The conversion now finishes (its resume reported failure, so it rolls back); settle it.
       await conversion.catch(() => {});
     }
+  });
+
+  it('after a failed conversion the lifecycle lock is free: an ordinary resume succeeds as the previous owner', async () => {
+    const resumeService = buildResumeService();
+    const service = buildConversionService(() => resumeService.resumeSession(SID, false), {
+      // The REAL lock the ordinary resume checks.
+      acquireLifecycleLock: (id) => resumeService.acquireLifecycleLock(id, 'conversion'),
+      releaseLifecycleLock: (id) => resumeService.releaseLifecycleLock(id),
+      carryOverConversations: async () => {
+        throw new ConversationCarryOverError('nope');
+      },
+    });
+
+    await expect(service.convert(SID, { id: PREV, username: 'alice' })).rejects.toThrow('nope');
+
+    expect(await resumeService.resumeSession(SID, false)).not.toBeNull();
+    const row = await getDatabase().selectFrom('sessions').where('id', '=', SID).select('created_by').executeTakeFirstOrThrow();
+    expect(row.created_by).toBe(PREV);
   });
 
   it('an ordinary resume of a session owned by the shared account mints each agent worker\'s MCP token for that owner', async () => {

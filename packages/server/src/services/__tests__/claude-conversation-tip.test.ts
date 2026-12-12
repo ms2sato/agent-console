@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { $ } from 'bun';
 import * as path from 'node:path';
-import { isClearLinkingVersion, resolveConversationTip } from '../claude-conversation-tip.js';
+import { resolveConversationTip, type ResolveConversationTipInput } from '../claude-conversation-tip.js';
 import {
   createClaudeHomes,
   derivedFromLine,
@@ -33,13 +33,8 @@ describe('resolveConversationTip', () => {
     await homes.write(USER, transcriptPathOf(id), [...lines, transcriptLine(id)].join('\n') + '\n');
   }
 
-  function resolve(storedSessionId: string, requireClearLinkingVersion = true) {
-    return resolveConversationTip({
-      storedSessionId,
-      username: USER,
-      requireClearLinkingVersion,
-      runAsUserImpl: homes.runAsUserImpl,
-    });
+  function resolve(storedSessionId: string, overrides: Partial<ResolveConversationTipInput> = {}) {
+    return resolveConversationTip({ storedSessionId, username: USER, runAsUserImpl: homes.runAsUserImpl, ...overrides });
   }
 
   function found(sessionId: string) {
@@ -161,53 +156,100 @@ describe('resolveConversationTip', () => {
     await expectFailure('gone', /not understood/);
   });
 
-  describe('Claude Code version gate', () => {
-    async function writtenBy(version: unknown) {
-      await homes.write(USER, transcriptPathOf('a'), transcriptLine('a', { version }) + '\n');
+  describe('a live record id', () => {
+    it('is carried as it is, whatever the stored id and its links say', async () => {
+      await transcript('a');
+      await transcript('b', derivedFromLine('b', 'a', 'clear'));
+      await transcript('live');
+      expect(await resolve('a', { liveSessionId: 'live' })).toEqual(found('live'));
+    });
+
+    it('is carried when only it has a transcript: a /clear before the first message', async () => {
+      await transcript('live');
+      const unexplainedCheck = { otherStoredIds: [], workerSpawnedAt: '2026-11-01T00:00:00.000Z', cwd: '/wt/feature' };
+      expect(await resolve('never-written', { liveSessionId: 'live', unexplainedCheck })).toEqual(found('live'));
+    });
+
+    it('without a transcript is "no conversation" when nothing else happened since the worker started', async () => {
+      await transcript('old');
+      const unexplainedCheck = { otherStoredIds: [], workerSpawnedAt: '2026-12-02T00:00:00.000Z', cwd: '/wt/feature' };
+      expect(await resolve('a', { liveSessionId: 'live', unexplainedCheck })).toEqual({ kind: 'no-conversation' });
+    });
+
+    it('without a transcript fails when the worker has a conversation that is not accounted for', async () => {
+      await transcript('old');
+      const unexplainedCheck = { otherStoredIds: [], workerSpawnedAt: '2026-11-01T00:00:00.000Z', cwd: '/wt/feature' };
+      const result = await resolve('a', { liveSessionId: 'live', unexplainedCheck });
+      expect(result).toMatchObject({ kind: 'failed', reason: expect.stringContaining('old is newer and unaccounted for') });
+    });
+  });
+
+  // A `/clear` does not always leave a `derived-from` line.
+  describe('an unexplained newer conversation', () => {
+    const SPAWNED = '2026-11-01T00:00:00.000Z';
+    const at = (day: string) => `2026-12-${day}T00:00:00.000Z`;
+
+    async function writtenAt(id: string, day: string, ...first: string[]) {
+      await homes.write(USER, transcriptPathOf(id), [...first, transcriptLine(id, { timestamp: at(day) })].join('\n') + '\n');
     }
 
-    it('refuses a conversation written by a version that does not link a /clear', async () => {
-      await writtenBy('2.1.238');
-      await expectFailure('a', /written by Claude Code 2\.1\.238; 2\.1\.332 or newer/);
+    function check(storedId: string, otherStoredIds: string[] = [], workerSpawnedAt = SPAWNED) {
+      return resolve(storedId, { unexplainedCheck: { otherStoredIds, workerSpawnedAt, cwd: '/wt/feature' } });
+    }
+
+    const moved = (id: string) => ({
+      kind: 'failed',
+      reason: expect.stringContaining(`may have moved and cannot be identified (conversation ${id} is newer`),
     });
 
-    it('refuses a conversation with no readable version', async () => {
-      await writtenBy(undefined);
-      await expectFailure('a', /unknown version/);
+    it('refuses the stored id', async () => {
+      await writtenAt('a', '01');
+      await writtenAt('cleared', '02');
+      expect(await check('a')).toMatchObject(moved('cleared'));
     });
 
-    it('takes the latest version of the transcript', async () => {
-      await homes.write(
-        USER,
-        transcriptPathOf('a'),
-        [transcriptLine('a', { version: '2.1.238' }), transcriptLine('a', { version: '2.1.346' })].join('\n') + '\n',
-      );
+    it('refuses the tip of the /clear links too', async () => {
+      await writtenAt('a', '01');
+      await writtenAt('b', '02', derivedFromLine('b', 'a', 'clear'));
+      await writtenAt('cleared', '03');
+      expect(await check('a')).toMatchObject(moved('cleared'));
+    });
+
+    it('accepts transcripts that are older, another worker\'s, a child process\', or earlier in the chain', async () => {
+      await writtenAt('older', '01');
+      await writtenAt('a', '03');
+      await writtenAt('b', '02', derivedFromLine('b', 'a', 'clear'));
+      await writtenAt('other-worker', '05');
+      await writtenAt('child', '05', derivedFromLine('child', 'b', 'subprocess'));
+      expect(await check('a', ['other-worker'])).toEqual(found('b'));
+    });
+
+    it('counts a transcript whose time cannot be read as newer', async () => {
+      await writtenAt('a', '01');
+      await homes.write(USER, transcriptPathOf('undated'), '{"type":"summary"}\n');
+      expect(await check('a')).toMatchObject(moved('undated'));
+    });
+
+    it('is "no conversation" for a never-spoken worker with nothing since it started', async () => {
+      await writtenAt('before', '01');
+      expect(await check('a', [], at('02'))).toEqual({ kind: 'no-conversation' });
+    });
+
+    it('refuses a never-spoken worker when a transcript appeared since it started', async () => {
+      await writtenAt('cleared', '03');
+      expect(await check('a', [], at('02'))).toMatchObject(moved('cleared'));
+    });
+
+    it('finds the worker\'s directory by the working directory its transcripts name', async () => {
+      await homes.write(USER, 'projects/-renamed/x.jsonl', transcriptLine('x', { cwd: '/wt/feature' }) + '\n');
+      await homes.write(USER, 'projects/-elsewhere/y.jsonl', transcriptLine('y', { cwd: '/somewhere/else' }) + '\n');
+      expect(await check('a')).toMatchObject(moved('x'));
+    });
+
+    it('is not looked for when the server tracks the id itself', async () => {
+      await writtenAt('a', '01');
+      await writtenAt('cleared', '02');
       expect(await resolve('a')).toEqual(found('a'));
-    });
-
-    it('takes the version of the tip, not of an older conversation', async () => {
-      await transcript('a');
-      await homes.write(
-        USER,
-        transcriptPathOf('b'),
-        [derivedFromLine('b', 'a', 'clear'), transcriptLine('b', { version: '2.1.100' })].join('\n') + '\n',
-      );
-      await expectFailure('a', /2\.1\.100/);
-    });
-
-    it('is not applied when the caller does not ask for it', async () => {
-      await writtenBy('2.1.238');
-      expect(await resolve('a', false)).toEqual(found('a'));
-    });
-
-    it('compares versions numerically', () => {
-      expect(isClearLinkingVersion('2.1.332')).toBe(true);
-      expect(isClearLinkingVersion('2.1.1000')).toBe(true);
-      expect(isClearLinkingVersion('2.10.0')).toBe(true);
-      expect(isClearLinkingVersion('10.0.0')).toBe(true);
-      expect(isClearLinkingVersion('2.1.40')).toBe(false);
-      expect(isClearLinkingVersion('2.0.999')).toBe(false);
-      expect(isClearLinkingVersion('garbage')).toBe(false);
     });
   });
 });
