@@ -36,6 +36,7 @@ import type {
   ListSharedAccountsResponse,
   FileTreeResponse,
   FileContentResponse,
+  PrepareForConversionResponse,
 } from '@agent-console/shared';
 import {
   ArtifactsListResponseSchema,
@@ -591,13 +592,15 @@ export async function convertSessionToShared(sessionId: string): Promise<Convert
 
 /**
  * Ask the session's agent to prepare for a conversion to a shared session. The
- * prepare state reaches the client on the session (`prepareForConversion`).
+ * prepare state reaches the client on the session (`prepareForConversion`); the
+ * response is null when the session has no agent worker to ask.
  */
-export async function prepareConversion(sessionId: string): Promise<void> {
+export async function prepareConversion(sessionId: string): Promise<PrepareForConversionResponse> {
   const res = await api.sessions[':id']['convert-to-shared'].prepare.$post({ param: { id: sessionId } });
   if (!res.ok) {
     await handleApiError(res, 'Failed to prepare the conversion');
   }
+  return await res.json();
 }
 
 /** Ask the agent of a prepare in progress to reply again. */

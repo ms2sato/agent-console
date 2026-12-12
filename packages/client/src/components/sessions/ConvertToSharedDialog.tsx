@@ -26,7 +26,8 @@ export interface ConvertToSharedDialogProps {
 /**
  * Confirmation dialog for converting a personal worktree session into a shared
  * session. With an agent worker, confirming asks the agent to prepare and closes
- * the dialog; the page's banner takes over. Without one, confirming converts and
+ * the dialog; the page's banner takes over. Without one (also when the server
+ * answers that there is none to prepare), confirming converts and
  * the dialog stays open so the outcome and the cancelled conditional wakeups can
  * be read; "Close" dismisses it.
  */
@@ -42,6 +43,10 @@ export function ConvertToSharedDialog({
   const [isPreparing, setIsPreparing] = useState(false);
   const [prepareFailure, setPrepareFailure] = useState<ConversionResult | null>(null);
   const preparingRef = useRef(false);
+  // Set when the server answered that there is no agent worker to prepare: the
+  // dialog then takes its no-agent form, and confirming again converts.
+  const [hasNothingToPrepare, setHasNothingToPrepare] = useState(false);
+  const preparesFirst = hasAgentWorker && !hasNothingToPrepare;
 
   const account = sharedAccountUsername ?? 'the repository’s shared account';
   const result = prepareFailure ?? conversion.result;
@@ -52,6 +57,7 @@ export function ConvertToSharedDialog({
     if (!next) {
       conversion.reset();
       setPrepareFailure(null);
+      setHasNothingToPrepare(false);
     }
     onOpenChange(next);
   };
@@ -61,8 +67,12 @@ export function ConvertToSharedDialog({
     preparingRef.current = true;
     setIsPreparing(true);
     try {
-      await prepareConversion(sessionId);
-      onOpenChange(false);
+      const { prepareForConversion } = await prepareConversion(sessionId);
+      if (prepareForConversion === null) {
+        setHasNothingToPrepare(true);
+      } else {
+        onOpenChange(false);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.code === 'conversion_prepare_failed') {
         setPrepareFailure({ kind: 'prepare-failed', reason: err.message });
@@ -90,6 +100,12 @@ export function ConvertToSharedDialog({
                 shared session owned by{' '}
                 <span className="font-medium text-gray-300">{account}</span>?
               </p>
+              {preparesFirst && (
+                <p>
+                  The agent is first asked to stop background processes and delete conditional wakeups. You can
+                  cancel before converting.
+                </p>
+              )}
               <ul className="list-disc pl-5 space-y-1 text-sm">
                 <li>Every team member will be able to operate the session.</li>
                 <li>The output already on screen stays visible.</li>
@@ -115,7 +131,7 @@ export function ConvertToSharedDialog({
             <>
               <AlertDialogCancel disabled={isBusy}>Cancel</AlertDialogCancel>
               <button
-                onClick={hasAgentWorker ? handlePrepare : conversion.convert}
+                onClick={preparesFirst ? handlePrepare : conversion.convert}
                 disabled={isBusy}
                 className="btn bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 disabled:cursor-not-allowed"
               >

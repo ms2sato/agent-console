@@ -140,18 +140,40 @@ describe('ConversionPrepareBanner', () => {
       expect(queryButton(REMIND)).toBeNull();
     });
 
-    it('a viewer who is not the owner sees the status without Convert and Cancel', async () => {
-      renderBanner(sessionWith(entry({ ready: true }), { createdBy: 'someone-else' }));
+    it('a viewer who is not the owner sees the status without Convert, Cancel or the remind button', async () => {
+      const { update } = renderBanner(sessionWith(entry(), { createdBy: 'someone-else' }));
       expect(screen.getByText('Conditional wakeups: 2')).toBeTruthy();
+      expect(screen.getByText(WAITING)).toBeTruthy();
+      expect(screen.queryAllByRole('button')).toHaveLength(0);
+
+      update(sessionWith(entry({ ready: true }), { createdBy: 'someone-else' }));
       expect(screen.getByText('Ready to convert.')).toBeTruthy();
-      expect(queryButton('Convert')).toBeNull();
-      expect(queryButton('Cancel')).toBeNull();
+      expect(screen.queryAllByRole('button')).toHaveLength(0);
+    });
+
+    it.each([
+      ['active', 'Agent: Working...'],
+      ['idle', 'Agent: Idle'],
+      ['asking', 'Agent: Waiting for input'],
+    ] as const)('maps the activity state %s of the prepared worker to "%s"', (state, line) => {
+      renderBanner(sessionWith(entry()), { w1: state });
+      expect(screen.getByText(line)).toBeTruthy();
+    });
+
+    it.each([
+      ['unknown', { w1: 'unknown' }],
+      ['not reported', {}],
+      ['reported only for another worker', { w2: 'active' }],
+    ] as [string, Record<string, AgentActivityState>][])('hides the activity line when the state is %s', (_name, activity) => {
+      const { container } = renderBanner(sessionWith(entry()), activity);
+      expect(container.textContent).not.toContain('Agent:');
     });
   });
 
   describe('Ask the agent again', () => {
     it('calls remind, and is disabled while that request is pending', async () => {
       renderBanner(sessionWith(entry()));
+      await actionsShown();
       await click(REMIND);
       expect(pending.length).toBe(1);
       expect(pending[0].method).toBe('POST');
@@ -164,6 +186,7 @@ describe('ConversionPrepareBanner', () => {
 
     it('shows the reason when the reminder fails', async () => {
       renderBanner(sessionWith(entry()));
+      await actionsShown();
       await click(REMIND);
       await answer(409, { error: 'the worker is not running', code: 'conversion_prepare_failed' });
       expect(screen.getByRole('alert').textContent).toBe('the worker is not running');

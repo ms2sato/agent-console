@@ -2472,6 +2472,11 @@ describe('API Client', () => {
       expect(getLastFetchMethod()).toBe(method);
     });
 
+    it('prepareConversion answers the response body', async () => {
+      mockFetch.mockResolvedValue(createMockResponse({ prepareForConversion: null }));
+      expect(await prepareConversion('session-1')).toEqual({ prepareForConversion: null });
+    });
+
     it.each(calls)('%s throws the server reason and code', async (_name, call) => {
       mockFetch.mockResolvedValue(
         createMockResponse({ error: 'no prepare is in progress', code: 'conversion_prepare_failed' }, { ok: false, status: 409 }),

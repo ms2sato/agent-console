@@ -106,14 +106,16 @@ function PrepareStatus({
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-yellow-400">Waiting for the agent to finish preparing.</p>
-          <button
-            type="button"
-            onClick={() => run('remind', () => remindConversionPrepare(session.id))}
-            disabled={pending.remind}
-            className="btn text-xs bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Ask the agent again
-          </button>
+          {canConvert && (
+            <button
+              type="button"
+              onClick={() => run('remind', () => remindConversionPrepare(session.id))}
+              disabled={pending.remind}
+              className="btn text-xs bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Ask the agent again
+            </button>
+          )}
         </div>
       )}
       {error && (

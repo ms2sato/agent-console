@@ -76,7 +76,17 @@ function routeFetch() {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (url.includes('/convert-to-shared/prepare')) {
       prepareRequests.push(`${init?.method ?? 'GET'} ${url.slice(url.indexOf('/api/'))}`);
-      return Promise.resolve(jsonResponse({ prepareForConversion: null }));
+      return Promise.resolve(
+        jsonResponse({
+          prepareForConversion: {
+            startedAt: '2026-01-02T00:00:00.000Z',
+            workerId: 'w1',
+            wakeupCount: 0,
+            runProcessCount: 0,
+            ready: false,
+          },
+        }),
+      );
     }
     if (url.includes('/convert-to-shared') && (init?.method ?? 'GET') === 'POST') {
       convertRequests += 1;
@@ -357,6 +367,26 @@ describe('SessionPage convert-to-shared dialog', () => {
 
       sendAppMessage({ type: 'session-updated', session: worktreeSession() });
       await waitForAbsent(() => screen.queryByRole('region', { name: BANNER }));
+    });
+
+    it('the activity line follows the server activity events of the prepared worker', async () => {
+      sessionOnServer = preparing(false);
+      await renderPage();
+      await screen.findByRole('region', { name: BANNER });
+      const banner = () => screen.getByRole('region', { name: BANNER }).textContent ?? '';
+      expect(banner()).not.toContain('Agent:');
+
+      for (const [activityState, label] of [
+        ['active', 'Working...'],
+        ['asking', 'Waiting for input'],
+        ['idle', 'Idle'],
+      ]) {
+        sendAppMessage({ type: 'worker-activity', sessionId: 'session-1', workerId: 'w1', activityState });
+        await waitFor(() => expect(banner()).toContain(`Agent: ${label}`));
+      }
+
+      sendAppMessage({ type: 'worker-activity', sessionId: 'session-1', workerId: 'w1', activityState: 'unknown' });
+      await waitFor(() => expect(banner()).not.toContain('Agent:'));
     });
 
     it('a reload restores the banner from the session field', async () => {
