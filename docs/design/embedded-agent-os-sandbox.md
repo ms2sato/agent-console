@@ -98,9 +98,9 @@ This PR does not re-measure it (still no safe way to write to `/etc/claude-code`
 
 **Why this is "once per resolution" and not "once per rule".** A managed-layer file with many relative-form rules would otherwise flood the log on every worker activation; one summary line per `resolveEmbeddedAgentSandboxConfig` call (which already runs once per activation) is enough to alert an operator that *some* managed-layer relative rule exists, without being proportional to how many such rules there are. The line lists every offending rule's raw text (bounded: the managed layer is operator-authored and small by construction, so no truncation is needed in practice), so the warning is still actionable, not just a boolean flag.
 
-## Resolution never drops a restriction
+## Resolution never drops a restriction silently
 
-A restriction the resolver cannot enforce is either translated or the resolution fails, and every enforcement point refuses on a failed resolution. Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
+A restriction is translated, or the resolution fails and every enforcement point refuses. The one documented exception is an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, which is not translated (below). Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
