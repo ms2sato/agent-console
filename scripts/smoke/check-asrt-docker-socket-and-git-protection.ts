@@ -499,6 +499,10 @@ async function callRunProcess(
  * The handler must resolve the settings for that call and wrap the command
  * with the result.
  *
+ * The real settings resolver is used, with one substitution: the user layer's
+ * home directory points at an empty directory, so the invoking user's own
+ * `~/.claude/settings.json` (e.g. a Bash deny rule) cannot change the result.
+ *
  * Runs as the invoking user (the sessions carry no `createdBy`). The
  * definition is `openai-api` with an unreachable provider, so nothing can be
  * billed even if a worker were woken.
@@ -513,8 +517,15 @@ async function runDormantEmbeddedTargetScenario(rootDir: string): Promise<void> 
   );
   const { deleteWorktree } = await import('../../packages/server/src/services/worktree-deletion-service.js');
 
+  const { resolveEmbeddedAgentSandboxConfig } = await import(
+    '../../packages/server/src/services/embedded-agent-sandbox-config.js'
+  );
+  const { lookupOsUser } = await import('../../packages/server/src/services/os-user-lookup.js');
+
   const outsideDir = path.join(rootDir, 'dormant-outside');
   await mkdir(outsideDir, { recursive: true });
+  const userLayerHome = path.join(rootDir, 'dormant-user-home');
+  await mkdir(userLayerHome, { recursive: true });
 
   const ctx = await createTestContext();
   let server: ReturnType<typeof Bun.serve> | undefined;
@@ -541,6 +552,14 @@ async function runDormantEmbeddedTargetScenario(rootDir: string): Promise<void> 
       findOpenPullRequest: ctx.findOpenPullRequest,
       mcpTokenRegistry: ctx.mcpTokenRegistry,
       mcpAuthMode: 'warn',
+      resolveEmbeddedAgentSandboxConfigFn: (opts) =>
+        resolveEmbeddedAgentSandboxConfig({
+          ...opts,
+          lookupOsUserFn: async (username) => {
+            const info = await lookupOsUser(username);
+            return info && { ...info, homeDir: userLayerHome };
+          },
+        }),
     });
     server = Bun.serve({ fetch: mcpApp.fetch, port: 0, hostname: '127.0.0.1' });
     const mcpUrl = `http://127.0.0.1:${server.port}/mcp`;
