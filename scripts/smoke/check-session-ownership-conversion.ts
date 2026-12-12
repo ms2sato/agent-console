@@ -133,13 +133,13 @@
  *      a recorder that DELEGATES to the real implementation and, only while
  *      armed, throws on the second spawn as B. A PTY spawn failure is a
  *      production-real way for the resume under B to fail (it takes the
- *      activation-failure path in `resumeSession`, which returns null); the
+ *      activation-failure path in the resume continuation, which returns null); the
  *      alternative of failing the second step of the service by stubbing its
  *      resume dependency would bypass exactly the path whose rollback is under
  *      test. The recorder is also how rendered commands are observed (it sees
  *      the `command` handed to the PTY). It changes no behaviour while unarmed.
- *   5. The simulated stop in (d): `sessionManager.resumeSession` is replaced,
- *      for the duration of one conversion, by a function that never settles, so
+ *   5. The simulated stop in (d): `sessionManager.resumeSessionAsConversionContinuation`
+ *      is replaced, for the duration of one conversion, by a function that never settles, so
  *      the conversion stays suspended after its commit and the session stays
  *      paused under B; it is then restored and the ORDINARY resume route runs.
  *      Substituted: the process stopping between commit and resume. Outside the
@@ -1178,16 +1178,16 @@ async function main(): Promise<number> {
     {
       const s = await createPersonalSession('d', 2);
       const preIds = await waitForPersistedIds(s);
-      const realResume = context.sessionManager.resumeSession.bind(context.sessionManager);
+      const realResume = context.sessionManager.resumeSessionAsConversionContinuation.bind(context.sessionManager);
       let suspended = false;
-      context.sessionManager.resumeSession = (async () => {
+      context.sessionManager.resumeSessionAsConversionContinuation = (async () => {
         suspended = true;
         return new Promise<never>(() => {}); // never settles: the conversion's own resume never happens
-      }) as typeof context.sessionManager.resumeSession;
+      }) as typeof context.sessionManager.resumeSessionAsConversionContinuation;
       const mark = spawnLog.length;
       void convert(s.sessionId).catch(() => {}); // intentionally never awaited
       const reached = await waitFor(() => (suspended ? true : undefined), 60_000);
-      context.sessionManager.resumeSession = realResume;
+      context.sessionManager.resumeSessionAsConversionContinuation = realResume;
       check(reached === true, 'the conversion committed and is suspended at its own resume', reached);
       const row = await readSession(s.sessionId);
       check(row?.created_by === userB.id, 'the committed row is owned by B', row?.created_by);
