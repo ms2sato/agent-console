@@ -1666,8 +1666,8 @@ describe('ConditionalWakeupManager', () => {
       return { manager, gates, exits, stored, startFirstCheck, suspendAndResume, startDelete, teardown };
     }
 
-    // Measured: fails under a plain assignment at the natural-exit site, and
-    // when `trackTermination` ignores the earlier termination.
+    // Measured: fails under a plain assignment at the elevated natural-exit
+    // site, and when `trackTermination` ignores the earlier termination.
     it('elevated: a delete still waits for a suspended check\'s kill after the next check exits naturally', async () => {
       const t = setup('elevated');
       try {
@@ -1689,8 +1689,8 @@ describe('ConditionalWakeupManager', () => {
       }
     });
 
-    // Measured: fails under a plain assignment at the natural-exit site, and
-    // when `trackTermination` ignores the earlier termination.
+    // Measured: fails under a plain assignment at the direct natural-exit
+    // site, and when `trackTermination` ignores the earlier termination.
     it('direct: a delete still waits for a suspended check\'s kill after the next check exits naturally', async () => {
       let firstGroupGone = false;
       const killSpy = spyOn(process, 'kill').mockImplementation((pid: number, signal?: number | string): true => {
@@ -1724,9 +1724,10 @@ describe('ConditionalWakeupManager', () => {
       }
     });
 
-    // Measured (both orders): fails when the rejection is handled on the
-    // combined promise instead of on each termination, and when
-    // `trackTermination` ignores the earlier termination.
+    // Measured: both orders fail when `trackTermination` ignores the earlier
+    // termination. Only "the later termination rejects" also fails when the
+    // new termination's rejection is handled on the combined promise instead
+    // of on the termination itself.
     for (const [label, rejected, held] of [
       ['the earlier termination rejects -> the delete still waits for the later one', FIRST_PID, SECOND_PID],
       ['the later termination rejects -> the delete still waits for the earlier one', SECOND_PID, FIRST_PID],
