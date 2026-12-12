@@ -925,6 +925,13 @@ describe('ConditionalWakeupManager', () => {
       await settle();
 
       expect(hanging.spawns).toHaveLength(2);
+
+      // Run the first kill's bound out on the fake clock: disposeAll waits for
+      // it, and its timers would be dropped by the switch to real timers.
+      jest.advanceTimersByTime(10);
+      await settle();
+      jest.advanceTimersByTime(30);
+      await settle();
     });
 
     it('freezes the timeout: 100 s timeout, suspend at 30 s, resume at 1000 s -> times out at resume + 70 s', async () => {
@@ -1388,6 +1395,437 @@ describe('ConditionalWakeupManager', () => {
       expect(runCalls.some((c) => c.command === 'sh -s')).toBe(true);
       expect(runCalls.some((c) => c.command.startsWith('kill -s 0'))).toBe(true);
       expect(runCalls.some((c) => c.command === `kill -s TERM -- -${PGID}`)).toBe(true);
+    });
+
+    describe('elevated wrapper already exited: the group cannot be discovered', () => {
+      const BOUND_MS = 200;
+
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+      };
+
+      /**
+       * An elevated check whose discovery probe never finds a group.
+       * `exitWrapper` settles the wrapper's exit; `stdoutHeldOpen` keeps the
+       * check itself pending after that exit, as a background child holding
+       * the pipe does.
+       */
+      function setup(opts: { stdoutHeldOpen?: boolean } = {}) {
+        const runCalls: string[] = [];
+        const killSignals: unknown[] = [];
+        const runFn = (async (o: { command: string }) => {
+          runCalls.push(o.command);
+          return { exitCode: 1, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        }) as typeof runAsUser;
+        let exitWrapper!: (code: number) => void;
+        const exited = new Promise<number>((resolve) => {
+          exitWrapper = resolve;
+        });
+        let closeStdout = () => {};
+        const stdout = opts.stdoutHeldOpen
+          ? new ReadableStream<Uint8Array>({ start: (c) => { closeStdout = () => c.close(); } })
+          : closedStream();
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: 779,
+          exited,
+          stdin,
+          stdout,
+          stderr: closedStream(),
+          kill: (signal?: number | NodeJS.Signals) => {
+            killSignals.push(signal);
+          },
+        };
+        const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, elevated: true, elevatedGroup: true });
+        const manager = new ConditionalWakeupManager(
+          onWakeup, fn, undefined, undefined, null, undefined, {},
+          { sigtermGraceMs: 10, terminationBoundMs: BOUND_MS, runAsUserImpl: runFn },
+        );
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 1', onTrueMessage: 'x', requestUsername: 'alice',
+        });
+        const teardown = async () => {
+          exitWrapper(1);
+          closeStdout();
+          // Let any retry loop still pending on fake timers run out its bound
+          // before the real clock comes back, or disposeAll would hang on it.
+          for (let i = 0; i < 10; i++) {
+            jest.advanceTimersByTime(BOUND_MS);
+            await flushMicrotasks();
+          }
+          jest.useRealTimers();
+          await manager.disposeAll();
+        };
+        return { manager, wakeup, runCalls, killSignals, exitWrapper, teardown };
+      }
+
+      beforeEach(() => {
+        jest.useFakeTimers();
+      });
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      // Measured: fails when the elevated skip at the natural-exit site is
+      // removed (the check falls into the leader-gone fallback and signals
+      // the exited wrapper), with or without the discovery loop's exited check.
+      it('natural exit: makes no discovery call and settles pendingTermination without any time passing', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+
+          const stored = t.manager['wakeups'].get(t.wakeup.id)!;
+          expect(stored.info.checkCount).toBe(1);
+          expect(stored.currentProcess).toBeUndefined();
+          let confirmed: boolean | undefined;
+          void stored.pendingTermination!.then((value) => {
+            confirmed = value;
+          });
+          await flushMicrotasks();
+          expect(confirmed).toBe(true);
+          expect(t.runCalls).toEqual([]);
+          expect(t.killSignals).toEqual([]);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Measured: fails only when both the natural-exit skip and the loop's
+      // exited check are removed; either one alone keeps this delete prompt.
+      it('delete right after a natural exit completes without any time passing', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          expect(deleted).toBe(true);
+          expect(t.runCalls).toEqual([]);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Measured: fails when the `wrapperExited` check is removed from the
+      // discovery loop.
+      it('delete racing the exit: discovery retries stop within one retry interval of the wrapper exiting', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          jest.advanceTimersByTime(50);
+          await flushMicrotasks();
+          expect(t.runCalls).toEqual(['sh -s', 'sh -s']);
+
+          t.exitWrapper(1);
+          await flushMicrotasks();
+          jest.advanceTimersByTime(50);
+          await flushMicrotasks();
+          expect(t.runCalls).toEqual(['sh -s', 'sh -s']);
+          expect(deleted).toBe(true);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Measured: fails when the `wrapperExited` check is removed from the
+      // discovery loop or moved after the first probe, and when the exit is
+      // recorded only after the output drains finish.
+      it('delete after the wrapper exited but before the drains finished: no discovery call, then the leader-gone fallback', async () => {
+        const t = setup({ stdoutHeldOpen: true });
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+          expect(t.manager['wakeups'].get(t.wakeup.id)!.currentProcess).toBeDefined();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          expect(deleted).toBe(true);
+          expect(t.runCalls).toEqual([]);
+          expect(t.killSignals).toEqual([15]);
+        } finally {
+          await t.teardown();
+        }
+      });
+    });
+  });
+
+  describe('pendingTermination never replaces an unsettled termination', () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+    };
+    const emptyStream = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+    const FIRST_PID = 1001;
+    const SECOND_PID = 1002;
+    /** The elevated group each fake wrapper pid leads. */
+    const pgidOf = (pid: number) => pid + 1000;
+
+    function deferred() {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    /**
+     * Two consecutive checks of one wakeup, with wrapper pids `FIRST_PID` and
+     * `SECOND_PID`. On the elevated path the liveness probe of each group is
+     * held on its gate: resolving reports the group gone, rejecting makes
+     * that termination reject.
+     */
+    function setup(branch: 'elevated' | 'direct') {
+      const gates: Record<number, ReturnType<typeof deferred>> = { [FIRST_PID]: deferred(), [SECOND_PID]: deferred() };
+      const exits: Array<(code: number) => void> = [];
+      let spawned = 0;
+      const fn: SpawnAsUserFn = () => {
+        const index = spawned++;
+        const exited = new Promise<number>((resolve) => {
+          exits[index] = resolve;
+        });
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: [FIRST_PID, SECOND_PID][index],
+          exited,
+          stdin,
+          stdout: emptyStream(),
+          stderr: emptyStream(),
+          kill: () => {},
+        };
+        return toSpawnAsUserResult(
+          branch === 'elevated'
+            ? { subprocess, stdin, elevated: true, elevatedGroup: true }
+            : { subprocess, stdin, ownsProcessGroup: true },
+        );
+      };
+      const runFn = (async (o: { command: string; stdin?: string }) => {
+        const result = { stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        if (o.command === 'sh -s') {
+          const pid = Number(/pgrep -P (\d+)/.exec(o.stdin!)![1]);
+          return { ...result, exitCode: 0, stdout: `PGID=${pgidOf(pid)}\n` };
+        }
+        const pid = [FIRST_PID, SECOND_PID].find((p) => o.command === `kill -s 0 -- -${pgidOf(p)}`)!;
+        await gates[pid].promise;
+        return { ...result, exitCode: 1 };
+      }) as typeof runAsUser;
+      const manager = new ConditionalWakeupManager(
+        onWakeup, fn, undefined, undefined, null, undefined, {},
+        { sigtermGraceMs: 10, terminationBoundMs: 2000, runAsUserImpl: runFn },
+      );
+      const wakeup = manager.createWakeup({
+        sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 1', onTrueMessage: 'x', requestUsername: 'alice',
+      });
+      const stored = () => manager['wakeups'].get(wakeup.id)!;
+      const startFirstCheck = async () => {
+        void manager['checkCondition'](wakeup.id);
+        await flushMicrotasks();
+      };
+      /** Pause and resume: kills the running check and starts the next one at once. */
+      const suspendAndResume = async () => {
+        manager.suspendWakeupsBySession('s1');
+        manager.resumeWakeupsBySession('s1');
+        await flushMicrotasks();
+        expect(spawned).toBe(2);
+      };
+      const startDelete = () => {
+        const state: { deleted?: boolean } = {};
+        const done = manager.deleteWakeup(wakeup.id).then((value) => {
+          state.deleted = value;
+        });
+        return { state, done };
+      };
+      const teardown = async () => {
+        gates[FIRST_PID].resolve();
+        gates[SECOND_PID].resolve();
+        exits.forEach((exit) => exit(1));
+        await manager.disposeAll();
+      };
+      return { manager, gates, exits, stored, startFirstCheck, suspendAndResume, startDelete, teardown };
+    }
+
+    // Measured: fails under a plain assignment at the elevated natural-exit
+    // site, and when `trackTermination` ignores the earlier termination.
+    it('elevated: a delete still waits for a suspended check\'s kill after the next check exits naturally', async () => {
+      const t = setup('elevated');
+      try {
+        await t.startFirstCheck();
+        await t.suspendAndResume();
+        t.exits[1]!(1);
+        await flushMicrotasks();
+        expect(t.stored().currentProcess).toBeUndefined();
+
+        const { state, done } = t.startDelete();
+        await flushMicrotasks();
+        expect(state.deleted).toBeUndefined();
+
+        t.gates[FIRST_PID].resolve();
+        await done;
+        expect(state.deleted).toBe(true);
+      } finally {
+        await t.teardown();
+      }
+    });
+
+    // Measured: fails under a plain assignment at the direct natural-exit
+    // site, and when `trackTermination` ignores the earlier termination.
+    it('direct: a delete still waits for a suspended check\'s kill after the next check exits naturally', async () => {
+      let firstGroupGone = false;
+      const killSpy = spyOn(process, 'kill').mockImplementation((pid: number, signal?: number | string): true => {
+        const gone = pid === -SECOND_PID || firstGroupGone;
+        if (signal === 0 && gone) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        return true;
+      });
+      try {
+        const t = setup('direct');
+        try {
+          await t.startFirstCheck();
+          await t.suspendAndResume();
+          t.exits[1]!(1);
+          await flushMicrotasks();
+          expect(t.stored().currentProcess).toBeUndefined();
+
+          const { state, done } = t.startDelete();
+          // Longer than the liveness poll, so the first kill really is still polling.
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          expect(state.deleted).toBeUndefined();
+
+          firstGroupGone = true;
+          await done;
+          expect(state.deleted).toBe(true);
+        } finally {
+          firstGroupGone = true;
+          await t.teardown();
+        }
+      } finally {
+        killSpy.mockRestore();
+      }
+    });
+
+    // Measured: "the earlier termination rejects" fails when only the earlier
+    // unsettled termination is waited for. "the later termination rejects"
+    // fails when `trackTermination` ignores the earlier one, and when the new
+    // termination's rejection is handled on the combined promise instead of
+    // on the termination itself.
+    for (const [label, rejected, held] of [
+      ['the earlier termination rejects -> the delete still waits for the later one', FIRST_PID, SECOND_PID],
+      ['the later termination rejects -> the delete still waits for the earlier one', SECOND_PID, FIRST_PID],
+    ] as const) {
+      it(label, async () => {
+        const t = setup('elevated');
+        try {
+          await t.startFirstCheck();
+          await t.suspendAndResume();
+          t.manager.suspendWakeupsBySession('s1');
+          await flushMicrotasks();
+          const tracked = t.stored().pendingTermination!;
+
+          const { state, done } = t.startDelete();
+          t.gates[rejected].reject(new Error('probe failed'));
+          await flushMicrotasks();
+          expect(state.deleted).toBeUndefined();
+
+          t.gates[held].resolve();
+          await done;
+          expect(state.deleted).toBe(true);
+          expect(await tracked).toBe(false);
+        } finally {
+          await t.teardown();
+        }
+      });
+    }
+
+    // Measured: fails when the unconfirmed outcome is not remembered on the
+    // wakeup, so the settled `false` is replaced by the next `true`, and under
+    // a plain assignment at the elevated natural-exit site.
+    it('a settled unconfirmed termination stays unconfirmed after a natural exit, and the delete adds no wait', async () => {
+      const t = setup('elevated');
+      try {
+        await t.startFirstCheck();
+        t.manager.suspendWakeupsBySession('s1');
+        t.gates[FIRST_PID].reject(new Error('probe failed'));
+        await flushMicrotasks();
+        expect(await t.stored().pendingTermination!).toBe(false);
+
+        t.manager.resumeWakeupsBySession('s1');
+        await flushMicrotasks();
+        t.exits[1]!(1);
+        await flushMicrotasks();
+        expect(t.stored().currentProcess).toBeUndefined();
+        const tracked = t.stored().pendingTermination!;
+
+        const { state } = t.startDelete();
+        await flushMicrotasks();
+        expect(state.deleted).toBe(true);
+        expect(await tracked).toBe(false);
+      } finally {
+        await t.teardown();
+      }
+    });
+
+    // Measured: fails when every settled termination marks the wakeup
+    // unconfirmed. Keeping the settled value in the chain is not observable.
+    it('boundary: a settled confirmed earlier termination leaves the result confirmed, and the delete adds no wait', async () => {
+      const t = setup('elevated');
+      try {
+        await t.startFirstCheck();
+        t.manager.suspendWakeupsBySession('s1');
+        t.gates[FIRST_PID].resolve();
+        await flushMicrotasks();
+        expect(await t.stored().pendingTermination!).toBe(true);
+
+        t.manager.resumeWakeupsBySession('s1');
+        await flushMicrotasks();
+        t.exits[1]!(1);
+        await flushMicrotasks();
+        expect(await t.stored().pendingTermination!).toBe(true);
+
+        const { state } = t.startDelete();
+        await flushMicrotasks();
+        expect(state.deleted).toBe(true);
+      } finally {
+        await t.teardown();
+      }
+    });
+
+    // Measured: fails when a wakeup with no recorded outcome counts as
+    // unconfirmed.
+    it('boundary: with no earlier termination the delete adds no wait', async () => {
+      const t = setup('elevated');
+      try {
+        await t.startFirstCheck();
+        t.exits[0]!(1);
+        await flushMicrotasks();
+        expect(await t.stored().pendingTermination!).toBe(true);
+
+        const { state } = t.startDelete();
+        await flushMicrotasks();
+        expect(state.deleted).toBe(true);
+      } finally {
+        await t.teardown();
+      }
     });
   });
 

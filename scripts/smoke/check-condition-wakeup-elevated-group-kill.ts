@@ -25,6 +25,16 @@
  *     group, is still alive afterwards (the group signal is not a
  *     name-based or user-wide kill).
  *
+ * A second, default-mode scenario covers a NATURAL exit: a check that runs
+ * `exit 0`, with no grandchild. Once the elevation wrapper has exited its
+ * children cannot be walked, so the manager must make 0 elevated
+ * calls, and a `deleteWakeup` issued as the condition reports true must
+ * return in under 1 s. It uses the real `spawnAsUser` unwrapped (the
+ * first scenario's output reader would lock stdout and keep the check from
+ * ever completing). The process group itself is not verified on this path.
+ * With `<target-user>` equal to the current user the direct branch runs and
+ * this scenario proves nothing about elevation.
+ *
  * `--expect-leak` is the polarity mode. It builds the manager with a spawn
  * seam that strips `newProcessGroup` (the pre-fix shape) and asserts the
  * grandchild SURVIVES `deleteWakeup` -- i.e. that this apparatus reaches
@@ -51,12 +61,14 @@ import './_env.js';
 import { readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { spawnAsUser, killAsUser, runAsUser, type SpawnAsUserFn } from '../../packages/server/src/services/privilege-elevation.js';
-import { ConditionalWakeupManager } from '../../packages/server/src/services/conditional-wakeup-manager.js';
+import { ConditionalWakeupManager, PROCESS_TREE_TERMINATION_BOUND_MS } from '../../packages/server/src/services/conditional-wakeup-manager.js';
 
 const KILL_AS_USER_TIMEOUT_MS = 10_000;
 const PHASE_TIMEOUT_MS = 20_000;
 /** The AC's bound: the grandchild must be gone this soon after deleteWakeup. */
 const GROUP_KILL_DEADLINE_MS = 2_000;
+/** A delete right after an elevated natural exit must not wait on anything. */
+const NATURAL_EXIT_DELETE_DEADLINE_MS = 1_000;
 /** Below `MIN_INTERVAL_SECONDS` the manager itself would reject the wakeup; the interval never actually fires -- the check is driven directly. */
 const WAKEUP_INTERVAL_SECONDS = 30;
 
@@ -95,14 +107,14 @@ async function waitUntilGone(pid: number, timeoutMs: number): Promise<boolean> {
   return !procLive(pid);
 }
 
-async function waitFor<T>(read: () => T | undefined, what: string): Promise<T> {
-  const deadline = Date.now() + PHASE_TIMEOUT_MS;
+async function waitFor<T>(read: () => T | undefined, what: string, timeoutMs = PHASE_TIMEOUT_MS): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = read();
     if (value !== undefined) return value;
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new ProbeTimeoutError(`${what} did not happen within ${PHASE_TIMEOUT_MS}ms`);
+  throw new ProbeTimeoutError(`${what} did not happen within ${timeoutMs}ms`);
 }
 
 /**
@@ -215,6 +227,87 @@ async function spawnControlSleep(
     throw new Error(`could not parse control sleep pid from ${JSON.stringify(buffered)}`);
   }
   return pid;
+}
+
+/**
+ * An elevated check that exits on its own. `deleteWakeup` is issued from
+ * inside the wakeup callback, so it always lands on a record that still
+ * exists and awaits whatever termination the natural exit left pending.
+ */
+async function runNaturalExitScenario(targetUsername: string, degenerate: boolean): Promise<void> {
+  // Carried on every line of this scenario's output: on the direct branch its
+  // passes say nothing about elevation.
+  const mode = degenerate ? '[direct branch, same user: NOT evidence about elevation]' : '[elevated]';
+
+  // Every call through the seam, not only discovery: a natural exit under
+  // elevation must run nothing as the target user.
+  let elevatedCalls = 0;
+  const countingRunAsUser: typeof runAsUser = (opts) => {
+    elevatedCalls++;
+    return runAsUser(opts);
+  };
+
+  let deleteElapsedMs: number | undefined;
+  let deleteResult: boolean | undefined;
+  let completionStatus: string | undefined;
+  const manager = new ConditionalWakeupManager(
+    (info) => {
+      completionStatus = info.status;
+      const startedAt = Date.now();
+      void manager.deleteWakeup(info.id).then((deleted) => {
+        deleteResult = deleted;
+        deleteElapsedMs = Date.now() - startedAt;
+      });
+    },
+    spawnAsUser,
+    undefined,
+    undefined,
+    null,
+    undefined,
+    {},
+    { runAsUserImpl: countingRunAsUser },
+  );
+
+  try {
+    console.log(`==> ${mode} natural exit: conditional wakeup check 'exit 0' as '${targetUsername}'`);
+    const wakeup = manager.createWakeup({
+      sessionId: 'smoke-session',
+      workerId: 'smoke-worker',
+      intervalSeconds: WAKEUP_INTERVAL_SECONDS,
+      conditionScript: 'exit 0',
+      onTrueMessage: 'unused',
+      requestUsername: targetUsername,
+    });
+    void manager['checkCondition'](wakeup.id);
+
+    // Longer than the manager's termination bound, so that a delete which
+    // waits out that bound fails the assertion below instead of timing out.
+    const elapsed = await waitFor(
+      () => deleteElapsedMs,
+      'the condition reporting true and deleteWakeup returning',
+      PHASE_TIMEOUT_MS + PROCESS_TREE_TERMINATION_BOUND_MS,
+    );
+    console.log(`  ${mode} deleteWakeup took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
+    // A blocked completion reaches the same callback without the script running.
+    expect(
+      completionStatus === 'completed_true',
+      `${mode} the check completed because the script exited 0`,
+      `status=${completionStatus}`,
+    );
+    expect(elevatedCalls === 0, `${mode} natural exit makes no elevated call`, `calls=${elevatedCalls}`);
+    expect(
+      deleteResult === true,
+      `${mode} deleteWakeup reports the wakeup was found and removed`,
+      `result=${deleteResult}`,
+    );
+    expect(
+      elapsed < NATURAL_EXIT_DELETE_DEADLINE_MS,
+      `${mode} deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
+      `took ${elapsed}ms`,
+    );
+  } finally {
+    await manager.disposeAll();
+  }
 }
 
 async function main(): Promise<void> {
@@ -363,6 +456,8 @@ async function main(): Promise<void> {
     }
 
     expect(procLive(controlPid), 'negative control: the sleep outside the group is still alive');
+
+    if (!expectLeak) await runNaturalExitScenario(targetUsername, degenerate);
   } catch (err) {
     if (err instanceof ProbeTimeoutError) {
       timedOut = true;

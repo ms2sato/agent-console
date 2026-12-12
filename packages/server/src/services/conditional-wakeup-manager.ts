@@ -189,6 +189,11 @@ interface CurrentProcessRecord {
   elevatedGroup: boolean;
   /** OS user the child runs as (null = the server user), for elevated group signals. */
   username: string | null;
+  /**
+   * True once `subprocess.exited` has settled. Elevated group discovery
+   * walks the wrapper's children, so it cannot succeed after this.
+   */
+  wrapperExited: boolean;
 }
 
 interface StoredWakeup {
@@ -197,20 +202,29 @@ interface StoredWakeup {
   timeoutHandle?: ReturnType<typeof setTimeout>;
   currentProcess?: CurrentProcessRecord;
   /**
-   * Set by `killCurrentProcess` to the in-flight (fire-and-forget)
-   * `terminateProcessTree` promise for the process it just cleared from
-   * `currentProcess`, so a later cleanup path (`cleanupWakeupResources`)
-   * can await the SAME termination instead of re-signalling an
-   * already-signalled process tree. Also set by `checkCondition`'s
-   * natural-exit path, which runs the same group-verification-and-terminate
-   * pass after the leader exits on its own, so a backgrounded group member
-   * left alive by the exited leader is still tracked here.
+   * Covers every process-tree termination this wakeup has started and that
+   * has not settled, so a cleanup path (`cleanupWakeupResources`) can await
+   * them instead of re-signalling an already-signalled tree. Assigned only
+   * through `trackTermination`, by `killCurrentProcess` and by
+   * `checkCondition`'s natural-exit path: on the direct branch that path runs
+   * the same group-verification-and-terminate pass after the leader exits on
+   * its own, so a backgrounded group member left alive by the exited leader
+   * is still tracked here; on the elevated branch the group cannot be
+   * verified then, and nothing new has to be waited for.
    * `undefined` means "nothing has ever been signalled for this wakeup yet"
    * -- every reader treats that the same as `Promise.resolve(true)` via
    * `stored.pendingTermination ?? Promise.resolve(true)`, rather than this
    * field being eagerly initialized to that value at `createWakeup` time.
    */
   pendingTermination?: Promise<boolean>;
+  /** True once `pendingTermination` has settled; the next one then replaces it. */
+  pendingTerminationSettled?: boolean;
+  /**
+   * Set once any tracked termination resolved unconfirmed or rejected, and
+   * never cleared: from then on `pendingTermination` resolves `false`, even
+   * after that value has been replaced by a later, confirmed termination.
+   */
+  terminationUnconfirmed?: boolean;
   checking: boolean;
   /**
    * Bumped on every suspend. A check that began in an earlier epoch is stale:
@@ -650,7 +664,7 @@ export class ConditionalWakeupManager {
    * Cancel `stored`'s in-flight condition-check process, SYNCHRONOUSLY:
    * clears `currentProcess` immediately (so a new check can start without
    * waiting) and fires the actual OS-level termination of its whole
-   * process tree in the background, recording the promise on
+   * process tree in the background, tracking the promise on
    * `stored.pendingTermination` so a later async cleanup path
    * (`cleanupWakeupResources`) can await the SAME termination instead of
    * re-signalling an already-signalled tree.
@@ -662,12 +676,42 @@ export class ConditionalWakeupManager {
       return;
     }
     stored.currentProcess = undefined;
-    stored.pendingTermination = this.terminateProcessTree(wakeupId, record).catch((error) => {
-      logger.warn(
-        { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
-        'Error terminating condition check process tree',
-      );
-      return false;
+    this.trackTermination(
+      wakeupId,
+      stored,
+      this.terminateProcessTree(wakeupId, record),
+      'Error terminating condition check process tree',
+    );
+  }
+
+  /**
+   * The only writer of `stored.pendingTermination`. An earlier termination
+   * that has not settled is waited for together with the new one, never
+   * replaced; a settled one is dropped, so the chain does not grow. A
+   * rejection is logged and counts as "not confirmed" for that termination
+   * alone, so it never cuts short the wait for the other. An unconfirmed
+   * outcome sticks to the wakeup (`terminationUnconfirmed`).
+   */
+  private trackTermination(
+    wakeupId: string,
+    stored: StoredWakeup,
+    termination: Promise<boolean>,
+    failureMessage: string,
+  ): void {
+    const next = termination
+      .catch((error) => {
+        logger.warn({ wakeupId, error: error instanceof Error ? error.message : 'Unknown error' }, failureMessage);
+        return false;
+      })
+      .then((confirmed) => {
+        if (!confirmed) stored.terminationUnconfirmed = true;
+      });
+    const previous = stored.pendingTerminationSettled ? undefined : stored.pendingTermination;
+    const tracked = Promise.all([previous, next]).then(() => !stored.terminationUnconfirmed);
+    stored.pendingTermination = tracked;
+    stored.pendingTerminationSettled = false;
+    void tracked.then(() => {
+      if (stored.pendingTermination === tracked) stored.pendingTerminationSettled = true;
     });
   }
 
@@ -707,7 +751,7 @@ export class ConditionalWakeupManager {
     }
 
     if (elevatedGroup && typeof pid === 'number' && pid > 0) {
-      const pgid = await this.discoverElevatedPgidWithBound(pid, username, deadline);
+      const pgid = await this.discoverElevatedPgidWithBound(record, pid, deadline);
       if (pgid !== null) {
         return this.terminateElevatedGroup(pgid, username, deadline);
       }
@@ -793,18 +837,19 @@ export class ConditionalWakeupManager {
   /**
    * Discover the elevated leader's group id, retrying until `deadline`
    * (never past it, so discovery cannot by itself exhaust the overall
-   * bound). Reuses `discoverElevatedPgid` directly -- the same discovery
-   * primitive `InteractiveProcessManager.discoverElevatedGroup` retries in
-   * its own loop -- rather than inventing a second discovery mechanism.
+   * bound). Stops, returning `null`, once the wrapper has exited. Reuses
+   * `discoverElevatedPgid` directly -- the same discovery primitive
+   * `InteractiveProcessManager.discoverElevatedGroup` retries in its own
+   * loop -- rather than inventing a second discovery mechanism.
    */
   private async discoverElevatedPgidWithBound(
+    record: CurrentProcessRecord,
     pid: number,
-    username: string | null,
     deadline: number,
   ): Promise<number | null> {
-    while (Date.now() < deadline) {
+    while (!record.wrapperExited && Date.now() < deadline) {
       try {
-        const pgid = await discoverElevatedPgid(pid, username, {
+        const pgid = await discoverElevatedPgid(pid, record.username, {
           runAsUserImpl: this.runAsUserImpl,
           timeoutMs: this.processTreeTerminationBoundMs,
         });
@@ -823,9 +868,10 @@ export class ConditionalWakeupManager {
    * was neither `ownsProcessGroup` nor `elevatedGroup`, e.g. a test fake,
    * or a call site that did not request a process group at all). Signals
    * and waits on the top-level process ONLY -- the same best-effort
-   * behaviour this manager had before whole-tree termination was added, and
-   * the ordinary degenerate-process-already-exited case (the `subprocess.exited` race
-   * resolves immediately).
+   * behaviour this manager had before whole-tree termination was added. A
+   * delete or timeout that races an elevated wrapper's exit also lands here
+   * (the `subprocess.exited` race resolves immediately); an elevated natural
+   * exit does not.
    */
   private async terminateFallback(
     wakeupId: string,
@@ -966,12 +1012,20 @@ export class ConditionalWakeupManager {
       // flag, silently disabling the wakeup.
       stdin.end();
 
-      stored.currentProcess = {
+      const record: CurrentProcessRecord = {
         subprocess,
         ownsProcessGroup: ownsProcessGroup === true,
         elevatedGroup: elevatedGroup === true,
         username: stored.requestUsername ?? null,
+        wrapperExited: false,
       };
+      stored.currentProcess = record;
+      // Registered before the drains below: a background child can hold the
+      // pipes open long after the wrapper itself has exited.
+      const markWrapperExited = (): void => {
+        record.wrapperExited = true;
+      };
+      void subprocess.exited.then(markWrapperExited, markWrapperExited);
 
       stored.info.lastCheckedAt = new Date().toISOString();
       stored.info.checkCount += 1;
@@ -1012,9 +1066,9 @@ export class ConditionalWakeupManager {
         return;
       }
 
-      // Clear the current process reference since it's complete, but first
-      // confirm the WHOLE process group is actually gone, not just the
-      // leader -- a condition script that backgrounded a child before
+      // Clear the current process reference since it's complete. On the
+      // direct branch, also confirm the WHOLE process group is actually gone,
+      // not just the leader -- a condition script that backgrounded a child before
       // exiting itself (e.g. `sleep 300 &`) would otherwise survive
       // indefinitely, since a natural exit of the leader alone was
       // previously treated as "nothing more to do". Reuses the SAME
@@ -1023,16 +1077,31 @@ export class ConditionalWakeupManager {
       // (so a slow/unconfirmed group does not block this check's own
       // completion) and tracked on `pendingTermination` so a later cleanup
       // path can still await it.
+      //
+      // Elevated branch: the pgid is found by walking the wrapper's children,
+      // and the wrapper has exited, so there is nothing to discover. The
+      // group is left unverified.
       const finishedRecord = stored.currentProcess;
       stored.currentProcess = undefined;
-      if (finishedRecord) {
-        stored.pendingTermination = this.terminateProcessTree(wakeupId, finishedRecord).catch((error) => {
-          logger.warn(
-            { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
-            'Error verifying condition check process tree after a natural exit',
-          );
-          return false;
-        });
+      if (finishedRecord?.elevatedGroup) {
+        // Debug, not warn: this happens on every poll.
+        logger.debug(
+          { wakeupId, username: finishedRecord.username },
+          'Condition check process group not verified after a natural exit under elevation',
+        );
+        this.trackTermination(
+          wakeupId,
+          stored,
+          Promise.resolve(true),
+          'Error verifying condition check process tree after a natural exit',
+        );
+      } else if (finishedRecord) {
+        this.trackTermination(
+          wakeupId,
+          stored,
+          this.terminateProcessTree(wakeupId, finishedRecord),
+          'Error verifying condition check process tree after a natural exit',
+        );
       }
 
       if (exitCode === 0) {
