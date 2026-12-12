@@ -191,6 +191,7 @@ import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
 import { waitForStableOwner } from './check-shared-account-binding.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { SessionOwnershipConversionService } from '../../packages/server/src/services/session-ownership-conversion-service.js';
+import type { PtySpawnRequest } from '../../packages/server/src/services/user-mode.js';
 
 const USAGE =
   'usage: bun scripts/smoke/check-session-ownership-conversion.ts <account-A-username> <account-B-username>';
@@ -459,11 +460,44 @@ function variantsOf(p: string): string[] {
 // The smoke
 // ---------------------------------------------------------------------------
 
-interface SpawnRecord {
+export interface SpawnRecord {
   type: 'agent' | 'terminal';
   username: string;
   command: string | null;
   cwd: string;
+}
+
+/** Scenario (c): the nth spawn of a worker as `username` fails. */
+export interface SpawnFailPlan {
+  username: string;
+  failOnNth: number;
+  seen: number;
+}
+
+/**
+ * Records a worker's spawn and applies the failure plan to it. The conversion
+ * also spawns a PTY to read each account's Claude config directory; that one is
+ * no worker, so it is neither recorded nor counted.
+ */
+export function noteWorkerSpawn(
+  request: PtySpawnRequest,
+  isProbe: (request: PtySpawnRequest) => boolean,
+  log: SpawnRecord[],
+  failPlan: SpawnFailPlan | null,
+): void {
+  if (isProbe(request)) return;
+  log.push({
+    type: request.type,
+    username: request.username,
+    command: request.type === 'agent' ? request.command : null,
+    cwd: request.cwd,
+  });
+  if (failPlan && request.username === failPlan.username) {
+    failPlan.seen++;
+    if (failPlan.seen === failPlan.failOnNth) {
+      throw new Error('smoke: injected PTY spawn failure (scenario c)');
+    }
+  }
 }
 
 async function main(): Promise<number> {
@@ -775,6 +809,7 @@ async function main(): Promise<number> {
     );
     const { getArtifactFilePath } = await import('../../packages/server/src/lib/config.js');
     const { readArtifactFile } = await import('../../packages/server/src/lib/artifact-storage.js');
+    const { isConfigDirProbe } = await import('../../packages/server/src/services/claude-config-dir.js');
     const serverSrcDir = path.join(import.meta.dir, '../../packages/server/src');
     const honoEntryPath = Bun.resolveSync('hono', serverSrcDir);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -794,21 +829,10 @@ async function main(): Promise<number> {
     context.userMode.authenticate = () => currentCaller;
 
     const spawnLog: SpawnRecord[] = [];
-    let failPlan: { username: string; failOnNth: number; seen: number } | null = null;
+    let failPlan: SpawnFailPlan | null = null;
     const realSpawnPty = context.userMode.spawnPty.bind(context.userMode);
     context.userMode.spawnPty = (request) => {
-      spawnLog.push({
-        type: request.type,
-        username: request.username,
-        command: request.type === 'agent' ? request.command : null,
-        cwd: request.cwd,
-      });
-      if (failPlan && request.username === failPlan.username) {
-        failPlan.seen++;
-        if (failPlan.seen === failPlan.failOnNth) {
-          throw new Error('smoke: injected PTY spawn failure (scenario c)');
-        }
-      }
+      noteWorkerSpawn(request, isConfigDirProbe, spawnLog, failPlan);
       return realSpawnPty(request);
     };
 

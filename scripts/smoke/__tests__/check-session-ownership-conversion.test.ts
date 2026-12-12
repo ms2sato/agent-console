@@ -25,7 +25,11 @@ import {
   parseArgs,
   parseConfigLines,
   shellQuote,
+  noteWorkerSpawn,
+  type SpawnFailPlan,
+  type SpawnRecord,
 } from '../check-session-ownership-conversion.js';
+import type { PtySpawnRequest } from '../../../packages/server/src/services/user-mode.js';
 
 /**
  * Pure helpers of `scripts/smoke/check-session-ownership-conversion.ts`. The
@@ -325,5 +329,34 @@ describe('assessReceiptFile', () => {
     expect(assessReceiptFile('664 acct-a', SHARED_GROUP)).toContain("expected 'agent-console-users'");
     expect(assessReceiptFile('666 agent-console-users', SHARED_GROUP)).toContain('world-writable');
     expect(assessReceiptFile('', SHARED_GROUP)).toContain('unreadable');
+  });
+});
+
+describe('noteWorkerSpawn', () => {
+  const request = (username: string, workerId: string): PtySpawnRequest => ({
+    type: 'agent',
+    username,
+    cwd: '/wt',
+    additionalEnvVars: {},
+    cols: 80,
+    rows: 24,
+    command: `agent ${workerId}`,
+    agentConsoleContext: { baseUrl: '', sessionId: 's', workerId },
+    sentinel: 'READY',
+  });
+  const isProbe = (spawned: PtySpawnRequest) => spawned.type === 'agent' && spawned.agentConsoleContext.workerId === 'probe';
+
+  it('records and counts worker spawns only, so the probe neither shows up nor uses up the failure', () => {
+    const log: SpawnRecord[] = [];
+    const plan: SpawnFailPlan = { username: 'b', failOnNth: 2, seen: 0 };
+
+    noteWorkerSpawn(request('b', 'probe'), isProbe, log, plan);
+    noteWorkerSpawn(request('b', 'w1'), isProbe, log, plan);
+    noteWorkerSpawn(request('b', 'probe'), isProbe, log, plan);
+    noteWorkerSpawn(request('a', 'w1'), isProbe, log, plan);
+
+    expect(plan.seen).toBe(1);
+    expect(() => noteWorkerSpawn(request('b', 'w2'), isProbe, log, plan)).toThrow('injected PTY spawn failure');
+    expect(log.map((record) => `${record.username} ${record.command}`)).toEqual(['b agent w1', 'a agent w1', 'b agent w2']);
   });
 });
