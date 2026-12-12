@@ -1586,13 +1586,19 @@ describe('SessionOwnershipConversionService', () => {
       expect(await dump()).toEqual(before);
     });
 
-    it('gives the carry-over a moment from before the running CLI was read', async () => {
+    it('gives the carry-over the window from before the running CLI was read to the request to pause', async () => {
       await seed();
       let tick = FIXED_NOW.getTime();
       let readAt = 0;
+      let pausedAt = 0;
       await makeService({
         now: () => new Date(tick++),
         getAgentPtyPid: () => 123,
+        pauseSession: async (id) => {
+          pausedAt = tick++;
+          live.delete(id);
+          return { paused: true };
+        },
         readLiveConversations: async () => {
           readAt = tick++;
           return new Map();
@@ -1602,6 +1608,8 @@ describe('SessionOwnershipConversionService', () => {
       expect(readAt).toBeGreaterThan(0);
       expect(carryInputs[0]!.resolvedSince).toBeGreaterThanOrEqual(FIXED_NOW.getTime());
       expect(carryInputs[0]!.resolvedSince).toBeLessThan(readAt);
+      expect(carryInputs[0]!.resolvedUntil).toBeGreaterThan(readAt);
+      expect(carryInputs[0]!.resolvedUntil).toBeLessThan(pausedAt);
     });
 
     it('sends the same rollback notice, without a cause, before and after the commit', async () => {

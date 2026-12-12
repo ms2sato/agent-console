@@ -303,6 +303,8 @@ export interface FindStartedConversationsInput {
    * inside the moments between could reorder them.
    */
   since: number;
+  /** When the pause was requested; a conversation started later comes from the shutdown itself. */
+  until: number;
   /** Conversations that are accounted for. */
   explained: ReadonlySet<string>;
   timeoutMs?: number;
@@ -310,15 +312,15 @@ export interface FindStartedConversationsInput {
 }
 
 /**
- * The unaccounted-for conversations whose FIRST entry is at or after `since`,
- * a child `claude` process's excepted. A conversation that existed before and
+ * The unaccounted-for conversations whose FIRST entry is later than `since` and
+ * not later than `until`, a child `claude` process's excepted. A conversation that existed before and
  * is still being written is not one. A transcript without any timed entry holds
  * no turn yet and is passed over.
  */
 export async function findStartedConversations(
   input: FindStartedConversationsInput,
 ): Promise<{ ok: true; ids: string[] } | { ok: false; reason: string }> {
-  const { username, projectDirNames, cwd, since, explained, runAsUserImpl = runAsUser } = input;
+  const { username, projectDirNames, cwd, since, until, explained, runAsUserImpl = runAsUser } = input;
   const run = (script: string) => runMarkedScript(username, script, input.timeoutMs ?? RESOLVE_TIMEOUT_MS, runAsUserImpl);
   const dirs = [...new Set([...projectDirNames, projectKey(cwd)])];
   const listed = await run(
@@ -340,7 +342,7 @@ export async function findStartedConversations(
   );
   if (!listed.ok) return listed;
   const started = parseEntryTimes(listed.lines)
-    .filter((entry) => entry.at !== null && entry.at >= since && !explained.has(entry.id))
+    .filter((entry) => entry.at !== null && entry.at > since && entry.at <= until && !explained.has(entry.id))
     .map((entry) => entry.id);
   if (started.length === 0) return { ok: true, ids: [] };
 

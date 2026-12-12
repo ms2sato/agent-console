@@ -1744,6 +1744,50 @@ repository has a shared account bound). Confirm `whoami` in the session
 terminal reports the shared account and the agent responds via the
 configured vendor.
 
+### 6. A conversion refused after an earlier attempt
+
+Converting a personal session to a shared one copies its conversation into
+the shared account. Each conversion records what it is about to create, and
+the processes doing the copying, in
+`<AGENT_CONSOLE_HOME>/conversion-manifests/<sessionId>.jsonl`.
+
+- **"An earlier attempt to move this session is still copying. Retry later."**
+  A copy process is still alive. Nothing needs to be done: retry once it has
+  ended.
+- **"An earlier attempt to move this session did not stop cleanly. ..."** The
+  server killed a copy and could not confirm that it ended. It will not remove
+  anything that copy may still be writing, so recover by hand:
+
+  1. **Check that no copy is running.** The server log line `A conversation
+     copy process could not be confirmed to have ended` carries the session id,
+     the manifest path and the process ids. Look for those ids and for the copy
+     commands, and stop any that survive:
+
+     ```bash
+     ps -o pid,pgid,user,lstart,args -p <pid>,<pid>
+     pgrep -af 'tar .*(\.ac-carry-|-cf -)'
+     ```
+
+  2. **Remove what the copy left in the shared account.** Do this before
+     removing the manifest: it is the only list of what was created, and a
+     leftover refuses the next conversion ("the shared account already has
+     ..., which is not overwritten"). Each manifest line names the receiving
+     `account` and a `staging` directory. Open a login shell as that account
+     (`sudo -u <account> -i`) and, for each distinct `staging` value, run:
+
+     ```bash
+     H="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+     S="$H/<staging>"
+     # Only files that are the very same file as the copy in the staging
+     # directory were installed by it; anything else stays.
+     ( cd "$S" && find . -type f ) | while IFS= read -r f; do
+       if [ "$S/$f" -ef "$H/$f" ]; then rm -- "$H/$f"; fi
+     done
+     rm -r -- "$S"
+     ```
+
+  3. **Remove the manifest file** named in the message, then convert again.
+
 ## Post-deploy Verification (smoke tests)
 
 Smokes default `NODE_ENV=production` for logging only (Issue #1289); the

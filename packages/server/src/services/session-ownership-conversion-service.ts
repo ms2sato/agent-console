@@ -122,7 +122,7 @@ export interface SessionOwnershipConversionDeps {
   }) => Promise<Map<string, string>>;
   /** Copy every agent worker's conversation and verify it; see `ConversationCarryOver`. */
   /** Throws when a running or stored conversation cannot be told. Called before the pause. */
-  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>) => Promise<void>;
+  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd'>) => Promise<void>;
   carryOverConversations: (input: CarryOverInput) => Promise<CarriedConversations>;
   /** `run_process` processes of the session that are running or being started. */
   countLiveProcesses: (sessionId: string) => number;
@@ -395,6 +395,8 @@ export class SessionOwnershipConversionService {
     let pastPause = false;
 
     try {
+      // A `/clear` needs a running CLI: nothing started after this is one.
+      const resolvedUntil = this.clockMs();
       if (wasRunning) {
         const { paused } = await this.deps.pauseSession(sessionId);
         if (!paused) {
@@ -419,6 +421,7 @@ export class SessionOwnershipConversionService {
           toUsername: sharedUsername,
           cwd: session.locationPath,
           resolvedSince,
+          resolvedUntil,
           isOwnedByPreviousOwner: () =>
             withinBound(
               this.isOwnedBy(sessionId, previousOwnerId),
@@ -596,8 +599,8 @@ export class SessionOwnershipConversionService {
     if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
 
     // Step 1: what each running CLI is in can only be read while it runs.
-    // Taken before the read, on the system clock, which the CLI stamps its transcripts from.
-    const resolvedSince = (this.deps.now ?? (() => new Date()))().getTime();
+    // Taken before the read.
+    const resolvedSince = this.clockMs();
     let fromUsername: string | null = null;
     let lookupError: unknown;
     let liveConversations = new Map<string, string>();
@@ -624,6 +627,7 @@ export class SessionOwnershipConversionService {
         });
       }
       await this.deps.refuseUnresolvableConversations({
+        sessionId,
         workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
         fromUsername,
         cwd: session.locationPath,
@@ -631,6 +635,11 @@ export class SessionOwnershipConversionService {
     }
 
     return { fromUsername, liveConversations, resolvedSince };
+  }
+
+  /** The system clock in production, which the CLI stamps its transcripts from. */
+  private clockMs(): number {
+    return (this.deps.now ?? (() => new Date()))().getTime();
   }
 
   /**
