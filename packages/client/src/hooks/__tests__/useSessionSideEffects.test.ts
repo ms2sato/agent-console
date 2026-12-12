@@ -906,11 +906,24 @@ describe('useSessionSideEffects - artifact and bookmark refresh on conversion to
     } as Partial<Session>);
   }
 
-  function listInvalidations(invalidateSpy: { mock: { calls: unknown[][] } }, sessionId: string) {
-    const keys = invalidateSpy.mock.calls.map(([arg]) => JSON.stringify((arg as { queryKey?: unknown }).queryKey));
+  // Seeds the two query shapes that hold a session's artifacts / bookmarks: the
+  // unscoped list the artifacts page reads and the per-session list the side
+  // panels read. Invalidation is observed as cache state, so a key that does not
+  // match (e.g. the per-session key alone) leaves the page query fresh.
+  function renderSeeded(options: DefaultOptions) {
+    const rendered = renderWithQueryClient(options);
+    rendered.queryClient.setQueryData(artifactKeys.list(), []);
+    rendered.queryClient.setQueryData(artifactKeys.listBySession('session-1'), []);
+    rendered.queryClient.setQueryData(bookmarkKeys.list(), []);
+    rendered.queryClient.setQueryData(bookmarkKeys.listBySession('session-1'), []);
+    return rendered;
+  }
+
+  function invalidated(client: QueryClient) {
+    const is = (key: readonly unknown[]) => client.getQueryState(key)?.isInvalidated === true;
     return {
-      artifacts: keys.includes(JSON.stringify(artifactKeys.listBySession(sessionId))),
-      bookmarks: keys.includes(JSON.stringify(bookmarkKeys.listBySession(sessionId))),
+      artifacts: [is(artifactKeys.list()), is(artifactKeys.listBySession('session-1'))],
+      bookmarks: [is(bookmarkKeys.list()), is(bookmarkKeys.listBySession('session-1'))],
     };
   }
 
@@ -924,23 +937,23 @@ describe('useSessionSideEffects - artifact and bookmark refresh on conversion to
 
   it('session-resumed showing isShared false -> true invalidates that session\'s artifact and bookmark lists', () => {
     const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
 
-    expect(listInvalidations(invalidateSpy, 'session-1')).toEqual({ artifacts: true, bookmarks: true });
+    expect(invalidated(client)).toEqual({ artifacts: [true, true], bookmarks: [true, true] });
   });
 
   it('session-paused showing isShared false -> true invalidates both lists too (a failed conversion leaves the session paused under the shared account)', () => {
     const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({
       type: 'session-paused',
       session: worktreeSession({ isShared: true, status: 'inactive', activationState: 'hibernated', pausedAt: '2026-01-01T00:00:00Z' }),
     });
 
-    expect(listInvalidations(invalidateSpy, 'session-1')).toEqual({ artifacts: true, bookmarks: true });
+    expect(invalidated(client)).toEqual({ artifacts: [true, true], bookmarks: [true, true] });
   });
 
   it('reads the previous session BEFORE the state handler replaces it', () => {
@@ -950,38 +963,38 @@ describe('useSessionSideEffects - artifact and bookmark refresh on conversion to
       sessionsRef.current = sessionsRef.current.map((s) => (s.id === session.id ? session : s));
     });
     const options = createDefaultOptions({ sessionsRef, handleSessionResumed });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
 
     expect(handleSessionResumed).toHaveBeenCalledTimes(1);
-    expect(listInvalidations(invalidateSpy, 'session-1').artifacts).toBe(true);
+    expect(invalidated(client).artifacts).toEqual([true, true]);
   });
 
   it('does not invalidate when the session was already shared', () => {
     const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: true })] } });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
 
-    expect(listInvalidations(invalidateSpy, 'session-1')).toEqual({ artifacts: false, bookmarks: false });
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
   });
 
   it('does not invalidate when the session stays personal', () => {
     const options = createDefaultOptions({ sessionsRef: { current: [worktreeSession({ isShared: false })] } });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({ type: 'session-resumed', session: worktreeSession({ isShared: false }), activityStates: [] });
 
-    expect(listInvalidations(invalidateSpy, 'session-1')).toEqual({ artifacts: false, bookmarks: false });
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
   });
 
   it('does not invalidate for a session the client did not know before', () => {
     const options = createDefaultOptions({ sessionsRef: { current: [] } });
-    const { invalidateSpy } = renderWithQueryClient(options);
+    const { queryClient: client } = renderSeeded(options);
 
     send({ type: 'session-resumed', session: worktreeSession({ isShared: true }), activityStates: [] });
 
-    expect(listInvalidations(invalidateSpy, 'session-1')).toEqual({ artifacts: false, bookmarks: false });
+    expect(invalidated(client)).toEqual({ artifacts: [false, false], bookmarks: [false, false] });
   });
 });

@@ -141,8 +141,10 @@ export function useSessionSideEffects({
   const invalidateOwnedListsIfConverted = useCallback((next: Session) => {
     const previous = sessionsRef.current.find((s) => s.id === next.id);
     if (!becameShared(previous, next)) return;
-    queryClient.invalidateQueries({ queryKey: artifactKeys.listBySession(next.id) });
-    queryClient.invalidateQueries({ queryKey: bookmarkKeys.listBySession(next.id) });
+    // `list()` is the key the artifacts page reads and a prefix of the
+    // per-session key, so one prefix invalidation refreshes both.
+    queryClient.invalidateQueries({ queryKey: artifactKeys.list() });
+    queryClient.invalidateQueries({ queryKey: bookmarkKeys.list() });
   }, [queryClient, sessionsRef]);
 
   const handleSessionResumedWithOwnership = useCallback((session: Session, activityStates: WorkerActivityInfo[]) => {

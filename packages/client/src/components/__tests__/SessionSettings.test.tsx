@@ -573,7 +573,19 @@ describe('SessionSettings - Convert to shared session visibility', () => {
   });
 
   it('hides the item for a session that is not a worktree session', async () => {
-    await renderSettings({ ...worktreeSession(), type: 'quick' } as unknown as Session);
+    const quick: Session = {
+      type: 'quick',
+      id: 'test-session-id',
+      locationPath: '/path/to/worktree',
+      status: 'active',
+      activationState: 'running',
+      createdAt: '2026-01-01T00:00:00Z',
+      workers: [],
+      isShared: false,
+      recoveryState: 'healthy',
+      createdBy: 'user-1',
+    };
+    await renderSettings(quick);
     expect(screen.queryByText('Convert to shared session...')).toBeNull();
   });
 

@@ -38,7 +38,18 @@ describe('canConvertToShared', () => {
   });
 
   it('is false for a quick session', () => {
-    const quick = { ...worktreeSession(), type: 'quick' } as unknown as Session;
+    const quick: Session = {
+      type: 'quick',
+      id: 'session-1',
+      locationPath: '/tmp/session-1',
+      status: 'active',
+      activationState: 'running',
+      createdAt: '2026-01-01T00:00:00Z',
+      workers: [],
+      isShared: false,
+      recoveryState: 'healthy',
+      createdBy: 'user-1',
+    };
     expect(canConvertToShared({ ...eligible, session: quick })).toBe(false);
   });
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, mock, afterEach, afterAll } from 'bun:test';
+import { describe, it, expect, mock, spyOn, afterEach, afterAll } from 'bun:test';
 import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ConvertToSharedDialog, type ConvertToSharedDialogProps } from '../ConvertToSharedDialog';
@@ -9,16 +9,18 @@ const originalFetch = globalThis.fetch;
 
 interface PendingRequest {
   respond: (status: number, body: unknown) => void;
+  fail: (error: Error) => void;
 }
 let pending: PendingRequest[] = [];
 const mockFetch = mock(
   () =>
-    new Promise<Response>((resolve) => {
+    new Promise<Response>((resolve, reject) => {
       pending.push({
         respond: (status, body) =>
           resolve(
             new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }),
           ),
+        fail: reject,
       });
     }),
 );
@@ -67,8 +69,19 @@ const wakeup = {
 
 function renderDialog(props: Partial<ConvertToSharedDialogProps> = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const invalidate = mock((_filters: { queryKey: unknown }) => Promise.resolve());
-  queryClient.invalidateQueries = invalidate as unknown as typeof queryClient.invalidateQueries;
+  // While `gate.hold` is set every invalidation stays pending until `gate.release()`.
+  const gate: { hold: boolean; release: () => void; pendingPromise: Promise<void> | null } = {
+    hold: false,
+    release: () => {},
+    pendingPromise: null,
+  };
+  const invalidate = spyOn(queryClient, 'invalidateQueries').mockImplementation(() => {
+    if (!gate.hold) return Promise.resolve();
+    gate.pendingPromise ??= new Promise<void>((resolve) => {
+      gate.release = () => resolve();
+    });
+    return gate.pendingPromise;
+  });
   const onOpenChange = mock(() => {});
   const view = render(
     <QueryClientProvider client={queryClient}>
@@ -82,7 +95,7 @@ function renderDialog(props: Partial<ConvertToSharedDialogProps> = {}) {
       />
     </QueryClientProvider>,
   );
-  return { ...view, onOpenChange, invalidate };
+  return { ...view, onOpenChange, invalidate, gate };
 }
 
 async function clickConvert() {
@@ -159,6 +172,32 @@ describe('ConvertToSharedDialog', () => {
     });
   });
 
+  describe('while the list refreshes are slow', () => {
+    it('Close works as soon as the POST outcome is shown, even if the refetch is still pending', async () => {
+      const { onOpenChange, gate } = renderDialog();
+      gate.hold = true;
+      await clickConvert();
+      await answer(200, { outcome: 'converted', ...session, ...report });
+      expect(await screen.findByText('Converted. This session now runs as team-shared.')).toBeTruthy();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      });
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      gate.release();
+    });
+
+    it('keeps the lock while the POST itself is pending', async () => {
+      const { onOpenChange } = renderDialog();
+      await clickConvert();
+      await act(async () => {
+        fireEvent.keyDown(document.body, { key: 'Escape' });
+      });
+      expect(onOpenChange).not.toHaveBeenCalled();
+      await answer(200, { outcome: 'converted', ...session, ...report });
+    });
+  });
+
   describe('outcome messages', () => {
     it('converted: says so, lists none cancelled, and refreshes artifact and bookmark lists', async () => {
       const { invalidate } = renderDialog();
@@ -167,9 +206,9 @@ describe('ConvertToSharedDialog', () => {
 
       expect(await screen.findByText('Converted. This session now runs as team-shared.')).toBeTruthy();
       expect(screen.getByText('No conditional wakeups were cancelled.')).toBeTruthy();
-      const keys = invalidate.mock.calls.map(([arg]) => JSON.stringify(arg.queryKey));
-      expect(keys).toContain(JSON.stringify(artifactKeys.listBySession('session-1')));
-      expect(keys).toContain(JSON.stringify(bookmarkKeys.listBySession('session-1')));
+      const keys = invalidate.mock.calls.map(([arg]) => JSON.stringify(arg?.queryKey));
+      expect(keys).toContain(JSON.stringify(artifactKeys.list()));
+      expect(keys).toContain(JSON.stringify(bookmarkKeys.list()));
       expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
     });
 
@@ -261,6 +300,67 @@ describe('ConvertToSharedDialog', () => {
           'The conversion failed and could not be reverted. The session is left paused under the shared account team-shared.',
         ),
       ).toBeTruthy();
+    });
+
+    it('a transport failure says the outcome is unknown, never "not converted", then reports the real owner', async () => {
+      renderDialog();
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+
+      expect(
+        await screen.findByText('The connection was lost, so it is not known whether the session was converted.'),
+      ).toBeTruthy();
+      expect(screen.queryByText('The session was not converted.')).toBeNull();
+
+      // The dialog reads the session again; it turns out the server did convert it.
+      await waitFor(() => expect(pending.length).toBe(2));
+      await act(async () => {
+        pending[1].respond(200, session);
+      });
+      expect(await screen.findByText('The session now runs as team-shared.')).toBeTruthy();
+    });
+
+    it('after a transport failure, a session still personal is reported as not converted', async () => {
+      renderDialog();
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(2));
+      const personal = completeWireBody({
+        session: { type: 'worktree', id: 'session-1', isShared: false, repositoryId: 'repo-1', repositoryName: 'repo', worktreeId: 'feat/x', isMainWorktree: false },
+      });
+      await act(async () => {
+        pending[1].respond(200, personal);
+      });
+      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      expect(screen.getByText('The connection was lost, so it is not known whether the session was converted.')).toBeTruthy();
+    });
+
+    it('after a transport failure whose follow-up read also fails, the owner stays unverified', async () => {
+      renderDialog();
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(2));
+      await act(async () => {
+        pending[1].fail(new TypeError('Failed to fetch'));
+      });
+      expect(await screen.findByText(/The current owner could not be read/)).toBeTruthy();
+    });
+
+    it('an explicit server rejection keeps saying the session was not converted (no ownership lookup)', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(403, { error: 'Only the session owner can convert it' });
+      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      expect(pending.length).toBe(1);
     });
 
     it('a 500 without an outcome body is an error message, not a conversion result', async () => {

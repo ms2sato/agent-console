@@ -9,7 +9,7 @@ import {
   AlertDialogFooter,
   AlertDialogCancel,
 } from '../ui/alert-dialog';
-import { ApiError, convertSessionToShared, type ConvertToSharedResponse } from '../../lib/api';
+import { ApiError, convertSessionToShared, getSession, type ConvertToSharedResponse } from '../../lib/api';
 import { artifactKeys, bookmarkKeys } from '../../lib/query-keys';
 
 export interface ConvertToSharedDialogProps {
@@ -24,7 +24,10 @@ export interface ConvertToSharedDialogProps {
 type Result =
   | { kind: 'outcome'; response: ConvertToSharedResponse }
   | { kind: 'rejected'; message: string }
-  | { kind: 'conflict'; code: string | undefined; message: string };
+  | { kind: 'conflict'; code: string | undefined; message: string }
+  // The request got no HTTP response, so nobody knows whether the server converted
+  // the session. `ownership` is what a follow-up read of the session found.
+  | { kind: 'unknown'; ownership: 'checking' | 'shared' | 'not-shared' | 'unverified' };
 
 type Tone = 'success' | 'warning' | 'error';
 
@@ -46,6 +49,23 @@ function presentResult(result: Result, account: string): Presentation {
           title: 'Another request changed this session at the same time.',
           detail: `Nothing was changed by this request. Check the session and try again. (${result.message})`,
         };
+  }
+  if (result.kind === 'unknown') {
+    const title = 'The connection was lost, so it is not known whether the session was converted.';
+    switch (result.ownership) {
+      case 'checking':
+        return { tone: 'warning', title, detail: 'Checking the session...' };
+      case 'shared':
+        return { tone: 'success', title, detail: `The session now runs as ${account}.` };
+      case 'not-shared':
+        return { tone: 'warning', title, detail: 'The session was not converted.' };
+      case 'unverified':
+        return { tone: 'warning', title, detail: 'The current owner could not be read. Check the session before trying again.' };
+      default: {
+        const _exhaustive: never = result.ownership;
+        return _exhaustive;
+      }
+    }
   }
   const { response } = result;
   switch (response.outcome) {
@@ -123,27 +143,57 @@ export function ConvertToSharedDialog({
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     setIsSubmitting(true);
+    // Released as soon as the POST has an outcome, so Close and Escape work
+    // while the follow-up refreshes below are still running.
+    const release = () => {
+      inFlightRef.current = false;
+      setIsSubmitting(false);
+    };
+
+    let response: ConvertToSharedResponse;
     try {
-      const response = await convertSessionToShared(sessionId);
-      setResult({ kind: 'outcome', response });
-      // The WebSocket announcement refreshes these too; this covers the REST
-      // response arriving first.
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: artifactKeys.listBySession(sessionId) }),
-        queryClient.invalidateQueries({ queryKey: bookmarkKeys.listBySession(sessionId) }),
-      ]);
+      response = await convertSessionToShared(sessionId);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setResult({ kind: 'conflict', code: err.code, message: err.message });
+        release();
+      } else if (err instanceof ApiError) {
+        setResult({ kind: 'rejected', message: err.message });
+        release();
       } else {
-        setResult({
-          kind: 'rejected',
-          message: err instanceof Error ? err.message : 'Failed to convert session',
-        });
+        // No HTTP response: the server may or may not have converted the session.
+        setResult({ kind: 'unknown', ownership: 'checking' });
+        release();
+        await refreshOwnership();
       }
-    } finally {
-      inFlightRef.current = false;
-      setIsSubmitting(false);
+      return;
+    }
+
+    setResult({ kind: 'outcome', response });
+    release();
+    // The WebSocket announcement refreshes these too; this covers the REST
+    // response arriving first.
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: artifactKeys.list() }),
+      queryClient.invalidateQueries({ queryKey: bookmarkKeys.list() }),
+    ]);
+  };
+
+  const refreshOwnership = async () => {
+    let ownership: 'shared' | 'not-shared' | 'unverified';
+    try {
+      const session = await getSession(sessionId);
+      ownership = session === null ? 'unverified' : session.isShared ? 'shared' : 'not-shared';
+    } catch {
+      ownership = 'unverified';
+    }
+    // Ignore the answer when the dialog was closed or the result replaced meanwhile.
+    setResult((prev) => (prev?.kind === 'unknown' ? { kind: 'unknown', ownership } : prev));
+    if (ownership === 'shared') {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: artifactKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: bookmarkKeys.list() }),
+      ]);
     }
   };
 
