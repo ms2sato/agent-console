@@ -176,6 +176,11 @@ RUN useradd --create-home --shell /bin/bash alice \
  && usermod -aG agent-console-users bob \
  && usermod -aG agent-console-users shared1
 
+# The accounts a smoke may write into and clean out. A smoke that does so
+# refuses to run where this file is missing.
+RUN printf '%s\n' alice bob shared1 > /etc/agent-console-verification-accounts \
+ && chmod 0644 /etc/agent-console-verification-accounts
+
 # --- Application bundle ---
 WORKDIR /app
 COPY --from=builder /app/dist ./dist

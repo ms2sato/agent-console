@@ -2,7 +2,9 @@ import { describe, it, expect } from 'bun:test';
 import {
   buildClaudeConfig,
   buildProfileBlock,
+  createTeardownGate,
   findTurnRequest,
+  fixtureRefusal,
 } from '../check-conversion-conversation-carry-over.js';
 import { STUB_REPLY, startStubAnthropicApi } from '../stub-anthropic-api.js';
 
@@ -27,7 +29,8 @@ describe('the CLI setup the carry-over smoke writes', () => {
 });
 
 describe('findTurnRequest', () => {
-  const requests = [{ body: 'ONE' }, { body: 'TWO NEW' }, { body: 'ONE THREE' }];
+  const message = (body: string, path = '/v1/messages') => ({ path, body });
+  const requests = [message('ONE'), message('TWO NEW'), message('ONE THREE')];
 
   it('reports nothing when no single request has every wanted marker', () => {
     expect(findTurnRequest(requests, ['TWO', 'THREE'], [])).toEqual({ found: false });
@@ -36,6 +39,71 @@ describe('findTurnRequest', () => {
   it('reports a forbidden marker carried by a matching request, and only by a matching one', () => {
     expect(findTurnRequest(requests, ['TWO'], ['ONE'])).toEqual({ found: true, leaked: [] });
     expect(findTurnRequest(requests, ['THREE'], ['ONE'])).toEqual({ found: true, leaked: ['ONE'] });
+  });
+});
+
+describe('findTurnRequest and other endpoints', () => {
+  it('looks at Messages requests only', () => {
+    const requests = [
+      { path: '/v1/messages/count_tokens', body: 'ONE TWO' },
+      { path: '/v1/unknown', body: 'ONE' },
+      { path: '/v1/messages', body: 'TWO' },
+    ];
+
+    expect(findTurnRequest(requests, ['ONE'], [])).toEqual({ found: false });
+    expect(findTurnRequest(requests, ['TWO'], ['ONE'])).toEqual({ found: true, leaked: [] });
+  });
+});
+
+describe('fixtureRefusal', () => {
+  const file = { uid: 0, mode: 0o100644, text: 'alice\nbob\nshared1\n' };
+
+  it('allows only accounts the root-written file lists', () => {
+    expect(fixtureRefusal(file, ['alice', 'shared1'])).toBeNull();
+    expect(fixtureRefusal(file, ['alice', 'ms2sato'])).toContain("'ms2sato' is not a disposable account");
+    expect(fixtureRefusal(file, ['ali'])).not.toBeNull();
+  });
+
+  it('refuses when the file is missing, or someone other than root could have written it', () => {
+    expect(fixtureRefusal(null, ['alice'])).toContain('there is no');
+    expect(fixtureRefusal({ ...file, uid: 1000 }, ['alice'])).toContain('only root');
+    expect(fixtureRefusal({ ...file, mode: 0o100664 }, ['alice'])).toContain('only root');
+  });
+});
+
+describe('createTeardownGate', () => {
+  it('waits for what is under way and starts nothing afterwards', async () => {
+    const gate = createTeardownGate();
+    const order: string[] = [];
+    let finish!: () => void;
+    const step = gate.run(async () => {
+      await new Promise<void>((resolve) => (finish = resolve));
+      order.push('write finished');
+    });
+
+    const closed = gate.close().then(() => order.push('restore'));
+    let started = false;
+    const late = gate.run(async () => {
+      started = true;
+    });
+    await expect(late).rejects.toThrow('torn down');
+    await Bun.sleep(5);
+    expect(order).toEqual([]);
+
+    finish();
+    await Promise.all([step, closed]);
+    expect(order).toEqual(['write finished', 'restore']);
+    expect(started).toBe(false);
+  });
+
+  it('closes even when a step under way fails', async () => {
+    const gate = createTeardownGate();
+    const step = gate.run(() => Promise.reject(new Error('boom')));
+
+    await gate.close();
+
+    await expect(step).rejects.toThrow('boom');
+    expect(gate.isClosed()).toBe(true);
   });
 });
 

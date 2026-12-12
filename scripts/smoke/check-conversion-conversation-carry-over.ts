@@ -14,10 +14,11 @@
  *
  * Built for the verification container, which carries the CLI in
  * `/opt/claude-cli` (the pin in docker/claude-sha256.txt). NOT for a host where
- * either account uses Claude Code: the smoke refuses to run (exit 2) when
- * either account already has `~/.claude` or `~/.claude.json`, because it writes
- * both, and it appends a block to each account's `~/.profile` (restored at the
- * end) that points the CLI at the stub.
+ * either account uses Claude Code: it writes `~/.claude` and `~/.claude.json`,
+ * and appends a block to each account's `~/.profile` (restored at the end) that
+ * points the CLI at the stub. It therefore refuses to run (exit 2) unless the
+ * image declares both accounts disposable in `FIXTURE_ACCOUNTS_FILE`, and when
+ * either account already has `~/.claude` or `~/.claude.json`.
  *
  * What is asserted:
  *   - BEFORE: the previous owner's requests carry the first turn, and the turn
@@ -32,8 +33,9 @@
  *     turn. The copy is the shared account's own file (owner, mode, link
  *     count), no staging is left, and the previous owner's file is still there.
  *   - An embedded `claude-sdk` worker: its next turn after conversion carries
- *     the turn taken before it. How the completion notice reaches it on resume
- *     is OBSERVED and printed, not asserted.
+ *     the turn taken before it, and its subprocess runs as account A before and
+ *     account B after. How the completion notice reaches it on resume is
+ *     OBSERVED and printed, not asserted.
  *
  * Recorded proxies (none is inside the carry-over chain under test):
  *   1. The model: a stub API. Substituted: what answers. Production-real: the
@@ -52,8 +54,9 @@ import './_env.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { readdirSync, realpathSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { rm, stat as statFile } from 'node:fs/promises';
 import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
+import { waitForStableOwner } from './check-shared-account-binding.js';
 import {
   SHARED_GROUP,
   UsageError,
@@ -105,18 +108,65 @@ export function buildProfileBlock(stubUrl: string, apiKey: string, cliDir: strin
 }
 
 /**
- * The first request whose body has every marker of `wanted`, and whether it
- * also has any of `forbidden`. A request is what the CLI sent in one piece, so
+ * Among the Messages requests (not token counts or anything else the CLI
+ * calls), the ones whose body has every marker of `wanted`, and whether any
+ * also has one of `forbidden`. A request is what the CLI sent in one piece, so
  * its history is in the same body as the new turn.
  */
 export function findTurnRequest(
-  requests: ReadonlyArray<{ body: string }>,
+  requests: ReadonlyArray<{ path: string; body: string }>,
   wanted: readonly string[],
   forbidden: readonly string[],
 ): { found: false } | { found: true; leaked: string[] } {
-  const matching = requests.filter((r) => wanted.every((marker) => r.body.includes(marker)));
+  const matching = requests.filter(
+    (r) => r.path.endsWith('/v1/messages') && wanted.every((marker) => r.body.includes(marker)),
+  );
   if (matching.length === 0) return { found: false };
   return { found: true, leaked: forbidden.filter((marker) => matching.some((r) => r.body.includes(marker))) };
+}
+
+/** Written by the verification image: the accounts that exist only to be written to. */
+export const FIXTURE_ACCOUNTS_FILE = '/etc/agent-console-verification-accounts';
+
+/** Why this run may not write into these accounts' homes, or null when it may. */
+export function fixtureRefusal(
+  file: { uid: number; mode: number; text: string } | null,
+  accounts: readonly string[],
+): string | null {
+  if (file === null) return `there is no ${FIXTURE_ACCOUNTS_FILE} (this smoke runs in the verification container)`;
+  if (file.uid !== 0 || (file.mode & 0o022) !== 0) return `${FIXTURE_ACCOUNTS_FILE} is not a file only root can write`;
+  const listed = new Set(file.text.split('\n').map((line) => line.trim()));
+  const other = accounts.find((account) => !listed.has(account));
+  return other === undefined ? null : `'${other}' is not a disposable account of this environment`;
+}
+
+/**
+ * What teardown waits for. After `close()` nothing new starts, and it resolves
+ * once everything already started has settled, so that a restore is not
+ * overtaken by a write that was still under way.
+ */
+export function createTeardownGate(): {
+  run: <T>(step: () => Promise<T>) => Promise<T>;
+  close: () => Promise<void>;
+  isClosed: () => boolean;
+} {
+  const inFlight = new Set<Promise<unknown>>();
+  let closed = false;
+  return {
+    run<T>(step: () => Promise<T>): Promise<T> {
+      if (closed) return Promise.reject(new Error('the smoke is being torn down'));
+      const running = step();
+      inFlight.add(running);
+      const done = () => void inFlight.delete(running);
+      running.then(done, done);
+      return running;
+    },
+    async close() {
+      closed = true;
+      await Promise.allSettled([...inFlight]);
+    },
+    isClosed: () => closed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +243,15 @@ async function main(): Promise<number> {
     return 2;
   }
   const pinnedVersion = (await pinnedVersionFile.text()).trim();
+  const fixtures = await statFile(FIXTURE_ACCOUNTS_FILE).then(
+    async ({ uid, mode }) => ({ uid, mode, text: await Bun.file(FIXTURE_ACCOUNTS_FILE).text() }),
+    () => null,
+  );
+  const refusal = fixtureRefusal(fixtures, [accountA, accountB]);
+  if (refusal !== null) {
+    console.error(`cannot run: ${refusal}`);
+    return 2;
+  }
 
   // Must be set before any module that reads `serverConfig` at load time.
   process.env.AUTH_MODE = 'multi-user';
@@ -216,13 +275,17 @@ async function main(): Promise<number> {
   const { runAsUser, rmRecursiveAsUser } = await import('../../packages/server/src/services/privilege-elevation.js');
 
   /** Run as an account, in its login shell; a non-zero exit is a setup failure. */
-  const must = async (username: string, command: string, stdin?: string): Promise<string> => {
+  const runOrThrow = async (username: string, command: string, stdin?: string): Promise<string> => {
     const result = await runAsUser({ username, command, cwd: '/', stdin, timeoutMs: 60_000 });
     if (result.exitCode !== 0 || result.timedOut) {
       throw new SmokeSetupError(`as ${username}: \`${command}\` exited ${result.exitCode}: ${result.stderr.trim()}`);
     }
     return result.stdout;
   };
+  const gate = createTeardownGate();
+  /** `runOrThrow` for the run itself; the teardown uses `runOrThrow` directly. */
+  const must = (username: string, command: string, stdin?: string): Promise<string> =>
+    gate.run(() => runOrThrow(username, command, stdin));
 
   let stub: StubAnthropicApi | undefined;
   let ctx: AppContext | undefined;
@@ -237,6 +300,8 @@ async function main(): Promise<number> {
   let cleanupPromise: Promise<void> | undefined;
   const cleanup = (): Promise<void> => {
     cleanupPromise ??= (async () => {
+      // First: no further write into a home, and none still under way.
+      await gate.close();
       process.umask(prevUmask);
       if (ctx) {
         for (const sid of sessionIds) {
@@ -264,11 +329,11 @@ async function main(): Promise<number> {
 
       for (const [account, profile] of touched) {
         try {
-          const userHome = (await must(account, 'printf %s "$HOME"')).trim();
+          const userHome = (await runOrThrow(account, 'printf %s "$HOME"')).trim();
           await rmRecursiveAsUser(path.join(userHome, '.claude'), account, { timeoutMs: 60_000 });
           await rmRecursiveAsUser(path.join(userHome, '.claude.json'), account, { timeoutMs: 60_000 });
           if (profile === null) await rmRecursiveAsUser(path.join(userHome, '.profile'), account, { timeoutMs: 60_000 });
-          else await must(account, 'cat > "$HOME/.profile"', profile);
+          else await runOrThrow(account, 'cat > "$HOME/.profile"', profile);
         } catch (err) {
           console.warn(`  cleanup: ${account}'s home: ${errorText(err)}`);
         }
@@ -388,14 +453,16 @@ async function main(): Promise<number> {
     appServer = Bun.serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
     mcpBaseUrl = `http://127.0.0.1:${appServer.port}/mcp`;
 
-    const request = async (method: string, url: string, body?: unknown): Promise<{ status: number; body: unknown }> => {
-      const res: Response = await app.request(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
+    // Gated too: a conversion under way writes into the shared account's home.
+    const request = (method: string, url: string, body?: unknown): Promise<{ status: number; body: unknown }> =>
+      gate.run(async () => {
+        const res: Response = await app.request(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, body: await res.json().catch(() => null) };
       });
-      return { status: res.status, body: await res.json().catch(() => null) };
-    };
 
     // ---- Scratch repository bound to account B as its shared account ----
     const scratch = await createScratchGitRepo({ parentDir: path.join(scratchRoot, 'repo'), name: 'r-' });
@@ -636,8 +703,16 @@ async function main(): Promise<number> {
         return from;
       };
 
+      /** The user of the process at the end of the subprocess's chain, past the elevation wrapper. */
+      const subprocessOwner = async (): Promise<string | undefined> => {
+        const pid = subprocessPid();
+        return pid === null ? undefined : waitForStableOwner(pid, 10_000);
+      };
+
       await context.sessionManager.activateEmbeddedAgentWorker(embedded.id, workerId);
       await embeddedTurn('EMBEDDED-TURN-ONE');
+      const ownerBefore = await subprocessOwner();
+      check(ownerBefore === accountA, `before conversion the embedded subprocess runs as ${accountA}`, ownerBefore);
       const embeddedSince = api_.requests.length;
       const embeddedConverted = await request('POST', `/api/sessions/${embedded.id}/convert-to-shared`);
       const embeddedOutcome = (embeddedConverted.body as { outcome?: string } | null)?.outcome;
@@ -660,6 +735,8 @@ async function main(): Promise<number> {
       if (notice.found) await delay(5000);
       else await context.sessionManager.activateEmbeddedAgentWorker(embedded.id, workerId);
       const secondSince = await embeddedTurn('EMBEDDED-TURN-TWO');
+      const ownerAfter = await subprocessOwner();
+      check(ownerAfter === accountB, `after conversion the embedded subprocess runs as ${accountB}`, ownerAfter);
       check(
         findTurnRequest(api_.requests.slice(secondSince), ['EMBEDDED-TURN-TWO', 'EMBEDDED-TURN-ONE'], []).found,
         `the embedded worker's next turn, as ${accountB}, carries the turn from before the conversion`,
@@ -674,7 +751,9 @@ async function main(): Promise<number> {
   } catch (err) {
     console.log(`  FAIL  the smoke could not finish: ${errorText(err)}`);
     console.error(err);
+    const interrupted = gate.isClosed();
     await cleanup();
+    if (interrupted) return 130;
     return err instanceof SmokeSetupError && failures.length === 0 ? 2 : 1;
   }
 
