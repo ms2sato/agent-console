@@ -88,13 +88,11 @@ export interface CallerCommandContext {
    */
   isDesignatedOrchestrator: boolean;
   /**
-   * Resolved once at worker activation, cached on the worker's runtime
-   * state, for `run_process` / `create_conditional_wakeup` callers. For a
-   * hook-command call site (`setupCommand`/`cleanupCommand`/
-   * `pauseCommand`/`resumeCommand`), resolved fresh per call by
-   * `hookCallerContextFromOriginSession` from the run-time
-   * `requestUsername` + worktree path -- never cached,
-   * since hook calls have no activation lifecycle to cache against.
+   * Cached only for a `run_process` target that is an embedded worker with a
+   * live runtime (resolved at its activation). Otherwise resolved per call:
+   * `run_process` for a terminal-agent caller or an embedded target with no
+   * live runtime, each `create_conditional_wakeup` check, and each hook
+   * command (`hookCallerContextFromOriginSession`).
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
   /**
