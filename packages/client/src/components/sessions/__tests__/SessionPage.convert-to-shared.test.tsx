@@ -13,6 +13,7 @@ import { _reset as resetWebSocket } from '../../../lib/app-websocket';
 import { installMockWebSocket, MockWebSocket } from '../../../test/mock-websocket';
 import { completeWireBody } from '../../../test/wire-fixtures';
 import { setCurrentUser, _reset as resetAuth } from '../../../lib/auth';
+import { waitForAbsent } from '../../../test/waitForAbsent';
 
 /**
  * The convert-to-shared dialog is opened from the session settings menu, but a
@@ -192,7 +193,7 @@ describe('SessionPage convert-to-shared dialog', () => {
       sendAppMessage({ type: 'session-paused', session: pausedSession() });
       await waitFor(() => expect(screen.getByText('Session Paused')).toBeTruthy());
       sendAppMessage({ type: 'session-resumed', session: resumedShared(), activityStates: [] });
-      await waitFor(() => expect(screen.queryByText('Session Paused')).toBeNull());
+      await waitForAbsent(() => screen.queryByText('Session Paused'));
 
       // Still the in-flight dialog: its button reads "Converting..." and is disabled.
       expect((screen.getByRole('button', { name: 'Converting...' }) as HTMLButtonElement).disabled).toBe(true);
@@ -266,6 +267,6 @@ describe('SessionPage convert-to-shared dialog', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     });
-    await waitFor(() => expect(screen.queryByText('Every team member will be able to operate the session.')).toBeNull());
+    await waitForAbsent(() => screen.queryByText('Every team member will be able to operate the session.'));
   });
 });
