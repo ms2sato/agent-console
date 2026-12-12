@@ -919,7 +919,34 @@ async function main(): Promise<number> {
 
     // ---- Convert ----
     let since = api_.requests.length;
+    // Timed from the smoke alone: from the second read of the record to the stop it precedes.
+    const gapDeps = Reflect.get(context.sessionOwnershipConversionService, 'deps') as {
+      confirmLiveConversations: (...args: unknown[]) => Promise<void>;
+      pauseSession: (...args: unknown[]) => Promise<unknown>;
+    };
+    const { confirmLiveConversations, pauseSession } = gapDeps;
+    const at: Record<'readStart' | 'readEnd' | 'stopRequested' | 'stopped', number> = {
+      readStart: 0,
+      readEnd: 0,
+      stopRequested: 0,
+      stopped: 0,
+    };
+    gapDeps.confirmLiveConversations = async (...args) => {
+      at.readStart = performance.now();
+      await confirmLiveConversations(...args);
+      at.readEnd = performance.now();
+    };
+    gapDeps.pauseSession = async (...args) => {
+      at.stopRequested = performance.now();
+      const result = await pauseSession(...args);
+      at.stopped = performance.now();
+      return result;
+    };
     const converted = await request('POST', `/api/sessions/${terminal.id}/convert-to-shared`);
+    Object.assign(gapDeps, { confirmLiveConversations, pauseSession });
+    observe('ms from the start of the second read to the stop request', Math.round(at.stopRequested - at.readStart));
+    observe('ms from the end of the second read to the stop request', Math.round(at.stopRequested - at.readEnd));
+    observe('ms from the stop request until the session is paused', Math.round(at.stopped - at.stopRequested));
     const convertedBody = converted.body as { outcome?: string; error?: string } | null;
     check(
       converted.status === 200 && convertedBody?.outcome === 'converted',
