@@ -34,7 +34,7 @@ describe('resolveConversationTip', () => {
   }
 
   function resolve(storedSessionId: string, overrides: Partial<ResolveConversationTipInput> = {}) {
-    return resolveConversationTip({ storedSessionId, username: USER, runAsUserImpl: homes.runAsUserImpl, ...overrides });
+    return resolveConversationTip({ storedSessionId, username: USER, configDir: homes.homeOf(USER), runAsUserImpl: homes.runAsUserImpl, ...overrides });
   }
 
   function found(sessionId: string) {

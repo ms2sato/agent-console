@@ -162,6 +162,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
         remove: async () => {},
         keep: async () => {},
       }),
+      resolveClaudeDirectories: async () => ({}),
       refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,

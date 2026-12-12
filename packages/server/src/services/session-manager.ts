@@ -2641,7 +2641,17 @@ export class SessionManager {
   // resolveSpawnUsername is now an imported standalone function from ./resolve-spawn-username.ts
 
   private async getRepositoryEnvVars(sessionId: string): Promise<Record<string, string>> {
-    const session = this.sessions.get(sessionId);
+    return this.repositoryEnvVarsOf(this.sessions.get(sessionId));
+  }
+
+  /** What a PTY worker of this session gets from its repository, also while the session is paused. */
+  async getWorkerRepositoryEnvVars(sessionId: string): Promise<Record<string, string>> {
+    return this.repositoryEnvVarsOf(this.sessions.get(sessionId) ?? (await this.sessionRepository.findById(sessionId)) ?? undefined);
+  }
+
+  private async repositoryEnvVarsOf(
+    session: InternalSession | PersistedSession | undefined,
+  ): Promise<Record<string, string>> {
     if (!session) {
       return {};
     }
@@ -2682,7 +2692,7 @@ export class SessionManager {
    * and the pause / resume commands.
    */
   private async resolveTemplateVars(
-    session: Extract<InternalSession, { type: 'worktree' }>,
+    session: Pick<Extract<InternalSession, { type: 'worktree' }>, 'locationPath' | 'createdBy'>,
     repositoryPath: string,
   ): Promise<{ worktreeNum: number; branch: string; repo: string; worktreePath: string }> {
     const worktreeNum = await this.repositoryEnvLookup.getWorktreeIndexNumber(session.locationPath);

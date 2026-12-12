@@ -139,6 +139,37 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('getWorkerRepositoryEnvVars', () => {
+    const repositoryEnvLookup = {
+      ...defaultRepositoryEnvLookup,
+      getRepositoryInfo: () => ({ name: 'test-repo', path: '/test/repo', envVars: 'CLAUDE_CONFIG_DIR=/srv/claude' }),
+    };
+
+    it('gives what a PTY worker gets, also while the session is paused', async () => {
+      const manager = await getSessionManager({ repositoryEnvLookup });
+      const session = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+
+      expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
+
+      await manager.pauseSession(session.id);
+
+      expect(manager.getSession(session.id)).toBeUndefined();
+      expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
+    });
+
+    it('is empty for a session there is none of', async () => {
+      const manager = await getSessionManager({ repositoryEnvLookup });
+
+      expect(await manager.getWorkerRepositoryEnvVars('absent')).toEqual({});
+    });
+  });
+
   describe('createSession data-scope persistence', () => {
     it('persists (scope=repository, slug=<name>) for worktree sessions', async () => {
       const manager = await getSessionManager();

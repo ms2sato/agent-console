@@ -324,6 +324,7 @@ describe('SessionOwnershipConversionService', () => {
           },
         };
       },
+      resolveClaudeDirectories: async () => ({}),
       refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
@@ -1153,6 +1154,7 @@ describe('SessionOwnershipConversionService', () => {
         getContinueTemplate: () => 'claude {{conversationId:+--resume}}',
         getEmbeddedEngine: () => 'claude-sdk',
         getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
+        readConfigDir: async () => ({ ok: false, reason: 'not read by these tests' }),
       });
 
       await expectRefused(
@@ -1442,6 +1444,46 @@ describe('SessionOwnershipConversionService', () => {
       expect(calls).toContain('remove-carried');
     });
 
+    it('hands the directories of both sides to every step that reads or writes under them', async () => {
+      await seedWorktreeSession();
+      const directories = { terminal: { from: '/from/.claude', to: '/to/.claude' } };
+      const asked: unknown[] = [];
+      const seen: unknown[] = [];
+      const service = makeService({
+        resolveClaudeDirectories: async (input) => {
+          asked.push([input.fromUsername, input.toUsername, input.cwd]);
+          return directories;
+        },
+        refuseUnresolvableConversations: async (input) => {
+          seen.push(input.directories);
+        },
+        carryOverConversations: async (input) => {
+          seen.push(input.directories);
+          throw new ConversationCarryOverError('stop here');
+        },
+      });
+
+      await expect(service.convert(SID, CALLER)).rejects.toThrow('stop here');
+
+      expect(asked).toEqual([[`os-${PREV}`, SHARED_USERNAME, LOCATION]]);
+      expect(seen).toEqual([directories, directories]);
+    });
+
+    it('refuses before the pause when a Claude directory cannot be told', async () => {
+      await seedWorktreeSession();
+      const service = makeService({
+        resolveClaudeDirectories: async () => {
+          throw new ConversationCarryOverError('both use the same Claude directory');
+        },
+      });
+
+      const err = await service.convert(SID, CALLER).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(String(err)).toContain('both use the same Claude directory');
+      expect(calls).not.toContain('pause');
+    });
+
     it('reads which conversation each running terminal CLI is in before pausing, and passes it to the carry-over', async () => {
       await seedWorktreeSession({
         workers: [
@@ -1461,7 +1503,7 @@ describe('SessionOwnershipConversionService', () => {
         },
       }).convert(SID, CALLER);
 
-      expect(reads).toEqual([{ workers: [{ id: 'w-running', ptyPid: 4321 }], username: `os-${PREV}`, cwd: LOCATION }]);
+      expect(reads).toEqual([{ workers: [{ id: 'w-running', ptyPid: 4321 }], username: `os-${PREV}`, cwd: LOCATION, directories: {} }]);
       expect(calls.indexOf('read-live')).toBeLessThan(calls.indexOf('pause'));
       expect(carryInputs[0]!.workers.map((w) => [w.id, w.liveSessionId])).toEqual([
         ['w-running', 'live-conversation'],
@@ -1488,6 +1530,11 @@ describe('SessionOwnershipConversionService', () => {
       await homes.cleanup();
     });
 
+    function homeDirectories() {
+      const dirs = { from: homes.homeOf(`os-${PREV}`), to: homes.homeOf(SHARED_USERNAME) };
+      return { terminal: dirs, 'claude-sdk': dirs };
+    }
+
     /** The real carry-over over real files, with the previous owner's transcript in place. */
     async function realCarryOver(
       transcript = `${transcriptLine('old-conversation-w-agent-1')}\n`,
@@ -1497,11 +1544,12 @@ describe('SessionOwnershipConversionService', () => {
         getContinueTemplate: () => 'claude {{conversationId:+--resume}}',
         getEmbeddedEngine: () => 'claude-sdk',
         getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
+        readConfigDir: async () => ({ ok: false, reason: 'not read by these tests' }),
         runAsUserImpl: homes.runAsUserImpl,
         spawnAsUserImpl: homes.spawnAsUserImpl,
         manifest: new ConversionManifestStore(path.join(homes.root, 'manifests')),
       });
-      return (input) => carryOver.carry(input);
+      return (input) => carryOver.carry({ ...input, directories: homeDirectories() });
     }
 
     /** Nothing was converted: the request fails with the reason and the session runs as before. */
@@ -1782,13 +1830,14 @@ describe('SessionOwnershipConversionService', () => {
         getContinueTemplate: () => 'claude {{conversationId:+--resume}}',
         getEmbeddedEngine: () => 'claude-sdk',
         getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
+        readConfigDir: async () => ({ ok: false, reason: 'not read by these tests' }),
         runAsUserImpl: homes.runAsUserImpl,
         spawnAsUserImpl: (opts) => homes.spawnAsUserImpl({ ...opts, command: 'sleep 30' }),
         timeouts: { copyMs: 200 },
       });
       const released: string[] = [];
       const service = makeService({
-        carryOverConversations: (input) => hung.carry(input),
+        carryOverConversations: (input) => hung.carry({ ...input, directories: homeDirectories() }),
         releaseLifecycleLock: (id) => released.push(id),
       });
 

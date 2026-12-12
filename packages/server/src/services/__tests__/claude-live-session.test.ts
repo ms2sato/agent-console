@@ -93,9 +93,9 @@ describe('readLiveConversation', () => {
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!;
   }
 
-  async function record(pid: number, overrides: Record<string, unknown> = {}, file = `${pid}.json`) {
+  async function record(pid: number, overrides: Record<string, unknown> = {}, file = `${pid}.json`, owner = USER) {
     await homes.write(
-      USER,
+      owner,
       `sessions/${file}`,
       JSON.stringify({
         pid,
@@ -115,6 +115,7 @@ describe('readLiveConversation', () => {
       username: USER,
       ptyPid,
       cwd,
+      configDir: homes.homeOf(USER),
       timeoutMs: 5_000,
       runAsUserImpl: homes.runAsUserImpl,
       ...overrides,
@@ -128,6 +129,30 @@ describe('readLiveConversation', () => {
     const { root, children } = await tree();
     await record(children[0]!);
     expect(await read(root)).toEqual(live());
+  });
+
+  describe('a CLI that keeps its files elsewhere than a new session would', () => {
+    it("is reported when its environment names the directory", async () => {
+      const other = homes.homeOf('other');
+      const { root, children } = await tree(`CLAUDE_CONFIG_DIR='${other}' sleep 30 & echo $!; wait`);
+      await record(children[0]!, {}, undefined, 'other');
+
+      expect(await read(root)).toEqual({ kind: 'elsewhere', found: other, expected: homes.homeOf(USER) });
+    });
+
+    it("is reported when it uses the account's ~/.claude", async () => {
+      const userHome = `${homes.root}/user-home`;
+      await homes.write('other', '.keep', '');
+      const { root, children } = await tree('env -u CLAUDE_CONFIG_DIR sleep 30 & echo $!; wait');
+      await record(children[0]!, {}, undefined, 'other');
+      await Bun.$`mkdir -p ${userHome} && mv ${homes.homeOf('other')} ${`${userHome}/.claude`}`.quiet();
+
+      const result = await read(root, {
+        runAsUserImpl: (opts) => homes.runAsUserImpl({ ...opts, env: { ...opts.env, HOME: userHome } }),
+      });
+
+      expect(result).toEqual({ kind: 'elsewhere', found: `${userHome}/.claude`, expected: homes.homeOf(USER) });
+    });
   });
 
   it('accepts the record of the PTY root itself', async () => {

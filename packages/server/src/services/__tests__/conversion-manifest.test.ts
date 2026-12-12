@@ -17,6 +17,7 @@ function entry(overrides: Partial<ManifestEntry> = {}): ManifestEntry {
     attemptId: 'attempt-1',
     account: 'shared',
     staging: '.ac-carry-attempt-1-0',
+    home: '/home/shared/.claude',
     path: 'projects/-wt/id.jsonl',
     ...overrides,
   };

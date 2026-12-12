@@ -91,6 +91,7 @@ import { WorkerOutputFileManager } from './lib/worker-output-file.js';
 import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
+import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
 import { queueConversionMessage } from './services/conversion-message-queue.js';
 import { resolveRequestUsername } from './services/resolve-spawn-username.js';
 import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
@@ -301,6 +302,9 @@ export interface AppContext {
   sessionOwnershipConversionService: SessionOwnershipConversionService;
 }
 
+/** Under the carry-over's bound on each step, so that a probe's shell is ended by the probe itself. */
+const CONFIG_DIR_TIMEOUT_MS = 20_000;
+
 /**
  * Wire the personal-to-shared session conversion to the services it drives.
  * Shared by the production and the test context so both build it identically.
@@ -317,11 +321,24 @@ function buildSessionOwnershipConversionService(deps: {
   userRepository: UserRepository;
   interactiveProcessManager: InteractiveProcessManager;
   interSessionMessageService: InterSessionMessageService;
+  userMode: UserMode;
 }): SessionOwnershipConversionService {
   const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
   const { agentManager, embeddedAgentManager, userRepository } = deps;
-  const { interactiveProcessManager, interSessionMessageService } = deps;
+  const { interactiveProcessManager, interSessionMessageService, userMode } = deps;
   const carryOver = new ConversationCarryOver({
+    // Within the carry-over's own bound on each step.
+    readConfigDir: async (engine, { sessionId, username, cwd }) =>
+      engine === 'terminal'
+        ? readAgentWorkerConfigDir({
+            spawnPty: (request) => userMode.spawnPty(request),
+            sessionId,
+            username,
+            cwd,
+            repositoryEnvVars: await sessionManager.getWorkerRepositoryEnvVars(sessionId),
+            timeoutMs: CONFIG_DIR_TIMEOUT_MS,
+          })
+        : readEmbeddedConfigDir({ username, cwd, timeoutMs: CONFIG_DIR_TIMEOUT_MS }),
     // The same fallback to the default agent the activation applies.
     getContinueTemplate: (agentId) =>
       ((agentId !== null ? agentManager.getAgent(agentId) : undefined) ?? agentManager.getDefaultAgent()).continueTemplate,
@@ -351,6 +368,7 @@ function buildSessionOwnershipConversionService(deps: {
       const worker = sessionManager.getWorker(sessionId, workerId);
       return worker?.type === 'agent' ? (worker.pty?.pid ?? null) : null;
     },
+    resolveClaudeDirectories: (input) => carryOver.resolveDirectories(input),
     readLiveConversations: (input) => carryOver.readLiveConversations(input),
     refuseUnresolvableConversations: (input) => carryOver.refuseUnresolvable(input),
     carryOverConversations: (input) => carryOver.carry(input),
@@ -894,6 +912,7 @@ export async function createAppContext(
       userRepository,
       interactiveProcessManager,
       interSessionMessageService,
+      userMode,
     }),
   };
 }
@@ -1312,6 +1331,7 @@ export async function createTestContext(
       userRepository,
       interactiveProcessManager,
       interSessionMessageService,
+      userMode,
     }),
   };
 }

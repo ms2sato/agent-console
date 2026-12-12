@@ -48,6 +48,7 @@ import {
   type CarriedConversations,
   type CarryOverInput,
   type CarryOverWorker,
+  type ClaudeDirectories,
 } from './conversation-carry-over.js';
 import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import { isFreshStartSdkSessionId } from './startup-intent.js';
@@ -114,15 +115,24 @@ export interface SessionOwnershipConversionDeps {
   findUncarriableReason: (workers: Array<Pick<CarryOverWorker, 'id' | 'type' | 'sdkSessionId' | 'agentId'>>) => string | null;
   /** Root process of an agent worker's running PTY, or null when it has none. */
   getAgentPtyPid: (sessionId: string, workerId: string) => number | null;
+  /** Where each side keeps what Claude wrote; throws when that cannot be told. Called before the pause. */
+  resolveClaudeDirectories: (input: {
+    sessionId: string;
+    workers: AgentWorkerSnapshot[];
+    fromUsername: string;
+    toUsername: string;
+    cwd: string;
+  }) => Promise<ClaudeDirectories>;
   /** The conversation each running CLI records for itself. Throws when one says it cannot be told. */
   readLiveConversations: (input: {
     workers: Array<{ id: string; ptyPid: number }>;
     username: string;
     cwd: string;
+    directories: ClaudeDirectories;
   }) => Promise<Map<string, string>>;
   /** Copy every agent worker's conversation and verify it; see `ConversationCarryOver`. */
   /** Throws when a running or stored conversation cannot be told. Called before the pause. */
-  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd'>) => Promise<void>;
+  refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd' | 'directories'>) => Promise<void>;
   carryOverConversations: (input: CarryOverInput) => Promise<CarriedConversations>;
   /** `run_process` processes of the session that are running or being started. */
   countLiveProcesses: (sessionId: string) => number;
@@ -378,7 +388,11 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, liveConversations, resolvedSince } = await this.preflight(session, previousOwnerId).catch((err: unknown) => {
+    const { fromUsername, liveConversations, resolvedSince, directories } = await this.preflight(
+      session,
+      previousOwnerId,
+      sharedUsername,
+    ).catch((err: unknown) => {
       throw asNotCompleted(err);
     });
 
@@ -420,6 +434,7 @@ export class SessionOwnershipConversionService {
           fromUsername,
           toUsername: sharedUsername,
           cwd: session.locationPath,
+          directories,
           resolvedSince,
           resolvedUntil,
           isOwnedByPreviousOwner: () =>
@@ -574,7 +589,13 @@ export class SessionOwnershipConversionService {
   private async preflight(
     session: ConvertibleSessionInfo,
     previousOwnerId: string,
-  ): Promise<{ fromUsername: string | null; liveConversations: Map<string, string>; resolvedSince: number }> {
+    sharedUsername: string,
+  ): Promise<{
+    fromUsername: string | null;
+    liveConversations: Map<string, string>;
+    resolvedSince: number;
+    directories: ClaudeDirectories;
+  }> {
     const sessionId = session.id;
 
     // Precondition: refuse outright while the session has any conditional
@@ -598,12 +619,13 @@ export class SessionOwnershipConversionService {
     const uncarriable = this.deps.findUncarriableReason(agentWorkers);
     if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
 
-    // Step 1: what each running CLI is in can only be read while it runs.
-    // Taken before the read.
-    const resolvedSince = this.clockMs();
     let fromUsername: string | null = null;
     let lookupError: unknown;
     let liveConversations = new Map<string, string>();
+    let directories: ClaudeDirectories = {};
+    // Step 1: what each running CLI is in can only be read while it runs.
+    // Taken before the read.
+    let resolvedSince = this.clockMs();
     if (agentWorkers.length > 0) {
       fromUsername = await withinBound(
         this.deps.resolveUsername(previousOwnerId),
@@ -615,6 +637,14 @@ export class SessionOwnershipConversionService {
       if (fromUsername === null) {
         throw new ConversationCarryOverError("the previous owner's OS account could not be resolved", { cause: lookupError });
       }
+      directories = await this.deps.resolveClaudeDirectories({
+        sessionId,
+        workers: agentWorkers,
+        fromUsername,
+        toUsername: sharedUsername,
+        cwd: session.locationPath,
+      });
+      resolvedSince = this.clockMs();
       const running = agentWorkers.flatMap((worker) => {
         const ptyPid = worker.type === 'agent' ? this.deps.getAgentPtyPid(sessionId, worker.id) : null;
         return ptyPid === null ? [] : [{ id: worker.id, ptyPid }];
@@ -624,6 +654,7 @@ export class SessionOwnershipConversionService {
           workers: running,
           username: fromUsername,
           cwd: session.locationPath,
+          directories,
         });
       }
       await this.deps.refuseUnresolvableConversations({
@@ -631,10 +662,11 @@ export class SessionOwnershipConversionService {
         workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
         fromUsername,
         cwd: session.locationPath,
+        directories,
       });
     }
 
-    return { fromUsername, liveConversations, resolvedSince };
+    return { fromUsername, liveConversations, resolvedSince, directories };
   }
 
   /** The system clock in production, which the CLI stamps its transcripts from. */

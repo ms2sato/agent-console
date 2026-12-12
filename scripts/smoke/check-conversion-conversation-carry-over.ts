@@ -610,7 +610,8 @@ async function main(): Promise<number> {
     const liveRecord = async (username: string) => {
       const pty = agentWorker()?.pty;
       if (!pty) return undefined;
-      const live = await readLiveConversation({ username, ptyPid: pty.pid, cwd: terminalTree.path, timeoutMs: 20_000 });
+      const configDir = path.join((username === accountA ? osUserA : osUserB).homeDir, '.claude');
+      const live = await readLiveConversation({ username, ptyPid: pty.pid, cwd: terminalTree.path, configDir, timeoutMs: 20_000 });
       return live.kind === 'live' ? live.sessionId : undefined;
     };
     const screen = async (): Promise<string> => {

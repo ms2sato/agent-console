@@ -378,6 +378,7 @@ Each leaves the session running and nothing changed. A refusal is a 400 with its
 - The session has a `run_process` process that is running or being started. A pause does not stop these, so one would keep running as the previous owner in a worktree the whole team can write. A process an agent backgrounds inside its own terminal is invisible to the server.
 - A terminal agent has no recorded conversation id, or its continue command does not take `{{conversationId}}`: it cannot be resumed by id.
 - A terminal agent's conversation cannot be told, from the running CLI's record or from the transcripts (see [Which conversation](#which-conversation)).
+- A Claude config directory cannot be told or cannot be copied between (see [Claude config directories](#claude-config-directories)). These are a 409.
 
 ### Sequence
 
@@ -405,7 +406,7 @@ A failure after which the server knows the ownership did not change is a 409 wit
 
 ### Carrying the conversation over
 
-No step runs as root and nothing is `chown`ed. The previous owner's files are read with `tar` as the previous owner and streamed into the shared account (one elevated process's stdout into the other's stdin, never held in server memory). Each side resolves its own Claude home inside its login shell as `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. The archive is unpacked into a staging directory first: an entry that is a symlink, a hard link, absolute, contains `..` or lies outside the conversation's files is refused, and an existing destination is never overwritten: each file is put in place by hard-linking it from the staging directory with `link`, which fails when the name is taken, including by a directory. Nothing is installed or removed through a symbolic link: when a directory above a destination, below the Claude home itself, is one, the copy is refused, naming the linked path, before anything is installed, and a later removal leaves what lies behind it, keeping the manifest and the staging directory. File modes are preserved; created directories are `0700`. The previous owner's originals stay.
+No step runs as root and nothing is `chown`ed. The previous owner's files are read with `tar` as the previous owner and streamed into the shared account (one elevated process's stdout into the other's stdin, never held in server memory). Each side's paths are under its own [Claude config directory](#claude-config-directories), called the Claude home below. The archive is unpacked into a staging directory first: an entry that is a symlink, a hard link, absolute, contains `..` or lies outside the conversation's files is refused, and an existing destination is never overwritten: each file is put in place by hard-linking it from the staging directory with `link`, which fails when the name is taken, including by a directory. Nothing is installed or removed through a symbolic link: when a directory above a destination, below the Claude home itself, is one, the copy is refused, naming the linked path, before anything is installed, and a later removal leaves what lies behind it, keeping the manifest and the staging directory. File modes are preserved; created directories are `0700`. The previous owner's originals stay.
 
 | Worker | What is carried | Verification, as the shared account |
 |---|---|---|
@@ -414,6 +415,16 @@ No step runs as root and nothing is `chown`ed. The previous owner's files are re
 | Embedded, openai-api engine | nothing; it is rebuilt from the server transcript | none |
 
 **Files of one conversation.** The transcript `projects/<dir>/<id>.jsonl` and, when present, `projects/<dir>/<id>/`, `file-history/<id>/`, `tasks/<id>/`, the `todos/` entries of that id, and only those `shell-snapshots/` files the transcript names. `<dir>` is the directory name found under the previous owner, mirrored under the same name. The project directory is never copied or removed as a whole, because it holds other conversations and the auto-memory. Removal takes away only what this run installed.
+
+#### Claude config directories
+
+Every path the conversion reads or writes (transcripts, file history, the running CLI's record, what is installed and removed) is under a directory resolved per account and per kind of worker before the pause: `CLAUDE_CONFIG_DIR` as that account's worker of this session would get it, else `<home>/.claude`. No script decides it for itself.
+
+- **Terminal agent.** A PTY is spawned through the same path as the agent worker's, with the repository's environment variables, and its shell is asked. What the login profile, the shell's startup file and the repository variables do to each other is therefore whatever it is for the worker; none of those rules is restated in the conversion.
+- **Embedded, claude-sdk engine.** Asked in the account's login environment. Repository variables are not given to embedded subprocesses, so they play no part.
+- **Refused before the pause**, with the reason: the value cannot be read in time or the shell fails; it is not an absolute path; both accounts resolve to the same directory (compared as physical paths); the shared account's directory does not exist or is not owned by it; a running CLI's record is found in another directory than the one resolved for its owner. For that last one the directories named by the environments of the PTY's processes, and `~/.claude`, are searched as well, so that such a CLI is not taken for no CLI.
+- A command of a custom agent definition that sets `CLAUDE_CONFIG_DIR` itself is not seen by the resolution. While its CLI runs, the last refusal catches it; a paused session of such an agent is not detected.
+- The manifest of [leftover copies](#leftover-copies) records the directory of each destination.
 
 #### Leftover copies
 

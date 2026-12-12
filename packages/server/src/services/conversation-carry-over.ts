@@ -27,8 +27,8 @@ import {
 import { shellEscape } from './elevation-args.js';
 import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-intent.js';
 import {
-  CLAUDE_HOME_ASSIGNMENT,
   SCRIPT_END_MARKER,
+  claudeHomeAssignment,
   findStartedConversations,
   resolveConversationTip,
   runMarkedScript,
@@ -36,6 +36,7 @@ import {
 } from './claude-conversation-tip.js';
 import { ConversionManifestStore, type CopyRecord, type CopySide } from './conversion-manifest.js';
 import { readLiveConversation } from './claude-live-session.js';
+import type { ConfigDirResult } from './claude-config-dir.js';
 import {
   SDK_SESSION_PROBE_ARG,
   parseSdkSessionProbeOutput,
@@ -87,6 +88,18 @@ export interface CarryOverWorker {
   liveSessionId?: string;
 }
 
+/** Which of the two ways a session runs Claude: a terminal agent's PTY or the embedded subprocess. */
+export type ClaudeEngine = 'claude-sdk' | 'terminal';
+
+/** The Claude config directory of each side of a conversion. */
+export interface ConfigDirs {
+  from: string;
+  to: string;
+}
+
+/** Only the engines the session's workers need. */
+export type ClaudeDirectories = Partial<Record<ClaudeEngine, ConfigDirs>>;
+
 export interface CarryOverInput {
   sessionId: string;
   workers: CarryOverWorker[];
@@ -94,6 +107,8 @@ export interface CarryOverInput {
   toUsername: string;
   /** The session's worktree: the same for both accounts. */
   cwd: string;
+  /** See `resolveDirectories`. */
+  directories: ClaudeDirectories;
   /** Whether the session's row still names the previous owner, read when asked. */
   isOwnedByPreviousOwner: () => Promise<boolean>;
   /**
@@ -124,6 +139,11 @@ export interface ConversationCarryOverDeps {
   getEmbeddedEngine: (embeddedAgentId: string | null) => 'openai-api' | 'claude-sdk' | undefined;
   /** The same bun binary and entry the embedded-agent worker is spawned with. */
   getEmbeddedProbeCommand: () => { bunPath: string; entryPath: string };
+  /** The config directory the session's worker of this engine gets under `username`. */
+  readConfigDir: (
+    engine: ClaudeEngine,
+    input: { sessionId: string; username: string; cwd: string },
+  ) => Promise<ConfigDirResult>;
   runAsUserImpl?: typeof runAsUser;
   spawnAsUserImpl?: typeof spawnAsUser;
   manifest?: ConversionManifestStore;
@@ -146,17 +166,19 @@ interface Conversation {
   sessionId: string;
 }
 
-type Engine = 'claude-sdk' | 'terminal';
-
 /** What one worker needs: the id it keeps as it is, or a conversation to copy. */
 type WorkerPlan = {
   worker: CarryOverWorker;
   /** Whether the transcripts were consulted. */
   resolved: boolean;
-} & ({ copy: null; sdkSessionId: string | null } | { copy: { engine: Engine; conversation: Conversation } });
+  /** Set when `resolved`. */
+  dirs?: ConfigDirs;
+} & ({ copy: null; sdkSessionId: string | null } | { copy: { engine: ClaudeEngine; conversation: Conversation } });
 
 /** One archive unpacked into one staging directory. */
 interface Copy {
+  /** The receiving config directory, which holds the staging directory and the items. */
+  home: string;
   staging: string;
   items: string[];
   /** False once a process of the copy could not be confirmed to have ended. */
@@ -215,6 +237,81 @@ export class ConversationCarryOver {
   }
 
   /**
+   * Where each side of the conversion keeps what Claude wrote for this session,
+   * per engine its workers use. Run before the pause; throws when a directory
+   * cannot be told or cannot be copied between.
+   */
+  async resolveDirectories(input: {
+    sessionId: string;
+    workers: Array<Pick<CarryOverWorker, 'type' | 'sdkSessionId' | 'embeddedAgentId'>>;
+    fromUsername: string;
+    toUsername: string;
+    cwd: string;
+  }): Promise<ClaudeDirectories> {
+    const engines = new Set<ClaudeEngine>();
+    for (const worker of input.workers) {
+      // Marked to start a new conversation: there is nothing to copy.
+      if (isFreshStartSdkSessionId(worker.sdkSessionId)) continue;
+      if (worker.type === 'agent') engines.add('terminal');
+      else if (worker.sdkSessionId !== null && this.deps.getEmbeddedEngine(worker.embeddedAgentId) === 'claude-sdk') {
+        engines.add('claude-sdk');
+      }
+    }
+
+    const directories: ClaudeDirectories = {};
+    for (const engine of engines) {
+      const from = await this.resolveDirectory(engine, input.fromUsername, input);
+      const to = await this.resolveDirectory(engine, input.toUsername, input);
+      if (!to.exists) {
+        throw new ConversationCarryOverError(`the Claude directory of ${input.toUsername}, ${to.dir}, does not exist`);
+      }
+      if (!to.owned) {
+        throw new ConversationCarryOverError(
+          `the Claude directory ${to.dir} does not belong to ${input.toUsername}, the shared account`,
+        );
+      }
+      if (from.dir === to.dir) {
+        throw new ConversationCarryOverError(
+          `${input.fromUsername} and ${input.toUsername} use the same Claude directory, ${to.dir}`,
+        );
+      }
+      directories[engine] = { from: from.dir, to: to.dir };
+    }
+    return directories;
+  }
+
+  /** `dir` is the physical path when the directory exists. */
+  private async resolveDirectory(
+    engine: ClaudeEngine,
+    username: string,
+    input: { sessionId: string; cwd: string },
+  ): Promise<{ dir: string; exists: boolean; owned: boolean }> {
+    const fail = (reason: string) =>
+      new ConversationCarryOverError(`the Claude directory of ${username} could not be determined: ${reason}`);
+    const read = await withinBound(
+      this.deps.readConfigDir(engine, { sessionId: input.sessionId, username, cwd: input.cwd }),
+      this.scriptTimeoutMs,
+    ).catch((err: unknown) => {
+      throw fail(err instanceof Error ? err.message : String(err));
+    });
+    if (!read.ok) throw fail(read.reason);
+    if (!read.dir.startsWith('/')) throw fail(`CLAUDE_CONFIG_DIR is not an absolute path (${read.dir})`);
+
+    const script = [
+      claudeHomeAssignment(read.dir),
+      'if [ -d "$H" ]; then',
+      `  printf 'AC_PHYSICAL:%s\\n' "$(cd "$H" 2>/dev/null && pwd -P)"`,
+      '  if [ -O "$H" ]; then echo AC_OWNED; fi',
+      'fi',
+      `echo ${SCRIPT_END_MARKER}`,
+    ].join('\n');
+    const looked = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
+    if (!looked.ok) throw fail(looked.reason);
+    const physical = looked.lines.find((line) => line.startsWith('AC_PHYSICAL:'))?.slice('AC_PHYSICAL:'.length);
+    return { dir: physical || read.dir, exists: physical !== undefined, owned: looked.lines.includes('AC_OWNED') };
+  }
+
+  /**
    * The conversation each running terminal worker's CLI says it is in. Must be
    * called before the session is paused. A worker without an entry is resolved
    * from the transcripts.
@@ -223,10 +320,14 @@ export class ConversationCarryOver {
     workers: Array<{ id: string; ptyPid: number }>;
     username: string;
     cwd: string;
+    directories: ClaudeDirectories;
   }): Promise<Map<string, string>> {
     const live = new Map<string, string>();
+    const configDir = input.directories.terminal?.from;
     for (const worker of input.workers) {
+      if (configDir === undefined) break;
       const record = await readLiveConversation({
+        configDir,
         username: input.username,
         ptyPid: worker.ptyPid,
         cwd: input.cwd,
@@ -234,6 +335,12 @@ export class ConversationCarryOver {
         runAsUserImpl: this.deps.runAsUserImpl,
       });
       if (record.kind === 'refused') throw new ConversationRefusedError(`worker ${worker.id}: ${record.reason}`);
+      if (record.kind === 'elsewhere') {
+        throw new ConversationCarryOverError(
+          `worker ${worker.id}: its running CLI keeps its files in ${record.found}, ` +
+            `while a new session of ${input.username} would use ${record.expected}`,
+        );
+      }
       if (record.kind === 'live') live.set(worker.id, record.sessionId);
     }
     return live;
@@ -244,7 +351,9 @@ export class ConversationCarryOver {
    * cannot be told. Run before the pause; `carry` resolves again afterwards,
    * when the transcripts no longer change.
    */
-  async refuseUnresolvable(input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd'>): Promise<void> {
+  async refuseUnresolvable(
+    input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd' | 'directories'>,
+  ): Promise<void> {
     await this.refuseWhileEarlierCopyMayRun(input.sessionId);
     for (const worker of input.workers) {
       if (worker.type !== 'agent' || isFreshStartSdkSessionId(worker.sdkSessionId)) continue;
@@ -257,12 +366,15 @@ export class ConversationCarryOver {
 
   private async resolveWorker(
     worker: CarryOverWorker,
-    input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd'>,
+    input: Pick<CarryOverInput, 'workers' | 'fromUsername' | 'cwd' | 'directories'>,
     /** When the pause was requested, for a resolution made after it. */
     ignoreStartedAfter?: number,
   ): Promise<ConversationTip> {
     if (worker.sdkSessionId === null) return { kind: 'failed', reason: 'it has no recorded conversation id' };
+    const dirs = input.directories[worker.type === 'agent' ? 'terminal' : 'claude-sdk'];
+    if (!dirs) return { kind: 'failed', reason: 'its Claude directory was not determined' };
     return resolveConversationTip({
+      configDir: dirs.from,
       storedSessionId: worker.sdkSessionId,
       username: input.fromUsername,
       ...(worker.type === 'agent'
@@ -311,11 +423,11 @@ export class ConversationCarryOver {
   private async planWorker(worker: CarryOverWorker, input: CarryOverInput): Promise<WorkerPlan> {
     const storedId = worker.sdkSessionId;
     const fail = (reason: string) => new ConversationCarryOverError(`worker ${worker.id}: ${reason}`);
-    const keep = (sdkSessionId: string | null, resolved = false) => ({ worker, resolved, copy: null, sdkSessionId });
+    const keep = (sdkSessionId: string | null) => ({ worker, resolved: false, copy: null, sdkSessionId });
     // Already marked to start a new conversation: there is nothing to copy.
     if (isFreshStartSdkSessionId(storedId)) return keep(storedId);
 
-    let engine: Engine = 'terminal';
+    let engine: ClaudeEngine = 'terminal';
     if (worker.type === 'embedded-agent') {
       const embeddedEngine = this.deps.getEmbeddedEngine(worker.embeddedAgentId);
       if (!embeddedEngine) throw fail('its agent definition no longer exists');
@@ -331,12 +443,13 @@ export class ConversationCarryOver {
 
     const tip = await this.resolveWorker(worker, input, input.resolvedUntil);
     if (tip.kind === 'failed') throw fail(tip.reason);
+    const dirs = input.directories[engine]!;
     if (tip.kind === 'no-conversation') {
       // A missing transcript of an embedded worker's reported id is a loss.
       if (engine !== 'terminal') throw fail(`the transcript of conversation ${storedId} was not found`);
-      return keep(FRESH_START_SDK_SESSION_ID, true);
+      return { worker, resolved: true, dirs, copy: null, sdkSessionId: FRESH_START_SDK_SESSION_ID };
     }
-    return { worker, resolved: true, copy: { engine, conversation: tip } };
+    return { worker, resolved: true, dirs, copy: { engine, conversation: tip } };
   }
 
   /**
@@ -345,24 +458,27 @@ export class ConversationCarryOver {
    * otherwise leave the newer one behind. Run while the session is paused.
    */
   private async refuseStartedSince(plans: WorkerPlan[], input: CarryOverInput): Promise<void> {
-    if (!plans.some((plan) => plan.resolved)) return;
     const conversations = plans.flatMap((plan) => (plan.copy === null ? [] : [plan.copy.conversation]));
-    const started = await findStartedConversations({
-      username: input.fromUsername,
-      projectDirNames: conversations.map((conversation) => conversation.projectDirName),
-      cwd: input.cwd,
-      since: input.resolvedSince,
-      until: input.resolvedUntil,
-      explained: new Set(conversations.map((conversation) => conversation.sessionId)),
-      timeoutMs: this.scriptTimeoutMs,
-      runAsUserImpl: this.deps.runAsUserImpl,
-    });
-    if (!started.ok) {
-      throw new ConversationCarryOverError(`it could not be checked for a conversation started meanwhile (${started.reason})`);
-    }
-    if (started.ids.length > 0) {
-      logger.warn({ sessionId: input.sessionId, ids: started.ids }, 'A conversation was started while the conversion was starting');
-      throw new ConversationCarryOverError('the conversation changed while the conversion was starting; retry');
+    const sources = new Set(plans.flatMap((plan) => (plan.resolved ? [plan.dirs!.from] : [])));
+    for (const configDir of sources) {
+      const started = await findStartedConversations({
+        username: input.fromUsername,
+        configDir,
+        projectDirNames: conversations.map((conversation) => conversation.projectDirName),
+        cwd: input.cwd,
+        since: input.resolvedSince,
+        until: input.resolvedUntil,
+        explained: new Set(conversations.map((conversation) => conversation.sessionId)),
+        timeoutMs: this.scriptTimeoutMs,
+        runAsUserImpl: this.deps.runAsUserImpl,
+      });
+      if (!started.ok) {
+        throw new ConversationCarryOverError(`it could not be checked for a conversation started meanwhile (${started.reason})`);
+      }
+      if (started.ids.length > 0) {
+        logger.warn({ sessionId: input.sessionId, ids: started.ids }, 'A conversation was started while the conversion was starting');
+        throw new ConversationCarryOverError('the conversation changed while the conversion was starting; retry');
+      }
     }
   }
 
@@ -372,15 +488,16 @@ export class ConversationCarryOver {
     const { engine, conversation: tip } = plan.copy;
     const fail = (reason: string) => new ConversationCarryOverError(`worker ${plan.worker.id}: ${reason}`);
 
-    await this.copyConversation(input, tip, run, fail);
+    const dirs = plan.dirs!;
+    await this.copyConversation(input, tip, dirs, run, fail);
 
     if (engine === 'terminal') {
-      const verdict = await this.probeTerminalSession(input.toUsername, tip);
+      const verdict = await this.probeTerminalSession(input.toUsername, dirs.to, tip);
       if (verdict.probe !== 'found') {
         throw fail(`the copied conversation could not be verified (${verdict.detail ?? verdict.probe})`);
       }
     } else {
-      const probe = await this.probeSdkSessionAsAccount(input.toUsername, tip.sessionId, input.cwd);
+      const probe = await this.probeSdkSessionAsAccount(input.toUsername, dirs.to, tip.sessionId, input.cwd);
       if (probe !== 'found') {
         throw fail(
           probe === 'not-found'
@@ -395,13 +512,14 @@ export class ConversationCarryOver {
   /** Every file and directory of one conversation, relative to the Claude home. */
   private async listConversationItems(
     username: string,
+    home: string,
     conversation: Conversation,
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<string[]> {
     const id = shellEscape(conversation.sessionId);
     const transcript = transcriptPath(conversation);
     const script = [
-      CLAUDE_HOME_ASSIGNMENT,
+      claudeHomeAssignment(home),
       'cd "$H" || exit 3',
       `t=${shellEscape(transcript)}`,
       '[ -r "$t" ] || exit 3',
@@ -426,11 +544,12 @@ export class ConversationCarryOver {
    */
   private async findExisting(
     username: string,
+    home: string,
     items: string[],
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<Set<string>> {
     const script = [
-      CLAUDE_HOME_ASSIGNMENT,
+      claudeHomeAssignment(home),
       `for p in ${items.map(shellEscape).join(' ')}; do`,
       '  t="$H/$p"',
       '  [ -e "$t" ] || [ -L "$t" ] || continue',
@@ -452,18 +571,19 @@ export class ConversationCarryOver {
   private async copyConversation(
     input: CarryOverInput,
     conversation: Conversation,
+    dirs: ConfigDirs,
     run: Run,
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<void> {
-    const listed = await this.listConversationItems(input.fromUsername, conversation, fail);
+    const listed = await this.listConversationItems(input.fromUsername, dirs.from, conversation, fail);
     // Two workers can refer to the same shell snapshot.
-    const items = listed.filter((item) => !run.copies.some((copy) => copy.items.includes(item)));
+    const items = listed.filter((item) => !run.copies.some((copy) => copy.home === dirs.to && copy.items.includes(item)));
     if (items.length === 0) return;
-    const existing = await this.findExisting(input.toUsername, items, fail);
+    const existing = await this.findExisting(input.toUsername, dirs.to, items, fail);
     if (existing.size > 0) {
       throw fail(`the shared account already has ${[...existing][0]}, which is not overwritten`);
     }
-    const copy: Copy = { staging: `.ac-carry-${run.attemptId}-${run.copies.length}`, items, ended: true };
+    const copy: Copy = { home: dirs.to, staging: `.ac-carry-${run.attemptId}-${run.copies.length}`, items, ended: true };
     // Before anything is created, for a server that stops during or after the copy.
     await this.manifest.append(
       items.map((item) => ({
@@ -471,16 +591,17 @@ export class ConversationCarryOver {
         attemptId: run.attemptId,
         account: run.account,
         staging: copy.staging,
+        home: copy.home,
         path: item,
       })),
     );
     run.copies.push(copy);
     const copyId = { sessionId: run.sessionId, attemptId: run.attemptId, account: run.account, staging: copy.staging };
 
-    const archive = [CLAUDE_HOME_ASSIGNMENT, 'cd "$H" || exit 3', `tar -cf - -- ${items.map(shellEscape).join(' ')}`];
+    const archive = [claudeHomeAssignment(dirs.from), 'cd "$H" || exit 3', `tar -cf - -- ${items.map(shellEscape).join(' ')}`];
     const result = await this.pipeBetweenAccounts(
       { username: input.fromUsername, command: archive.join('\n') },
-      { username: input.toUsername, command: extractScript(copy.staging, items) },
+      { username: input.toUsername, command: extractScript(copy.home, copy.staging, items) },
       // Before any data is passed on, so that nothing is installed by a process that is not recorded.
       (side, pid, abandoned) => this.recordStarted(copyId, side, pid, abandoned),
     );
@@ -618,8 +739,11 @@ export class ConversationCarryOver {
     if (entries.length === 0) return;
     const copies = new Map<string, { account: string; copy: Copy }>();
     for (const entry of entries) {
-      const key = `${entry.account}\n${entry.staging}`;
-      const known = copies.get(key) ?? { account: entry.account, copy: { staging: entry.staging, items: [], ended: true } };
+      const key = `${entry.account}\n${entry.home}\n${entry.staging}`;
+      const known = copies.get(key) ?? {
+        account: entry.account,
+        copy: { home: entry.home, staging: entry.staging, items: [], ended: true },
+      };
       known.copy.items.push(entry.path);
       copies.set(key, known);
     }
@@ -627,8 +751,8 @@ export class ConversationCarryOver {
     for (const { account, copy } of copies.values()) {
       // Asked per copy, right before what it decides.
       const script = (await isOwnedByPreviousOwner())
-        ? uninstallScript(copy.staging, copy.items)
-        : dropStagingScript([copy.staging]);
+        ? uninstallScript(copy.home, copy.staging, copy.items)
+        : dropStagingScript(copy.home, [copy.staging]);
       cleared = (await this.runAsReceiver(account, script)) && cleared;
     }
     if (!cleared) throw new ConversationCarryOverError('what an earlier attempt left in the shared account could not be removed');
@@ -640,7 +764,7 @@ export class ConversationCarryOver {
     if (run.copies.some((copy) => !copy.ended)) return;
     let cleared = true;
     for (const copy of run.copies) {
-      cleared = (await this.runAsReceiver(run.account, uninstallScript(copy.staging, copy.items))) && cleared;
+      cleared = (await this.runAsReceiver(run.account, uninstallScript(copy.home, copy.staging, copy.items))) && cleared;
     }
     if (cleared) await this.forgetManifest(run.sessionId);
   }
@@ -651,9 +775,10 @@ export class ConversationCarryOver {
   }
 
   private async dropStaging(run: Run): Promise<void> {
-    const staging = run.copies.map((copy) => copy.staging);
-    if (staging.length === 0) return;
-    await this.runAsReceiver(run.account, dropStagingScript(staging));
+    for (const home of new Set(run.copies.map((copy) => copy.home))) {
+      const staging = run.copies.filter((copy) => copy.home === home).map((copy) => copy.staging);
+      await this.runAsReceiver(run.account, dropStagingScript(home, staging));
+    }
   }
 
   /** True when the script completed. Never throws. */
@@ -839,10 +964,11 @@ export class ConversationCarryOver {
    */
   async probeTerminalSession(
     username: string,
+    home: string,
     conversation: Conversation,
   ): Promise<{ probe: SdkSessionProbe; detail?: string }> {
     const script = [
-      CLAUDE_HOME_ASSIGNMENT,
+      claudeHomeAssignment(home),
       `t="$H/"${shellEscape(transcriptPath(conversation))}`,
       'if [ ! -e "$t" ]; then echo AC_ABSENT; else',
       '  [ -r "$t" ] || exit 3',
@@ -868,18 +994,35 @@ export class ConversationCarryOver {
   }
 
   /** `probeSdkSession`, run by the embedded-agent entry as the receiving account. */
-  private async probeSdkSessionAsAccount(username: string, sdkSessionId: string, cwd: string): Promise<SdkSessionProbe> {
+  private async probeSdkSessionAsAccount(
+    username: string,
+    configDir: string,
+    sdkSessionId: string,
+    cwd: string,
+  ): Promise<SdkSessionProbe> {
     const { bunPath, entryPath } = this.deps.getEmbeddedProbeCommand();
     const command = [bunPath, entryPath, SDK_SESSION_PROBE_ARG, sdkSessionId, cwd].map(shellEscape).join(' ');
     const run = this.deps.runAsUserImpl ?? runAsUser;
     // From `/`, so that bun does not pick up configuration files from the worktree.
     const timeoutMs = this.deps.timeouts?.probeMs ?? PROBE_TIMEOUT_MS;
-    const result = await run({ username, command, cwd: '/', timeoutMs });
+    const result = await run({ username, command, cwd: '/', env: { CLAUDE_CONFIG_DIR: configDir }, timeoutMs });
     if (result.timedOut || result.exitCode !== 0) {
       logger.warn({ username, exitCode: result.exitCode, stderr: result.stderr }, 'SDK session probe did not run');
       return 'error';
     }
     return parseSdkSessionProbeOutput(result.stderr);
+  }
+}
+
+async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -918,9 +1061,9 @@ async function isStillRunning(pid: number, startTime: string): Promise<boolean> 
   }
 }
 
-function dropStagingScript(staging: string[]): string {
+function dropStagingScript(home: string, staging: string[]): string {
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(home),
     `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s"; done`,
     `echo ${SCRIPT_END_MARKER}`,
   ].join('\n');
@@ -936,10 +1079,10 @@ function dropStagingScript(staging: string[]): string {
  * counterpart is what this copy installed (`uninstallScript`). `-p` keeps the
  * archived modes; the umask covers the directories created on the way.
  */
-function extractScript(staging: string, items: string[]): string {
+function extractScript(home: string, staging: string, items: string[]): string {
   const patterns = items.flatMap((item) => [shellEscape(item), `${shellEscape(item)}/*`]).join('|');
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(home),
     'umask 077',
     'mkdir -p -- "$H" || exit 3',
     `S="$H/"${shellEscape(staging)}`,
@@ -982,9 +1125,9 @@ function extractScript(staging: string, items: string[]): string {
  * staging counterpart, so anything else at a listed path stays; a directory is
  * pruned only when a file of this copy was removed from it.
  */
-function uninstallScript(staging: string, items: string[]): string {
+function uninstallScript(home: string, staging: string, items: string[]): string {
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(home),
     PLAIN_ANCESTORS_FUNCTION,
     `S="$H/"${shellEscape(staging)}`,
     'if [ -d "$S" ]; then',

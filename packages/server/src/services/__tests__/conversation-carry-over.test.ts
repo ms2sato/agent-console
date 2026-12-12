@@ -13,11 +13,11 @@ import {
   ConversationCarryOverError,
   ConversationRefusedError,
   type CarryOverWorker,
+  type ClaudeDirectories,
   type ConversationCarryOverDeps,
 } from '../conversation-carry-over.js';
 import { ConversionNotCompletedError } from '../../lib/errors.js';
 import { ConversionManifestStore, type CopySide } from '../conversion-manifest.js';
-import { CLAUDE_HOME_ASSIGNMENT } from '../claude-conversation-tip.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
   createClaudeHomes,
@@ -58,8 +58,14 @@ describe('ConversationCarryOver', () => {
       runAsUserImpl: homes.runAsUserImpl,
       spawnAsUserImpl: homes.spawnAsUserImpl,
       manifest: manifest(),
+      readConfigDir: async (_engine, { username }) => ({ ok: true, dir: homes.homeOf(username) }),
       ...overrides,
     });
+  }
+
+  function directories(): ClaudeDirectories {
+    const dirs = { from: homes.homeOf(FROM), to: homes.homeOf(TO) };
+    return { terminal: dirs, 'claude-sdk': dirs };
   }
 
   function manifest(): ConversionManifestStore {
@@ -90,6 +96,7 @@ describe('ConversationCarryOver', () => {
       fromUsername: FROM,
       toUsername: TO,
       cwd: '/wt/feature',
+      directories: directories(),
       isOwnedByPreviousOwner: async () => stillPersonal,
       resolvedSince,
       resolvedUntil,
@@ -414,9 +421,169 @@ describe('ConversationCarryOver', () => {
     expect(chunks.length).toBeGreaterThan(4);
   }, 30_000);
 
+  describe('resolveDirectories', () => {
+    const resolve = (workers: CarryOverWorker[], overrides: Partial<ConversationCarryOverDeps> = {}) =>
+      carryOver(overrides).resolveDirectories({
+        sessionId: SESSION,
+        workers,
+        fromUsername: FROM,
+        toUsername: TO,
+        cwd: '/wt/feature',
+      });
+    const reading =
+      (dirOf: (username: string) => string): ConversationCarryOverDeps['readConfigDir'] =>
+      async (_engine, { username }) => ({ ok: true, dir: dirOf(username) });
+    const mkdir = (dir: string) => Bun.$`mkdir -p ${dir}`.quiet();
+
+    async function refused(promise: Promise<unknown>, reason: string) {
+      const err = await promise.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect((err as Error).message).toContain(reason);
+    }
+
+    beforeEach(async () => {
+      await mkdir(homes.homeOf(FROM));
+      await mkdir(homes.homeOf(TO));
+    });
+
+    it('asks each side on its own, once per engine the workers use', async () => {
+      const asked: string[] = [];
+
+      const directories = await resolve([agent(), agent({ id: 'w2' }), embedded()], {
+        readConfigDir: async (engine, { sessionId, username, cwd }) => {
+          asked.push(`${engine} ${username} ${sessionId} ${cwd}`);
+          return { ok: true, dir: homes.homeOf(username) };
+        },
+      });
+
+      const dirs = { from: homes.homeOf(FROM), to: homes.homeOf(TO) };
+      expect(directories).toEqual({ terminal: dirs, 'claude-sdk': dirs });
+      expect(asked).toEqual(
+        ['terminal', 'claude-sdk'].flatMap((engine) => [FROM, TO].map((user) => `${engine} ${user} ${SESSION} /wt/feature`)),
+      );
+    });
+
+    it('asks nothing for a session whose workers have nothing under a Claude directory', async () => {
+      const readConfigDir = async () => {
+        throw new Error('not asked');
+      };
+
+      expect(await resolve([embedded({ sdkSessionId: null })], { readConfigDir })).toEqual({});
+      expect(await resolve([agent({ sdkSessionId: FRESH_START_SDK_SESSION_ID })], { readConfigDir })).toEqual({});
+      expect(await resolve([embedded({ sdkSessionId: FRESH_START_SDK_SESSION_ID })], { readConfigDir })).toEqual({});
+      expect(await resolve([embedded()], { readConfigDir, getEmbeddedEngine: () => 'openai-api' })).toEqual({});
+    });
+
+    it('refuses a directory that could not be read', async () => {
+      await refused(
+        resolve([agent()], { readConfigDir: async () => ({ ok: false, reason: 'timed out' }) }),
+        `the Claude directory of ${FROM} could not be determined: timed out`,
+      );
+    });
+
+    it('refuses when reading fails or does not return', async () => {
+      await refused(
+        resolve([agent()], {
+          readConfigDir: async () => {
+            throw new Error('no shell');
+          },
+        }),
+        'could not be determined: no shell',
+      );
+      await refused(
+        resolve([agent()], { readConfigDir: () => new Promise(() => {}), timeouts: { scriptMs: 100 } }),
+        'could not be determined: timed out',
+      );
+    });
+
+    it('refuses a relative directory', async () => {
+      await refused(resolve([agent()], { readConfigDir: reading(() => '~/claude') }), 'is not an absolute path (~/claude)');
+    });
+
+    it('refuses one directory for both accounts, however it is spelled', async () => {
+      const link = `${homes.root}/link`;
+      await Bun.$`ln -s ${homes.homeOf(FROM)} ${link}`.quiet();
+
+      await refused(
+        resolve([agent()], { readConfigDir: reading((user) => (user === FROM ? homes.homeOf(FROM) : link)) }),
+        'use the same Claude directory',
+      );
+    });
+
+    it('refuses a destination that does not exist', async () => {
+      await refused(
+        resolve([agent()], { readConfigDir: reading((user) => (user === FROM ? homes.homeOf(FROM) : `${homes.root}/none`)) }),
+        `the Claude directory of ${TO}, ${homes.root}/none, does not exist`,
+      );
+    });
+
+    it('refuses a destination that is not owned by the shared account', async () => {
+      await refused(
+        resolve([agent()], { readConfigDir: reading((user) => (user === FROM ? homes.homeOf(FROM) : '/usr')) }),
+        `does not belong to ${TO}`,
+      );
+    });
+
+    it('takes a source directory that does not exist, which has nothing to lose', async () => {
+      const none = `${homes.root}/none`;
+
+      expect(await resolve([agent()], { readConfigDir: reading((user) => (user === FROM ? none : homes.homeOf(TO))) })).toEqual({
+        terminal: { from: none, to: homes.homeOf(TO) },
+      });
+    });
+  });
+
+  describe('accounts with different Claude directories', () => {
+    it('reads from the one and installs into the other', async () => {
+      await seedConversation();
+      const from = `${homes.root}/elsewhere of alice`;
+      const to = `${homes.root}/elsewhere of shared`;
+      await Bun.$`mv ${homes.homeOf(FROM)} ${from} && mkdir -p ${to}`.quiet();
+
+      const carried = await carryOver().carry({
+        sessionId: SESSION,
+        workers: [agent()],
+        fromUsername: FROM,
+        toUsername: TO,
+        cwd: '/wt/feature',
+        directories: { terminal: { from, to } },
+        isOwnedByPreviousOwner: async () => true,
+        resolvedSince: Date.parse('2027-01-01T00:00:00.000Z'),
+        resolvedUntil: Date.parse('2027-01-02T00:00:00.000Z'),
+      });
+      await carried.keep();
+
+      expect(await Bun.file(path.join(to, transcriptPathOf(ID))).exists()).toBe(true);
+      expect((await Bun.$`find ${to} -name '.ac-carry-*'`.text()).trim()).toBe('');
+      expect(await homes.files(TO)).toEqual([]);
+    });
+
+    it('looks for a live CLI in the source directory of its engine', async () => {
+      const asked: string[] = [];
+      const service = carryOver({
+        runAsUserImpl: async (opts) => {
+          asked.push(opts.command);
+          return { exitCode: 1, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        },
+      });
+
+      await service.readLiveConversations({
+        workers: [{ id: 'w1', ptyPid: 4321 }],
+        username: FROM,
+        cwd: '/wt/feature',
+        directories: { terminal: { from: '/from dir', to: '/to' } },
+      });
+
+      expect(asked[0]).toContain("H='/from dir'");
+    });
+  });
+
   describe('probeTerminalSession', () => {
     const conversation = { projectDirName: PROJECT_DIR, sessionId: ID };
-    const probe = () => carryOver().probeTerminalSession(TO, conversation);
+    const probe = () => carryOver().probeTerminalSession(TO, homes.homeOf(TO), conversation);
 
     it('finds a readable transcript whose last naming line carries the expected id', async () => {
       await homes.write(TO, transcriptPathOf(ID), `${transcriptLine(ID)}\n{"type":"file-history-snapshot"}\n\n`);
@@ -1082,7 +1249,7 @@ describe('ConversationCarryOver', () => {
     }
 
     const unresolved = (workers: CarryOverWorker[], service = carryOver()) =>
-      refusal(service.refuseUnresolvable({ sessionId: SESSION, workers, fromUsername: FROM, cwd: '/wt/feature' }));
+      refusal(service.refuseUnresolvable({ sessionId: SESSION, workers, fromUsername: FROM, cwd: '/wt/feature', directories: directories() }));
 
     async function seedMoved() {
       await seedConversation();
@@ -1130,7 +1297,7 @@ describe('ConversationCarryOver', () => {
         );
 
         const err = await refusal(
-          carryOver().readLiveConversations({ workers: [{ id: 'w1', ptyPid: shell.pid }], username: FROM, cwd: homes.root }),
+          carryOver().readLiveConversations({ workers: [{ id: 'w1', ptyPid: shell.pid }], username: FROM, cwd: homes.root , directories: directories()}),
         );
 
         expect(err).toBeInstanceOf(ConversationRefusedError);
@@ -1336,7 +1503,7 @@ describe('ConversationCarryOver', () => {
       const healthy = carryOver({ runAsUserImpl: run });
       for (const attempt of [
         () => carry(workers, healthy),
-        () => healthy.refuseUnresolvable({ sessionId: SESSION, workers, fromUsername: FROM, cwd: '/wt/feature' }),
+        () => healthy.refuseUnresolvable({ sessionId: SESSION, workers, fromUsername: FROM, cwd: '/wt/feature', directories: directories() }),
       ]) {
         const err = await attempt().then(
           () => null,
@@ -1494,11 +1661,5 @@ describe('ConversationCarryOver', () => {
 
       expect(kills).toContainEqual({ username: TO, command: `kill -s KILL -- -${leaders[0]}` });
     }, 10_000);
-  });
-
-  it('uses CLAUDE_CONFIG_DIR of the account, falling back to ~/.claude', async () => {
-    // The fixtures set the variable; this pins the fallback the production login shell relies on.
-    const out = await $`env -u CLAUDE_CONFIG_DIR HOME=/home/someone sh -c ${`${CLAUDE_HOME_ASSIGNMENT}; echo "$H"`}`.text();
-    expect(out.trim()).toBe('/home/someone/.claude');
   });
 });

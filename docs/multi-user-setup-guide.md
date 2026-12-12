@@ -1696,6 +1696,30 @@ that person can do on GitHub.
   when that repository is private and invisible to the token. Read access
   to public repositories is not a scope leak — test a write.
 
+### 3b. Claude's config directory (`CLAUDE_CONFIG_DIR`)
+
+Claude Code keeps its transcripts and settings in `CLAUDE_CONFIG_DIR`, or in
+`~/.claude` when that is unset. Which value a process gets depends on what
+kind of worker runs it, for a user other than the server's own:
+
+| Worker | A login profile and a repository environment variable both set it |
+|---|---|
+| Terminal agent (Claude Code) | the repository variable wins: it is exported after the login profile has run, and the agent's shell is not a login shell |
+| Plain terminal | the login profile wins: the shell is a login shell and reads the profile again, silently overriding the repository variable |
+| Embedded agent | only the login profile applies: repository variables are not given to embedded agents |
+
+What `~/.bashrc` sets overrides both in a terminal agent's shell. For the
+server's own user, a terminal agent also starts through a login shell, so
+there the login profile silently overrides the repository variable.
+
+Converting a session to a shared one reads this value for both accounts the
+way their workers get it, and copies from one directory to the other. It is
+refused, before the session is paused, when the value is not an absolute path,
+when both accounts end up with the same directory, when the running CLI keeps
+its files somewhere else than a new session would, or when the shared
+account's directory does not exist or does not belong to it. Logging the
+account in once (`claude`) creates that directory.
+
 ### 4. Bind repositories to a shared account
 
 Which repository's shared sessions run as which registered account is a

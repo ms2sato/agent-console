@@ -46,6 +46,8 @@ const COPY_SIDE = v.picklist(['archive', 'extract']);
 
 const ManifestEntrySchema = v.strictObject({
   ...COPY_FIELDS,
+  /** The Claude config directory `path` and the staging directory are in. */
+  home: v.pipe(v.string(), v.check((value) => path.isAbsolute(value))),
   path: v.pipe(v.string(), v.check(isContainedPath)),
 });
 

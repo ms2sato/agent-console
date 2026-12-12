@@ -20,8 +20,11 @@
 import { runAsUser } from './privilege-elevation.js';
 import { shellEscape } from './elevation-args.js';
 
-/** The target user's Claude home, resolved inside that user's own shell. */
-export const CLAUDE_HOME_ASSIGNMENT = 'H="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"';
+/**
+ * `H` in every script: the Claude config directory, resolved beforehand (see
+ * `claude-config-dir.ts`), never by the shell that runs the script.
+ */
+export const claudeHomeAssignment = (configDir: string) => `H=${shellEscape(configDir)}`;
 
 /** Last line of every successful script; without it the output was cut short. */
 export const SCRIPT_END_MARKER = 'AC_END';
@@ -42,6 +45,8 @@ export interface ResolveConversationTipInput {
   storedSessionId: string;
   /** OS user who owns the transcripts. */
   username: string;
+  /** Where that user's CLI keeps them. */
+  configDir: string;
   /** The id the CLI now running in the worker records for itself; wins over the stored id. */
   liveSessionId?: string;
   /**
@@ -87,9 +92,9 @@ export async function runMarkedScript(
 }
 
 /** `AC_MATCH:<path>` for every `projects/<key>/<id>.jsonl`; a missing tree is zero matches. */
-function locateScript(id: string): string {
+function locateScript(configDir: string, id: string): string {
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(configDir),
     'if [ -e "$H" ] && { [ ! -r "$H" ] || [ ! -x "$H" ]; }; then echo "cannot read $H" >&2; exit 3; fi',
     'if [ -e "$H/projects" ]; then',
     `  find -L "$H/projects" -mindepth 2 -maxdepth 2 -type f -name ${shellEscape(`${id}.jsonl`)} -exec printf 'AC_MATCH:%s\\n' {} \\; || exit 3`,
@@ -102,11 +107,11 @@ function locateScript(id: string): string {
  * Every `derived-from` line of the transcripts in one project directory, or (for
  * `projectDirName === null`) in all of them. Each output line is `<path>:<line>`.
  */
-function derivedFromScript(projectDirName: string | null): string {
+function derivedFromScript(configDir: string, projectDirName: string | null): string {
   const root = projectDirName === null ? '"$H/projects"' : `"$H/projects/"${shellEscape(projectDirName)}`;
   const depth = projectDirName === null ? '-mindepth 2 -maxdepth 2' : '-mindepth 1 -maxdepth 1';
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(configDir),
     `if [ -e ${root} ]; then`,
     `  cd ${root} || exit 3`,
     // grep's 1 means "no match"; only 2 and above is an error.
@@ -244,9 +249,9 @@ const ENTRY_TIME_AWK = [
 const ENTRY_TIME_FUNCTION = `ac_time() { { grep -a -F -e '"timestamp"' -- "$2"; echo "AC_GREP:$?"; } | awk -v first="$1" ${shellEscape(ENTRY_TIME_AWK)}; }`;
 
 /** `AC_T:<file><TAB><time of its first entry>` for each of `files`, given relative to `projects/`. */
-function startTimesScript(files: string[]): string {
+function startTimesScript(configDir: string, files: string[]): string {
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(configDir),
     ENTRY_TIME_FUNCTION,
     'cd "$H/projects" || exit 3',
     `for f in ${files.map(shellEscape).join(' ')}; do`,
@@ -265,7 +270,7 @@ const REFUSE_UNLISTABLE_DIRS = '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d
  * transcript of one project directory, or (for `projectDirName === null`) of
  * every directory that is the worker's by name or whose transcript names its cwd.
  */
-function lastEntryScript(projectDirName: string | null, cwd: string): string {
+function lastEntryScript(configDir: string, projectDirName: string | null, cwd: string): string {
   const files = projectDirName === null ? '*/*.jsonl' : `${shellEscape(projectDirName)}/*.jsonl`;
   const ownFilter =
     projectDirName === null
@@ -277,7 +282,7 @@ function lastEntryScript(projectDirName: string | null, cwd: string): string {
         ]
       : [];
   return [
-    CLAUDE_HOME_ASSIGNMENT,
+    claudeHomeAssignment(configDir),
     ENTRY_TIME_FUNCTION,
     'if [ -e "$H/projects" ]; then',
     '  cd "$H/projects" || exit 3',
@@ -316,6 +321,8 @@ function parseEntryTimes(lines: string[]): EntryTime[] {
 export interface FindStartedConversationsInput {
   /** OS user who owns the transcripts. */
   username: string;
+  /** Where that user's CLI keeps them. */
+  configDir: string;
   /** The project directories to look in, besides the one the CLI names after `cwd`. */
   projectDirNames: string[];
   cwd: string;
@@ -342,12 +349,12 @@ export interface FindStartedConversationsInput {
 export async function findStartedConversations(
   input: FindStartedConversationsInput,
 ): Promise<{ ok: true; ids: string[] } | { ok: false; reason: string }> {
-  const { username, projectDirNames, cwd, since, until, explained, runAsUserImpl = runAsUser } = input;
+  const { username, configDir, projectDirNames, cwd, since, until, explained, runAsUserImpl = runAsUser } = input;
   const run = (script: string) => runMarkedScript(username, script, input.timeoutMs ?? RESOLVE_TIMEOUT_MS, runAsUserImpl);
   const dirs = [...new Set([...projectDirNames, projectKey(cwd)])];
   const listed = await run(
     [
-      CLAUDE_HOME_ASSIGNMENT,
+      claudeHomeAssignment(configDir),
       ENTRY_TIME_FUNCTION,
       'if [ -e "$H/projects" ]; then',
       '  cd "$H/projects" || exit 3',
@@ -368,7 +375,7 @@ export async function findStartedConversations(
     .map((entry) => entry.id);
   if (started.length === 0) return { ok: true, ids: [] };
 
-  const scanned = await run(derivedFromScript(null));
+  const scanned = await run(derivedFromScript(configDir, null));
   if (!scanned.ok) return scanned;
   const edges = parseDerivedEdges(scanned.lines);
   if (!edges) return { ok: false, reason: 'a transcript has a malformed derived-from line' };
@@ -377,7 +384,7 @@ export async function findStartedConversations(
 }
 
 export async function resolveConversationTip(input: ResolveConversationTipInput): Promise<ConversationTip> {
-  const { storedSessionId, username, liveSessionId, unexplainedCheck, runAsUserImpl = runAsUser } = input;
+  const { storedSessionId, username, configDir, liveSessionId, unexplainedCheck, runAsUserImpl = runAsUser } = input;
   const timeoutMs = input.timeoutMs ?? RESOLVE_TIMEOUT_MS;
   const failed = (reason: string): ConversationTip => ({ kind: 'failed', reason });
   const unreadable = (reason: string): ConversationTip => ({ kind: 'failed', reason, unreadable: true });
@@ -388,13 +395,13 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   const startedByShutdown = async (files: string[]): Promise<{ ok: true; files: Set<string> } | { ok: false; reason: string }> => {
     const { ignoreStartedAfter } = input;
     if (ignoreStartedAfter === undefined || files.length === 0) return { ok: true, files: new Set() };
-    const listed = await run(startTimesScript(files));
+    const listed = await run(startTimesScript(configDir, files));
     if (!listed.ok) return listed;
     const later = parseEntryTimes(listed.lines).filter((entry) => entry.at !== null && entry.at > ignoreStartedAfter);
     return { ok: true, files: new Set(later.map((entry) => entry.file)) };
   };
 
-  const located = await run(locateScript(startId));
+  const located = await run(locateScript(configDir, startId));
   if (!located.ok) return unreadable(`the conversation transcript could not be looked up (${located.reason})`);
   const matches = located.lines.filter((line) => line.startsWith('AC_MATCH:'));
   if (matches.length > 1) return failed(`conversation ${startId} has more than one transcript file`);
@@ -406,7 +413,7 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   }
 
   // Without the file there is no directory to look in, so look in all of them.
-  const scanned = await run(derivedFromScript(startDir));
+  const scanned = await run(derivedFromScript(configDir, startDir));
   if (!scanned.ok) return unreadable(`the neighbouring transcripts could not be read (${scanned.reason})`);
   let edges = parseDerivedEdges(scanned.lines);
   if (!edges) return failed('a transcript has a malformed derived-from line');
@@ -440,7 +447,7 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   const hasFile = projectDirName !== null;
 
   if (unexplainedCheck) {
-    const listed = await run(lastEntryScript(projectDirName, unexplainedCheck.cwd));
+    const listed = await run(lastEntryScript(configDir, projectDirName, unexplainedCheck.cwd));
     if (!listed.ok) return unreadable(`the neighbouring transcripts could not be read (${listed.reason})`);
     const entries = parseEntryTimes(listed.lines);
     const reference =

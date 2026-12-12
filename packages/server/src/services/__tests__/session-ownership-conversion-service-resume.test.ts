@@ -255,6 +255,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         remove: async () => {},
         keep: async () => {},
       }),
+      resolveClaudeDirectories: async () => ({}),
       refuseUnresolvableConversations: async () => {},
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,

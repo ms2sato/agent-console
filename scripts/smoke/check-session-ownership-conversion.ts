@@ -584,6 +584,8 @@ async function main(): Promise<number> {
   let runAsUserFn: typeof import('../../packages/server/src/services/privilege-elevation.js').runAsUser | undefined;
   let rmRecursiveAsUserFn: typeof import('../../packages/server/src/services/privilege-elevation.js').rmRecursiveAsUser | undefined;
   const createdSessionIds: string[] = [];
+  /** Set when this run made B's Claude directory, which the conversion requires to exist. */
+  let madeClaudeDir = false;
   let scratchRepoCleanup: (() => Promise<void>) | undefined;
 
   /** The invoking user is read with `username: null`, the exact path the server's own bootstrap wrote it through (no account switch). */
@@ -658,6 +660,12 @@ async function main(): Promise<number> {
             removalFailures.push(msg);
           }
         }
+      }
+
+      if (madeClaudeDir && runAsUserFn) {
+        // `rmdir`, so that a directory something else has written to stays.
+        const removed = await runAsUserFn({ username: accountB, command: 'rmdir "$HOME/.claude"', cwd: '/', timeoutMs: 30_000 });
+        if (removed.exitCode !== 0) console.warn(`  cleanup: ${accountB}'s ~/.claude was not removed: ${removed.stderr.trim()}`);
       }
 
       // Remove the temp directories: locally first, then as the accounts that own what is left.
@@ -848,6 +856,15 @@ async function main(): Promise<number> {
       body: JSON.stringify({ sharedAccountUsername: accountB }),
     });
     if (bind.status !== 200) throw new SmokeSetupError(`PATCH /api/repositories/:id returned ${bind.status}: ${await bind.text()}`);
+
+    const madeDir = await runAsUserFn({
+      username: accountB,
+      command: 'if [ ! -e "$HOME/.claude" ]; then mkdir -m 700 "$HOME/.claude" && echo AC_MADE; fi',
+      cwd: '/',
+      timeoutMs: 30_000,
+    });
+    if (madeDir.exitCode !== 0) throw new SmokeSetupError(`${accountB}'s ~/.claude could not be created: ${madeDir.stderr.trim()}`);
+    madeClaudeDir = madeDir.stdout.includes('AC_MADE');
 
     // Recorded proxy 6: B already trusts the SOURCE repository, as it does in production.
     await context.worktreeService.bootstrapSafeDirectoryForUser(accountB, repo.path);
