@@ -469,9 +469,11 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 | Confirming that a killed copy has ended | 5 s | nothing the attempt copied is removed, and it is logged; the manifest records it (see [Leftover copies](#leftover-copies)) |
 | The embedded probe process | 30 s | conversion ends; the process tree is killed |
 | Each cleanup script | 30 s | logged; the copies may remain in the shared account until the next attempt clears them |
-| Adding and removing the `safe.directory` entry | 10 s | adding: conversion ends; removing: logged |
+| Adding and removing the `safe.directory` entry | 10 s per run | adding: conversion ends; removing: logged |
 | The owner check before cleanup | 10 s | the copies are kept |
 | Queueing a message | 60 s | logged as an error; the message is withdrawn, so that it is not published later |
+
+Adding the `safe.directory` entry writes the account's global git config, which two writers cannot do at once: the server runs these additions one at a time per OS account, and tries again up to three times when git reports the config file locked (a writer outside the server). An addition can therefore wait for the ones ahead of it.
 
 The resume calls themselves and the artifact file copies have no bound of their own.
 

@@ -185,6 +185,8 @@ Recorded proxies (`pre-pr-completeness.md` Q13; the script header has the full w
 
 Host assumptions the smoke cannot establish for itself: directories A creates carry A's own umask, so B may get read but not write access to them (the smoke needs only read); both accounts' login shells allow the elevated PTY and `git` is on their login PATH.
 
+It also converts two different sessions to the same shared account at the same moment and requires both to succeed, since both write that account's global git config; a change to `ensureSafeDirectoryForUser` runs it too.
+
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run), with account A = `alice` (owns the personal session) and account B = `shared1` (the repository's bound shared account); `bob` is unused. The image provides what the smoke's preconditions need: the service user `agentconsole` (primary group `agent-console-users`), `alice` and `shared1` are all members of `agent-console-users`, `docker/sudoers-agentconsole` lets the service user switch to any non-root account without a password, and `git` is installed. Free, no `claude` CLI, no provider key. Running it directly on a host with two real accounts, as the service user, remains valid as an alternative.
 
 ## Additional Verification: Conversion Conversation Carry-Over Real-Host Smoke

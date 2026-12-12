@@ -3869,7 +3869,7 @@ detached
         expect(call.username).toBe('shared-acct');
         // Exact command: a truncated or wrong path in either position cannot satisfy it.
         expect(call.command).toBe(
-          `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
+          `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then LC_ALL=C git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
         );
       }
     });
@@ -3894,7 +3894,7 @@ detached
       const call = runAsUserMock.calls.find((c) => c.command.includes('safe.directory'))!;
       expect(call.username).toBe('shared-acct');
       expect(call.command).toBe(
-        `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
+        `if ! git config --global --fixed-value --get-all safe.directory ${ESCAPED} >/dev/null 2>&1; then LC_ALL=C git config --global --add safe.directory ${ESCAPED} && echo AC_SAFE_DIRECTORY_ADDED; fi`,
       );
     });
 
@@ -3938,6 +3938,120 @@ detached
       const spawnFailed = await service.ensureSafeDirectoryForUser('shared-acct', '/wt/a').catch((e: unknown) => e);
       expect(spawnFailed).toBeInstanceOf(InternalError);
       expect((spawnFailed as InternalError).message).toContain('spawn exploded');
+    });
+
+    describe('strict: writes for one account', () => {
+      type Result = { stdout: string; stderr: string; exitCode: number; timedOut: boolean; cwdFailed: boolean };
+      const ok: Result = { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      const failed = (stderr: string): Result => ({ ...ok, exitCode: 255, stderr });
+      const locked = failed('error: could not lock config file /home/shared-acct/.gitconfig: File exists\n');
+
+      /** Every run is held until the test releases it. */
+      function gated() {
+        const running: Array<{ username: string; release: (result?: Result) => void }> = [];
+        let most = 0;
+        let open = 0;
+        runAsUserMock.responder.fn = (opts) => {
+          most = Math.max(most, ++open);
+          return new Promise<Result>((resolve) => {
+            running.push({
+              username: opts.username!,
+              release: (result = ok) => {
+                open--;
+                resolve(result);
+              },
+            });
+          });
+        };
+        return { running, mostAtOnce: () => most };
+      }
+
+      /** Lets every step that can run do so. */
+      const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+      it('runs two calls for the same account one after the other, and both succeed', async () => {
+        const service = await newService();
+        const gate = gated();
+
+        const calls = [
+          service.ensureSafeDirectoryForUser('same-acct', '/wt/a'),
+          service.ensureSafeDirectoryForUser('same-acct', '/wt/b'),
+        ];
+        await settle();
+        expect(gate.running).toHaveLength(1);
+        gate.running[0]!.release();
+        await settle();
+        expect(gate.running).toHaveLength(2);
+        gate.running[1]!.release();
+
+        await expect(Promise.all(calls)).resolves.toEqual([{ added: false }, { added: false }]);
+        expect(gate.mostAtOnce()).toBe(1);
+      });
+
+      it('runs calls for two accounts at once', async () => {
+        const service = await newService();
+        const gate = gated();
+
+        const calls = [
+          service.ensureSafeDirectoryForUser('first-acct', '/wt/a'),
+          service.ensureSafeDirectoryForUser('second-acct', '/wt/a'),
+        ];
+        await settle();
+
+        expect(gate.running.map((run) => run.username)).toEqual(['first-acct', 'second-acct']);
+        for (const run of gate.running) run.release();
+        await Promise.all(calls);
+      });
+
+      it('runs the next call after one that failed', async () => {
+        const service = await newService();
+        const gate = gated();
+
+        const first = service.ensureSafeDirectoryForUser('failing-acct', '/wt/a').catch((e: unknown) => e);
+        const second = service.ensureSafeDirectoryForUser('failing-acct', '/wt/b');
+        await settle();
+        gate.running[0]!.release(failed('permission denied\n'));
+        await settle();
+        expect(gate.running).toHaveLength(2);
+        gate.running[1]!.release();
+
+        expect(await first).toBeInstanceOf(InternalError);
+        await expect(second).resolves.toEqual({ added: false });
+      });
+
+      /** Answers with each of `results` in turn, the last one from then on. */
+      function answering(...results: Result[]) {
+        let attempts = 0;
+        runAsUserMock.responder.fn = async () => results[Math.min(attempts++, results.length - 1)]!;
+        return () => attempts;
+      }
+
+      it('tries again while the config file is locked', async () => {
+        const service = await newService();
+        const attempts = answering(locked, locked, ok);
+
+        await expect(service.ensureSafeDirectoryForUser('locked-acct', '/wt/a')).resolves.toEqual({ added: false });
+        expect(attempts()).toBe(3);
+      });
+
+      it('fails after three further tries when the lock stays', async () => {
+        const service = await newService();
+        const attempts = answering(locked);
+
+        const err = await service.ensureSafeDirectoryForUser('stuck-acct', '/wt/a').catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('could not lock config file');
+        expect(attempts()).toBe(4);
+      });
+
+      it('does not try again after any other failure', async () => {
+        const service = await newService();
+        const attempts = answering(failed('error: could not lock config file /home/x/.gitconfig: Permission denied\n'), ok);
+
+        await expect(service.ensureSafeDirectoryForUser('denied-acct', '/wt/a')).rejects.toBeInstanceOf(InternalError);
+        expect(attempts()).toBe(1);
+      });
     });
   });
 });

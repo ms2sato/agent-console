@@ -80,6 +80,9 @@
  *                       resume until the loser settled; the loser's message
  *                       must be the zero-row `another conversion won`, not the
  *                       live-session guard's or the early owner check's.
+ *   (f) same account    two different sessions converted to B at the same
+ *                       moment: both succeed, although both write B's global
+ *                       git config.
  *
  * safe.directory (the one account-side effect): the conversion, and the
  * production worktree creation, add `safe.directory` lines to the accounts'
@@ -1357,6 +1360,18 @@ async function main(): Promise<number> {
       const owned = await waitFor(() => (context.sessionManager.getSession(s.sessionId)?.createdBy === userB.id ? true : undefined), 30_000);
       check(owned === true, 'the session ends up running under B', owned);
       await checkWinnerArtifact('(e2)', artifact);
+    }
+
+    console.log('\n==> (f) two sessions converted to the same shared account at the same moment');
+    {
+      const sessions = [await createPersonalSession('f1', 1), await createPersonalSession('f2', 1)];
+      const results = await Promise.all(sessions.map((s) => convert(s.sessionId)));
+      const bodies = await Promise.all(results.map((r) => r.json() as Promise<Record<string, unknown>>));
+      check(
+        results.every((r) => r.status === 200) && bodies.every((b) => b.outcome === 'converted'),
+        '(f) both conversions succeed',
+        { statuses: results.map((r) => r.status), outcomes: bodies.map((b) => b.outcome ?? b.error) },
+      );
     }
   } catch (err) {
     if (err instanceof SmokeSetupError) {
