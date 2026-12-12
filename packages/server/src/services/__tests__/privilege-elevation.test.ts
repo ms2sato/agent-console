@@ -1891,16 +1891,25 @@ describe('privilege-elevation', () => {
   });
 
   describe('probeProcessGroupAsUser', () => {
+    /** The token this invocation's status record must carry, written `@T` in the fixtures. */
+    const tokenOf = (command: string) => /AC_KILL(_[0-9a-f]+)?/.exec(command)![0];
     const answering = (result: Partial<RunAsUserResult>): typeof runAsUser => {
-      return async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false, ...result });
+      return async (opts) => ({
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        cwdFailed: false,
+        ...result,
+        stdout: (result.stdout ?? '').replaceAll('@T', tokenOf(opts.command)),
+      });
     };
-    const noSuchProcess = 'AC_KILL:1:sh: 1: kill: No such process\n';
+    const noSuchProcess = '@T:1:sh: 1: kill: No such process\n';
 
     it('runs "kill -s 0" on the group as the user, with the given bound', async () => {
       const captured: RunAsUserOpts[] = [];
       const impl: typeof runAsUser = async (opts) => {
         captured.push(opts);
-        return { stdout: 'AC_KILL:0:\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
       };
 
       await probeProcessGroupAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
@@ -1912,14 +1921,18 @@ describe('privilege-elevation', () => {
 
     for (const [when, result, state] of [
       ['kill found no such process', { stdout: noSuchProcess }, 'gone'],
-      ['the group has a member', { stdout: 'AC_KILL:0:\n' }, 'alive'],
-      ['kill may not signal it', { stdout: 'AC_KILL:1:kill: Operation not permitted\n' }, 'unknown'],
+      ['the group has a member', { stdout: '@T:0:\n' }, 'alive'],
+      ['kill may not signal it', { stdout: '@T:1:kill: Operation not permitted\n' }, 'unknown'],
+      ['only a login profile printed a record', { stdout: 'AC_KILL:1:kill: No such process\n' }, 'unknown'],
+      ["a login profile printed a record ahead of the check's", { stdout: 'AC_KILL:1:kill: No such process\n@T:0:\n' }, 'alive'],
+      ['there are two records', { stdout: `${noSuchProcess}@T:0:\n` }, 'unknown'],
+      ['the record is not whole', { stdout: '@T:\n' }, 'unknown'],
       ['the probe never ran', { exitCode: 1, stderr: 'a password is required\n' }, 'unknown'],
       ['the refusal names a missing process', { exitCode: 1, stderr: 'No such process\n' }, 'unknown'],
       ['the probe timed out', { stdout: noSuchProcess, exitCode: 137, timedOut: true }, 'unknown'],
       [
         'the login output names a missing process and kill may not signal the group',
-        { stdout: 'motd: foo: No such process\nAC_KILL:1:kill: Operation not permitted\n' },
+        { stdout: 'motd: foo: No such process\n@T:1:kill: Operation not permitted\n' },
         'unknown',
       ],
     ] as const) {
@@ -1927,6 +1940,19 @@ describe('privilege-elevation', () => {
         expect((await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: answering(result) })).state).toBe(state);
       });
     }
+
+    it('marks the record of each invocation with a token of its own', async () => {
+      const tokens: string[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        tokens.push(tokenOf(opts.command));
+        return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: impl });
+      await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: impl });
+
+      expect(new Set(tokens).size).toBe(2);
+    });
 
     it('says why it has no answer', async () => {
       const refused = answering({ exitCode: 1, stderr: 'a password is required\n' });

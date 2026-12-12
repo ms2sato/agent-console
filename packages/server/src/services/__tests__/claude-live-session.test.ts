@@ -131,7 +131,11 @@ describe('readLiveConversation', () => {
   it('accepts the record of a process below the PTY root', async () => {
     const { root, children } = await tree();
     await record(children[0]!);
-    expect(await read(root)).toEqual(live());
+    expect(await read(root)).toEqual({
+      kind: 'live',
+      sessionId: ID,
+      process: `${children[0]}:${await startTime(children[0]!)}`,
+    });
   });
 
   describe('a CLI that keeps its files elsewhere than a new session would', () => {

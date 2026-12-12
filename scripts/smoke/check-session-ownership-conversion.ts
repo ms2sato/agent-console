@@ -700,9 +700,15 @@ async function main(): Promise<number> {
         // `rmdir`, so that a directory something else has written to stays.
         try {
           const removed = await runAsUserFn({ username: accountB, command: 'rmdir "$HOME/.claude"', cwd: '/', timeoutMs: 30_000 });
-          if (removed.exitCode !== 0) console.warn(`  cleanup: ${accountB}'s ~/.claude was not removed: ${removed.stderr.trim()}`);
+          if (removed.exitCode !== 0) {
+            const msg = `${accountB}'s ~/.claude, made by this run, was not removed: ${removed.stderr.trim()}`;
+            console.warn(`  cleanup: ${msg}`);
+            failures.push(msg);
+          }
         } catch (err) {
-          console.warn(`  cleanup: removing ${accountB}'s ~/.claude threw: ${err instanceof Error ? err.message : String(err)}`);
+          const msg = `removing ${accountB}'s ~/.claude threw: ${err instanceof Error ? err.message : String(err)}`;
+          console.warn(`  cleanup: ${msg}`);
+          failures.push(msg);
         }
       }
 

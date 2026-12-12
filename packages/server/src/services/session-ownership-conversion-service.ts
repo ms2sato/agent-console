@@ -1039,7 +1039,7 @@ export class SessionOwnershipConversionService {
         }
       }
 
-      await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot);
+      await this.restore(sessionId, previousOwnerId, sharedUserId, snapshot, carried?.sdkSessionIds ?? new Map());
     } catch (err) {
       logger.error({ sessionId, err }, 'Reverting the ownership conversion failed');
       return await failed(err instanceof Error ? err.message : 'unknown error');
@@ -1073,12 +1073,18 @@ export class SessionOwnershipConversionService {
     };
   }
 
-  /** Writes the snapshot back, for the recorded ids only. */
+  /**
+   * Writes the snapshot back, for the recorded ids only. A carried conversation
+   * id stays (`sdkSessionIds`, as the commit wrote them): it names the
+   * conversation the previous owner was in at the pause, whose transcript is
+   * still theirs, as the carry-over only copies.
+   */
   private async restore(
     sessionId: string,
     previousOwnerId: string,
     sharedUserId: string,
     snapshot: Snapshot,
+    sdkSessionIds: Map<string, string | null>,
   ): Promise<void> {
     const updatedAt = (this.deps.now ?? (() => new Date()))().toISOString();
     await this.deps.db.transaction().execute(async (trx) => {
@@ -1115,10 +1121,11 @@ export class SessionOwnershipConversionService {
           .execute();
       }
       for (const worker of snapshot.workers) {
+        const carriedId = sdkSessionIds.get(worker.id) ?? null;
         await trx
           .updateTable('workers')
           .set({
-            sdk_session_id: worker.sdkSessionId,
+            sdk_session_id: carriedId === null || isFreshStartSdkSessionId(carriedId) ? worker.sdkSessionId : carriedId,
             deliver_initial_prompt_on_activation: worker.deliverInitialPromptOnActivation,
           })
           .where('id', '=', worker.id)

@@ -131,8 +131,6 @@ export async function readProcessGroupLine(
 
 export type CopyProcessesLeft = { state: 'none' } | { state: 'found'; pids: number[] } | { state: 'unknown'; reason: string };
 
-const LIST_BEGIN = 'AC_PS_BEGIN';
-const LIST_END = 'AC_PS_END';
 const PROCESS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/;
 
 /**
@@ -152,18 +150,24 @@ export async function findCopyProcesses(
   opts: { timeoutMs?: number; runAsUserImpl?: typeof runAsUser },
 ): Promise<CopyProcessesLeft> {
   const impl = opts.runAsUserImpl ?? runAsUser;
+  // A frame of this listing's own, so that nothing printed before it passes for it.
+  const token = crypto.randomUUID().replace(/-/g, '');
+  const listBegin = `AC_PS_BEGIN_${token}`;
+  const listEnd = `AC_PS_END_${token}`;
   const result = await impl({
     username: search.username ?? null,
-    command: `printf '\\n${LIST_BEGIN}\\n'; ps -ww -A -o pid=,sid=,stat=,args= && printf '${LIST_END}\\n'`,
+    command: `printf '\\n${listBegin}\\n'; ps -ww -A -o pid=,sid=,stat=,args= && printf '${listEnd}\\n'`,
     cwd: '/',
     timeoutMs: opts.timeoutMs,
   });
   if (result.timedOut) return { state: 'unknown', reason: 'listing the processes timed out' };
   const lines = result.stdout.split('\n');
-  const begin = lines.indexOf(LIST_BEGIN);
-  const end = lines.indexOf(LIST_END, begin + 1);
+  const begin = lines.indexOf(listBegin);
+  const end = lines.indexOf(listEnd, begin + 1);
+  const complete =
+    result.exitCode === 0 && begin !== -1 && end !== -1 && lines.lastIndexOf(listBegin) === begin && lines.lastIndexOf(listEnd) === end;
   const rows =
-    begin === -1 || end === -1
+    !complete
       ? []
       : lines.slice(begin + 1, end).flatMap((row) => {
           const match = PROCESS_ROW.exec(row);

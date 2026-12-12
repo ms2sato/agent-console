@@ -28,6 +28,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as path from 'path';
+import * as fsPromises from 'fs/promises';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
@@ -191,7 +192,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
             deliverWorkerNotification: (s, w, params, options) =>
               ctx.sessionManager.deliverWorkerNotification(s, w, params, options),
             discardDeferredNotifications: (id, sourceId) => ctx.sessionManager.discardDeferredNotifications(id, sourceId),
-            removeMessageFile: (file) => Bun.file(file).delete(),
+            removeMessageFile: (file) => fsPromises.rm(file, { force: true }),
           },
           sessionId,
           workerId,

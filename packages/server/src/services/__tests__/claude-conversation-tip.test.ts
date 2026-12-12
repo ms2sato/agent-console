@@ -4,7 +4,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { $ } from 'bun';
 import * as path from 'node:path';
-import { resolveConversationTip, type ResolveConversationTipInput } from '../claude-conversation-tip.js';
+import {
+  findStartedConversations,
+  resolveConversationTip,
+  type ResolveConversationTipInput,
+} from '../claude-conversation-tip.js';
 import {
   createClaudeHomes,
   derivedFromLine,
@@ -226,6 +230,86 @@ describe('resolveConversationTip', () => {
         [transcriptLine('other', { timestamp: at('03') }), transcriptLine('other', { timestamp: at('06') })].join('\n') + '\n',
       );
       expect(await check('a')).toMatchObject({ kind: 'failed', reason: expect.stringContaining('conversation other is newer') });
+    });
+  });
+
+  describe('a working directory reached through a symbolic link', () => {
+    const SPAWNED = '2026-11-01T00:00:00.000Z';
+    const LATER = '2026-12-02T00:00:00.000Z';
+
+    /** A directory and a link to it, as a worktree path through a linked parent is. */
+    async function linked() {
+      const made = path.join(homes.root, 'tree');
+      const link = path.join(homes.root, 'link');
+      await $`mkdir -p ${made} && ln -s ${made} ${link}`.quiet();
+      const physical = (await $`sh -c 'cd -- "$1" && pwd -P' sh ${made}`.text()).trim();
+      return { link, physical };
+    }
+
+    /** A conversation the server does not know, filed under `dir`, saying it ran in `cwd`. */
+    async function stray(dir: string, cwd: string) {
+      await homes.write(USER, `projects/${dir}/stray.jsonl`, `${transcriptLine('stray', { cwd, timestamp: LATER })}\n`);
+    }
+
+    /** A worker whose stored id has no transcript: the search goes by the working directory. */
+    function check(cwd: string, overrides: Partial<ResolveConversationTipInput> = {}) {
+      return resolve('a', { unexplainedCheck: { otherStoredIds: [], workerSpawnedAt: SPAWNED, cwd }, ...overrides });
+    }
+
+    const refused = { kind: 'failed', reason: expect.stringContaining('conversation stray is newer') };
+
+    it('finds a newer transcript that names only the physical directory', async () => {
+      const { link, physical } = await linked();
+      await stray('-elsewhere', physical);
+
+      expect(await check(link)).toMatchObject(refused);
+    });
+
+    it("finds a newer transcript filed under the physical directory's name", async () => {
+      const { link, physical } = await linked();
+      await stray(physical.replace(/[^a-zA-Z0-9]/g, '-'), '/somewhere/else');
+
+      expect(await check(link)).toMatchObject(refused);
+    });
+
+    it('counts a conversation started under the physical directory', async () => {
+      const { link, physical } = await linked();
+      await stray(physical.replace(/[^a-zA-Z0-9]/g, '-'), physical);
+
+      const started = await findStartedConversations({
+        username: USER,
+        configDir: homes.homeOf(USER),
+        projectDirNames: [],
+        cwd: link,
+        since: Date.parse(SPAWNED),
+        until: Date.parse(LATER),
+        explained: new Set(),
+        runAsUserImpl: homes.runAsUserImpl,
+      });
+
+      expect(started).toEqual({ ok: true, ids: ['stray'] });
+    });
+
+    it('resolves the directory as the owner of the transcripts', async () => {
+      const { link } = await linked();
+      const asked: Array<string | null | undefined> = [];
+
+      await check(link, {
+        runAsUserImpl: (opts) => {
+          if (opts.command.includes('pwd -P')) asked.push(opts.username);
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      expect(asked).toEqual([USER]);
+    });
+
+    it('knows nothing, rather than of no conversation, when the directory cannot be resolved', async () => {
+      expect(await check(path.join(homes.root, 'gone'))).toMatchObject({
+        kind: 'failed',
+        unreadable: true,
+        reason: expect.stringContaining('the working directory could not be resolved'),
+      });
     });
   });
 

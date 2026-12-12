@@ -895,6 +895,98 @@ describe('SessionOwnershipConversionService', () => {
       });
     }
 
+    /** `dumped`, with the conversation ids the commit writes for the stand-in carry-over. */
+    function withCarriedIds(dumped: Awaited<ReturnType<typeof dump>>) {
+      return { ...dumped, workers: dumped.workers.map((worker) => ({ ...worker, sdk_session_id: `carried-${worker.id}` })) };
+    }
+
+    describe('the conversation id a rollback resumes', () => {
+      /** A rollback service whose carry-over reports `ids` for the workers. */
+      function carrying(ids: Record<string, string | null>, seenByResume: Array<Record<string, string | null>> = []) {
+        return makeRollbackService({
+          carryOverConversations: async () => ({
+            sdkSessionIds: new Map(Object.entries(ids)),
+            remove: async () => {},
+            keep: async () => {},
+          }),
+          resumeSession: async (id) => {
+            seenByResume.push(await conversationIds());
+            if (seenByResume.length === 1) return null;
+            live.add(id);
+            return { session: buildWorktreeSession({ id }) as Session };
+          },
+        });
+      }
+
+      async function conversationIds(): Promise<Record<string, string | null>> {
+        const rows = await db.selectFrom('workers').select(['id', 'sdk_session_id']).execute();
+        return Object.fromEntries(rows.map((row) => [row.id, row.sdk_session_id]));
+      }
+
+      async function rollBack(ids: Record<string, string | null>, seen: Array<Record<string, string | null>> = []) {
+        expect((await carrying(ids, seen).convert(SID, CALLER)).outcome).toBe('rolled-back');
+      }
+
+      it('is the carried one when the conversation had moved past the stored id, and everything else is the snapshot', async () => {
+        await seedForRollback();
+        const before = await dump();
+        const seen: Array<Record<string, string | null>> = [];
+
+        await rollBack({ 'w-agent-1': 'after-clear' }, seen);
+
+        // What the resume as the previous owner reads.
+        expect(seen[1]!['w-agent-1']).toBe('after-clear');
+        expect(await dump()).toEqual({
+          ...before,
+          workers: before.workers.map((w) => (w.id === 'w-agent-1' ? { ...w, sdk_session_id: 'after-clear' } : w)),
+        });
+      });
+
+      it('is the stored one when that is what was carried', async () => {
+        await seedForRollback();
+        const before = await dump();
+
+        await rollBack({ 'w-agent-1': 'old-conversation-w-agent-1', 'w-embedded': 'sdk-conv-1' });
+
+        expect(await dump()).toEqual(before);
+      });
+
+      it('is the stored one when the worker was marked to start a new conversation, or nothing was carried for it', async () => {
+        await seedForRollback();
+        const before = await dump();
+
+        await rollBack({ 'w-agent-1': FRESH_START_SDK_SESSION_ID, 'w-embedded': null });
+
+        expect(await dump()).toEqual(before);
+      });
+
+      it('is decided for each worker on its own', async () => {
+        await seedForRollback();
+
+        await rollBack({ 'w-agent-1': 'after-clear', 'w-agent-2': FRESH_START_SDK_SESSION_ID });
+
+        expect(await conversationIds()).toEqual({
+          'w-agent-1': 'after-clear',
+          'w-agent-2': null,
+          'w-embedded': 'sdk-conv-1',
+        });
+      });
+
+      it('is what the commit wrote when the revert fails', async () => {
+        await seedForRollback();
+        resumeResults = ['null'];
+        await injectFault('sessions-restore');
+
+        expect((await makeRollbackService().convert(SID, CALLER)).outcome).toBe('rollback-failed');
+
+        expect(await conversationIds()).toEqual({
+          'w-agent-1': 'carried-w-agent-1',
+          'w-agent-2': 'carried-w-agent-2',
+          'w-embedded': 'carried-w-embedded',
+        });
+      });
+    });
+
     it('removes only the artifact copies this conversion wrote, and restores every file', async () => {
       await seedForRollback();
       // art-1 was already under the shared account.
@@ -1000,8 +1092,8 @@ describe('SessionOwnershipConversionService', () => {
       expect(result.cancelledWakeupsRestored).toBe(false);
       expect(result.cancelledWakeups.map((w) => w.id)).toEqual(['wk-1']);
       expect(wakeups).toEqual([]); // still cancelled
-      // Session, every worker (sdk id + deliver flag), moved rows: exactly as before.
-      expect(await dump()).toEqual(before);
+      // Session, every worker, moved rows: exactly as before, but for the carried conversation ids.
+      expect(await dump()).toEqual(withCarriedIds(before));
       // Files: back with the previous owner, shared copies removed.
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
       expect(await readArtifactFile(PREV, 'art-2')).toBe('<p>two</p>');
@@ -1033,7 +1125,7 @@ describe('SessionOwnershipConversionService', () => {
       resumeResults = ['throw', 'ok'];
       const result = await makeRollbackService().convert(SID, CALLER);
       expect(result.outcome).toBe('rolled-back');
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
     });
 
     it('rollback restores recorded ids only: a row created after the snapshot is not reassigned', async () => {
@@ -1105,7 +1197,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(result.message).toContain('Ownership was reverted');
       expect(result.message).toContain('paused');
       expect(result.message).toContain('not restored');
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
     });
 
     it('when the revert itself fails the response says the session is paused under the shared account', async () => {

@@ -84,6 +84,7 @@ import {
   shellQuote,
 } from './check-session-ownership-conversion.js';
 import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-api.js';
+import type { FileSink } from 'bun';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { SpawnAsUserResult } from '../../packages/server/src/services/privilege-elevation.js';
 import type { CopyRecord, ManifestEntry } from '../../packages/server/src/services/conversion-manifest.js';
@@ -304,7 +305,7 @@ const UNNAMED_SLEEP_SECONDS = 3217;
  * killed, and what naming the process group costs a copy. It drives the real
  * `ConversationCarryOver` over a generated conversation, so the elevation, the
  * group line, `tar` and the manifest are production's. What is added: the first
- * write to the receiving side is held, so that a copy is known to be running
+ * flush to the receiving side is held, so that a copy is known to be running
  * while its wrappers are killed. A last copy never writes its group line.
  */
 async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
@@ -338,6 +339,7 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
     const wrappers = new Map<Side, SpawnAsUserResult>();
     const ended: Side[] = [];
     const endedWhileAlive: string[] = [];
+    const stagings = new Set<string>();
     const bothNamed = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     if (!options.killWrappers) release.resolve();
@@ -350,6 +352,7 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
     class WatchedManifest extends ConversionManifestStore {
       override async append(entries: Array<ManifestEntry | CopyRecord>): Promise<void> {
         for (const entry of entries) {
+          stagings.add(entry.staging);
           if (!('kind' in entry)) continue;
           if (entry.kind === 'copy-started' && entry.pgid !== undefined) {
             namedAt.set(entry.side, performance.now());
@@ -380,16 +383,19 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
         const child = spawnAsUser(unnamed ? { ...opts, command: `exec sleep ${UNNAMED_SLEEP_SECONDS}` } : opts);
         wrappers.set(side, child);
         if (side === 'archive') return child;
-        const real = child.stdin;
-        const stdin = {
-          write: async (chunk: Uint8Array | string) => {
-            await release.promise;
-            return real.write(chunk);
-          },
-          flush: () => real.flush(),
-          end: () => real.end(),
+        // The real sink, with only `flush` held back: the copy waits on it after each write.
+        const held: FileSink['flush'] = async () => {
+          await release.promise;
+          return child.stdin.flush();
         };
-        return { ...child, stdin: stdin as unknown as SpawnAsUserResult['stdin'] };
+        const stdin = new Proxy(child.stdin, {
+          get: (sink, key) => {
+            if (key === 'flush') return held;
+            const value: unknown = Reflect.get(sink, key);
+            return typeof value === 'function' ? value.bind(sink) : value;
+          },
+        });
+        return { ...child, stdin };
       },
     });
 
@@ -423,6 +429,27 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
         (err: unknown) => (err instanceof Error ? err.message : String(err)),
       );
 
+    /** The processes with the unnamed side's command line. A listing that fails throws. */
+    const unnamedProcesses = async (): Promise<Array<{ pid: number; sid: number }>> => {
+      const listing = await input.run(input.accountB, 'ps -e -o pid=,sid=,args=');
+      return listing.split('\n').flatMap((row) => {
+        const [pid, sid, ...args] = row.trim().split(/\s+/);
+        return args.join(' ') === `sleep ${UNNAMED_SLEEP_SECONDS}` ? [{ pid: Number(pid), sid: Number(sid) }] : [];
+      });
+    };
+    let unnamedChild: number | undefined;
+    if (options.withoutGroupLine) {
+      let settled = false;
+      void copying.then(() => {
+        settled = true;
+      });
+      while (unnamedChild === undefined && !settled) {
+        const wrapper = wrappers.get('extract')?.subprocess.pid;
+        if (wrapper !== undefined) unnamedChild = (await unnamedProcesses()).find((found) => found.sid === wrapper)?.pid;
+        if (unnamedChild === undefined) await delay(200);
+      }
+    }
+
     if (options.killWrappers) {
       try {
         const named = await Promise.race([bothNamed.promise.then(() => true), delay(30_000).then(() => false)]);
@@ -442,6 +469,16 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
     }
 
     const failure = await copying;
+    const stagingLeft = async (): Promise<string> => {
+      let left = '';
+      for (const staging of stagings) {
+        left += await input.run(input.accountB, `find ${shellEscape(input.to)} -maxdepth 1 -name ${shellEscape(staging)}`);
+      }
+      return left.trim();
+    };
+    input.check(stagings.size > 0, '(copy) control: the staging directory of this copy is on record');
+    const stagingFound = await stagingLeft();
+    input.check(stagingFound === '', '(copy) no staging directory of this copy is left in the shared account', stagingFound);
     if (options.withoutGroupLine) {
       input.check(
         failure?.includes('did not report its process group') === true,
@@ -452,8 +489,9 @@ async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
         !(await manifest.isStopUnconfirmed(sessionId)),
         '(copy) and needs no administrator: nothing of it was found left',
       );
-      const left = await input.run(input.accountB, `pgrep -f '^sleep ${UNNAMED_SLEEP_SECONDS}$' || true`);
-      input.check(left.trim() === '', '(copy) nothing of the unnamed side is left running', left.trim());
+      input.check(unnamedChild !== undefined, "(copy) control: this copy's unnamed child was seen running before the failure");
+      const left = await unnamedProcesses();
+      input.check(left.length === 0, '(copy) that child, and anything like it, is no longer running', { unnamedChild, left });
       await input.run(input.accountA, `rm -f -- ${shellEscape(transcript)}`);
       await manifest.delete(sessionId);
       return;
@@ -1182,6 +1220,9 @@ async function main(): Promise<number> {
       await delay(6000);
       const firstId = await record();
       const startPid = pid();
+      if (firstId === undefined || startPid === undefined) {
+        throw new SmokeSetupError('no conversation id and process to compare the refusal with');
+      }
 
       // Added by the smoke alone: the check between the two reads also switches the conversation.
       const deps = Reflect.get(context.sessionOwnershipConversionService, 'deps') as {

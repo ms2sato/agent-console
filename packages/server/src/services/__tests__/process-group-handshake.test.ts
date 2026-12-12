@@ -70,14 +70,19 @@ describe('readProcessGroupLine', () => {
 });
 
 describe('findCopyProcesses', () => {
-  const answer = (rows: string[], overrides: Partial<RunAsUserResult> = {}): typeof runAsUser => async () => ({
-    stdout: ['noise from a profile', 'AC_PS_BEGIN', ...rows, 'AC_PS_END', ''].join('\n'),
-    stderr: '',
-    exitCode: 0,
-    timedOut: false,
-    cwdFailed: false,
-    ...overrides,
-  });
+  /** Answers with `rows` in the frame of the invocation, `@S` in an override standing for its frame's suffix. */
+  const answer = (rows: string[], overrides: Partial<RunAsUserResult> = {}): typeof runAsUser => async (opts) => {
+    const suffix = /AC_PS_BEGIN((?:_[0-9a-f]+)?)/.exec(opts.command)![1]!;
+    const stdout = overrides.stdout ?? ['noise from a profile', 'AC_PS_BEGIN@S', ...rows, 'AC_PS_END@S', ''].join('\n');
+    return {
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+      cwdFailed: false,
+      ...overrides,
+      stdout: stdout.replaceAll('@S', suffix),
+    };
+  };
   const find = (runAsUserImpl: typeof runAsUser, sessions = new Set([100])) =>
     findCopyProcesses({ marker: MARKER, sessions, username: 'b' }, { runAsUserImpl });
 
@@ -103,14 +108,24 @@ describe('findCopyProcesses', () => {
     expect(later).toEqual({ state: 'found', pids: [201] });
   });
 
+  it('passes over a frame a login profile printed ahead of the listing', async () => {
+    const forged = 'AC_PS_BEGIN\n  1 1 S init\nAC_PS_END\n';
+    const stdout = `${forged}AC_PS_BEGIN@S\n  100 100 Ss elevate\nAC_PS_END@S\n`;
+
+    expect(await find(answer([], { stdout }))).toEqual({ state: 'found', pids: [100] });
+  });
+
   it('says there is none when the whole listing names none', async () => {
     expect(await find(answer(['  300   300 S    somebody else']))).toEqual({ state: 'none' });
   });
 
   for (const [when, overrides] of [
     ['timed out', { timedOut: true, exitCode: 137 }],
-    ['did not finish', { stdout: 'AC_PS_BEGIN\n  1 1 S init\n', exitCode: 1 }],
-    ['listed nothing at all', { stdout: 'AC_PS_BEGIN\nAC_PS_END\n' }],
+    ['did not finish', { stdout: 'AC_PS_BEGIN@S\n  1 1 S init\n', exitCode: 1 }],
+    ['failed after writing a whole frame', { stdout: 'AC_PS_BEGIN@S\n  1 1 S init\nAC_PS_END@S\n', exitCode: 1 }],
+    ['listed nothing at all', { stdout: 'AC_PS_BEGIN@S\nAC_PS_END@S\n' }],
+    ['is only a frame a login profile printed', { stdout: 'AC_PS_BEGIN\n  1 1 S init\nAC_PS_END\n' }],
+    ['appears in two frames', { stdout: 'AC_PS_BEGIN@S\n  1 1 S init\nAC_PS_END@S\n'.repeat(2) }],
     ['was refused', { stdout: '', stderr: 'a password is required\n', exitCode: 1 }],
   ] as const) {
     it(`gives no answer when the listing ${when}`, async () => {
@@ -174,12 +189,20 @@ describe.skipIf(Bun.which('setsid') === null)('in a real shell', () => {
     const marker = newCopyMarker();
     const command = inOwnProcessGroup('echo started; sleep 30', marker);
     const wrapper = Bun.spawn(['sh', '-c', command], { cwd: '/', stdout: 'pipe', stderr: 'pipe', detached: true });
+    groups.push(wrapper.pid);
     const group = await readProcessGroupLine(wrapper.stderr, marker, 5_000);
-    groups.push(group.pgid!, wrapper.pid);
+    // Nothing else is ever signalled as a group.
+    if (group.pgid !== null && group.pgid > 1) groups.push(group.pgid);
     await wrapper.stdout.getReader().read();
     const sessions = new Set([wrapper.pid]);
 
-    const found = await findCopyProcesses({ marker, sessions, username: null }, {});
+    // The line is printed before `sleep` is started.
+    const deadline = Date.now() + 5_000;
+    let found = await findCopyProcesses({ marker, sessions, username: null }, {});
+    while (found.state === 'found' && found.pids.length < 3 && Date.now() < deadline) {
+      await Bun.sleep(20);
+      found = await findCopyProcesses({ marker, sessions, username: null }, {});
+    }
 
     // The waiting `setsid`, the copy's shell and its `sleep`.
     expect(found.state).toBe('found');

@@ -213,6 +213,29 @@ function walkClearChain(edges: DerivedEdge[], start: string): WalkResult {
   }
 }
 
+/**
+ * `cwd` as it is stored and, when that goes through a symbolic link, as the
+ * directory it leads to, which is what a CLI records. A path that cannot be
+ * entered leaves open which transcripts are the worker's.
+ */
+async function cwdSpellings(
+  run: (script: string) => Promise<ScriptResult>,
+  cwd: string,
+): Promise<{ ok: true; cwds: string[] } | { ok: false; reason: string }> {
+  const resolved = await run(
+    [
+      `physical=$(cd -- ${shellEscape(cwd)} && pwd -P) || exit 3`,
+      `printf 'AC_PHYSICAL:%s\\n' "$physical"`,
+      `echo ${SCRIPT_END_MARKER}`,
+    ].join('\n'),
+  );
+  const unresolved = (why: string) => ({ ok: false as const, reason: `the working directory could not be resolved: ${why}` });
+  if (!resolved.ok) return unresolved(resolved.reason);
+  const physical = resolved.lines.find((line) => line.startsWith('AC_PHYSICAL:/'))?.slice('AC_PHYSICAL:'.length);
+  if (physical === undefined) return unresolved('no path was printed');
+  return { ok: true, cwds: [...new Set([cwd, physical])] };
+}
+
 /** The CLI's name for the project directory of `cwd`. */
 function projectKey(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-');
@@ -269,16 +292,17 @@ const REFUSE_UNLISTABLE_DIRS = '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d
  * `AC_T:<dir>/<id>.jsonl<TAB><time of its last entry>` for every top-level
  * transcript of one project directory, or (for `projectDirName === null`) of
  * every directory that is the worker's by name or whose transcript names its cwd.
+ * `cwds` is every spelling of that directory.
  */
-function lastEntryScript(configDir: string, projectDirName: string | null, cwd: string): string {
+function lastEntryScript(configDir: string, projectDirName: string | null, cwds: string[]): string {
   const files = projectDirName === null ? '*/*.jsonl' : `${shellEscape(projectDirName)}/*.jsonl`;
   const ownFilter =
     projectDirName === null
       ? [
           '  case "${f%/*}" in',
-          `    ${shellEscape(projectKey(cwd))}) ;;`,
+          `    ${cwds.map((cwd) => shellEscape(projectKey(cwd))).join('|')}) ;;`,
           // Only status 1 says "no match"; anything else leaves the question open.
-          `    *) grep -q -F -e ${shellEscape(`"cwd":${JSON.stringify(cwd)}`)} -- "$f"; s=$?`,
+          `    *) grep -q -F ${cwds.map((cwd) => `-e ${shellEscape(`"cwd":${JSON.stringify(cwd)}`)}`).join(' ')} -- "$f"; s=$?`,
           '      [ "$s" -ne 1 ] || continue',
           '      [ "$s" -eq 0 ] || exit 3 ;;',
           '  esac',
@@ -354,7 +378,9 @@ export async function findStartedConversations(
 ): Promise<{ ok: true; ids: string[] } | { ok: false; reason: string }> {
   const { username, configDir, projectDirNames, cwd, since, until, explained, runAsUserImpl = runAsUser } = input;
   const run = (script: string) => runMarkedScript(username, script, input.timeoutMs ?? RESOLVE_TIMEOUT_MS, runAsUserImpl);
-  const dirs = [...new Set([...projectDirNames, projectKey(cwd)])];
+  const spellings = await cwdSpellings(run, cwd);
+  if (!spellings.ok) return spellings;
+  const dirs = [...new Set([...projectDirNames, ...spellings.cwds.map(projectKey)])];
   const listed = await run(
     [
       claudeHomeAssignment(configDir),
@@ -450,7 +476,11 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   const hasFile = projectDirName !== null;
 
   if (unexplainedCheck) {
-    const listed = await run(lastEntryScript(configDir, projectDirName, unexplainedCheck.cwd));
+    // With a directory given, nothing is told apart by the working directory.
+    const spellings =
+      projectDirName === null ? await cwdSpellings(run, unexplainedCheck.cwd) : { ok: true as const, cwds: [] };
+    if (!spellings.ok) return unreadable(spellings.reason);
+    const listed = await run(lastEntryScript(configDir, projectDirName, spellings.cwds));
     if (!listed.ok) return unreadable(`the neighbouring transcripts could not be read (${listed.reason})`);
     const entries = parseEntryTimes(listed.lines);
     const reference =

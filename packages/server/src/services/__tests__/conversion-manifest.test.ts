@@ -3,7 +3,7 @@
  * `conversation-carry-over.test.ts`.
  */
 import { describe, it, expect, afterEach } from 'bun:test';
-import { appendFile, rm } from 'node:fs/promises';
+import { appendFile, rm, stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ConversionManifestStore, type ManifestEntry } from '../conversion-manifest.js';
@@ -43,7 +43,8 @@ describe('ConversionManifestStore', () => {
 
   it('writes nothing for an empty list, and deleting nothing is not an error', async () => {
     await store.append([]);
-    expect(await Bun.file(store.pathOf('session-1')).exists()).toBe(false);
+    // The same `fs` the store writes through, whichever that is in this process.
+    expect(await stat(store.pathOf('session-1')).then(() => true, () => false)).toBe(false);
     await store.delete('session-1');
 
     expect(await store.read('session-1')).toEqual([]);

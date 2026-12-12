@@ -15,6 +15,13 @@ import { runAsUser, spawnAsUser } from '../../services/privilege-elevation.js';
 
 export const PROJECT_DIR = '-wt-feature';
 export const CLI_VERSION = '2.1.346';
+/**
+ * The working directory the fixture transcripts are filed under. It does not
+ * exist on this host, so the resolution of its physical path is answered with
+ * itself.
+ */
+export const FIXTURE_CWD = '/wt/feature';
+const RESOLVE_FIXTURE_CWD = `physical=$(cd -- '${FIXTURE_CWD}' && pwd -P) || exit 3`;
 
 export interface ClaudeHomes {
   root: string;
@@ -36,7 +43,13 @@ export function createClaudeHomes(): ClaudeHomes {
   return {
     root,
     homeOf,
-    runAsUserImpl: (opts) => runAsUser({ ...opts, username: null, env: { ...opts.env, ...envFor(opts.username) } }),
+    runAsUserImpl: (opts) =>
+      runAsUser({
+        ...opts,
+        command: opts.command.replace(RESOLVE_FIXTURE_CWD, `physical='${FIXTURE_CWD}'`),
+        username: null,
+        env: { ...opts.env, ...envFor(opts.username) },
+      }),
     spawnAsUserImpl: (opts) => spawnAsUser({ ...opts, username: null, env: { ...opts.env, ...envFor(opts.username) } }),
     async write(username, relative, content, mode = '600') {
       const file = path.join(homeOf(username), relative);

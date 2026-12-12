@@ -208,6 +208,51 @@ describe('ConversationCarryOver', () => {
     return (err as Error).message;
   }
 
+  it('refuses before the pause, and never starts fresh, when the working directory cannot be resolved', async () => {
+    const input = {
+      sessionId: SESSION,
+      workers: [agent()],
+      fromUsername: FROM,
+      cwd: path.join(homes.root, 'gone'),
+      directories: directories(),
+    };
+    const service = carryOver();
+
+    const refusal = await service.refuseUnresolvable(input).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    expect(refusal).toBeInstanceOf(ConversationCarryOverError);
+    expect((refusal as Error).message).toContain('the working directory could not be resolved');
+  });
+
+  // A rollback resumes the previous owner from these: see the conversion service's restore.
+  it("never deletes or rewrites anything of the previous owner's, whether the copy is kept, removed or failed", async () => {
+    await seedConversation();
+    const state = async () =>
+      Promise.all(
+        (await homes.files(FROM)).map(async (file) => {
+          const stat = await Bun.file(path.join(homes.homeOf(FROM), file)).stat();
+          return [file, await homes.read(FROM, file), stat.ino, stat.mtimeMs, stat.mode];
+        }),
+      );
+    const before = await state();
+
+    const removed = await carry([agent()]);
+    expect(await state()).toEqual(before);
+    await removed.remove();
+    expect(await state()).toEqual(before);
+
+    await (await carry([agent()])).keep();
+    expect(await state()).toEqual(before);
+
+    // The shared account has it already now, so this attempt fails.
+    await expect(carry([agent()])).rejects.toThrow('which is not overwritten');
+    expect(await state()).toEqual(before);
+    expect(before.length).toBeGreaterThan(1);
+  });
+
   describe('a terminal conversation', () => {
     // Ordinary modes only: the set-id, sticky and group/other write bits have their own cases.
     it('copies the transcript and its sidecars, and nothing else, keeping modes', async () => {
@@ -529,17 +574,28 @@ describe('ConversationCarryOver', () => {
     const binaryPath = `file-history/${ID}/binary@v1`;
     await Bun.write(path.join(homes.homeOf(FROM), binaryPath), binary);
     const chunks: number[] = [];
+    let archiving: ReturnType<typeof homes.spawnAsUserImpl> | undefined;
+    let archivingExitAtFirstWrite: number | null | undefined;
     const service = carryOver({
       spawnAsUserImpl: (opts) => {
-        const child = homes.spawnAsUserImpl(opts);
-        if (!opts.command.includes('-xpf -')) return child;
+        if (!opts.command.includes('-xpf -')) {
+          const child = homes.spawnAsUserImpl(opts);
+          if (opts.command.includes('-cf - --')) archiving = child;
+          return child;
+        }
+        // The archive is produced for a while before anything can receive it.
+        const child = homes.spawnAsUserImpl({ ...opts, command: `sleep 0.5; ${opts.command}` });
         const stdin = child.stdin;
         return {
           ...child,
           stdin: {
             write: (data: Uint8Array) => {
-              chunks.push(data.byteLength);
-              return stdin.write(data);
+              if (chunks.push(data.byteLength) > 1) return stdin.write(data);
+              // Time for a side whose output had all been taken to end.
+              return Bun.sleep(300).then(() => {
+                archivingExitAtFirstWrite = archiving!.subprocess.exitCode;
+                return stdin.write(data);
+              });
             },
             flush: () => stdin.flush(),
             end: () => stdin.end(),
@@ -550,12 +606,62 @@ describe('ConversationCarryOver', () => {
 
     await carryKept([agent()], service);
 
+    // Held back by the server: most of the archive is still to be produced.
+    expect(archivingExitAtFirstWrite).toBeNull();
+
     expect(new Uint8Array(await Bun.file(path.join(homes.homeOf(TO), binaryPath)).arrayBuffer())).toEqual(binary);
     expect(Bun.file(path.join(homes.homeOf(TO), transcriptPathOf(ID))).size).toBeGreaterThan(size);
     // Never held whole: it went through in many pieces.
     expect(Math.max(...chunks)).toBeLessThan(size / 4);
     expect(chunks.length).toBeGreaterThan(4);
   }, 30_000);
+
+  it('passes nothing on to the receiving side once the transfer is abandoned', async () => {
+    await seedConversation();
+    const groups: number[] = [];
+    let writes = 0;
+    let ends = 0;
+    // The archiving side cannot be stopped, and produces more after the deadline.
+    const service = carryOver({
+      timeouts: { copyMs: 500, killMs: 1_500 },
+      runAsUserImpl: sparing(groups),
+      spawnAsUserImpl: (opts) => {
+        if (opts.command.includes('-cf - --')) {
+          const child = homes.spawnAsUserImpl(running(opts, 'printf x; sleep 1; printf y; exec sleep 30'));
+          groups.push(child.subprocess.pid);
+          child.subprocess.kill = () => {};
+          return child;
+        }
+        const child = homes.spawnAsUserImpl(opts.command.includes('-xpf -') ? running(opts, 'exec sleep 30') : opts);
+        if (!opts.command.includes('-xpf -')) return child;
+        const stdin = child.stdin;
+        return {
+          ...child,
+          stdin: {
+            write: (data: Uint8Array) => {
+              writes += 1;
+              return stdin.write(data);
+            },
+            flush: () => stdin.flush(),
+            end: () => {
+              ends += 1;
+              return stdin.end();
+            },
+          } as typeof stdin,
+        };
+      },
+    });
+
+    try {
+      expect(await failure(carry([agent()], service))).toContain('left in place');
+
+      expect(writes).toBe(1);
+      // Closed once, by the stop: not by the pump, as at the end of an archive.
+      expect(ends).toBe(1);
+    } finally {
+      killGroups(groups);
+    }
+  }, 10_000);
 
   it('passes the archive on while it is still being produced', async () => {
     await seedConversation();
@@ -574,7 +680,16 @@ describe('ConversationCarryOver', () => {
             ),
           );
         }
-        return observingWrites(homes.spawnAsUserImpl(opts), () => void Bun.write(received, ''));
+        const child = homes.spawnAsUserImpl(opts);
+        // The marker releases the producer once something was passed on; a failure to write it fails the copy.
+        const stdin = new Proxy(child.stdin, {
+          get: (sink, key) => {
+            if (key === 'flush') return () => Bun.write(received, '').then(() => sink.flush());
+            const value: unknown = Reflect.get(sink, key);
+            return typeof value === 'function' ? value.bind(sink) : value;
+          },
+        });
+        return { ...child, stdin };
       },
     });
 
@@ -1000,29 +1115,27 @@ describe('ConversationCarryOver', () => {
   });
 
   describe('the record of a running CLI, read again before the pause', () => {
-    const shells: Array<{ kill: () => void }> = [];
-    afterEach(() => {
-      for (const shell of shells.splice(0)) shell.kill();
+    const shells: Array<ReturnType<typeof Bun.spawn>> = [];
+    afterEach(async () => {
+      for (const shell of shells.splice(0)) {
+        try {
+          process.kill(-shell.pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+        await shell.exited;
+      }
     });
 
     /** A PTY shell with one child, standing for the CLI that records itself. */
     async function terminal() {
-      const shell = Bun.spawn(['sh', '-c', 'sleep 30 & echo $!; wait'], { stdout: 'pipe' });
+      // Leading its own group, and tracked before anything can fail.
+      const shell = Bun.spawn(['sh', '-c', 'sleep 30 & echo $!; wait'], { stdout: 'pipe', detached: true });
+      shells.push(shell);
       const reader = shell.stdout.getReader();
       const child = Number(new TextDecoder().decode((await reader.read()).value).trim());
       reader.releaseLock();
       expect(child).toBeGreaterThan(1);
-      shells.push({
-        kill: () => {
-          for (const pid of [child, shell.pid]) {
-            try {
-              process.kill(pid, 'SIGKILL');
-            } catch {
-              // Already gone.
-            }
-          }
-        },
-      });
       const stat = await Bun.file(`/proc/${child}/stat`).text();
       const procStart = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!;
       return {
@@ -1234,6 +1347,17 @@ describe('ConversationCarryOver', () => {
       expect((await carryKept([agent()])).sdkSessionIds.get('w1')).toBe(ID);
       expect(await homes.files(TO)).toEqual(conversationFiles());
     }
+
+    it('leave a marker that stands as it is when a copy is handed over to the administrator later', async () => {
+      await leftover([{ side: 'extract' }], false);
+      await manifest().markStopUnconfirmed(SESSION, [4321]);
+
+      await expect(carry([agent()])).rejects.toThrow(ADMINISTRATOR);
+
+      expect(await Bun.file(markerPath()).json()).toEqual({ pgids: [4321] });
+      const records = await manifest().readCopyRecords(SESSION);
+      expect(records.filter((record) => record.kind === 'copy-handed-over')).toHaveLength(1);
+    });
 
     const STILL_COPYING = 'is still copying. Retry later.';
     const NOT_CHECKED = 'could not be checked (the check did not run (exit code 1: a password is required)). Retry later.';

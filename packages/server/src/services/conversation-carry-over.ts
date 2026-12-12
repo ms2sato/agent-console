@@ -208,6 +208,10 @@ interface Copy {
 
 type CopyId = Pick<CopyRecord, 'sessionId' | 'attemptId' | 'account' | 'staging'>;
 
+function takeOutput(child: SpawnAsUserResult) {
+  return child.subprocess.stdout.getReader();
+}
+
 /** One side of a copy that was spawned. */
 interface SpawnedSide {
   side: CopySide;
@@ -217,6 +221,8 @@ interface SpawnedSide {
   /** What the line naming its group is marked with. */
   marker: string;
   pgid: number | null;
+  /** Of the archiving side: taken when it is spawned, read by the pump. */
+  archive?: ReturnType<typeof takeOutput>;
 }
 
 /** Ended means that its processes are confirmed gone; the wrapper's exit says nothing about that. */
@@ -815,7 +821,9 @@ export class ConversationCarryOver {
     const unnamed = [...open].filter(([copy]) => !groups.has(copy)).map(([, record]) => record);
     if (unnamed.length > 0) {
       // Tried again while the marker stands, so that a record that failed once gets written.
-      const handed = (await this.markStopUnconfirmed(sessionId, [])) && (await this.recordHandedOver(sessionId, unnamed));
+      // A marker that stands already is left as it is: it may name a group.
+      const handed =
+        (marked || (await this.markStopUnconfirmed(sessionId, []))) && (await this.recordHandedOver(sessionId, unnamed));
       if (!handed) {
         throw new ConversionNotCompletedError(
           'An earlier attempt to move this session did not stop cleanly, and that could not be recorded in the server\'s ' +
@@ -965,7 +973,7 @@ export class ConversationCarryOver {
     const start = async (
       side: CopySide,
       { username, command }: { username: string; command: string },
-    ): Promise<{ child: SpawnAsUserResult; stderr: Promise<string> } | null> => {
+    ): Promise<{ spawned: SpawnedSide; stderr: Promise<string> } | null> => {
       await this.manifest.append([{ kind: 'copy-spawning', ...copy, side, user: username }]);
       const marker = newCopyMarker();
       let child: SpawnAsUserResult | undefined;
@@ -979,8 +987,13 @@ export class ConversationCarryOver {
       if (!child) return null;
       const spawned: SpawnedSide = { side, username, child, marker, pgid: null };
       sides.push(spawned);
-      // The archiving side is fed nothing.
-      if (side === 'archive') endStdinSafely(child);
+      if (side === 'archive') {
+        // Before anything is awaited: Bun reads a child's output that has no
+        // reader into memory without limit, and holds it back only once one is taken.
+        spawned.archive = takeOutput(child);
+        // The archiving side is fed nothing.
+        endStdinSafely(child);
+      }
 
       const group = await readProcessGroupLine(child.subprocess.stderr, marker, pgidMs);
       if (abandoned) return null;
@@ -991,7 +1004,7 @@ export class ConversationCarryOver {
       }
       spawned.pgid = group.pgid;
       await this.manifest.append([{ kind: 'copy-started', ...copy, side, user: username, pgid: group.pgid }]);
-      return abandoned ? null : { child, stderr: group.rest };
+      return abandoned ? null : { spawned, stderr: group.rest };
     };
 
     const transfer = async (): Promise<string | null> => {
@@ -1001,20 +1014,26 @@ export class ConversationCarryOver {
       if (!sink) return 'timed out';
 
       const pump = async (): Promise<void> => {
-        const reader = source.child.subprocess.stdout.getReader();
+        const reader = source.spawned.archive!;
+        const { stdin } = sink.spawned.child;
         try {
           for (;;) {
             const { done, value } = await reader.read();
+            // What arrives now may be what is left of a killed archive, whose
+            // end must not pass for the archive's own.
+            if (abandoned) return await reader.cancel();
             if (done) break;
-            await sink.child.stdin.write(value);
-            await sink.child.stdin.flush();
+            await stdin.write(value);
+            if (abandoned) return await reader.cancel();
+            await stdin.flush();
           }
         } catch (err) {
           // Nothing reads the archive any more: close it, so that the archiving side ends.
           await reader.cancel();
           throw err;
         } finally {
-          await sink.child.stdin.end();
+          // Abandoned: the stop closes it, once the process is killed.
+          if (!abandoned) await stdin.end();
         }
       };
       const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = await Promise.all([
@@ -1022,11 +1041,11 @@ export class ConversationCarryOver {
           () => null,
           (err: unknown) => (err instanceof Error ? err.message : String(err)),
         ),
-        source.child.subprocess.exited,
+        source.spawned.child.subprocess.exited,
         source.stderr,
-        sink.child.subprocess.exited,
+        sink.spawned.child.subprocess.exited,
         sink.stderr,
-        new Response(sink.child.subprocess.stdout).text(),
+        new Response(sink.spawned.child.subprocess.stdout).text(),
       ]);
       if (sinkExit !== 0) return `extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`;
       if (sourceExit !== 0) return `archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`;
@@ -1056,6 +1075,9 @@ export class ConversationCarryOver {
       clearTimeout(timer);
     }
     const processes = await Promise.all(sides.map((side) => this.endCopyProcess(side, !ranOut)));
+    // Only now, so that the closing of the archive cannot pass for its end while
+    // the receiving side is still there. Rejects when the stream already failed.
+    await Promise.all(sides.map((side) => side.archive?.cancel().catch(() => {})));
     return { error, processes };
   }
 

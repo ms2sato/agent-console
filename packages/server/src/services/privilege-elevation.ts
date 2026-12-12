@@ -849,17 +849,20 @@ export async function probeProcessGroupAsUser(
     throw new Error(`probeProcessGroupAsUser: pgid must be a positive integer, got ${pgid}`);
   }
   const impl = opts.runAsUserImpl ?? runAsUser;
-  // The status line is printed only by the command itself, so its presence says
-  // the probe ran; what `kill` said is taken from that line alone, as the rest
-  // of the output may hold anything a login profile prints.
+  // The status record carries a token of this invocation, so only the command
+  // itself prints one and its presence says the probe ran; what `kill` said is
+  // taken from that record alone, as the rest of the output may hold anything a
+  // login profile prints.
+  const token = `AC_KILL_${crypto.randomUUID().replace(/-/g, '')}`;
   const result = await impl({
     username,
-    command: `LC_ALL=C; export LC_ALL; said=$(kill -s 0 -- -${pgid} 2>&1); status=$?; printf '\\nAC_KILL:%s:%s\\n' "$status" "$(printf %s "$said" | tr '\\n' ' ')"`,
+    command: `LC_ALL=C; export LC_ALL; said=$(kill -s 0 -- -${pgid} 2>&1); status=$?; printf '\\n${token}:%s:%s\\n' "$status" "$(printf %s "$said" | tr '\\n' ' ')"`,
     cwd: '/',
     timeoutMs: opts.timeoutMs,
   });
   if (result.timedOut) return { state: 'unknown', reason: 'the check timed out' };
-  const answer = /^AC_KILL:(\d+):(.*)$/m.exec(result.stdout);
+  const records = result.stdout.split('\n').filter((line) => line.startsWith(`${token}:`));
+  const answer = records.length === 1 ? /^[^:]+:(\d+):(.*)$/.exec(records[0]!) : null;
   if (!answer) {
     return { state: 'unknown', reason: `the check did not run (exit code ${result.exitCode}: ${result.stderr.trim().slice(0, 200)})` };
   }
