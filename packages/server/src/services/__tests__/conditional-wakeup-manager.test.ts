@@ -1389,6 +1389,177 @@ describe('ConditionalWakeupManager', () => {
       expect(runCalls.some((c) => c.command.startsWith('kill -s 0'))).toBe(true);
       expect(runCalls.some((c) => c.command === `kill -s TERM -- -${PGID}`)).toBe(true);
     });
+
+    describe('elevated wrapper already exited: the group cannot be discovered', () => {
+      const BOUND_MS = 200;
+
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+      };
+
+      /**
+       * An elevated check whose discovery probe never finds a group.
+       * `exitWrapper` settles the wrapper's exit; `stdoutHeldOpen` keeps the
+       * check itself pending after that exit, as a background child holding
+       * the pipe does.
+       */
+      function setup(opts: { stdoutHeldOpen?: boolean } = {}) {
+        const runCalls: string[] = [];
+        const killSignals: unknown[] = [];
+        const runFn = (async (o: { command: string }) => {
+          runCalls.push(o.command);
+          return { exitCode: 1, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        }) as typeof runAsUser;
+        let exitWrapper!: (code: number) => void;
+        const exited = new Promise<number>((resolve) => {
+          exitWrapper = resolve;
+        });
+        let closeStdout = () => {};
+        const stdout = opts.stdoutHeldOpen
+          ? new ReadableStream<Uint8Array>({ start: (c) => { closeStdout = () => c.close(); } })
+          : closedStream();
+        const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+        const subprocess: FakeSubprocess = {
+          pid: 779,
+          exited,
+          stdin,
+          stdout,
+          stderr: closedStream(),
+          kill: (signal?: number | NodeJS.Signals) => {
+            killSignals.push(signal);
+          },
+        };
+        const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, elevated: true, elevatedGroup: true });
+        const manager = new ConditionalWakeupManager(
+          onWakeup, fn, undefined, undefined, null, undefined, {},
+          { sigtermGraceMs: 10, terminationBoundMs: BOUND_MS, runAsUserImpl: runFn },
+        );
+        const wakeup = manager.createWakeup({
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 1', onTrueMessage: 'x', requestUsername: 'alice',
+        });
+        const teardown = async () => {
+          exitWrapper(1);
+          closeStdout();
+          // Let any retry loop still pending on fake timers run out its bound
+          // before the real clock comes back, or disposeAll would hang on it.
+          for (let i = 0; i < 10; i++) {
+            jest.advanceTimersByTime(BOUND_MS);
+            await flushMicrotasks();
+          }
+          jest.useRealTimers();
+          await manager.disposeAll();
+        };
+        return { manager, wakeup, runCalls, killSignals, exitWrapper, teardown };
+      }
+
+      beforeEach(() => {
+        jest.useFakeTimers();
+      });
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      // Catches: removing the elevated skip at the natural-exit site (the
+      // check would fall into the leader-gone fallback and signal the exited
+      // wrapper), and restoring the unconditional bounded discovery.
+      it('natural exit: makes no discovery call and settles pendingTermination without any time passing', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+
+          const stored = t.manager['wakeups'].get(t.wakeup.id)!;
+          expect(stored.info.checkCount).toBe(1);
+          expect(stored.currentProcess).toBeUndefined();
+          let confirmed: boolean | undefined;
+          void stored.pendingTermination!.then((value) => {
+            confirmed = value;
+          });
+          await flushMicrotasks();
+          expect(confirmed).toBe(true);
+          expect(t.runCalls).toEqual([]);
+          expect(t.killSignals).toEqual([]);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Catches: restoring the unconditional bounded discovery (both the
+      // natural-exit skip and the loop's exited check removed).
+      it('delete right after a natural exit completes without any time passing', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          expect(deleted).toBe(true);
+          expect(t.runCalls).toEqual([]);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Catches: removing the `wrapperExited` check from the discovery loop.
+      it('delete racing the exit: discovery retries stop within one retry interval of the wrapper exiting', async () => {
+        const t = setup();
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          jest.advanceTimersByTime(50);
+          await flushMicrotasks();
+          expect(t.runCalls).toEqual(['sh -s', 'sh -s']);
+
+          t.exitWrapper(1);
+          await flushMicrotasks();
+          jest.advanceTimersByTime(50);
+          await flushMicrotasks();
+          expect(t.runCalls).toEqual(['sh -s', 'sh -s']);
+          expect(deleted).toBe(true);
+        } finally {
+          await t.teardown();
+        }
+      });
+
+      // Catches: removing the `wrapperExited` check from the discovery loop,
+      // and setting `wrapperExited` only after the output drains finish.
+      it('delete after the wrapper exited but before the drains finished: at most one discovery call, then the leader-gone fallback', async () => {
+        const t = setup({ stdoutHeldOpen: true });
+        try {
+          void t.manager['checkCondition'](t.wakeup.id);
+          await flushMicrotasks();
+          t.exitWrapper(1);
+          await flushMicrotasks();
+          expect(t.manager['wakeups'].get(t.wakeup.id)!.currentProcess).toBeDefined();
+
+          let deleted: boolean | undefined;
+          void t.manager.deleteWakeup(t.wakeup.id).then((value) => {
+            deleted = value;
+          });
+          await flushMicrotasks();
+          expect(deleted).toBe(true);
+          expect(t.runCalls.length).toBeLessThanOrEqual(1);
+          expect(t.killSignals).toEqual([15]);
+        } finally {
+          await t.teardown();
+        }
+      });
+    });
   });
 
   describe('checkCondition (Issue #886: requestUsername plumbing via spawnAsUser)', () => {

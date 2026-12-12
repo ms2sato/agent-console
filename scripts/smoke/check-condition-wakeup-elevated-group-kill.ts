@@ -25,6 +25,16 @@
  *     group, is still alive afterwards (the group signal is not a
  *     name-based or user-wide kill).
  *
+ * A second, default-mode scenario covers a NATURAL exit: a check that runs
+ * `exit 0`, with no grandchild. Once the elevation wrapper has exited its
+ * children cannot be walked, so the manager must make 0 elevated discovery
+ * calls, and a `deleteWakeup` issued as the condition reports true must
+ * return in under 1 s. It uses the real `spawnAsUser` unwrapped (the
+ * first scenario's output reader would lock stdout and keep the check from
+ * ever completing). The process group itself is not verified on this path.
+ * With `<target-user>` equal to the current user the direct branch runs and
+ * this scenario proves nothing about elevation.
+ *
  * `--expect-leak` is the polarity mode. It builds the manager with a spawn
  * seam that strips `newProcessGroup` (the pre-fix shape) and asserts the
  * grandchild SURVIVES `deleteWakeup` -- i.e. that this apparatus reaches
@@ -57,6 +67,8 @@ const KILL_AS_USER_TIMEOUT_MS = 10_000;
 const PHASE_TIMEOUT_MS = 20_000;
 /** The AC's bound: the grandchild must be gone this soon after deleteWakeup. */
 const GROUP_KILL_DEADLINE_MS = 2_000;
+/** A delete right after an elevated natural exit must not wait on anything. */
+const NATURAL_EXIT_DELETE_DEADLINE_MS = 1_000;
 /** Below `MIN_INTERVAL_SECONDS` the manager itself would reject the wakeup; the interval never actually fires -- the check is driven directly. */
 const WAKEUP_INTERVAL_SECONDS = 30;
 
@@ -217,6 +229,61 @@ async function spawnControlSleep(
   return pid;
 }
 
+/**
+ * An elevated check that exits on its own. `deleteWakeup` is issued from
+ * inside the wakeup callback, so it always lands on a record that still
+ * exists and awaits whatever termination the natural exit left pending.
+ */
+async function runNaturalExitScenario(targetUsername: string): Promise<void> {
+  let discoveryCalls = 0;
+  const countingRunAsUser: typeof runAsUser = (opts) => {
+    // `discoverElevatedPgid` is the only `sh -s` caller in this manager.
+    if (opts.command === 'sh -s') discoveryCalls++;
+    return runAsUser(opts);
+  };
+
+  let deleteElapsedMs: number | undefined;
+  const manager = new ConditionalWakeupManager(
+    (info) => {
+      const startedAt = Date.now();
+      void manager.deleteWakeup(info.id).then(() => {
+        deleteElapsedMs = Date.now() - startedAt;
+      });
+    },
+    spawnAsUser,
+    undefined,
+    undefined,
+    null,
+    undefined,
+    {},
+    { runAsUserImpl: countingRunAsUser },
+  );
+
+  try {
+    console.log(`==> natural exit: conditional wakeup check 'exit 0' as '${targetUsername}'`);
+    const wakeup = manager.createWakeup({
+      sessionId: 'smoke-session',
+      workerId: 'smoke-worker',
+      intervalSeconds: WAKEUP_INTERVAL_SECONDS,
+      conditionScript: 'exit 0',
+      onTrueMessage: 'unused',
+      requestUsername: targetUsername,
+    });
+    void manager['checkCondition'](wakeup.id);
+
+    const elapsed = await waitFor(() => deleteElapsedMs, 'the condition reporting true and deleteWakeup returning');
+    console.log(`  deleteWakeup took ${elapsed}ms; elevated discovery calls: ${discoveryCalls}`);
+    expect(discoveryCalls === 0, 'natural exit makes no elevated discovery call', `calls=${discoveryCalls}`);
+    expect(
+      elapsed < NATURAL_EXIT_DELETE_DEADLINE_MS,
+      `deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
+      `took ${elapsed}ms`,
+    );
+  } finally {
+    await manager.disposeAll();
+  }
+}
+
 async function main(): Promise<void> {
   process.chdir('/');
 
@@ -363,6 +430,8 @@ async function main(): Promise<void> {
     }
 
     expect(procLive(controlPid), 'negative control: the sleep outside the group is still alive');
+
+    if (!expectLeak) await runNaturalExitScenario(targetUsername);
   } catch (err) {
     if (err instanceof ProbeTimeoutError) {
       timedOut = true;

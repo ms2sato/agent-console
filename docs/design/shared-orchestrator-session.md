@@ -412,6 +412,7 @@ The text says the session was converted, by whom and when, includes the memo con
 ### Identity and files
 
 - Conditional wakeups exist only in memory and keep the username from creation time. They are cancelled, because otherwise a script in a worktree the whole team can write to would keep running as the previous owner.
+- The process-group check that follows a condition check's natural exit applies to the direct (non-elevated) path only. Under elevation the group is found by walking the wrapper's children, which is impossible once the wrapper has exited, so the group is not verified and a grandchild that outlives the leader is not detected (residual tracked in #2405).
 - The shared account needs a git `safe.directory` entry for the session's worktree path, in addition to the existing one for the source repository (`bootstrapSafeDirectoryForUser`, idempotent). That this is enough for git's ownership check is unverified until the real smoke runs.
 - Files the previous owner created with mode `0600` or `0700` in the worktree are not changed. This is a known limit, mentioned in the handoff text.
 - TODOs, the memo, timers, uploads and worker output need no change.
