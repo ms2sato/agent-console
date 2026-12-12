@@ -27,6 +27,14 @@ function parseConfigDir(output: string, marker: string): string | null {
   return match ? Buffer.from(match[1]!, 'base64').toString('utf-8') : null;
 }
 
+/** What a probe's PTY is spawned as in place of a worker id: it is no worker. */
+const PROBE_WORKER_ID = 'config-dir-probe';
+
+/** Tells a probe from a worker for whatever watches `UserMode.spawnPty`. */
+export function isConfigDirProbe(request: PtySpawnRequest): boolean {
+  return request.type === 'agent' && request.agentConsoleContext.workerId === PROBE_WORKER_ID;
+}
+
 const newMarker = () => `AC_CONFIG_${crypto.randomUUID().replace(/-/g, '')}`;
 
 /** How long a probe's shell gets to leave after each request to before the next, stronger one. */
@@ -54,7 +62,7 @@ export function readAgentWorkerConfigDir(input: AgentWorkerConfigDirInput): Prom
       username: input.username,
       cwd: input.cwd,
       additionalEnvVars: input.repositoryEnvVars,
-      agentConsoleContext: { baseUrl: '', sessionId: input.sessionId, workerId: 'config-dir-probe' },
+      agentConsoleContext: { baseUrl: '', sessionId: input.sessionId, workerId: PROBE_WORKER_ID },
       sentinel,
       // Typed below, once the shell is up, as the worker's command is.
       command: '',
@@ -68,15 +76,15 @@ export function readAgentWorkerConfigDir(input: AgentWorkerConfigDirInput): Prom
   return new Promise<ConfigDirResult>((resolve) => {
     let output = '';
     let typed = false;
-    let done = false;
+    let result: ConfigDirResult | null = null;
     let exited = false;
     let escalation: ReturnType<typeof setTimeout> | undefined;
 
-    /** Nothing waits for the shell to leave: the answer does not depend on it. */
-    const leave = () => {
-      if (exited) return;
+    /** Ends the shell; the answer is handed over once it has gone, so that it outlives no probe. */
+    const leave = (answer: ConfigDirResult) => {
       const kill = () => {
         pty.kill('SIGKILL');
+        resolve(answer);
       };
       // An interactive shell ignores SIGTERM.
       const hangUp = () => {
@@ -88,21 +96,22 @@ export function readAgentWorkerConfigDir(input: AgentWorkerConfigDirInput): Prom
       escalation = setTimeout(hangUp, LEAVE_GRACE_MS);
     };
     const finish = (value: ConfigDirResult) => {
-      if (done) return;
-      done = true;
+      if (result !== null) return;
+      result = value;
       clearTimeout(deadline);
-      leave();
-      resolve(value);
+      if (exited) resolve(value);
+      else leave(value);
     };
     const deadline = setTimeout(() => finish({ ok: false, reason: 'timed out' }), input.timeoutMs);
 
     pty.onExit(({ exitCode }) => {
       exited = true;
       clearTimeout(escalation);
-      finish({ ok: false, reason: `the shell ended with exit code ${exitCode}` });
+      if (result !== null) resolve(result);
+      else finish({ ok: false, reason: `the shell ended with exit code ${exitCode}` });
     });
     pty.onData((data) => {
-      if (done) return;
+      if (result !== null) return;
       output = (output + data).slice(-16_384);
       if (!typed) {
         if (!output.includes(sentinel)) return;

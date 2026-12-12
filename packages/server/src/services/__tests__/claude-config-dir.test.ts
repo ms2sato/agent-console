@@ -11,8 +11,8 @@ import { $ } from 'bun';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from '../claude-config-dir.js';
-import { MultiUserMode, SingleUserMode } from '../user-mode.js';
+import { isConfigDirProbe, readAgentWorkerConfigDir, readEmbeddedConfigDir } from '../claude-config-dir.js';
+import { MultiUserMode, SingleUserMode, type PtySpawnRequest } from '../user-mode.js';
 import { runAsUser } from '../privilege-elevation.js';
 import { bunTerminalProvider, type PtyProvider } from '../../lib/pty-provider.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
@@ -86,6 +86,48 @@ describe('readAgentWorkerConfigDir', () => {
     await startupFile(ALICE, '.profile', `export ${VARIABLE}=\n`);
 
     expect(await read(ALICE)).toEqual({ ok: true, dir: `${homeOf(ALICE)}/.claude` });
+  });
+
+  it('spawns a PTY that is told apart from a worker', async () => {
+    const mode = await MultiUserMode.create(elevatingProvider, userRepository);
+    const spawned: PtySpawnRequest[] = [];
+    await readAgentWorkerConfigDir({
+      spawnPty: (request) => {
+        spawned.push(request);
+        return mode.spawnPty(request);
+      },
+      sessionId: 'session-1',
+      username: ALICE,
+      cwd: root,
+      repositoryEnvVars: {},
+      timeoutMs: 10_000,
+    });
+
+    expect(spawned.map(isConfigDirProbe)).toEqual([true]);
+    const probe = spawned[0]!;
+    if (probe.type !== 'agent') throw new Error('not an agent spawn');
+    expect(isConfigDirProbe({ ...probe, agentConsoleContext: { ...probe.agentConsoleContext, workerId: 'w1' } })).toBe(false);
+  });
+
+  it('answers only once the probe shell has gone', async () => {
+    const mode = await MultiUserMode.create(elevatingProvider, userRepository);
+    let pid = 0;
+
+    await readAgentWorkerConfigDir({
+      spawnPty: (request) => {
+        const pty = mode.spawnPty(request);
+        pid = pty.pid;
+        return pty;
+      },
+      sessionId: 'session-1',
+      username: ALICE,
+      cwd: root,
+      repositoryEnvVars: {},
+      timeoutMs: 10_000,
+    });
+
+    // Signal 0 only asks whether there is such a process.
+    expect(() => process.kill(pid, 0)).toThrow('ESRCH');
   });
 
   it('takes the repository variable', async () => {
