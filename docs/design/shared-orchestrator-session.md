@@ -417,6 +417,7 @@ The server never reads the agent's reply: `ready` is decided only as above.
 - When the cancel message cannot be delivered, the agent is not told that the conversion was cancelled.
 - A delivery that ran out of time cannot be withdrawn from the worker: the agent may still receive the message.
 - An embedded agent with other messages queued ahead of the request is marked ready by the turn on one of them, before the request is handled.
+- The completion message of a successful conversion goes to the recipient chosen at conversion time. An embedded agent worker added between preparing and converting receives it, not the worker that was asked to prepare.
 - In every case the wakeup and process counts still gate `ready`, and the conversion still refuses while either exists.
 
 ### Sequence
