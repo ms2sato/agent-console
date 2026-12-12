@@ -78,6 +78,9 @@ function sessionFiles(configDir: string): SessionFiles {
   return { records, pids, names };
 }
 
+/** By name, so a record that is empty or half written still counts as being there. */
+const hasRecordFile = (configDir: string): boolean => sessionFiles(configDir).names.some((n) => /^\d+\.json$/.test(n));
+
 const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
@@ -279,7 +282,7 @@ async function main(): Promise<number> {
       const record = () => sessionFiles(configDir).records[0];
       const exitCli = async () => {
         await type('/exit');
-        await waitFor('the CLI to exit', () => sessionFiles(configDir).records.length === 0);
+        await waitFor('the CLI to exit', () => !hasRecordFile(configDir));
       };
       const resume = async () => {
         useConfig(configDir, folder);
@@ -350,7 +353,7 @@ async function main(): Promise<number> {
     check((await cli.screen()) === 'dialog', 'M1: --resume in an untrusted folder shows the dialog');
     let sawRecord = false;
     for (let i = 0; i < 50; i += 1) {
-      sawRecord ||= sessionFiles(resumeConfig).records.length > 0;
+      sawRecord ||= hasRecordFile(resumeConfig);
       await delay(200);
     }
     check(!sawRecord, 'M1: no <pid>.json exists while the dialog is shown (polled for 10 s)');
@@ -489,7 +492,7 @@ async function main(): Promise<number> {
         pty !== null && alive(pty.pid) && squash(opened.output()).includes('SHELL-ALIVE-42'),
         `M6 (${answer}): the PTY stays, with a shell that runs commands`,
       );
-      check(sessionFiles(configDir).records.length === 0, `M6 (${answer}): no <pid>.json exists`);
+      check(!hasRecordFile(configDir), `M6 (${answer}): no <pid>.json exists`);
       observe(`M6 (${answer}): files left in sessions/`, sessionFiles(configDir).names.length);
       check(trustedKeys(configDir).length === 0, `M6 (${answer}): no trust is recorded`);
       observe(`M6 (${answer}): detector state afterwards`, ctx.sessionManager.getWorkerActivityState(opened.session.id, opened.workerId));
