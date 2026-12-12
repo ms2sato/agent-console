@@ -258,12 +258,99 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText(/Nothing was changed by this request/)).toBeTruthy();
     });
 
+    const CONFLICT_TITLE = 'Another request changed this session at the same time.';
+
+    async function answerConflict(extra: Record<string, unknown>) {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Session s was changed', code: 'session_conversion_conflict', ...extra });
+      return screen.findByRole('status');
+    }
+
+    it('conflict before the pause (no running flag): the generic text, with nothing about a pause', async () => {
+      const region = await answerConflict({});
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(
+        screen.getByText('Nothing was changed by this request. Check the session and try again. (Session s was changed)'),
+      ).toBeTruthy();
+      expect(region.textContent).not.toMatch(/paused/);
+    });
+
+    it('conflict after the pause, running again: keeps the cause, claims neither unchanged nor paused', async () => {
+      const region = await answerConflict({ runningAsPreviousOwner: true });
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(screen.getByText('Check the session and try again. (Session s was changed)')).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Nothing was changed|paused/);
+    });
+
+    it('conflict after the pause, not running again: says it is paused and must be resumed by hand', async () => {
+      const region = await answerConflict({ runningAsPreviousOwner: false });
+
+      expect(screen.getByText(CONFLICT_TITLE)).toBeTruthy();
+      expect(screen.getByText('Check the session and try again. (Session s was changed)')).toBeTruthy();
+      expect(screen.getByText('The session is paused. Resume it by hand from the dashboard.')).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Nothing was changed/);
+    });
+
     it('conflict (already shared): says the session is already shared', async () => {
       renderDialog();
       await clickConvert();
       await answer(409, { error: 'Session s is already a shared session', code: 'session_already_shared' });
 
       expect(await screen.findByText('This session is already a shared session.')).toBeTruthy();
+    });
+
+    const REASON = 'Could not copy the conversation: no space left on device';
+    const STILL_PERSONAL = 'The conversion did not complete. The session is still a personal session.';
+    const PAUSED_NOTE = 'The session is paused. Resume it by hand from the dashboard.';
+    const UNCONFIRMED_NOTE =
+      'It is not known whether the session is running. Check it, and resume it by hand if it is paused.';
+
+    async function answerNotCompleted(extra: Record<string, unknown>) {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: REASON, code: 'conversion_not_completed', ...extra });
+      return screen.findByRole('status');
+    }
+
+    it('conversion not completed, running again: the server reason and still personal, no paused or conflict text', async () => {
+      const region = await answerNotCompleted({ runningAsPreviousOwner: true });
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(REASON)).toBeTruthy();
+      expect(region.textContent).not.toMatch(/paused|Another request changed|Nothing was changed/);
+      expect(pending.length).toBe(1);
+    });
+
+    it('conversion not completed, not running again: also says it is paused and must be resumed by hand', async () => {
+      const region = await answerNotCompleted({ runningAsPreviousOwner: false });
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(REASON)).toBeTruthy();
+      expect(screen.getByText(PAUSED_NOTE)).toBeTruthy();
+      expect(region.textContent).not.toMatch(/Another request changed|Nothing was changed/);
+    });
+
+    it.each([
+      ['missing', {}],
+      ['non-boolean', { runningAsPreviousOwner: 'false' }],
+    ])('conversion not completed with a %s running flag: asks to check instead of claiming either state', async (_label, extra) => {
+      await answerNotCompleted(extra);
+
+      expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
+      expect(screen.getByText(UNCONFIRMED_NOTE)).toBeTruthy();
+      expect(screen.queryByText(PAUSED_NOTE)).toBeNull();
+    });
+
+    it('a 409 without a code keeps the generic conflict text', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(409, { error: 'Conflict' });
+
+      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(screen.getByText('Nothing was changed by this request. Check the session and try again. (Conflict)')).toBeTruthy();
     });
 
     it('rolled-back: not converted, the session keeps running as before, wakeups still reported', async () => {

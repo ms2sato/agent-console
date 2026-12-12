@@ -72,6 +72,7 @@ import {
   clearInboundWebhookEndpointPreviousSecret,
   resumeSession,
   convertSessionToShared,
+  ConversionFailedError,
   ConvertOutcomeUnknownError,
   pauseSession,
   openInVSCode,
@@ -2456,6 +2457,22 @@ describe('API Client', () => {
   describe('convertSessionToShared', () => {
     const report = { cancelledWakeups: [], movedArtifactIds: ['a1'], movedBookmarkIds: ['b1'], handoffWorkerId: 'w1' };
     const session = { id: 'session-1', type: 'quick' };
+
+    it.each([
+      ['conversion_not_completed', true, true],
+      ['conversion_not_completed', false, false],
+      ['conversion_not_completed', 'false', undefined],
+      ['conversion_not_completed', undefined, undefined],
+      ['session_conversion_conflict', false, false],
+      ['session_conversion_conflict', undefined, undefined],
+    ])('throws ConversionFailedError for a 409 %s (running flag %p)', async (code, sent, parsed) => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ error: 'copy failed', code, runningAsPreviousOwner: sent }, { ok: false, status: 409 }),
+      );
+      const error = await convertSessionToShared('session-1').catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ConversionFailedError);
+      expect(error).toMatchObject({ message: 'copy failed', code, status: 409, runningAsPreviousOwner: parsed });
+    });
 
     it('returns the converted body for HTTP 200', async () => {
       const body = { outcome: 'converted', session, ...report };
