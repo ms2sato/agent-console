@@ -1,0 +1,76 @@
+/**
+ * Shared library for a smoke that drives a real `claude` CLI without a model:
+ * an in-process stand-in for the Anthropic Messages API that answers every
+ * request with the same text and keeps each request body, so a smoke can assert
+ * on what the CLI actually sent (its conversation history included).
+ *
+ * The CLI is pointed at it with `ANTHROPIC_BASE_URL` and a made-up
+ * `ANTHROPIC_API_KEY`. Nothing is billed and no credential is involved.
+ *
+ * NOT an entry point: it has no `main()`, importing it starts nothing, and
+ * running it directly does nothing.
+ */
+
+export const STUB_REPLY = 'STUB-REPLY';
+
+export interface StubRequest {
+  path: string;
+  body: string;
+}
+
+export interface StubAnthropicApi {
+  baseUrl: string;
+  /** Every request received so far, oldest first. */
+  requests: StubRequest[];
+  stop: () => void;
+}
+
+function reply(model: string, stream: boolean): Response {
+  const message = {
+    id: 'msg_stub',
+    type: 'message',
+    role: 'assistant',
+    model,
+    content: [] as unknown[],
+    stop_reason: null,
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+  if (!stream) {
+    return Response.json({ ...message, content: [{ type: 'text', text: STUB_REPLY }], stop_reason: 'end_turn' });
+  }
+  const events: Array<[string, unknown]> = [
+    ['message_start', { type: 'message_start', message }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: STUB_REPLY } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ];
+  return new Response(events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+/** Listens on loopback on a free port. */
+export function startStubAnthropicApi(): StubAnthropicApi {
+  const requests: StubRequest[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const body = await request.text();
+      requests.push({ path, body });
+      if (path.endsWith('/count_tokens')) return Response.json({ input_tokens: 1 });
+      if (!path.endsWith('/v1/messages')) return Response.json({}, { status: 404 });
+      const parsed = JSON.parse(body) as { model: string; stream?: boolean };
+      return reply(parsed.model, parsed.stream === true);
+    },
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    requests,
+    stop: () => void server.stop(true),
+  };
+}

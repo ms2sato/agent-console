@@ -35,6 +35,17 @@ RUN apt-get update \
 COPY docker/bun-sha256.txt docker/fetch-bun.sh /tmp/
 RUN sh /tmp/fetch-bun.sh /tmp/bun-sha256.txt /out
 
+# ===== Stage 0b: download and verify the Claude Code CLI (verification only) =====
+# The CLI the production host's terminals run, pinned in docker/claude-sha256.txt
+# the same way bun is. The embedded-agent engine keeps the SDK's bundled CLI.
+FROM ${DEBIAN_BASE} AS claude-fetch
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY docker/claude-sha256.txt docker/fetch-claude.sh /tmp/
+RUN sh /tmp/fetch-claude.sh /tmp/claude-sha256.txt /out
+
 # ===== Shared base: debian slim + the verified bun =====
 FROM ${DEBIAN_BASE} AS bun-base
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -82,6 +93,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && test "$(bun --version)" = "$(cat /usr/local/share/bun-version)" \
  && test -f /etc/pam.d/login
+
+# --- Claude Code CLI for the smokes that drive a real terminal agent ---
+# Deliberately NOT on the default PATH: every other check keeps running with no
+# `claude` command. A smoke that needs it puts /opt/claude-cli on the PATH of
+# the accounts it uses.
+COPY --from=claude-fetch /out/claude /out/claude-version /opt/claude-cli/
+RUN test "$(/opt/claude-cli/claude --version | cut -d' ' -f1)" = "$(cat /opt/claude-cli/claude-version)"
 
 # --- Shared system group (Issue #830) ---
 # In multi-user mode the data root lives at a system-wide path

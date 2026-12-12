@@ -1,0 +1,696 @@
+#!/usr/bin/env bun
+/**
+ * Real-host smoke for carrying a conversation over to the shared account when a
+ * personal session is converted: the REAL `claude` CLI, running as the previous
+ * owner in a real elevated PTY, takes a turn, `/clear`, and one more turn; the
+ * session is converted through the real `/api` route; the shared account's CLI
+ * then resumes, and what it sends to the model is read off the request body.
+ * The model is a stub server on loopback (`stub-anthropic-api.ts`), so nothing
+ * is billed and no login or credential is involved.
+ *
+ * Invocation (as the server's service user):
+ *   bun scripts/smoke/check-conversion-conversation-carry-over.ts <account-A> <account-B>
+ * Without arguments it skips.
+ *
+ * Built for the verification container, which carries the CLI in
+ * `/opt/claude-cli` (the pin in docker/claude-sha256.txt). NOT for a host where
+ * either account uses Claude Code: the smoke refuses to run (exit 2) when
+ * either account already has `~/.claude` or `~/.claude.json`, because it writes
+ * both, and it appends a block to each account's `~/.profile` (restored at the
+ * end) that points the CLI at the stub.
+ *
+ * What is asserted:
+ *   - BEFORE: the previous owner's requests carry the first turn, and the turn
+ *     after `/clear` does not carry it; the shared account cannot resume the
+ *     conversation.
+ *   - The record the CLI writes about its running process
+ *     (`~/.claude/sessions/<pid>.json`, in a 0700 directory) is read by the
+ *     production reader, as the previous owner, through real elevation, and
+ *     names the post-`/clear` conversation, not the id the server assigned.
+ *   - AFTER: the shared account's request that delivers the completion notice
+ *     carries the post-`/clear` turn and not the earlier one; so does its next
+ *     turn. The copy is the shared account's own file (owner, mode, link
+ *     count), no staging is left, and the previous owner's file is still there.
+ *   - An embedded `claude-sdk` worker: its next turn after conversion carries
+ *     the turn taken before it. How the completion notice reaches it on resume
+ *     is OBSERVED and printed, not asserted.
+ *
+ * Recorded proxies (none is inside the carry-over chain under test):
+ *   1. The model: a stub API. Substituted: what answers. Production-real: the
+ *      CLI binary, its transcripts, its records and its `--resume`.
+ *   2. Onboarding, API-key approval and folder trust are written into each
+ *      account's `~/.claude.json` beforehand instead of being clicked through.
+ *   3. `ctx.userMode.authenticate` returns the previous owner (the seam
+ *      `authMiddleware` already calls); the real router, authorization and
+ *      conversion service run unchanged.
+ *
+ * Exit codes: 0 all assertions passed (or skipped), 1 an assertion failed,
+ * 2 bad usage / could not run.
+ */
+
+import './_env.js';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { readdirSync, realpathSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createDisposableMultiUserHome } from './disposable-multi-user-home.js';
+import {
+  SHARED_GROUP,
+  UsageError,
+  buildSafeDirectoryTargets,
+  buildSafeDirectoryUnsetCommand,
+  findSafeDirectoryResidue,
+  interpretGitConfigGetAll,
+  isMemberOfGroup,
+  parseArgs,
+  shellQuote,
+} from './check-session-ownership-conversion.js';
+import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-api.js';
+import type { AppContext } from '../../packages/server/src/app-context.js';
+
+const USAGE =
+  'usage: bun scripts/smoke/check-conversion-conversation-carry-over.ts <account-A-username> <account-B-username>';
+
+const CLI_DIR = '/opt/claude-cli';
+const STUB_API_KEY = 'sk-ant-stub-not-a-key';
+/** What the resume digest is tagged with when it is written to a worker. */
+const DIGEST_TAG = '[internal:paused-digest]';
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for scripts/smoke/__tests__/check-conversion-conversation-carry-over.test.ts)
+// ---------------------------------------------------------------------------
+
+/** `~/.claude.json` for an account that has onboarded, approved the stub key and trusts `folders`. */
+export function buildClaudeConfig(apiKey: string, folders: readonly string[]): string {
+  return JSON.stringify({
+    hasCompletedOnboarding: true,
+    theme: 'dark',
+    customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
+    projects: Object.fromEntries(folders.map((folder) => [folder, { hasTrustDialogAccepted: true }])),
+  });
+}
+
+/** The block appended to an account's `~/.profile`: which `claude`, and which API it talks to. */
+export function buildProfileBlock(stubUrl: string, apiKey: string, cliDir: string): string {
+  return [
+    '',
+    '# conversion carry-over smoke',
+    `export PATH=${shellQuote(cliDir)}:"$PATH"`,
+    `export ANTHROPIC_BASE_URL=${shellQuote(stubUrl)}`,
+    `export ANTHROPIC_API_KEY=${shellQuote(apiKey)}`,
+    'export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
+    'export DISABLE_AUTOUPDATER=1',
+    '',
+  ].join('\n');
+}
+
+/**
+ * The first request whose body has every marker of `wanted`, and whether it
+ * also has any of `forbidden`. A request is what the CLI sent in one piece, so
+ * its history is in the same body as the new turn.
+ */
+export function findTurnRequest(
+  requests: ReadonlyArray<{ body: string }>,
+  wanted: readonly string[],
+  forbidden: readonly string[],
+): { found: false } | { found: true; leaked: string[] } {
+  const matching = requests.filter((r) => wanted.every((marker) => r.body.includes(marker)));
+  if (matching.length === 0) return { found: false };
+  return { found: true, leaked: forbidden.filter((marker) => matching.some((r) => r.body.includes(marker))) };
+}
+
+// ---------------------------------------------------------------------------
+// The smoke
+// ---------------------------------------------------------------------------
+
+class SmokeSetupError extends Error {}
+
+const failures: string[] = [];
+
+function check(cond: boolean, label: string, seen?: unknown): void {
+  const suffix = seen === undefined ? '' : ` (observed: ${JSON.stringify(seen)?.slice(0, 300)})`;
+  if (cond) {
+    console.log(`  OK  ${label}${suffix}`);
+  } else {
+    console.log(`  FAIL  ${label}${suffix}`);
+    failures.push(label);
+  }
+}
+
+/** A measured fact that no assertion depends on. Printed in the OK form so the driver shows it. */
+function observe(label: string, value: unknown): void {
+  console.log(`  OK  observed: ${label}: ${JSON.stringify(value)}`);
+}
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, timeoutMs: number): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await delay(500);
+  }
+  return undefined;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function main(): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    if (err instanceof UsageError) {
+      console.error(`error: ${err.message}`);
+      console.error(USAGE);
+      return 2;
+    }
+    throw err;
+  }
+  if (parsed.kind === 'skip') {
+    console.log(`SKIP: ${USAGE} (needs two accounts without Claude Code state and the CLI in ${CLI_DIR})`);
+    return 0;
+  }
+  const { accountA, accountB } = parsed;
+  process.chdir('/');
+
+  const invokingName = os.userInfo().username;
+  for (const name of [invokingName, accountA, accountB]) {
+    const groups = Bun.spawnSync(['id', '-nG', name]);
+    if (groups.exitCode !== 0 || !isMemberOfGroup(groups.stdout.toString(), SHARED_GROUP)) {
+      console.error(`cannot run: '${name}' does not resolve or is not a member of '${SHARED_GROUP}'`);
+      return 2;
+    }
+  }
+  const pinnedVersionFile = Bun.file(`${CLI_DIR}/claude-version`);
+  if (!(await pinnedVersionFile.exists())) {
+    console.error(`cannot run: no pinned CLI at ${CLI_DIR} (this smoke runs in the verification container)`);
+    return 2;
+  }
+  const pinnedVersion = (await pinnedVersionFile.text()).trim();
+
+  // Must be set before any module that reads `serverConfig` at load time.
+  process.env.AUTH_MODE = 'multi-user';
+  const scratchResult = await createDisposableMultiUserHome('ac-carry-over-smoke-', { group: SHARED_GROUP });
+  if (!scratchResult.ok) {
+    console.error(`cannot run: cannot build the scratch root: ${scratchResult.reason}`);
+    return 2;
+  }
+  const scratchRoot = scratchResult.path;
+  const prevUmask = scratchResult.prevUmask;
+  const homeResult = await createDisposableMultiUserHome('ac-carry-over-smoke-home-', { group: SHARED_GROUP });
+  if (!homeResult.ok) {
+    process.umask(prevUmask);
+    await rm(scratchRoot, { recursive: true, force: true }).catch(() => {});
+    console.error(`cannot run: cannot build a disposable AGENT_CONSOLE_HOME: ${homeResult.reason}`);
+    return 2;
+  }
+  const home = homeResult.path;
+  process.env.AGENT_CONSOLE_HOME = home;
+
+  const { runAsUser, rmRecursiveAsUser } = await import('../../packages/server/src/services/privilege-elevation.js');
+
+  /** Run as an account, in its login shell; a non-zero exit is a setup failure. */
+  const must = async (username: string, command: string, stdin?: string): Promise<string> => {
+    const result = await runAsUser({ username, command, cwd: '/', stdin, timeoutMs: 60_000 });
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw new SmokeSetupError(`as ${username}: \`${command}\` exited ${result.exitCode}: ${result.stderr.trim()}`);
+    }
+    return result.stdout;
+  };
+
+  let stub: StubAnthropicApi | undefined;
+  let ctx: AppContext | undefined;
+  let shutdown: ((c: AppContext) => Promise<void>) | undefined;
+  let appServer: ReturnType<typeof Bun.serve> | undefined;
+  let scratchRepoCleanup: (() => Promise<void>) | undefined;
+  const sessionIds: string[] = [];
+  const safeDirPaths = new Set<string>();
+  /** Accounts this run wrote to, with their `~/.profile` as it was (null: there was none). */
+  const touched = new Map<string, string | null>();
+
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = (): Promise<void> => {
+    cleanupPromise ??= (async () => {
+      process.umask(prevUmask);
+      if (ctx) {
+        for (const sid of sessionIds) {
+          await ctx.sessionManager.deleteSession(sid).catch((err) => console.warn(`  cleanup: ${errorText(err)}`));
+        }
+        await shutdown?.(ctx).catch((err) => console.warn(`  cleanup: ${errorText(err)}`));
+      }
+      void appServer?.stop(true);
+      stub?.stop();
+
+      for (const target of buildSafeDirectoryTargets(accountA, accountB, invokingName)) {
+        const username = target.elevated ? target.username : null;
+        try {
+          const read = interpretGitConfigGetAll(
+            await runAsUser({ username, command: 'git config --global --get-all safe.directory', cwd: '/', timeoutMs: 30_000 }),
+          );
+          if (!read.ok) throw new Error(read.reason);
+          for (const value of findSafeDirectoryResidue(read.lines, [...safeDirPaths], [scratchRoot, home])) {
+            await runAsUser({ username, command: buildSafeDirectoryUnsetCommand(value), cwd: '/', timeoutMs: 30_000 });
+          }
+        } catch (err) {
+          console.warn(`  cleanup: safe.directory of ${target.username}: ${errorText(err)}`);
+        }
+      }
+
+      for (const [account, profile] of touched) {
+        try {
+          const userHome = (await must(account, 'printf %s "$HOME"')).trim();
+          await rmRecursiveAsUser(path.join(userHome, '.claude'), account, { timeoutMs: 60_000 });
+          await rmRecursiveAsUser(path.join(userHome, '.claude.json'), account, { timeoutMs: 60_000 });
+          if (profile === null) await rmRecursiveAsUser(path.join(userHome, '.profile'), account, { timeoutMs: 60_000 });
+          else await must(account, 'cat > "$HOME/.profile"', profile);
+        } catch (err) {
+          console.warn(`  cleanup: ${account}'s home: ${errorText(err)}`);
+        }
+      }
+
+      for (const dir of [home, scratchRoot]) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        for (const account of [accountA, accountB]) {
+          await rmRecursiveAsUser(dir, account, { timeoutMs: 60_000 }).catch(() => {});
+          await rm(dir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      await scratchRepoCleanup?.().catch(() => {});
+    })();
+    return cleanupPromise;
+  };
+  process.on('SIGINT', () => void cleanup().then(() => process.exit(130)));
+
+  try {
+    const { lookupOsUser } = await import('../../packages/server/src/services/os-user-lookup.js');
+    const osUserA = await lookupOsUser(accountA);
+    const osUserB = await lookupOsUser(accountB);
+    if (!osUserA || !osUserB) throw new SmokeSetupError('both accounts must exist; this smoke creates none');
+    for (const account of [accountA, accountB]) {
+      if (account === invokingName) throw new SmokeSetupError(`'${account}' is the invoking user; nothing would be elevated`);
+      const state = (await must(account, 'ls -d "$HOME/.claude" "$HOME/.claude.json" 2>/dev/null || true')).trim();
+      if (state !== '') {
+        throw new SmokeSetupError(`${account} already has Claude Code state (${state}); this smoke writes and removes it`);
+      }
+    }
+
+    // ---- The CLI and the stub ----
+    stub = startStubAnthropicApi();
+    const api_ = stub;
+    for (const account of [accountA, accountB]) {
+      // A failed read throws: taken for "no profile", the cleanup would delete the file.
+      const hasProfile = (await must(account, 'if [ -e "$HOME/.profile" ]; then echo yes; fi')).trim() === 'yes';
+      touched.set(account, hasProfile ? await must(account, 'cat "$HOME/.profile"') : null);
+      await must(account, 'cat >> "$HOME/.profile"', buildProfileBlock(stub.baseUrl, STUB_API_KEY, CLI_DIR));
+      const version = (await must(account, 'claude --version')).trim();
+      observe(`claude --version as ${account}`, version);
+      check(version.startsWith(`${pinnedVersion} `), `${account}'s claude is the pinned ${pinnedVersion}`, version);
+    }
+    const sdkPackage = Bun.resolveSync(
+      '@anthropic-ai/claude-agent-sdk',
+      path.join(import.meta.dir, '../../packages/embedded-agent/src'),
+    );
+    const sdkMeta = (await Bun.file(path.join(path.dirname(sdkPackage), 'package.json')).json()) as {
+      version: string;
+      claudeCodeVersion: string;
+    };
+    observe('the embedded engine uses the SDK and its bundled CLI', `${sdkMeta.version} / ${sdkMeta.claudeCodeVersion}`);
+
+    // ---- The server, in this process ----
+    const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');
+    shutdown = shutdownAppContext;
+    const { api } = await import('../../packages/server/src/routes/api.js');
+    const { onApiError } = await import('../../packages/server/src/lib/error-handler.js');
+    const { createMcpApp } = await import('../../packages/server/src/mcp/mcp-server.js');
+    const { createScratchGitRepo } = await import('../../packages/server/src/__tests__/utils/scratch-git.js');
+    const { MultiUserMode } = await import('../../packages/server/src/services/user-mode.js');
+    const { bunPtyProvider } = await import('../../packages/server/src/lib/pty-provider.js');
+    const { createDatabaseForTest } = await import('../../packages/server/src/database/connection.js');
+    const { SqliteUserRepository } = await import('../../packages/server/src/repositories/sqlite-user-repository.js');
+    const { createWorktreeWithSession } = await import('../../packages/server/src/services/worktree-creation-service.js');
+    const { deleteWorktree } = await import('../../packages/server/src/services/worktree-deletion-service.js');
+    const { readLiveConversation } = await import('../../packages/server/src/services/claude-live-session.js');
+    const { CLAUDE_SDK_AGENT_ID } = await import('../../packages/server/src/services/embedded-agents/claude-sdk-builtin.js');
+    const serverSrcDir = path.join(import.meta.dir, '../../packages/server/src');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { Hono } = (await import(Bun.resolveSync('hono', serverSrcDir))) as { Hono: new () => any };
+
+    let mcpBaseUrl = '';
+    const userRepoDb = await createDatabaseForTest();
+    const context = await createTestContext({
+      userMode: await MultiUserMode.create(bunPtyProvider, new SqliteUserRepository(userRepoDb)),
+      getMcpBaseUrl: () => mcpBaseUrl,
+    });
+    ctx = context;
+    const userA = await context.userRepository.upsertByOsUid(osUserA.uid, accountA, osUserA.homeDir);
+    await context.userRepository.upsertByOsUid(osUserB.uid, accountB, osUserB.homeDir);
+    context.userMode.authenticate = () => userA;
+
+    const app = new Hono();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    app.use('*', async (c: any, next: any) => {
+      c.set('appContext', context);
+      await next();
+    });
+    app.onError(onApiError);
+    app.route('/api', api);
+    app.route(
+      '',
+      createMcpApp({
+        sessionManager: context.sessionManager,
+        repositoryManager: context.repositoryManager,
+        agentManager: context.agentManager,
+        agentDirectory: context.agentDirectory,
+        timerManager: context.timerManager,
+        conditionalWakeupManager: context.conditionalWakeupManager,
+        interactiveProcessManager: context.interactiveProcessManager,
+        worktreeService: context.worktreeService,
+        annotationService: context.annotationService,
+        interSessionMessageService: context.interSessionMessageService,
+        suggestSessionMetadata: context.suggestSessionMetadata,
+        createWorktreeWithSession,
+        deleteWorktree,
+        userRepository: context.userRepository,
+        artifactRepository: context.artifactRepository,
+        bookmarkRepository: context.bookmarkRepository,
+        broadcastToApp: context.broadcastToApp,
+        fetchPullRequestUrl: context.fetchPullRequestUrl,
+        findOpenPullRequest: context.findOpenPullRequest,
+        mcpTokenRegistry: context.mcpTokenRegistry,
+      }),
+    );
+    appServer = Bun.serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
+    mcpBaseUrl = `http://127.0.0.1:${appServer.port}/mcp`;
+
+    const request = async (method: string, url: string, body?: unknown): Promise<{ status: number; body: unknown }> => {
+      const res: Response = await app.request(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+
+    // ---- Scratch repository bound to account B as its shared account ----
+    const scratch = await createScratchGitRepo({ parentDir: path.join(scratchRoot, 'repo'), name: 'r-' });
+    scratchRepoCleanup = () => scratch.cleanup();
+    // `mkdtemp` made the top directory 0700; open it to the group only.
+    Bun.spawnSync(['chmod', '-R', 'g+rwX', scratch.dir]);
+    safeDirPaths.add(scratch.dir);
+    const registered = await request('POST', '/api/repositories', { path: scratch.dir });
+    const repo = (registered.body as { repository?: { id: string; path: string } }).repository;
+    if (registered.status !== 201 || !repo) {
+      throw new SmokeSetupError(`registering the repository returned ${registered.status}: ${JSON.stringify(registered.body)}`);
+    }
+    safeDirPaths.add(repo.path);
+    const shared = await request('POST', '/api/shared-accounts', { username: accountB });
+    const bound = await request('PATCH', `/api/repositories/${repo.id}`, { sharedAccountUsername: accountB });
+    if (shared.status !== 201 || bound.status !== 200) {
+      throw new SmokeSetupError(`binding ${accountB} returned ${shared.status} / ${bound.status}`);
+    }
+    await context.worktreeService.bootstrapSafeDirectoryForUser(accountB, repo.path);
+
+    // ---- Two worktrees (one per session), then each account's CLI config ----
+    const makeWorktree = async (branch: string): Promise<{ branch: string; path: string }> => {
+      const result = await createWorktreeWithSession(
+        {
+          repoPath: repo.path,
+          repoId: repo.id,
+          branch,
+          baseBranch: 'main',
+          useRemote: false,
+          autoStartSession: false,
+          context: { createdBy: userA.id },
+          requestUsername: accountA,
+        },
+        context.sessionManager,
+        context.worktreeService,
+      );
+      if (!result.success || !result.worktree) throw new SmokeSetupError(`creating worktree ${branch} failed: ${result.error}`);
+      safeDirPaths.add(result.worktree.path);
+      return { branch: result.worktree.branch, path: result.worktree.path };
+    };
+    const terminalTree = await makeWorktree('smoke-carry-terminal');
+    const embeddedTree = await makeWorktree('smoke-carry-embedded');
+    const folders = [repo.path, terminalTree.path, embeddedTree.path];
+    for (const account of [accountA, accountB]) {
+      await must(
+        account,
+        'umask 077; cat > "$HOME/.claude.json"',
+        buildClaudeConfig(STUB_API_KEY, [...new Set(folders.flatMap((f) => [f, realpathSync(f)]))]),
+      );
+    }
+
+    /** Wait for a request carrying every marker, then report which forbidden ones it also carries. */
+    const turnRequest = async (since: number, wanted: string[], forbidden: string[], timeoutMs = 90_000) =>
+      (await waitFor(() => {
+        const found = findTurnRequest(api_.requests.slice(since), wanted, forbidden);
+        return found.found ? found : undefined;
+      }, timeoutMs)) ?? ({ found: false } as const);
+
+    // =======================================================================
+    console.log('==> (1) terminal agent: a turn, /clear, one turn, convert, resume as the shared account');
+    const terminal = await context.sessionManager.createSession(
+      {
+        type: 'worktree',
+        repositoryId: repo.id,
+        worktreeId: terminalTree.branch,
+        locationPath: terminalTree.path,
+        agentId: 'claude-code-builtin',
+      },
+      { createdBy: userA.id },
+    );
+    sessionIds.push(terminal.id);
+    const agentWorkerId = terminal.workers.find((w) => w.type === 'agent')?.id;
+    if (!agentWorkerId) throw new SmokeSetupError('the terminal session has no agent worker');
+    const agentWorker = () => {
+      const worker = context.sessionManager.getWorker(terminal.id, agentWorkerId);
+      return worker?.type === 'agent' ? worker : undefined;
+    };
+    const liveRecord = async (username: string) => {
+      const pty = agentWorker()?.pty;
+      if (!pty) return undefined;
+      const live = await readLiveConversation({ username, ptyPid: pty.pid, cwd: terminalTree.path, timeoutMs: 20_000 });
+      return live.kind === 'live' ? live.sessionId : undefined;
+    };
+    const screen = async (): Promise<string> => {
+      const history = await context.sessionManager.getWorkerOutputHistory(terminal.id, agentWorkerId);
+      // eslint-disable-next-line no-control-regex
+      return (history?.data ?? '').replace(/\x1b\[[0-9;?<>]*[a-zA-Z]/g, ' ').replace(/\s+/g, ' ').slice(-1500);
+    };
+    const type = async (text: string): Promise<void> => {
+      context.sessionManager.writeWorkerInput(terminal.id, agentWorkerId, text);
+      await delay(1000);
+      context.sessionManager.writeWorkerInput(terminal.id, agentWorkerId, '\r');
+    };
+    /** Type a turn and wait until the CLI has sent it and had time to store the reply. */
+    const turn = async (text: string, forbidden: string[]) => {
+      const since = api_.requests.length;
+      await type(text);
+      const sent = await turnRequest(since, [text], forbidden);
+      if (!sent.found) throw new SmokeSetupError(`the CLI never sent '${text}'. Terminal: ${await screen()}`);
+      await delay(6000);
+      return sent;
+    };
+    const waitForPrompt = async (username: string): Promise<string> => {
+      const id = await waitFor(() => liveRecord(username), 90_000);
+      if (id === undefined) throw new SmokeSetupError(`no running CLI seen as ${username}. Terminal: ${await screen()}`);
+      await delay(6000);
+      return id;
+    };
+
+    const assignedId = await waitForPrompt(accountA);
+    await turn('TURN-BEFORE-CLEAR', []);
+    await type('/clear');
+    const liveId = await waitFor(async () => {
+      const id = await liveRecord(accountA);
+      return id !== undefined && id !== assignedId ? id : undefined;
+    }, 60_000);
+    if (liveId === undefined) throw new SmokeSetupError(`/clear did not start a new conversation. Terminal: ${await screen()}`);
+    await delay(3000);
+    const afterClear = await turn('TURN-AFTER-CLEAR', ['TURN-BEFORE-CLEAR']);
+    check(afterClear.leaked.length === 0, "the previous owner's turn after /clear does not carry the earlier turn", afterClear.leaked);
+
+    // ---- (2) the record of the running CLI ----
+    const storedId = agentWorker()?.sdkSessionId;
+    const recordId = await liveRecord(accountA);
+    check(storedId === assignedId, 'the server still holds the id it assigned at spawn', { storedId, assignedId });
+    check(
+      recordId === liveId && recordId !== storedId,
+      `(2) the production reader, as ${accountA} through real elevation, reads the post-/clear conversation from the live record`,
+      { recordId, storedId },
+    );
+    const sessionsDir = (await must(accountA, 'stat -c "%a %U" "$HOME/.claude/sessions"')).trim();
+    check(sessionsDir === `700 ${accountA}`, '(2) the record directory is mode 0700, owned by the previous owner', sessionsDir);
+    let unelevated: string;
+    try {
+      unelevated = `readable: ${readdirSync(path.join(osUserA.homeDir, '.claude', 'sessions')).join(',')}`;
+    } catch (err) {
+      unelevated = (err as NodeJS.ErrnoException).code ?? errorText(err);
+    }
+    check(unelevated === 'EACCES', '(2) negative control: the service user cannot list it without elevation', unelevated);
+
+    // ---- Negative control: nothing to resume before the conversion ----
+    const resumeBefore = await runAsUser({
+      username: accountB,
+      command: `claude -p --resume ${shellQuote(liveId)} NEGATIVE-CONTROL-PROBE </dev/null`,
+      cwd: terminalTree.path,
+      timeoutMs: 60_000,
+    });
+    check(
+      resumeBefore.exitCode !== 0 && `${resumeBefore.stdout}${resumeBefore.stderr}`.includes('No conversation found'),
+      `negative control: before conversion ${accountB} cannot resume the conversation`,
+      { exitCode: resumeBefore.exitCode, output: `${resumeBefore.stdout}${resumeBefore.stderr}`.trim().slice(0, 150) },
+    );
+
+    // ---- Convert ----
+    let since = api_.requests.length;
+    const converted = await request('POST', `/api/sessions/${terminal.id}/convert-to-shared`);
+    const convertedBody = converted.body as { outcome?: string; error?: string } | null;
+    check(
+      converted.status === 200 && convertedBody?.outcome === 'converted',
+      'the conversion through the real route reports converted',
+      { status: converted.status, outcome: convertedBody?.outcome, error: convertedBody?.error },
+    );
+
+    const delivered = await turnRequest(since, [DIGEST_TAG], [], 150_000);
+    if (!delivered.found) {
+      check(false, `(1) ${accountB}'s resumed CLI sends the completion notice`, await screen());
+    } else {
+      const history = findTurnRequest(api_.requests.slice(since), [DIGEST_TAG, 'TURN-AFTER-CLEAR'], ['TURN-BEFORE-CLEAR']);
+      check(history.found, `(1) ${accountB}'s first request after conversion carries the post-/clear turn`);
+      check(history.found && history.leaked.length === 0, '(1) and not the turn from before /clear');
+      observe(
+        'the completion text itself is inline in that request',
+        findTurnRequest(api_.requests.slice(since), ['The conversion is complete'], []).found,
+      );
+      await delay(8000);
+      check((await liveRecord(accountB)) === liveId, `(1) ${accountB}'s running CLI is on the carried conversation`);
+      since = api_.requests.length;
+      const next = await turn('TURN-AFTER-CONVERSION', ['TURN-BEFORE-CLEAR']);
+      const withHistory = findTurnRequest(api_.requests.slice(since), ['TURN-AFTER-CONVERSION', 'TURN-AFTER-CLEAR'], []);
+      check(withHistory.found && next.leaked.length === 0, '(1) its next typed turn carries the post-/clear turn only');
+    }
+
+    // ---- The copy, on the real filesystem ----
+    const transcript = `${liveId}.jsonl`;
+    const stat = (
+      await must(accountB, `find "$HOME/.claude/projects" -name ${shellQuote(transcript)} -exec stat -c '%U %a %h' {} +`)
+    ).trim();
+    check(stat === `${accountB} 600 1`, `the copied transcript is ${accountB}'s own file: owner, mode 0600, one link`, stat);
+    const staging = (await must(accountB, "find \"$HOME/.claude\" -name '.ac-carry-*'")).trim();
+    check(staging === '', 'no staging is left in the shared account', staging);
+    const original = (await must(accountA, `find "$HOME/.claude/projects" -name ${shellQuote(transcript)}`)).trim();
+    check(original !== '', "the previous owner's transcript is still there", original !== '');
+
+    // =======================================================================
+    console.log('==> embedded claude-sdk worker: a turn, convert, resume, another turn');
+    try {
+      const embedded = await context.sessionManager.createSession(
+        {
+          type: 'worktree',
+          repositoryId: repo.id,
+          worktreeId: embeddedTree.branch,
+          locationPath: embeddedTree.path,
+          agentId: 'claude-code-builtin',
+          embeddedAgentId: CLAUDE_SDK_AGENT_ID,
+        },
+        { createdBy: userA.id },
+      );
+      sessionIds.push(embedded.id);
+      const workerId = embedded.workers.find((w) => w.type === 'embedded-agent')?.id;
+      if (!workerId) throw new SmokeSetupError('the embedded session has no embedded worker');
+      const events = async (): Promise<Array<{ type?: string; state?: string }>> => {
+        const history = await context.sessionManager.getWorkerOutputHistory(embedded.id, workerId);
+        return (history?.data ?? '').split('\n').flatMap((line) => {
+          try {
+            return [JSON.parse(line) as { type?: string; state?: string }];
+          } catch {
+            return [];
+          }
+        });
+      };
+      const subprocessPid = (): number | null => {
+        const worker = context.sessionManager.getWorker(embedded.id, workerId);
+        return worker?.type === 'embedded-agent' ? (worker.subprocess?.pid ?? null) : null;
+      };
+      const embeddedTurn = async (text: string) => {
+        const seen = (await events()).length;
+        const from = api_.requests.length;
+        const sent = await context.sessionManager.sendEmbeddedAgentUserMessage(embedded.id, workerId, text);
+        if (!sent.ok) throw new SmokeSetupError(`sending '${text}' failed: ${sent.code} ${sent.error}`);
+        const idle = await waitFor(async () => {
+          const fresh = (await events()).slice(seen);
+          const broken = fresh.find((e) => e.type === 'fatal' || e.type === 'turn-error');
+          if (broken) throw new SmokeSetupError(`turn '${text}' failed: ${JSON.stringify(broken)}`);
+          return fresh.some((e) => e.type === 'state' && e.state === 'idle') ? true : undefined;
+        }, 120_000);
+        const request_ = await turnRequest(from, [text], [], 5_000);
+        if (!idle || !request_.found) throw new SmokeSetupError(`turn '${text}' did not reach the stub and end`);
+        return from;
+      };
+
+      await context.sessionManager.activateEmbeddedAgentWorker(embedded.id, workerId);
+      await embeddedTurn('EMBEDDED-TURN-ONE');
+      const embeddedSince = api_.requests.length;
+      const embeddedConverted = await request('POST', `/api/sessions/${embedded.id}/convert-to-shared`);
+      const embeddedOutcome = (embeddedConverted.body as { outcome?: string } | null)?.outcome;
+      check(
+        embeddedConverted.status === 200 && embeddedOutcome === 'converted',
+        'the embedded session converts',
+        { status: embeddedConverted.status, outcome: embeddedOutcome },
+      );
+
+      // How the completion notice reaches an embedded worker on resume.
+      const notice = await turnRequest(embeddedSince, [DIGEST_TAG], [], 60_000);
+      observe('A5(c): the worker has a running subprocess after the resume', subprocessPid() !== null);
+      observe('A5(c): the completion notice reached the model without any user input', notice.found);
+      observe(
+        'A5(c): that request carries the pre-conversion turn',
+        notice.found && findTurnRequest(api_.requests.slice(embeddedSince), [DIGEST_TAG, 'EMBEDDED-TURN-ONE'], []).found,
+      );
+      observe('A5(c): event types in the worker log after conversion (last 8)', (await events()).slice(-8).map((e) => e.type));
+
+      if (notice.found) await delay(5000);
+      else await context.sessionManager.activateEmbeddedAgentWorker(embedded.id, workerId);
+      const secondSince = await embeddedTurn('EMBEDDED-TURN-TWO');
+      check(
+        findTurnRequest(api_.requests.slice(secondSince), ['EMBEDDED-TURN-TWO', 'EMBEDDED-TURN-ONE'], []).found,
+        `the embedded worker's next turn, as ${accountB}, carries the turn from before the conversion`,
+      );
+      observe(
+        'A5(c): the completion notice is in the history of that turn',
+        findTurnRequest(api_.requests.slice(secondSince), ['EMBEDDED-TURN-TWO', DIGEST_TAG], []).found,
+      );
+    } catch (err) {
+      check(false, 'the embedded claude-sdk part ran to its end', errorText(err));
+    }
+  } catch (err) {
+    console.log(`  FAIL  the smoke could not finish: ${errorText(err)}`);
+    console.error(err);
+    await cleanup();
+    return err instanceof SmokeSetupError && failures.length === 0 ? 2 : 1;
+  }
+
+  await cleanup();
+  console.log(
+    failures.length === 0
+      ? 'PASSED: the conversation carried over to the shared account'
+      : `FAILED: ${failures.length} assertion(s): ${failures.join('; ')}`,
+  );
+  return failures.length === 0 ? 0 : 1;
+}
+
+if (import.meta.main) {
+  main().then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(err);
+      process.exit(2);
+    },
+  );
+}
