@@ -13,8 +13,10 @@
  * A restriction that cannot be enforced is never dropped silently: it is
  * either translated or parsing throws {@link SandboxSettingsError}. That
  * covers a file that is not a JSON object (an empty or whitespace-only file
- * is an empty layer), a deny-side key with the wrong shape, a deny rule for a
- * modeled tool in an unrecognized form, a filesystem deny with no resolvable
+ * is an empty layer), a present `permissions`, `sandbox`,
+ * `sandbox.filesystem` or `sandbox.network` that is not an object, a present
+ * `sandbox.enabled` that is not a boolean, a deny-side key with the wrong
+ * shape, a deny rule for a modeled tool in an unrecognized form, a filesystem deny with no resolvable
  * base, and a write-side deny using a glob the sandbox runtime does not
  * enforce. Allow-side entries that cannot be used are ignored, which only
  * makes the policy narrower.
@@ -131,6 +133,18 @@ export function parseSettingsObject(rawJson: string | null, filePath: string): R
     throw new SandboxSettingsError(filePath, 'the file does not contain a JSON object');
   }
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * A block that holds restrictions: absent is undefined; anything but a plain
+ * object throws, without looking at what it contains.
+ */
+function readContainer(value: unknown, key: string, filePath: string): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new SandboxSettingsError(filePath, `"${key}" must be an object`);
+  }
+  return value as Record<string, unknown>;
 }
 
 /** A deny-side list: absent is empty; any other shape than an array of strings throws. */
@@ -474,15 +488,18 @@ export function parseClaudeSettingsLayer(
   const obj = parseSettingsObject(rawJson, filePath);
   if (obj === null) return layer;
 
-  const sandbox = obj.sandbox;
-  if (typeof sandbox === 'object' && sandbox !== null) {
-    const s = sandbox as Record<string, unknown>;
-    if (typeof s.enabled === 'boolean') layer.sandboxEnabled = s.enabled;
+  const s = readContainer(obj.sandbox, 'sandbox', filePath);
+  if (s !== undefined) {
+    if (s.enabled !== undefined) {
+      if (typeof s.enabled !== 'boolean') {
+        throw new SandboxSettingsError(filePath, '"sandbox.enabled" must be a boolean');
+      }
+      layer.sandboxEnabled = s.enabled;
+    }
     if (typeof s.failIfUnavailable === 'boolean') layer.sandboxFailIfUnavailable = s.failIfUnavailable;
 
-    const filesystem = s.filesystem;
-    if (typeof filesystem === 'object' && filesystem !== null) {
-      const f = filesystem as Record<string, unknown>;
+    const f = readContainer(s.filesystem, 'sandbox.filesystem', filePath);
+    if (f !== undefined) {
       for (const key of ['denyRead', 'denyWrite'] as const) {
         const name = `sandbox.filesystem.${key}`;
         for (const entry of readDenyList(f[key], name, filePath)) {
@@ -503,9 +520,8 @@ export function parseClaudeSettingsLayer(
       }
     }
 
-    const network = s.network;
-    if (typeof network === 'object' && network !== null) {
-      const n = network as Record<string, unknown>;
+    const n = readContainer(s.network, 'sandbox.network', filePath);
+    if (n !== undefined) {
       layer.network.allowedDomains.push(...readAllowList(n.allowedDomains));
       layer.network.deniedDomains.push(
         ...readDenyList(n.deniedDomains, 'sandbox.network.deniedDomains', filePath),
@@ -513,9 +529,8 @@ export function parseClaudeSettingsLayer(
     }
   }
 
-  const permissions = obj.permissions;
-  if (typeof permissions === 'object' && permissions !== null) {
-    const p = permissions as Record<string, unknown>;
+  const p = readContainer(obj.permissions, 'permissions', filePath);
+  if (p !== undefined) {
     applyPermissionRules(layer, 'allow', p.allow, anchors, filePath);
     applyPermissionRules(layer, 'deny', p.deny, anchors, filePath);
     applyPermissionRules(layer, 'ask', p.ask, anchors, filePath);

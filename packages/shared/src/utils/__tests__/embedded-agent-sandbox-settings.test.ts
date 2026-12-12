@@ -530,3 +530,51 @@ describe('wrong shapes', () => {
     expect(() => parse(settings([1]))).not.toThrow();
   });
 });
+
+describe('wrong shapes: containers and sandbox.enabled', () => {
+  const CONTAINERS: Array<[key: string, settings: (value: unknown) => unknown]> = [
+    ['permissions', (v) => ({ permissions: v })],
+    ['sandbox', (v) => ({ sandbox: v })],
+    ['sandbox.filesystem', (v) => ({ sandbox: { filesystem: v } })],
+    ['sandbox.network', (v) => ({ sandbox: { network: v } })],
+  ];
+
+  function errorMessage(value: unknown): string {
+    try {
+      parse(value);
+    } catch (error) {
+      expect(error).toBeInstanceOf(SandboxSettingsError);
+      return error instanceof Error ? error.message : '';
+    }
+    throw new Error('expected the settings to be refused');
+  }
+
+  describe.each(CONTAINERS)('%s', (key, settings) => {
+    test.each([
+      ['an empty array', []],
+      ['an array', ['secret-value']],
+      ['null', null],
+      ['a string', 'secret-value'],
+      ['a number', 12345],
+      ['a boolean', true],
+    ])('%s throws, naming the key and the file but not the value', (_name, value) => {
+      const message = errorMessage(settings(value));
+      expect(message).toContain(`"${key}" must be an object`);
+      expect(message).toContain('/settings/project.json');
+      expect(message).not.toContain('secret-value');
+      expect(message).not.toContain('12345');
+    });
+  });
+
+  test.each(['true', 1, null])('sandbox.enabled as %j throws and is never coerced', (value) => {
+    const message = errorMessage({ sandbox: { enabled: value } });
+    expect(message).toContain('"sandbox.enabled" must be a boolean');
+    expect(message).toContain('/settings/project.json');
+  });
+
+  test('absent containers and an absent enabled resolve to an empty layer', () => {
+    for (const settings of [{}, { sandbox: {} }, { permissions: {} }, { sandbox: { filesystem: {}, network: {} } }]) {
+      expect(parse(settings)).toEqual(emptyLayer());
+    }
+  });
+});

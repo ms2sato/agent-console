@@ -107,6 +107,8 @@ A restriction the resolver cannot enforce is either translated or the resolution
 **What fails the resolution.**
 
 - A settings file that is not a JSON object. An absent, empty or whitespace-only file is an empty layer.
+- A present `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` that is not an object, whatever it contains.
+- A present `sandbox.enabled` that is not a boolean. A string is never coerced.
 - A present deny-side key that is not an array of strings: `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite`, `sandbox.network.deniedDomains`. Wrong shapes on allow-side keys are ignored.
 - A `permissions.deny` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognized form, including the bare tool name (except `Bash`). Bare `Bash` in deny or ask matches every command; `Write(<path>)` is translated like `Edit(<path>)`. Denies for other tools are ignored.
 - A `sandbox.filesystem` deny entry with no resolvable path.
@@ -145,8 +147,9 @@ The check applies to the entry as written, not to the resolved path, because a d
 Check every host user's settings for these before deploying. Each makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse:
 
 1. A settings file with broken JSON (previously: no rules from that file were applied).
-2. A bare `Read` / `Edit` / `Write` / `WebFetch` in deny, or another untranslatable deny form or wrong shape.
-3. A glob in an `Edit` / `Write` / `denyWrite` deny, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
+2. A bare `Read` / `Edit` / `Write` / `WebFetch` in deny, or another untranslatable deny form or wrong-shaped deny key.
+3. A `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` that is not an object, or a non-boolean `sandbox.enabled` such as `"true"` (previously ignored).
+4. A glob in an `Edit` / `Write` / `denyWrite` deny, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
 
 ## The per-command config file's lifetime
 
