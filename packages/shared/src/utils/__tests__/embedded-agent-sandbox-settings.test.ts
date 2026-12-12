@@ -609,6 +609,14 @@ describe('wrong shapes: containers and sandbox.enabled', () => {
   });
 });
 
+// Measured reach, per mutation:
+// - "no ask skip for file and web tools": here, every "as an ask for a file or web tool is not
+//   translated" case, and 'a well-formed ask for a tool with no ask-side mapping is ignored'
+// - "a Bash ask is skipped too": here, both "throws as an ask rule" cases (' Bash(rm:*)', 'Bash()')
+// - "the skip applies to deny too": here, the five "still throws as a deny rule" cases; also cases
+//   in 'deny rules that must not be dropped' ('a deny of the form Read throws, ...'), 'write-side
+//   deny globs' ('Edit deny > **/name throws') and the permission-rule translation table
+// - "the tool name is not trimmed": here, '" Bash(rm:*)" throws as an ask rule, ...'
 describe('ask rules that must not be dropped', () => {
   test.each([' Bash(rm:*)', 'Bash()'])(
     '%j throws as an ask rule, naming the rule and the file',
