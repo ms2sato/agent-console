@@ -8,6 +8,7 @@ import {
   killAsUser,
   killProcessGroupAsUser,
   isProcessGroupAliveAsUser,
+  isProcessGroupGoneAsUser,
   discoverElevatedPgid,
   spawnAsUser,
   buildSpawnArgs,
@@ -1870,6 +1871,46 @@ describe('privilege-elevation', () => {
       const result = await killProcessGroupAsUser(5, 'SIGTERM', 'alice', { runAsUserImpl: impl });
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toBe('no such process');
+    });
+  });
+
+  describe('isProcessGroupGoneAsUser', () => {
+    const answering = (result: Partial<RunAsUserResult>): typeof runAsUser => {
+      return async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false, ...result });
+    };
+    const noSuchProcess = 'sh: 1: kill: No such process\n\nAC_KILL:1\n';
+
+    it('runs "kill -s 0" on the group as the user, with the given bound', async () => {
+      const captured: RunAsUserOpts[] = [];
+      const impl: typeof runAsUser = async (opts) => {
+        captured.push(opts);
+        return { stdout: 'AC_KILL:0\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      };
+
+      await isProcessGroupGoneAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0]).toMatchObject({ username: 'alice', cwd: '/', timeoutMs: 777 });
+      expect(captured[0].command).toContain('kill -s 0 -- -4321');
+    });
+
+    for (const [when, result, gone] of [
+      ['kill found no such process', { stdout: noSuchProcess }, true],
+      ['the group has a member', { stdout: 'AC_KILL:0\n' }, false],
+      ['kill may not signal it', { stdout: 'kill: Operation not permitted\nAC_KILL:1\n' }, false],
+      ['the probe never ran', { exitCode: 1, stderr: 'a password is required\n' }, false],
+      ['the refusal names a missing process', { exitCode: 1, stderr: 'No such process\n' }, false],
+      ['the probe timed out', { stdout: noSuchProcess, exitCode: 137, timedOut: true }, false],
+    ] as const) {
+      it(`is ${gone} when ${when}`, async () => {
+        expect(await isProcessGroupGoneAsUser(5, 'alice', { runAsUserImpl: answering(result) })).toBe(gone);
+      });
+    }
+
+    it('refuses a group id that is not a positive integer', async () => {
+      for (const bad of [0, -1, 1.5]) {
+        await expect(isProcessGroupGoneAsUser(bad, 'alice', { runAsUserImpl: answering({}) })).rejects.toThrow('positive integer');
+      }
     });
   });
 

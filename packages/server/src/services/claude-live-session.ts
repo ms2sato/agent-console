@@ -9,7 +9,9 @@
  * falls back to the transcripts. It is read as the previous owner, and counts
  * only when its process is alive, is inside the worker's PTY process tree,
  * started when the record says it did, and works in the worker's directory.
- * Needs `/proc`; without it no record is accepted.
+ * A process below one that has a record of its own, accepted or not, is a
+ * `claude` that CLI started, never the worker's. Needs `/proc`; without it no
+ * record is accepted.
  */
 
 import { runAsUser } from './privilege-elevation.js';
@@ -42,7 +44,8 @@ function script(ptyPid: number, cwd: string): string {
   return [
     CLAUDE_HOME_ASSIGNMENT,
     'for f in "$H"/sessions/*.json; do',
-    '  [ -f "$f" ] && [ -r "$f" ] || continue',
+    // An unreadable file still says that its process is a CLI.
+    '  [ -f "$f" ] || continue',
     '  pid=${f##*/}; pid=${pid%.json}',
     '  case "$pid" in \'\'|*[!0-9]*) continue ;; esac',
     '  [ -r "/proc/$pid/stat" ] || continue',
@@ -57,7 +60,7 @@ function script(ptyPid: number, cwd: string): string {
     '  [ "$inside" -eq 1 ] || continue',
     `  start=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)`,
     `  printf 'AC_PROC:%s:%s:%s\\n' "$pid" "$start" "$chain"`,
-    `  printf 'AC_RECORD:%s\\n' "$(tr -d '\\n' < "$f")"`,
+    `  printf 'AC_RECORD:%s\\n' "$([ -r "$f" ] && tr -d '\\n' < "$f")"`,
     'done',
     `printf 'AC_CWD:%s\\n' "$(cd ${shellEscape(cwd)} 2>/dev/null && pwd -P)"`,
     `echo ${SCRIPT_END_MARKER}`,
@@ -93,6 +96,19 @@ function acceptRecord(
   return { pid, chain: proc.chain, sessionId, dialogOpen: status === 'waiting' && waitingFor === 'dialog open' };
 }
 
+/** A file whose start time is another's was left by an earlier process with the same id. */
+function isLeftOver(text: string, startTime: string): boolean {
+  let record: unknown;
+  try {
+    record = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (typeof record !== 'object' || record === null) return false;
+  const { procStart } = record as Record<string, unknown>;
+  return (typeof procStart === 'string' || typeof procStart === 'number') && String(procStart) !== startTime;
+}
+
 export async function readLiveConversation(input: ReadLiveConversationInput): Promise<LiveConversation> {
   const { username, ptyPid, cwd, timeoutMs, runAsUserImpl } = input;
   if (!Number.isInteger(ptyPid) || ptyPid <= 1) return { kind: 'none' };
@@ -105,21 +121,28 @@ export async function readLiveConversation(input: ReadLiveConversationInput): Pr
   const physical = result.lines.find((line) => line.startsWith('AC_CWD:'))?.slice('AC_CWD:'.length);
   const cwds = new Set([cwd, ...(physical ? [physical] : [])]);
   const accepted: AcceptedRecord[] = [];
+  /** Every process of the tree with a record of its own, whether or not it is accepted. */
+  const owners = new Set<number>();
   let proc: { pid: number; startTime: string; chain: number[] } | null = null;
   for (const line of result.lines) {
     if (line.startsWith('AC_PROC:')) {
       const [pid, startTime, chain] = line.slice('AC_PROC:'.length).split(':');
       proc = { pid: Number(pid), startTime, chain: chain.split(',').filter(Boolean).map(Number) };
     } else if (line.startsWith('AC_RECORD:') && proc) {
-      const record = acceptRecord(line.slice('AC_RECORD:'.length), proc, cwds);
+      const text = line.slice('AC_RECORD:'.length);
+      if (!isLeftOver(text, proc.startTime)) owners.add(proc.pid);
+      const record = acceptRecord(text, proc, cwds);
       if (record) accepted.push(record);
       proc = null;
     }
   }
 
-  // A `claude` the agent started itself sits below the worker's own CLI.
+  // A `claude` the agent started itself sits below the worker's own CLI. A
+  // chain stops short of the PTY root, which everything else is below.
   const outermost = accepted.filter(
-    (record) => !accepted.some((other) => other !== record && record.chain.includes(other.pid)),
+    (record) =>
+      record.pid === ptyPid ||
+      (!owners.has(ptyPid) && !record.chain.some((pid) => pid !== record.pid && owners.has(pid))),
   );
   if (outermost.length === 0) return { kind: 'none' };
   if (outermost.length > 1) {

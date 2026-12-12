@@ -231,6 +231,51 @@ describe('readLiveConversation', () => {
     expect(await read(root)).toEqual(live());
   });
 
+  /** The worker's CLI and, below it, a `claude` it started itself. */
+  const nestedTree = () => tree(`sh -c 'sleep 30 & echo $$ $!; wait' & wait`, 2);
+
+  for (const [what, rejectOwner] of [
+    ['names another directory', (outer: number) => record(outer, { cwd: '/somewhere/else' })],
+    ['is cut short', (outer: number) => homes.write(USER, `sessions/${outer}.json`, '{"pid":')],
+    [
+      'cannot be read',
+      async (outer: number) => {
+        await record(outer);
+        await $`chmod 000 ${path.join(homes.homeOf(USER), `sessions/${outer}.json`)}`.quiet();
+      },
+    ],
+  ] as const) {
+    it(`never takes the record of a process below a CLI whose own record ${what}`, async () => {
+      const { root, children } = await nestedTree();
+      const [outer, nested] = children as [number, number];
+      await rejectOwner(outer);
+      await record(nested, { sessionId: 'nested' });
+      expect(await read(root)).toEqual(NONE);
+    });
+  }
+
+  it('takes a record below a process whose file is left from an earlier one', async () => {
+    const { root, children } = await nestedTree();
+    const [outer, nested] = children as [number, number];
+    await record(outer, { procStart: '1' });
+    await record(nested);
+    expect(await read(root)).toEqual(live());
+  });
+
+  it('takes the PTY root\'s own record over one below it', async () => {
+    const { root, children } = await tree();
+    await record(root);
+    await record(children[0]!, { sessionId: 'nested' });
+    expect(await read(root)).toEqual(live());
+  });
+
+  it('takes no record below a PTY root whose own record is rejected', async () => {
+    const { root, children } = await tree();
+    await record(root, { cwd: '/somewhere/else' });
+    await record(children[0]!, { sessionId: 'nested' });
+    expect(await read(root)).toEqual(NONE);
+  });
+
   it('refuses when two unrelated processes of the PTY each have a record', async () => {
     const { root, children } = await tree('sleep 30 & a=$!; sleep 30 & echo $a $!; wait', 2);
     await record(children[0]!);

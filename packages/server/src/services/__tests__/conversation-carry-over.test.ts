@@ -1375,6 +1375,75 @@ describe('ConversationCarryOver', () => {
       expect((await carryKept([agent({ liveSessionId: ID })])).sdkSessionIds.get('w1')).toBe(ID);
     }, 10_000);
 
+    for (const side of ['archive', 'extract'] as const) {
+      it(`gives up on a copy whose ${side} process cannot be recorded in time, and a later write of it harms nothing`, async () => {
+        await seedConversation();
+        let release = () => {};
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let late: Promise<void> | undefined;
+        class Stalled extends ConversionManifestStore {
+          override append(entries: Parameters<ConversionManifestStore['append']>[0]): Promise<void> {
+            const [first] = entries;
+            if (first && 'kind' in first && first.kind === 'copy-started' && first.side === side) {
+              late = held.then(() => super.append(entries));
+              return late;
+            }
+            return super.append(entries);
+          }
+        }
+        const spawned: string[] = [];
+        const service = carryOver({
+          timeouts: { ...timeouts, copyMs: 300, killMs: 1_000 },
+          manifest: new Stalled(path.dirname(manifest().pathOf(SESSION))),
+          spawnAsUserImpl: (opts) => {
+            spawned.push(opts.command.includes('-xpf -') ? 'extract' : 'archive');
+            return homes.spawnAsUserImpl(opts);
+          },
+        });
+
+        expect(await failure(carry([agent()], service))).toContain('timed out');
+        release();
+        await late;
+        await Bun.sleep(100);
+
+        expect(spawned).toEqual(side === 'archive' ? ['archive'] : ['archive', 'extract']);
+        expect(await homes.files(TO)).toEqual([]);
+        expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(false);
+        expect((await carryKept([agent()])).sdkSessionIds.get('w1')).toBe(ID);
+        expect(await homes.files(TO)).toEqual(conversationFiles());
+      }, 10_000);
+    }
+
+    it('keeps everything when the check for an elevated copy group does not run', async () => {
+      await seedConversation();
+      const service = carryOver({
+        timeouts,
+        spawnAsUserImpl: (opts) => {
+          const hang = opts.command.includes('-xpf -');
+          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'sleep 30 & wait' } : opts);
+          return { ...child, ownsProcessGroup: false, elevatedGroup: true };
+        },
+        runAsUserImpl: async (opts) => {
+          if (opts.command === 'sh -s') {
+            const wrapper = /pgrep -P (\d+)/.exec(String(opts.stdin))![1]!;
+            return { exitCode: 0, stdout: `PGID=${wrapper}\n`, stderr: '', timedOut: false, cwdFailed: false };
+          }
+          if (opts.command.includes('kill -s 0')) {
+            const stderr = 'a password is required\n';
+            return { exitCode: 1, stdout: '', stderr, timedOut: false, cwdFailed: false };
+          }
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      expect(await failure(carry([agent()], service))).toContain('left in place');
+
+      expect(await manifest().read(SESSION)).not.toEqual([]);
+      expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(true);
+    }, 15_000);
+
     it('kills an elevated copy process group as the account it runs as', async () => {
       await seedConversation();
       const kills: Array<{ username: string | null | undefined; command: string }> = [];

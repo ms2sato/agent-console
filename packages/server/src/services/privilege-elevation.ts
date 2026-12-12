@@ -829,6 +829,34 @@ export async function isProcessGroupAliveAsUser(
 }
 
 /**
+ * Whether `kill -s 0` ran as `username` and reported that process group `pgid`
+ * does not exist. False for every other outcome, among them a probe that never
+ * ran (the elevation refused, a timeout) and a group that may not be
+ * signalled: none of them shows that the group is gone. For a caller that must
+ * not act until it is; {@link isProcessGroupAliveAsUser} reads any non-zero
+ * exit as "no member left".
+ */
+export async function isProcessGroupGoneAsUser(
+  pgid: number,
+  username: string | null | undefined,
+  opts: { timeoutMs?: number; runAsUserImpl?: typeof runAsUser } = {},
+): Promise<boolean> {
+  if (!Number.isInteger(pgid) || pgid <= 0) {
+    throw new Error(`isProcessGroupGoneAsUser: pgid must be a positive integer, got ${pgid}`);
+  }
+  const impl = opts.runAsUserImpl ?? runAsUser;
+  // The status line is printed only by the command itself, so its presence says the probe ran.
+  const result = await impl({
+    username,
+    command: `LC_ALL=C; export LC_ALL; kill -s 0 -- -${pgid} 2>&1; echo "AC_KILL:$?"`,
+    cwd: '/',
+    timeoutMs: opts.timeoutMs,
+  });
+  const status = /^AC_KILL:(\d+)$/m.exec(result.stdout)?.[1];
+  return !result.timedOut && status !== undefined && status !== '0' && result.stdout.includes('No such process');
+}
+
+/**
  * Discover the process-group id of the leader an elevated
  * `spawnAsUser({ newProcessGroup: true })` created, given the PID the server
  * holds (the elevation wrapper). Runs as the target user through

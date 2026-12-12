@@ -18,7 +18,7 @@
 
 import {
   discoverElevatedPgid,
-  isProcessGroupAliveAsUser,
+  isProcessGroupGoneAsUser,
   killProcessGroupAsUser,
   runAsUser,
   spawnAsUser,
@@ -482,7 +482,7 @@ export class ConversationCarryOver {
       { username: input.fromUsername, command: archive.join('\n') },
       { username: input.toUsername, command: extractScript(copy.staging, items) },
       // Before any data is passed on, so that nothing is installed by a process that is not recorded.
-      (side, pid) => this.recordStarted(copyId, side, pid),
+      (side, pid, abandoned) => this.recordStarted(copyId, side, pid, abandoned),
     );
     const unconfirmed = result.processes.filter((process_) => !process_.ended);
     // Removing under a process that may still be writing would leave files behind unnoticed.
@@ -495,11 +495,14 @@ export class ConversationCarryOver {
   }
 
   /** Must succeed: a process that is not recorded must not be given anything to write. */
-  private async recordStarted(copy: CopyId, side: CopySide, pid: number): Promise<void> {
+  private async recordStarted(copy: CopyId, side: CopySide, pid: number, abandoned: () => boolean): Promise<void> {
     const startTime = await readProcessStat(pid).then(
       (stat) => stat?.startTime,
       () => undefined,
     );
+    // A process killed meanwhile has no start time to read: a record without
+    // one would send the next attempt to an administrator.
+    if (abandoned()) return;
     await this.manifest.append([{ kind: 'copy-started', ...copy, side, pid, ...(startTime ? { startTime } : {}) }]);
   }
 
@@ -676,13 +679,15 @@ export class ConversationCarryOver {
   /**
    * Stream the first command's stdout into the second's stdin. Returns null on
    * success. `onSpawned` is awaited for each side before any data is passed
-   * on. `processes` says, for each one spawned, whether it is known to have
-   * ended.
+   * on. The one deadline covers that registration and the stream: once it has
+   * passed, nothing more is spawned or passed on, however late a registration
+   * returns. `processes` says, for each one spawned, whether it is known to
+   * have ended.
    */
   private async pipeBetweenAccounts(
     from: { username: string; command: string },
     to: { username: string; command: string },
-    onSpawned: (side: CopySide, pid: number) => Promise<void>,
+    onSpawned: (side: CopySide, pid: number, abandoned: () => boolean) => Promise<void>,
   ): Promise<{ error: string | null; processes: CopyProcess[] }> {
     const spawn = this.deps.spawnAsUserImpl ?? spawnAsUser;
     const spawned: Array<{ child: SpawnAsUserResult; username: string; side: CopySide }> = [];
@@ -692,15 +697,19 @@ export class ConversationCarryOver {
     /** Kills every process and says which are confirmed gone. */
     const killAll = async (): Promise<CopyProcess[]> =>
       processes(await Promise.all(spawned.map(({ child, username }) => this.killCopyProcess(child, username))));
-    try {
+    let abandoned = false;
+    const isAbandoned = () => abandoned;
+    const transfer = async (): Promise<{ error: string | null; processes: CopyProcess[] }> => {
       // Each side gets its own process group, so that a kill reaches `tar` and not only the shell around it.
       const source = spawn({ username: from.username, command: from.command, cwd: '/', newProcessGroup: true });
       spawned.push({ child: source, username: from.username, side: 'archive' });
       endStdinSafely(source);
-      await onSpawned('archive', source.subprocess.pid);
+      await onSpawned('archive', source.subprocess.pid, isAbandoned);
+      if (abandoned) return timedOut();
       const sink = spawn({ username: to.username, command: to.command, cwd: '/', newProcessGroup: true });
       spawned.push({ child: sink, username: to.username, side: 'extract' });
-      await onSpawned('extract', sink.subprocess.pid);
+      await onSpawned('extract', sink.subprocess.pid, isAbandoned);
+      if (abandoned) return timedOut();
 
       const pump = async (): Promise<void> => {
         const reader = source.subprocess.stdout.getReader();
@@ -719,7 +728,7 @@ export class ConversationCarryOver {
           await sink.stdin.end();
         }
       };
-      const finished = Promise.all([
+      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = await Promise.all([
         pump().then(
           () => null,
           (err: unknown) => (err instanceof Error ? err.message : String(err)),
@@ -730,21 +739,27 @@ export class ConversationCarryOver {
         new Response(sink.subprocess.stderr).text(),
         new Response(sink.subprocess.stdout).text(),
       ]);
-      const deadline = new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), this.deps.timeouts?.copyMs ?? COPY_TIMEOUT_MS);
-      });
-      const outcome = await Promise.race([finished, deadline]);
-      if (outcome === 'timeout') {
-        finished.catch(() => {});
-        return { error: 'timed out', processes: await killAll() };
-      }
-      const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = outcome;
       // Both processes have exited by here.
       const exited = processes(spawned.map(() => true));
       const failure = (error: string) => ({ error, processes: exited });
       if (sinkExit !== 0) return failure(`extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`);
       if (sourceExit !== 0) return failure(`archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`);
       return pumpError === null ? { error: null, processes: exited } : failure(pumpError);
+    };
+    /** What the abandoned transfer returns; nobody reads it. */
+    const timedOut = () => ({ error: 'timed out', processes: [] });
+    try {
+      const running = transfer();
+      // It may still fail after the deadline, when nothing awaits it any more.
+      running.catch(() => {});
+      const deadline = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => {
+          abandoned = true;
+          resolve('timeout');
+        }, this.deps.timeouts?.copyMs ?? COPY_TIMEOUT_MS);
+      });
+      const outcome = await Promise.race([running, deadline]);
+      return outcome === 'timeout' ? { error: 'timed out', processes: await killAll() } : outcome;
     } catch (err) {
       const killed = await killAll();
       return { error: err instanceof Error ? err.message : String(err), processes: killed };
@@ -808,7 +823,7 @@ export class ConversationCarryOver {
     username: string,
     options: { timeoutMs: number; runAsUserImpl?: typeof runAsUser },
   ): Promise<boolean> {
-    if (!child.ownsProcessGroup) return isProcessGroupAliveAsUser(groupId, username, options);
+    if (!child.ownsProcessGroup) return !(await isProcessGroupGoneAsUser(groupId, username, options));
     try {
       process.kill(-groupId, 0);
       return true;
