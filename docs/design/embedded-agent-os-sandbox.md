@@ -139,7 +139,7 @@ A `..` after a glob is a separate case. Measured: a read deny of that shape is *
 --- write, allowWrite R/w/*/.. as written: out='blocked'
 ```
 
-A plain `..` in a write deny is enforced too, so permission-rule paths are passed on as written. The runtime resolves the `..` lexically: after a symlinked segment (`link -> R/elsewhere/deep`) a deny of `R/link/../b` protects `R/b`, not the `R/elsewhere/b` that the same path reaches through the filesystem. Write the real path in such a deny. An allow with a `..` after a glob grants nothing.
+A plain `..` in a write deny is enforced too (the gateway smoke pins this), so permission-rule paths are passed on as written. The runtime resolves the `..` lexically: after a symlinked segment (`link -> R/elsewhere/deep`) a deny of `R/link/../b` protects `R/b`, not the `R/elsewhere/b` that the same path reaches through the filesystem. Write the real path in such a deny. An allow with a `..` after a glob grants nothing.
 
 ```
 --- write, no deny (control): out='b/x=written elsewhere/b/x=written'
