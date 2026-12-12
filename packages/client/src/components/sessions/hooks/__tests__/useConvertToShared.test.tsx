@@ -41,7 +41,7 @@ describe('useConvertToShared', () => {
     let first!: Promise<void>;
     await act(async () => {
       first = result.current.convert();
-      void result.current.convert();
+      await result.current.convert();
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(result.current.isInFlight()).toBe(true);
@@ -65,10 +65,17 @@ describe('useConvertToShared', () => {
       responders[0](403, { error: 'first' });
       await attempt;
     });
-    await act(async () => {
-      void result.current.convert();
+    let second!: Promise<void>;
+    act(() => {
+      second = result.current.convert();
     });
     expect(result.current.result).toBeNull();
     expect(result.current.isSubmitting).toBe(true);
+
+    await act(async () => {
+      responders[1](403, { error: 'second' });
+      await second;
+    });
+    expect(result.current.result).toEqual({ kind: 'rejected', message: 'second' });
   });
 });

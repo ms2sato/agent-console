@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import type { Session } from '@agent-console/shared';
+import type { Session, Worker } from '@agent-console/shared';
 import { canConvertToShared, becameShared, hasAgentWorker } from '../convertToShared';
 
 function worktreeSession(overrides: Partial<Session> = {}): Session {
@@ -90,8 +90,36 @@ describe('becameShared', () => {
 });
 
 describe('hasAgentWorker', () => {
-  const withWorkers = (...types: string[]) =>
-    worktreeSession({ workers: types.map((type, i) => ({ id: `w${i}`, type })) as unknown as Session['workers'] });
+  function worker(type: Worker['type'], id: string): Worker {
+    const base = { id, name: id, createdAt: '2026-01-01T00:00:00Z' };
+    switch (type) {
+      case 'agent':
+        return { ...base, type, agentId: 'claude-code-builtin', activated: true };
+      case 'embedded-agent':
+        return {
+          ...base,
+          type,
+          embeddedAgentId: 'e1',
+          activated: true,
+          autoCompaction: true,
+          reasoningEffort: null,
+          hasParameterOverride: false,
+        };
+      case 'terminal':
+        return { ...base, type, activated: true };
+      case 'git-diff':
+        return { ...base, type, baseCommit: 'abc123' };
+      case 'file-viewer':
+        return { ...base, type };
+      default: {
+        const _exhaustive: never = type;
+        return _exhaustive;
+      }
+    }
+  }
+
+  const withWorkers = (...types: Worker['type'][]) =>
+    worktreeSession({ workers: types.map((type, i) => worker(type, `w${i}`)) });
 
   it('is true for a terminal agent and for an embedded agent worker', () => {
     expect(hasAgentWorker(withWorkers('agent'))).toBe(true);

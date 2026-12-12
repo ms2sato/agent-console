@@ -16,7 +16,7 @@ const mockFetch = mock(() =>
     ),
   ),
 );
-globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} }) as unknown as typeof fetch;
+globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} });
 
 afterAll(() => {
   globalThis.fetch = originalFetch;
@@ -32,8 +32,23 @@ afterEach(() => {
   mockFetch.mockClear();
 });
 
-const session = (createdBy: string) =>
-  ({ id: 's1', type: 'worktree', repositoryId: 'repo-1', createdBy, isShared: false }) as unknown as Session;
+const session = (createdBy: string): Session => ({
+  id: 's1',
+  type: 'worktree',
+  repositoryId: 'repo-1',
+  repositoryName: 'repo',
+  worktreeId: 'feat/x',
+  isMainWorktree: false,
+  locationPath: '/tmp/s1',
+  status: 'active',
+  activationState: 'running',
+  createdAt: '2026-01-01T00:00:00Z',
+  workers: [],
+  isShared: false,
+  prepareForConversion: null,
+  recoveryState: 'healthy',
+  createdBy,
+});
 
 function renderEligibility(value: Session) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

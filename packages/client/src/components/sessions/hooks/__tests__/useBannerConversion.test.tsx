@@ -10,7 +10,7 @@ const mockFetch = mock(() =>
     new Response(JSON.stringify({ error: 'refused' }), { status: 403, headers: { 'Content-Type': 'application/json' } }),
   ),
 );
-globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} }) as unknown as typeof fetch;
+globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} });
 
 afterAll(() => {
   globalThis.fetch = originalFetch;

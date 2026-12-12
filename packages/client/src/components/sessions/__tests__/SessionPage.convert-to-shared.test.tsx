@@ -211,7 +211,7 @@ describe('SessionPage convert-to-shared dialog', () => {
       await openDialogAndConvert();
 
       sendAppMessage({ type: 'session-paused', session: pausedSession() });
-      await waitFor(() => expect(screen.getByText('Session Paused')).toBeTruthy());
+      expect(await screen.findByText('Session Paused')).toBeTruthy();
       sendAppMessage({ type: 'session-resumed', session: resumedShared(), activityStates: [] });
       await waitForAbsent(() => screen.queryByText('Session Paused'));
 
@@ -406,7 +406,7 @@ describe('SessionPage convert-to-shared dialog', () => {
       await waitFor(() => expect(convertRequests).toBe(1));
 
       sendAppMessage({ type: 'session-paused', session: pausedSession() });
-      await waitFor(() => expect(screen.getByText('Session Paused')).toBeTruthy());
+      expect(await screen.findByText('Session Paused')).toBeTruthy();
       expect(screen.getByText('Converting...')).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
       sendAppMessage({ type: 'session-resumed', session: resumedShared(), activityStates: [] });

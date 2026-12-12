@@ -170,6 +170,35 @@ describe('ConversionPrepareBanner', () => {
     });
   });
 
+  describe('announcements', () => {
+    const regions = (container: HTMLElement) => Array.from(container.querySelectorAll('[role="status"]'));
+
+    it('"Ready to convert." appears in a live region that was already there, with no control inside', async () => {
+      const { container, update } = renderBanner(sessionWith(entry()));
+      await actionsShown();
+      const before = regions(container);
+      expect(before.map((region) => region.textContent)).toEqual(['', '']);
+
+      update(sessionWith(entry({ ready: true })));
+
+      const ready = before.find((region) => region.textContent === 'Ready to convert.');
+      expect(ready?.isConnected).toBe(true);
+      expect(container.querySelector('[role="status"] button')).toBeNull();
+    });
+
+    it('"Converting..." appears in a live region that was already there', async () => {
+      const { container } = renderBanner(sessionWith(entry({ ready: true })));
+      await actionsShown();
+      const before = regions(container);
+
+      await click('Convert');
+
+      const converting = before.find((region) => region.textContent === 'Converting...');
+      expect(converting?.isConnected).toBe(true);
+      await answer(403, { error: 'no', code: 'forbidden' });
+    });
+  });
+
   describe('Ask the agent again', () => {
     it('calls remind, and is disabled while that request is pending', async () => {
       renderBanner(sessionWith(entry()));

@@ -33,12 +33,16 @@ export function ConversionPrepareBanner({ session, workerActivityStates, convers
       aria-label="Shared session preparation"
       className="bg-slate-800 border-b border-slate-600 px-3 py-2 shrink-0 max-h-[50%] overflow-y-auto space-y-2 text-sm text-gray-300"
     >
-      {isSubmitting && (
-        <div className="flex items-center gap-2">
-          <Spinner size="sm" />
-          Converting...
-        </div>
-      )}
+      {/* Live regions stay mounted while empty so that a change of their text is
+          announced; `empty:absolute` keeps an empty one out of the layout. */}
+      <div role="status" className="flex items-center gap-2 empty:absolute">
+        {isSubmitting && (
+          <>
+            <Spinner size="sm" />
+            Converting...
+          </>
+        )}
+      </div>
       {result && (
         <ConversionResultNotice result={result} account={conversion.account ?? 'the repository’s shared account'} />
       )}
@@ -101,23 +105,26 @@ function PrepareStatus({
         <span>Conditional wakeups: {prepare.wakeupCount}</span>
         <span>Background processes: {prepare.runProcessCount}</span>
       </div>
-      {prepare.ready ? (
-        <p className="text-green-400">Ready to convert.</p>
-      ) : (
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="text-yellow-400">Waiting for the agent to finish preparing.</p>
-          {canConvert && (
-            <button
-              type="button"
-              onClick={() => run('remind', () => remindConversionPrepare(session.id))}
-              disabled={pending.remind}
-              className="btn text-xs bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              Ask the agent again
-            </button>
-          )}
-        </div>
-      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <p role="status" className="text-green-400 empty:absolute">
+          {prepare.ready ? 'Ready to convert.' : null}
+        </p>
+        {!prepare.ready && (
+          <>
+            <p className="text-yellow-400">Waiting for the agent to finish preparing.</p>
+            {canConvert && (
+              <button
+                type="button"
+                onClick={() => run('remind', () => remindConversionPrepare(session.id))}
+                disabled={pending.remind}
+                className="btn text-xs bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Ask the agent again
+              </button>
+            )}
+          </>
+        )}
+      </div>
       {error && (
         <p role="alert" className="text-red-400 break-words">
           {error}
