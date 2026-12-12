@@ -698,8 +698,12 @@ async function main(): Promise<number> {
 
       if (madeClaudeDir && runAsUserFn) {
         // `rmdir`, so that a directory something else has written to stays.
-        const removed = await runAsUserFn({ username: accountB, command: 'rmdir "$HOME/.claude"', cwd: '/', timeoutMs: 30_000 });
-        if (removed.exitCode !== 0) console.warn(`  cleanup: ${accountB}'s ~/.claude was not removed: ${removed.stderr.trim()}`);
+        try {
+          const removed = await runAsUserFn({ username: accountB, command: 'rmdir "$HOME/.claude"', cwd: '/', timeoutMs: 30_000 });
+          if (removed.exitCode !== 0) console.warn(`  cleanup: ${accountB}'s ~/.claude was not removed: ${removed.stderr.trim()}`);
+        } catch (err) {
+          console.warn(`  cleanup: removing ${accountB}'s ~/.claude threw: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
 
       // Remove the temp directories: locally first, then as the accounts that own what is left.
@@ -1413,6 +1417,11 @@ async function main(): Promise<number> {
         '(f) both conversions succeed',
         { statuses: results.map((r) => r.status), outcomes: bodies.map((b) => b.outcome ?? b.error) },
       );
+      // Both wrote the shared account's git config at once: neither entry may be lost.
+      for (const s of sessions) {
+        const git = await gitStatusAs(accountB, s.worktreePath);
+        check(git.exitCode === 0, '(f) `git status` as B works in each converted worktree', git.stderr.trim());
+      }
     }
   } catch (err) {
     if (err instanceof SmokeSetupError) {

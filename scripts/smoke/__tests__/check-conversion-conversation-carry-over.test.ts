@@ -191,7 +191,7 @@ describe('the stub Anthropic API', () => {
       expect(stub.requests.map((r) => r.path)).toEqual(['/v1/messages', '/v1/messages', '/v1/unknown']);
       expect(stub.requests[0].body).toContain('"stream":true');
     } finally {
-      stub.stop();
+      await stub.stop();
     }
   });
 });

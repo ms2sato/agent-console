@@ -257,9 +257,15 @@ describe('SessionPage convert-to-shared dialog', () => {
     sendAppMessage({ type: 'session-paused', session: pausedSession() });
     sendAppMessage({ type: 'session-resumed', session: worktreeSession(), activityStates: [] });
     await act(async () => {
-      finishConvert!(409, { error: 'The conversation could not be carried over (the copy timed out).' });
+      finishConvert!(409, {
+        error: 'The conversation could not be carried over (the copy timed out).',
+        code: 'conversion_not_completed',
+        runningAsPreviousOwner: true,
+      });
     });
     expect(await screen.findByText(/the copy timed out/)).toBeTruthy();
+    expect(screen.getByText('The conversion did not complete. The session is still a personal session.')).toBeTruthy();
+    expect(screen.queryByText('Another request changed this session at the same time.')).toBeNull();
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close' }));

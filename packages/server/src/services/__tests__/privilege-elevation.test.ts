@@ -8,7 +8,7 @@ import {
   killAsUser,
   killProcessGroupAsUser,
   isProcessGroupAliveAsUser,
-  isProcessGroupGoneAsUser,
+  probeProcessGroupAsUser,
   discoverElevatedPgid,
   spawnAsUser,
   buildSpawnArgs,
@@ -1874,42 +1874,56 @@ describe('privilege-elevation', () => {
     });
   });
 
-  describe('isProcessGroupGoneAsUser', () => {
+  describe('probeProcessGroupAsUser', () => {
     const answering = (result: Partial<RunAsUserResult>): typeof runAsUser => {
       return async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false, ...result });
     };
-    const noSuchProcess = 'sh: 1: kill: No such process\n\nAC_KILL:1\n';
+    const noSuchProcess = 'AC_KILL:1:sh: 1: kill: No such process\n';
 
     it('runs "kill -s 0" on the group as the user, with the given bound', async () => {
       const captured: RunAsUserOpts[] = [];
       const impl: typeof runAsUser = async (opts) => {
         captured.push(opts);
-        return { stdout: 'AC_KILL:0\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        return { stdout: 'AC_KILL:0:\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
       };
 
-      await isProcessGroupGoneAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
+      await probeProcessGroupAsUser(4321, 'alice', { runAsUserImpl: impl, timeoutMs: 777 });
 
       expect(captured).toHaveLength(1);
       expect(captured[0]).toMatchObject({ username: 'alice', cwd: '/', timeoutMs: 777 });
       expect(captured[0].command).toContain('kill -s 0 -- -4321');
     });
 
-    for (const [when, result, gone] of [
-      ['kill found no such process', { stdout: noSuchProcess }, true],
-      ['the group has a member', { stdout: 'AC_KILL:0\n' }, false],
-      ['kill may not signal it', { stdout: 'kill: Operation not permitted\nAC_KILL:1\n' }, false],
-      ['the probe never ran', { exitCode: 1, stderr: 'a password is required\n' }, false],
-      ['the refusal names a missing process', { exitCode: 1, stderr: 'No such process\n' }, false],
-      ['the probe timed out', { stdout: noSuchProcess, exitCode: 137, timedOut: true }, false],
+    for (const [when, result, state] of [
+      ['kill found no such process', { stdout: noSuchProcess }, 'gone'],
+      ['the group has a member', { stdout: 'AC_KILL:0:\n' }, 'alive'],
+      ['kill may not signal it', { stdout: 'AC_KILL:1:kill: Operation not permitted\n' }, 'unknown'],
+      ['the probe never ran', { exitCode: 1, stderr: 'a password is required\n' }, 'unknown'],
+      ['the refusal names a missing process', { exitCode: 1, stderr: 'No such process\n' }, 'unknown'],
+      ['the probe timed out', { stdout: noSuchProcess, exitCode: 137, timedOut: true }, 'unknown'],
+      [
+        'the login output names a missing process and kill may not signal the group',
+        { stdout: 'motd: foo: No such process\nAC_KILL:1:kill: Operation not permitted\n' },
+        'unknown',
+      ],
     ] as const) {
-      it(`is ${gone} when ${when}`, async () => {
-        expect(await isProcessGroupGoneAsUser(5, 'alice', { runAsUserImpl: answering(result) })).toBe(gone);
+      it(`is ${state} when ${when}`, async () => {
+        expect((await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: answering(result) })).state).toBe(state);
       });
     }
 
+    it('says why it has no answer', async () => {
+      const refused = answering({ exitCode: 1, stderr: 'a password is required\n' });
+
+      expect(await probeProcessGroupAsUser(5, 'alice', { runAsUserImpl: refused })).toEqual({
+        state: 'unknown',
+        reason: 'the check did not run (exit code 1: a password is required)',
+      });
+    });
+
     it('refuses a group id that is not a positive integer', async () => {
       for (const bad of [0, -1, 1.5]) {
-        await expect(isProcessGroupGoneAsUser(bad, 'alice', { runAsUserImpl: answering({}) })).rejects.toThrow('positive integer');
+        await expect(probeProcessGroupAsUser(bad, 'alice', { runAsUserImpl: answering({}) })).rejects.toThrow('positive integer');
       }
     });
   });

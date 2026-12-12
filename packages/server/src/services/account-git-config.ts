@@ -41,7 +41,8 @@ export function writeAccountGitConfig(
 ): Promise<RunAsUserResult> {
   return inTurnFor(username, async () => {
     let result = await write();
-    for (let retry = 1; retry <= LOCK_RETRIES && CONFIG_LOCKED.test(result.stderr); retry++) {
+    // A write that timed out is not tried again: its output is partial, and its caller must hear of it.
+    for (let retry = 1; retry <= LOCK_RETRIES && !result.timedOut && CONFIG_LOCKED.test(result.stderr); retry++) {
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY_MS));
       result = await write();
     }

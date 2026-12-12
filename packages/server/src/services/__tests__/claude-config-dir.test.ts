@@ -66,7 +66,12 @@ afterEach(async () => {
 describe('readAgentWorkerConfigDir', () => {
   const userRepository = {} as UserRepository;
 
-  async function read(username: string, repositoryEnvVars: Record<string, string> = {}, timeoutMs = 10_000) {
+  async function read(
+    username: string,
+    repositoryEnvVars: Record<string, string> = {},
+    timeoutMs = 10_000,
+    templateEnv: Record<string, string> = {},
+  ) {
     const mode = await MultiUserMode.create(elevatingProvider, userRepository);
     return readAgentWorkerConfigDir({
       spawnPty: (request) => mode.spawnPty(request),
@@ -74,6 +79,7 @@ describe('readAgentWorkerConfigDir', () => {
       username,
       cwd: root,
       repositoryEnvVars,
+      templateEnv,
       timeoutMs,
     });
   }
@@ -100,6 +106,7 @@ describe('readAgentWorkerConfigDir', () => {
       username: ALICE,
       cwd: root,
       repositoryEnvVars: {},
+      templateEnv: {},
       timeoutMs: 10_000,
     });
 
@@ -123,6 +130,7 @@ describe('readAgentWorkerConfigDir', () => {
       username: ALICE,
       cwd: root,
       repositoryEnvVars: {},
+      templateEnv: {},
       timeoutMs: 10_000,
     });
 
@@ -171,10 +179,17 @@ describe('readAgentWorkerConfigDir', () => {
       username: user.username,
       cwd: root,
       repositoryEnvVars: { [VARIABLE]: '/srv/from-repository', HOME: homeOf(ALICE), SHELL: '/bin/bash' },
+      templateEnv: {},
       timeoutMs: 10_000,
     });
 
     expect(read).toEqual({ ok: true, dir: '/srv/from-profile' });
+  });
+
+  it('takes the variables of the agent command over those of the repository, as the worker does', async () => {
+    const dir = await read(ALICE, { [VARIABLE]: '/srv/from-repository' }, 10_000, { [VARIABLE]: '/srv/from-template' });
+
+    expect(dir).toEqual({ ok: true, dir: '/srv/from-template' });
   });
 
   it('reports a shell that ends before it can be asked', async () => {

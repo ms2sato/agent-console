@@ -30,26 +30,29 @@ describe('readLiveConversation', () => {
     await $`mkdir -p ${cwd}`.quiet();
   });
 
+  /** Every shell spawned, whether or not its fixture came to be. Each leads its own group. */
+  const shells: Array<ReturnType<typeof Bun.spawn>> = [];
+
   afterEach(async () => {
-    for (const { root, children } of trees.splice(0)) {
-      // 0 and below would signal whole process groups, the test runner's among them.
-      for (const pid of [...children, root].filter((pid) => pid > 1)) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // Already gone.
-        }
+    trees.splice(0);
+    for (const shell of shells.splice(0)) {
+      try {
+        process.kill(-shell.pid, 'SIGKILL');
+      } catch {
+        // Already gone.
       }
+      await shell.exited;
     }
     await homes.cleanup();
   });
 
   /**
-   * A shell running `body`, which must print one line of `count` pids. Nothing
-   * is kept, so nothing is ever signalled, unless the whole line arrived.
+   * A shell running `body`, which must print one line of `count` pids. The
+   * pids are kept only if the whole line arrived.
    */
   async function tree(body = 'sleep 30 & echo $!; wait', count = 1): Promise<Tree> {
-    const shell = Bun.spawn(['sh', '-c', body], { stdout: 'pipe' });
+    const shell = Bun.spawn(['sh', '-c', body], { stdout: 'pipe', detached: true });
+    shells.push(shell);
     const reader = shell.stdout.getReader();
     const decoder = new TextDecoder();
     let text = '';
@@ -79,7 +82,7 @@ describe('readLiveConversation', () => {
       ['the line is empty', 'echo; sleep 30'],
       ['a value is not a pid above 1', 'echo 1; sleep 30'],
     ] as const) {
-      it(`fails, keeping nothing to signal, when ${what}`, async () => {
+      it(`fails, keeping no pid, when ${what}`, async () => {
         const before = trees.length;
         await expect(tree(body)).rejects.toThrow(/pid/);
         expect(trees).toHaveLength(before);
@@ -122,7 +125,7 @@ describe('readLiveConversation', () => {
     });
   }
 
-  const live = (sessionId = ID) => ({ kind: 'live' as const, sessionId });
+  const live = (sessionId = ID) => ({ kind: 'live' as const, sessionId, process: expect.stringMatching(/^\d+:\d+$/) });
   const NONE = { kind: 'none' as const };
 
   it('accepts the record of a process below the PTY root', async () => {
@@ -222,7 +225,7 @@ describe('readLiveConversation', () => {
     const { root, children } = await tree();
     await record(children[0]!);
     const hang: typeof homes.runAsUserImpl = (opts) => homes.runAsUserImpl({ ...opts, command: 'sleep 30' });
-    expect(await read(root, { timeoutMs: 200, runAsUserImpl: hang })).toEqual(NONE);
+    expect(await read(root, { timeoutMs: 200, runAsUserImpl: hang })).toEqual({ ...NONE, unreadable: 'timed out' });
   }, 10_000);
 
   it('refuses while a dialog is open', async () => {

@@ -78,6 +78,13 @@ const FIXED_NOW = new Date('2026-12-11T01:02:03.000Z');
 
 type Fault = 'workers-update' | 'sessions-restore';
 
+/** The context object a logger was called with. */
+function contextOf(call: unknown[]): Record<string, unknown> {
+  const [context] = call;
+  if (typeof context !== 'object' || context === null) throw new Error('the log call has no context object');
+  return { ...context };
+}
+
 describe('SessionOwnershipConversionService', () => {
   const originalHome = process.env.AGENT_CONSOLE_HOME;
   let scratchHome: string;
@@ -329,6 +336,7 @@ describe('SessionOwnershipConversionService', () => {
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
       readLiveConversations: async () => new Map(),
+      confirmLiveConversations: async () => {},
       countLiveProcesses: () => processCount,
       queueAgentMessage: (id, workerId, content) => {
         const paused = !live.has(id);
@@ -972,7 +980,7 @@ describe('SessionOwnershipConversionService', () => {
         const logged = errorSpy.mock.calls.filter((call) => String(call[1]).includes('without being told that its account changed'));
         // The completion message and the notice.
         expect(logged).toHaveLength(2);
-        expect(logged.map((call) => (call[0] as unknown as { sessionId: string }).sessionId)).toEqual([SID, SID]);
+        expect(logged.map((call) => contextOf(call).sessionId)).toEqual([SID, SID]);
       } finally {
         errorSpy.mockRestore();
       }
@@ -1182,7 +1190,7 @@ describe('SessionOwnershipConversionService', () => {
       await expectRefused(
         {
           getAgentPtyPid: () => 4321,
-          readLiveConversations: async ({ workers }) => new Map([[workers[0]!.id, 'live-id']]),
+          readLiveConversations: async ({ workers }) => new Map([[workers[0]!.id, { sessionId: 'live-id', process: '4321:1' }]]),
           refuseUnresolvableConversations: async ({ workers }) => {
             asked.push(workers.map((worker) => worker.liveSessionId));
             throw new ConversationRefusedError('it may have moved');
@@ -1191,6 +1199,60 @@ describe('SessionOwnershipConversionService', () => {
         'it may have moved',
       );
       expect(asked).toEqual([['live-id']]);
+    });
+
+    it('when a record read again just before the pause no longer matches', async () => {
+      await seedWorktreeSession();
+      await expectRefused(
+        {
+          getAgentPtyPid: () => 4321,
+          confirmLiveConversations: async () => {
+            throw new ConversationCarryOverError('the conversation was switched');
+          },
+        },
+        'the conversation was switched',
+        409,
+      );
+    });
+
+    it('reads the records again after every other check, and pauses only when that read is done', async () => {
+      await seedWorktreeSession();
+      const checks = Promise.withResolvers<void>();
+      const reread = Promise.withResolvers<void>();
+      const steps: string[] = [];
+      const atRead = Promise.withResolvers<void>();
+      const atReread = Promise.withResolvers<void>();
+      const earlier = new Map([['w-agent-1', { sessionId: 'live-id', process: '4321:1' }]]);
+      const converting = makeService({
+        getAgentPtyPid: () => 4321,
+        readLiveConversations: async () => earlier,
+        refuseUnresolvableConversations: async () => {
+          atRead.resolve();
+          await checks.promise;
+          steps.push('checks done');
+        },
+        confirmLiveConversations: async (input) => {
+          steps.push(`reread ${input.earlier === earlier} ${input.workers.map((worker) => worker.ptyPid).join()}`);
+          atReread.resolve();
+          await reread.promise;
+          steps.push('reread done');
+        },
+        pauseSession: async (id) => {
+          steps.push('pause');
+          live.delete(id);
+          return { paused: true };
+        },
+      }).convert(SID, CALLER);
+
+      await atRead.promise;
+      expect(steps).toEqual([]);
+      checks.resolve();
+      await atReread.promise;
+      expect(steps).toEqual(['checks done', 'reread true 4321']);
+      reread.resolve();
+      await converting;
+
+      expect(steps).toEqual(['checks done', 'reread true 4321', 'reread done', 'pause']);
     });
 
     it("when the previous owner has no resolvable OS account", async () => {
@@ -1225,9 +1287,9 @@ describe('SessionOwnershipConversionService', () => {
         expect(await dump()).toEqual(before);
         const logged = errorSpy.mock.calls.filter((call) => call[1] === 'The session was not converted');
         expect(logged).toHaveLength(1);
-        const context = logged[0]![0] as unknown as { sessionId: string; err: Error };
+        const context = contextOf(logged[0]!);
         expect(context.sessionId).toBe(SID);
-        expect(context.err.cause).toBe(cause);
+        expect((context.err as Error).cause).toBe(cause);
       } finally {
         errorSpy.mockRestore();
       }
@@ -1258,7 +1320,9 @@ describe('SessionOwnershipConversionService', () => {
 
     const resumedWith = (activated: boolean, initialPromptDelivered?: boolean) => async (id: string) => {
       live.add(id);
-      const workers = [{ id: 'w-agent-1', type: 'agent', activated }] as unknown as Session['workers'];
+      const workers: Session['workers'] = [
+        { id: 'w-agent-1', type: 'agent', name: 'Claude', createdAt: '2026-01-01T00:00:01.000Z', agentId: 'claude-code', activated },
+      ];
       return { session: buildWorktreeSession({ id, workers, initialPromptDelivered }) as Session };
     };
 
@@ -1499,7 +1563,7 @@ describe('SessionOwnershipConversionService', () => {
         readLiveConversations: async (input) => {
           calls.push('read-live');
           reads.push(input);
-          return new Map([['w-running', 'live-conversation']]);
+          return new Map([['w-running', { sessionId: 'live-conversation', process: '4321:1' }]]);
         },
       }).convert(SID, CALLER);
 
@@ -1510,6 +1574,32 @@ describe('SessionOwnershipConversionService', () => {
         ['w-stopped', undefined],
         ['w-embedded', undefined],
       ]);
+    });
+
+    it('refuses, and resumes, when an agent worker appeared after the previous owner was read', async () => {
+      await seedWorktreeSession();
+      const before = await dump();
+
+      const err = await makeService({
+        pauseSession: async (id) => {
+          await seedWorktreeSession({
+            workers: [
+              defaultAgentWorker('w-agent-1', '2026-01-01T00:00:01.000Z'),
+              defaultAgentWorker('w-late', '2026-01-01T00:00:09.000Z'),
+            ],
+          });
+          live.delete(id);
+          return { paused: true };
+        },
+      })
+        .convert(SID, CALLER)
+        .catch((e) => e);
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(err.message).toContain('a worker was added');
+      expect(calls).not.toContain('carry');
+      expect(calls).toContain('resume');
+      expect((await sessionRow()).created_by).toBe(before.sessions[0]!.created_by);
     });
 
     it('selectHandoffRecipient prefers the first-created embedded agent, else the first-created terminal agent, else none', () => {

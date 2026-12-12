@@ -43,6 +43,7 @@ describe('ConversionManifestStore', () => {
 
   it('writes nothing for an empty list, and deleting nothing is not an error', async () => {
     await store.append([]);
+    expect(await Bun.file(store.pathOf('session-1')).exists()).toBe(false);
     await store.delete('session-1');
 
     expect(await store.read('session-1')).toEqual([]);

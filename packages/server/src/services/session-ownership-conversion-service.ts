@@ -49,6 +49,7 @@ import {
   type CarryOverInput,
   type CarryOverWorker,
   type ClaudeDirectories,
+  type LiveConversations,
 } from './conversation-carry-over.js';
 import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import { isFreshStartSdkSessionId } from './startup-intent.js';
@@ -129,7 +130,16 @@ export interface SessionOwnershipConversionDeps {
     username: string;
     cwd: string;
     directories: ClaudeDirectories;
-  }) => Promise<Map<string, string>>;
+  }) => Promise<LiveConversations>;
+  /** Throws unless each running CLI still says what `earlier` holds. The last step before the pause. */
+  confirmLiveConversations: (input: {
+    sessionId: string;
+    workers: Array<{ id: string; ptyPid: number | null }>;
+    username: string;
+    cwd: string;
+    directories: ClaudeDirectories;
+    earlier: LiveConversations;
+  }) => Promise<void>;
   /** Copy every agent worker's conversation and verify it; see `ConversationCarryOver`. */
   /** Throws when a running or stored conversation cannot be told. Called before the pause. */
   refuseUnresolvableConversations: (input: Pick<CarryOverInput, 'sessionId' | 'workers' | 'fromUsername' | 'cwd' | 'directories'>) => Promise<void>;
@@ -207,7 +217,7 @@ export type ConvertToSharedResult =
       message: string;
     } & ConversionReport)
   | ({
-      /** As `rolled-back`, but the session is paused: it could not be resumed, or was not running. */
+      /** As `rolled-back`, but the session is paused: it could not be resumed. */
       outcome: 'rolled-back-paused';
       message: string;
     } & ConversionReport)
@@ -388,7 +398,7 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, liveConversations, resolvedSince, directories } = await this.preflight(
+    const { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
       session,
       previousOwnerId,
       sharedUsername,
@@ -422,6 +432,10 @@ export class SessionOwnershipConversionService {
       // Step 2: snapshot the exact previous values and the ids to move.
       snapshot = await this.readSnapshot(sessionId, previousOwnerId);
       recipient = selectHandoffRecipient(snapshot.workers);
+      // Nothing was checked for a worker that appeared since: its conversation would be left behind.
+      if (snapshot.workers.some((worker) => !readWorkerIds.has(worker.id))) {
+        throw new ConversationCarryOverError('a worker was added while the conversion was starting; retry');
+      }
 
       // Step 3: carry the conversations over. A session with no agent worker has none.
       if (snapshot.workers.length > 0 && fromUsername !== null) {
@@ -429,7 +443,7 @@ export class SessionOwnershipConversionService {
           sessionId,
           workers: snapshot.workers.map((worker) => ({
             ...worker,
-            liveSessionId: liveConversations.get(worker.id),
+            liveSessionId: liveConversations.get(worker.id)?.sessionId,
           })),
           fromUsername,
           toUsername: sharedUsername,
@@ -592,7 +606,9 @@ export class SessionOwnershipConversionService {
     sharedUsername: string,
   ): Promise<{
     fromUsername: string | null;
-    liveConversations: Map<string, string>;
+    /** The agent workers the checks here were made for. */
+    readWorkerIds: Set<string>;
+    liveConversations: LiveConversations;
     resolvedSince: number;
     directories: ClaudeDirectories;
   }> {
@@ -621,7 +637,7 @@ export class SessionOwnershipConversionService {
 
     let fromUsername: string | null = null;
     let lookupError: unknown;
-    let liveConversations = new Map<string, string>();
+    let liveConversations: LiveConversations = new Map();
     let directories: ClaudeDirectories = {};
     // Step 1: what each running CLI is in can only be read while it runs.
     // Taken before the read.
@@ -659,14 +675,26 @@ export class SessionOwnershipConversionService {
       }
       await this.deps.refuseUnresolvableConversations({
         sessionId,
-        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
+        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id)?.sessionId })),
         fromUsername,
         cwd: session.locationPath,
         directories,
       });
+      // Last, right before the pause: a conversation switched since the first read is refused.
+      await this.deps.confirmLiveConversations({
+        sessionId,
+        workers: agentWorkers.flatMap((worker) =>
+          worker.type === 'agent' ? [{ id: worker.id, ptyPid: this.deps.getAgentPtyPid(sessionId, worker.id) }] : [],
+        ),
+        username: fromUsername,
+        cwd: session.locationPath,
+        directories,
+        earlier: liveConversations,
+      });
     }
 
-    return { fromUsername, liveConversations, resolvedSince, directories };
+    const readWorkerIds = new Set(agentWorkers.map((worker) => worker.id));
+    return { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories };
   }
 
   /** The system clock in production, which the CLI stamps its transcripts from. */

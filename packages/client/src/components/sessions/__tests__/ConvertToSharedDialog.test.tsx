@@ -326,7 +326,8 @@ describe('ConvertToSharedDialog', () => {
 
     it('conversion refused after an earlier attempt did not stop cleanly: shows that reason as the server sent it', async () => {
       const reason =
-        'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still running for it and remove /var/lib/agent-console/conversion-manifests/s.jsonl on the server before it can be moved.';
+        'An earlier attempt to move this session did not stop cleanly. An administrator must confirm that no copy is still ' +
+        'running for it and then remove only /var/lib/agent-console/conversion-manifests/s.stop-unconfirmed on the server before it can be moved.';
       renderDialog();
       await clickConvert();
       await answer(409, { error: reason, code: 'conversion_not_completed', runningAsPreviousOwner: true });

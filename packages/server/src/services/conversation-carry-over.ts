@@ -17,13 +17,14 @@
  */
 
 import {
-  discoverElevatedPgid,
-  isProcessGroupGoneAsUser,
   killProcessGroupAsUser,
+  probeProcessGroupAsUser,
   runAsUser,
   spawnAsUser,
+  type ProcessGroupState,
   type SpawnAsUserResult,
 } from './privilege-elevation.js';
+import { inOwnProcessGroup, readProcessGroupLine } from './process-group-handshake.js';
 import { shellEscape } from './elevation-args.js';
 import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-intent.js';
 import {
@@ -35,7 +36,7 @@ import {
   type ConversationTip,
 } from './claude-conversation-tip.js';
 import { ConversionManifestStore, type CopyRecord, type CopySide } from './conversion-manifest.js';
-import { readLiveConversation } from './claude-live-session.js';
+import { readLiveConversation, type LiveConversation, type LiveRecord } from './claude-live-session.js';
 import type { ConfigDirResult } from './claude-config-dir.js';
 import {
   SDK_SESSION_PROBE_ARG,
@@ -50,9 +51,11 @@ const logger = createLogger('conversation-carry-over');
 const SCRIPT_TIMEOUT_MS = 30_000;
 const COPY_TIMEOUT_MS = 120_000;
 const PROBE_TIMEOUT_MS = 30_000;
-/** Bound of each command that kills a timed-out copy's processes, and of the wait for them to end. */
-const KILL_TIMEOUT_MS = 5_000;
-const KILL_POLL_MS = 100;
+/** Bound of the wait for the line in which a copy process names its group. */
+const PGID_TIMEOUT_MS = 5_000;
+/** Bound of each command that checks or kills a copy's group, and of each wait for it to be gone. */
+const GROUP_TIMEOUT_MS = 5_000;
+const GROUP_POLL_MS = 100;
 
 /** A worker's template placeholder through which a resume names the conversation. */
 const CONVERSATION_ID_PLACEHOLDER = /\{\{conversationId(:\+[^}]*)?\}\}/;
@@ -87,6 +90,9 @@ export interface CarryOverWorker {
   /** What the CLI that was running in the worker recorded for itself; see `readLiveConversations`. */
   liveSessionId?: string;
 }
+
+/** What the running CLIs recorded before the pause, by worker id. */
+export type LiveConversations = Map<string, LiveRecord>;
 
 /** Which of the two ways a session runs Claude: a terminal agent's PTY or the embedded subprocess. */
 export type ClaudeEngine = 'claude-sdk' | 'terminal';
@@ -149,6 +155,10 @@ export interface ConversationCarryOverDeps {
   manifest?: ConversionManifestStore;
   /** Where errors an operator has to act on are logged. */
   logError?: (context: Record<string, unknown>, message: string) => void;
+  /** Where measurements an operator may want are logged. */
+  logInfo?: (context: Record<string, unknown>, message: string) => void;
+  /** Where what an operator may have to look into later is logged. */
+  logWarn?: (context: Record<string, unknown>, message: string) => void;
   timeouts?: {
     /** Each locate, scan, listing, verification and cleanup script. */
     scriptMs?: number;
@@ -156,7 +166,9 @@ export interface ConversationCarryOverDeps {
     copyMs?: number;
     /** The embedded-agent probe process. */
     probeMs?: number;
-    /** The wait for a killed copy process and its group to end. */
+    /** The wait for the line in which a copy process names its group. */
+    pgidMs?: number;
+    /** Each check and kill of a copy's group, and each wait for it to be gone. */
     killMs?: number;
   };
 }
@@ -179,20 +191,27 @@ type WorkerPlan = {
 interface Copy {
   /** The receiving config directory, which holds the staging directory and the items. */
   home: string;
+  /** The config directory the items come from; null for a copy read back from the manifest. */
+  source: string | null;
   staging: string;
   items: string[];
-  /** False once a process of the copy could not be confirmed to have ended. */
+  /** False once a process group of the copy could not be confirmed to be gone. */
   ended: boolean;
 }
 
 type CopyId = Pick<CopyRecord, 'sessionId' | 'attemptId' | 'account' | 'staging'>;
 
-interface CopyProcess {
+/** One side of a copy that was spawned. */
+interface SpawnedSide {
   side: CopySide;
-  pid: number;
-  /** Its exit is confirmed. */
-  ended: boolean;
+  username: string;
+  child: SpawnAsUserResult;
+  /** The group it reported; null until then. */
+  pgid: number | null;
 }
+
+/** Ended means that its process group is gone; the wrapper's exit says nothing about that. */
+type CopyProcess = { side: CopySide; pgid: number | null } & ({ ended: true } | { ended: false; reason: string });
 
 /** What one `carry` has put into the receiving account. */
 interface Run {
@@ -321,19 +340,12 @@ export class ConversationCarryOver {
     username: string;
     cwd: string;
     directories: ClaudeDirectories;
-  }): Promise<Map<string, string>> {
-    const live = new Map<string, string>();
+  }): Promise<LiveConversations> {
+    const live: LiveConversations = new Map();
     const configDir = input.directories.terminal?.from;
     for (const worker of input.workers) {
       if (configDir === undefined) break;
-      const record = await readLiveConversation({
-        configDir,
-        username: input.username,
-        ptyPid: worker.ptyPid,
-        cwd: input.cwd,
-        timeoutMs: this.scriptTimeoutMs,
-        runAsUserImpl: this.deps.runAsUserImpl,
-      });
+      const record = await this.readRecord(configDir, worker.ptyPid, input);
       if (record.kind === 'refused') throw new ConversationRefusedError(`worker ${worker.id}: ${record.reason}`);
       if (record.kind === 'elsewhere') {
         throw new ConversationCarryOverError(
@@ -341,9 +353,60 @@ export class ConversationCarryOver {
             `while a new session of ${input.username} would use ${record.expected}`,
         );
       }
-      if (record.kind === 'live') live.set(worker.id, record.sessionId);
+      if (record.kind === 'live') live.set(worker.id, { sessionId: record.sessionId, process: record.process });
     }
     return live;
+  }
+
+  private readRecord(
+    configDir: string,
+    ptyPid: number,
+    input: { username: string; cwd: string },
+  ): Promise<LiveConversation> {
+    return readLiveConversation({
+      configDir,
+      username: input.username,
+      ptyPid,
+      cwd: input.cwd,
+      timeoutMs: this.scriptTimeoutMs,
+      runAsUserImpl: this.deps.runAsUserImpl,
+    });
+  }
+
+  /**
+   * Reads each terminal worker's record again, to be called as the last step
+   * before the pause is requested. Throws unless every worker says what
+   * `earlier` holds for it: the same conversation from the same process, or
+   * still no record. A `/clear` or `/resume` typed after this and before the
+   * process stops is not seen.
+   */
+  async confirmLiveConversations(input: {
+    sessionId: string;
+    /** Every terminal agent worker, with the root of its PTY if it has one now. */
+    workers: Array<{ id: string; ptyPid: number | null }>;
+    username: string;
+    cwd: string;
+    directories: ClaudeDirectories;
+    earlier: LiveConversations;
+  }): Promise<void> {
+    const configDir = input.directories.terminal?.from;
+    if (configDir === undefined) return;
+    const startedAt = performance.now();
+    // Together, so that the oldest of the answers is as young as it can be.
+    const records = await Promise.all(
+      input.workers.map(async (worker) => ({
+        worker,
+        record: worker.ptyPid === null ? null : await this.readRecord(configDir, worker.ptyPid, input),
+      })),
+    );
+    this.logInfo(
+      { sessionId: input.sessionId, workers: input.workers.length, durationMs: Math.round(performance.now() - startedAt) },
+      'Read the records of the running CLIs again before the pause',
+    );
+    for (const { worker, record } of records) {
+      const reason = whyNoLongerCurrent(input.earlier.get(worker.id), record);
+      if (reason !== null) throw new ConversationCarryOverError(`worker ${worker.id}: ${reason}`);
+    }
   }
 
   /**
@@ -447,6 +510,10 @@ export class ConversationCarryOver {
     if (tip.kind === 'no-conversation') {
       // A missing transcript of an embedded worker's reported id is a loss.
       if (engine !== 'terminal') throw fail(`the transcript of conversation ${storedId} was not found`);
+      this.logWarn(
+        { sessionId: input.sessionId, workerId: worker.id, searchedDir: dirs.from, searchedId: worker.liveSessionId ?? storedId },
+        'The conversation of a terminal worker was not found; it starts a new one',
+      );
       return { worker, resolved: true, dirs, copy: null, sdkSessionId: FRESH_START_SDK_SESSION_ID };
     }
     return { worker, resolved: true, dirs, copy: { engine, conversation: tip } };
@@ -577,13 +644,16 @@ export class ConversationCarryOver {
   ): Promise<void> {
     const listed = await this.listConversationItems(input.fromUsername, dirs.from, conversation, fail);
     // Two workers can refer to the same shell snapshot.
-    const items = listed.filter((item) => !run.copies.some((copy) => copy.home === dirs.to && copy.items.includes(item)));
+    const items = listed.filter(
+      (item) => !run.copies.some((copy) => copy.home === dirs.to && copy.source === dirs.from && copy.items.includes(item)),
+    );
     if (items.length === 0) return;
     const existing = await this.findExisting(input.toUsername, dirs.to, items, fail);
     if (existing.size > 0) {
       throw fail(`the shared account already has ${[...existing][0]}, which is not overwritten`);
     }
-    const copy: Copy = { home: dirs.to, staging: `.ac-carry-${run.attemptId}-${run.copies.length}`, items, ended: true };
+    const staging = `.ac-carry-${run.attemptId}-${run.copies.length}`;
+    const copy: Copy = { home: dirs.to, source: dirs.from, staging, items, ended: true };
     // Before anything is created, for a server that stops during or after the copy.
     await this.manifest.append(
       items.map((item) => ({
@@ -600,42 +670,44 @@ export class ConversationCarryOver {
 
     const archive = [claudeHomeAssignment(dirs.from), 'cd "$H" || exit 3', `tar -cf - -- ${items.map(shellEscape).join(' ')}`];
     const result = await this.pipeBetweenAccounts(
+      copyId,
       { username: input.fromUsername, command: archive.join('\n') },
       { username: input.toUsername, command: extractScript(copy.home, copy.staging, items) },
-      // Before any data is passed on, so that nothing is installed by a process that is not recorded.
-      (side, pid, abandoned) => this.recordStarted(copyId, side, pid, abandoned),
     );
-    const unconfirmed = result.processes.filter((process_) => !process_.ended);
+    const unconfirmed = result.processes.flatMap((process_) => (process_.ended ? [] : [process_]));
     // Removing under a process that may still be writing would leave files behind unnoticed.
     copy.ended = unconfirmed.length === 0;
-    await this.recordEnded(copyId, result.processes);
-    if (!copy.ended) await this.recordUnconfirmedStop(run.sessionId, unconfirmed.map((process_) => process_.pid));
-    if (result.error === null) return;
-    const leftover = copy.ended ? '' : '; a copy process could not be confirmed to have ended, so its files were left in place';
-    throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
-  }
-
-  /** Must succeed: a process that is not recorded must not be given anything to write. */
-  private async recordStarted(copy: CopyId, side: CopySide, pid: number, abandoned: () => boolean): Promise<void> {
-    const startTime = await readProcessStat(pid).then(
-      (stat) => stat?.startTime,
-      () => undefined,
+    await this.recordEnded(
+      copyId,
+      result.processes.filter((process_) => process_.ended).map((process_) => process_.side),
     );
-    // A process killed meanwhile has no start time to read: a record without
-    // one would send the next attempt to an administrator.
-    if (abandoned()) return;
-    await this.manifest.append([{ kind: 'copy-started', ...copy, side, pid, ...(startTime ? { startTime } : {}) }]);
+    if (!copy.ended) await this.recordUnconfirmedStop(copyId, unconfirmed);
+    if (result.error === null && copy.ended) return;
+    if (copy.ended) throw fail(`the conversation could not be copied to the shared account (${result.error})`);
+    const error = result.error ?? unconfirmed.map((process_) => process_.reason).join('; ');
+    throw fail(
+      `the conversation could not be copied to the shared account (${error}; ` +
+        'a copy process could not be confirmed to have ended, so its files were left in place)',
+    );
   }
 
-  /** Never throws: a record left open is judged by its process. */
-  private async recordEnded(copy: CopyId, processes: CopyProcess[]): Promise<void> {
+  /** Never throws: a record left open is judged by its group. */
+  private async recordEnded(copy: CopyId, sides: CopySide[]): Promise<void> {
     try {
-      await this.manifest.append(
-        processes.filter((process_) => process_.ended).map(({ side }) => ({ kind: 'copy-ended', ...copy, side })),
-      );
+      await this.manifest.append(sides.map((side) => ({ kind: 'copy-ended', ...copy, side })));
     } catch (err) {
       logger.warn({ sessionId: copy.sessionId, err }, 'Could not record that a copy process ended');
     }
+  }
+
+  private logInfo(context: Record<string, unknown>, message: string): void {
+    if (this.deps.logInfo) this.deps.logInfo(context, message);
+    else logger.info(context, message);
+  }
+
+  private logWarn(context: Record<string, unknown>, message: string): void {
+    if (this.deps.logWarn) this.deps.logWarn(context, message);
+    else logger.warn(context, message);
   }
 
   private logError(context: Record<string, unknown>, message: string): void {
@@ -643,27 +715,64 @@ export class ConversationCarryOver {
     else logger.error(context, message);
   }
 
-  /** So that no later attempt takes the copy for one that ended. Never throws. */
-  private async recordUnconfirmedStop(sessionId: string, pids: number[]): Promise<void> {
+  /**
+   * So that no later attempt takes the copy for one that ended. Never throws.
+   * A side that never named its group can only be judged by the administrator.
+   */
+  private async recordUnconfirmedStop(
+    copy: CopyId,
+    processes: Array<CopyProcess & { ended: false }>,
+  ): Promise<void> {
+    const { sessionId } = copy;
+    const pgids = processes.flatMap((process_) => (process_.pgid === null ? [] : [process_.pgid]));
     this.logError(
       {
         sessionId,
         manifestPath: this.manifest.pathOf(sessionId),
         markerPath: this.manifest.stopMarkerPathOf(sessionId),
-        pids,
+        pgids,
+        reasons: processes.map((process_) => process_.reason),
       },
       'A conversation copy process could not be confirmed to have ended; the session cannot be converted until an administrator clears it',
     );
-    await this.markStopUnconfirmed(sessionId, pids);
+    if (!(await this.markStopUnconfirmed(sessionId, pgids))) return;
+    const unnamed = processes.filter((process_) => process_.pgid === null);
+    await this.recordHandedOver(
+      sessionId,
+      unnamed.map(({ side }) => ({ ...copy, side })),
+    );
   }
 
   /** False when the marker file could not be written, which is logged. */
-  private async markStopUnconfirmed(sessionId: string, pids: number[]): Promise<boolean> {
+  private async markStopUnconfirmed(sessionId: string, pgids: number[]): Promise<boolean> {
     try {
-      await this.manifest.markStopUnconfirmed(sessionId, pids);
+      await this.manifest.markStopUnconfirmed(sessionId, pgids);
       return true;
     } catch (err) {
-      this.logError({ sessionId, pids, err }, 'Could not record a copy process that was not confirmed to have ended');
+      this.logError({ sessionId, pgids, err }, 'Could not record a copy process that was not confirmed to have ended');
+      return false;
+    }
+  }
+
+  /**
+   * From here on the marker file alone stands for these copies, so that removing
+   * it answers for them. False when that could not be recorded. Never throws.
+   */
+  private async recordHandedOver(sessionId: string, copies: Array<CopyId & { side: CopySide }>): Promise<boolean> {
+    try {
+      await this.manifest.append(
+        copies.map(({ attemptId, account, staging, side }) => ({
+          kind: 'copy-handed-over',
+          sessionId,
+          attemptId,
+          account,
+          staging,
+          side,
+        })),
+      );
+      return true;
+    } catch (err) {
+      this.logError({ sessionId, err }, 'Could not record a copy that was handed to an administrator');
       return false;
     }
   }
@@ -676,55 +785,75 @@ export class ConversationCarryOver {
   }
 
   /**
-   * A copy is live until its end is confirmed. Refuses, leaving everything as
-   * it is, while one of an earlier attempt may be: nothing it wrote may be
-   * removed then.
+   * A copy is live until its process group is confirmed gone. Refuses, leaving
+   * everything as it is, while one of an earlier attempt may be: nothing it
+   * wrote may be removed then.
    */
   private async refuseWhileEarlierCopyMayRun(sessionId: string): Promise<void> {
-    // A kill that was not confirmed says nothing about what the process had started.
-    if (await this.manifest.isStopUnconfirmed(sessionId)) throw this.needsAdministrator(sessionId);
-
+    const marked = await this.manifest.isStopUnconfirmed(sessionId);
     const records = await this.manifest.readCopyRecords(sessionId);
-    const key = (record: CopyRecord & { side: CopySide }) => `${record.attemptId}\n${record.staging}\n${record.side}`;
-    const closed = new Set(records.filter((record) => record.kind !== 'copy-started').map(key));
-    const open = records.filter((record) => record.kind === 'copy-started').filter((record) => !closed.has(key(record)));
-
-    const unusable = open.filter((record) => !record.pid || record.pid <= 1 || !record.startTime);
-    if (unusable.length > 0) {
-      await this.handToAdministrator(sessionId, unusable);
-      throw this.needsAdministrator(sessionId);
+    const key = (record: CopyRecord) => `${record.attemptId}\n${record.staging}\n${record.side}`;
+    const closed = new Set(
+      records.filter((record) => record.kind === 'copy-ended' || record.kind === 'copy-handed-over').map(key),
+    );
+    const groups = new Map<string, number>();
+    for (const record of records) {
+      // Group 1 is never one of a copy's.
+      if (record.kind === 'copy-started' && record.pgid !== undefined && record.pgid > 1) groups.set(key(record), record.pgid);
     }
-    for (const { pid, startTime } of open) {
-      if (await isStillRunning(pid!, startTime!)) {
+    const open = new Map(records.filter((record) => !closed.has(key(record))).map((record) => [key(record), record]));
+
+    const unnamed = [...open].filter(([copy]) => !groups.has(copy)).map(([, record]) => record);
+    if (unnamed.length > 0) {
+      // Tried again while the marker stands, so that a record that failed once gets written.
+      const handed = (await this.markStopUnconfirmed(sessionId, [])) && (await this.recordHandedOver(sessionId, unnamed));
+      if (!handed) {
+        throw new ConversionNotCompletedError(
+          'An earlier attempt to move this session did not stop cleanly, and that could not be recorded in the server\'s ' +
+            'data directory. An administrator must look at the server log before it can be moved.',
+        );
+      }
+    }
+    // A kill that was not confirmed says nothing about what the process had started.
+    if (marked || unnamed.length > 0) throw this.needsAdministrator(sessionId);
+
+    for (const [copy, record] of open) {
+      if (record.kind !== 'copy-spawning' && record.kind !== 'copy-started') continue;
+      const state = await this.probeGroup(groups.get(copy)!, record.user);
+      if (state.state === 'alive') {
         throw new ConversionNotCompletedError('An earlier attempt to move this session is still copying. Retry later.');
+      }
+      if (state.state === 'unknown') {
+        throw new ConversionNotCompletedError(
+          `Whether an earlier attempt to move this session is still copying could not be checked (${state.reason}). Retry later.`,
+        );
       }
     }
   }
 
-  /**
-   * Copies the record cannot judge become the marker file's question, so that
-   * removing that one file answers it. Without the marker the records stay as
-   * they are. Never throws.
-   */
-  private async handToAdministrator(
-    sessionId: string,
-    copies: Array<CopyRecord & { kind: 'copy-started' }>,
-  ): Promise<void> {
-    const pids = copies.flatMap((record) => (record.pid ? [record.pid] : []));
-    if (!(await this.markStopUnconfirmed(sessionId, pids))) return;
+  private get groupTimeoutMs(): number {
+    return this.deps.timeouts?.killMs ?? GROUP_TIMEOUT_MS;
+  }
+
+  /** Never throws: a check that cannot be made is no answer. */
+  private async probeGroup(pgid: number, username: string): Promise<ProcessGroupState> {
     try {
-      await this.manifest.append(
-        copies.map(({ attemptId, account, staging, side }) => ({
-          kind: 'copy-handed-over',
-          sessionId,
-          attemptId,
-          account,
-          staging,
-          side,
-        })),
-      );
+      return await probeProcessGroupAsUser(pgid, username, {
+        timeoutMs: this.groupTimeoutMs,
+        runAsUserImpl: this.deps.runAsUserImpl,
+      });
     } catch (err) {
-      this.logError({ sessionId, pids, err }, 'Could not record a copy that was handed to an administrator');
+      return { state: 'unknown', reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** The last answer, asked until the group is gone or the bound has passed. */
+  private async awaitGroupGone(pgid: number, username: string): Promise<ProcessGroupState> {
+    const deadline = Date.now() + this.groupTimeoutMs;
+    for (;;) {
+      const state = await this.probeGroup(pgid, username);
+      if (state.state === 'gone' || Date.now() >= deadline) return state;
+      await new Promise((resolve) => setTimeout(resolve, GROUP_POLL_MS));
     }
   }
 
@@ -742,7 +871,7 @@ export class ConversationCarryOver {
       const key = `${entry.account}\n${entry.home}\n${entry.staging}`;
       const known = copies.get(key) ?? {
         account: entry.account,
-        copy: { home: entry.home, staging: entry.staging, items: [], ended: true },
+        copy: { home: entry.home, source: null, staging: entry.staging, items: [], ended: true },
       };
       known.copy.items.push(entry.path);
       copies.set(key, known);
@@ -770,15 +899,17 @@ export class ConversationCarryOver {
   }
 
   private async keepRun(run: Run): Promise<void> {
-    await this.dropStaging(run);
-    await this.forgetManifest(run.sessionId);
+    // The record stays while it names a staging directory that is still there.
+    if (await this.dropStaging(run)) await this.forgetManifest(run.sessionId);
   }
 
-  private async dropStaging(run: Run): Promise<void> {
+  private async dropStaging(run: Run): Promise<boolean> {
+    let dropped = true;
     for (const home of new Set(run.copies.map((copy) => copy.home))) {
       const staging = run.copies.filter((copy) => copy.home === home).map((copy) => copy.staging);
-      await this.runAsReceiver(run.account, dropStagingScript(home, staging));
+      dropped = (await this.runAsReceiver(run.account, dropStagingScript(home, staging))) && dropped;
     }
+    return dropped;
   }
 
   /** True when the script completed. Never throws. */
@@ -802,55 +933,76 @@ export class ConversationCarryOver {
   }
 
   /**
-   * Stream the first command's stdout into the second's stdin. Returns null on
-   * success. `onSpawned` is awaited for each side before any data is passed
-   * on. The one deadline covers that registration and the stream: once it has
-   * passed, nothing more is spawned or passed on, however late a registration
-   * returns. `processes` says, for each one spawned, whether it is known to
-   * have ended.
+   * Stream the first command's stdout into the second's stdin. `error` is null
+   * on success. Each side runs in a process group of its own, which it names
+   * before anything else; the group is recorded before any data is passed on,
+   * so that nothing is installed by a process that cannot be found again. The
+   * one deadline covers the start of both sides and the stream: once it has
+   * passed, nothing more is spawned or passed on, however late a step returns.
+   * `processes` says, for each side spawned, whether its group is gone.
    */
   private async pipeBetweenAccounts(
+    copy: CopyId,
     from: { username: string; command: string },
     to: { username: string; command: string },
-    onSpawned: (side: CopySide, pid: number, abandoned: () => boolean) => Promise<void>,
   ): Promise<{ error: string | null; processes: CopyProcess[] }> {
     const spawn = this.deps.spawnAsUserImpl ?? spawnAsUser;
-    const spawned: Array<{ child: SpawnAsUserResult; username: string; side: CopySide }> = [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const processes = (ended: boolean[]): CopyProcess[] =>
-      spawned.map(({ child, side }, i) => ({ side, pid: child.subprocess.pid, ended: ended[i]! }));
-    /** Kills every process and says which are confirmed gone. */
-    const killAll = async (): Promise<CopyProcess[]> =>
-      processes(await Promise.all(spawned.map(({ child, username }) => this.killCopyProcess(child, username))));
+    const pgidMs = this.deps.timeouts?.pgidMs ?? PGID_TIMEOUT_MS;
+    const sides: SpawnedSide[] = [];
     let abandoned = false;
-    const isAbandoned = () => abandoned;
-    const transfer = async (): Promise<{ error: string | null; processes: CopyProcess[] }> => {
-      // Each side gets its own process group, so that a kill reaches `tar` and not only the shell around it.
-      const source = spawn({ username: from.username, command: from.command, cwd: '/', newProcessGroup: true });
-      spawned.push({ child: source, username: from.username, side: 'archive' });
-      endStdinSafely(source);
-      await onSpawned('archive', source.subprocess.pid, isAbandoned);
-      if (abandoned) return timedOut();
-      const sink = spawn({ username: to.username, command: to.command, cwd: '/', newProcessGroup: true });
-      spawned.push({ child: sink, username: to.username, side: 'extract' });
-      await onSpawned('extract', sink.subprocess.pid, isAbandoned);
-      if (abandoned) return timedOut();
+
+    /** Null when the transfer was abandoned meanwhile. */
+    const start = async (
+      side: CopySide,
+      { username, command }: { username: string; command: string },
+    ): Promise<{ child: SpawnAsUserResult; stderr: Promise<string> } | null> => {
+      await this.manifest.append([{ kind: 'copy-spawning', ...copy, side, user: username }]);
+      let child: SpawnAsUserResult | undefined;
+      try {
+        if (!abandoned) child = spawn({ username, command: inOwnProcessGroup(command), cwd: '/' });
+      } finally {
+        // Never started: there is nothing to look for.
+        if (!child) await this.recordEnded(copy, [side]);
+      }
+      if (!child) return null;
+      const spawned: SpawnedSide = { side, username, child, pgid: null };
+      sides.push(spawned);
+      // The archiving side is fed nothing.
+      if (side === 'archive') endStdinSafely(child);
+
+      const group = await readProcessGroupLine(child.subprocess.stderr, pgidMs);
+      if (abandoned) return null;
+      if (group.pgid === null) {
+        throw new Error(
+          `the ${side} process did not report its process group (first line of its stderr: ${JSON.stringify(group.line)})`,
+        );
+      }
+      spawned.pgid = group.pgid;
+      await this.manifest.append([{ kind: 'copy-started', ...copy, side, user: username, pgid: group.pgid }]);
+      return abandoned ? null : { child, stderr: group.rest };
+    };
+
+    const transfer = async (): Promise<string | null> => {
+      const source = await start('archive', from);
+      if (!source) return 'timed out';
+      const sink = await start('extract', to);
+      if (!sink) return 'timed out';
 
       const pump = async (): Promise<void> => {
-        const reader = source.subprocess.stdout.getReader();
+        const reader = source.child.subprocess.stdout.getReader();
         try {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            await sink.stdin.write(value);
-            await sink.stdin.flush();
+            await sink.child.stdin.write(value);
+            await sink.child.stdin.flush();
           }
         } catch (err) {
           // Nothing reads the archive any more: close it, so that the archiving side ends.
           await reader.cancel();
           throw err;
         } finally {
-          await sink.stdin.end();
+          await sink.child.stdin.end();
         }
       };
       const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = await Promise.all([
@@ -858,21 +1010,21 @@ export class ConversationCarryOver {
           () => null,
           (err: unknown) => (err instanceof Error ? err.message : String(err)),
         ),
-        source.subprocess.exited,
-        new Response(source.subprocess.stderr).text(),
-        sink.subprocess.exited,
-        new Response(sink.subprocess.stderr).text(),
-        new Response(sink.subprocess.stdout).text(),
+        source.child.subprocess.exited,
+        source.stderr,
+        sink.child.subprocess.exited,
+        sink.stderr,
+        new Response(sink.child.subprocess.stdout).text(),
       ]);
-      // Both processes have exited by here.
-      const exited = processes(spawned.map(() => true));
-      const failure = (error: string) => ({ error, processes: exited });
-      if (sinkExit !== 0) return failure(`extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`);
-      if (sourceExit !== 0) return failure(`archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`);
-      return pumpError === null ? { error: null, processes: exited } : failure(pumpError);
+      if (sinkExit !== 0) return `extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`;
+      if (sourceExit !== 0) return `archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`;
+      return pumpError;
     };
-    /** What the abandoned transfer returns; nobody reads it. */
-    const timedOut = () => ({ error: 'timed out', processes: [] });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let error: string | null;
+    /** Whether the wrappers ended on their own, so that their groups may be gone too. */
+    let ranOut = false;
     try {
       const running = transfer();
       // It may still fail after the deadline, when nothing awaits it any more.
@@ -884,77 +1036,55 @@ export class ConversationCarryOver {
         }, this.deps.timeouts?.copyMs ?? COPY_TIMEOUT_MS);
       });
       const outcome = await Promise.race([running, deadline]);
-      return outcome === 'timeout' ? { error: 'timed out', processes: await killAll() } : outcome;
+      ranOut = outcome !== 'timeout';
+      error = outcome === 'timeout' ? 'timed out' : outcome;
     } catch (err) {
-      const killed = await killAll();
-      return { error: err instanceof Error ? err.message : String(err), processes: killed };
+      error = err instanceof Error ? err.message : String(err);
     } finally {
       clearTimeout(timer);
     }
+    const processes = await Promise.all(sides.map((side) => this.endCopyProcess(side, !ranOut)));
+    return { error, processes };
   }
 
   /**
-   * Kill one side of a copy with everything it started, and close its stdin.
-   * An elevated side's group belongs to that user, so it is signalled as them.
-   * Resolves true once the process and its group are confirmed gone.
+   * Says whether one side of a copy has ended, stopping it first when `stop` is
+   * set, or else when its group outlives it.
    */
-  private async killCopyProcess(child: SpawnAsUserResult, username: string): Promise<boolean> {
-    const { pid } = child.subprocess;
-    // The wrapper does not end before what it runs.
-    if (child.subprocess.exitCode !== null) return true;
-    const killMs = this.deps.timeouts?.killMs ?? KILL_TIMEOUT_MS;
-    const options = { timeoutMs: killMs, runAsUserImpl: this.deps.runAsUserImpl };
-    let groupId: number | null = null;
-    try {
-      if (child.ownsProcessGroup) {
-        groupId = pid;
-        process.kill(-pid, 'SIGKILL');
-      } else if (child.elevatedGroup) {
-        groupId = await discoverElevatedPgid(pid, username, options);
-        if (groupId === null) logger.warn({ username, pid }, 'Could not find the process group of a copy process');
-        else await killProcessGroupAsUser(groupId, 'SIGKILL', username, options);
+  private async endCopyProcess(spawned: SpawnedSide, stop: boolean): Promise<CopyProcess> {
+    const { side, pgid, username } = spawned;
+    if (stop) await this.stopCopyProcess(spawned);
+    if (pgid === null) return { side, pgid, ended: false, reason: `the ${side} process did not name its process group` };
+    let state = await this.awaitGroupGone(pgid, username);
+    if (state.state === 'alive' && !stop) {
+      await this.stopCopyProcess(spawned);
+      state = await this.awaitGroupGone(pgid, username);
+    }
+    if (state.state === 'gone') return { side, pgid, ended: true };
+    return { side, pgid, ended: false, reason: state.state === 'alive' ? 'it is still running' : state.reason };
+  }
+
+  /**
+   * Kill one side of a copy: its group, as the account it belongs to, and the
+   * wrapper; then close its stdin. Says nothing about whether it worked.
+   */
+  private async stopCopyProcess({ child, username, pgid }: SpawnedSide): Promise<void> {
+    if (pgid !== null) {
+      try {
+        await killProcessGroupAsUser(pgid, 'SIGKILL', username, {
+          timeoutMs: this.groupTimeoutMs,
+          runAsUserImpl: this.deps.runAsUserImpl,
+        });
+      } catch (err) {
+        logger.warn({ username, pgid, err }, 'Failed to kill a copy process group');
       }
-    } catch (err) {
-      // ESRCH: the whole group had already ended.
-      if ((err as { code?: string }).code !== 'ESRCH') logger.warn({ username, pid, err }, 'Failed to kill a copy process group');
     }
     try {
       child.subprocess.kill(9);
     } catch (err) {
-      logger.warn({ username, pid, err }, 'Failed to kill a copy process');
+      logger.warn({ username, pid: child.subprocess.pid, err }, 'Failed to kill a copy process');
     }
     endStdinSafely(child);
-
-    const deadline = Date.now() + killMs;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const exited = await Promise.race([
-      child.subprocess.exited.then(() => true),
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), killMs);
-      }),
-    ]);
-    clearTimeout(timer);
-    if (!exited || groupId === null) return false;
-    while (await this.isGroupAlive(child, groupId, username, options)) {
-      if (Date.now() >= deadline) return false;
-      await new Promise((resolve) => setTimeout(resolve, KILL_POLL_MS));
-    }
-    return true;
-  }
-
-  private async isGroupAlive(
-    child: SpawnAsUserResult,
-    groupId: number,
-    username: string,
-    options: { timeoutMs: number; runAsUserImpl?: typeof runAsUser },
-  ): Promise<boolean> {
-    if (!child.ownsProcessGroup) return !(await isProcessGroupGoneAsUser(groupId, username, options));
-    try {
-      process.kill(-groupId, 0);
-      return true;
-    } catch (err) {
-      return (err as { code?: string }).code !== 'ESRCH';
-    }
   }
 
   /**
@@ -1014,6 +1144,24 @@ export class ConversationCarryOver {
   }
 }
 
+/**
+ * Why what was read for a worker before (`before`, if it had a record) does not
+ * hold any more for `now` (null when it has no process), or null when it does.
+ */
+function whyNoLongerCurrent(before: LiveRecord | undefined, now: LiveConversation | null): string | null {
+  const switched = 'the conversation was switched while the move was being prepared; try again';
+  const gone = 'the record of its running CLI is gone or no longer matches its process; try again';
+  if (now === null) return before ? gone : null;
+  if (now.kind === 'refused') return now.reason;
+  if (now.kind === 'none' && now.unreadable !== undefined) {
+    return `the record of its running CLI could not be read (${now.unreadable}); try again`;
+  }
+  if (!before) return now.kind === 'none' ? null : switched;
+  if (now.kind !== 'live') return gone;
+  if (now.sessionId !== before.sessionId) return switched;
+  return now.process === before.process ? null : gone;
+}
+
 async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -1034,37 +1182,10 @@ async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
 const PLAIN_ANCESTORS_FUNCTION =
   'ac_plain() { r=$1; a=$H; while :; do case "$r" in */*) ;; *) return 0 ;; esac; a="$a/${r%%/*}"; r=${r#*/}; [ ! -L "$a" ] || return 1; done; }';
 
-/** Null when there is no process with that id. Throws when that cannot be told. */
-async function readProcessStat(pid: number): Promise<{ state: string; startTime: string } | null> {
-  let stat: string;
-  try {
-    stat = await Bun.file(`/proc/${pid}/stat`).text();
-  } catch (err) {
-    const { code } = err as NodeJS.ErrnoException;
-    if (code === 'ENOENT' || code === 'ESRCH') return null;
-    throw err;
-  }
-  // The fields after the command name, which may itself hold spaces and parentheses.
-  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-  return { state: fields[0]!, startTime: fields[19]! };
-}
-
-/** Whether the process recorded as `pid` with `startTime` is alive. Unknown counts as alive. */
-async function isStillRunning(pid: number, startTime: string): Promise<boolean> {
-  try {
-    const stat = await readProcessStat(pid);
-    // A zombie runs nothing.
-    return stat !== null && stat.startTime === startTime && stat.state !== 'Z';
-  } catch (err) {
-    logger.warn({ pid, err }, 'Could not tell whether a copy process is still running');
-    return true;
-  }
-}
-
 function dropStagingScript(home: string, staging: string[]): string {
   return [
     claudeHomeAssignment(home),
-    `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s"; done`,
+    `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s" || exit 3; done`,
     `echo ${SCRIPT_END_MARKER}`,
   ].join('\n');
 }
@@ -1077,7 +1198,8 @@ function dropStagingScript(home: string, staging: string[]): string {
  * the name is taken (also by a directory, where `ln` would link inside it). The
  * staging directory is left: a destination that is the same file as its staging
  * counterpart is what this copy installed (`uninstallScript`). `-p` keeps the
- * archived modes; the umask covers the directories created on the way.
+ * archived modes, less group and other write; an entry with a set-id or sticky
+ * bit is refused. The umask covers the directories created on the way.
  */
 function extractScript(home: string, staging: string, items: string[]): string {
   const patterns = items.flatMap((item) => [shellEscape(item), `${shellEscape(item)}/*`]).join('|');
@@ -1092,6 +1214,13 @@ function extractScript(home: string, staging: string, items: string[]): string {
     'case "$messages" in *"Removing leading"*) printf \'refused entry: %s\\n\' "$messages" >&2; exit 5 ;; esac',
     'bad=$(find "$S" -mindepth 1 \\( \\( ! -type d ! -type f \\) -o \\( -type f ! -links 1 \\) \\) -print) || exit 3',
     '[ -z "$bad" ] || { printf \'refused entry (a link or a special file): %s\\n\' "$bad" >&2; exit 5; }',
+    // `-p` keeps these even for an unprivileged extractor. A directory is setgid
+    // whenever its parent is, on either side, so that bit counts on files only.
+    'odd=$(find "$S" \\( -perm -4000 -o -perm -1000 -o \\( -type f -perm -2000 \\) \\) -print) || exit 3',
+    '[ -z "$odd" ] || { printf \'refused entry (a setuid, setgid or sticky bit): %s\\n\' "$odd" >&2; exit 5; }',
+    // Dropped rather than refused: a umask of 002, as the server's unit sets,
+    // gives ordinary files a group write bit.
+    'chmod -R go-w "$S" || exit 3',
     'find "$S" -type f | while IFS= read -r f; do',
     `  case "\${f#"$S"/}" in ${patterns}) ;; *) printf 'refused entry outside the conversation: %s\\n' "$f" >&2; exit 5 ;; esac`,
     'done || exit 5',

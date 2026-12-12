@@ -2,13 +2,15 @@
  * Write-ahead record of what a conversion is about to create in the shared
  * account's Claude home, so that a later attempt can clear what a server that
  * stopped midway left behind. It lives in the server's own data directory,
- * which neither account can write. One file per session, one JSON line per
- * destination, appended before the destination is created.
+ * apart from both accounts' homes. In production that directory is
+ * group-writable and setgid, so this is not an access boundary against an
+ * account of that group. One file per session, one JSON line per destination,
+ * appended before the destination is created.
  *
- * It also records the processes of each copy, so that a later attempt can tell
- * whether one may still be writing. A copy that only an administrator can
- * judge is marked by a file of its own beside the record, which is the one
- * thing the administrator removes.
+ * It also records the process group of each side of each copy, so that a later
+ * attempt can tell whether one may still be writing. A copy that only an
+ * administrator can judge is marked by a file of its own beside the record,
+ * which is the one thing the administrator removes.
  *
  * The record says what MAY exist. Whether a destination was actually installed
  * by the recorded copy is decided on the receiving side (see
@@ -51,16 +53,21 @@ const ManifestEntrySchema = v.strictObject({
   path: v.pipe(v.string(), v.check(isContainedPath)),
 });
 
+/** The OS account that side of the copy runs as. */
+const USER = v.pipe(v.string(), v.minLength(1));
+
 const CopyRecordSchema = v.variant('kind', [
+  /** Written before that side is started: until its group is recorded, nobody can tell what runs. */
+  v.strictObject({ kind: v.literal('copy-spawning'), ...COPY_FIELDS, side: COPY_SIDE, user: USER }),
   v.strictObject({
     kind: v.literal('copy-started'),
     ...COPY_FIELDS,
     side: COPY_SIDE,
-    pid: v.optional(v.number()),
-    /** Field 22 of the process's `/proc/<pid>/stat`, which tells it from a later one with the same id. */
-    startTime: v.optional(v.string()),
+    user: USER,
+    /** The process group that side runs in, as it reported it. */
+    pgid: v.optional(v.number()),
   }),
-  /** That process is known to have ended. */
+  /** That side's process group is confirmed gone, or it was never started. */
   v.strictObject({ kind: v.literal('copy-ended'), ...COPY_FIELDS, side: COPY_SIDE }),
   /** The record cannot say whether that process runs: the marker file holds the question from here on. */
   v.strictObject({ kind: v.literal('copy-handed-over'), ...COPY_FIELDS, side: COPY_SIDE }),
@@ -87,10 +94,10 @@ export class ConversionManifestStore {
   }
 
   /** The content only helps the administrator find the processes; nothing reads it. */
-  async markStopUnconfirmed(sessionId: string, pids: number[]): Promise<void> {
+  async markStopUnconfirmed(sessionId: string, pgids: number[]): Promise<void> {
     const file = this.stopMarkerPathOf(sessionId);
     await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, `${JSON.stringify({ pids })}\n`, { mode: 0o600 });
+    await writeFile(file, `${JSON.stringify({ pgids })}\n`, { mode: 0o600 });
   }
 
   async isStopUnconfirmed(sessionId: string): Promise<boolean> {

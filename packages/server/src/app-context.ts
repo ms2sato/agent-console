@@ -336,6 +336,8 @@ function buildSessionOwnershipConversionService(deps: {
             username,
             cwd,
             repositoryEnvVars: await sessionManager.getWorkerRepositoryEnvVars(sessionId),
+            // `expandTemplate` yields no variables for any command.
+            templateEnv: {},
             timeoutMs: CONFIG_DIR_TIMEOUT_MS,
           })
         : readEmbeddedConfigDir({ username, cwd, timeoutMs: CONFIG_DIR_TIMEOUT_MS }),
@@ -370,6 +372,7 @@ function buildSessionOwnershipConversionService(deps: {
     },
     resolveClaudeDirectories: (input) => carryOver.resolveDirectories(input),
     readLiveConversations: (input) => carryOver.readLiveConversations(input),
+    confirmLiveConversations: (input) => carryOver.confirmLiveConversations(input),
     refuseUnresolvableConversations: (input) => carryOver.refuseUnresolvable(input),
     carryOverConversations: (input) => carryOver.carry(input),
     countLiveProcesses: (sessionId) =>
@@ -382,6 +385,7 @@ function buildSessionOwnershipConversionService(deps: {
           sendMessage: (params) => interSessionMessageService.sendMessage(params),
           deliverWorkerNotification: (s, w, params, options) => sessionManager.deliverWorkerNotification(s, w, params, options),
           discardDeferredNotifications: (id, sourceId) => sessionManager.discardDeferredNotifications(id, sourceId),
+          removeMessageFile: (path) => fsPromises.rm(path, { force: true }),
         },
         sessionId,
         workerId,

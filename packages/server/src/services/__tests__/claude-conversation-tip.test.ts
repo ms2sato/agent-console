@@ -352,4 +352,22 @@ describe('resolveConversationTip', () => {
       });
     });
   });
+
+  it('is unreadable, not "no conversation", when the search for the cwd in a transcript fails', async () => {
+    await homes.write(
+      USER,
+      'projects/-elsewhere/b.jsonl',
+      transcriptLine('b', { cwd: '/wt/feature' }) + '\n',
+    );
+    // Status 2 is grep's "an error", as for a file that stops being readable.
+    const failingGrep: typeof homes.runAsUserImpl = (opts) =>
+      homes.runAsUserImpl({ ...opts, command: `grep() { [ "$1" != -q ] || return 2; command grep "$@"; }\n${opts.command}` });
+
+    const result = await resolve('a', {
+      runAsUserImpl: failingGrep,
+      unexplainedCheck: { otherStoredIds: [], workerSpawnedAt: '2026-11-01T00:00:00.000Z', cwd: '/wt/feature' },
+    });
+
+    expect(result).toMatchObject({ kind: 'failed', unreadable: true });
+  });
 });

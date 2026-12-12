@@ -247,6 +247,16 @@ The part of a [Session Ownership Conversion](#session-ownership-conversion) that
 - **Key code:** `ConversationCarryOver` ([conversation-carry-over.ts](../packages/server/src/services/conversation-carry-over.ts)), `ConversionManifestStore` ([conversion-manifest.ts](../packages/server/src/services/conversion-manifest.ts)); which conversation: [claude-live-session.ts](../packages/server/src/services/claude-live-session.ts) and [claude-conversation-tip.ts](../packages/server/src/services/claude-conversation-tip.ts)
 - **See:** [Carrying the conversation over in shared-orchestrator-session.md](design/shared-orchestrator-session.md#carrying-the-conversation-over)
 
+### Conversion Manifest
+The server-side record a [Conversation Carry-over](#conversation-carry-over) writes before it acts: one JSON line per destination it is about to create in the shared account and per step of each copy process (about to start, running in which process group, ended, or handed to an administrator), in `conversion-manifests/<sessionId>.jsonl` under the server's data directory. The next attempt reads it to remove what a stopped server left, and only once no recorded copy can still be running.
+- **Key code:** `ConversionManifestStore` ([conversion-manifest.ts](../packages/server/src/services/conversion-manifest.ts))
+- **See:** [Leftover copies in shared-orchestrator-session.md](design/shared-orchestrator-session.md#leftover-copies)
+
+### Stop-Unconfirmed Marker
+The file `conversion-manifests/<sessionId>.stop-unconfirmed`, created when a copy process of a [Session Ownership Conversion](#session-ownership-conversion) could not be confirmed to have ended. While it exists every conversion of that session is refused; an administrator confirms that no copy is still running and removes only that file.
+- **Key code:** `ConversionManifestStore.markStopUnconfirmed` ([conversion-manifest.ts](../packages/server/src/services/conversion-manifest.ts))
+- **See:** [Leftover copies in shared-orchestrator-session.md](design/shared-orchestrator-session.md#leftover-copies)
+
 ### WorktreeSession
 A session tied to a repository and worktree, with branch management features.
 - **Contrast:** [QuickSession](#quicksession)

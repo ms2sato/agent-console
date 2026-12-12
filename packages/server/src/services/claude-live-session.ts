@@ -25,10 +25,16 @@ import { createLogger } from '../lib/logger.js';
 
 const logger = createLogger('claude-live-session');
 
+/** The conversation a running CLI records, and which process (id and start time) recorded it. */
+export interface LiveRecord {
+  sessionId: string;
+  process: string;
+}
+
 export type LiveConversation =
-  | { kind: 'live'; sessionId: string }
-  /** No record to go by: resolve from the transcripts. */
-  | { kind: 'none' }
+  | ({ kind: 'live' } & LiveRecord)
+  /** No record to go by: resolve from the transcripts. `unreadable` when the look did not complete. */
+  | { kind: 'none'; unreadable?: string }
   /** The running CLI keeps its files in another directory than a new session would use. */
   | { kind: 'elsewhere'; found: string; expected: string }
   /** A record that says the conversation cannot be told right now: do not fall back. */
@@ -90,6 +96,7 @@ interface AcceptedRecord {
   pid: number;
   /** This process and its parents up to (not including) the PTY root. */
   chain: number[];
+  startTime: string;
   sessionId: string;
   dialogOpen: boolean;
   /** The config directory it was found in. */
@@ -114,7 +121,7 @@ function acceptRecord(
   if (typeof cwd !== 'string' || !cwds.has(cwd)) return null;
   if ((typeof procStart !== 'string' && typeof procStart !== 'number') || String(procStart) !== proc.startTime) return null;
   // Any other status or reason, known or not, leaves the record valid.
-  return { pid, chain: proc.chain, home: proc.home, sessionId, dialogOpen: status === 'waiting' && waitingFor === 'dialog open' };
+  return { pid, chain: proc.chain, startTime: proc.startTime, home: proc.home, sessionId, dialogOpen: status === 'waiting' && waitingFor === 'dialog open' };
 }
 
 /** A file whose start time is another's was left by an earlier process with the same id. */
@@ -136,7 +143,7 @@ export async function readLiveConversation(input: ReadLiveConversationInput): Pr
   const result = await runMarkedScript(username, script(ptyPid, cwd, configDir), timeoutMs, runAsUserImpl);
   if (!result.ok) {
     logger.warn({ username, reason: result.reason }, "Could not read the CLI's session records");
-    return { kind: 'none' };
+    return { kind: 'none', unreadable: result.reason };
   }
 
   const expected = result.lines.find((line) => line.startsWith('AC_EXPECTED:'))?.slice('AC_EXPECTED:'.length);
@@ -178,5 +185,5 @@ export async function readLiveConversation(input: ReadLiveConversationInput): Pr
   if (record.dialogOpen) {
     return { kind: 'refused', reason: 'a dialog is open in its terminal; close the dialog and try again' };
   }
-  return { kind: 'live', sessionId: record.sessionId };
+  return { kind: 'live', sessionId: record.sessionId, process: `${record.pid}:${record.startTime}` };
 }

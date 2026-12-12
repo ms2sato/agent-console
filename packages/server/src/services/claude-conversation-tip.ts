@@ -277,7 +277,10 @@ function lastEntryScript(configDir: string, projectDirName: string | null, cwd: 
       ? [
           '  case "${f%/*}" in',
           `    ${shellEscape(projectKey(cwd))}) ;;`,
-          `    *) grep -q -F -e ${shellEscape(`"cwd":${JSON.stringify(cwd)}`)} -- "$f" || continue ;;`,
+          // Only status 1 says "no match"; anything else leaves the question open.
+          `    *) grep -q -F -e ${shellEscape(`"cwd":${JSON.stringify(cwd)}`)} -- "$f"; s=$?`,
+          '      [ "$s" -ne 1 ] || continue',
+          '      [ "$s" -eq 0 ] || exit 3 ;;',
           '  esac',
         ]
       : [];

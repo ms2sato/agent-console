@@ -22,7 +22,8 @@ export interface StubAnthropicApi {
   baseUrl: string;
   /** Every request received so far, oldest first. */
   requests: StubRequest[];
-  stop: () => void;
+  /** Resolves once the server has closed. */
+  stop: () => Promise<void>;
 }
 
 function reply(model: string, stream: boolean): Response {
@@ -71,6 +72,6 @@ export function startStubAnthropicApi(): StubAnthropicApi {
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
     requests,
-    stop: () => void server.stop(true),
+    stop: () => server.stop(true),
   };
 }

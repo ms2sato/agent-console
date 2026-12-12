@@ -14,6 +14,14 @@ describe('writeAccountGitConfig', () => {
     expect(attempts).toBe(1);
   });
 
+  it('does not try again after a timeout, though the partial output names the lock', async () => {
+    const result = { ...failed('error: could not lock config file /home/a/.gitconfig: File exists\n'), timedOut: true };
+    let attempts = 0;
+
+    await expect(writeAccountGitConfig('slow', async () => (attempts++, result))).resolves.toBe(result);
+    expect(attempts).toBe(1);
+  });
+
   it('runs the next write of an account after one that threw', async () => {
     const thrown = writeAccountGitConfig('thrown', async () => {
       throw new Error('spawn failed');

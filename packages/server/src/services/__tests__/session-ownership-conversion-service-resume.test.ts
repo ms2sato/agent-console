@@ -260,6 +260,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       findUncarriableReason: () => null,
       getAgentPtyPid: () => null,
       readLiveConversations: async () => new Map(),
+      confirmLiveConversations: async () => {},
       countLiveProcesses: () => 0,
       queueAgentMessage: (_sessionId, workerId, content) => {
         messages.push({ workerId, content });

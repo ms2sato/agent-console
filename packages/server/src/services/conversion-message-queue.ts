@@ -7,6 +7,7 @@
  *
  * The caller may give up on the write before it finishes: after `discard`,
  * no later step publishes anything, and what was already stored is removed.
+ * The message file stays only while an entry points at it.
  */
 
 import type { SessionManager } from './session-manager.js';
@@ -17,6 +18,8 @@ export interface ConversionMessageQueueDeps {
   sendMessage: InterSessionMessageService['sendMessage'];
   deliverWorkerNotification: SessionManager['deliverWorkerNotification'];
   discardDeferredNotifications: SessionManager['discardDeferredNotifications'];
+  /** Remove one message file; a file that is not there is not an error. */
+  removeMessageFile: (path: string) => Promise<void>;
 }
 
 /** The sender named on the message; not a session, so there is nothing to reply to. */
@@ -38,7 +41,9 @@ export function queueConversionMessage(
   let discarded = false;
   let messagePath: string | null = null;
   const remove = async (): Promise<void> => {
-    if (messagePath !== null) await deps.discardDeferredNotifications(sessionId, messagePath);
+    if (messagePath === null) return;
+    await deps.discardDeferredNotifications(sessionId, messagePath);
+    await deps.removeMessageFile(messagePath);
   };
   const assertWanted = () => {
     if (discarded) throw new Error('the message was discarded before it was stored');
@@ -57,8 +62,10 @@ export function queueConversionMessage(
       content,
       resolver: target.resolver,
     });
-    assertWanted();
     messagePath = path;
+    // Discarded while the file was being written: there is no entry yet, only the file.
+    if (discarded) await deps.removeMessageFile(path);
+    assertWanted();
     const result = await deps.deliverWorkerNotification(
       sessionId,
       workerId,
@@ -76,7 +83,10 @@ export function queueConversionMessage(
       // The file identifies this entry, so that it can be removed again.
       { sourceId: path },
     );
-    if (!result.ok) throw new Error(result.error);
+    if (!result.ok) {
+      await deps.removeMessageFile(path);
+      throw new Error(result.error);
+    }
     // Discarded while this was being stored: what `discard` removed may not have been there yet.
     if (discarded) await remove();
   };

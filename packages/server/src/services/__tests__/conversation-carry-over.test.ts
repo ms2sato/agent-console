@@ -19,6 +19,7 @@ import {
 import { ConversionNotCompletedError } from '../../lib/errors.js';
 import { ConversionManifestStore, type CopySide } from '../conversion-manifest.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
+import { inOwnProcessGroup } from '../process-group-handshake.js';
 import {
   createClaudeHomes,
   derivedFromLine,
@@ -146,6 +147,45 @@ describe('ConversationCarryOver', () => {
     return [`projects/${PROJECT_DIR}/memory/MEMORY.md`, `projects/${PROJECT_DIR}/shared-own.jsonl`];
   }
 
+  /** The same spawn running `command` instead, still as the leader of its own group. */
+  function running(opts: Parameters<typeof homes.spawnAsUserImpl>[0], command: string) {
+    return { ...opts, command: inOwnProcessGroup(command) };
+  }
+
+  /** The kill commands for these groups do nothing, as when the elevation will not run them. */
+  function sparing(groups: number[]): typeof homes.runAsUserImpl {
+    return (opts) =>
+      homes.runAsUserImpl(
+        groups.some((pgid) => opts.command === `kill -s KILL -- -${pgid}`) ? { ...opts, command: 'exit 0' } : opts,
+      );
+  }
+
+  /** `child`, calling `before` ahead of each write to its stdin. */
+  function observingWrites(child: ReturnType<typeof homes.spawnAsUserImpl>, before: () => void) {
+    const { stdin } = child;
+    return {
+      ...child,
+      stdin: {
+        write: (data: Uint8Array) => {
+          before();
+          return stdin.write(data);
+        },
+        flush: () => stdin.flush(),
+        end: () => stdin.end(),
+      } as typeof stdin,
+    };
+  }
+
+  function killGroups(groups: number[]): void {
+    for (const pgid of groups.splice(0)) {
+      try {
+        process.kill(-pgid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
   async function failure(promise: Promise<unknown>): Promise<string> {
     const err = await promise.then(
       () => null,
@@ -156,6 +196,7 @@ describe('ConversationCarryOver', () => {
   }
 
   describe('a terminal conversation', () => {
+    // Ordinary modes only: the set-id, sticky and group/other write bits have their own cases.
     it('copies the transcript and its sidecars, and nothing else, keeping modes', async () => {
       await seedConversation();
 
@@ -264,6 +305,20 @@ describe('ConversationCarryOver', () => {
       expect(carried.sdkSessionIds.get('w1')).toBe(FRESH_START_SDK_SESSION_ID);
     });
 
+    it('warns with where it looked and for what when a terminal worker starts fresh for want of its conversation', async () => {
+      const warnings: Array<{ context: Record<string, unknown>; message: string }> = [];
+      const service = carryOver({ logWarn: (context, message) => warnings.push({ context, message }) });
+
+      await carry([agent()], service);
+
+      expect(warnings).toEqual([
+        {
+          context: { sessionId: SESSION, workerId: 'w1', searchedDir: homes.homeOf(FROM), searchedId: ID },
+          message: 'The conversation of a terminal worker was not found; it starts a new one',
+        },
+      ]);
+    });
+
     it('refuses a worker with no recorded conversation id', async () => {
       expect(await failure(carry([agent({ sdkSessionId: null })]))).toContain('no recorded conversation id');
     });
@@ -292,7 +347,7 @@ describe('ConversationCarryOver', () => {
       const service = carryOver({
         timeouts: { copyMs: 200 },
         spawnAsUserImpl: (opts) =>
-          homes.spawnAsUserImpl(opts.command.includes('-xpf') ? { ...opts, command: 'exec sleep 30' } : opts),
+          homes.spawnAsUserImpl(opts.command.includes('-xpf') ? running(opts, 'exec sleep 30') : opts),
       });
 
       expect(await failure(carry([agent()], service))).toContain('timed out');
@@ -311,11 +366,24 @@ describe('ConversationCarryOver', () => {
       expect(await homes.files(TO)).toEqual(bystanders);
     });
 
-    it('removes the first conversation when a later worker fails', async () => {
+    it('removes the first conversation when the copy for a later worker fails', async () => {
       await seedConversation();
+      await seedConversation(NEXT_ID);
+      // The second extraction fails, saying whether the first conversation is there by then.
+      const service = carryOver({
+        spawnAsUserImpl: (opts) =>
+          homes.spawnAsUserImpl(
+            opts.command.includes('-xpf -') && opts.command.includes(NEXT_ID)
+              ? running(opts, `[ ! -f "$CLAUDE_CONFIG_DIR/${transcriptPathOf(ID)}" ] || echo FIRST-IS-THERE >&2; exit 4`)
+              : opts,
+          ),
+      });
 
-      await failure(carry([agent(), agent({ id: 'w2', sdkSessionId: null })]));
+      const message = await failure(
+        carry([agent({ liveSessionId: ID }), agent({ id: 'w2', sdkSessionId: NEXT_ID, liveSessionId: NEXT_ID })], service),
+      );
 
+      expect(message).toContain('FIRST-IS-THERE');
       expect(await homes.files(TO)).toEqual([]);
     });
   });
@@ -328,6 +396,37 @@ describe('ConversationCarryOver', () => {
       // The staging directory is gone too.
       expect((await $`ls -A ${homes.homeOf(TO)}`.text()).includes('.ac-carry')).toBe(false);
       return message;
+    }
+
+    for (const [what, mode] of [
+      ['a setuid file', '4700'],
+      ['a setgid file', '2700'],
+      ['a sticky file', '1600'],
+    ] as const) {
+      it(`refuses ${what}, naming it`, async () => {
+        await seedConversation();
+        await $`chmod ${mode} ${path.join(homes.homeOf(FROM), `file-history/${ID}/abc@v1`)}`.quiet();
+
+        const message = await refused();
+
+        expect(message).toContain('a setuid, setgid or sticky bit');
+        expect(message).toContain(`file-history/${ID}/abc@v1`);
+      });
+    }
+
+    for (const [what, mode] of [
+      ['setuid', 'u+s'],
+      ['sticky', '+t'],
+    ] as const) {
+      it(`refuses a ${what} directory, naming it`, async () => {
+        await seedConversation();
+        await $`chmod ${mode} ${path.join(homes.homeOf(FROM), `file-history/${ID}`)}`.quiet();
+
+        const message = await refused();
+
+        expect(message).toContain('a setuid, setgid or sticky bit');
+        expect(message).toContain(`file-history/${ID}`);
+      });
     }
 
     it('refuses a symlink', async () => {
@@ -347,7 +446,7 @@ describe('ConversationCarryOver', () => {
     function sending(craft: string) {
       return carryOver({
         spawnAsUserImpl: (opts) =>
-          homes.spawnAsUserImpl(opts.command.includes('-cf - --') ? { ...opts, command: craft } : opts),
+          homes.spawnAsUserImpl(opts.command.includes('-cf - --') ? running(opts, craft) : opts),
       });
     }
 
@@ -382,6 +481,30 @@ describe('ConversationCarryOver', () => {
       const dir = await craftDir();
       expect(await refused(sending(`cd '${dir}' && tar -cf - evil`))).toContain('outside the conversation');
     });
+  });
+
+  // A directory under a setgid parent is setgid itself, on either side.
+  for (const side of [FROM, TO] as const) {
+    it(`carries when the ${side === FROM ? "previous owner's" : "shared account's"} directories are setgid`, async () => {
+      await seedConversation();
+      await $`mkdir -p ${homes.homeOf(side)}`.quiet();
+      await $`find ${homes.homeOf(side)} -type d -exec chmod g+s {} +`.quiet();
+
+      await carryKept([agent()]);
+
+      expect(await homes.files(TO)).toEqual(conversationFiles());
+    });
+  }
+
+  it('drops group and other write bits, which a umask of 002 gives ordinary files', async () => {
+    await seedConversation();
+    await $`chmod 664 ${path.join(homes.homeOf(FROM), `file-history/${ID}/abc@v1`)}`.quiet();
+    await $`chmod 777 ${path.join(homes.homeOf(FROM), SNAPSHOT)}`.quiet();
+
+    await carryKept([agent()]);
+
+    expect(await homes.mode(TO, `file-history/${ID}/abc@v1`)).toBe('644');
+    expect(await homes.mode(TO, SNAPSHOT)).toBe('755');
   });
 
   it('streams a large transcript and keeps bytes that are not UTF-8', async () => {
@@ -420,6 +543,32 @@ describe('ConversationCarryOver', () => {
     expect(Math.max(...chunks)).toBeLessThan(size / 4);
     expect(chunks.length).toBeGreaterThan(4);
   }, 30_000);
+
+  it('passes the archive on while it is still being produced', async () => {
+    await seedConversation();
+    const archive = path.join(homes.root, 'archive.tar');
+    const received = path.join(homes.root, 'received');
+    const service = carryOver({
+      // One that collects the whole archive first never gets the producer to finish.
+      timeouts: { copyMs: 5_000 },
+      spawnAsUserImpl: (opts) => {
+        if (opts.command.includes('-cf - --')) {
+          return homes.spawnAsUserImpl(
+            running(
+              opts,
+              `(${opts.command}) > '${archive}' || exit 1; head -c 512 '${archive}'; ` +
+                `while [ ! -e '${received}' ]; do sleep 0.05; done; tail -c +513 '${archive}'`,
+            ),
+          );
+        }
+        return observingWrites(homes.spawnAsUserImpl(opts), () => void Bun.write(received, ''));
+      },
+    });
+
+    await carryKept([agent()], service);
+
+    expect(await homes.files(TO)).toEqual(conversationFiles());
+  }, 15_000);
 
   describe('resolveDirectories', () => {
     const resolve = (workers: CarryOverWorker[], overrides: Partial<ConversationCarryOverDeps> = {}) =>
@@ -599,7 +748,20 @@ describe('ConversationCarryOver', () => {
       expect(await probe()).toEqual({ probe: 'error', detail: 'it does not belong to the expected conversation' });
     });
 
-    it('reports an unreadable file as an error', async () => {
+    it('reports a read that fails as an error', async () => {
+      await homes.write(TO, transcriptPathOf(ID), transcriptLine(ID) + '\n');
+      const failing = carryOver({ runAsUserImpl: (opts) => homes.runAsUserImpl({ ...opts, command: 'exit 3' }) });
+
+      const result = await failing.probeTerminalSession(TO, homes.homeOf(TO), {
+        projectDirName: PROJECT_DIR,
+        sessionId: ID,
+      });
+
+      expect(result).toEqual({ probe: 'error', detail: 'it could not be read: exit code 3' });
+    });
+
+    // Root reads it whatever the mode says.
+    it.skipIf(process.getuid?.() === 0)('reports a file it may not read as an error', async () => {
       await homes.write(TO, transcriptPathOf(ID), transcriptLine(ID) + '\n', '000');
       expect((await probe()).probe).toBe('error');
     });
@@ -824,6 +986,167 @@ describe('ConversationCarryOver', () => {
     });
   });
 
+  describe('the record of a running CLI, read again before the pause', () => {
+    const shells: Array<{ kill: () => void }> = [];
+    afterEach(() => {
+      for (const shell of shells.splice(0)) shell.kill();
+    });
+
+    /** A PTY shell with one child, standing for the CLI that records itself. */
+    async function terminal() {
+      const shell = Bun.spawn(['sh', '-c', 'sleep 30 & echo $!; wait'], { stdout: 'pipe' });
+      const reader = shell.stdout.getReader();
+      const child = Number(new TextDecoder().decode((await reader.read()).value).trim());
+      reader.releaseLock();
+      expect(child).toBeGreaterThan(1);
+      shells.push({
+        kill: () => {
+          for (const pid of [child, shell.pid]) {
+            try {
+              process.kill(pid, 'SIGKILL');
+            } catch {
+              // Already gone.
+            }
+          }
+        },
+      });
+      const stat = await Bun.file(`/proc/${child}/stat`).text();
+      const procStart = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!;
+      return {
+        worker: (id: string) => ({ id, ptyPid: shell.pid }),
+        record: (sessionId: string, fields: Record<string, unknown> = {}) =>
+          homes.write(
+            FROM,
+            `sessions/${child}.json`,
+            JSON.stringify({ pid: child, sessionId, cwd: homes.root, procStart, kind: 'interactive', ...fields }),
+          ),
+        removeRecord: () => rm(path.join(homes.homeOf(FROM), `sessions/${child}.json`)),
+      };
+    }
+
+    const asked = () => ({ sessionId: SESSION, username: FROM, cwd: homes.root, directories: directories() });
+
+    /** What is read first, then what `change` leaves to be read again. */
+    async function reread(
+      workers: Array<{ id: string; ptyPid: number }>,
+      change: () => Promise<unknown>,
+      second: ConversationCarryOver = carryOver(),
+    ): Promise<string | null> {
+      const earlier = await carryOver().readLiveConversations({ ...asked(), workers });
+      await change();
+      return second.confirmLiveConversations({ ...asked(), workers, earlier }).then(
+        () => null,
+        (err: unknown) => {
+          expect(err).toBeInstanceOf(ConversionNotCompletedError);
+          return (err as Error).message;
+        },
+      );
+    }
+
+    it('lets the conversion proceed while it names the same conversation, and logs how long that took', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+      const logged: Array<Record<string, unknown>> = [];
+
+      const refused = await reread([cli.worker('w1')], async () => {}, carryOver({ logInfo: (context) => logged.push(context) }));
+
+      expect(refused).toBeNull();
+      expect(logged).toEqual([{ sessionId: SESSION, workers: 1, durationMs: expect.any(Number) }]);
+    });
+
+    it('refuses when it names another conversation', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+
+      expect(await reread([cli.worker('w1')], () => cli.record(NEXT_ID))).toContain(
+        'the conversation was switched while the move was being prepared; try again',
+      );
+    });
+
+    it('refuses when it is gone', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+
+      expect(await reread([cli.worker('w1')], () => cli.removeRecord())).toContain('is gone or no longer matches its process');
+    });
+
+    for (const [what, fields] of [
+      ['process start', { procStart: '1' }],
+      ['directory', { cwd: '/elsewhere' }],
+      ['process id', { pid: 2 }],
+    ] as const) {
+      it(`refuses when its ${what} no longer matches`, async () => {
+        const cli = await terminal();
+        await cli.record(ID);
+
+        expect(await reread([cli.worker('w1')], () => cli.record(ID, fields))).toContain('is gone or no longer matches its process');
+      });
+    }
+
+    it('refuses when another process records the same conversation', async () => {
+      const first = await terminal();
+      await first.record(ID);
+      const earlier = await carryOver().readLiveConversations({ ...asked(), workers: [first.worker('w1')] });
+      await first.removeRecord();
+      const restarted = await terminal();
+      await restarted.record(ID);
+
+      await expect(
+        carryOver().confirmLiveConversations({ ...asked(), workers: [restarted.worker('w1')], earlier }),
+      ).rejects.toThrow('is gone or no longer matches its process');
+    });
+
+    it('refuses when the worker has no process any more', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+      const earlier = await carryOver().readLiveConversations({ ...asked(), workers: [cli.worker('w1')] });
+
+      await expect(
+        carryOver().confirmLiveConversations({ ...asked(), workers: [{ id: 'w1', ptyPid: null }], earlier }),
+      ).rejects.toThrow('is gone or no longer matches its process');
+    });
+
+    it('refuses when a dialog has been opened', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+
+      expect(await reread([cli.worker('w1')], () => cli.record(ID, { status: 'waiting', waitingFor: 'dialog open' }))).toContain(
+        'a dialog is open',
+      );
+    });
+
+    it('refuses when it cannot be read', async () => {
+      const cli = await terminal();
+      await cli.record(ID);
+      const unreading = carryOver({ runAsUserImpl: (opts) => homes.runAsUserImpl({ ...opts, command: 'exit 9' }) });
+
+      expect(await reread([cli.worker('w1')], async () => {}, unreading)).toContain('could not be read');
+    });
+
+    it('refuses when a worker that had no record has one now', async () => {
+      const cli = await terminal();
+
+      expect(await reread([cli.worker('w1')], () => cli.record(ID))).toContain('was switched while the move was being prepared');
+    });
+
+    it('lets a worker that had no record and has none proceed', async () => {
+      const cli = await terminal();
+
+      expect(await reread([cli.worker('w1')], async () => {})).toBeNull();
+    });
+
+    it('refuses for the one of two workers whose conversation changed', async () => {
+      const first = await terminal();
+      const second = await terminal();
+      await first.record(ID);
+      await second.record('33333333-3333-4333-8333-333333333333');
+
+      const refused = await reread([first.worker('w1'), second.worker('w2')], () => second.record(NEXT_ID));
+
+      expect(refused).toContain('worker w2: the conversation was switched');
+    });
+  });
+
   describe('the processes of an earlier copy', () => {
     const spawned: Array<ReturnType<typeof Bun.spawn>> = [];
 
@@ -834,32 +1157,35 @@ describe('ConversationCarryOver', () => {
       }
     });
 
-    async function startTimeOf(pid: number): Promise<string> {
-      const stat = await Bun.file(`/proc/${pid}/stat`).text();
-      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]!;
+    /** A process leading its own group, ready once this returns. */
+    async function leader() {
+      const child = Bun.spawn(['setsid', 'sh', '-c', 'echo; exec sleep 30'], { stdout: 'pipe' });
+      spawned.push(child);
+      const reader = child.stdout.getReader();
+      await reader.read();
+      reader.releaseLock();
+      return child;
     }
 
     async function alive() {
-      const child = Bun.spawn(['sleep', '30']);
-      spawned.push(child);
-      return { pid: child.pid, startTime: await startTimeOf(child.pid) };
+      return { pgid: (await leader()).pid };
     }
 
     async function gone() {
-      const child = Bun.spawn(['sleep', '30']);
-      const startTime = await startTimeOf(child.pid);
+      const child = await leader();
       child.kill(9);
       await child.exited;
-      return { pid: child.pid, startTime };
+      return { pgid: child.pid };
     }
 
-    type Started = { side: CopySide; pid?: number; startTime?: string };
+    type Started = { side: CopySide; pgid?: number };
 
     /**
-     * What a server that stopped leaves: the installed files and, for each
-     * process given, a start with no end.
+     * What a server that stopped leaves: the installed files and, for each side
+     * given, the records of a start with no end. `recordedGroup: false` leaves
+     * only the record written before the group is known.
      */
-    async function leftover(started: Started[]) {
+    async function leftover(started: Started[], recordedGroup = true) {
       await seedConversation();
       await carry([agent()]);
       const destinations = await manifest().read(SESSION);
@@ -868,18 +1194,19 @@ describe('ConversationCarryOver', () => {
       await manifest().delete(SESSION);
       await manifest().append([
         ...destinations,
-        ...started.map((process_) => ({ kind: 'copy-started' as const, ...copy, ...process_ })),
+        ...started.map(({ side }) => ({ kind: 'copy-spawning' as const, ...copy, side, user: TO })),
+        ...(recordedGroup ? started.map((side) => ({ kind: 'copy-started' as const, ...copy, user: TO, ...side })) : []),
       ]);
     }
 
     const markerPath = () => manifest().stopMarkerPathOf(SESSION);
 
     /** The next attempt is refused and changes nothing. */
-    async function expectRefused(reason: string) {
+    async function expectRefused(reason: string, service = carryOver()) {
       const files = await homes.files(TO);
       const manifestText = await Bun.file(manifest().pathOf(SESSION)).text();
 
-      const err = await carry([agent()]).then(
+      const err = await carry([agent()], service).then(
         () => null,
         (e: unknown) => e,
       );
@@ -896,40 +1223,192 @@ describe('ConversationCarryOver', () => {
     }
 
     const STILL_COPYING = 'is still copying. Retry later.';
+    const NOT_CHECKED = 'could not be checked (the check did not run (exit code 1: a password is required)). Retry later.';
     const ADMINISTRATOR = 'did not stop cleanly. An administrator must confirm';
+    /** The elevation refuses the check of a group. */
+    const refusingProbe: typeof homes.runAsUserImpl = async (opts) =>
+      opts.command.includes('kill -s 0')
+        ? { exitCode: 1, stdout: '', stderr: 'a password is required\n', timedOut: false, cwdFailed: false }
+        : homes.runAsUserImpl(opts);
 
-    it('are recorded for both sides before any data is passed to the receiving side', async () => {
+    it('have their group recorded for both sides before any data is passed to the receiving side', async () => {
       await seedConversation();
-      let atFirstWrite: unknown;
+      let atFirstWrite = '';
+      const groups: number[] = [];
       const service = carryOver({
         spawnAsUserImpl: (opts) => {
           const child = homes.spawnAsUserImpl(opts);
+          // Under no elevation the process spawned is itself the group's leader.
+          groups.push(child.subprocess.pid);
           if (!opts.command.includes('-xpf -')) return child;
-          const { stdin } = child;
-          return {
-            ...child,
-            stdin: {
-              write: async (chunk: Uint8Array) => {
-                atFirstWrite ??= await manifest().readCopyRecords(SESSION);
-                return stdin.write(chunk);
-              },
-              flush: () => stdin.flush(),
-              end: () => stdin.end(),
-            } as unknown as typeof stdin,
-          };
+          return observingWrites(child, () => {
+            atFirstWrite ||= readFileSync(manifest().pathOf(SESSION), 'utf-8');
+          });
         },
       });
 
       await carry([agent()], service);
 
-      const started = { kind: 'copy-started', pid: expect.any(Number), startTime: expect.stringMatching(/^\d+$/) };
-      expect(atFirstWrite).toEqual([
-        expect.objectContaining({ ...started, side: 'archive' }),
-        expect.objectContaining({ ...started, side: 'extract' }),
+      const records = atFirstWrite
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind?: string; side?: string; user?: string; pgid?: number })
+        .flatMap(({ kind, side, user, pgid }) => (kind ? [{ kind, side, user, pgid }] : []));
+      expect(records).toEqual([
+        { kind: 'copy-spawning', side: 'archive', user: FROM, pgid: undefined },
+        { kind: 'copy-started', side: 'archive', user: FROM, pgid: groups[0] },
+        { kind: 'copy-spawning', side: 'extract', user: TO, pgid: undefined },
+        { kind: 'copy-started', side: 'extract', user: TO, pgid: groups[1] },
       ]);
-      const after = await manifest().readCopyRecords(SESSION);
-      expect(after.filter((record) => record.kind === 'copy-ended').map((record) => record.side)).toEqual(['archive', 'extract']);
     });
+
+    it('are ended once their groups are checked and gone, with nothing killed', async () => {
+      await seedConversation();
+      const scripts: Array<{ username: string | null | undefined; command: string }> = [];
+      const service = carryOver({
+        runAsUserImpl: (opts) => {
+          scripts.push({ username: opts.username, command: opts.command });
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      await carry([agent()], service);
+
+      const records = await manifest().readCopyRecords(SESSION);
+      const groups = records.flatMap((record) => (record.kind === 'copy-started' ? [record.pgid] : []));
+      const probed = scripts
+        .filter(({ command }) => command.includes('kill -s 0'))
+        .map(({ username, command }) => [username, Number(/-- -(\d+)/.exec(command)![1])]);
+      expect(probed).toEqual([
+        [FROM, groups[0]],
+        [TO, groups[1]],
+      ]);
+      expect(scripts.filter(({ command }) => command.includes('kill -s KILL'))).toEqual([]);
+      expect(records.filter((record) => record.kind === 'copy-ended').map((record) => record.side)).toEqual(['archive', 'extract']);
+    });
+
+    for (const [when, side, command] of [
+      ['missing', 'extract', 'exit 0'],
+      ['missing on the archiving side', 'archive', 'exec sleep 30'],
+      ['after other output', 'extract', `echo 'profile: hello' >&2; ${inOwnProcessGroup('exec sleep 30')}`],
+      ['not in the exact form', 'extract', `echo 'ac-pgid:12x' >&2; exec sleep 30`],
+      ['late', 'extract', `sleep 5; ${inOwnProcessGroup('exec sleep 30')}`],
+    ] as const) {
+      it(`are not given any data when the line naming the group is ${when}, and need an administrator`, async () => {
+        await seedConversation();
+        let writes = 0;
+        let wrapper: ReturnType<typeof homes.spawnAsUserImpl> | undefined;
+        const service = carryOver({
+          timeouts: { pgidMs: 300, killMs: 500 },
+          spawnAsUserImpl: (opts) => {
+            const hang = opts.command.includes(side === 'extract' ? '-xpf -' : '-cf - --');
+            const child = homes.spawnAsUserImpl(hang ? { ...opts, command } : opts);
+            if (hang) wrapper = child;
+            if (!opts.command.includes('-xpf -')) return child;
+            return observingWrites(child, () => {
+              writes += 1;
+            });
+          },
+        });
+
+        const message = await failure(carry([agent()], service));
+
+        expect(message).toContain(`the ${side} process did not report its process group`);
+        expect(writes).toBe(0);
+        // The wrapper is stopped.
+        await wrapper!.subprocess.exited;
+        expect(await homes.files(TO)).toEqual([]);
+        expect(await Bun.file(markerPath()).exists()).toBe(true);
+        await expectRefused(ADMINISTRATOR);
+
+        // Removing the marker is all the administrator has to do.
+        await rm(markerPath());
+        await expectCleanedAndCarried();
+      }, 15_000);
+    }
+
+    /** The extracting side leaves a child in its group that outlives the wrapper. */
+    function leavingChild(pidFile: string, overrides: Partial<ConversationCarryOverDeps> = {}) {
+      return carryOver({
+        spawnAsUserImpl: (opts) =>
+          homes.spawnAsUserImpl(
+            opts.command.includes('-xpf -')
+              ? {
+                  ...opts,
+                  // Right after the line naming the group.
+                  command: opts.command.replace('>&2\n', `>&2\nsleep 30 >/dev/null 2>&1 </dev/null & echo $! > "${pidFile}"\n`),
+                }
+              : opts,
+          ),
+        ...overrides,
+      });
+    }
+
+    async function isRunning(pidFile: string): Promise<boolean> {
+      const pid = Number((await Bun.file(pidFile).text()).trim());
+      const state = (await $`ps -o stat= -p ${pid}`.nothrow().text()).trim();
+      return state !== '' && !state.startsWith('Z');
+    }
+
+    it('are not ended by the wrapper exiting: what is left of the group is stopped first', async () => {
+      await seedConversation();
+      const pidFile = path.join(homes.root, 'left.pid');
+
+      await carry([agent()], leavingChild(pidFile, { timeouts: { killMs: 500 } }));
+
+      expect(await isRunning(pidFile)).toBe(false);
+      expect((await manifest().readCopyRecords(SESSION)).filter((record) => record.kind === 'copy-ended')).toHaveLength(2);
+      expect(await Bun.file(markerPath()).exists()).toBe(false);
+    }, 15_000);
+
+    it('need an administrator when what is left of the group cannot be stopped', async () => {
+      await seedConversation();
+      const pidFile = path.join(homes.root, 'left.pid');
+      const service = leavingChild(pidFile, {
+        timeouts: { killMs: 300 },
+        runAsUserImpl: (opts) =>
+          homes.runAsUserImpl(opts.command.startsWith('kill -s KILL') ? { ...opts, command: 'exit 0' } : opts),
+      });
+      try {
+        expect(await failure(carry([agent()], service))).toContain('could not be confirmed to have ended');
+
+        expect(await isRunning(pidFile)).toBe(true);
+        expect(await Bun.file(markerPath()).exists()).toBe(true);
+        // What was installed stays: something may still be writing.
+        expect(await homes.files(TO)).not.toEqual([]);
+        const ended = (await manifest().readCopyRecords(SESSION)).filter((record) => record.kind === 'copy-ended');
+        expect(ended.map((record) => record.side)).toEqual(['archive']);
+      } finally {
+        process.kill(Number((await Bun.file(pidFile).text()).trim()), 'SIGKILL');
+      }
+    }, 15_000);
+
+    it('need an administrator when the check of the group gets no answer, and the log says why', async () => {
+      await seedConversation();
+      let probes = 0;
+      const logged: Array<Record<string, unknown>> = [];
+      const service = carryOver({
+        timeouts: { killMs: 300 },
+        logError: (context) => logged.push(context),
+        runAsUserImpl: (opts) => {
+          if (opts.command.includes('kill -s 0')) probes += 1;
+          return refusingProbe(opts);
+        },
+      });
+
+      expect(await failure(carry([agent()], service))).toContain('could not be confirmed to have ended');
+
+      // Asked again within the bound.
+      expect(probes).toBeGreaterThan(2);
+      const groups = (await manifest().readCopyRecords(SESSION)).flatMap((record) =>
+        record.kind === 'copy-started' ? [record.pgid!] : [],
+      );
+      expect(await Bun.file(markerPath()).json()).toEqual({ pgids: groups });
+      expect(logged[0]).toMatchObject({
+        pgids: groups,
+        reasons: groups.map(() => 'the check did not run (exit code 1: a password is required)'),
+      });
+    }, 15_000);
 
     it('that all ended let the next attempt clean and carry', async () => {
       await seedConversation();
@@ -962,10 +1441,12 @@ describe('ConversationCarryOver', () => {
       await expectCleanedAndCarried();
     });
 
-    it('whose id now belongs to a process started at another time count as gone', async () => {
-      const { pid } = await alive();
-      await leftover([{ side: 'extract', pid, startTime: '1' }]);
+    it('refuse, saying why and marking nothing, while they cannot be checked', async () => {
+      await leftover([{ side: 'extract', ...(await gone()) }]);
 
+      await expectRefused(NOT_CHECKED, carryOver({ runAsUserImpl: refusingProbe }));
+
+      expect(await Bun.file(markerPath()).exists()).toBe(false);
       await expectCleanedAndCarried();
     });
 
@@ -1001,12 +1482,12 @@ describe('ConversationCarryOver', () => {
       expect(await Bun.file(markerPath()).exists()).toBe(true);
     });
 
-    for (const [missing, record] of [
-      ['process id', { startTime: '1' }],
-      ['start time', { pid: 999_999 }],
+    for (const [missing, recordedGroup] of [
+      ['with a start that names no group', true],
+      ['with only the record written before the group was known', false],
     ] as const) {
-      it(`recorded without a ${missing} need an administrator, who removes the marker file`, async () => {
-        await leftover([{ side: 'extract', ...record }]);
+      it(`recorded ${missing} need an administrator, who removes the marker file`, async () => {
+        await leftover([{ side: 'extract' }], recordedGroup);
         const listed = await manifest().read(SESSION);
         const files = await homes.files(TO);
 
@@ -1023,12 +1504,79 @@ describe('ConversationCarryOver', () => {
       });
     }
 
+    it('say that handing over to an administrator was not recorded, and record it at a later attempt', async () => {
+      await leftover([{ side: 'extract' }]);
+      let failures = 1;
+      class Unrecordable extends ConversionManifestStore {
+        override append(entries: Parameters<ConversionManifestStore['append']>[0]): Promise<void> {
+          const [first] = entries;
+          if (first && 'kind' in first && first.kind === 'copy-handed-over' && failures-- > 0) {
+            return Promise.reject(new Error('disk full'));
+          }
+          return super.append(entries);
+        }
+      }
+      const service = carryOver({ manifest: new Unrecordable(path.dirname(manifest().pathOf(SESSION))), logError: () => {} });
+
+      await expect(carry([agent()], service)).rejects.toThrow('could not be recorded');
+      await expect(carry([agent()], service)).rejects.toThrow(ADMINISTRATOR);
+      await rm(markerPath());
+
+      await expectCleanedAndCarried();
+    });
+
     it('count as started though a later line was cut short', async () => {
       await leftover([{ side: 'extract', ...(await alive()) }]);
       await appendFile(manifest().pathOf(SESSION), '{"kind":"copy-ended","sessionId":"sess');
 
       await expectRefused(STILL_COPYING);
     });
+  });
+
+  describe('a staging directory that cannot be removed', () => {
+    it('keeps the manifest, which names it', async () => {
+      await seedConversation();
+      const service = carryOver({
+        runAsUserImpl: (opts) =>
+          homes.runAsUserImpl(
+            opts.command.includes('for s in ') ? { ...opts, command: `rm() { return 1; }\n${opts.command}` } : opts,
+          ),
+      });
+      const carried = await carry([agent()], service);
+      const listed = await manifest().read(SESSION);
+
+      await carried.keep();
+
+      expect(await manifest().read(SESSION)).toEqual(listed);
+      expect(await homes.files(TO)).toEqual(expect.arrayContaining(conversationFiles()));
+    });
+  });
+
+  it('does not take a shell snapshot of another source directory for the one already copied', async () => {
+    await seedConversation();
+    const otherHome = homes.homeOf('carol');
+    await homes.write(
+      'carol',
+      transcriptPathOf(NEXT_ID),
+      transcriptLine(NEXT_ID, { message: { role: 'user', content: `see ${otherHome}/${SNAPSHOT}` } }) + '\n',
+    );
+    await homes.write('carol', SNAPSHOT, 'alias other=1', '644');
+    const workers = [agent(), embedded({ sdkSessionId: NEXT_ID })];
+
+    const carrying = carryOver().carry({
+      sessionId: SESSION,
+      workers,
+      fromUsername: FROM,
+      toUsername: TO,
+      cwd: '/wt/feature',
+      directories: { terminal: directories().terminal, 'claude-sdk': { from: otherHome, to: homes.homeOf(TO) } },
+      isOwnedByPreviousOwner: async () => true,
+      resolvedSince: Date.parse('2027-01-01T00:00:00.000Z'),
+      resolvedUntil: Date.parse('2027-01-02T00:00:00.000Z'),
+    });
+
+    expect(await failure(carrying)).toContain(`already has ${SNAPSHOT}, which is not overwritten`);
+    expect(await homes.files(TO)).toEqual([]);
   });
 
   describe('a removal that cannot list what it staged', () => {
@@ -1231,7 +1779,7 @@ describe('ConversationCarryOver', () => {
       const service = appearing(() => homes.write(TO, transcriptPathOf(ID), 'late'), {
         timeouts: { copyMs: 200 },
         spawnAsUserImpl: (opts) =>
-          homes.spawnAsUserImpl(opts.command.includes('-xpf') ? { ...opts, command: 'exec sleep 30' } : opts),
+          homes.spawnAsUserImpl(opts.command.includes('-xpf') ? running(opts, 'exec sleep 30') : opts),
       });
 
       expect(await failure(carry([agent()], service))).toContain('timed out');
@@ -1381,11 +1929,14 @@ describe('ConversationCarryOver', () => {
 
     it('gives up on a cleanup that hangs, and still reports why the carry-over failed', async () => {
       await seedConversation();
-      const service = carryOver({ timeouts, runAsUserImpl: hangingRun('rm -f -- ') });
+      // Cut off mid-line: installed, and then the verification fails.
+      await homes.write(FROM, transcriptPathOf(ID), `${transcriptLine(ID)}\n{"type":"user","sess`);
+      const seen: string[] = [];
+      const service = carryOver({ timeouts, runAsUserImpl: hangingRun('rm -f -- ', seen) });
 
-      expect(await failure(carry([agent(), agent({ id: 'w2', sdkSessionId: null })], service))).toContain(
-        'no recorded conversation id',
-      );
+      expect(await failure(carry([agent()], service))).toContain('last line is not a complete entry');
+
+      expect(seen).toHaveLength(1);
     }, 10_000);
 
     async function isRunning(pid: number): Promise<boolean> {
@@ -1406,7 +1957,7 @@ describe('ConversationCarryOver', () => {
           spawnAsUserImpl: (opts) =>
             homes.spawnAsUserImpl(
               // A child of the shell, as `tar` is: killing the shell alone would leave it running.
-              opts.command.includes(marker) ? { ...opts, command: `sleep 30 & echo $! > '${pidFile}'; wait` } : opts,
+              opts.command.includes(marker) ? running(opts, `sleep 30 & echo $! > '${pidFile}'; wait`) : opts,
             ),
         });
 
@@ -1417,31 +1968,37 @@ describe('ConversationCarryOver', () => {
       }, 10_000);
     }
 
+    /**
+     * Makes the extracting side of a matching spawn a process nothing stops,
+     * and adds its group to `spared`.
+     */
+    function stubborn(
+      spared: number[],
+      matches: (command: string) => boolean = (command) => command.includes('-xpf -'),
+    ): typeof homes.spawnAsUserImpl {
+      return (opts) => {
+        if (!matches(opts.command)) return homes.spawnAsUserImpl(opts);
+        const child = homes.spawnAsUserImpl(running(opts, 'exec sleep 30'));
+        // Under no elevation the process spawned is itself the group's leader.
+        spared.push(child.subprocess.pid);
+        child.subprocess.kill = () => {};
+        return child;
+      };
+    }
+
+    const groups: number[] = [];
+    afterEach(() => killGroups(groups));
+
     it('leaves the files in place when a copy process cannot be confirmed to have ended', async () => {
       await seedConversation();
       const scripts: string[] = [];
+      const spare = sparing(groups);
       const service = carryOver({
         timeouts: { ...timeouts, killMs: 100 },
-        spawnAsUserImpl: (opts) => {
-          const child = homes.spawnAsUserImpl(opts.command.includes('-xpf -') ? { ...opts, command: 'exec sleep 30' } : opts);
-          if (!opts.command.includes('-xpf -')) return child;
-          const { subprocess } = child;
-          return {
-            ...child,
-            // A process that never reports its exit.
-            subprocess: {
-              pid: subprocess.pid,
-              exitCode: null,
-              exited: new Promise<number>(() => {}),
-              stdout: subprocess.stdout,
-              stderr: subprocess.stderr,
-              kill: (signal?: number) => subprocess.kill(signal),
-            } as typeof subprocess,
-          };
-        },
+        spawnAsUserImpl: stubborn(groups),
         runAsUserImpl: (opts) => {
           scripts.push(opts.command);
-          return homes.runAsUserImpl(opts);
+          return spare(opts);
         },
       });
 
@@ -1455,35 +2012,18 @@ describe('ConversationCarryOver', () => {
       await seedConversation(NEXT_ID);
       await homes.write(FROM, `projects/${PROJECT_DIR}/other-session.jsonl`, transcriptLine('other-session'));
       const logged: Array<Record<string, unknown>> = [];
-      const hung: number[] = [];
       const scripts: string[] = [];
+      const spare = sparing(groups);
       const run: typeof homes.runAsUserImpl = (opts) => {
         scripts.push(opts.command);
-        return homes.runAsUserImpl(opts);
+        return spare(opts);
       };
       const stuck = carryOver({
         timeouts: { ...timeouts, killMs: 100 },
         runAsUserImpl: run,
         logError: (context) => logged.push(context),
-        // The second worker's extraction never reports its exit.
-        spawnAsUserImpl: (opts) => {
-          const hang = opts.command.includes('-xpf -') && opts.command.includes(NEXT_ID);
-          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'exec sleep 30' } : opts);
-          if (!hang) return child;
-          const { subprocess } = child;
-          hung.push(subprocess.pid);
-          return {
-            ...child,
-            subprocess: {
-              pid: subprocess.pid,
-              exitCode: null,
-              exited: new Promise<number>(() => {}),
-              stdout: subprocess.stdout,
-              stderr: subprocess.stderr,
-              kill: (signal?: number) => subprocess.kill(signal),
-            } as typeof subprocess,
-          };
-        },
+        // The second worker's extraction.
+        spawnAsUserImpl: stubborn(groups, (command) => command.includes('-xpf -') && command.includes(NEXT_ID)),
       });
       const workers = [agent({ liveSessionId: ID }), agent({ id: 'w2', sdkSessionId: NEXT_ID, liveSessionId: NEXT_ID })];
 
@@ -1493,12 +2033,12 @@ describe('ConversationCarryOver', () => {
       const recorded = await manifest().read(SESSION);
       const copies = await manifest().readCopyRecords(SESSION);
       const markerPath = manifest().stopMarkerPathOf(SESSION);
-      expect(await Bun.file(markerPath).json()).toEqual({ pids: hung });
+      expect(await Bun.file(markerPath).json()).toEqual({ pgids: groups });
       // Both copies: both sides started; the hung one has no end.
       expect(copies.filter((record) => record.kind === 'copy-started')).toHaveLength(4);
       expect(copies.filter((record) => record.kind === 'copy-ended')).toHaveLength(3);
       const manifestPath = manifest().pathOf(SESSION);
-      expect(logged).toEqual([{ sessionId: SESSION, manifestPath, markerPath, pids: hung }]);
+      expect(logged).toEqual([{ sessionId: SESSION, manifestPath, markerPath, pgids: groups, reasons: ['it is still running'] }]);
 
       const healthy = carryOver({ runAsUserImpl: run });
       for (const attempt of [
@@ -1521,10 +2061,9 @@ describe('ConversationCarryOver', () => {
       expect(await manifest().read(SESSION)).toEqual(recorded);
     }, 10_000);
 
-    it('logs a marker file that cannot be written, and then judges the copy by its processes', async () => {
+    it('logs a marker file that cannot be written, and then judges the copy by its group', async () => {
       await seedConversation();
       const logged: string[] = [];
-      const hung: number[] = [];
       class Unmarkable extends ConversionManifestStore {
         override async markStopUnconfirmed(): Promise<void> {
           throw new Error('disk full');
@@ -1535,105 +2074,66 @@ describe('ConversationCarryOver', () => {
         timeouts: { ...timeouts, killMs: 100 },
         manifest: unmarkable,
         logError: (_context, message) => logged.push(message),
-        spawnAsUserImpl: (opts) => {
-          const hang = opts.command.includes('-xpf -');
-          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'exec sleep 30' } : opts);
-          if (!hang) return child;
-          const { subprocess } = child;
-          hung.push(subprocess.pid);
-          return {
-            ...child,
-            subprocess: {
-              pid: subprocess.pid,
-              exitCode: null,
-              exited: new Promise<number>(() => {}),
-              stdout: subprocess.stdout,
-              stderr: subprocess.stderr,
-              kill: (signal?: number) => subprocess.kill(signal),
-            } as typeof subprocess,
-          };
-        },
+        runAsUserImpl: sparing(groups),
+        spawnAsUserImpl: stubborn(groups),
       });
 
       expect(await failure(carry([agent({ liveSessionId: ID })], stuck))).toContain('left in place');
 
       expect(logged).toContain('Could not record a copy process that was not confirmed to have ended');
       expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(false);
-      // The killed process is gone, which is all that is left to go by.
+      // Once the group is gone, that is all there is to go by.
+      killGroups(groups);
       await Bun.sleep(100);
       expect((await carryKept([agent({ liveSessionId: ID })])).sdkSessionIds.get('w1')).toBe(ID);
     }, 10_000);
 
-    for (const side of ['archive', 'extract'] as const) {
-      it(`gives up on a copy whose ${side} process cannot be recorded in time, and a later write of it harms nothing`, async () => {
-        await seedConversation();
-        let release = () => {};
-        const held = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        let late: Promise<void> | undefined;
-        class Stalled extends ConversionManifestStore {
-          override append(entries: Parameters<ConversionManifestStore['append']>[0]): Promise<void> {
-            const [first] = entries;
-            if (first && 'kind' in first && first.kind === 'copy-started' && first.side === side) {
-              late = held.then(() => super.append(entries));
-              return late;
+    for (const kind of ['copy-spawning', 'copy-started'] as const) {
+      for (const side of ['archive', 'extract'] as const) {
+        it(`gives up on a copy whose ${kind} record of the ${side} side is not written in time, and the late write harms nothing`, async () => {
+          await seedConversation();
+          let release = () => {};
+          const held = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          let late: Promise<void> | undefined;
+          class Stalled extends ConversionManifestStore {
+            override append(entries: Parameters<ConversionManifestStore['append']>[0]): Promise<void> {
+              const [first] = entries;
+              if (first && 'kind' in first && first.kind === kind && first.side === side) {
+                late = held.then(() => super.append(entries));
+                return late;
+              }
+              return super.append(entries);
             }
-            return super.append(entries);
           }
-        }
-        const spawned: string[] = [];
-        const service = carryOver({
-          timeouts: { ...timeouts, copyMs: 300, killMs: 1_000 },
-          manifest: new Stalled(path.dirname(manifest().pathOf(SESSION))),
-          spawnAsUserImpl: (opts) => {
-            spawned.push(opts.command.includes('-xpf -') ? 'extract' : 'archive');
-            return homes.spawnAsUserImpl(opts);
-          },
-        });
+          const spawnedSides: string[] = [];
+          const service = carryOver({
+            timeouts: { ...timeouts, copyMs: 300, killMs: 1_000 },
+            manifest: new Stalled(path.dirname(manifest().pathOf(SESSION))),
+            spawnAsUserImpl: (opts) => {
+              spawnedSides.push(opts.command.includes('-xpf -') ? 'extract' : 'archive');
+              return homes.spawnAsUserImpl(opts);
+            },
+          });
 
-        expect(await failure(carry([agent()], service))).toContain('timed out');
-        release();
-        await late;
-        await Bun.sleep(100);
+          expect(await failure(carry([agent()], service))).toContain('timed out');
+          release();
+          await late;
+          await Bun.sleep(100);
 
-        expect(spawned).toEqual(side === 'archive' ? ['archive'] : ['archive', 'extract']);
-        expect(await homes.files(TO)).toEqual([]);
-        expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(false);
-        expect((await carryKept([agent()])).sdkSessionIds.get('w1')).toBe(ID);
-        expect(await homes.files(TO)).toEqual(conversationFiles());
-      }, 10_000);
+          // A side is spawned only after the record that announces it.
+          const sides = ['archive', 'extract'];
+          expect(spawnedSides).toEqual(sides.slice(0, sides.indexOf(side) + (kind === 'copy-started' ? 1 : 0)));
+          expect(await homes.files(TO)).toEqual([]);
+          expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(false);
+          expect((await carryKept([agent()])).sdkSessionIds.get('w1')).toBe(ID);
+          expect(await homes.files(TO)).toEqual(conversationFiles());
+        }, 10_000);
+      }
     }
 
-    it('keeps everything when the check for an elevated copy group does not run', async () => {
-      await seedConversation();
-      const service = carryOver({
-        timeouts,
-        spawnAsUserImpl: (opts) => {
-          const hang = opts.command.includes('-xpf -');
-          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'sleep 30 & wait' } : opts);
-          return { ...child, ownsProcessGroup: false, elevatedGroup: true };
-        },
-        runAsUserImpl: async (opts) => {
-          if (opts.command === 'sh -s') {
-            const wrapper = /pgrep -P (\d+)/.exec(String(opts.stdin))![1]!;
-            return { exitCode: 0, stdout: `PGID=${wrapper}\n`, stderr: '', timedOut: false, cwdFailed: false };
-          }
-          if (opts.command.includes('kill -s 0')) {
-            const stderr = 'a password is required\n';
-            return { exitCode: 1, stdout: '', stderr, timedOut: false, cwdFailed: false };
-          }
-          return homes.runAsUserImpl(opts);
-        },
-      });
-
-      expect(await failure(carry([agent()], service))).toContain('left in place');
-
-      expect(await manifest().read(SESSION)).not.toEqual([]);
-      expect(await Bun.file(manifest().stopMarkerPathOf(SESSION)).exists()).toBe(true);
-    }, 15_000);
-
-    it('kills an elevated copy process group as the account it runs as', async () => {
+    it("stops a timed-out copy's group as the account it runs as", async () => {
       await seedConversation();
       const kills: Array<{ username: string | null | undefined; command: string }> = [];
       const leaders: number[] = [];
@@ -1641,18 +2141,12 @@ describe('ConversationCarryOver', () => {
         timeouts,
         spawnAsUserImpl: (opts) => {
           const hang = opts.command.includes('-xpf -');
-          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'sleep 30 & wait' } : opts);
+          const child = homes.spawnAsUserImpl(hang ? running(opts, 'sleep 30 & wait') : opts);
           if (hang) leaders.push(child.subprocess.pid);
-          // What an elevated spawn reports: the group belongs to the other user.
-          return { ...child, ownsProcessGroup: false, elevatedGroup: true };
+          return child;
         },
-        runAsUserImpl: async (opts) => {
-          // Discovery of the group behind the elevation wrapper; here the wrapper leads it itself.
-          if (opts.command === 'sh -s') {
-            const wrapper = /pgrep -P (\d+)/.exec(String(opts.stdin))![1]!;
-            return { exitCode: 0, stdout: `PGID=${wrapper}\n`, stderr: '', timedOut: false, cwdFailed: false };
-          }
-          if (opts.command.startsWith('kill ')) kills.push({ username: opts.username, command: opts.command });
+        runAsUserImpl: (opts) => {
+          if (opts.command.startsWith('kill -s KILL')) kills.push({ username: opts.username, command: opts.command });
           return homes.runAsUserImpl(opts);
         },
       });

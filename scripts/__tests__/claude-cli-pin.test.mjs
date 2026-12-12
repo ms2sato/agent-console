@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // The verification image installs one Claude Code CLI, pinned by version and
 // SHA256 in docker/claude-sha256.txt and fetched by docker/fetch-claude.sh.
@@ -17,6 +17,8 @@ const registryLines = read('docker/claude-sha256.txt')
 
 describe('the Claude Code CLI pin', () => {
   it('lists one version, for x64 and aarch64, with a sha256 each', () => {
+    // fetch-claude.sh takes the version from the first row of exactly three fields.
+    for (const row of registryLines) expect(row).toHaveLength(3);
     const versions = new Set(registryLines.map(([v]) => v));
     expect(versions.size).toBe(1);
     expect([...versions][0]).toMatch(/^\d+\.\d+\.\d+$/);
@@ -30,6 +32,9 @@ describe('the Claude Code CLI pin', () => {
       .filter((l) => !l.trimStart().startsWith('#'))
       .join('\n');
     expect(text).toMatch(/RUN sh \/tmp\/fetch-claude\.sh \/tmp\/claude-sha256\.txt \/out$/m);
+    // What the image runs is what that stage verified, not a binary from elsewhere.
+    expect(text).toMatch(/^COPY --from=claude-fetch \/out\/claude \/out\/claude-version \/opt\/claude-cli\/$/m);
+    expect(text.match(/^COPY [^\n]*\/opt\/claude-cli[^\n]*$/gm)).toHaveLength(1);
     expect(text).toContain('test "$(/opt/claude-cli/claude --version | cut -d\' \' -f1)" = "$(cat /opt/claude-cli/claude-version)"');
     expect(text).not.toMatch(/claude\.ai\/install|npm install.*claude/);
     expect(text).not.toMatch(/PATH=[^\n]*claude-cli/);
@@ -56,7 +61,7 @@ describe('docker/fetch-claude.sh', () => {
   function fetch(registry, arch = 'x86_64') {
     writeFileSync(join(work, 'registry.txt'), registry);
     const result = Bun.spawnSync(['sh', join(ROOT, 'docker', 'fetch-claude.sh'), join(work, 'registry.txt'), join(work, 'out')], {
-      env: { ...process.env, CLAUDE_DOWNLOAD_BASE_URL: `file://${join(work, 'releases')}`, CLAUDE_FETCH_ARCH: arch },
+      env: { ...process.env, CLAUDE_DOWNLOAD_BASE_URL: pathToFileURL(join(work, 'releases')).href, CLAUDE_FETCH_ARCH: arch },
     });
     return { code: result.exitCode, stderr: result.stderr.toString(), installed: existsSync(join(work, 'out', 'claude')) };
   }

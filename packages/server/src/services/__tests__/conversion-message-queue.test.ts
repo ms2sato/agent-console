@@ -4,7 +4,10 @@
  * `packages/integration/src/session-convert-to-shared-boundary.test.ts`.
  */
 import { describe, it, expect } from 'bun:test';
+import type { Session } from '@agent-console/shared';
 import { queueConversionMessage, type ConversionMessageQueueDeps } from '../conversion-message-queue.js';
+import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
+import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 
 const PATH = '/messages/session-1/m1.md';
 
@@ -12,9 +15,12 @@ function makeDeps(overrides: Partial<ConversionMessageQueueDeps> = {}) {
   const sent: Array<Parameters<ConversionMessageQueueDeps['sendMessage']>[0]> = [];
   const notified: unknown[] = [];
   const discarded: string[][] = [];
+  const removedFiles: string[] = [];
   const deps: ConversionMessageQueueDeps = {
-    resolvePausedMessageTarget: async () =>
-      ({ resolver: {} }) as unknown as Awaited<ReturnType<ConversionMessageQueueDeps['resolvePausedMessageTarget']>>,
+    resolvePausedMessageTarget: async () => ({
+      session: buildWorktreeSession({ id: 'session-1' }) as Session,
+      resolver: new SessionDataPathResolver('/data', '/data'),
+    }),
     sendMessage: async (params) => {
       sent.push(params);
       return { messageId: 'm1', path: PATH };
@@ -26,9 +32,12 @@ function makeDeps(overrides: Partial<ConversionMessageQueueDeps> = {}) {
     discardDeferredNotifications: async (sessionId, sourceId) => {
       discarded.push([sessionId, sourceId]);
     },
+    removeMessageFile: async (path) => {
+      removedFiles.push(path);
+    },
     ...overrides,
   };
-  return { deps, sent, notified, discarded };
+  return { deps, sent, notified, discarded, removedFiles };
 }
 
 describe('queueConversionMessage', () => {
@@ -126,5 +135,45 @@ describe('queueConversionMessage', () => {
     await queued.stored;
 
     expect(discarded).toEqual([['session-1', PATH], ['session-1', PATH]]);
+  });
+
+  it('keeps the file of a stored message, and removes it when the message is discarded', async () => {
+    const { deps, removedFiles } = makeDeps();
+
+    const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    await queued.stored;
+    expect(removedFiles).toEqual([]);
+    await queued.discard();
+
+    expect(removedFiles).toEqual([PATH]);
+  });
+
+  it('removes a file that is written after the message was discarded', async () => {
+    const writing = Promise.withResolvers<void>();
+    const written = Promise.withResolvers<{ messageId: string; path: string }>();
+    const { deps, removedFiles } = makeDeps({
+      sendMessage: () => {
+        writing.resolve();
+        return written.promise;
+      },
+    });
+    const queued = queueConversionMessage(deps, 'session-1', 'w-1', 'c');
+    await writing.promise;
+
+    await queued.discard();
+    written.resolve({ messageId: 'm-1', path: PATH });
+
+    await expect(queued.stored).rejects.toThrow('discarded');
+    expect(removedFiles).toEqual([PATH]);
+  });
+
+  it('removes the file of a message whose entry cannot be stored', async () => {
+    const { deps, removedFiles } = makeDeps({
+      deliverWorkerNotification: async () => ({ ok: false, error: 'disk full', reason: 'deferral-failed' }),
+    });
+
+    await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c').stored).rejects.toThrow('disk full');
+
+    expect(removedFiles).toEqual([PATH]);
   });
 });

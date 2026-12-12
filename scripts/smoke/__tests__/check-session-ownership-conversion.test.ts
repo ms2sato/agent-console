@@ -29,6 +29,7 @@ import {
   type SpawnFailPlan,
   type SpawnRecord,
 } from '../check-session-ownership-conversion.js';
+import { isConfigDirProbe, readAgentWorkerConfigDir } from '../../../packages/server/src/services/claude-config-dir.js';
 import type { PtySpawnRequest } from '../../../packages/server/src/services/user-mode.js';
 
 /**
@@ -358,5 +359,29 @@ describe('noteWorkerSpawn', () => {
     expect(plan.seen).toBe(1);
     expect(() => noteWorkerSpawn(request('b', 'w2'), isProbe, log, plan)).toThrow('injected PTY spawn failure');
     expect(log.map((record) => `${record.username} ${record.command}`)).toEqual(['b agent w1', 'a agent w1', 'b agent w2']);
+  });
+
+  it('neither records nor counts the request the production config directory probe really spawns', async () => {
+    const spawned: PtySpawnRequest[] = [];
+    await readAgentWorkerConfigDir({
+      spawnPty: (probe) => {
+        spawned.push(probe);
+        throw new Error('captured');
+      },
+      sessionId: 's',
+      username: 'b',
+      cwd: '/wt',
+      repositoryEnvVars: {},
+      templateEnv: {},
+      timeoutMs: 1_000,
+    });
+    const log: SpawnRecord[] = [];
+    const plan: SpawnFailPlan = { username: 'b', failOnNth: 1, seen: 0 };
+
+    expect(spawned).toHaveLength(1);
+    noteWorkerSpawn(spawned[0]!, isConfigDirProbe, log, plan);
+
+    expect(log).toEqual([]);
+    expect(plan.seen).toBe(0);
   });
 });

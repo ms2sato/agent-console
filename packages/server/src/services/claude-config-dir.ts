@@ -11,6 +11,7 @@
  */
 
 import { runAsUser } from './privilege-elevation.js';
+import { agentWorkerEnvVars } from '../lib/template.js';
 import { shellEscape } from './elevation-args.js';
 import type { PtyInstance } from '../lib/pty-provider.js';
 import type { PtySpawnRequest } from './user-mode.js';
@@ -47,8 +48,9 @@ export interface AgentWorkerConfigDirInput {
   username: string;
   /** The session's worktree. */
   cwd: string;
-  /** What the worker gets on top of the account's own environment. */
   repositoryEnvVars: Record<string, string>;
+  /** What expanding the agent's command yields, which the worker gets too. */
+  templateEnv: Record<string, string>;
   timeoutMs: number;
 }
 
@@ -61,7 +63,7 @@ export function readAgentWorkerConfigDir(input: AgentWorkerConfigDirInput): Prom
       type: 'agent',
       username: input.username,
       cwd: input.cwd,
-      additionalEnvVars: input.repositoryEnvVars,
+      additionalEnvVars: agentWorkerEnvVars(input.repositoryEnvVars, input.templateEnv),
       agentConsoleContext: { baseUrl: '', sessionId: input.sessionId, workerId: PROBE_WORKER_ID },
       sentinel,
       // Typed below, once the shell is up, as the worker's command is.

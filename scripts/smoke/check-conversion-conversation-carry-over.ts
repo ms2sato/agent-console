@@ -37,6 +37,15 @@
  *     the turn taken before it, and its subprocess runs as account A before and
  *     account B after. How the completion notice reaches it on resume is
  *     OBSERVED and printed, not asserted.
+ *   - A conversation switched (`/clear`) between the first read of the running
+ *     CLI's record and the pause: the conversion is refused and the session is
+ *     not paused. The slow step is added by the smoke, around the check that
+ *     runs between the two reads.
+ *   - A copy whose elevation wrappers alone are killed: whether its process
+ *     groups survive is OBSERVED; that `copy-ended` is written only once a group
+ *     is gone, and that nothing is left running or installed, is asserted. The
+ *     time naming the group takes is printed, as is that of one re-read of a
+ *     live record.
  *   - Claude config directories other than `~/.claude`: one conversion with the
  *     shared account's `CLAUDE_CONFIG_DIR` set by its login profile, and one
  *     with it set by the repository's environment variables (a literal `$HOME`
@@ -76,6 +85,8 @@ import {
 } from './check-session-ownership-conversion.js';
 import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-api.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
+import type { SpawnAsUserResult } from '../../packages/server/src/services/privilege-elevation.js';
+import type { CopyRecord, ManifestEntry } from '../../packages/server/src/services/conversion-manifest.js';
 
 const USAGE =
   'usage: bun scripts/smoke/check-conversion-conversation-carry-over.ts <account-A-username> <account-B-username>';
@@ -86,6 +97,8 @@ const STUB_API_KEY = 'sk-ant-stub-not-a-key';
 const CLAUDE_STATE = ['.claude', '.claude.json', 'claude-alt-profile', 'claude-alt-repo'];
 /** What the resume digest is tagged with when it is written to a worker. */
 const DIGEST_TAG = '[internal:paused-digest]';
+/** How the digest names the entry the conversion queued: the completion message's. */
+const COMPLETION_ENTRY = 'from=session-conversion';
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for scripts/smoke/__tests__/check-conversion-conversation-carry-over.test.ts)
@@ -262,6 +275,203 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Far more than the pipes between the two sides hold, so the archiving side cannot finish while held. */
+const CONVERSATION_BYTES = 8 * 1024 * 1024;
+
+interface CopyGroupCheckInput {
+  accountA: string;
+  accountB: string;
+  /** Claude config directory of each account. */
+  from: string;
+  to: string;
+  /** The `projects/` directory name of the session's worktree. */
+  projectDirName: string;
+  cwd: string;
+  /** Where the records of these copies are kept; the caller removes it. */
+  manifestDir: string;
+  run: (username: string, command: string, stdin?: string) => Promise<string>;
+  check: (cond: boolean, label: string, seen?: unknown) => void;
+  observe: (label: string, value: unknown) => void;
+}
+
+type Side = 'archive' | 'extract';
+
+/**
+ * What becomes of a copy's processes when only their elevation wrappers are
+ * killed, and what naming the process group costs a copy. It drives the real
+ * `ConversationCarryOver` over a generated conversation, so the elevation, the
+ * group line, `tar` and the manifest are production's. What is added: the first
+ * write to the receiving side is held, so that a copy is known to be running
+ * while its wrappers are killed.
+ */
+async function runCopyGroupChecks(input: CopyGroupCheckInput): Promise<void> {
+  const { ConversationCarryOver } = await import('../../packages/server/src/services/conversation-carry-over.js');
+  const { ConversionManifestStore } = await import('../../packages/server/src/services/conversion-manifest.js');
+  const { probeProcessGroupAsUser, runAsUser, spawnAsUser } = await import(
+    '../../packages/server/src/services/privilege-elevation.js'
+  );
+  const { shellEscape } = await import('../../packages/server/src/services/elevation-args.js');
+
+  const carry = async (options: { killWrappers: boolean }): Promise<void> => {
+    const sessionId = crypto.randomUUID();
+    const conversation = crypto.randomUUID();
+    const line = `${JSON.stringify({
+      type: 'user',
+      sessionId: conversation,
+      cwd: input.cwd,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'x'.repeat(1000) },
+    })}\n`;
+    const transcript = `${input.from}/projects/${input.projectDirName}/${conversation}.jsonl`;
+    await input.run(
+      input.accountA,
+      `umask 077; cat > ${shellEscape(transcript)}`,
+      line.repeat(Math.ceil(CONVERSATION_BYTES / line.length)),
+    );
+
+    const spawnedAt = new Map<Side, number>();
+    const namedAt = new Map<Side, number>();
+    const groups = new Map<Side, { pgid: number; username: string }>();
+    const wrappers = new Map<Side, SpawnAsUserResult>();
+    const ended: Side[] = [];
+    const endedWhileAlive: string[] = [];
+    const bothNamed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    if (!options.killWrappers) release.resolve();
+
+    const groupState = async (side: Side): Promise<string> => {
+      const group = groups.get(side)!;
+      return (await probeProcessGroupAsUser(group.pgid, group.username, { timeoutMs: 20_000 })).state;
+    };
+
+    class WatchedManifest extends ConversionManifestStore {
+      override async append(entries: Array<ManifestEntry | CopyRecord>): Promise<void> {
+        for (const entry of entries) {
+          if (!('kind' in entry)) continue;
+          if (entry.kind === 'copy-started' && entry.pgid !== undefined) {
+            namedAt.set(entry.side, performance.now());
+            groups.set(entry.side, { pgid: entry.pgid, username: entry.user });
+            if (groups.size === 2) bothNamed.resolve();
+          }
+          if (entry.kind === 'copy-ended' && groups.has(entry.side)) {
+            const state = await groupState(entry.side);
+            if (state !== 'gone') endedWhileAlive.push(`${entry.side}: ${state}`);
+            ended.push(entry.side);
+          }
+        }
+        await super.append(entries);
+      }
+    }
+    const manifest = new WatchedManifest(input.manifestDir);
+
+    const service = new ConversationCarryOver({
+      getContinueTemplate: () => 'claude --resume {{conversationId}}',
+      getEmbeddedEngine: () => undefined,
+      getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '' }),
+      readConfigDir: async () => ({ ok: false, reason: 'the directories are given' }),
+      manifest,
+      spawnAsUserImpl: (opts) => {
+        const side: Side = opts.username === input.accountA ? 'archive' : 'extract';
+        spawnedAt.set(side, performance.now());
+        const child = spawnAsUser(opts);
+        wrappers.set(side, child);
+        if (side === 'archive') return child;
+        const real = child.stdin;
+        const stdin = {
+          write: async (chunk: Uint8Array | string) => {
+            await release.promise;
+            return real.write(chunk);
+          },
+          flush: () => real.flush(),
+          end: () => real.end(),
+        };
+        return { ...child, stdin: stdin as unknown as SpawnAsUserResult['stdin'] };
+      },
+    });
+
+    const copying = service
+      .carry({
+        sessionId,
+        workers: [
+          {
+            id: 'w-1',
+            type: 'agent',
+            sdkSessionId: conversation,
+            liveSessionId: conversation,
+            agentId: null,
+            embeddedAgentId: null,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        fromUsername: input.accountA,
+        toUsername: input.accountB,
+        cwd: input.cwd,
+        directories: { terminal: { from: input.from, to: input.to } },
+        resolvedSince: Date.now() - 1000,
+        resolvedUntil: Date.now(),
+        isOwnedByPreviousOwner: async () => true,
+      })
+      .then(
+        async (carried) => {
+          await carried.remove();
+          return null;
+        },
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      );
+
+    if (options.killWrappers) {
+      try {
+        const named = await Promise.race([bothNamed.promise.then(() => true), delay(30_000).then(() => false)]);
+        input.check(named, '(copy) both sides named their process group while the copy was held');
+        if (named) {
+          for (const side of ['archive', 'extract'] as const) wrappers.get(side)!.subprocess.kill(9);
+          await delay(2000);
+          for (const side of ['archive', 'extract'] as const) {
+            const state = await groupState(side);
+            input.observe(`(copy) after SIGKILL of the ${side} wrapper only, its process group is`, state);
+          }
+          input.check(ended.length === 0, '(copy) no copy-ended is written while the server is still waiting', ended);
+        }
+      } finally {
+        release.resolve();
+      }
+    }
+
+    const failure = await copying;
+    if (options.killWrappers) {
+      input.check(failure !== null, '(copy) a copy whose wrappers were killed fails', failure);
+    } else {
+      input.check(failure === null, '(copy) control: the generated conversation copies', failure);
+      const started = performance.now();
+      await runAsUser({ username: input.accountA, command: 'true', cwd: '/', timeoutMs: 30_000 });
+      const took = (side: Side) => Math.round(namedAt.get(side)! - spawnedAt.get(side)!);
+      input.observe('(copy) ms one elevated `true` takes, for comparison', Math.round(performance.now() - started));
+      input.observe(
+        '(copy) ms from spawn to the group being recorded; the copy waits for both, one after the other',
+        { archive: took('archive'), extract: took('extract') },
+      );
+    }
+    input.check(
+      endedWhileAlive.length === 0,
+      '(copy) every copy-ended was written only after its process group was gone',
+      endedWhileAlive,
+    );
+    input.check(ended.length === 2, '(copy) control: a copy-ended was written for both sides', ended);
+    for (const side of ['archive', 'extract'] as const) {
+      input.check((await groupState(side)) === 'gone', `(copy) nothing of the ${side} side is left running`);
+    }
+    await input.run(input.accountA, `rm -f -- ${shellEscape(transcript)}`);
+    input.check(
+      (await input.run(input.accountB, `find ${shellEscape(input.to)} -name ${shellEscape(`${conversation}.jsonl`)}`)).trim() === '',
+      '(copy) nothing is left in the shared account',
+    );
+    await manifest.delete(sessionId);
+  };
+
+  await carry({ killWrappers: false });
+  await carry({ killWrappers: true });
+}
+
 async function main(): Promise<number> {
   let parsed;
   try {
@@ -360,12 +570,20 @@ async function main(): Promise<number> {
       process.umask(prevUmask);
       if (ctx) {
         for (const sid of sessionIds) {
-          await ctx.sessionManager.deleteSession(sid).catch((err) => console.warn(`  cleanup: ${errorText(err)}`));
+          await removals.run(`session ${sid}`, async () => {
+            await ctx?.sessionManager.deleteSession(sid);
+          });
         }
-        await shutdown?.(ctx).catch((err) => console.warn(`  cleanup: ${errorText(err)}`));
+        await removals.run('the server context', async () => {
+          if (ctx) await shutdown?.(ctx);
+        });
       }
-      void appServer?.stop(true);
-      stub?.stop();
+      await removals.run('the server', async () => {
+        await appServer?.stop(true);
+      });
+      await removals.run('the stub API', async () => {
+        await stub?.stop();
+      });
 
       for (const target of buildSafeDirectoryTargets(accountA, accountB, invokingName)) {
         const username = target.elevated ? target.username : null;
@@ -416,7 +634,14 @@ async function main(): Promise<number> {
     })();
     return cleanupPromise;
   };
-  process.on('SIGINT', () => void cleanup().then(() => process.exit(130)));
+  /** Set once a signal asked the run to stop: the exit status that says so. */
+  let interruptedStatus: number | undefined;
+  for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    process.on(signal, () => {
+      interruptedStatus ??= status;
+      void cleanup().then(() => process.exit(interruptedStatus));
+    });
+  }
 
   try {
     const { lookupOsUser } = await import('../../packages/server/src/services/os-user-lookup.js');
@@ -470,8 +695,8 @@ async function main(): Promise<number> {
     const { readLiveConversation } = await import('../../packages/server/src/services/claude-live-session.js');
     const { CLAUDE_SDK_AGENT_ID } = await import('../../packages/server/src/services/embedded-agents/claude-sdk-builtin.js');
     const serverSrcDir = path.join(import.meta.dir, '../../packages/server/src');
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { Hono } = (await import(Bun.resolveSync('hono', serverSrcDir))) as { Hono: new () => any };
+    // The value is resolved from the server's own directory; the type is the one its routes have.
+    const { Hono } = (await import(Bun.resolveSync('hono', serverSrcDir))) as { Hono: new () => typeof api };
 
     let mcpBaseUrl = '';
     const userRepoDb = await createDatabaseForTest();
@@ -485,8 +710,7 @@ async function main(): Promise<number> {
     context.userMode.authenticate = () => userA;
 
     const app = new Hono();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    app.use('*', async (c: any, next: any) => {
+    app.use('*', async (c, next) => {
       c.set('appContext', context);
       await next();
     });
@@ -588,9 +812,17 @@ async function main(): Promise<number> {
         return found.found ? found : undefined;
       }, timeoutMs)) ?? ({ found: false } as const);
 
+    /** Inside the gate, so that the teardown waits for a creation under way and then deletes it. */
+    const createSession = (...args: Parameters<typeof context.sessionManager.createSession>) =>
+      gate.run(async () => {
+        const session = await context.sessionManager.createSession(...args);
+        sessionIds.push(session.id);
+        return session;
+      });
+
     // =======================================================================
     console.log('==> (1) terminal agent: a turn, /clear, one turn, convert, resume as the shared account');
-    const terminal = await context.sessionManager.createSession(
+    const terminal = await createSession(
       {
         type: 'worktree',
         repositoryId: repo.id,
@@ -600,7 +832,6 @@ async function main(): Promise<number> {
       },
       { createdBy: userA.id },
     );
-    sessionIds.push(terminal.id);
     const agentWorkerId = terminal.workers.find((w) => w.type === 'agent')?.id;
     if (!agentWorkerId) throw new SmokeSetupError('the terminal session has no agent worker');
     const agentWorker = () => {
@@ -654,7 +885,9 @@ async function main(): Promise<number> {
 
     // ---- (2) the record of the running CLI ----
     const storedId = agentWorker()?.sdkSessionId;
+    const readStarted = performance.now();
     const recordId = await liveRecord(accountA);
+    observe('ms one re-read of a running CLI\'s record takes', Math.round(performance.now() - readStarted));
     check(storedId === assignedId, 'the server still holds the id it assigned at spawn', { storedId, assignedId });
     check(
       recordId === liveId && recordId !== storedId,
@@ -698,10 +931,16 @@ async function main(): Promise<number> {
     if (!delivered.found) {
       check(false, `(1) ${accountB}'s resumed CLI sends the completion notice`, await screen());
     } else {
-      const first = checkFirstRequest(api_.requests.slice(since), DIGEST_TAG, ['TURN-AFTER-CLEAR'], ['TURN-BEFORE-CLEAR']);
+      const first = checkFirstRequest(
+        api_.requests.slice(since),
+        DIGEST_TAG,
+        [COMPLETION_ENTRY, 'TURN-AFTER-CLEAR'],
+        ['TURN-BEFORE-CLEAR'],
+      );
       check(
         first.found && first.missing.length === 0,
-        `(1) ${accountB}'s first request after conversion carries the post-/clear turn`,
+        `(1) ${accountB}'s first request after conversion carries the completion message's entry and the post-/clear turn`,
+        first.found ? first.missing : undefined,
       );
       check(first.found && first.leaked.length === 0, '(1) and not the turn from before /clear');
       observe(
@@ -712,8 +951,15 @@ async function main(): Promise<number> {
       check((await liveRecord(accountB)) === liveId, `(1) ${accountB}'s running CLI is on the carried conversation`);
       since = api_.requests.length;
       const next = await turn('TURN-AFTER-CONVERSION', ['TURN-BEFORE-CLEAR']);
-      const withHistory = findTurnRequest(api_.requests.slice(since), ['TURN-AFTER-CONVERSION', 'TURN-AFTER-CLEAR'], []);
-      check(withHistory.found && next.leaked.length === 0, '(1) its next typed turn carries the post-/clear turn only');
+      const withHistory = findTurnRequest(
+        api_.requests.slice(since),
+        ['TURN-AFTER-CONVERSION', 'TURN-AFTER-CLEAR'],
+        ['TURN-BEFORE-CLEAR'],
+      );
+      check(
+        withHistory.found && withHistory.leaked.length === 0 && next.leaked.length === 0,
+        '(1) its next typed turn carries the post-/clear turn only',
+      );
     }
 
     // ---- The copy, on the real filesystem ----
@@ -746,7 +992,7 @@ async function main(): Promise<number> {
             await must(account, `umask 077; mkdir -p "${dir}" && cat > "${dir}/.claude.json"`, claudeConfig);
           }
         }
-        const session = await context.sessionManager.createSession(
+        const session = await createSession(
           {
             type: 'worktree',
             repositoryId: repo.id,
@@ -756,7 +1002,6 @@ async function main(): Promise<number> {
           },
           { createdBy: userA.id },
         );
-        sessionIds.push(session.id);
         const workerId = session.workers.find((w) => w.type === 'agent')?.id;
         if (!workerId) throw new SmokeSetupError('the session has no agent worker');
         const running = await waitFor(async () => {
@@ -816,9 +1061,111 @@ async function main(): Promise<number> {
     await setEnvVars('');
 
     // =======================================================================
+    console.log('==> a conversation switched while the move is being prepared');
+    try {
+      const tree = await makeWorktree('smoke-carry-switched');
+      const trusted = [...new Set([...folders, tree.path].flatMap((f) => [f, realpathSync(f)]))];
+      for (const account of [accountA, accountB]) {
+        await must(account, 'cat > "$HOME/.claude.json"', buildClaudeConfig(STUB_API_KEY, trusted));
+      }
+      const session = await createSession(
+        {
+          type: 'worktree',
+          repositoryId: repo.id,
+          worktreeId: tree.branch,
+          locationPath: tree.path,
+          agentId: 'claude-code-builtin',
+        },
+        { createdBy: userA.id },
+      );
+      const workerId = session.workers.find((w) => w.type === 'agent')?.id;
+      if (!workerId) throw new SmokeSetupError('the session has no agent worker');
+      const pid = (): number | undefined => {
+        const worker = context.sessionManager.getWorker(session.id, workerId);
+        return worker?.type === 'agent' ? worker.pty?.pid : undefined;
+      };
+      const record = async (): Promise<string | undefined> => {
+        const ptyPid = pid();
+        if (ptyPid === undefined) return undefined;
+        const configDir = path.join(osUserA.homeDir, '.claude');
+        const live = await readLiveConversation({ username: accountA, ptyPid, cwd: tree.path, configDir, timeoutMs: 20_000 });
+        return live.kind === 'live' ? live.sessionId : undefined;
+      };
+      const send = async (text: string): Promise<void> => {
+        context.sessionManager.writeWorkerInput(session.id, workerId, text);
+        await delay(1000);
+        context.sessionManager.writeWorkerInput(session.id, workerId, '\r');
+      };
+      if ((await waitFor(record, 90_000)) === undefined) throw new SmokeSetupError(`no running CLI seen as ${accountA}`);
+      await delay(6000);
+      const before = api_.requests.length;
+      await send('TURN-SWITCHED');
+      if (!(await turnRequest(before, ['TURN-SWITCHED'], [])).found) {
+        throw new SmokeSetupError("the CLI never sent 'TURN-SWITCHED'");
+      }
+      await delay(6000);
+      const firstId = await record();
+      const startPid = pid();
+
+      // Added by the smoke alone: the check between the two reads also switches the conversation.
+      const deps = Reflect.get(context.sessionOwnershipConversionService, 'deps') as {
+        refuseUnresolvableConversations: (...args: unknown[]) => Promise<void>;
+      };
+      const refuse = deps.refuseUnresolvableConversations;
+      let switched = false;
+      deps.refuseUnresolvableConversations = async (...args) => {
+        await refuse(...args);
+        await send('/clear');
+        switched =
+          (await waitFor(async () => {
+            const id = await record();
+            return id !== undefined && id !== firstId ? true : undefined;
+          }, 60_000)) === true;
+      };
+      try {
+        const refused = await request('POST', `/api/sessions/${session.id}/convert-to-shared`);
+        const body = refused.body as { code?: string; error?: string } | null;
+        check(switched, 'control: the conversation was switched between the first read and the pause');
+        check(
+          refused.status === 409 && body?.code === 'conversion_not_completed' && (body.error ?? '').includes('switched'),
+          'a conversation switched after the first read: the conversion is refused',
+          { status: refused.status, code: body?.code, error: body?.error },
+        );
+        check(pid() === startPid, 'and the session was not paused: the same process is still running', { startPid, now: pid() });
+      } finally {
+        deps.refuseUnresolvableConversations = refuse;
+      }
+    } catch (err) {
+      check(false, 'the switched-conversation part ran to its end', errorText(err));
+    }
+
+    // =======================================================================
+    console.log('==> a copy whose elevation wrappers alone are killed');
+    try {
+      const carried = (await must(accountA, `find "$HOME/.claude/projects" -name ${shellQuote(transcript)}`)).trim();
+      if (carried === '') throw new SmokeSetupError('the carried transcript was not found to name the project directory');
+      await gate.run(() =>
+        runCopyGroupChecks({
+          accountA,
+          accountB,
+          from: path.join(osUserA.homeDir, '.claude'),
+          to: path.join(osUserB.homeDir, '.claude'),
+          projectDirName: path.basename(path.dirname(carried)),
+          cwd: terminalTree.path,
+          manifestDir: path.join(home, 'copy-check-manifests'),
+          run: runOrThrow,
+          check,
+          observe,
+        }),
+      );
+    } catch (err) {
+      check(false, 'the copy-group part ran to its end', errorText(err));
+    }
+
+    // =======================================================================
     console.log('==> embedded claude-sdk worker: a turn, convert, resume, another turn');
     try {
-      const embedded = await context.sessionManager.createSession(
+      const embedded = await createSession(
         {
           type: 'worktree',
           repositoryId: repo.id,
@@ -829,7 +1176,6 @@ async function main(): Promise<number> {
         },
         { createdBy: userA.id },
       );
-      sessionIds.push(embedded.id);
       const workerId = embedded.workers.find((w) => w.type === 'embedded-agent')?.id;
       if (!workerId) throw new SmokeSetupError('the embedded session has no embedded worker');
       const events = async (): Promise<Array<{ type?: string; state?: string }>> => {
@@ -912,7 +1258,7 @@ async function main(): Promise<number> {
     console.error(err);
     const interrupted = gate.isClosed();
     await cleanup();
-    if (interrupted) return 130;
+    if (interrupted) return interruptedStatus ?? 130;
     return err instanceof SmokeSetupError && failures.length === 0 && removals.failed.length === 0 ? 2 : 1;
   }
 
