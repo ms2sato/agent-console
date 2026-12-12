@@ -2,4 +2,4 @@
 // Content hash over packages/shared/src/schemas/*.ts plus its transitive
 // runtime-import closure (29 files as of generation; see
 // resolveRuntimeImportClosure in scripts/generate-schema-version.mjs).
-export const API_SCHEMA_VERSION = '2dcada7e3252ad0d';
+export const API_SCHEMA_VERSION = '726032c8fb757f54';

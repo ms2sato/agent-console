@@ -113,6 +113,11 @@ class StubMcpClient implements McpClientLike {
   }
 }
 
+/** Collects the client-facing events; the server-only ones are not part of these tests' transcript. */
+function pushClientEvent(events: EmbeddedAgentEvent[], event: Parameters<LoopIO['writeEvent']>[0]): void {
+  if (event.type !== 'credential-source') events.push(event);
+}
+
 interface Captured {
   io: LoopIO;
   events: EmbeddedAgentEvent[];
@@ -139,7 +144,7 @@ function makeIo(lines: string[]): Captured {
         yield line;
       }
     },
-    writeEvent: (event) => events.push(event),
+    writeEvent: (event) => pushClientEvent(events, event),
     logError: (message) => errors.push(message),
   };
   return { io, events, errors };
@@ -311,7 +316,7 @@ describe('runLoop — lifecycle', () => {
       async *readCommands() {
         for (const line of lines) yield line;
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: () => {},
     };
 
@@ -551,7 +556,7 @@ describe('runLoop — attachmentRoots forwarding into the builtin tool ctx (Issu
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: (message) => errors.push(message),
     };
     return { io, events, errors };
@@ -646,7 +651,7 @@ describe('runLoop — bashRules forwarding into the builtin tool ctx (Layer 2 PR
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: (message) => errors.push(message),
     };
     return { io, events, errors };
@@ -1515,7 +1520,7 @@ describe('runLoop — the `compact` command (Slash commands, console-handled arm
       async *readCommands() {
         for (const line of lines) yield line;
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: (message) => errors.push(message),
     };
 
@@ -2312,7 +2317,7 @@ describe('runLoop — compaction at the restore boundary (#1411)', () => {
         yield JSON.stringify({ v: 1, type: 'shutdown' });
       },
       writeEvent: (event) => {
-        events.push(event);
+        pushClientEvent(events, event);
         // Either outcome of the turn releases the shutdown, so the harness
         // does not deadlock in the direction the mutation produces.
         if (event.type === 'assistant-message' || event.type === 'turn-error') releaseShutdown();
@@ -2387,7 +2392,7 @@ describe('runLoop — Phase B (#1343 R4) restore-seeding of already-activated sc
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: (message) => errors.push(message),
     };
     return { io, events, errors };
@@ -3121,7 +3126,7 @@ describe('runLoop — memory layer: memoryDir at every loader call site, memoryR
         yield JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'start the index' });
         await new Promise((resolve) => setTimeout(resolve, 100));
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => pushClientEvent(events, event),
       logError: () => {},
     };
     const factories = makeFactories({ createAdapter: () => new WriteThenDoneAdapter() });

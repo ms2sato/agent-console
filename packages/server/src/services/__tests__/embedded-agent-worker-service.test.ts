@@ -1,5 +1,5 @@
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
-import { describe, it, expect, mock, setSystemTime, spyOn, afterAll, type Mock } from 'bun:test';
+import { describe, it, expect, mock, setSystemTime, spyOn, afterAll, beforeEach, afterEach, type Mock } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile, symlink, unlink, readFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
@@ -7154,5 +7154,146 @@ describe('EmbeddedAgentWorkerService window-declaration drift feed', () => {
     await flushThroughReady(h);
 
     expect(h.recordWindowObservation).not.toHaveBeenCalled();
+  });
+});
+
+describe('credential-source log line', () => {
+  const MESSAGE = 'Embedded-agent credential source';
+  const REPORTED = {
+    v: 1,
+    type: 'credential-source',
+    apiKeySource: 'ANTHROPIC_API_KEY',
+    claudeCodeVersion: '2.1.238',
+    accountInfo: 'ok',
+    apiProvider: 'firstParty',
+    organization: 'Example Org',
+    subscriptionType: 'team',
+    tokenSource: 'none',
+  };
+  const LINE = `${JSON.stringify(REPORTED)}\n`;
+  const ACTIVE = '{"v":1,"type":"state","state":"active"}\n';
+
+  let spies: Array<Mock<typeof rootLogger.info>> = [];
+  let infoSpy: Mock<typeof rootLogger.info>;
+  let warnSpy: Mock<typeof rootLogger.warn>;
+  beforeEach(() => {
+    infoSpy = spyOn(rootLogger, 'info');
+    warnSpy = spyOn(rootLogger, 'warn');
+    spies = [infoSpy, warnSpy, spyOn(rootLogger, 'error'), spyOn(rootLogger, 'debug')];
+  });
+  afterEach(() => {
+    for (const spy of spies) spy.mockRestore();
+  });
+
+  function fieldsOf(spy: Mock<typeof rootLogger.info>, message: string): unknown[] {
+    return spy.mock.calls.filter((call) => call[1] === message).map((call) => call[0]);
+  }
+
+  // Mutation measured: appending the line before handling it fails this test
+  // ('logs the reported fields once ...') and the boundary test in
+  // packages/integration. Removing the server-only route fails this test, the
+  // 'ignores a second report ...' and 'counts a report that fails the strict
+  // schema ...' tests below, and the boundary test.
+  it('logs the reported fields once, and neither persists nor broadcasts the event', async () => {
+    const h = setup({ definition: buildSdkDefinition() });
+    await h.service.activate(h.sessionId, h.workerId);
+    // claude-sdk knows nothing at activation.
+    expect(fieldsOf(infoSpy, MESSAGE)).toHaveLength(0);
+
+    h.fake.pushStdout(LINE);
+    // A later line marks the point past which the first one has been handled.
+    h.fake.pushStdout(ACTIVE);
+    await waitFor(() => appendedLines(h.bufferOutput).some((l) => l.includes('"state":"active"')));
+
+    expect(fieldsOf(infoSpy, MESSAGE)).toStrictEqual([
+      {
+        sessionId: h.sessionId,
+        workerId: h.workerId,
+        engine: 'claude-sdk',
+        osUser: USERNAME,
+        sessionOwner: 'user-1',
+        apiKeySource: 'ANTHROPIC_API_KEY',
+        claudeCodeVersion: '2.1.238',
+        accountInfo: 'ok',
+        apiProvider: 'firstParty',
+        organization: 'Example Org',
+        subscriptionType: 'team',
+        tokenSource: 'none',
+      },
+    ]);
+    expect(appendedLines(h.bufferOutput).some((l) => l.includes('credential-source'))).toBe(false);
+    expect(h.recorder.onData.mock.calls.some((c) => String(c[0]).includes('credential-source'))).toBe(false);
+  });
+
+  // Mutation measured: removing the server's once-flag fails 'ignores a second
+  // report from the same subprocess with one warn, and logs again after a
+  // restart'.
+  it('ignores a second report from the same subprocess with one warn, and logs again after a restart', async () => {
+    const spawn = makeFakeMultiActivationSpawn();
+    const h = setup({ definition: buildSdkDefinition(), spawnAsUserFnOverride: spawn.fn });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    spawn.incarnations[0]!.push(LINE);
+    spawn.incarnations[0]!.push(LINE);
+    spawn.incarnations[0]!.push(ACTIVE);
+    await waitFor(() => appendedLines(h.bufferOutput).some((l) => l.includes('"state":"active"')));
+
+    expect(fieldsOf(infoSpy, MESSAGE)).toHaveLength(1);
+    expect(fieldsOf(warnSpy, 'Embedded-agent reported its credential source twice; ignoring')).toHaveLength(1);
+
+    const deactivation = h.service.deactivate(h.sessionId, h.workerId);
+    spawn.incarnations[0]!.simulateExit(0);
+    await deactivation;
+    await h.service.activate(h.sessionId, h.workerId);
+    spawn.incarnations[1]!.push(LINE);
+    await waitFor(() => fieldsOf(infoSpy, MESSAGE).length === 2);
+    expect(fieldsOf(warnSpy, 'Embedded-agent reported its credential source twice; ignoring')).toHaveLength(1);
+  });
+
+  it('counts a report that fails the strict schema as a malformed line and logs no credential line', async () => {
+    const h = setup({ definition: buildSdkDefinition() });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    h.fake.pushStdout(`${JSON.stringify({ ...REPORTED, email: 'email-marker' })}\n`);
+    await waitFor(() =>
+      warnSpy.mock.calls.some((c) => c[1] === 'Malformed NDJSON line from embedded-agent loop; skipping'),
+    );
+
+    expect(fieldsOf(infoSpy, MESSAGE)).toHaveLength(0);
+    expect(JSON.stringify(spies.map((s) => s.mock.calls)).includes('email-marker')).toBe(false);
+    expect(appendedLines(h.bufferOutput).some((l) => l.includes('credential-source'))).toBe(false);
+  });
+
+  // Mutation measured: logging the resolved key in place of the name fails
+  // 'logs the apiKeyRef name at openai-api activation, never the resolved key';
+  // dropping the `?? null` fails 'logs apiKeyRef as null when the definition
+  // has none'.
+  it('logs the apiKeyRef name at openai-api activation, never the resolved key', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(fieldsOf(infoSpy, MESSAGE)).toStrictEqual([
+      {
+        sessionId: h.sessionId,
+        workerId: h.workerId,
+        engine: 'openai-api',
+        osUser: USERNAME,
+        sessionOwner: 'user-1',
+        apiKeyRef: 'openai',
+      },
+    ]);
+    // The key did reach the subprocess, so its absence from the logs is meaningful.
+    expect(h.fake.stdinWrites[0]!.includes(API_KEY)).toBe(true);
+    expect(JSON.stringify(spies.map((s) => s.mock.calls)).includes(API_KEY)).toBe(false);
+  });
+
+  it('logs apiKeyRef as null when the definition has none', async () => {
+    const h = setup({
+      definition: buildDefinition({ provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' } }),
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(fieldsOf(infoSpy, MESSAGE)).toHaveLength(1);
+    expect(fieldsOf(infoSpy, MESSAGE)[0]).toMatchObject({ engine: 'openai-api', apiKeyRef: null });
   });
 });
