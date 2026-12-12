@@ -475,7 +475,21 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 - A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. After a `/clear` or `/resume` the stored id had not followed, the resume as the previous owner opens the earlier conversation, as an ordinary pause and resume does.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
-- The folder-trust dialog is not handled. When the shared account has not opened the worktree folder before, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready, and a message typed into it with Enter exits the CLI without reaching the model. How to handle this is not decided.
+- The folder-trust dialog is not handled. When the shared account has not trusted the folder, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready (at the 60 s cap), and a message typed into it with Enter exits the CLI without reaching the model. The server never records trust on the user's behalf; holding the carried text until the user answers is being designed (Issue [#2404](https://github.com/ms2sato/agent-console/issues/2404)). The measurements that design rests on are below.
+
+**The folder-trust dialog, measured** with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+
+| # | Question | Measured |
+|---|---|---|
+| M1 | `--resume` in an untrusted folder, dialog shown: is there a `sessions/<pid>.json`? | No (polled for 10 s), so there is no `status` or `waitingFor`. Only a `<pid>.<hash>.key` file is there. The conversion's record reader answers `none`. In the trusted folder the same `--resume` writes a record with `status: "idle"` |
+| M2 | After answering yes | The record appears about 80 to 170 ms after the Enter, without a `status`, and has `status: "idle"` from about 190 to 340 ms after the Enter. The activity detector reports `idle` from the spawn on and changes state at no point, so its `idle` does not tell that the dialog was answered. The CLI then shows the carried conversation |
+| M3 | Trust on an ancestor, plain directory | Trust on the parent or the grandparent covers the child: no dialog |
+| M3 | Trust on an ancestor, git worktree | An ancestor of the worktree does not count (parent and grandparent: dialog), nor does the parent of the main repository. Trust on the worktree path or on the **main repository** counts. Answering yes in a worktree records the main repository, not the worktree |
+| M4 | Detector state while the dialog is shown | `idle`, never `asking`. `waitForWorkerReady` does not resolve early either: the dialog is about 1.6 KB of output, under the 2048-byte floor, so it resolves at the 60 s cap with the dialog still shown |
+| M5 | Trust recorded for a symlinked path | Recorded for the link path: the dialog is shown, started through the link or through the physical path. Recorded for the physical path: no dialog either way |
+| M6 | Answering no (Enter on "No, exit", or Esc) | The CLI exits, the PTY and its shell stay, no record and no trust are written, and the detector says `idle` |
+
+Not measured: a plain directory inside a git repository, a bare repository, macOS, and text typed into the dialog. The probe waits 1.5 s before answering: in one run without the wait, the answer produced no record (the cause was not confirmed).
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
 

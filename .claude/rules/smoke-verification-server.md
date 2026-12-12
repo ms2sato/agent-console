@@ -44,6 +44,7 @@ paths:
   - "packages/server/src/services/file-viewer-service.ts"
   - "packages/server/src/lib/git.ts"
   - "scripts/smoke/check-orphan-sweep.ts"
+  - "scripts/smoke/probe-claude-folder-trust.ts"
   - "scripts/smoke/check-hook-command-elevated-delivery.ts"
   - "scripts/smoke/check-run-as-user-delivery.ts"
   - "packages/server/src/services/caller-command-execution.ts"
@@ -200,6 +201,10 @@ It also kills only the elevation wrapper of each side of a copy and requires tha
 **It writes `~/.claude`, `~/.claude.json` and a block in `~/.profile` of both accounts**, and refuses to run (exit 2) unless `/etc/agent-console-verification-accounts` (root-written by the image) lists both, or when either account already has the first two; it removes them and restores the profile afterwards, once every write already under way has finished. Recorded proxies are listed in the script header (stub model; onboarding, API-key approval and folder trust written beforehand; the caller identity).
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run), accounts `alice` and `shared1`.
+
+## Additional Verification: Claude Code Folder-Trust Dialog Probe
+
+`bun scripts/smoke/probe-claude-folder-trust.ts` measures how the real `claude` CLI on `PATH` behaves around its folder-trust dialog: whether a running-CLI record exists while it is shown, what the activity detector and `waitForWorkerReady` say, which recorded folders suppress it (ancestors, git worktrees, symlinked paths) and what answering no leaves behind (the measurement table in `docs/design/shared-orchestrator-session.md`). Run it after a Claude Code version change on the production host and before changing what depends on those measurements. It drives `SessionManager` in-process against a stub model, with scratch `HOME` and config directories, so nothing is billed and no credential is used; host-wide managed settings still apply, and plugin marketplaces they name may be fetched over the network. Takes about three minutes; exit 1 means a measured behaviour differs, 2 that it could not run. **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and the `claude` CLI).
 
 ## Backfilled sections (Issue #1637)
 
