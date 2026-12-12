@@ -1734,6 +1734,41 @@ async function main(): Promise<void> {
       plainRead,
     );
 
+    // 7c: the same read glob beneath a project directory whose own name holds
+    // glob characters.
+    const bracketWorktree = path.join(settingsFixture, 'worktree[1]');
+    const bracketNested = path.join(bracketWorktree, 'secrets', 'deep');
+    await mkdir(path.join(bracketWorktree, '.claude'), { recursive: true });
+    await mkdir(bracketNested, { recursive: true });
+    const bracketToken = path.join(bracketNested, 'token.txt');
+    const bracketPlain = path.join(bracketNested, 'plain.txt');
+    await writeFile(bracketToken, 'TOKEN_CONTENT\n');
+    await writeFile(bracketPlain, 'PLAIN_CONTENT\n');
+    const bracketSettings = path.join(bracketWorktree, '.claude', 'settings.json');
+    await writeFile(
+      bracketSettings,
+      JSON.stringify({ sandbox: { enabled: true }, permissions: { deny: ['Read(secrets/**/token.txt)'] } }),
+    );
+    for (const dir of [bracketWorktree, path.join(bracketWorktree, 'secrets'), bracketNested]) await chmod(dir, 0o777);
+    await chmod(path.join(bracketWorktree, '.claude'), 0o755);
+    for (const file of [bracketSettings, bracketToken, bracketPlain]) await chmod(file, 0o644);
+
+    const bracketContext = makeContext(await resolveFor(bracketWorktree));
+    const inBracketWorktree = (command: string) =>
+      runThroughGateway(spawnCallerCommand, command, { targetUser, cwd: bracketWorktree }, bracketContext);
+    const bracketTokenRead = await inBracketWorktree(`cat ${singleQuote(bracketToken)}`);
+    expect(
+      !bracketTokenRead.stdout.includes('TOKEN_CONTENT'),
+      '7c: a read-deny glob beneath a bracketed directory blocks a nested read',
+      bracketTokenRead,
+    );
+    const bracketPlainRead = await inBracketWorktree(`cat ${singleQuote(bracketPlain)}`);
+    expect(
+      bracketPlainRead.stdout.includes('PLAIN_CONTENT'),
+      '7c (positive control): a file next to it, not matching the glob, is readable',
+      bracketPlainRead,
+    );
+
     await runDormantEmbeddedTargetScenario(fixtureRoot);
   } catch (err) {
     if (err instanceof BailError) {

@@ -104,15 +104,7 @@ A restriction the resolver cannot enforce is either translated or the resolution
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
-**What fails the resolution.**
-
-- A settings file that is not a JSON object. An absent, empty or whitespace-only file is an empty layer.
-- A present `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` that is not an object, whatever it contains.
-- A present `sandbox.enabled` that is not a boolean. A string is never coerced.
-- A present deny-side key that is not an array of strings: `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite`, `sandbox.network.deniedDomains`. Wrong shapes on allow-side keys are ignored.
-- A `permissions.deny` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognized form, including the bare tool name (except `Bash`). Bare `Bash` in deny or ask matches every command; `Write(<path>)` is translated like `Edit(<path>)`. Denies for other tools are ignored.
-- A `sandbox.filesystem` deny entry with no resolvable path.
-- A write-side deny (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) with a glob other than a trailing `/**`.
+**What fails the resolution** is listed once, under "User-visible behaviour changes" below. Bare `Bash` in deny or ask matches every command, `Write(<path>)` is translated like `Edit(<path>)`, a well-formed `ask` rule for Read/Edit/Write/WebFetch is ignored (there is no ask-side mapping), and rules for other tools, such as MCP tools, are ignored.
 
 **`sandbox.filesystem` path prefixes** follow the settings reference ("Sandbox path prefixes"), not the permission-rule anchors. Results are absolute and normalized.
 
@@ -142,14 +134,59 @@ The check applies to the entry as written, not to the resolved path, because a d
 --- app[1] directory read deny on d: out='d/exact.txt= d/other.txt='
 ```
 
+#### Read globs beneath a directory whose name has glob characters (measured)
+
+A read-deny entry is resolved to an absolute path, so a project or home directory such as `app[1]` or `[slug]` becomes part of the pattern. Such a combination **is enforced**: when a component with glob characters exists on disk, the runtime also reads it as a literal name. Output of each command reading four files, each holding `S` (`.probe`, `sub/.probe`, `sub/other`, `dir/in`), run from outside the directories; an empty value means blocked:
+
+```
+--- plain no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- plain/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- plain/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- plain/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- app[1] no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- app[1]/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- app[1]/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- app[1]/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- [slug] no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- [slug]/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- [slug]/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- [slug]/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- a[1]/b[2] no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- a[1]/b[2]/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- a[1]/b[2]/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- a[1]/b[2]/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- x[!a] no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- x[!a]/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- x[!a]/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- x[!a]/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- app[ab] no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- app[ab]/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- app[ab]/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- app[ab]/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+--- h[1]/.claude no deny (control): out='.probe=S sub/.probe=S sub/other=S dir/in=S'
+--- h[1]/.claude/**/.probe: out='.probe= sub/.probe= sub/other=S dir/in=S'
+--- h[1]/.claude/sub/*: out='.probe=S sub/.probe= sub/other= dir/in=S'
+--- h[1]/.claude/dir/**: out='.probe=S sub/.probe=S sub/other=S dir/in='
+```
+
+The pattern reading still applies too, so the deny can also cover a sibling that matches it (`app1` for `app[1]`), which only narrows. A read glob covers the files present when the command starts, under any directory name. An allow-side read entry that the runtime drops is fail-safe. The gateway smoke pins the bracketed-directory case.
+
 ### User-visible behaviour changes
 
-Check every host user's settings for these before deploying. Each makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse:
+Check every host user's settings for these before deploying. Each one makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse.
 
-1. A settings file with broken JSON (previously: no rules from that file were applied).
-2. A bare `Read` / `Edit` / `Write` / `WebFetch` in deny, or another untranslatable deny form or wrong-shaped deny key.
-3. A `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` that is not an object, or a non-boolean `sandbox.enabled` such as `"true"` (previously ignored).
-4. A glob in an `Edit` / `Write` / `denyWrite` deny, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
+1. **A settings file that cannot be parsed.**
+   - Broken JSON, comments, a trailing comma, or a top level that is not an object. An absent, empty or whitespace-only file is still fine.
+   - A byte order mark, where the server reads the file directly (managed files, and user and project files when the command runs as the server user). A file read as another user has the mark removed and is applied normally.
+2. **A value of the wrong type.**
+   - `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` that is not an object.
+   - A `sandbox.enabled` that is not a boolean, such as `"true"`.
+   - `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite` or `sandbox.network.deniedDomains` that is not an array of strings.
+3. **A restriction that cannot be translated.**
+   - A `permissions.deny` or `permissions.ask` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
+   - A `sandbox.filesystem.denyRead` or `denyWrite` entry with no resolvable path: an empty string, `~user/...`, or a relative path in managed settings.
+4. **A glob in a write-side deny** (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
+5. **A bare `Bash` in deny or ask** now refuses every command.
 
 ## The per-command config file's lifetime
 

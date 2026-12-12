@@ -981,6 +981,18 @@ id         # Should show the user's UID and groups
 ls -la ~   # Should be accessible
 ```
 
+### Commands are refused because the permission policy could not be resolved
+
+The user sees only a fixed message, such as `This agent's Bash permission policy could not be resolved; refusing to run this command.` The server log carries the settings file path and, for a rule that cannot be applied, the rule. Grep the server log for one of these messages and read the `err` field of the entry:
+
+- `Failed to resolve Bash permission rules for run_process; refusing the call`
+- `Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call`
+- `Failed to resolve Bash permission rules for a conditional wakeup; refusing the check`
+- `Failed to resolve Bash permission rules / sandbox policy for a hook command; refusing the call`
+- `Failed to resolve embedded agent sandbox config` (logged when an embedded agent is activated; its later refusals use this result, so reactivate the agent after fixing the file)
+
+For the settings that cause this, see "User-visible behaviour changes" in [the sandbox design document](design/embedded-agent-os-sandbox.md#user-visible-behaviour-changes).
+
 ### A worktree's branch shows as `(unknown)`
 
 In multi-user mode, a failed branch read is swallowed into `(unknown)` rather than failing loudly. If you see this, check the server log for a `warn`-level line from the `git` logger naming the `cwd` and inspect the logged error's actual content: the warn names the error; a dubious-ownership message is the identity gap, anything else is a different fault (the path not being a git repo, a timeout, etc.). See [Issue #1623](https://github.com/ms2sato/agent-console/issues/1623).
