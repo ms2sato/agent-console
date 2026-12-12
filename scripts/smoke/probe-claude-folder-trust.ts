@@ -390,7 +390,7 @@ async function main(): Promise<number> {
     check(timeline.at(-1)?.status === 'idle', 'M2: the record ends at status idle', timeline.at(-1));
     const sequence = cli.statesSince(resumedAt);
     observe('M2: detector states from spawn (ms, state)', sequence);
-    check(sequence.every((s) => s.state === 'idle'), 'M2: the detector reports nothing but idle from spawn to after the answer');
+    check(sequence.length > 0 && sequence.every((s) => s.state === 'idle'), 'M2: the detector reports nothing but idle from spawn to after the answer');
     check((await cli.screen()) === 'ready', 'M2: the CLI starts after the answer');
     check(squash(cli.output()).split(SLOW_TURN).length > 1, 'M2: the earlier conversation is on screen');
     check(trustedKeys(resumeConfig).includes(resumeDir), 'M2: the CLI itself recorded the trust', trustedKeys(resumeConfig));
