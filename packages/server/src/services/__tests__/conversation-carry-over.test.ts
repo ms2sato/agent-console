@@ -73,13 +73,14 @@ describe('ConversationCarryOver', () => {
   }
 
   /** As far as a conversion gets before its commit: neither kept nor removed. */
-  function carry(workers: CarryOverWorker[], service = carryOver(), sessionId = SESSION) {
+  function carry(workers: CarryOverWorker[], service = carryOver(), sessionId = SESSION, stillPersonal = true) {
     return service.carry({
       sessionId,
       workers,
       fromUsername: FROM,
       toUsername: TO,
       cwd: '/wt/feature',
+      isOwnedByPreviousOwner: async () => stillPersonal,
     });
   }
 
@@ -556,6 +557,29 @@ describe('ConversationCarryOver', () => {
 
       expect(await homes.files(TO)).toEqual([...before, transcriptPathOf(NEXT_ID)].sort());
       expect(await recorded('session-other')).toContain(transcriptPathOf(ID));
+    });
+
+    // A manifest that outlived the commit lists the shared account's live conversation.
+    it('removes only staging and the manifest once the session is shared', async () => {
+      await seedConversation();
+      await carry([agent()]);
+
+      const message = await failure(carry([agent()], carryOver(), SESSION, false));
+
+      expect(message).toContain('is not overwritten');
+      expect(await homes.files(TO)).toEqual(conversationFiles());
+      expect(await recorded()).toEqual([]);
+    });
+
+    it('removes the installed destinations while the session is still personal', async () => {
+      await seedConversation();
+      await carry([agent()]);
+      await homes.write(FROM, transcriptPathOf(NEXT_ID), transcriptLine(NEXT_ID) + '\n');
+
+      await carryKept([agent({ sdkSessionId: NEXT_ID, createdAt: '2027-01-01T00:00:00.000Z' })]);
+
+      expect(await homes.files(TO)).toEqual([transcriptPathOf(NEXT_ID)]);
+      expect(await recorded()).toEqual([]);
     });
 
     it('stops the conversion, keeping the record, when it cannot be cleared', async () => {

@@ -421,6 +421,7 @@ A server that stops between the first copy and the commit must not leave a sessi
 
 - **Write-ahead manifest.** Before any destination is created, the server appends it to a manifest in its own data directory (`conversion-manifests/<sessionId>.jsonl`: session id, attempt id, the receiving account, the staging directory and the destination). Neither account can write it. No marker is put inside the copies, where an agent could forge or copy one.
 - **The next conversion of that session** removes what its manifest lists, as the shared account, then removes the manifest and continues. If that removal cannot be run, the conversion fails and the manifest stays.
+- **Never after the commit.** Destinations are removed only while the session's row still names the previous owner, read right before each removal. Once it names the shared account, what was installed is that account's live conversation: only the staging directory and the manifest go.
 - **Listed is not the same as installed.** The manifest is written before the copy, so a listed destination may never have been created by it, for example when something else took the name and the copy then stopped. A destination is removed only when it is the same file as its counterpart in that attempt's staging directory. The staging directory therefore stays until the conversion stands (or until the cleanup removes it together with what it installed). Anything else at a listed path, and any destination no manifest lists, stays and makes the conversion refuse.
 - The manifest is removed when the conversion stands, and after a cleanup that removed everything it lists. Empty directories left behind do not count as an existing destination.
 
@@ -449,6 +450,7 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 - An embedded claude-sdk worker converted between a `/clear` and its next turn carries the conversation from before the `/clear`, because the new id is reported with the next turn.
 - A queued message whose delivery fails or takes too long is withdrawn, logged as an error and not retried: the agent may continue without being told that its account changed. The outcome of the conversion stays what it was.
 - Storing and withdrawing a queued message are each bounded. When a bound expires, the write may still finish after the session has resumed, so after a conversion is rolled back, a notice that the account changed may still arrive.
+- After a crash between the commit and the end of the conversion, the staging directory and the manifest stay. The session is already shared, so it is not converted again, and nothing else removes them.
 - The folder-trust dialog is not handled. When the shared account has not opened the worktree folder before, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready, and a message typed into it with Enter exits the CLI without reaching the model. How to handle this is not decided.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.

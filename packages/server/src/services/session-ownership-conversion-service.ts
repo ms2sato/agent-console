@@ -411,6 +411,11 @@ export class SessionOwnershipConversionService {
           fromUsername,
           toUsername: sharedUsername,
           cwd: session.locationPath,
+          isOwnedByPreviousOwner: () =>
+            withinBound(
+              this.isOwnedBy(sessionId, previousOwnerId),
+              this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+            ),
         });
       }
       // A terminal recipient with no conversation yet gets the message as its first prompt.

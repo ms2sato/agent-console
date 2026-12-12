@@ -1644,6 +1644,23 @@ describe('SessionOwnershipConversionService', () => {
       expect(calls).not.toContain('remove-carried');
     });
 
+    it('tells the carry-over whether the row still names the previous owner', async () => {
+      await seed();
+      const answers: boolean[] = [];
+      const service = makeService({
+        carryOverConversations: async (input) => {
+          answers.push(await input.isOwnedByPreviousOwner());
+          await db.updateTable('sessions').set({ created_by: SHARED }).where('id', '=', SID).execute();
+          answers.push(await input.isOwnedByPreviousOwner());
+          throw new ConversationCarryOverError('nope');
+        },
+      });
+
+      await service.convert(SID, CALLER).catch(() => {});
+
+      expect(answers).toEqual([true, false]);
+    });
+
     it('stays a server error when the commit may have happened', async () => {
       await seed();
       const transaction = db.transaction.bind(db);

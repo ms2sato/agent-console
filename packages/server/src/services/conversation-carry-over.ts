@@ -93,6 +93,8 @@ export interface CarryOverInput {
   toUsername: string;
   /** The session's worktree: the same for both accounts. */
   cwd: string;
+  /** Whether the session's row still names the previous owner, read when asked. */
+  isOwnedByPreviousOwner: () => Promise<boolean>;
 }
 
 export interface CarriedConversations {
@@ -255,7 +257,7 @@ export class ConversationCarryOver {
     const run: Run = { sessionId: input.sessionId, attemptId: crypto.randomUUID(), account: input.toUsername, copies: [] };
     const sdkSessionIds = new Map<string, string | null>();
     // Outside the `try`: its cleanup forgets the record, which must survive a failure to clear it.
-    await this.clearLeftovers(input.sessionId);
+    await this.clearLeftovers(input);
     try {
       for (const worker of input.workers) {
         sdkSessionIds.set(worker.id, await this.carryWorker(worker, input, run));
@@ -417,8 +419,12 @@ export class ConversationCarryOver {
     throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
   }
 
-  /** What an attempt that never finished left, as far as its record and staging directories tell. */
-  private async clearLeftovers(sessionId: string): Promise<void> {
+  /**
+   * What an attempt that never finished left, as far as its record and staging
+   * directories tell. Once the session belongs to the receiving account, what
+   * was installed there is its live conversation: only staging goes.
+   */
+  private async clearLeftovers({ sessionId, isOwnedByPreviousOwner }: CarryOverInput): Promise<void> {
     const entries = await this.manifest.read(sessionId);
     if (entries.length === 0) return;
     const copies = new Map<string, { account: string; copy: Copy }>();
@@ -430,7 +436,11 @@ export class ConversationCarryOver {
     }
     let cleared = true;
     for (const { account, copy } of copies.values()) {
-      cleared = (await this.runAsReceiver(account, uninstallScript(copy.staging, copy.items))) && cleared;
+      // Asked per copy, right before what it decides.
+      const script = (await isOwnedByPreviousOwner())
+        ? uninstallScript(copy.staging, copy.items)
+        : dropStagingScript([copy.staging]);
+      cleared = (await this.runAsReceiver(account, script)) && cleared;
     }
     if (!cleared) throw new ConversationCarryOverError('what an earlier attempt left in the shared account could not be removed');
     await this.forgetManifest(sessionId);
@@ -454,12 +464,7 @@ export class ConversationCarryOver {
   private async dropStaging(run: Run): Promise<void> {
     const staging = run.copies.filter((copy) => copy.ended).map((copy) => copy.staging);
     if (staging.length === 0) return;
-    const script = [
-      CLAUDE_HOME_ASSIGNMENT,
-      `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s"; done`,
-      `echo ${SCRIPT_END_MARKER}`,
-    ].join('\n');
-    await this.runAsReceiver(run.account, script);
+    await this.runAsReceiver(run.account, dropStagingScript(staging));
   }
 
   /** True when the script completed. Never throws. */
@@ -669,6 +674,14 @@ export class ConversationCarryOver {
     }
     return parseSdkSessionProbeOutput(result.stderr);
   }
+}
+
+function dropStagingScript(staging: string[]): string {
+  return [
+    CLAUDE_HOME_ASSIGNMENT,
+    `for s in ${staging.map(shellEscape).join(' ')}; do rm -rf -- "$H/$s"; done`,
+    `echo ${SCRIPT_END_MARKER}`,
+  ].join('\n');
 }
 
 /**
