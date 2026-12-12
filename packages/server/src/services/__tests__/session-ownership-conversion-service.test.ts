@@ -1361,6 +1361,48 @@ describe('SessionOwnershipConversionService', () => {
       expect(run.seenByResume).toEqual([STORED]);
     });
 
+    it('does not overwrite an id stored since the pause', async () => {
+      await seedTwo();
+      const run = failing(
+        { 'w-agent-1': 'after-clear' },
+        {
+          bootstrapSafeDirectory: async () => {
+            await db.updateTable('workers').set({ sdk_session_id: 'stored-meanwhile' }).where('id', '=', 'w-agent-1').execute();
+            throw new Error('git config is locked');
+          },
+        },
+      );
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(await conversationIds()).toEqual({ ...STORED, 'w-agent-1': 'stored-meanwhile' });
+    });
+
+    it('is written over a row that held no id', async () => {
+      await seedWorktreeSession({ workers: [defaultAgentWorker('w-agent-1', '2026-01-01T00:00:01.000Z', { sdkSessionId: null })] });
+      const run = failing({ 'w-agent-1': 'after-clear' });
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(run.seenByResume).toEqual([{ 'w-agent-1': 'after-clear' }]);
+    });
+
+    it('is written for every worker or for none', async () => {
+      await seedTwo();
+      await sql`CREATE TRIGGER fault_second_worker BEFORE UPDATE ON workers WHEN NEW.id = 'w-agent-2' BEGIN SELECT RAISE(ABORT, 'forced failure'); END`.execute(db);
+      const run = failing({ 'w-agent-1': 'after-clear', 'w-agent-2': 'resumed-other' });
+
+      const err = await run.convert().then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect((err as ConversionNotCompletedError).message).toBe('git config is locked');
+      expect(run.seenByResume).toEqual([STORED]);
+      expect(await conversationIds()).toEqual(STORED);
+    });
+
     it('is decided for each worker on its own', async () => {
       await seedTwo();
       const run = failing({ 'w-agent-1': 'after-clear', 'w-agent-2': FRESH_START_SDK_SESSION_ID });

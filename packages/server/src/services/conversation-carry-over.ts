@@ -232,6 +232,8 @@ interface SpawnedSide {
   pgid: number | null;
   /** Its stdout, taken when it is spawned: the pump reads the archiving side's, the other's is discarded. */
   output: ReturnType<typeof takeOutput>;
+  /** Of the receiving side: ends once `output` is at its end or cancelled. */
+  drained?: Promise<void>;
 }
 
 /** Ended means that its processes are confirmed gone; the wrapper's exit says nothing about that. */
@@ -1002,8 +1004,8 @@ export class ConversationCarryOver {
         // The archiving side is fed nothing.
         endStdinSafely(child);
       } else {
-        // Not awaited: whatever a login profile writes there must not decide when the copy is over.
-        void discardOutput(spawned.output);
+        // Awaited only at teardown: whatever a login profile writes there must not decide when the copy is over.
+        spawned.drained = discardOutput(spawned.output);
       }
 
       const group = await readProcessGroupLine(child.subprocess.stderr, marker, pgidMs);
@@ -1087,7 +1089,12 @@ export class ConversationCarryOver {
     const processes = await Promise.all(sides.map((side) => this.endCopyProcess(side, !ranOut)));
     // Only now, so that the closing of the archive cannot pass for its end while
     // the receiving side is still there. Rejects when the stream already failed.
-    await Promise.all(sides.map((side) => side.output.cancel().catch(() => {})));
+    await Promise.all(
+      sides.map(async (side) => {
+        await side.output.cancel().catch(() => {});
+        await side.drained;
+      }),
+    );
     return { error, processes };
   }
 

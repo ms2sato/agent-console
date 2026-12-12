@@ -1084,9 +1084,11 @@ export class SessionOwnershipConversionService {
   /**
    * After a failure before the commit: the conversations were carried over, so
    * which one each worker was in is known, and the resume as the previous owner
-   * continues it. Writes only that column, and only while the previous owner
-   * owns the session. Never throws: the conversion has failed already, for its
-   * own reason.
+   * continues it. Writes only that column, all workers or none, and only where
+   * the previous owner still owns the session and the row still holds the id
+   * read at the pause. Never throws: the conversion has failed already, for its
+   * own reason. A write still running at the bound may commit afterwards, under
+   * the same conditions.
    */
   private async keepCarriedIds(
     sessionId: string,
@@ -1094,27 +1096,33 @@ export class SessionOwnershipConversionService {
     workers: AgentWorkerSnapshot[],
     sdkSessionIds: Map<string, string | null>,
   ): Promise<void> {
-    const write = async (): Promise<void> => {
-      for (const worker of workers) {
-        const carriedId = carriedConversationId(sdkSessionIds, worker.id);
-        if (carriedId === null || carriedId === worker.sdkSessionId) continue;
-        await this.deps.db
-          .updateTable('workers')
-          .set({ sdk_session_id: carriedId })
-          .where('id', '=', worker.id)
-          .where('session_id', '=', sessionId)
-          .where((eb) =>
-            eb.exists(
-              eb
-                .selectFrom('sessions')
-                .select('sessions.id')
-                .where('sessions.id', '=', sessionId)
-                .where('sessions.created_by', '=', previousOwnerId),
-            ),
-          )
-          .execute();
-      }
-    };
+    const moved = workers.flatMap((worker) => {
+      const carriedId = carriedConversationId(sdkSessionIds, worker.id);
+      return carriedId === null || carriedId === worker.sdkSessionId ? [] : [{ worker, carriedId }];
+    });
+    if (moved.length === 0) return;
+    const write = (): Promise<void> =>
+      this.deps.db.transaction().execute(async (trx) => {
+        for (const { worker, carriedId } of moved) {
+          await trx
+            .updateTable('workers')
+            .set({ sdk_session_id: carriedId })
+            .where('id', '=', worker.id)
+            .where('session_id', '=', sessionId)
+            // `is`, so that a row read with no id matches.
+            .where('sdk_session_id', 'is', worker.sdkSessionId)
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom('sessions')
+                  .select('sessions.id')
+                  .where('sessions.id', '=', sessionId)
+                  .where('sessions.created_by', '=', previousOwnerId),
+              ),
+            )
+            .execute();
+        }
+      });
     try {
       await withinBound(write(), this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS);
     } catch (err) {
