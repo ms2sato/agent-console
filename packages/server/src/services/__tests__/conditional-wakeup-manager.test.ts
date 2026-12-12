@@ -2927,26 +2927,36 @@ describe('ConditionalWakeupManager', () => {
 
       const { resolveDecoyExited } = pauseTerminationWithDecoy(elevatedManager, wakeup.id);
 
-      // The timeout fires while the check above is still in flight:
-      // completes the wakeup via timeout (status + notification), then
-      // suspends on the decoy's own termination confirmation above.
-      jest.advanceTimersByTime(10000);
-      for (let i = 0; i < 5; i++) await Promise.resolve();
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
-      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+      // Resolving the decoy's termination is deferred to `finally` so that
+      // an assertion failure below still releases it -- otherwise
+      // `afterEach`'s `disposeAll()` awaits this same promise under real
+      // timers (no fake-timer bound left to drive it) and hangs, masking
+      // the real assertion failure behind a teardown timeout instead of
+      // reporting it (CodeRabbit, Issue #2393 follow-up). `resolve` on an
+      // already-settled promise is a no-op, so this is safe to call
+      // regardless of how far the try body got.
+      try {
+        // The timeout fires while the check above is still in flight:
+        // completes the wakeup via timeout (status + notification), then
+        // suspends on the decoy's own termination confirmation above.
+        jest.advanceTimersByTime(10000);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onWakeup).toHaveBeenCalledTimes(1);
+        expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
 
-      // The condition script's own natural exit (code 0) arrives late, on
-      // the SAME epoch -- only suspend bumps epoch, and nothing suspended
-      // here.
-      resolveRealExited(0);
-      for (let i = 0; i < 20; i++) await Promise.resolve();
+        // The condition script's own natural exit (code 0) arrives late, on
+        // the SAME epoch -- only suspend bumps epoch, and nothing suspended
+        // here.
+        resolveRealExited(0);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
 
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
-
-      resolveDecoyExited(0);
-      for (let i = 0; i < 10; i++) await Promise.resolve();
+        expect(onWakeup).toHaveBeenCalledTimes(1);
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+      } finally {
+        resolveDecoyExited(0);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      }
     });
 
     it('does not block-and-delete via a late SandboxPreparationError that arrives after the wakeup already left "running" through a timeout that fired first', async () => {
@@ -3013,29 +3023,39 @@ describe('ConditionalWakeupManager', () => {
 
       const { resolveDecoyExited } = pauseTerminationWithDecoy(elevatedManager, wakeup.id);
 
-      // The timeout fires while `spawnCallerCommand` is still preparing the
-      // ASRT wrap: completes the wakeup via timeout, then suspends on the
-      // decoy's own termination confirmation above.
-      jest.advanceTimersByTime(10000);
-      for (let i = 0; i < 5; i++) await Promise.resolve();
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
-      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+      // Resolving the decoy's termination is deferred to `finally` so that
+      // an assertion failure below still releases it -- otherwise
+      // `afterEach`'s `disposeAll()` awaits this same promise under real
+      // timers (no fake-timer bound left to drive it) and hangs, masking
+      // the real assertion failure behind a teardown timeout instead of
+      // reporting it (CodeRabbit, Issue #2393 follow-up). `resolve` on an
+      // already-settled promise is a no-op, so this is safe to call
+      // regardless of how far the try body got.
+      try {
+        // The timeout fires while `spawnCallerCommand` is still preparing the
+        // ASRT wrap: completes the wakeup via timeout, then suspends on the
+        // decoy's own termination confirmation above.
+        jest.advanceTimersByTime(10000);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onWakeup).toHaveBeenCalledTimes(1);
+        expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
 
-      // Now let the ASRT-wrap preparation fail, on the SAME epoch (nothing
-      // suspended here -- only suspend bumps epoch).
-      rejectGitDirs();
-      for (let i = 0; i < 30; i++) await Promise.resolve();
+        // Now let the ASRT-wrap preparation fail, on the SAME epoch (nothing
+        // suspended here -- only suspend bumps epoch).
+        rejectGitDirs();
+        for (let i = 0; i < 30; i++) await Promise.resolve();
 
-      // The catch block must NOT resurrect a wakeup that already completed:
-      // no second notification, and the record (still present only because
-      // its own termination is paused) still reads 'completed_timeout', not
-      // 'completed_blocked'.
-      expect(onWakeup).toHaveBeenCalledTimes(1);
-      expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
-
-      resolveDecoyExited(0);
-      for (let i = 0; i < 10; i++) await Promise.resolve();
+        // The catch block must NOT resurrect a wakeup that already completed:
+        // no second notification, and the record (still present only because
+        // its own termination is paused) still reads 'completed_timeout', not
+        // 'completed_blocked'.
+        expect(onWakeup).toHaveBeenCalledTimes(1);
+        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+      } finally {
+        resolveDecoyExited(0);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      }
     });
   });
 });

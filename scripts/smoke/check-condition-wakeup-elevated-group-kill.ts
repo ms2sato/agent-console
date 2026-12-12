@@ -150,6 +150,14 @@ async function readWithDeadline<T>(
       reader.read(),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          // Reject FIRST, synchronously: `reader.cancel()` resolves the
+          // pending `read()` with `{ done: true }`, which would otherwise
+          // win this `Promise.race` against a `reject` issued only after
+          // the cancel/cleanup awaits below, turning a real timeout into a
+          // silent empty read instead of `ProbeTimeoutError`. The
+          // cancel/cleanup below still run, best-effort, to release the
+          // read lock and the subprocess.
+          reject(new ProbeTimeoutError('control sleep pid line (stalled read)'));
           void (async () => {
             try {
               await reader.cancel?.();
@@ -164,7 +172,6 @@ async function readWithDeadline<T>(
                 // best-effort: the process may already be gone
               }
             }
-            reject(new ProbeTimeoutError('control sleep pid line (stalled read)'));
           })();
         }, remaining);
       }),
