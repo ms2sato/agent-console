@@ -548,7 +548,7 @@ Each goes to exactly one worker: the first-created agent worker, with an embedde
 
   When you are done, always reply in full, even if there was nothing to do:
   1. What you stopped or deleted, one line each, or 'Nothing was stopped or deleted.'
-  2. What you left running and why, or 'Nothing was left running.'
+  2. What you left running and why, or 'Nothing was left running.' Put these records in the memo under the heading 'Stopped and deleted (for restart)'.
   End your reply with this line on its own: Ready for the conversion." The record goes under the memo heading `### Stopped and deleted (for restart)`.
 - **Reminder**, each time a person asks the agent again: "Please reply now to the prepare request in the form it asked for, in full, ending with the line: Ready for the conversion."
 - **Cancelled**, when a prepare is cancelled: "The conversion was cancelled. Restart what you stopped before preparing to convert, and recreate any conditional wakeups that were deleted for it."

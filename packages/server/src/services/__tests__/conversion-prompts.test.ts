@@ -26,7 +26,7 @@ describe('conversion prompts', () => {
         '',
         'When you are done, always reply in full, even if there was nothing to do:',
         "1. What you stopped or deleted, one line each, or 'Nothing was stopped or deleted.'",
-        "2. What you left running and why, or 'Nothing was left running.'",
+        "2. What you left running and why, or 'Nothing was left running.' Put these records in the memo under the heading 'Stopped and deleted (for restart)'.",
         'End your reply with this line on its own: Ready for the conversion.',
       ].join('\n'),
     );
