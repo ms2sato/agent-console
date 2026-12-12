@@ -2185,8 +2185,8 @@ describe('API Routes Integration', () => {
           operationOrder.push('removeWorktree');
         });
 
-        const originalDeleteSession = testSessionManager!.deleteSession.bind(testSessionManager!);
-        spyOn(testSessionManager!, 'deleteSession').mockImplementation(async (id: string) => {
+        const originalDeleteSession = testSessionManager!.deleteSessionAsDeletionLockHolder.bind(testSessionManager!);
+        spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
           operationOrder.push('deleteSession');
           return originalDeleteSession(id);
         });
@@ -2236,8 +2236,8 @@ describe('API Routes Integration', () => {
           operationOrder.push('removeWorktree');
         });
 
-        const originalDeleteSession = testSessionManager!.deleteSession.bind(testSessionManager!);
-        spyOn(testSessionManager!, 'deleteSession').mockImplementation(async (id: string) => {
+        const originalDeleteSession = testSessionManager!.deleteSessionAsDeletionLockHolder.bind(testSessionManager!);
+        spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
           operationOrder.push('deleteSession');
           return originalDeleteSession(id);
         });
@@ -2289,8 +2289,8 @@ describe('API Routes Integration', () => {
           new GitError('worktree has uncommitted changes', 1, 'worktree has uncommitted changes')
         );
 
-        // Spy on deleteSession to verify it is NOT called
-        const deleteSpy = spyOn(testSessionManager!, 'deleteSession');
+        // Spy on the deletion to verify it is NOT called
+        const deleteSpy = spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder');
 
         // Delete worktree via sync path (force=true)
         const encodedPath = encodeURIComponent(worktreePath);
@@ -2345,8 +2345,8 @@ describe('API Routes Integration', () => {
           new GitError('worktree has uncommitted changes', 1, 'worktree has uncommitted changes')
         );
 
-        // Spy on deleteSession to verify it is NOT called
-        const deleteSpy = spyOn(testSessionManager!, 'deleteSession');
+        // Spy on the deletion to verify it is NOT called
+        const deleteSpy = spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder');
 
         // Delete worktree via async path (?async=true)
         const encodedPath = encodeURIComponent(worktreePath);
