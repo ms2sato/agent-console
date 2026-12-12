@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertDialog,
@@ -133,12 +133,27 @@ export function ConvertToSharedDialog({
   // The state flag disables the button on the next render; the ref closes the
   // window before that render, so a fast double click cannot send twice.
   const inFlightRef = useRef(false);
+  // Identifies the submission that owns the current result. A new submission is
+  // always preceded by a close (a result leaves only Close on screen), and close
+  // and unmount bump the counter, so a read started by an earlier submission
+  // finds a different value when it finishes and must not touch the result or
+  // the caches.
+  const submissionRef = useRef(0);
+  useEffect(
+    () => () => {
+      submissionRef.current += 1;
+    },
+    [],
+  );
 
   const account = sharedAccountUsername ?? 'the repository’s shared account';
 
   const handleOpenChange = (next: boolean) => {
     if (!next && inFlightRef.current) return;
-    if (!next) setResult(null);
+    if (!next) {
+      submissionRef.current += 1;
+      setResult(null);
+    }
     onOpenChange(next);
   };
 
@@ -146,6 +161,7 @@ export function ConvertToSharedDialog({
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     setIsSubmitting(true);
+    const submission = submissionRef.current;
     // Released as soon as the POST has an outcome, so Close and Escape work
     // while the follow-up refreshes below are still running.
     const release = () => {
@@ -169,7 +185,7 @@ export function ConvertToSharedDialog({
         const cause = err instanceof ConvertOutcomeUnknownError ? 'response' : 'connection';
         setResult({ kind: 'unknown', cause, ownership: 'checking' });
         release();
-        await refreshOwnership();
+        await refreshOwnership(submission);
       }
       return;
     }
@@ -184,7 +200,7 @@ export function ConvertToSharedDialog({
     ]);
   };
 
-  const refreshOwnership = async () => {
+  const refreshOwnership = async (submission: number) => {
     let ownership: 'shared' | 'not-shared' | 'unverified';
     try {
       const session = await getSession(sessionId);
@@ -192,7 +208,9 @@ export function ConvertToSharedDialog({
     } catch {
       ownership = 'unverified';
     }
-    // Ignore the answer when the dialog was closed or the result replaced meanwhile.
+    // Ignore the answer when the dialog was closed or unmounted, or a later
+    // submission owns the result now.
+    if (submissionRef.current !== submission) return;
     setResult((prev) => (prev?.kind === 'unknown' ? { ...prev, ownership } : prev));
     if (ownership === 'shared') {
       await Promise.all([

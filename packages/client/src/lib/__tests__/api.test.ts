@@ -2480,14 +2480,9 @@ describe('API Client', () => {
       expect(await convertSessionToShared('session-1')).toEqual(body);
     });
 
-    /** A response whose body cannot be read as JSON. */
+    /** A real response whose body is not JSON, so `json()` genuinely fails to parse. */
     function unreadableResponse(status: number): Response {
-      return {
-        ok: status >= 200 && status < 300,
-        status,
-        statusText: 'x',
-        json: mock(() => Promise.reject(new SyntaxError('Unexpected token <'))),
-      } as unknown as Response;
+      return new Response('not json', { status, statusText: 'x' });
     }
 
     it('throws the unknown-outcome error (not an ApiError) for HTTP 500 without an outcome body', async () => {

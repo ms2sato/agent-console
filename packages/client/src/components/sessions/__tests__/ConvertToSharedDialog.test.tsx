@@ -358,6 +358,86 @@ describe('ConvertToSharedDialog', () => {
       expect(await screen.findByText(/The current owner could not be read/)).toBeTruthy();
     });
 
+    it('a read started by an earlier submission that finishes late does not overwrite the later submission\'s result', async () => {
+      renderDialog();
+      // Submission 1: transport failure, its ownership read stays pending.
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(2)); // read 1
+
+      // Close and submit again while read 1 is still pending.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      });
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(3));
+      await act(async () => {
+        pending[2].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(4)); // read 2
+
+      // Read 2 (newer) says shared; then the stale read 1 says personal.
+      await act(async () => {
+        pending[3].respond(200, session);
+      });
+      expect(await screen.findByText('The session now runs as team-shared.')).toBeTruthy();
+      const personal = completeWireBody({
+        session: { type: 'worktree', id: 'session-1', isShared: false, repositoryId: 'repo-1', repositoryName: 'repo', worktreeId: 'feat/x', isMainWorktree: false },
+      });
+      await act(async () => {
+        pending[1].respond(200, personal);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(screen.getByText('The session now runs as team-shared.')).toBeTruthy();
+      expect(screen.queryByText(/still a personal session at this moment/)).toBeNull();
+    });
+
+    function listKeysInvalidated(invalidate: { mock: { calls: ReadonlyArray<ReadonlyArray<unknown>> } }) {
+      return invalidate.mock.calls.map(([arg]) => JSON.stringify((arg as { queryKey?: unknown } | undefined)?.queryKey));
+    }
+
+    it('a read that finishes after the dialog was closed neither shows a result nor refreshes the lists', async () => {
+      const { invalidate } = renderDialog();
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(2));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      });
+      await act(async () => {
+        pending[1].respond(200, session);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(screen.queryByText('The session now runs as team-shared.')).toBeNull();
+      expect(listKeysInvalidated(invalidate)).not.toContain(JSON.stringify(artifactKeys.list()));
+    });
+
+    it('a read that finishes after the dialog was unmounted does not refresh the lists', async () => {
+      const { invalidate, unmount } = renderDialog();
+      await clickConvert();
+      await waitFor(() => expect(pending.length).toBe(1));
+      await act(async () => {
+        pending[0].fail(new TypeError('Failed to fetch'));
+      });
+      await waitFor(() => expect(pending.length).toBe(2));
+      unmount();
+      await act(async () => {
+        pending[1].respond(200, session);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(listKeysInvalidated(invalidate)).not.toContain(JSON.stringify(artifactKeys.list()));
+      expect(listKeysInvalidated(invalidate)).not.toContain(JSON.stringify(bookmarkKeys.list()));
+    });
+
     it('an explicit server rejection keeps saying the session was not converted (no ownership lookup)', async () => {
       renderDialog();
       await clickConvert();
