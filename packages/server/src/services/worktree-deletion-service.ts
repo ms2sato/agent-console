@@ -87,9 +87,10 @@ function lockSessionsForDeletion(sessionManager: SessionManager, sessionIds: str
 
 /**
  * Delete the sessions of a removed worktree while their deletion locks are
- * held. Live or paused is read at the moment of each delete: a pause does not
- * take the lock, so a session can leave memory during the removal. Returns the
- * joined failures, if any.
+ * held. Every session goes through the force deletion, which tries memory and
+ * then the persisted row: a pause does not take the lock, so which of the two
+ * holds a session is not settled by an earlier read. Returns the joined
+ * failures, if any.
  */
 async function deleteLockedSessions(
   sessionManager: SessionManager,
@@ -99,11 +100,7 @@ async function deleteLockedSessions(
   const errors: string[] = [];
   for (const sid of sessionIds) {
     try {
-      if (sessionManager.getSession(sid)) {
-        await sessionManager.deleteSessionAsDeletionLockHolder(sid);
-      } else {
-        await sessionManager.forceDeleteSessionAsDeletionLockHolder(sid);
-      }
+      await sessionManager.forceDeleteSessionAsDeletionLockHolder(sid);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       logger.error({ ...logContext, sessionId: sid, error }, 'Failed to delete session after worktree removal');

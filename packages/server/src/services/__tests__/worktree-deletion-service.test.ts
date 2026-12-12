@@ -83,7 +83,6 @@ const {
 
 type MockSessionManagerMethods = {
   killSessionWorkers: ReturnType<typeof mock<(id: string) => Promise<void>>>;
-  deleteSessionAsDeletionLockHolder: ReturnType<typeof mock<(id: string) => Promise<boolean>>>;
   forceDeleteSessionAsDeletionLockHolder: ReturnType<typeof mock<(id: string) => Promise<boolean>>>;
   acquireSessionDeletionLock: ReturnType<typeof mock<(id: string) => boolean>>;
   releaseSessionDeletionLock: ReturnType<typeof mock<(id: string) => void>>;
@@ -113,7 +112,6 @@ function createMockSessionManager(
 ): SessionManager & MockSessionManagerMethods {
   return asMockSessionManager({
     killSessionWorkers: mock((_id: string) => Promise.resolve()),
-    deleteSessionAsDeletionLockHolder: mock((_id: string) => Promise.resolve(true)),
     forceDeleteSessionAsDeletionLockHolder: mock((_id: string) => Promise.resolve(true)),
     acquireSessionDeletionLock: mock((_id: string) => true),
     releaseSessionDeletionLock: mock((_id: string) => {}),
@@ -213,7 +211,7 @@ describe('deleteWorktree', () => {
     expect(mockRemoveWorktree).not.toHaveBeenCalled();
     expect(mockExecuteHookCommand).not.toHaveBeenCalled();
     expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
     // The orphan path has no repo, so no open-PR precheck ever runs --
     // report that skip explicitly rather than omitting the field
     // (CodeRabbit, Issue #1295).
@@ -240,8 +238,8 @@ describe('deleteWorktree', () => {
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-1');
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-2');
     expect(mockRemoveOrphanedWorktree).toHaveBeenCalledWith(WORKTREE_PATH, null);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
     expect(mockRemoveWorktree).not.toHaveBeenCalled(); // git path not used
   });
 
@@ -328,13 +326,13 @@ describe('deleteWorktree', () => {
     expect(result.success).toBe(true);
     expect(result.killErrors).toEqual([{ sessionId: 'sess-1', error: 'kill failed' }]);
     expect(mockRemoveOrphanedWorktree).toHaveBeenCalledTimes(1);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
   });
 
   it('orphan path: collects sessionDeleteError when deleteSession throws but still reports success', async () => {
     const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION] });
     (deps.repositoryManager as { getRepository: () => undefined }).getRepository = () => undefined;
-    deps.sessionManager.deleteSessionAsDeletionLockHolder.mockImplementation(() =>
+    deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mockImplementation(() =>
       Promise.reject(new Error('DB error')),
     );
 
@@ -768,7 +766,7 @@ describe('deleteWorktree', () => {
     expect(mockExecuteHookCommand).toHaveBeenCalledTimes(1);
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-1');
     expect(mockRemoveWorktree).toHaveBeenCalledTimes(1);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
   });
 
   it('happy path without sessions: skips kill and delete', async () => {
@@ -785,7 +783,7 @@ describe('deleteWorktree', () => {
     expect(result.success).toBe(true);
     expect(result.sessionIds).toEqual([]);
     expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
   });
 
   it('happy path without cleanup command: skips cleanup execution', async () => {
@@ -817,7 +815,7 @@ describe('deleteWorktree', () => {
     expect(result.success).toBe(false);
     expect(result.error).toBe('dirty worktree');
     expect(result.sessionIds).toEqual(['sess-1']);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
   });
 
   it('returns default error message when removeWorktree error is empty', async () => {
@@ -837,7 +835,7 @@ describe('deleteWorktree', () => {
 
   it('returns success with sessionDeleteError when deleteSession throws', async () => {
     const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION] });
-    deps.sessionManager.deleteSessionAsDeletionLockHolder.mockImplementation(() => Promise.reject(new Error('DB error')));
+    deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mockImplementation(() => Promise.reject(new Error('DB error')));
 
     const result = await deleteWorktree(
       { repoId: 'repo-1', worktreePath: WORKTREE_PATH, force: false, requestUsername: null },
@@ -868,8 +866,8 @@ describe('deleteWorktree', () => {
     expect(result.sessionIds).toEqual(['sess-1', 'sess-2']);
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-1');
     expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledWith('sess-2');
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
   });
 
   it('captures errors from multiple session deletions', async () => {
@@ -881,7 +879,7 @@ describe('deleteWorktree', () => {
     });
 
     const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION, session2] });
-    deps.sessionManager.deleteSessionAsDeletionLockHolder.mockImplementation((id: string) => {
+    deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mockImplementation((id: string) => {
       if (id === 'sess-2') return Promise.reject(new Error('DB error'));
       return Promise.resolve(true);
     });
@@ -893,8 +891,8 @@ describe('deleteWorktree', () => {
 
     expect(result.success).toBe(true);
     expect(result.sessionDeleteError).toBe('sess-2: DB error');
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-2');
   });
 
   // --- Kill phase error handling (git path) ---
@@ -1286,7 +1284,6 @@ describe('deleteWorktree', () => {
       expect(result.success).toBe(true);
       expect(result.sessionIds).toEqual(['sess-paused']);
       expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-paused');
-      expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
       expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
     });
 
@@ -1342,7 +1339,7 @@ describe('deleteWorktree', () => {
 
       expect(result.success).toBe(true);
       expect(result.sessionIds).toEqual(['sess-1', 'sess-paused']);
-      expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
+      expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-1');
       expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).toHaveBeenCalledWith('sess-paused');
       // Only the live session's workers are killed.
       expect(deps.sessionManager.killSessionWorkers).toHaveBeenCalledTimes(1);
@@ -1370,7 +1367,7 @@ describe('deleteWorktree', () => {
 
       expect(result.success).toBe(true);
       expect(result.sessionIds).toEqual(['sess-1']);
-      expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
+      expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
     });
 
     it('orphan path: a paused session at this unregistered path is also force-deleted after cleanup', async () => {
@@ -1455,7 +1452,6 @@ describe('deleteWorktree session deletion locks', () => {
     await deleteWorktree(params, deps);
 
     expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder).not.toHaveBeenCalled();
   });
 
   it('locks and deletes a session that left memory while the paused list was being read, in neither later read', async () => {
@@ -1469,6 +1465,19 @@ describe('deleteWorktree session deletion locks', () => {
     expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
   });
 
+  it('deletes the row of a session that a pause takes out of memory right after it was read as live', async () => {
+    const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION] });
+    // What a memory-only delete answers once the pause has removed the session:
+    // nothing to delete, and the row stays.
+    Object.assign(deps.sessionManager, {
+      deleteSessionAsDeletionLockHolder: mock((_id: string) => Promise.resolve(false)),
+    });
+
+    await deleteWorktree(params, deps);
+
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+  });
+
   it('kills the workers of a session that was listed as paused but is live once locked', async () => {
     const paused = [DEFAULT_WORKTREE_SESSION];
     const deps = createMockDeps({ pausedSessions: paused });
@@ -1477,6 +1486,6 @@ describe('deleteWorktree session deletion locks', () => {
     await deleteWorktree(params, deps);
 
     expect(deps.sessionManager.killSessionWorkers.mock.calls).toEqual([['sess-1']]);
-    expect(deps.sessionManager.deleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+    expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
   });
 });

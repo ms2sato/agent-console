@@ -2068,8 +2068,8 @@ export class SessionManager {
     return this.withDeletionLock(id, () => this.deleteSessionAsDeletionLockHolder(id));
   }
 
-  /** {@link deleteSession} for a caller that already holds the deletion lock. */
-  async deleteSessionAsDeletionLockHolder(id: string): Promise<boolean> {
+  /** {@link deleteSession} once the deletion lock is held. */
+  private async deleteSessionAsDeletionLockHolder(id: string): Promise<boolean> {
     // Any run in flight (a force is a superset of a delete) already covers this request: join it.
     const inFlight = this.deleting.get(id);
     if (inFlight) return inFlight.promise;

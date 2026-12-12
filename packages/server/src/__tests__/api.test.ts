@@ -2185,10 +2185,10 @@ describe('API Routes Integration', () => {
           operationOrder.push('removeWorktree');
         });
 
-        const originalDeleteSession = testSessionManager!.deleteSessionAsDeletionLockHolder.bind(testSessionManager!);
-        spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
+        const originalForceDelete = testSessionManager!.forceDeleteSessionAsDeletionLockHolder.bind(testSessionManager!);
+        spyOn(testSessionManager!, 'forceDeleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
           operationOrder.push('deleteSession');
-          return originalDeleteSession(id);
+          return originalForceDelete(id);
         });
 
         // Delete worktree via sync path (no taskId)
@@ -2236,10 +2236,10 @@ describe('API Routes Integration', () => {
           operationOrder.push('removeWorktree');
         });
 
-        const originalDeleteSession = testSessionManager!.deleteSessionAsDeletionLockHolder.bind(testSessionManager!);
-        spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
+        const originalForceDelete = testSessionManager!.forceDeleteSessionAsDeletionLockHolder.bind(testSessionManager!);
+        spyOn(testSessionManager!, 'forceDeleteSessionAsDeletionLockHolder').mockImplementation(async (id: string) => {
           operationOrder.push('deleteSession');
-          return originalDeleteSession(id);
+          return originalForceDelete(id);
         });
 
         // Delete worktree via async path (?async=true)
@@ -2290,7 +2290,7 @@ describe('API Routes Integration', () => {
         );
 
         // Spy on the deletion to verify it is NOT called
-        const deleteSpy = spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder');
+        const deleteSpy = spyOn(testSessionManager!, 'forceDeleteSessionAsDeletionLockHolder');
 
         // Delete worktree via sync path (force=true)
         const encodedPath = encodeURIComponent(worktreePath);
@@ -2346,7 +2346,7 @@ describe('API Routes Integration', () => {
         );
 
         // Spy on the deletion to verify it is NOT called
-        const deleteSpy = spyOn(testSessionManager!, 'deleteSessionAsDeletionLockHolder');
+        const deleteSpy = spyOn(testSessionManager!, 'forceDeleteSessionAsDeletionLockHolder');
 
         // Delete worktree via async path (?async=true)
         const encodedPath = encodeURIComponent(worktreePath);
