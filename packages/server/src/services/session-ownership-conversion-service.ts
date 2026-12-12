@@ -389,6 +389,7 @@ export class SessionOwnershipConversionService {
     /** The subset of `sharedCopies` this run wrote; only these are removed when nothing is converted. */
     const newSharedCopies: string[] = [];
     let commitAttempted = false;
+    let pastPause = false;
 
     try {
       if (wasRunning) {
@@ -397,6 +398,7 @@ export class SessionOwnershipConversionService {
           throw new SessionConversionConflictError(sessionId, 'the session could not be paused');
         }
       }
+      pastPause = true;
 
       // Step 2: snapshot the exact previous values and the ids to move.
       snapshot = await this.readSnapshot(sessionId, previousOwnerId);
@@ -484,7 +486,14 @@ export class SessionOwnershipConversionService {
       // A commit that threw while the row no longer names the previous owner
       // (or cannot be read) may have happened.
       const ownershipUnchanged = !(commitAttempted && owned);
-      return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
+      try {
+        return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
+      } catch (failure) {
+        if (pastPause && ownershipUnchanged && failure instanceof SessionConversionConflictError) {
+          failure.runningAsPreviousOwner = this.deps.isSessionLive(sessionId);
+        }
+        throw failure;
+      }
     }
 
     // Step 6: after commit, delete the old files, then cancel the CURRENT wakeup set.

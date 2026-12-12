@@ -1621,6 +1621,66 @@ describe('SessionOwnershipConversionService', () => {
         expect(await responseFor(makeService(failingCarry))).toEqual(notCompleted('nope', false));
       });
 
+      describe('for a conflict', () => {
+        /** Another request changes a row while the conversation is being copied, so the commit refuses. */
+        const duringCopy = (change: () => Promise<unknown>): Partial<SessionOwnershipConversionDeps> => ({
+          carryOverConversations: async () => {
+            await change();
+            return { sdkSessionIds: new Map(), keep: async () => {}, remove: async () => {} };
+          },
+        });
+        const rebind = duringCopy(() =>
+          db.updateTable('repositories').set({ shared_account_user_id: OTHER }).where('id', '=', REPO_ID).execute(),
+        );
+        const conflict = (reason: string, extra: { runningAsPreviousOwner?: boolean } = {}) => ({
+          status: 409,
+          body: { error: expect.stringContaining(reason), code: 'session_conversion_conflict', ...extra },
+        });
+
+        it('after the pause, says the session is running again', async () => {
+          await seed();
+
+          expect(await responseFor(makeService(rebind))).toEqual(
+            conflict('binding changed', { runningAsPreviousOwner: true }),
+          );
+          expect(calls).toContain('resume');
+        });
+
+        it('after the pause, says it is not running when it could not be resumed', async () => {
+          await seed();
+          resumeResults = ['null'];
+
+          expect(await responseFor(makeService(rebind))).toEqual(
+            conflict('could not be resumed', { runningAsPreviousOwner: false }),
+          );
+        });
+
+        it('says nothing about the previous owner once the shared account owns the session', async () => {
+          await seed();
+          const lost = duringCopy(() =>
+            db.updateTable('sessions').set({ created_by: SHARED }).where('id', '=', SID).execute(),
+          );
+
+          expect(await responseFor(makeService(lost))).toEqual(conflict('another conversion won'));
+        });
+
+        it('before the pause, has no runningAsPreviousOwner: another request holds the session', async () => {
+          await seed();
+
+          expect(await responseFor(makeService({ acquireLifecycleLock: () => false }))).toEqual(
+            conflict('already in progress'),
+          );
+        });
+
+        it('has no runningAsPreviousOwner when the session could not be paused', async () => {
+          await seed();
+
+          expect(await responseFor(makeService({ pauseSession: async () => ({ paused: false }) }))).toEqual(
+            conflict('could not be paused'),
+          );
+        });
+      });
+
       it('says a session that was never paused is still running', async () => {
         await seed();
 

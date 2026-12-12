@@ -104,6 +104,13 @@ export class SessionAlreadySharedError extends ApiError {
  * the compare-and-set on `sessions.created_by`; this request changed nothing.
  */
 export class SessionConversionConflictError extends ApiError {
+  /**
+   * As on `ConversionNotCompletedError`. Left undefined, and so out of the
+   * response, when the conflict was met before the pause or the previous owner
+   * no longer owns the session.
+   */
+  runningAsPreviousOwner?: boolean;
+
   constructor(sessionId: string, detail?: string) {
     super(
       `Session ${sessionId} was changed by another request while it was being converted${detail ? `: ${detail}` : ''}`,
