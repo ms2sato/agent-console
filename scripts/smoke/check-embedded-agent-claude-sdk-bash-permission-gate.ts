@@ -103,6 +103,15 @@ import './_env.js';
  * Mirrors `check-embedded-agent-openai-api-srt-wrap.ts`'s own
  * `--expect-unblocked` flag.
  *
+ * THE CREDENTIAL-SOURCE REPORT is checked in the same two turns: the real CLI's
+ * `system:init` and `accountInfo()` produce a server-only `credential-source`
+ * event that must be logged once per worker, and must appear neither in the
+ * worker's output file nor in what an attached client receives. The log is
+ * observed by wrapping the worker service's own child logger (the arguments are
+ * recorded and still forwarded to the real logger). Mutation measured: having
+ * the server append the event before handling it fails both cases' two absence
+ * checks (worker output file, attached client).
+ *
  * Registered in `.claude/rules/smoke-verification-embedded.md`.
  */
 import * as fs from 'node:fs';
@@ -220,6 +229,25 @@ async function main(): Promise<void> {
 
   const rawArgs = process.argv.slice(2).filter((a) => a !== '--');
   const expectUnblocked = rawArgs.includes('--expect-unblocked');
+
+  // Installed BEFORE any server module below: the worker service creates its
+  // child logger at import time.
+  const { rootLogger } = await import('../../packages/server/src/lib/logger.js');
+  const serviceLogCalls: unknown[][] = [];
+  const createChild = rootLogger.child.bind(rootLogger);
+  Object.assign(rootLogger, {
+    child: (bindings: Record<string, unknown>) => {
+      const child = createChild(bindings);
+      if (bindings.service !== 'embedded-agent-worker-service') return child;
+      const info = child.info.bind(child) as (...args: unknown[]) => void;
+      return Object.assign(child, {
+        info: (...args: unknown[]) => {
+          serviceLogCalls.push(args);
+          info(...args);
+        },
+      });
+    },
+  });
 
   const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');
   const { api } = await import('../../packages/server/src/routes/api.js');
@@ -556,6 +584,14 @@ async function main(): Promise<void> {
         throw new Error(`${opts.label}: worker never reported ready`);
       }
 
+      const clientData: string[] = [];
+      const connectionId = ctx!.sessionManager.attachWorkerCallbacks(session.id, worker.id, {
+        onData: (data) => clientData.push(data),
+        onExit: () => {},
+        onActivityChange: () => {},
+      });
+      if (connectionId === null) throw new Error(`${opts.label}: attachWorkerCallbacks returned null`);
+
       const turnMarker = (await readEvents(session.id, worker.id)).length;
       const sendResult = await ctx!.sessionManager.sendEmbeddedAgentUserMessage(
         session.id,
@@ -644,6 +680,35 @@ async function main(): Promise<void> {
       expect(
         turnEvents.filter((e) => e.type === 'assistant-message').some((e) => (e.text as string).includes(opts.finalText)),
         `${opts.label}: the turn ended with the stub's final scripted text (every step was consumed)`,
+      );
+
+      // The report is not awaited by the turn, so wait for the log line first;
+      // the absence checks below are read after that point.
+      const credentialLines = (): Array<Record<string, unknown>> =>
+        serviceLogCalls
+          .filter((args) => args[1] === 'Embedded-agent credential source')
+          .map((args) => args[0] as Record<string, unknown>)
+          .filter((fields) => fields.workerId === worker.id);
+      const logDeadline = Date.now() + 30_000;
+      while (credentialLines().length === 0 && Date.now() < logDeadline) await delay(200);
+      expect(
+        credentialLines().length === 1,
+        `${opts.label}: the credential-source line was logged exactly once`,
+        credentialLines().length,
+      );
+      expect(
+        credentialLines()[0]?.apiKeySource === 'ANTHROPIC_API_KEY',
+        `${opts.label}: the line carries what the real CLI reported for the (stub) API key`,
+        credentialLines()[0],
+      );
+      const history = await ctx!.sessionManager.getWorkerOutputHistory(session.id, worker.id);
+      expect(
+        history !== null && history.data.includes('"assistant-message"') && !history.data.includes('credential-source'),
+        `${opts.label}: the worker output file holds the turn and no credential-source line`,
+      );
+      expect(
+        clientData.join('').includes('"assistant-message"') && !clientData.join('').includes('credential-source'),
+        `${opts.label}: the attached client received the turn and no credential-source event`,
       );
     }
 

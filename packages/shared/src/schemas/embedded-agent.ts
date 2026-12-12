@@ -1,7 +1,7 @@
 import * as v from 'valibot';
 import { EFFORT_LEVELS } from '../types/embedded-agent-parameter-capabilities.js';
 import { SDK_RESUME_FAILURE_REASONS } from '../types/embedded-agent.js';
-import type { EmbeddedAgentToolName } from '../types/embedded-agent.js';
+import type { EmbeddedAgentServerOnlyEvent, EmbeddedAgentToolName } from '../types/embedded-agent.js';
 import { PTY_NOTIFICATION_KINDS } from '../types/system-events.js';
 import type { ExitReason } from '../types/worker.js';
 
@@ -653,6 +653,38 @@ export const EmbeddedAgentEventSchema = v.union([
   }),
 ]);
 
+/** Longest value of each string field of a `credential-source` event. */
+export const CREDENTIAL_SOURCE_FIELD_MAX_LENGTH = 64;
+/** Longest `organization` of a `credential-source` event (an organization name can be long). */
+export const CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH = 200;
+
+const CredentialSourceFieldSchema = v.pipe(v.string(), v.maxLength(CREDENTIAL_SOURCE_FIELD_MAX_LENGTH));
+
+/**
+ * Events the subprocess writes that only the server consumes. Deliberately
+ * NOT part of {@link EmbeddedAgentEventSchema} or
+ * {@link EmbeddedAgentStreamEventSchema}: the server handles them before
+ * persistence and fan-out, and no client type can express one, so a browser
+ * can never be sent one by construction.
+ *
+ * `credential-source` reports which credential the `claude-sdk` engine runs
+ * with. It has no `email` field and no field for a key, token or header, and
+ * `strictObject` rejects one that is added.
+ */
+export const EmbeddedAgentServerOnlyEventSchema = v.union([
+  v.strictObject({
+    v: v.literal(1),
+    type: v.literal('credential-source'),
+    apiKeySource: CredentialSourceFieldSchema,
+    claudeCodeVersion: CredentialSourceFieldSchema,
+    accountInfo: v.picklist(['ok', 'unavailable']),
+    apiProvider: v.optional(CredentialSourceFieldSchema),
+    organization: v.optional(v.pipe(v.string(), v.maxLength(CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH))),
+    subscriptionType: v.optional(CredentialSourceFieldSchema),
+    tokenSource: v.optional(CredentialSourceFieldSchema),
+  }),
+]);
+
 /**
  * Wire schema for {@link EmbeddedAgentServerNotification}. `kind` is
  * validated against the shared PTY-notification-kind enum;
@@ -694,6 +726,14 @@ export const ExitReasonSchema = v.picklist(['managed', 'unexpected', 'evicted'])
  * constraint; either alone leaves the pin inert.
  */
 type Assert<T extends true> = T;
+type _AssertServerOnlyEventSchemaWidensToType = Assert<
+  v.InferOutput<typeof EmbeddedAgentServerOnlyEventSchema> extends EmbeddedAgentServerOnlyEvent ? true : false
+>;
+type _AssertServerOnlyEventTypeWidensToSchema = Assert<
+  EmbeddedAgentServerOnlyEvent extends v.InferOutput<typeof EmbeddedAgentServerOnlyEventSchema> ? true : false
+>;
+export type { _AssertServerOnlyEventSchemaWidensToType, _AssertServerOnlyEventTypeWidensToSchema };
+
 type _AssertExitReasonSchemaWidensToType = Assert<
   v.InferOutput<typeof ExitReasonSchema> extends ExitReason ? true : false
 >;

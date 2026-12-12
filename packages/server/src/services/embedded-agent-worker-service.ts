@@ -30,12 +30,15 @@ import * as v from 'valibot';
 import {
   NdjsonLineSplitter,
   EmbeddedAgentEventSchema,
+  EmbeddedAgentServerOnlyEventSchema,
   EFFORT_LEVELS,
   matchSlashCommand,
   type EmbeddedAgentDefinition,
   type EmbeddedAgentCommand,
   type EmbeddedAgentEvent,
   type EmbeddedAgentServerEvent,
+  type EmbeddedAgentServerOnlyEvent,
+  type EmbeddedAgentEngine,
   type EmbeddedAgentServerNotification,
   type EmbeddedAgentRestoredMessage,
   type EmbeddedAgentRestoredUsage,
@@ -215,6 +218,16 @@ const DEFAULT_SIGTERM_TIMEOUT_MS = 5000;
 export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set(
   EmbeddedAgentEventSchema.options.map((option) => option.entries.type.literal),
 );
+/**
+ * The types of the server-only events (see `EmbeddedAgentServerOnlyEventSchema`).
+ * Derived from its own union, for the same no-drift reason as
+ * {@link KNOWN_EVENT_TYPES}; `handleLoopLine` routes these before that gate.
+ */
+const SERVER_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(
+  EmbeddedAgentServerOnlyEventSchema.options.map((option) => option.entries.type.literal),
+);
+/** Message of the log line that records which credential an incarnation runs with. */
+const CREDENTIAL_SOURCE_LOG_MESSAGE = 'Embedded-agent credential source';
 /** Cap on the per-chunk stderr text forwarded to the debug logger. */
 const STDERR_LOG_CAP = 2048;
 /**
@@ -670,6 +683,17 @@ interface StreamContext {
   resolver: SessionDataPathResolver;
 }
 
+/** The identifying fields of the `Embedded-agent credential source` log line. */
+interface CredentialLogSubject {
+  sessionId: string;
+  workerId: string;
+  engine: EmbeddedAgentEngine;
+  /** The OS user the subprocess was spawned as. */
+  osUser: string;
+  /** The session's `createdBy`. */
+  sessionOwner: string;
+}
+
 /** Per-worker runtime state kept OFF the worker object (subprocess-lifecycle-scoped). */
 interface Runtime {
   ctx: StreamContext;
@@ -756,6 +780,10 @@ interface Runtime {
   evicting: boolean;
   /** Idle eviction applies to this incarnation's engine -- see {@link isEvictableEngine}. */
   evictable: boolean;
+  /** Who and what the credential-source log line names for this incarnation. */
+  credentialLogSubject: CredentialLogSubject;
+  /** The `claude-sdk` subprocess has already reported its credential source. */
+  credentialSourceLogged: boolean;
   /**
    * R3, mid-turn notification queue: system notifications (timers,
    * conditional wakeups, inter-session messages) that arrived while
@@ -1680,6 +1708,14 @@ export class EmbeddedAgentWorkerService {
         ready: false,
         evicting: false,
         evictable: isEvictableEngine(definition.engine),
+        credentialLogSubject: {
+          sessionId,
+          workerId,
+          engine: definition.engine,
+          osUser: username,
+          sessionOwner: createdByUserId,
+        },
+        credentialSourceLogged: false,
         pendingNotifications: [],
         stderrTail: '',
         projectDiscovery: null,
@@ -1755,6 +1791,15 @@ export class EmbeddedAgentWorkerService {
       this.deps.onSessionUpdated(session);
 
       logger.info({ sessionId, workerId, pid: subprocess.pid }, 'Embedded-agent worker activated');
+      // `openai-api` picks its key by name at activation; `claude-sdk` only
+      // knows its credential once the subprocess reports it (first turn). The
+      // name is logged, never the key it resolved to.
+      if (definition.engine === 'openai-api') {
+        logger.info(
+          { ...runtime.credentialLogSubject, apiKeyRef: definition.provider.apiKeyRef ?? null },
+          CREDENTIAL_SOURCE_LOG_MESSAGE,
+        );
+      }
     } catch (err) {
       // Revoke the minted token and tear down any spawned subprocess so the
       // failed activation leaves no orphaned token or process.
@@ -2723,6 +2768,18 @@ export class EmbeddedAgentWorkerService {
       typeof parsed === 'object' && parsed !== null
         ? (parsed as { type?: unknown }).type
         : undefined;
+    // Server-only events end here: logged, never appended to the worker output
+    // file and never fanned out.
+    if (typeof parsedType === 'string' && SERVER_ONLY_EVENT_TYPES.has(parsedType)) {
+      const serverOnly = v.safeParse(EmbeddedAgentServerOnlyEventSchema, parsed);
+      if (!serverOnly.success) {
+        this.handleParseFailure(runtime, subprocess);
+        return;
+      }
+      runtime.consecutiveParseFailures = 0;
+      this.logCredentialSource(runtime, serverOnly.output);
+      return;
+    }
     if (typeof parsedType !== 'string' || !KNOWN_EVENT_TYPES.has(parsedType)) {
       logger.debug(
         { sessionId: ctx.sessionId, workerId: ctx.workerId, type: parsedType },
@@ -3309,6 +3366,33 @@ export class EmbeddedAgentWorkerService {
         'Failed to re-activate embedded-agent worker after a refused resume; it stays deactivated and the next access re-activates it',
       );
     }
+  }
+
+  /**
+   * Record what the `claude-sdk` subprocess reported about its credential,
+   * once per incarnation. The fields are picked one by one so the line holds
+   * exactly what is listed here.
+   */
+  private logCredentialSource(runtime: Runtime, event: EmbeddedAgentServerOnlyEvent): void {
+    const { sessionId, workerId } = runtime.ctx;
+    if (runtime.credentialSourceLogged) {
+      logger.warn({ sessionId, workerId }, 'Embedded-agent reported its credential source twice; ignoring');
+      return;
+    }
+    runtime.credentialSourceLogged = true;
+    logger.info(
+      {
+        ...runtime.credentialLogSubject,
+        apiKeySource: event.apiKeySource,
+        claudeCodeVersion: event.claudeCodeVersion,
+        accountInfo: event.accountInfo,
+        apiProvider: event.apiProvider,
+        organization: event.organization,
+        subscriptionType: event.subscriptionType,
+        tokenSource: event.tokenSource,
+      },
+      CREDENTIAL_SOURCE_LOG_MESSAGE,
+    );
   }
 
   private handleParseFailure(runtime: Runtime, subprocess: PipedSubprocess): void {

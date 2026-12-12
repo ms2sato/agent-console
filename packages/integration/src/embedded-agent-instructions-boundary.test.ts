@@ -447,7 +447,9 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       },
-      writeEvent: (event) => events.push(event),
+      writeEvent: (event) => {
+        if (event.type !== 'credential-source') events.push(event);
+      },
       logError: () => {},
     };
     return { io, events };
