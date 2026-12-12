@@ -71,6 +71,7 @@ import {
   rotateInboundWebhookEndpointSecret,
   clearInboundWebhookEndpointPreviousSecret,
   resumeSession,
+  convertSessionToShared,
   pauseSession,
   openInVSCode,
   fetchArtifacts,
@@ -2448,6 +2449,75 @@ describe('API Client', () => {
       const result = await resumeSession('s1');
       expect(result.session).toEqual(validQuickSession);
       expect(result.resumeCommandResult).toEqual(failure);
+    });
+  });
+
+  describe('convertSessionToShared', () => {
+    const report = { cancelledWakeups: [], movedArtifactIds: ['a1'], movedBookmarkIds: ['b1'], handoffWorkerId: 'w1' };
+    const session = { id: 'session-1', type: 'quick' };
+
+    it('returns the converted body for HTTP 200', async () => {
+      const body = { outcome: 'converted', session, ...report };
+      mockFetch.mockResolvedValue(createMockResponse(body));
+      expect(await convertSessionToShared('session-1')).toEqual(body);
+      expect(getLastFetchUrl()).toContain('/api/sessions/session-1/convert-to-shared');
+    });
+
+    it('returns the converted-handoff-pending body (with its message) for HTTP 200', async () => {
+      const body = { outcome: 'converted-handoff-pending', session, ...report, message: 'agent not started' };
+      mockFetch.mockResolvedValue(createMockResponse(body));
+      expect(await convertSessionToShared('session-1')).toEqual(body);
+    });
+
+    it.each([
+      ['rolled-back', { session }],
+      ['rolled-back-paused', {}],
+      ['rollback-failed', {}],
+    ])('RETURNS (does not throw) the %s outcome carried by HTTP 500', async (outcome, extra) => {
+      const body = { outcome, ...extra, ...report, message: 'went wrong' };
+      mockFetch.mockResolvedValue(createMockResponse(body, { status: 500, ok: false }));
+      expect(await convertSessionToShared('session-1')).toEqual(body);
+    });
+
+    it('throws an ApiError for HTTP 500 without a valid outcome body, with the server message', async () => {
+      mockFetch.mockResolvedValue(createMockResponse({ error: 'Internal error' }, { status: 500, ok: false }));
+      const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ApiError);
+      expect((error as ApiError).status).toBe(500);
+      expect((error as ApiError).message).toBe('Internal error');
+    });
+
+    it('throws for HTTP 500 whose outcome is not one of the known outcomes', async () => {
+      mockFetch.mockResolvedValue(createMockResponse({ outcome: 'exploded', ...report }, { status: 500, ok: false }));
+      await expect(convertSessionToShared('session-1')).rejects.toThrow();
+    });
+
+    it.each(['session_already_shared', 'session_conversion_conflict'])(
+      'throws an ApiError carrying status 409, code %s and the server message',
+      async (code) => {
+        mockFetch.mockResolvedValue(createMockResponse({ error: `server says ${code}`, code }, { status: 409, ok: false }));
+        const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ApiError);
+        expect((error as ApiError).status).toBe(409);
+        expect((error as ApiError).code).toBe(code);
+        expect((error as ApiError).message).toBe(`server says ${code}`);
+      },
+    );
+
+    it('does not treat a non-500 error carrying an outcome as a result (403)', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ outcome: 'converted', error: 'Forbidden', ...report }, { status: 403, ok: false }),
+      );
+      const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ApiError);
+      expect((error as ApiError).status).toBe(403);
+    });
+
+    it('throws for HTTP 200 with a malformed body', async () => {
+      mockFetch.mockResolvedValue(createMockResponse({ success: true }));
+      await expect(convertSessionToShared('session-1')).rejects.toThrow();
+      mockFetch.mockResolvedValue(createMockResponse({ outcome: 'converted' }));
+      await expect(convertSessionToShared('session-1')).rejects.toThrow();
     });
   });
 
