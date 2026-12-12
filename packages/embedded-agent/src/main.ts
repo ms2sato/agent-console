@@ -13,6 +13,7 @@ import {
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   NdjsonLineSplitter,
   type EmbeddedAgentEvent,
+  type EmbeddedAgentServerOnlyEvent,
   type EmbeddedAgentSandboxConfig,
 } from '@agent-console/shared';
 import * as v from 'valibot';
@@ -110,7 +111,7 @@ const RESTORE_BOUNDARY_COMPACTION_BUDGET_MS = 60_000;
 /** IO seam so the loop can be driven by a test harness or the real process. */
 export interface LoopIO {
   readCommands(): AsyncIterable<string>;
-  writeEvent(event: EmbeddedAgentEvent): void;
+  writeEvent(event: EmbeddedAgentEvent | EmbeddedAgentServerOnlyEvent): void;
   logError(message: string): void;
 }
 
@@ -954,7 +955,7 @@ function readStdinLines(): AsyncIterable<string> {
   return readLinesFromReader(Bun.stdin.stream().getReader());
 }
 
-function writeEvent(event: EmbeddedAgentEvent): void {
+function writeEvent(event: EmbeddedAgentEvent | EmbeddedAgentServerOnlyEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 

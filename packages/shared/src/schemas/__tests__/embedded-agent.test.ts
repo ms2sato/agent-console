@@ -11,6 +11,9 @@ import {
   EmbeddedAgentEventSchema,
   EmbeddedAgentServerEventSchema,
   EmbeddedAgentStreamEventSchema,
+  EmbeddedAgentServerOnlyEventSchema,
+  CREDENTIAL_SOURCE_FIELD_MAX_LENGTH,
+  CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH,
   EmbeddedAgentProviderSchema,
   EMBEDDED_AGENT_TOOL_NAMES,
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
@@ -2748,5 +2751,57 @@ describe('EmbeddedAgentsListResponseSchema / EmbeddedAgentResponseSchema', () =>
     expect(
       v.safeParse(EmbeddedAgentResponseSchema, { embeddedAgent: validDefinition, extra: 1 }).success,
     ).toBe(false);
+  });
+});
+
+describe('EmbeddedAgentServerOnlyEventSchema (credential-source)', () => {
+  const minimal = {
+    v: 1,
+    type: 'credential-source',
+    apiKeySource: 'ANTHROPIC_API_KEY',
+    claudeCodeVersion: '2.1.238',
+    accountInfo: 'unavailable',
+  };
+  const full = {
+    ...minimal,
+    accountInfo: 'ok',
+    apiProvider: 'firstParty',
+    organization: 'Example Org',
+    subscriptionType: 'team',
+    tokenSource: 'none',
+  };
+
+  it('parses with and without the optional account fields', () => {
+    expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, minimal).success).toBe(true);
+    expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, full).success).toBe(true);
+  });
+
+  // Mutation measured: making the object non-strict fails 'rejects an extra
+  // field such as email' here and, in the server's worker-service test,
+  // 'counts a report that fails the strict schema as a malformed line ...'.
+  it('rejects an extra field such as email', () => {
+    expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, { ...full, email: 'marker' }).success).toBe(false);
+  });
+
+  it('rejects a value over its maximum length', () => {
+    const over = 'x'.repeat(CREDENTIAL_SOURCE_FIELD_MAX_LENGTH + 1);
+    expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, { ...minimal, apiKeySource: over }).success).toBe(false);
+    expect(
+      v.safeParse(EmbeddedAgentServerOnlyEventSchema, {
+        ...full,
+        organization: 'x'.repeat(CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH),
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(EmbeddedAgentServerOnlyEventSchema, {
+        ...full,
+        organization: 'x'.repeat(CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH + 1),
+      }).success,
+    ).toBe(false);
+  });
+
+  it('is not a member of the client-facing or persisted unions', () => {
+    expect(v.safeParse(EmbeddedAgentEventSchema, full).success).toBe(false);
+    expect(v.safeParse(EmbeddedAgentStreamEventSchema, full).success).toBe(false);
   });
 });

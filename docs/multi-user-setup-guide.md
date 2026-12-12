@@ -1551,6 +1551,30 @@ multi-user instance): the helper does read the file and the resulting
 `enforce` as the multi-user default), not as a gate on general multi-user
 support, and that prerequisite is now satisfied.
 
+### Which credential an embedded agent ran with
+
+The server writes one line per (re)start of an embedded agent's subprocess:
+
+```bash
+journalctl -u agent-console | grep 'Embedded-agent credential source'
+```
+
+Every line has `sessionId`, `workerId`, `engine`, `osUser` (the user the subprocess runs as) and `sessionOwner`.
+
+- **`openai-api`** logs at activation, with `apiKeyRef`: the name of the provider key, or `null` when the definition has none. The key itself is never logged.
+- **`claude-sdk`** logs at the **first turn**, not at activation: the engine only reports once the first prompt is in flight, so a worker that never received a prompt has no line. It adds `apiKeySource`, `claudeCodeVersion`, `accountInfo` (`ok` or `unavailable`) and, when the engine reports them, `apiProvider`, `organization`, `subscriptionType` and `tokenSource`.
+
+| `apiKeySource` | Meaning |
+|---|---|
+| `ANTHROPIC_API_KEY` | An API key from that environment variable |
+| `apiKeyHelper` | An API key returned by the configured `apiKeyHelper` |
+| `/login managed key` | An API key created by `/login` with a Console account |
+| `none` | No API key |
+
+`none` does **not** tell you which credential was used instead: a claude.ai OAuth login, a bearer token (`ANTHROPIC_AUTH_TOKEN`) and a cloud provider all have no API key. Read `tokenSource` and `apiProvider` on the same line to tell them apart.
+
+The values come from the subprocess, which runs as the session's user. The line is a record of what the engine reported, not a proof. It never contains an email address, key or token.
+
 ## Shared Account Setup (shared sessions)
 
 Optional. A **Shared Account** is a dedicated OS account that runs

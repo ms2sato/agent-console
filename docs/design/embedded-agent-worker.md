@@ -442,6 +442,18 @@ export type EmbeddedAgentStreamEvent = EmbeddedAgentEvent | EmbeddedAgentServerE
 
 All three types live in `packages/shared/src/types/embedded-agent.ts` with valibot schemas in `packages/shared/src/schemas/embedded-agent.ts`. The loop parses commands and the server parses loop stdout with the narrower schemas (system-boundary validation); **the client parses persisted/replayed history with the `EmbeddedAgentStreamEvent` schema**, never the loop-only union.
 
+The subprocess's stdout carries one more, separate union for events that **only the server consumes**:
+
+```ts
+type EmbeddedAgentServerOnlyEvent =
+  | { v: 1; type: 'credential-source';                  // claude-sdk only; emitted once per subprocess life, at the first system:init (with the first prompt, not at activation)
+      apiKeySource: string; claudeCodeVersion: string;  // from the init message
+      accountInfo: 'ok' | 'unavailable';                // 'unavailable' when accountInfo() rejected or did not settle within 5 s
+      apiProvider?: string; organization?: string; subscriptionType?: string; tokenSource?: string };
+```
+
+The server's line handler logs it (`Embedded-agent credential source`) and stops there: it is never appended to the worker output file and never broadcast. It is deliberately **not** a member of `EmbeddedAgentEvent`: the replay union and the client's types are built from that one, so keeping this event out of it means a browser cannot receive or dispatch it by construction, not by a filter somebody has to remember. The schema is strict and has no field for an email, key, token or header; every string has a maximum length (64, `organization` 200) and the engine truncates before emitting. The values are what the engine reported, running as the session's user, so the line is a record and not a proof. A second event from the same subprocess is ignored with a warning. `accountInfo()` is not awaited by the turn, so it can neither delay nor fail one. The `openai-api` engine needs no event: the server already knows the `apiKeyRef` name and logs the same line at activation.
+
 ### The loop's turn cycle
 
 On `user-message`: emit `state: active`; append the message to the in-memory conversation; then repeat up to `maxToolIterations` times: call the provider (streaming); emit `assistant-delta`s and a final `assistant-message` (text truncated at 256 KiB, UTF-8-safe, using the same truncation helper as `tool-result` — this guards against colliding with the server's 1 MiB oversized-line kill on a healthy long response); if the response contains tool calls, for each call emit `tool-call` (`args`' serialized form truncated at 256 KiB with the same guard), execute it via the MCP client, emit `tool-result`, append results to the conversation, and continue; otherwise the turn is complete. Emit `state: idle`. On provider error after 2 retries (exponential backoff, honoring 429 `retry-after`), or on hitting the iteration cap, emit `turn-error` then `state: idle` — the conversation stays usable for the next user message. When the provider streams reasoning/thinking content (`reasoning_content` deltas, see [Provider adapter & tool-call normalization](#provider-adapter--tool-call-normalization) below), the loop emits `assistant-thinking-delta`s interleaved with the `assistant-delta`s of the same iteration; thinking content is never accumulated into the final `assistant-message` text and has no terminal/final event of its own — the iteration's unconditional `assistant-message` emit is the implicit boundary a client uses to know a thinking segment has ended.

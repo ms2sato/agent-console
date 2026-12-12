@@ -961,6 +961,30 @@ export type EmbeddedAgentEvent =
   | { v: 1; type: 'mcp-servers-applied'; applied: boolean; reason?: 'restart-required' | string; errors?: Record<string, string> };
 
 /**
+ * Events the subprocess writes that only the server consumes: never persisted,
+ * never fanned out, and deliberately outside {@link EmbeddedAgentEvent} and
+ * {@link EmbeddedAgentStreamEvent} so no client type can express one.
+ *
+ * `credential-source` is what the `claude-sdk` engine reports about the
+ * credential it runs with, once per subprocess, at the first `system:init`.
+ * The values come from the subprocess (which runs as the session's user):
+ * a record of what the engine reported, not a proof. There is deliberately no
+ * email, key, token or header field.
+ */
+export type EmbeddedAgentServerOnlyEvent = {
+  v: 1;
+  type: 'credential-source';
+  apiKeySource: string;
+  claudeCodeVersion: string;
+  /** `'unavailable'`: `Query.accountInfo()` rejected or did not answer in time, so no account field follows. */
+  accountInfo: 'ok' | 'unavailable';
+  apiProvider?: string;
+  organization?: string;
+  subscriptionType?: string;
+  tokenSource?: string;
+};
+
+/**
  * Events the SERVER (not the loop) appends into the persisted stream so the
  * on-disk log is the complete transcript: the user message it forwarded to
  * stdin, and the row it writes when the subprocess exits. Clients that parsed

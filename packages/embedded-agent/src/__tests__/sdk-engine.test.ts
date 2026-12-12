@@ -17,10 +17,17 @@ import { join } from 'node:path';
 import * as fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import { z } from 'zod';
-import type { EmbeddedAgentAttachment, EmbeddedAgentEvent } from '@agent-console/shared';
+import * as v from 'valibot';
+import { EmbeddedAgentServerOnlyEventSchema } from '@agent-console/shared';
+import type {
+  EmbeddedAgentAttachment,
+  EmbeddedAgentEvent,
+  EmbeddedAgentServerOnlyEvent,
+} from '@agent-console/shared';
 import type {
   McpServerConfig,
   Options,
+  AccountInfo,
   Query,
   SDKControlGetContextUsageResponse,
   SDKMessage,
@@ -117,6 +124,8 @@ interface FakeQueryOpts {
    * to test H2 retry/exhaustion (throw N times then resolve, or always
    * throw) or S1's skip-with-warn path (resolve with `unusableContextUsage()`). */
   getContextUsage?: () => Promise<SDKControlGetContextUsageResponse>;
+  /** Defaults to an `AccountInfo` with no field set. */
+  accountInfo?: () => Promise<AccountInfo>;
 }
 
 /**
@@ -137,6 +146,7 @@ function makeFakeQuery(
   let interruptCalls = 0;
   let contextUsageCalls = 0;
   const getContextUsageImpl = opts.getContextUsage ?? (async () => usableContextUsage(1000));
+  const accountInfoImpl = opts.accountInfo ?? (async () => ({}));
 
   const queryFn: QueryFn = (params) => {
     captured.options = params.options;
@@ -166,6 +176,7 @@ function makeFakeQuery(
         contextUsageCalls++;
         return getContextUsageImpl();
       },
+      accountInfo: accountInfoImpl,
     });
     return asQuery(fake);
   };
@@ -221,6 +232,7 @@ function makeCapturingQuery(source: SDKMessage[]): { queryFn: QueryFn; pushedMes
     })();
     const fake = Object.assign(gen, {
       interrupt: async () => undefined,
+      accountInfo: async () => ({}),
       close: () => {},
       getContextUsage: async () => usableContextUsage(1000),
     });
@@ -272,6 +284,7 @@ function makeControllableMcpQuery(
     })();
     const fake = Object.assign(gen, {
       interrupt: async () => undefined,
+      accountInfo: async () => ({}),
       close: () => {},
       getContextUsage: async () => usableContextUsage(1000),
       setMcpServers: async (servers: Record<string, unknown>) => {
@@ -359,11 +372,24 @@ function noopRuleActivator(): RuleActivatorLike {
   };
 }
 
-const baseDeps = (overrides: Partial<SdkEngineDeps> = {}): SdkEngineDeps => ({
+/**
+ * `emit` receives only the client-facing events; the server-only ones (today
+ * `credential-source`) go to `emitServerOnly`, so a test about the transcript
+ * vocabulary does not have to know about them.
+ */
+type BaseDepsOverrides = Partial<Omit<SdkEngineDeps, 'emit'>> & {
+  emit?: (event: EmbeddedAgentEvent) => void;
+  emitServerOnly?: (event: EmbeddedAgentServerOnlyEvent) => void;
+};
+
+const baseDeps = ({ emit, emitServerOnly, ...overrides }: BaseDepsOverrides = {}): SdkEngineDeps => ({
   cwd: '/tmp/work',
   model: 'claude-sonnet-5',
   mcp: { baseUrl: 'http://mcp.local', token: 'tok-123' },
-  emit: () => {},
+  emit: (event) => {
+    if (event.type === 'credential-source') emitServerOnly?.(event);
+    else emit?.(event);
+  },
   // Compaction: OFF by default so the SDK's own auto-compaction is not the
   // subject of tests that are about something else; the compaction describe
   // below opts in explicitly.
@@ -2865,6 +2891,7 @@ describe('SdkEngine — clean stream end (unexpected vs deliberate)', () => {
       })();
       const fake = Object.assign(gen, {
         interrupt: async () => undefined,
+        accountInfo: async () => ({}),
         close: () => {
           closeCallCount++;
           resolveClose?.();
@@ -4490,6 +4517,7 @@ describe('SdkEngine — setMcpServers (epic #1636 Phase 5 PR-2, Architect ruling
       return asQuery(
         Object.assign(gen, {
           interrupt: async () => undefined,
+          accountInfo: async () => ({}),
           close: () => {},
           getContextUsage: async () => usableContextUsage(1000),
           setMcpServers: async (servers: Record<string, unknown>) => {
@@ -5037,5 +5065,164 @@ describe('SdkEngine — setMcpServers (epic #1636 Phase 5 PR-2, Architect ruling
     // The throwing call must not have dropped 'A' from the initial
     // activation-time set -- it is still accepted, not fatal.
     expect(eventsOfType(events, 'fatal')).toHaveLength(0);
+  });
+});
+
+describe('SdkEngine — credential-source event', () => {
+  /** The fields `system:init` supplies, as `systemInit()` builds it. */
+  const FROM_INIT = { v: 1, type: 'credential-source', apiKeySource: 'user', claudeCodeVersion: '2.1.233' } as const;
+
+  function start(opts: {
+    source?: SDKMessage[];
+    accountInfo?: () => Promise<AccountInfo>;
+    accountInfoTimeoutMs?: number;
+  }) {
+    const events: EmbeddedAgentEvent[] = [];
+    const reported: EmbeddedAgentServerOnlyEvent[] = [];
+    const { queryFn } = makeFakeQuery(opts.source ?? [systemInit(), resultSuccess()], {
+      accountInfo: opts.accountInfo,
+    });
+    const engine = new SdkEngine(
+      baseDeps({
+        queryFn,
+        emit: (e) => events.push(e),
+        emitServerOnly: (e) => reported.push(e),
+        accountInfoTimeoutMs: opts.accountInfoTimeoutMs,
+      }),
+    );
+    return { engine, events, reported };
+  }
+
+  // Mutation measured: making the first-init guard unconditional fails this
+  // test ('emits exactly one event at the first init ...') in this file.
+  it('emits exactly one event at the first init; a second and third init emit none', async () => {
+    let calls = 0;
+    const { events, reported } = start({
+      source: [systemInit(), systemInit(), systemInit()],
+      accountInfo: async () => {
+        calls++;
+        return {
+          apiProvider: 'firstParty',
+          organization: 'Example Org',
+          subscriptionType: 'team',
+          tokenSource: 'none',
+        };
+      },
+    });
+    await flush();
+
+    // All three inits were processed.
+    expect(eventsOfType(events, 'sdk-session-id')).toHaveLength(3);
+    expect(calls).toBe(1);
+    expect(reported).toEqual([
+      {
+        ...FROM_INIT,
+        accountInfo: 'ok',
+        apiProvider: 'firstParty',
+        organization: 'Example Org',
+        subscriptionType: 'team',
+        tokenSource: 'none',
+      },
+    ]);
+  });
+
+  it("reports accountInfo 'unavailable' with the init fields when the call rejects, and the turn completes", async () => {
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { engine, events, reported } = start({
+        accountInfo: async () => {
+          throw new Error('account probe failed');
+        },
+      });
+      await engine.runTurn('t1', 'hi');
+      await flush();
+
+      expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'unavailable' }]);
+      expect(eventsOfType(events, 'turn-error')).toHaveLength(0);
+      expect(eventsOfType(events, 'state').at(-1)?.state).toBe('idle');
+      // The error text goes to stderr, never into the event.
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('account probe failed'))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  // Mutation measured: awaiting the report inside the init handler, and
+  // removing the bound on accountInfo(), each fail this test
+  // ('completes the turn while accountInfo() is still pending ...').
+  it('completes the turn while accountInfo() is still pending, and emits after the bound when it never settles', async () => {
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { engine, events, reported } = start({
+        accountInfo: () => new Promise<AccountInfo>(() => {}),
+        accountInfoTimeoutMs: 200,
+      });
+      await engine.runTurn('t1', 'hi');
+
+      expect(eventsOfType(events, 'state').at(-1)?.state).toBe('idle');
+      expect(reported).toHaveLength(0);
+
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'unavailable' }]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  }, 2000);
+
+  // Mutation measured: spreading the whole AccountInfo into the event fails
+  // 'never carries the email accountInfo() returns', 'truncates every over-long
+  // value ...', and the boundary test in packages/integration.
+  it('never carries the email accountInfo() returns', async () => {
+    const marker = 'email-marker-7f3a';
+    const { reported } = start({
+      source: [systemInit()],
+      accountInfo: async () => ({ email: marker, organization: 'Example Org' }),
+    });
+    await flush();
+
+    expect(reported).toHaveLength(1);
+    // Booleans, so a failure does not echo the value.
+    expect(JSON.stringify(reported[0]).includes(marker)).toBe(false);
+    expect(Object.keys(reported[0]!).includes('email')).toBe(false);
+  });
+
+  it("reports 'ok' with no optional field when AccountInfo is empty (third-party provider)", async () => {
+    const { reported } = start({ source: [systemInit()], accountInfo: async () => ({}) });
+    await flush();
+
+    expect(reported).toStrictEqual([{ ...FROM_INIT, accountInfo: 'ok' }]);
+  });
+
+  // Mutation measured: dropping the organization truncation, or the version
+  // truncation, each fail 'truncates every over-long value to its schema
+  // maximum, so the event still parses'.
+  it('truncates every over-long value to its schema maximum, so the event still parses', async () => {
+    const long = 'x'.repeat(500);
+    const init = asSdkMessage({ ...systemInit(), apiKeySource: long, claude_code_version: long });
+    const { reported } = start({
+      source: [init],
+      accountInfo: async () => ({
+        apiProvider: long as AccountInfo['apiProvider'],
+        organization: long,
+        subscriptionType: long,
+        tokenSource: long,
+      }),
+    });
+    await flush();
+
+    expect(reported).toStrictEqual([
+      {
+        v: 1,
+        type: 'credential-source',
+        apiKeySource: 'x'.repeat(64),
+        claudeCodeVersion: 'x'.repeat(64),
+        accountInfo: 'ok',
+        apiProvider: 'x'.repeat(64),
+        organization: 'x'.repeat(200),
+        subscriptionType: 'x'.repeat(64),
+        tokenSource: 'x'.repeat(64),
+      },
+    ]);
+    expect(v.safeParse(EmbeddedAgentServerOnlyEventSchema, reported[0]).success).toBe(true);
   });
 });

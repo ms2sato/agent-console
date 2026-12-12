@@ -27,6 +27,7 @@ import {
   type McpServerStatus,
   type McpSetServersResult,
   type Options,
+  type AccountInfo,
   type Query,
   type SDKCompactBoundaryMessage,
   type SDKControlGetContextUsageResponse,
@@ -42,10 +43,13 @@ import * as v from 'valibot';
 import { z } from 'zod';
 import {
   checkBashPermission,
+  CREDENTIAL_SOURCE_FIELD_MAX_LENGTH,
+  CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH,
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   SDK_TODO_WRITE_TOOL_NAME,
   type EmbeddedAgentAttachment,
   type EmbeddedAgentEvent,
+  type EmbeddedAgentServerOnlyEvent,
   type EmbeddedAgentToolName,
 } from '@agent-console/shared';
 import {
@@ -351,6 +355,47 @@ export function spawnClaudeCodeProcess(options: SpawnOptions): SpawnedProcess {
   });
 }
 
+/** Bound on `Query.accountInfo()` for the `credential-source` event. */
+const ACCOUNT_INFO_TIMEOUT_MS = 5000;
+
+/**
+ * `Query.accountInfo()` under a bound. Its own timer rather than the engine's
+ * `sleep` seam because this one has to be cleared once the call answers.
+ */
+async function accountInfoWithin(query: Query, timeoutMs: number): Promise<AccountInfo> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`accountInfo() did not answer within ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([query.accountInfo(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The account fields the `credential-source` event carries, picked one by one:
+ * `AccountInfo` also holds the user's email, which must never leave this
+ * process. Absent fields stay absent (a third-party provider reports almost
+ * none of them), and each value is cut to its schema maximum.
+ */
+function pickAccountFields(
+  info: AccountInfo,
+): Pick<EmbeddedAgentServerOnlyEvent, 'apiProvider' | 'organization' | 'subscriptionType' | 'tokenSource'> {
+  const { apiProvider, organization, subscriptionType, tokenSource } = info;
+  return {
+    ...(apiProvider !== undefined ? { apiProvider: apiProvider.slice(0, CREDENTIAL_SOURCE_FIELD_MAX_LENGTH) } : {}),
+    ...(organization !== undefined
+      ? { organization: organization.slice(0, CREDENTIAL_SOURCE_ORGANIZATION_MAX_LENGTH) }
+      : {}),
+    ...(subscriptionType !== undefined
+      ? { subscriptionType: subscriptionType.slice(0, CREDENTIAL_SOURCE_FIELD_MAX_LENGTH) }
+      : {}),
+    ...(tokenSource !== undefined ? { tokenSource: tokenSource.slice(0, CREDENTIAL_SOURCE_FIELD_MAX_LENGTH) } : {}),
+  };
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -374,7 +419,13 @@ export interface SdkEngineDeps {
   systemPromptAppend?: string;
   enabledTools?: EmbeddedAgentToolName[];
   mcp: { baseUrl: string; token: string };
-  emit: (event: EmbeddedAgentEvent) => void;
+  emit: (event: EmbeddedAgentEvent | EmbeddedAgentServerOnlyEvent) => void;
+  /**
+   * DI seam for tests: how long `Query.accountInfo()` may take before the
+   * `credential-source` event reports it unavailable. Defaults to
+   * {@link ACCOUNT_INFO_TIMEOUT_MS}.
+   */
+  accountInfoTimeoutMs?: number;
   /**
    * Compaction: the WORKER's auto-compaction toggle, composed into the SDK's
    * own `autoCompactEnabled` setting. Probe #1400 P1a confirmed the setting
@@ -1553,6 +1604,24 @@ export class SdkEngine implements ClaudeSdkEngine {
     }
   }
 
+  /** Emits the one `credential-source` event of this subprocess's life. */
+  private async reportCredentialSource(message: SystemInitMessage): Promise<void> {
+    const fromInit = {
+      apiKeySource: message.apiKeySource.slice(0, CREDENTIAL_SOURCE_FIELD_MAX_LENGTH),
+      claudeCodeVersion: message.claude_code_version.slice(0, CREDENTIAL_SOURCE_FIELD_MAX_LENGTH),
+    };
+    let account: ReturnType<typeof pickAccountFields> & { accountInfo: 'ok' | 'unavailable' };
+    try {
+      const info = await accountInfoWithin(this.query, this.deps.accountInfoTimeoutMs ?? ACCOUNT_INFO_TIMEOUT_MS);
+      account = { accountInfo: 'ok', ...pickAccountFields(info) };
+    } catch (err) {
+      // stderr only: the event says `unavailable` and carries no error text.
+      console.warn(`[sdk-engine] accountInfo() unavailable: ${errorMessage(err)}`);
+      account = { accountInfo: 'unavailable' };
+    }
+    this.deps.emit({ v: 1, type: 'credential-source', ...fromInit, ...account });
+  }
+
   /**
    * `sdk-session-id` is emitted on every occurrence of this message (it
    * recurs across turns on the same live session, AND on the successor
@@ -1574,8 +1643,18 @@ export class SdkEngine implements ClaudeSdkEngine {
     // R1: the positive half of the resume detector. Recorded BEFORE the
     // emit so no early return below can leave it unset on a session that
     // demonstrably started.
+    const isFirstInit = !this.sawSystemInit;
     this.sawSystemInit = true;
     this.deps.emit({ v: 1, type: 'sdk-session-id', sdkSessionId: message.session_id });
+
+    // Once per subprocess (init recurs every turn). Detached: a slow or
+    // failing `accountInfo()` must never delay or fail the turn. Started before
+    // the containment checks below so a fatal does not close the query first.
+    if (isFirstInit) {
+      this.reportCredentialSource(message).catch((err) => {
+        console.warn(`[sdk-engine] could not report the credential source: ${errorMessage(err)}`);
+      });
+    }
 
     // Account-level MCP connectors are NOT governed by this containment
     // check (docs/design/embedded-agent-sdk-engine.md §4.1) -- only the
