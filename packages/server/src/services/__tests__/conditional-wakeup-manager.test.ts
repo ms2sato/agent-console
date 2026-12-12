@@ -1724,10 +1724,11 @@ describe('ConditionalWakeupManager', () => {
       }
     });
 
-    // Measured: both orders fail when `trackTermination` ignores the earlier
-    // termination. Only "the later termination rejects" also fails when the
-    // new termination's rejection is handled on the combined promise instead
-    // of on the termination itself.
+    // Measured: "the earlier termination rejects" fails when only the earlier
+    // unsettled termination is waited for. "the later termination rejects"
+    // fails when `trackTermination` ignores the earlier one, and when the new
+    // termination's rejection is handled on the combined promise instead of
+    // on the termination itself.
     for (const [label, rejected, held] of [
       ['the earlier termination rejects -> the delete still waits for the later one', FIRST_PID, SECOND_PID],
       ['the later termination rejects -> the delete still waits for the earlier one', SECOND_PID, FIRST_PID],
@@ -1757,7 +1758,8 @@ describe('ConditionalWakeupManager', () => {
     }
 
     // Measured: fails when the unconfirmed outcome is not remembered on the
-    // wakeup, so the settled `false` is replaced by the next `true`.
+    // wakeup, so the settled `false` is replaced by the next `true`, and under
+    // a plain assignment at the elevated natural-exit site.
     it('a settled unconfirmed termination stays unconfirmed after a natural exit, and the delete adds no wait', async () => {
       const t = setup('elevated');
       try {
