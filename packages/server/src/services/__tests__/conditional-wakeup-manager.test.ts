@@ -1545,9 +1545,9 @@ describe('ConditionalWakeupManager', () => {
       });
 
       // Measured: fails when the `wrapperExited` check is removed from the
-      // discovery loop, and when the exit is recorded only after the output
-      // drains finish.
-      it('delete after the wrapper exited but before the drains finished: at most one discovery call, then the leader-gone fallback', async () => {
+      // discovery loop or moved after the first probe, and when the exit is
+      // recorded only after the output drains finish.
+      it('delete after the wrapper exited but before the drains finished: no discovery call, then the leader-gone fallback', async () => {
         const t = setup({ stdoutHeldOpen: true });
         try {
           void t.manager['checkCondition'](t.wakeup.id);
@@ -1562,7 +1562,7 @@ describe('ConditionalWakeupManager', () => {
           });
           await flushMicrotasks();
           expect(deleted).toBe(true);
-          expect(t.runCalls.length).toBeLessThanOrEqual(1);
+          expect(t.runCalls).toEqual([]);
           expect(t.killSignals).toEqual([15]);
         } finally {
           await t.teardown();
@@ -1756,9 +1756,9 @@ describe('ConditionalWakeupManager', () => {
       });
     }
 
-    // Measured: fails when a settled termination is kept in the chain (its
-    // unconfirmed result would carry into the next one).
-    it('boundary: a settled earlier termination is replaced, and the delete adds no wait', async () => {
+    // Measured: fails when the unconfirmed outcome is not remembered on the
+    // wakeup, so the settled `false` is replaced by the next `true`.
+    it('a settled unconfirmed termination stays unconfirmed after a natural exit, and the delete adds no wait', async () => {
       const t = setup('elevated');
       try {
         await t.startFirstCheck();
@@ -1766,6 +1766,33 @@ describe('ConditionalWakeupManager', () => {
         t.gates[FIRST_PID].reject(new Error('probe failed'));
         await flushMicrotasks();
         expect(await t.stored().pendingTermination!).toBe(false);
+
+        t.manager.resumeWakeupsBySession('s1');
+        await flushMicrotasks();
+        t.exits[1]!(1);
+        await flushMicrotasks();
+        expect(t.stored().currentProcess).toBeUndefined();
+        const tracked = t.stored().pendingTermination!;
+
+        const { state } = t.startDelete();
+        await flushMicrotasks();
+        expect(state.deleted).toBe(true);
+        expect(await tracked).toBe(false);
+      } finally {
+        await t.teardown();
+      }
+    });
+
+    // Measured: fails when every settled termination marks the wakeup
+    // unconfirmed. Keeping the settled value in the chain is not observable.
+    it('boundary: a settled confirmed earlier termination leaves the result confirmed, and the delete adds no wait', async () => {
+      const t = setup('elevated');
+      try {
+        await t.startFirstCheck();
+        t.manager.suspendWakeupsBySession('s1');
+        t.gates[FIRST_PID].resolve();
+        await flushMicrotasks();
+        expect(await t.stored().pendingTermination!).toBe(true);
 
         t.manager.resumeWakeupsBySession('s1');
         await flushMicrotasks();
@@ -1781,8 +1808,8 @@ describe('ConditionalWakeupManager', () => {
       }
     });
 
-    // Measured: fails when an absent earlier termination is counted as an
-    // unconfirmed one.
+    // Measured: fails when a wakeup with no recorded outcome counts as
+    // unconfirmed.
     it('boundary: with no earlier termination the delete adds no wait', async () => {
       const t = setup('elevated');
       try {

@@ -234,7 +234,11 @@ async function spawnControlSleep(
  * inside the wakeup callback, so it always lands on a record that still
  * exists and awaits whatever termination the natural exit left pending.
  */
-async function runNaturalExitScenario(targetUsername: string): Promise<void> {
+async function runNaturalExitScenario(targetUsername: string, degenerate: boolean): Promise<void> {
+  // Carried on every line of this scenario's output: on the direct branch its
+  // passes say nothing about elevation.
+  const mode = degenerate ? '[direct branch, same user: NOT evidence about elevation]' : '[elevated]';
+
   // Every call through the seam, not only discovery: a natural exit under
   // elevation must run nothing as the target user.
   let elevatedCalls = 0;
@@ -245,8 +249,10 @@ async function runNaturalExitScenario(targetUsername: string): Promise<void> {
 
   let deleteElapsedMs: number | undefined;
   let deleteResult: boolean | undefined;
+  let completionStatus: string | undefined;
   const manager = new ConditionalWakeupManager(
     (info) => {
+      completionStatus = info.status;
       const startedAt = Date.now();
       void manager.deleteWakeup(info.id).then((deleted) => {
         deleteResult = deleted;
@@ -263,7 +269,7 @@ async function runNaturalExitScenario(targetUsername: string): Promise<void> {
   );
 
   try {
-    console.log(`==> natural exit: conditional wakeup check 'exit 0' as '${targetUsername}'`);
+    console.log(`==> ${mode} natural exit: conditional wakeup check 'exit 0' as '${targetUsername}'`);
     const wakeup = manager.createWakeup({
       sessionId: 'smoke-session',
       workerId: 'smoke-worker',
@@ -281,12 +287,22 @@ async function runNaturalExitScenario(targetUsername: string): Promise<void> {
       'the condition reporting true and deleteWakeup returning',
       PHASE_TIMEOUT_MS + PROCESS_TREE_TERMINATION_BOUND_MS,
     );
-    console.log(`  deleteWakeup took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
-    expect(elevatedCalls === 0, 'natural exit makes no elevated call', `calls=${elevatedCalls}`);
-    expect(deleteResult === true, 'deleteWakeup reports the wakeup was found and removed', `result=${deleteResult}`);
+    console.log(`  ${mode} deleteWakeup took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
+    // A blocked completion reaches the same callback without the script running.
+    expect(
+      completionStatus === 'completed_true',
+      `${mode} the check completed because the script exited 0`,
+      `status=${completionStatus}`,
+    );
+    expect(elevatedCalls === 0, `${mode} natural exit makes no elevated call`, `calls=${elevatedCalls}`);
+    expect(
+      deleteResult === true,
+      `${mode} deleteWakeup reports the wakeup was found and removed`,
+      `result=${deleteResult}`,
+    );
     expect(
       elapsed < NATURAL_EXIT_DELETE_DEADLINE_MS,
-      `deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
+      `${mode} deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
       `took ${elapsed}ms`,
     );
   } finally {
@@ -441,7 +457,7 @@ async function main(): Promise<void> {
 
     expect(procLive(controlPid), 'negative control: the sleep outside the group is still alive');
 
-    if (!expectLeak) await runNaturalExitScenario(targetUsername);
+    if (!expectLeak) await runNaturalExitScenario(targetUsername, degenerate);
   } catch (err) {
     if (err instanceof ProbeTimeoutError) {
       timedOut = true;

@@ -219,6 +219,12 @@ interface StoredWakeup {
   pendingTermination?: Promise<boolean>;
   /** True once `pendingTermination` has settled; the next one then replaces it. */
   pendingTerminationSettled?: boolean;
+  /**
+   * Set once any tracked termination resolved unconfirmed or rejected, and
+   * never cleared: from then on `pendingTermination` resolves `false`, even
+   * after that value has been replaced by a later, confirmed termination.
+   */
+  terminationUnconfirmed?: boolean;
   checking: boolean;
   /**
    * Bumped on every suspend. A check that began in an earlier epoch is stale:
@@ -683,7 +689,8 @@ export class ConditionalWakeupManager {
    * that has not settled is waited for together with the new one, never
    * replaced; a settled one is dropped, so the chain does not grow. A
    * rejection is logged and counts as "not confirmed" for that termination
-   * alone, so it never cuts short the wait for the other.
+   * alone, so it never cuts short the wait for the other. An unconfirmed
+   * outcome sticks to the wakeup (`terminationUnconfirmed`).
    */
   private trackTermination(
     wakeupId: string,
@@ -691,14 +698,16 @@ export class ConditionalWakeupManager {
     termination: Promise<boolean>,
     failureMessage: string,
   ): void {
-    const next = termination.catch((error) => {
-      logger.warn({ wakeupId, error: error instanceof Error ? error.message : 'Unknown error' }, failureMessage);
-      return false;
-    });
+    const next = termination
+      .catch((error) => {
+        logger.warn({ wakeupId, error: error instanceof Error ? error.message : 'Unknown error' }, failureMessage);
+        return false;
+      })
+      .then((confirmed) => {
+        if (!confirmed) stored.terminationUnconfirmed = true;
+      });
     const previous = stored.pendingTerminationSettled ? undefined : stored.pendingTermination;
-    const tracked = previous
-      ? Promise.all([previous, next]).then(([before, after]) => before && after)
-      : next;
+    const tracked = Promise.all([previous, next]).then(() => !stored.terminationUnconfirmed);
     stored.pendingTermination = tracked;
     stored.pendingTerminationSettled = false;
     void tracked.then(() => {
