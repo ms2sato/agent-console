@@ -818,6 +818,13 @@ export async function isProcessGroupAliveAsUser(
     cwd: '/',
     timeoutMs: opts.timeoutMs,
   });
+  // A timed-out or cwd-failed probe never actually ran the `kill -s 0`
+  // check, so it cannot confirm the group is gone -- treat it as still
+  // alive (fail closed) rather than reading its non-zero exit code as a
+  // negative liveness result.
+  if (result.timedOut || result.cwdFailed) {
+    return true;
+  }
   return result.exitCode === 0;
 }
 

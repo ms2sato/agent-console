@@ -123,6 +123,32 @@ export function parsePids(output: string): { shellPid: number; grandchildPid: nu
   return nums.length >= 2 ? { shellPid: nums[0]!, grandchildPid: nums[1]! } : undefined;
 }
 
+/**
+ * `reader.read()`, time-bounded against `deadline`: a deadline check made
+ * only BEFORE calling `read()` cannot catch a single `read()` call that
+ * itself never resolves (a stalled stream) -- the loop would block forever
+ * on that one await, never reaching the next deadline check. Racing the
+ * read against a timer closes that gap.
+ */
+async function readWithDeadline<T>(
+  reader: { read(): Promise<T> },
+  deadline: number,
+): Promise<T> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new ProbeTimeoutError('control sleep pid line');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ProbeTimeoutError('control sleep pid line (stalled read)')), remaining);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Spawn `exec sleep` outside any group of the manager; returns its pid. */
 async function spawnControlSleep(username: string): Promise<number> {
   const { subprocess, stdin } = spawnAsUser({ username, command: 'echo $$; exec sleep 300' });
@@ -133,8 +159,7 @@ async function spawnControlSleep(username: string): Promise<number> {
   const deadline = Date.now() + PHASE_TIMEOUT_MS;
   try {
     while (!buffered.includes('\n')) {
-      if (Date.now() > deadline) throw new ProbeTimeoutError('control sleep pid line');
-      const { value, done } = await reader.read();
+      const { value, done } = await readWithDeadline(reader, deadline);
       if (done) break;
       buffered += decoder.decode(value, { stream: true });
     }

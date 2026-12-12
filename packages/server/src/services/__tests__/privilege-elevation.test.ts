@@ -1911,6 +1911,16 @@ describe('privilege-elevation', () => {
       expect(await isProcessGroupAliveAsUser(5, 'alice', { runAsUserImpl: impl })).toBe(false);
     });
 
+    it('treats a timed-out probe as still alive (cannot confirm gone), regardless of exitCode', async () => {
+      const impl: typeof runAsUser = async () => ({ stdout: '', stderr: '', exitCode: 1, timedOut: true, cwdFailed: false });
+      expect(await isProcessGroupAliveAsUser(5, 'alice', { runAsUserImpl: impl })).toBe(true);
+    });
+
+    it('treats a cwd-failed probe as still alive (cannot confirm gone), regardless of exitCode', async () => {
+      const impl: typeof runAsUser = async () => ({ stdout: '', stderr: '', exitCode: 1, timedOut: false, cwdFailed: true });
+      expect(await isProcessGroupAliveAsUser(5, 'alice', { runAsUserImpl: impl })).toBe(true);
+    });
+
     it.each([0, -1, 1.5, Number.NaN])('rejects a non-positive-integer pgid (%p) before spawning anything', async (bad) => {
       let called = false;
       const impl: typeof runAsUser = async () => {

@@ -199,11 +199,14 @@ interface StoredWakeup {
   /**
    * Set by `killCurrentProcess` to the in-flight (fire-and-forget)
    * `terminateProcessTree` promise for the process it just cleared from
-   * `currentProcess`, so a later cleanup path (`cleanupWakeupResources`,
-   * `confirmNoLiveProcesses`) can await the SAME termination instead of
-   * re-signalling an already-signalled process tree. `undefined` means
-   * "nothing has ever been signalled for this wakeup yet" -- every reader
-   * treats that the same as `Promise.resolve(true)` via
+   * `currentProcess`, so a later cleanup path (`cleanupWakeupResources`)
+   * can await the SAME termination instead of re-signalling an
+   * already-signalled process tree. Also set by `checkCondition`'s
+   * natural-exit path, which runs the same group-verification-and-terminate
+   * pass after the leader exits on its own (Issue #2393), so a backgrounded
+   * group member left alive by the exited leader is still tracked here.
+   * `undefined` means "nothing has ever been signalled for this wakeup yet"
+   * -- every reader treats that the same as `Promise.resolve(true)` via
    * `stored.pendingTermination ?? Promise.resolve(true)`, rather than this
    * field being eagerly initialized to that value at `createWakeup` time.
    */
@@ -649,8 +652,8 @@ export class ConditionalWakeupManager {
    * waiting) and fires the actual OS-level termination of its whole
    * process tree in the background, recording the promise on
    * `stored.pendingTermination` so a later async cleanup path
-   * (`cleanupWakeupResources`, `confirmNoLiveProcesses`) can await the
-   * SAME termination instead of re-signalling an already-signalled tree.
+   * (`cleanupWakeupResources`) can await the SAME termination instead of
+   * re-signalling an already-signalled tree.
    * No-op when nothing is currently running.
    */
   private killCurrentProcess(wakeupId: string, stored: StoredWakeup): void {
@@ -724,13 +727,14 @@ export class ConditionalWakeupManager {
         process.kill(-pid, 0);
         return true;
       } catch (err) {
-        // ESRCH ("no such process") means the whole group is gone -- a
-        // negative pid targets every process in it, not just the leader.
-        // Any other error (e.g. EPERM) is treated the same way: this
-        // method cannot distinguish "gone" from "cannot be confirmed" with
-        // a synchronous signal-0 probe, and looping forever on an error we
-        // cannot interpret would defeat the overall bound.
-        return false;
+        // ESRCH ("no such process") is the only error that confirms the
+        // whole group is actually gone -- a negative pid targets every
+        // process in it, not just the leader. Any other error (e.g. EPERM,
+        // or a thrown value with no `.code` at all) cannot be read as
+        // "gone": fail CLOSED and keep treating the group as still alive,
+        // so the caller keeps escalating (SIGTERM -> SIGKILL) rather than
+        // stopping early on an error this probe cannot actually interpret.
+        return (err as { code?: string } | undefined)?.code !== 'ESRCH';
       }
     };
     if (!isAlive()) return true;
@@ -760,17 +764,26 @@ export class ConditionalWakeupManager {
     deadline: number,
   ): Promise<boolean> {
     const isAlive = (): Promise<boolean> =>
-      isProcessGroupAliveAsUser(pgid, username, { runAsUserImpl: this.runAsUserImpl });
+      isProcessGroupAliveAsUser(pgid, username, {
+        runAsUserImpl: this.runAsUserImpl,
+        timeoutMs: this.processTreeTerminationBoundMs,
+      });
     if (!(await isAlive())) return true;
     try {
-      await killProcessGroupAsUser(pgid, 'SIGTERM', username, { runAsUserImpl: this.runAsUserImpl });
+      await killProcessGroupAsUser(pgid, 'SIGTERM', username, {
+        runAsUserImpl: this.runAsUserImpl,
+        timeoutMs: this.processTreeTerminationBoundMs,
+      });
     } catch (err) {
       logger.warn({ pgid, err }, 'Elevated process group SIGTERM failed');
     }
     const graceDeadline = Math.min(deadline, Date.now() + this.processTreeSigtermGraceMs);
     if (await pollUntilGoneAsync(isAlive, graceDeadline)) return true;
     try {
-      await killProcessGroupAsUser(pgid, 'SIGKILL', username, { runAsUserImpl: this.runAsUserImpl });
+      await killProcessGroupAsUser(pgid, 'SIGKILL', username, {
+        runAsUserImpl: this.runAsUserImpl,
+        timeoutMs: this.processTreeTerminationBoundMs,
+      });
     } catch (err) {
       logger.warn({ pgid, err }, 'Elevated process group SIGKILL failed');
     }
@@ -791,7 +804,10 @@ export class ConditionalWakeupManager {
   ): Promise<number | null> {
     while (Date.now() < deadline) {
       try {
-        const pgid = await discoverElevatedPgid(pid, username, { runAsUserImpl: this.runAsUserImpl });
+        const pgid = await discoverElevatedPgid(pid, username, {
+          runAsUserImpl: this.runAsUserImpl,
+          timeoutMs: this.processTreeTerminationBoundMs,
+        });
         if (pgid !== null) return pgid;
       } catch (err) {
         logger.warn({ err }, 'Elevated process group discovery failed');
@@ -986,12 +1002,38 @@ export class ConditionalWakeupManager {
 
       // A suspend happened while this check was in flight: its process was
       // killed and the result (even exit 0 from a race) is not a verdict.
-      if (stored.epoch !== epoch) {
+      // The status check catches a LATE exit-0 that arrives after the
+      // wakeup already completed via cancel/timeout on this SAME epoch
+      // (e.g. a timeout fired and `completeWakeup` ran between the
+      // `Promise.all` above resolving and this check) -- `stored.info`
+      // mutates in place even after `completeWakeup` removes the record
+      // from `this.wakeups`, so this closed-over `stored` still sees it.
+      if (stored.epoch !== epoch || stored.info.status !== 'running') {
         return;
       }
 
-      // Clear the current process reference since it's complete
+      // Clear the current process reference since it's complete, but first
+      // confirm the WHOLE process group is actually gone, not just the
+      // leader -- a condition script that backgrounded a child before
+      // exiting itself (e.g. `sleep 300 &`) would otherwise survive
+      // indefinitely, since a natural exit of the leader alone was
+      // previously treated as "nothing more to do". Reuses the SAME
+      // group-verification-and-terminate pass cancellation uses
+      // (`terminateProcessTree`), fire-and-forget like `killCurrentProcess`
+      // (so a slow/unconfirmed group does not block this check's own
+      // completion) and tracked on `pendingTermination` so a later cleanup
+      // path can still await it.
+      const finishedRecord = stored.currentProcess;
       stored.currentProcess = undefined;
+      if (finishedRecord) {
+        stored.pendingTermination = this.terminateProcessTree(wakeupId, finishedRecord).catch((error) => {
+          logger.warn(
+            { wakeupId, error: error instanceof Error ? error.message : 'Unknown error' },
+            'Error verifying condition check process tree after a natural exit',
+          );
+          return false;
+        });
+      }
 
       if (exitCode === 0) {
         // Condition is true - complete and notify
@@ -1184,24 +1226,4 @@ export class ConditionalWakeupManager {
     }
   }
 
-  /**
-   * For every CURRENT wakeup of `sessionId`, confirm its process tree (if
-   * any was signalled -- including one already signalled by
-   * `suspendWakeupsBySession`, whose in-flight termination this awaits
-   * rather than re-signalling) has exited within the bound. Does NOT touch
-   * the wakeup records (no suspend, no delete/cancel) -- callers needing
-   * that call `deleteWakeupsBySession` / `suspendWakeupsBySession`
-   * themselves. Returns `true` once every in-flight process for this
-   * session is confirmed gone (vacuously `true` when the session has no
-   * wakeups at all); `false` if any did not confirm within
-   * `processTreeTerminationBoundMs` (the caller must treat this as "not
-   * confirmed", never as "confirmed gone").
-   */
-  async confirmNoLiveProcesses(sessionId: string): Promise<boolean> {
-    const pendings = Array.from(this.wakeups.values())
-      .filter((stored) => stored.info.sessionId === sessionId)
-      .map((stored) => stored.pendingTermination ?? Promise.resolve(true));
-    const results = await Promise.all(pendings);
-    return results.every(Boolean);
-  }
 }

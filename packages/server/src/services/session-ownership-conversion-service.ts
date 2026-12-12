@@ -8,11 +8,19 @@
  * session's repository, and the session resumes as that account. Artifacts and
  * bookmarks created by this session move with it; artifact URLs do not change.
  *
+ * Precondition (checked before anything else in `run`, before even pausing):
+ *   the session must have ZERO conditional wakeups. A session with any
+ *   wakeup refuses the conversion outright -- the owner deletes them via
+ *   `delete_conditional_wakeup` first. (Issue #2393: a condition-check
+ *   process tree's cancellation on the previous owner's behalf is only
+ *   best-effort; refusing to convert while any wakeup exists avoids ever
+ *   needing to prove a process tree is gone before handing the worktree to
+ *   the shared account.)
+ *
  * Sequence (each numbered step is marked in `run`):
- *   1. pause if running, list the conditional wakeups (read only), compose the handoff
- *   1.5. confirm the session's condition-check process trees have fully terminated;
- *        a surviving child of the previous owner must not go on
- *        to write into the worktree after it is handed to the shared account
+ *   1. pause if running, list the conditional wakeups (read only; always
+ *      empty by the precondition above unless one was created in the gap
+ *      between the precondition check and this read), compose the handoff
  *   2. snapshot the exact previous values (raw rows) and the ids of the rows to move
  *   3. copy (never move) the artifact files to the shared account's directory
  *   4. one transaction: compare-and-set on `created_by`, move rows, write worker fields
@@ -90,16 +98,6 @@ export interface SessionOwnershipConversionDeps {
     // ConditionalWakeupManager.deleteWakeupsBySession is async so it can
     // confirm whole-process-tree termination before returning.
     deleteWakeupsBySession(sessionId: string): Promise<number>;
-    /**
-     * Awaits every condition-check process tree of this session's
-     * in-flight terminations (signalled by `suspendWakeupsBySession`,
-     * which `pauseSession` above already triggered as this session's
-     * `'conditional-wakeup'` pause participant) and confirms each is
-     * actually gone. Vacuously `true` when the session has no wakeups, or
-     * none ever ran a check. `false` means at least one tree did not
-     * confirm within the bound -- never treated as "confirmed gone".
-     */
-    confirmNoLiveProcesses(sessionId: string): Promise<boolean>;
   };
   /**
    * Idempotent `safe.directory` entry for `path` in the given OS user's global git config.
@@ -321,6 +319,20 @@ export class SessionOwnershipConversionService {
     const wasRunning = this.deps.isSessionLive(sessionId);
     const now = this.deps.now ?? (() => new Date());
 
+    // Precondition: refuse outright while the session has any conditional
+    // wakeup, before pausing or touching anything else. The owner deletes
+    // wakeups via `delete_conditional_wakeup` first. Checked here (inside
+    // `run`), not in `authorize`: a wakeup can be created in the gap between
+    // `authorize` resolving the target and `run` actually starting, and this
+    // check must see the LIVE state at the moment the conversion commits to
+    // proceeding.
+    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
+    if (existingWakeups.length > 0) {
+      throw new ValidationError(
+        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
+      );
+    }
+
     let snapshot: Snapshot | undefined;
     let handoffWorkerId: string | null = null;
     const artifactsWithoutFile: string[] = [];
@@ -342,20 +354,6 @@ export class SessionOwnershipConversionService {
         memo,
         wakeups: listedWakeups,
       });
-
-      // Step 1.5: confirm every condition-check process tree for this
-      // session has fully terminated before doing anything else.
-      // Pausing above already signalled them (`suspendWakeupsBySession` is
-      // registered as this session's 'conditional-wakeup' PauseParticipant,
-      // see `app-context.ts`); this blocks until that signal is confirmed
-      // or the bound elapses. If the session was never running (already
-      // paused), any earlier in-flight termination has already settled,
-      // so this resolves immediately true in the common case -- no
-      // behavior change there.
-      const treeConfirmed = await this.deps.conditionalWakeups.confirmNoLiveProcesses(sessionId);
-      if (!treeConfirmed) {
-        return await this.failTerminationNotConfirmed(sessionId, wasRunning);
-      }
 
       // Step 2: snapshot the exact previous values and the ids to move.
       snapshot = await this.readSnapshot(sessionId, previousOwnerId);
@@ -467,51 +465,6 @@ export class SessionOwnershipConversionService {
       throw new ApiError(`${message}; ${resumeNote}`, err.statusCode, err.code);
     }
     throw new InternalError(`${message}; ${resumeNote}`);
-  }
-
-  /**
-   * Step 1.5's failure: the process-tree confirmation did not
-   * resolve true. Nothing has happened yet at this point -- no snapshot, no
-   * artifact copy, no commit -- so this is a SIBLING to `rollback()` (which
-   * assumes a DB commit already happened) and `failBeforeCommit()` (which
-   * throws instead of returning a result): it does zero DB writes and zero
-   * artifact file operations, and always returns one of the two existing
-   * `rolled-back` / `rolled-back-paused` outcome members (no new outcome
-   * type). `cancelledWakeups` stays empty because nothing was cancelled --
-   * cancellation is still the post-commit step (Step 5), unchanged; the
-   * wakeup records for this session still exist.
-   */
-  private async failTerminationNotConfirmed(sessionId: string, wasRunning: boolean): Promise<ConvertToSharedResult> {
-    const message =
-      'Converting the session failed: the condition-check process tree could not be confirmed terminated in time. ' +
-      'No ownership change was made; the session runs as its previous owner.';
-    const report: ConversionReport = {
-      cancelledWakeups: [],
-      cancelledWakeupsRestored: false,
-      movedArtifactIds: [],
-      movedBookmarkIds: [],
-      artifactsWithoutFile: [],
-      handoffWorkerId: null,
-    };
-    if (wasRunning) {
-      try {
-        const resumed = await this.deps.resumeSession(sessionId);
-        if (resumed) {
-          return { outcome: 'rolled-back', session: resumed.session, message, ...report };
-        }
-      } catch (err) {
-        logger.error({ sessionId, err }, 'Resume after an unconfirmed process-tree termination failed');
-      }
-    }
-    // wasRunning === false means the session was already paused before this
-    // conversion attempt started; it stays exactly as it was.
-    return {
-      outcome: 'rolled-back-paused',
-      message: wasRunning
-        ? `${message} The session could not be resumed and is paused.`
-        : `${message} The session was already paused and stays paused.`,
-      ...report,
-    };
   }
 
   /** Step 2. Raw rows, so that a rollback writes back exactly what was there. */

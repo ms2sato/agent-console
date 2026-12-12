@@ -1240,63 +1240,13 @@ describe('ConditionalWakeupManager', () => {
         killSpy.mockRestore();
       }
     });
-  });
 
-  describe('confirmNoLiveProcesses (Issue #2393)', () => {
-    it('is vacuously true when the session has no wakeups', async () => {
-      const manager = new ConditionalWakeupManager(onWakeup);
-      expect(await manager.confirmNoLiveProcesses('no-such-session')).toBe(true);
-    });
-
-    it('is true when every pendingTermination resolves true', async () => {
-      const manager = new ConditionalWakeupManager(onWakeup);
-      try {
-        const wakeup = manager.createWakeup({
-          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'x',
-        });
-        manager['wakeups'].get(wakeup.id)!.pendingTermination = Promise.resolve(true);
-        expect(await manager.confirmNoLiveProcesses('s1')).toBe(true);
-      } finally {
-        // This `manager` is local to the test (not the describe-level
-        // shared one the top-level `afterEach` disposes), and its
-        // wakeup's `setInterval` handle would otherwise leak into later
-        // tests in this file.
-        await manager.disposeAll();
-      }
-    });
-
-    it('is false when one pendingTermination resolves false', async () => {
-      const manager = new ConditionalWakeupManager(onWakeup);
-      try {
-        const w1 = manager.createWakeup({
-          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'x',
-        });
-        const w2 = manager.createWakeup({
-          sessionId: 's1', workerId: 'w2', intervalSeconds: 30, conditionScript: 'exit 0', onTrueMessage: 'y',
-        });
-        manager['wakeups'].get(w1.id)!.pendingTermination = Promise.resolve(true);
-        manager['wakeups'].get(w2.id)!.pendingTermination = Promise.resolve(false);
-        expect(await manager.confirmNoLiveProcesses('s1')).toBe(false);
-      } finally {
-        await manager.disposeAll();
-      }
-    });
-
-    /**
-     * Issue #2393 phase 2: `SessionOwnershipConversionService.run`'s Step 1
-     * pause already signals termination for this session via the
-     * 'conditional-wakeup' PauseParticipant's `suspend` -> this manager's
-     * own `suspendWakeupsBySession` -> `killCurrentProcess`. Unlike the two
-     * tests above (which assign `pendingTermination` by hand), this test
-     * drives that real chain and shows `confirmNoLiveProcesses` awaits the
-     * SAME in-flight `terminateProcessTree` call rather than firing a
-     * second signal -- the "not a second copy" guarantee phase 2's design
-     * relies on.
-     */
-    it('awaits the SAME in-flight termination suspendWakeupsBySession already fired, not a second one', async () => {
-      const PID = 444123;
+    it('confirms the whole process group is gone after a NATURAL exit, not just the leader', async () => {
+      const PID = 333123;
       let probeCalls = 0;
-      const ALIVE_PROBES = 3;
+      // Alive on the very first probe (so the group-verification pass
+      // actually sends SIGTERM); ESRCH on every probe after.
+      const ALIVE_PROBES = 1;
       const killCalls: Array<{ pid: number; signal: unknown }> = [];
       const killSpy = spyOn(process, 'kill').mockImplementation(((pid: number, signal?: number | string) => {
         killCalls.push({ pid, signal });
@@ -1311,10 +1261,13 @@ describe('ConditionalWakeupManager', () => {
         const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
         const subprocess: FakeSubprocess = {
           pid: PID,
-          exited: new Promise<number>((resolve) => setTimeout(() => resolve(1), 50)),
+          // The leader exits on its OWN (not cancelled) -- a backgrounded
+          // child it spawned before exiting (`sleep 300 &`) can still be
+          // alive even though the leader itself is gone.
+          exited: Promise.resolve(1),
           stdin,
-          stdout: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-          stderr: new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
+          stdout: closedStream(),
+          stderr: closedStream(),
           kill: () => {},
         };
         const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, ownsProcessGroup: true });
@@ -1323,31 +1276,110 @@ describe('ConditionalWakeupManager', () => {
           { sigtermGraceMs: 10, terminationBoundMs: 2000 },
         );
         const wakeup = manager.createWakeup({
-          sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
+          sessionId: 's1', workerId: 'w1', intervalSeconds: 30,
+          conditionScript: 'echo $$; sleep 300 & exit 1', onTrueMessage: 'x',
         });
-        try {
-          void manager['checkCondition'](wakeup.id);
-          for (let i = 0; i < 20; i++) await Promise.resolve();
+        void manager['checkCondition'](wakeup.id);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
 
-          // This is what the service's pause step already does, via the
-          // registered PauseParticipant.
-          manager.suspendWakeupsBySession('s1');
-          const termSignalsAfterSuspend = killCalls.filter((c) => c.pid === -PID && c.signal === 'SIGTERM').length;
-          expect(termSignalsAfterSuspend).toBeGreaterThan(0);
+        const stored = manager['wakeups'].get(wakeup.id)!;
+        // The leader's own exit already cleared `currentProcess`; the
+        // group-verification pass runs fire-and-forget against a SEPARATE
+        // copy of the record, tracked on `pendingTermination`.
+        expect(stored.currentProcess).toBeUndefined();
+        const confirmed = await (stored.pendingTermination ?? Promise.resolve(true));
+        expect(confirmed).toBe(true);
 
-          const confirmed = await manager.confirmNoLiveProcesses('s1');
+        const groupCalls = killCalls.filter((c) => c.pid === -PID);
+        expect(groupCalls.some((c) => c.signal === 'SIGTERM')).toBe(true);
 
-          expect(confirmed).toBe(true);
-          // No additional SIGTERM was sent to re-signal the group: the only
-          // confirmation work was awaiting the promise already in flight.
-          const termSignalsAfterConfirm = killCalls.filter((c) => c.pid === -PID && c.signal === 'SIGTERM').length;
-          expect(termSignalsAfterConfirm).toBe(termSignalsAfterSuspend);
-        } finally {
-          await manager.disposeAll();
-        }
+        await manager.disposeAll();
       } finally {
         killSpy.mockRestore();
       }
+    });
+
+    it('terminateDirectGroup treats EPERM (and any non-ESRCH error) as still alive, never as confirmed gone', async () => {
+      const PID = 777123;
+      const killSpy = spyOn(process, 'kill').mockImplementation(((_pid: number, signal?: number | string) => {
+        if (signal === 0) {
+          // Every liveness probe fails with EPERM, never ESRCH -- the
+          // pre-fix logic ("any error means gone") would have confirmed
+          // this group gone on the very first probe.
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        }
+        return true;
+      }) as unknown as typeof process.kill);
+      const manager = new ConditionalWakeupManager(
+        onWakeup, undefined, undefined, undefined, null, undefined, {},
+        { sigtermGraceMs: 5, terminationBoundMs: 30 },
+      );
+      try {
+        const confirmed = await manager['terminateDirectGroup'](PID, Date.now() + 30);
+        expect(confirmed).toBe(false);
+        const termCalls = killSpy.mock.calls.filter(([, signal]) => signal === 'SIGTERM');
+        // Escalation still happened: an EPERM probe is treated as "alive",
+        // not swallowed as "cannot tell, so stop here".
+        expect(termCalls.length).toBeGreaterThan(0);
+      } finally {
+        await manager.disposeAll();
+        killSpy.mockRestore();
+      }
+    });
+
+    it('threads the termination bound as timeoutMs into every elevated discovery/liveness/kill call', async () => {
+      const WRAPPER_PID = 778;
+      const PGID = 889;
+      const TERMINATION_BOUND_MS = 2000;
+      const runCalls: Array<{ command: string; timeoutMs?: number }> = [];
+      let aliveProbes = 0;
+      const ALIVE_PROBES = 1;
+      const runFn = (async (o: { command: string; timeoutMs?: number }) => {
+        runCalls.push({ command: o.command, timeoutMs: o.timeoutMs });
+        if (o.command === 'sh -s') {
+          return { exitCode: 0, stdout: `PGID=${PGID}\n`, stderr: '', timedOut: false, cwdFailed: false };
+        }
+        if (o.command.startsWith('kill -s 0')) {
+          aliveProbes++;
+          return { exitCode: aliveProbes <= ALIVE_PROBES ? 0 : 1, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+        }
+        // kill -s TERM / kill -s KILL
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cwdFailed: false };
+      }) as unknown as (...args: Parameters<typeof import('../privilege-elevation.js').runAsUser>) => ReturnType<typeof import('../privilege-elevation.js').runAsUser>;
+
+      const stdin: FakeFileSink = { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) };
+      const subprocess: FakeSubprocess = {
+        pid: WRAPPER_PID,
+        exited: neverCaresExited(),
+        stdin,
+        stdout: closedStream(),
+        stderr: closedStream(),
+        kill: () => {},
+      };
+      const fn: SpawnAsUserFn = () => toSpawnAsUserResult({ subprocess, stdin, elevated: true, elevatedGroup: true });
+      const manager = new ConditionalWakeupManager(
+        onWakeup, fn, undefined, undefined, null, undefined, {},
+        { sigtermGraceMs: 10, terminationBoundMs: TERMINATION_BOUND_MS, runAsUserImpl: runFn },
+      );
+      const wakeup = manager.createWakeup({
+        sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x', requestUsername: 'alice',
+      });
+      void manager['checkCondition'](wakeup.id);
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+
+      const deleted = await manager.deleteWakeup(wakeup.id);
+      expect(deleted).toBe(true);
+
+      // Every elevated call this termination made -- discovery (`sh -s`),
+      // liveness (`kill -s 0`) and the kill itself -- carries the SAME
+      // termination bound as its `timeoutMs`, not an unbounded call.
+      expect(runCalls.length).toBeGreaterThan(0);
+      for (const call of runCalls) {
+        expect(call.timeoutMs).toBe(TERMINATION_BOUND_MS);
+      }
+      expect(runCalls.some((c) => c.command === 'sh -s')).toBe(true);
+      expect(runCalls.some((c) => c.command.startsWith('kill -s 0'))).toBe(true);
+      expect(runCalls.some((c) => c.command === `kill -s TERM -- -${PGID}`)).toBe(true);
     });
   });
 

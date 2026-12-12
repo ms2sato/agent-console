@@ -23,9 +23,16 @@ import {
   type runAsUser,
 } from '../privilege-elevation.js';
 
-/** Runs `command` with a real, unelevated `sh -c` and returns its exit code. */
+/**
+ * Runs `command` with a real, unelevated `dash -c` and returns its exit
+ * code. Explicitly `dash`, not `sh` -- the whole point of this file is the
+ * `dash`-specific `kill` builtin misparse (see this file's own header
+ * comment), so trusting whatever `/bin/sh` happens to resolve to on a given
+ * host would make the test's result depend on host configuration rather
+ * than on the shell this file claims to exercise.
+ */
 async function runRealShell(command: string): Promise<number> {
-  const proc = Bun.spawn(['sh', '-c', command], { stdout: 'ignore', stderr: 'ignore' });
+  const proc = Bun.spawn(['dash', '-c', command], { stdout: 'ignore', stderr: 'ignore' });
   return await proc.exited;
 }
 
@@ -49,8 +56,12 @@ async function builtCommandFor(pgid: number): Promise<string> {
 
 // `setsid` is a Linux (util-linux) program, same skip convention as the
 // sibling `spawnAsUser elevated delivery` describe in
-// `privilege-elevation-cwd-real-shell.test.ts`.
-describe.skipIf(Bun.which('setsid') === null)('isProcessGroupAliveAsUser command, in a real shell, unelevated', () => {
+// `privilege-elevation-cwd-real-shell.test.ts`. `dash` is required too, now
+// that `runRealShell` spawns it explicitly rather than trusting `/bin/sh`'s
+// resolution -- a graceful skip, not a failure, on a host without it.
+describe.skipIf(Bun.which('setsid') === null || Bun.which('dash') === null)(
+  'isProcessGroupAliveAsUser command, in a real shell, unelevated',
+  () => {
   let groupLeader: Bun.Subprocess<'ignore', 'pipe', 'ignore'>;
   let pgid: number;
 
