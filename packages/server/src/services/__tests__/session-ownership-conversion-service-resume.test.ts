@@ -7,6 +7,7 @@
  * provider), so the assertions read the command each PTY was actually given:
  *  - on the conversion's own resume, and
  *  - on an ordinary resume after the server stopped between the commit and the resume.
+ * The carry-over itself is a stand-in here (`conversation-carry-over.test.ts` covers it with real files).
  * The sentinel/unit behaviour of a single activation is covered in `worker-manager.test.ts`.
  *
  * Needs memfs (the worker manager writes output files), so it is a separate file from
@@ -31,6 +32,7 @@ import {
   SessionOwnershipConversionService,
   type SessionOwnershipConversionDeps,
 } from '../session-ownership-conversion-service.js';
+import { composeConversionCompleteMessage } from '../conversion-prompts.js';
 import { SessionConverterService } from '../session-converter-service.js';
 import { NULL_USERNAME_LOOKUP } from '../username-lookup.js';
 import type { MessageService } from '../message-service.js';
@@ -48,6 +50,7 @@ const LOCATION = '/test/project';
 const SID = 'session-1';
 const PREV = 'user-prev';
 const SHARED = 'user-shared';
+const CARRIED_ID = 'carried-conversation';
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
 
 // MessageService is a class with private fields; the stub is typed as Partial<> so the provided
@@ -62,6 +65,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
   let promptWrites: string[];
   let workerManager: WorkerManager;
   let minted: Array<{ sessionId: string; workerId: string; userId: string }>;
+  let messages: Array<{ workerId: string; content: string }>;
   const originalAuthMode = process.env.AUTH_MODE;
 
   beforeEach(async () => {
@@ -74,6 +78,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
     ptyFactory.reset();
     promptWrites = [];
     minted = [];
+    messages = [];
     // Independent of an ambient AUTH_MODE: only the token test opts into multi-user.
     process.env.AUTH_MODE = 'none';
 
@@ -239,7 +244,20 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         lifecycleLocks.delete(id);
       },
       publishPausedSession: async () => {},
-      readMemo: async () => 'memo for the new account',
+      resolveUsername: async () => 'previous-owner',
+      // The first worker's conversation was carried (a `/clear` moved it); the second had none.
+      carryOverConversations: async () => ({
+        sdkSessionIds: new Map([
+          ['w-agent-1', CARRIED_ID],
+          ['w-agent-2', FRESH_START_SDK_SESSION_ID],
+        ]),
+        remove: async () => {},
+      }),
+      deliverWorkerMessage: async (_sessionId, workerId, content) => {
+        messages.push({ workerId, content });
+        return true;
+      },
+      wasPreparePromptSent: () => false,
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
       bootstrapSafeDirectory: async () => {},
       ...overrides,
@@ -254,40 +272,40 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
     });
   }
 
-  /** Both workers render a command with a NEW id: no `-c`, no `--resume`, no sentinel. */
-  function expectFreshConversationCommands(commands: string[]) {
+  /**
+   * The carried worker resumes exactly the carried id; the worker with no
+   * conversation gets a NEW id. Neither renders a bare `-c`, the sentinel or an
+   * old id, and no prompt is baked into either command.
+   */
+  function expectCarriedConversationCommands(commands: string[]) {
     expect(commands).toHaveLength(2);
-    const ids = commands.map((command) => {
-      expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+    for (const command of commands) {
       expect(command).not.toContain('reserved:');
       expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
-      expect(command).not.toContain('--resume');
       expect(command).not.toContain('old-conversation');
-      const match = command.match(/--session-id '([^']+)'/);
-      expect(match).not.toBeNull();
-      expect(match![1]).toMatch(UUID_RE);
-      return match![1];
-    });
-    expect(new Set(ids).size).toBe(2);
+      expect(command).not.toContain('$(cat');
+    }
+    expect(commands.filter((c) => c.includes(`--resume '${CARRIED_ID}'`))).toHaveLength(1);
+    const fresh = commands.filter((c) => c.includes('--session-id'));
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).not.toContain('--resume');
+    expect(fresh[0]!.match(/--session-id '([^']+)'/)![1]).toMatch(UUID_RE);
+    expect(promptWrites).toEqual([]);
   }
 
-  it("the conversion's own resume renders a new session id for both terminal agent workers, and the handoff reaches exactly one", async () => {
+  it("the conversion's own resume resumes the carried conversation, and the completion message is not part of the command", async () => {
     const resumeService = buildResumeService();
     const service = buildConversionService(() => resumeService.resumeSession(SID, false));
 
     const result = await service.convert(SID, { id: PREV, username: 'alice' });
 
     expect(result.outcome).toBe('converted');
-    expectFreshConversationCommands(renderedCommands());
-    // Exactly one of the two commands carries the prompt, and it is the handoff.
-    expect(promptWrites).toHaveLength(1);
-    expect(promptWrites[0]).toContain('converted from a personal session');
-    expect(promptWrites[0]).toContain('memo for the new account');
-    expect(promptWrites[0]).not.toContain('original task');
-    expect(renderedCommands().filter((c) => c.includes('$(cat'))).toHaveLength(1);
+    expectCarriedConversationCommands(renderedCommands());
+    expect(messages).toEqual([{ workerId: 'w-agent-1', content: composeConversionCompleteMessage('shared-acct') }]);
+    expect(renderedCommands().some((c) => c.includes('conversion is complete'))).toBe(false);
   });
 
-  it('an ordinary resume after a stop between the commit and the resume produces the same fresh start and handoff', async () => {
+  it('an ordinary resume after a stop between the commit and the resume resumes the same conversation', async () => {
     // The server "dies" inside the conversion's resume: the commit is done, nothing else is.
     let resumeReached!: () => void;
     let failBarrier!: (err: unknown) => void;
@@ -308,33 +326,15 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       // What the database holds now is what a restarted server finds.
       const row = await getDatabase().selectFrom('sessions').where('id', '=', SID).selectAll().executeTakeFirstOrThrow();
       expect(row.created_by).toBe(SHARED);
-      const workers = await getDatabase().selectFrom('workers').where('session_id', '=', SID).select(['id', 'sdk_session_id']).execute();
-      expect(workers.map((w) => w.sdk_session_id)).toEqual([FRESH_START_SDK_SESSION_ID, FRESH_START_SDK_SESSION_ID]);
+      const workers = await getDatabase().selectFrom('workers').where('session_id', '=', SID).select(['id', 'sdk_session_id']).orderBy('id').execute();
+      expect(workers.map((w) => w.sdk_session_id)).toEqual([CARRIED_ID, FRESH_START_SDK_SESSION_ID]);
       expect(ptyFactory.instances).toHaveLength(0);
 
       // Ordinary resume, by a brand-new resume service and worker manager.
       const resumed = await buildResumeService().resumeSession(SID, false);
 
       expect(resumed).not.toBeNull();
-      const commands = renderedCommands();
-      expectFreshConversationCommands(commands);
-      expect(promptWrites).toHaveLength(1);
-      expect(promptWrites[0]).toContain('converted from a personal session');
-      expect(commands.filter((c) => c.includes('$(cat'))).toHaveLength(1);
-
-      // Both minted ids and the handoff state survive a reload from the repository.
-      const mintedIds = commands.map((c) => c.match(/--session-id '([^']+)'/)![1]).sort();
-      const reloaded = await new SqliteSessionRepository(getDatabase()).findById(SID);
-      expect(reloaded).not.toBeNull();
-      const agentWorkers = reloaded!.workers.filter((w) => w.type === 'agent');
-      expect(agentWorkers.map((w) => w.sdkSessionId).sort()).toEqual(mintedIds);
-      // The delivered mark is written by SessionManager's injected-prompt callback, which this
-      // fixture does not wire; so the reloaded state is the committed handoff, still owed to the
-      // first worker only.
-      expect(reloaded!.initialPrompt).toContain('converted from a personal session');
-      expect(reloaded!.initialPromptDelivered).toBe(false);
-      const byCreation = [...agentWorkers].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      expect(byCreation.map((w) => w.deliverInitialPromptOnActivation)).toEqual([true, false]);
+      expectCarriedConversationCommands(renderedCommands());
     } finally {
       releaseResume();
       // The conversion now finishes (its resume reported failure, so it rolls back); settle it.

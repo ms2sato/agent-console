@@ -12,6 +12,7 @@ import type { AgentDefinition, McpServerConfig, SandboxSettings } from '@anthrop
 import {
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   NdjsonLineSplitter,
+  SDK_SESSION_PROBE_ARG,
   type EmbeddedAgentEvent,
   type EmbeddedAgentSandboxConfig,
 } from '@agent-console/shared';
@@ -35,7 +36,7 @@ import { createOutboundFetch } from './outbound-tls.js';
 import type { ChatMessage, ProviderAdapter, ToolDefinition } from './providers/types.js';
 import { SdkEngine, type SdkEngineDeps } from './sdk-engine.js';
 import { buildSandboxOptions } from './sandbox-options-builder.js';
-import { probeSdkSession, type SdkSessionProbe } from './sdk-session-preflight.js';
+import { probeSdkSession, runProbeSessionMode, type SdkSessionProbe } from './sdk-session-preflight.js';
 import {
   assembleSystemPrompt,
   composeSdkSystemPromptAppend,
@@ -958,7 +959,14 @@ function writeEvent(event: EmbeddedAgentEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === SDK_SESSION_PROBE_ARG) {
+  runProbeSessionMode(process.argv.slice(2), (line) => process.stdout.write(`${line}\n`))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(EXIT_FATAL);
+    });
+} else if (import.meta.main) {
   const io: LoopIO = {
     readCommands: readStdinLines,
     writeEvent,

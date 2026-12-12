@@ -319,6 +319,7 @@ export class WorkerManager {
   private agentManager: AgentManager;
   private globalActivityCallback?: GlobalActivityCallback;
   private globalPtyExitCallback?: PtyExitCallback;
+  private globalAgentPtyActivatedCallback?: (sessionId: string, workerId: string) => void;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
 
@@ -367,6 +368,11 @@ export class WorkerManager {
    * Set a global callback for PTY exit events.
    * Used by SessionManager to update session activation state when workers exit.
    */
+  /** Called after every agent-worker PTY activation: create, revive, restart and resume all end there. */
+  setGlobalAgentPtyActivatedCallback(callback: (sessionId: string, workerId: string) => void): void {
+    this.globalAgentPtyActivatedCallback = callback;
+  }
+
   setGlobalPtyExitCallback(callback: PtyExitCallback): void {
     this.globalPtyExitCallback = callback;
   }
@@ -927,6 +933,7 @@ export class WorkerManager {
       this.globalActivityCallback?.(sessionId, worker.id, 'idle');
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
+      this.globalAgentPtyActivatedCallback?.(sessionId, worker.id);
     } catch (err) {
       if (err instanceof SpawnCwdMissingError) {
         try {

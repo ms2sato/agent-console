@@ -618,6 +618,19 @@ function expectRestoreSuccess<T extends { failed?: boolean }>(info: T | null | u
 }
 
 describe('EmbeddedAgentWorkerService.activate', () => {
+  it('reports the activated worker, and nothing for a refused activation', async () => {
+    const h = setup();
+    const activated: string[][] = [];
+    h.deps.onWorkerActivated = (sessionId, workerId) => activated.push([sessionId, workerId]);
+    h.deps.isSessionPausing = () => true;
+    await h.service.activate(h.sessionId, h.workerId).catch(() => {});
+    expect(activated).toEqual([]);
+
+    h.deps.isSessionPausing = () => false;
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(activated).toEqual([[h.sessionId, h.workerId]]);
+  });
+
   it('refuses to activate while the session is pausing and spawns nothing', async () => {
     const h = setup();
     h.deps.isSessionPausing = (id) => id === h.sessionId;

@@ -146,7 +146,11 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       acquireLifecycleLock: (id) => ctx.sessionManager.acquireSessionLifecycleLock(id),
       releaseLifecycleLock: (id) => ctx.sessionManager.releaseSessionLifecycleLock(id),
       publishPausedSession: (id) => ctx.sessionManager.publishPersistedSessionAsPaused(id),
-      readMemo: (id) => ctx.sessionManager.readMemoOfLiveOrPausedSession(id),
+      resolveUsername: async () => TEST_AUTH_USER.username,
+      // No second OS account here; the carry-over is covered by the server's own tests.
+      carryOverConversations: async () => ({ sdkSessionIds: new Map(), remove: async () => {} }),
+      deliverWorkerMessage: (id, workerId, content) => ctx.sessionManager.deliverWorkerMessageOnce(id, workerId, content),
+      wasPreparePromptSent: () => false,
       conditionalWakeups: ctx.conditionalWakeupManager,
       bootstrapSafeDirectory: async () => {},
     });

@@ -99,6 +99,7 @@ import type { SessionRepository } from '../repositories/index.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { TodoRepository } from '../repositories/todo-repository.js';
 import { resolveSpawnUsername } from './resolve-spawn-username.js';
+import { OneTimeWorkerMessageDelivery } from './one-time-worker-message.js';
 import { resolveDisableClaudeAiConnectors } from './resolve-disable-claude-ai-connectors.js';
 import type { JobQueue } from '../jobs/index.js';
 import { SessionInitializationService } from './session-initialization-service.js';
@@ -526,6 +527,7 @@ export class SessionManager {
   private interSessionMessageService: InterSessionMessageService;
   private memoService: MemoService;
   private ptyMessageInjectionService: PtyMessageInjectionService;
+  private readonly oneTimeWorkerMessages: OneTimeWorkerMessageDelivery;
   private sessionMetadataService: SessionMetadataService;
   private sessionInitializationService: SessionInitializationService;
   private sessionDeletionService: SessionDeletionService;
@@ -676,6 +678,7 @@ export class SessionManager {
       getGlobalActivityCallback: () => this.globalActivityCallback,
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
+      onWorkerActivated: (s, w) => this.deliverHeldWorkerMessage(s, w),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
     });
 
@@ -753,6 +756,26 @@ export class SessionManager {
           return !!s && s.workers.has(workerId);
         },
       );
+
+    this.oneTimeWorkerMessages = new OneTimeWorkerMessageDelivery({
+      getWorker: (sessionId, workerId) => {
+        const worker = this.getWorker(sessionId, workerId);
+        return worker ? { type: worker.type, hasPty: worker.type === 'agent' && worker.pty !== null } : undefined;
+      },
+      getLiveSession: (sessionId) => this.sessions.get(sessionId),
+      isPausing: (sessionId) => this.isPausing(sessionId),
+      waitForWorkerReady: (sessionId, workerId) => this.waitForWorkerReady(sessionId, workerId),
+      injectPtyMessage: (sessionId, workerId, content) => this.injectPtyMessage(sessionId, workerId, content),
+      activateEmbeddedWorker: (sessionId, workerId) => this.activateEmbeddedAgentWorker(sessionId, workerId),
+      sendEmbeddedMessage: async (sessionId, workerId, content) => {
+        if (!(await this.sendMessage(sessionId, null, workerId, content))) {
+          throw new Error('the worker is not available');
+        }
+      },
+    });
+    this.workerManager.setGlobalAgentPtyActivatedCallback((sessionId, workerId) =>
+      this.deliverHeldWorkerMessage(sessionId, workerId),
+    );
 
     this.sessionMetadataService = new SessionMetadataService({
       getSession: (id) => this.sessions.get(id),
@@ -2299,6 +2322,24 @@ export class SessionManager {
   }
 
   /**
+   * Send an agent worker one message as ordinary follow-up input, once it can take it.
+   * Resolves false when the worker is not running and the message is held, in memory,
+   * for its next activation. See {@link OneTimeWorkerMessageDelivery}.
+   */
+  deliverWorkerMessageOnce(sessionId: string, workerId: string, content: string): Promise<boolean> {
+    return this.oneTimeWorkerMessages.deliver(sessionId, workerId, content);
+  }
+
+  private deliverHeldWorkerMessage(sessionId: string, workerId: string): void {
+    // Next tick: a restart puts the new worker object into the session only after activation returns.
+    setTimeout(() => {
+      void this.oneTimeWorkerMessages.onWorkerActivated(sessionId, workerId).catch((err: unknown) => {
+        logger.warn({ sessionId, workerId, err }, 'Could not send a held worker message');
+      });
+    }, 0);
+  }
+
+  /**
    * Resume used only by `SessionOwnershipConversionService`'s own
    * continuation, bypassing the ordinary resume's lifecycle-lock guard
    * because the conversion itself already holds that lock.
@@ -2596,22 +2637,6 @@ export class SessionManager {
     }
     const resolver = this.getPathResolverForSession(session);
     return this.memoService.readMemo(sessionId, resolver);
-  }
-
-  /**
-   * Read a session's memo whether the session is live or paused. `readMemo`
-   * needs the in-memory session; the owner conversion reads the memo of a
-   * session that may already be paused. Null when there is no memo or no such
-   * session.
-   */
-  async readMemoOfLiveOrPausedSession(sessionId: string): Promise<string | null> {
-    const live = this.sessions.get(sessionId);
-    if (live) {
-      return this.memoService.readMemo(sessionId, this.getPathResolverForSession(live));
-    }
-    const persisted = await this.sessionRepository.findById(sessionId);
-    if (!persisted) return null;
-    return this.memoService.readMemo(sessionId, this.getPathResolverForPersistedSession(persisted));
   }
 
   /**

@@ -90,6 +90,9 @@ import { renameLegacyMessageFiles } from './lib/message-file-migration.js';
 import { WorkerOutputFileManager } from './lib/worker-output-file.js';
 import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
+import { ConversationCarryOver } from './services/conversation-carry-over.js';
+import { resolveRequestUsername } from './services/resolve-spawn-username.js';
+import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
 import { suggestSessionMetadata } from './services/session-metadata-suggester.js';
 import { fetchPullRequestUrl, findOpenPullRequest } from './services/github-pr-service.js';
@@ -308,8 +311,24 @@ function buildSessionOwnershipConversionService(deps: {
   sharedAccountRegistry: SharedAccountRegistry;
   conditionalWakeupManager: ConditionalWakeupManager;
   worktreeService: WorktreeService;
+  agentManager: AgentManager;
+  embeddedAgentManager: EmbeddedAgentManager;
+  userRepository: UserRepository;
 }): SessionOwnershipConversionService {
   const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
+  const { agentManager, embeddedAgentManager, userRepository } = deps;
+  const carryOver = new ConversationCarryOver({
+    // The same fallback to the default agent the activation applies.
+    getContinueTemplate: (agentId) =>
+      ((agentId !== null ? agentManager.getAgent(agentId) : undefined) ?? agentManager.getDefaultAgent()).continueTemplate,
+    getEmbeddedEngine: (embeddedAgentId) =>
+      embeddedAgentId !== null ? embeddedAgentManager.getEmbeddedAgent(embeddedAgentId)?.engine : undefined,
+    // Resolved exactly as the embedded-agent worker service resolves them for its own spawns.
+    getEmbeddedProbeCommand: () => ({
+      bunPath: serverConfig.EMBEDDED_AGENT_BUN_PATH,
+      entryPath: resolveConstructorEntryPath(undefined, serverConfig.EMBEDDED_AGENT_ENTRY_PATH),
+    }),
+  });
   return new SessionOwnershipConversionService({
     db,
     getAuthMode: () => serverConfig.AUTH_MODE,
@@ -322,7 +341,12 @@ function buildSessionOwnershipConversionService(deps: {
     resumeSession: (sessionId) => sessionManager.resumeSessionAsConversionContinuation(sessionId),
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
-    readMemo: (sessionId) => sessionManager.readMemoOfLiveOrPausedSession(sessionId),
+    resolveUsername: (userId) => resolveRequestUsername(userId, userRepository, { toolName: 'convert-to-shared' }),
+    carryOverConversations: (input) => carryOver.carry(input),
+    deliverWorkerMessage: (sessionId, workerId, content) =>
+      sessionManager.deliverWorkerMessageOnce(sessionId, workerId, content),
+    // No prepare step exists, so no agent is ever asked to prepare.
+    wasPreparePromptSent: () => false,
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
@@ -840,6 +864,9 @@ export async function createAppContext(
       sharedAccountRegistry,
       conditionalWakeupManager,
       worktreeService,
+      agentManager,
+      embeddedAgentManager,
+      userRepository,
     }),
   };
 }
@@ -1253,6 +1280,9 @@ export async function createTestContext(
       sharedAccountRegistry,
       conditionalWakeupManager,
       worktreeService,
+      agentManager,
+      embeddedAgentManager,
+      userRepository,
     }),
   };
 }

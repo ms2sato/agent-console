@@ -384,6 +384,8 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * in the caller (session-manager.ts).
    */
   onSessionUpdated: (session: InternalSession) => void;
+  /** Called after each successful activation (not for the already-activated no-op). */
+  onWorkerActivated?: (sessionId: string, workerId: string) => void;
   getPathResolver: (session: InternalSession) => SessionDataPathResolver;
   getEmbeddedAgent: (id: string) => EmbeddedAgentDefinition | undefined;
   /**
@@ -1755,6 +1757,7 @@ export class EmbeddedAgentWorkerService {
       this.deps.onSessionUpdated(session);
 
       logger.info({ sessionId, workerId, pid: subprocess.pid }, 'Embedded-agent worker activated');
+      this.deps.onWorkerActivated?.(sessionId, workerId);
     } catch (err) {
       // Revoke the minted token and tear down any spawned subprocess so the
       // failed activation leaves no orphaned token or process.

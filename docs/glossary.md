@@ -232,19 +232,20 @@ A session running under a shared account OS identity, accessible to all authenti
 - **See:** [Terminology in shared-orchestrator-session.md](design/shared-orchestrator-session.md#terminology), [Worktree-creation entry point in shared-orchestrator-session.md](design/shared-orchestrator-session.md#worktree-creation-entry-point)
 
 ### Session Ownership Conversion
-Converting a [PersonalSession](#personalsession) into a [SharedSession](#sharedsession) in place: `POST /api/sessions/:id/convert-to-shared` keeps the session id and moves `created_by` to the shared account bound to the session's repository, with the converting user recorded as [initiated_by](#initiated_by). TODOs, memo, timers and stored output stay; the session's artifacts and bookmarks move with it; the agent's conversation is not copied and a handoff text starts a new one, except for an embedded openai-api worker, which keeps its conversation because it is rebuilt from the server transcript. One direction only (no shared-to-personal conversion).
+Converting a [PersonalSession](#personalsession) into a [SharedSession](#sharedsession) in place: `POST /api/sessions/:id/convert-to-shared` keeps the session id and moves `created_by` to the shared account bound to the session's repository, with the converting user recorded as [initiated_by](#initiated_by). TODOs, memo, timers and stored output stay; the session's artifacts and bookmarks move with it; the agent's conversation is carried over to the shared account and verified there before anything is committed ([Conversation Carry-over](#conversation-carry-over)). One direction only (no shared-to-personal conversion).
 - **Aliases:** convert to shared
 - **Contrast:** [SharedSession](#sharedsession) creation through the `shared: true` request field
 - **See:** [Converting a Personal Session to a Shared Session in shared-orchestrator-session.md](design/shared-orchestrator-session.md#converting-a-personal-session-to-a-shared-session)
 
 ### Fresh-Start Sentinel
-A reserved string stored in `workers.sdk_session_id` of a terminal [AgentWorker](#agentworker) converted by a [Session Ownership Conversion](#session-ownership-conversion). It means "the next activation must start a new conversation". A `null` id cannot express this, because `null` with the continue intent renders a bare `-c` that could attach to an unrelated conversation. A single check in `WorkerManager.activateAgentWorkerPty` turns it into a fresh start and replaces it with a real id; it never reaches a rendered command. Unrelated to the [Login-Shell Sentinel](#login-shell-sentinel).
+A reserved string stored in `workers.sdk_session_id` of a terminal [AgentWorker](#agentworker) that had no conversation yet when its session went through a [Session Ownership Conversion](#session-ownership-conversion). It means "the next activation must start a new conversation". A `null` id cannot express this, because `null` with the continue intent renders a bare `-c` that could attach to an unrelated conversation. A single check in `WorkerManager.activateAgentWorkerPty` turns it into a fresh start and replaces it with a real id; it never reaches a rendered command. Unrelated to the [Login-Shell Sentinel](#login-shell-sentinel).
 - **Key code:** `WorkerManager.activateAgentWorkerPty` ([worker-manager.ts](../packages/server/src/services/worker-manager.ts))
-- **See:** [Fresh start under the new account in shared-orchestrator-session.md](design/shared-orchestrator-session.md#fresh-start-under-the-new-account)
+- **See:** [Fresh start under the new account in shared-orchestrator-session.md](design/shared-orchestrator-session.md#carrying-the-conversation-over)
 
-### Conversion Handoff
-The text delivered to exactly one agent worker after a [Session Ownership Conversion](#session-ownership-conversion), through the existing [initial prompt](#initial-prompt-session--initialprompt-initialpromptdelivered) mechanism: that the session was converted, by whom and when, the memo content (or "(none left)"), and the conditional wakeups that were cancelled.
-- **See:** [Handoff in shared-orchestrator-session.md](design/shared-orchestrator-session.md#handoff)
+### Conversation Carry-over
+The part of a [Session Ownership Conversion](#session-ownership-conversion) that copies each agent's Claude conversation files from the previous owner's Claude home to the shared account's and verifies them there, so that only the account changes and the work goes on. It replaces the earlier memo-based handoff text.
+- **Key code:** `ConversationCarryOver` ([conversation-carry-over.ts](../packages/server/src/services/conversation-carry-over.ts))
+- **See:** [Carrying the conversation over in shared-orchestrator-session.md](design/shared-orchestrator-session.md#carrying-the-conversation-over)
 
 ### WorktreeSession
 A session tied to a repository and worktree, with branch management features.
