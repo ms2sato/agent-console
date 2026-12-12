@@ -94,7 +94,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
-      expect(result.filesystem.denyWrite).toEqual([]);
     });
 
     it('existing but not a regular file (EISDIR) throws rather than silently treating it as absent', async () => {
@@ -303,32 +302,82 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
   });
 
   describe('self-widening mitigation', () => {
-    it('filesystem.denyWrite contains the absolute path of every settings file actually read', async () => {
+    const CANDIDATES = [
+      DEFAULT_MANAGED_SETTINGS_PATH,
+      DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
+      '/project/.claude/settings.local.json',
+      '/project/.claude/settings.json',
+      `${HOME}/.claude/settings.json`,
+    ];
+    const resolve = () =>
+      resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        runAsUserImpl: failingRunAsUser,
+      });
+
+    it('denyWrite covers every candidate settings path when none of the files exist', async () => {
+      setupMemfs({});
+      expect(new Set((await resolve()).filesystem.denyWrite)).toEqual(new Set(CANDIDATES));
+    });
+
+    it('denyWrite covers every candidate settings path when some of the files exist', async () => {
       setupMemfs({
         [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({}),
         '/project/.claude/settings.json': JSON.stringify({}),
-        [`${HOME}/.claude/settings.json`]: JSON.stringify({}),
       });
-      const result = await resolveEmbeddedAgentSandboxConfig({
+      expect(new Set((await resolve()).filesystem.denyWrite)).toEqual(new Set(CANDIDATES));
+    });
+  });
+
+  describe('unusable settings content', () => {
+    const LAYERS = [
+      ['managed base', DEFAULT_MANAGED_SETTINGS_PATH],
+      ['managed drop-in', `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`],
+      ['project-local', '/project/.claude/settings.local.json'],
+      ['project', '/project/.claude/settings.json'],
+      ['user', `${HOME}/.claude/settings.json`],
+    ] as const;
+    const resolve = () =>
+      resolveEmbeddedAgentSandboxConfig({
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
         runAsUserImpl: failingRunAsUser,
       });
-      expect(new Set(result.filesystem.denyWrite)).toEqual(
-        new Set([DEFAULT_MANAGED_SETTINGS_PATH, '/project/.claude/settings.json', `${HOME}/.claude/settings.json`]),
-      );
+
+    for (const [layer, filePath] of LAYERS) {
+      it(`invalid JSON in the ${layer} file fails the resolution, naming the file and not its content`, async () => {
+        setupMemfs({ [filePath]: '{"env": "very-secret-value"' });
+        const error = await resolve().then(
+          () => null,
+          (e: unknown) => (e instanceof Error ? e : null),
+        );
+        expect(error?.message).toContain(filePath);
+        expect(error?.message).not.toContain('very-secret-value');
+      });
+
+      it(`an empty or whitespace-only ${layer} file is an empty layer`, async () => {
+        for (const content of ['', ' \n ']) {
+          setupMemfs({ [filePath]: content });
+          expect((await resolve()).bashRules).toEqual({ deny: [], allow: [], ask: [] });
+        }
+      });
+    }
+
+    it('a bare relative filesystem deny in managed settings fails the resolution', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ sandbox: { filesystem: { denyRead: ['rel'] } } }),
+      });
+      await expect(resolve()).rejects.toThrow(DEFAULT_MANAGED_SETTINGS_PATH);
     });
 
-    it('a file that was never read (ENOENT throughout) does not appear in denyWrite', async () => {
-      setupMemfs({});
-      const result = await resolveEmbeddedAgentSandboxConfig({
-        username: 'alice',
-        projectPath: '/project',
-        lookupOsUserFn: fakeLookupOsUser(HOME),
-        runAsUserImpl: failingRunAsUser,
+    it('a bare relative filesystem allowWrite in managed settings is ignored', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ sandbox: { filesystem: { allowWrite: ['rel'] } } }),
       });
-      expect(result.filesystem.denyWrite).toEqual([]);
+      expect((await resolve()).filesystem.allowWrite).toEqual([]);
     });
   });
 
@@ -429,6 +478,27 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         const [context] = warns[0]! as [Record<string, unknown>, string];
         expect(context.files).toEqual([DEFAULT_MANAGED_SETTINGS_PATH]);
         expect(context.rules).toEqual([`${DEFAULT_MANAGED_SETTINGS_PATH}: Read(/etc/passwd)`]);
+      } finally {
+        logs.restore();
+      }
+    });
+
+    it('fires for a relative-form Write deny in the managed file', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ permissions: { deny: ['Write(/etc/passwd)'] } }),
+      });
+      const logs = captureServiceLogs('embedded-agent-sandbox-config');
+      try {
+        const { resolveEmbeddedAgentSandboxConfig: freshResolve } = await freshResolver();
+        await freshResolve({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          runAsUserImpl: failingRunAsUser,
+        });
+        expect(
+          logs.calls.filter((args) => String(args[1]).includes('relative-form Read/Edit permission rule path')),
+        ).toHaveLength(1);
       } finally {
         logs.restore();
       }

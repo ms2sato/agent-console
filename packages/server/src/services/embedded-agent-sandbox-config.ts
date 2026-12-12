@@ -2,8 +2,8 @@
  * Server-side reader for the Embedded Agent sandbox policy: reads Claude
  * Code's own `settings.json` hierarchy (managed, project-local, shared
  * project, user), feeds the raw text through the shared pure parse/merge
- * functions, and applies the self-widening mitigation (every settings file
- * this call actually read is added to `filesystem.denyWrite`).
+ * functions, and applies the self-widening mitigation (every candidate
+ * settings path is added to `filesystem.denyWrite`).
  *
  * Infrastructure only: nothing in this module (or its current callers)
  * acts on the resolved config. No ASRT, no enforcement.
@@ -14,11 +14,14 @@ import {
   mergeClaudeSettingsLayers,
   parseClaudeSettingsLayer,
   isRelativeManagedRuleForm,
+  parseSettingsObject,
   READ_RULE,
   EDIT_RULE,
+  WRITE_RULE,
   type EmbeddedAgentSandboxConfig,
   type ParsedSettingsLayer,
   type RulePathAnchors,
+  type SettingsLayerSource,
 } from '@agent-console/shared';
 import { isErrnoException } from '../lib/type-guards.js';
 import { createLogger } from '../lib/logger.js';
@@ -126,22 +129,15 @@ interface RelativeManagedRuleHit {
 /**
  * Scans ONE managed-tier file's raw JSON text for `permissions.allow` /
  * `permissions.deny` / `permissions.ask` entries that are `Read(<path>)` /
- * `Edit(<path>)` rules whose path argument is relative-form. `rawJson` of
- * `null` (file absent) or unparseable JSON yields no hits -- this is a
- * detection pass only, never a second source of truth for the actual
- * parse/merge (`parseClaudeSettingsLayer` already tolerates both
- * identically and is unaffected by this scan).
+ * `Edit(<path>)` / `Write(<path>)` rules whose path argument is relative-form.
+ * This is a detection pass only, never a second source of truth for the
+ * actual parse/merge; it reads the file through the same
+ * `parseSettingsObject`, so it treats absent and unusable content alike.
  */
 function collectRelativeManagedRules(rawJson: string | null, file: string): RelativeManagedRuleHit[] {
-  if (rawJson === null) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return [];
-  }
-  if (typeof parsed !== 'object' || parsed === null) return [];
-  const permissions = (parsed as Record<string, unknown>).permissions;
+  const parsed = parseSettingsObject(rawJson, file);
+  if (parsed === null) return [];
+  const permissions = parsed.permissions;
   if (typeof permissions !== 'object' || permissions === null) return [];
 
   const hits: RelativeManagedRuleHit[] = [];
@@ -151,7 +147,7 @@ function collectRelativeManagedRules(rawJson: string | null, file: string): Rela
     for (const entry of entries) {
       if (typeof entry !== 'string') continue;
       const readMatch = READ_RULE.exec(entry);
-      const editMatch = EDIT_RULE.exec(entry);
+      const editMatch = EDIT_RULE.exec(entry) ?? WRITE_RULE.exec(entry);
       const pathArg = readMatch?.[1] ?? editMatch?.[1];
       if (pathArg !== undefined && isRelativeManagedRuleForm(pathArg)) {
         hits.push({ file, rule: entry });
@@ -241,16 +237,18 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
  *   `git` subprocess is spawned for this).
  *
  * **Self-widening mitigation (owner-accepted 2026-11-30)**: after merging,
- * the absolute path of every settings file this call ACTUALLY SUCCEEDED in
- * reading (managed base, each drop-in, project-local, project-shared, user
- * -- whichever existed) is unconditionally added to `filesystem.denyWrite`.
- * This replicates Claude Code's own "Protected paths" sandbox feature for
- * the gateway (PR C) / `openai-api` (PR E) paths, which do not go through
+ * every CANDIDATE settings path is unconditionally added to
+ * `filesystem.denyWrite`: the managed base file, the managed drop-in
+ * directory, project-local, project-shared and user -- whether or not it
+ * exists, because creating one changes the effective settings. ASRT blocks
+ * creating a listed path that does not exist, so `.claude/` itself needs no
+ * entry. This replicates Claude Code's own "Protected paths" sandbox feature
+ * for the gateway (PR C) / `openai-api` (PR E) paths, which do not go through
  * Claude Code's native sandbox and so get no such protection for free. Two
  * scope gaps, both open items for later PRs: (1) narrower than the native
  * feature, which covers "most of `~/.claude`'s contents" plus
- * `~/.claude.json` / `.credentials.json`, not just the files actually read
- * here; (2) does not reach the in-process Write/Edit tool at all -- ASRT's
+ * `~/.claude.json` / `.credentials.json`, not just the settings files;
+ * (2) does not reach the in-process Write/Edit tool at all -- ASRT's
  * `filesystem.denyWrite` confines subprocess (Bash-shaped) execution only.
  * An embedded agent can still edit its own user/project/project-local
  * settings files via its own in-process tool calls, which is an
@@ -269,7 +267,6 @@ export async function resolveEmbeddedAgentSandboxConfig(
     lookupOsUserFn = lookupOsUser,
   } = opts;
 
-  const readPaths: string[] = [];
   const layers: ParsedSettingsLayer[] = [];
 
   const homeDir = await resolveHomeDir(username, lookupOsUserFn);
@@ -291,8 +288,12 @@ export async function resolveEmbeddedAgentSandboxConfig(
   const relativeManagedRuleHits: RelativeManagedRuleHit[] = [];
 
   const managedRaw = await readFileDirectOrNull(managedSettingsPath);
-  if (managedRaw !== null) readPaths.push(managedSettingsPath);
-  layers.push(parseClaudeSettingsLayer(managedRaw, anchorsFor(path.dirname(managedSettingsPath))));
+  layers.push(
+    parseClaudeSettingsLayer(managedRaw, anchorsFor(path.dirname(managedSettingsPath)), {
+      kind: 'managed',
+      filePath: managedSettingsPath,
+    }),
+  );
   relativeManagedRuleHits.push(...collectRelativeManagedRules(managedRaw, managedSettingsPath));
 
   const dropInAnchors = anchorsFor(path.dirname(managedSettingsDropInDir));
@@ -300,8 +301,7 @@ export async function resolveEmbeddedAgentSandboxConfig(
   for (const name of dropInNames) {
     const dropInPath = path.join(managedSettingsDropInDir, name);
     const raw = await readFileDirectOrNull(dropInPath);
-    if (raw !== null) readPaths.push(dropInPath);
-    layers.push(parseClaudeSettingsLayer(raw, dropInAnchors));
+    layers.push(parseClaudeSettingsLayer(raw, dropInAnchors, { kind: 'managed', filePath: dropInPath }));
     relativeManagedRuleHits.push(...collectRelativeManagedRules(raw, dropInPath));
   }
 
@@ -316,20 +316,25 @@ export async function resolveEmbeddedAgentSandboxConfig(
   // `projectPath`. The user layer's anchor IS the folder the settings file
   // itself sits in (`path.dirname(userSettingsPath)`, i.e.
   // `homeDir + '/.claude'`) -- that layer is NOT symmetric with the other two.
-  const pathsAndAnchors: Array<[absPath: string, anchors: RulePathAnchors]> = [
-    [projectLocalPath, anchorsFor(projectPath)],
-    [projectSharedPath, anchorsFor(projectPath)],
-    [userSettingsPath, anchorsFor(path.dirname(userSettingsPath))],
+  const userAndProjectLayers: Array<[source: SettingsLayerSource, anchors: RulePathAnchors]> = [
+    [{ kind: 'project-local', filePath: projectLocalPath }, anchorsFor(projectPath)],
+    [{ kind: 'project', filePath: projectSharedPath }, anchorsFor(projectPath)],
+    [{ kind: 'user', filePath: userSettingsPath }, anchorsFor(path.dirname(userSettingsPath))],
   ];
-  for (const [absPath, anchors] of pathsAndAnchors) {
-    const raw = await readAbsoluteFileAsUser(absPath, username, runAsUserImpl);
-    if (raw !== null) readPaths.push(absPath);
-    layers.push(parseClaudeSettingsLayer(raw, anchors));
+  for (const [source, anchors] of userAndProjectLayers) {
+    const raw = await readAbsoluteFileAsUser(source.filePath, username, runAsUserImpl);
+    layers.push(parseClaudeSettingsLayer(raw, anchors, source));
   }
 
   warnOnRelativeManagedRules(relativeManagedRuleHits);
 
   // `layers` is already highest-precedence first: managed tier (base, then
   // drop-ins), project-local, project-shared, user.
-  return mergeClaudeSettingsLayers(layers, readPaths);
+  return mergeClaudeSettingsLayers(layers, [
+    managedSettingsPath,
+    managedSettingsDropInDir,
+    projectLocalPath,
+    projectSharedPath,
+    userSettingsPath,
+  ]);
 }

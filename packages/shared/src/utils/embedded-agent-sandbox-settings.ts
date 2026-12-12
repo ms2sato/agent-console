@@ -8,10 +8,16 @@
  * Settings layers, highest to lowest precedence: managed > project-local >
  * shared project > user (command-line `--settings` is not applicable here).
  * Scalar keys: the highest-precedence layer that defines the key wins. List
- * keys are unioned across every layer, never replaced. A broken
- * (unparseable) settings file is skipped as a whole; an individual invalid
- * entry inside an otherwise-valid file is skipped, the rest of the file
- * still applies.
+ * keys are unioned across every layer, never replaced.
+ *
+ * A restriction that cannot be enforced is never dropped silently: it is
+ * either translated or parsing throws {@link SandboxSettingsError}. That
+ * covers a file that is not a JSON object (an empty or whitespace-only file
+ * is an empty layer), a deny-side key with the wrong shape, a deny rule for a
+ * modeled tool in an unrecognized form, a filesystem deny with no resolvable
+ * base, and a write-side deny using a glob the sandbox runtime does not
+ * enforce. Allow-side entries that cannot be used are ignored, which only
+ * makes the policy narrower.
  */
 
 /** Resolved sandbox policy, after merging every settings layer. */
@@ -73,20 +79,80 @@ export interface ParsedSettingsLayer {
   bashRules: { deny: string[]; allow: string[]; ask: string[] };
 }
 
+/** Which tier of the settings hierarchy a file belongs to. */
+export type SettingsLayerKind = 'managed' | 'project-local' | 'project' | 'user';
+
+export interface SettingsLayerSource {
+  kind: SettingsLayerKind;
+  /** Absolute path of the settings file, for error messages. */
+  filePath: string;
+}
+
+export class SandboxSettingsError extends Error {
+  readonly filePath: string;
+
+  constructor(filePath: string, detail: string) {
+    super(`Cannot apply the settings in ${filePath}: ${detail}`);
+    this.name = 'SandboxSettingsError';
+    this.filePath = filePath;
+  }
+}
+
+/**
+ * Copy of `containsGlobChars` from `@anthropic-ai/sandbox-runtime` 0.0.83,
+ * `dist/sandbox/sandbox-utils.js`. A copy because this package is bundled for
+ * the browser and the function is not part of the runtime's public API; a
+ * server test compares the two.
+ */
+export function containsGlobChars(pathPattern: string): boolean {
+  return (
+    pathPattern.includes('*') ||
+    pathPattern.includes('?') ||
+    pathPattern.includes('[') ||
+    pathPattern.includes(']')
+  );
+}
+
+/**
+ * Parses one settings file's text. `null` (absent), empty and whitespace-only
+ * content give `null`. Anything else that is not a JSON object throws; the
+ * error names the file and never carries its content.
+ */
+export function parseSettingsObject(rawJson: string | null, filePath: string): Record<string, unknown> | null {
+  if (rawJson === null || rawJson.trim() === '') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    // The parser's own message quotes the content, so it is not passed on.
+    throw new SandboxSettingsError(filePath, 'the file is not valid JSON');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new SandboxSettingsError(filePath, 'the file does not contain a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** A deny-side list: absent is empty; any other shape than an array of strings throws. */
+function readDenyList(value: unknown, key: string, filePath: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
+    throw new SandboxSettingsError(filePath, `"${key}" must be an array of strings`);
+  }
+  return value;
+}
+
+/** An allow-side list: whatever is not a string in an array is ignored. */
+function readAllowList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
 function emptyLayer(): ParsedSettingsLayer {
   return {
     filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
     network: { allowedDomains: [], deniedDomains: [] },
     bashRules: { deny: [], allow: [], ask: [] },
   };
-}
-
-/** Pushes every STRING entry of `value` (when an array) onto `target`; non-string entries are skipped, not fatal. */
-function pushStrings(target: string[], value: unknown): void {
-  if (!Array.isArray(value)) return;
-  for (const entry of value) {
-    if (typeof entry === 'string') target.push(entry);
-  }
 }
 
 /**
@@ -191,6 +257,66 @@ function resolveRulePath(rawPath: string, anchors: RulePathAnchors): string | nu
   return joinUnderAnchor(anchors.cwd, rawPath);
 }
 
+/** Resolves `.` and `..` segments and doubled or trailing slashes in an absolute path. */
+function normalizeAbsolutePath(absPath: string): string {
+  const segments: string[] = [];
+  for (const segment of absPath.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
+  }
+  return `/${segments.join('/')}`;
+}
+
+/**
+ * Resolves one `sandbox.filesystem.*` entry to a normalized absolute path, or
+ * `null` when the entry has no resolvable base. These keys do NOT follow the
+ * permission-rule prefixes of {@link resolveRulePath}. From the settings
+ * reference, "Sandbox path prefixes":
+ *
+ * > | `/` | Absolute path from filesystem root | `/tmp/build` stays `/tmp/build` |
+ * > | `~/` | Relative to home directory | `~/.kube` becomes `$HOME/.kube` |
+ * > | `./` or no prefix | Relative to the project root for project settings,
+ * >   or to `~/.claude` for user settings | ... |
+ * > The `//path` prefix for absolute paths also works. [...] This syntax
+ * > differs from Read and Edit permission rules.
+ *
+ * The reference does not cover relative paths in project-local settings
+ * (treated here as project settings, our choice) or in managed settings (no
+ * base). A relative entry whose normalized result leaves its base (`../x`) is
+ * accepted: the reference does not forbid it.
+ */
+function resolveFilesystemPath(entry: string, kind: SettingsLayerKind, anchors: RulePathAnchors): string | null {
+  if (entry === '') return null;
+  if (entry.startsWith('/')) return normalizeAbsolutePath(entry);
+  if (entry === '~' || entry.startsWith('~/')) return normalizeAbsolutePath(`${anchors.homeDir}/${entry.slice(2)}`);
+  if (entry.startsWith('~') || kind === 'managed') return null;
+  const base = kind === 'user' ? `${anchors.homeDir}/.claude` : anchors.cwd;
+  return normalizeAbsolutePath(`${base}/${entry}`);
+}
+
+const TRAILING_GLOBSTAR = /\/\*\*$/;
+
+/**
+ * The path to hand the sandbox runtime for a write-side deny. The runtime does
+ * not enforce a glob in a write deny, so only a trailing `/**` is accepted (it
+ * becomes the directory itself).
+ *
+ * The glob check applies to the entry AS WRITTEN (after stripping a trailing
+ * `/**`), not to the resolved path: a bracketed home or project directory must
+ * not refuse an otherwise plain entry, and an exact-path deny under such a
+ * directory is enforced.
+ */
+function toWriteDenyPath(written: string, resolved: string, ruleText: string, filePath: string): string {
+  if (containsGlobChars(written.replace(TRAILING_GLOBSTAR, ''))) {
+    throw new SandboxSettingsError(
+      filePath,
+      `the write deny "${ruleText}" uses a glob the sandbox cannot enforce (use an exact path or a trailing /**)`,
+    );
+  }
+  return resolved.replace(TRAILING_GLOBSTAR, '') || '/';
+}
+
 /**
  * Classifies a `Read(<path>)` / `Edit(<path>)` rule's raw path argument into
  * one of the four forms {@link resolveRulePath} resolves, WITHOUT resolving
@@ -225,15 +351,19 @@ export function isRelativeManagedRuleForm(rawPath: string): boolean {
 }
 
 /**
- * `Read(<path>)` / `Edit(<path>)` rule regexes, exported so a caller (the
+ * `Read(<path>)` / `Edit(<path>)` / `Write(<path>)` rule regexes, exported so a caller (the
  * managed-layer WARN-log check in `embedded-agent-sandbox-config.ts`) can
  * scan raw `permissions.allow`/`deny`/`ask` rule strings for their path
  * argument without duplicating this module's own rule-matching regex.
  */
 export const READ_RULE = /^Read\((.+)\)$/;
 export const EDIT_RULE = /^Edit\((.+)\)$/;
+export const WRITE_RULE = /^Write\((.+)\)$/;
 const WEBFETCH_DOMAIN_RULE = /^WebFetch\(domain:(.+)\)$/;
 const BASH_RULE = /^Bash\((.+)\)$/;
+
+/** Tools whose deny rules this module translates; a deny for any other tool is out of its reach. */
+const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
 
 /**
  * Translates one `permissions.allow` / `permissions.deny` / `permissions.ask`
@@ -243,7 +373,8 @@ const BASH_RULE = /^Bash\((.+)\)$/;
  * |---|---|
  * | `deny: ["Read(<path>)"]` | `filesystem.denyRead += <path>` |
  * | `allow: ["Read(<path>)"]` | `filesystem.allowRead += <path>` |
- * | `deny: ["Edit(<path>)"]` | `filesystem.denyRead += <path>` AND `filesystem.denyWrite += <path>` (safe-side: docs say Edit deny "blocks access" without specifying read vs write) |
+ * | `deny: ["Edit(<path>)"]`, `deny: ["Write(<path>)"]` | `filesystem.denyRead += <path>` AND `filesystem.denyWrite += <path>` (safe-side: docs say Edit deny "blocks access" without specifying read vs write; see {@link toWriteDenyPath} for the write side) |
+ * | `deny: ["Bash"]`, `ask: ["Bash"]` | `bashRules.<kind> += *` (matches every command) |
  * | `allow: ["Edit(<path>)"]` | `filesystem.allowWrite += <path>` |
  * | `deny: ["WebFetch(domain:<d>)"]` | `network.deniedDomains += <d>` (our own policy choice, not a confirmed native behavior) |
  * | `allow: ["WebFetch(domain:<d>)"]` | `network.allowedDomains += <d>` (same caveat) |
@@ -251,18 +382,22 @@ const BASH_RULE = /^Bash\((.+)\)$/;
  * | `allow: ["Bash(<pattern>)"]` | `bashRules.allow += <pattern>` |
  * | `ask: ["Bash(<pattern>)"]` | `bashRules.ask += <pattern>` |
  *
- * A `permissions.ask` entry that is NOT a `Bash(...)` rule is ignored (no
- * `ask`-side mapping is defined for `Read`/`Edit`/`WebFetch` in this PR).
- * Other rule forms (a bare `WebFetch(...)`, anything unrecognized) are
- * ignored -- deliberately permissive parsing, matching the documented
- * "individual invalid entry is skipped" behavior.
+ * A `permissions.ask` entry that is not `Bash` / `Bash(...)` is ignored (no
+ * `ask`-side mapping is defined for the other tools). An unrecognized `deny`
+ * entry for a modeled tool throws. Unrecognized `allow` entries, and entries
+ * for other tools, are ignored.
  */
 function applyPermissionRule(
   layer: ParsedSettingsLayer,
   kind: 'allow' | 'deny' | 'ask',
   rule: string,
   anchors: RulePathAnchors,
+  filePath: string,
 ): void {
+  if (rule === 'Bash' && kind !== 'allow') {
+    layer.bashRules[kind].push('*');
+    return;
+  }
   const bashMatch = BASH_RULE.exec(rule);
   if (bashMatch) {
     const pattern = bashMatch[1];
@@ -271,7 +406,7 @@ function applyPermissionRule(
     else layer.bashRules.ask.push(pattern);
     return;
   }
-  // No ask-side mapping is defined for Read/Edit/WebFetch in this PR.
+  // No ask-side mapping is defined for Read/Edit/Write/WebFetch.
   if (kind === 'ask') return;
 
   const readMatch = READ_RULE.exec(rule);
@@ -282,13 +417,13 @@ function applyPermissionRule(
     else layer.filesystem.allowRead.push(path);
     return;
   }
-  const editMatch = EDIT_RULE.exec(rule);
+  const editMatch = EDIT_RULE.exec(rule) ?? (kind === 'deny' ? WRITE_RULE.exec(rule) : null);
   if (editMatch) {
     const path = resolveRulePath(editMatch[1], anchors);
     if (path === null) return;
     if (kind === 'deny') {
+      layer.filesystem.denyWrite.push(toWriteDenyPath(editMatch[1], path, rule, filePath));
       layer.filesystem.denyRead.push(path);
-      layer.filesystem.denyWrite.push(path);
     } else {
       layer.filesystem.allowWrite.push(path);
     }
@@ -301,7 +436,9 @@ function applyPermissionRule(
     else layer.network.allowedDomains.push(domain);
     return;
   }
-  // Unrecognized rule form: deliberately ignored, not fatal.
+  if (kind === 'deny' && MODELED_TOOLS.has(rule.split('(')[0].trim())) {
+    throw new SandboxSettingsError(filePath, `the deny rule "${rule}" is not in a form that can be enforced`);
+  }
 }
 
 function applyPermissionRules(
@@ -309,41 +446,33 @@ function applyPermissionRules(
   kind: 'allow' | 'deny' | 'ask',
   value: unknown,
   anchors: RulePathAnchors,
+  filePath: string,
 ): void {
-  if (!Array.isArray(value)) return;
-  for (const entry of value) {
-    if (typeof entry === 'string') applyPermissionRule(layer, kind, entry, anchors);
-  }
+  const rules = kind === 'allow' ? readAllowList(value) : readDenyList(value, `permissions.${kind}`, filePath);
+  for (const rule of rules) applyPermissionRule(layer, kind, rule, anchors, filePath);
 }
 
 /**
- * Tolerant parse of one settings layer's raw JSON text: an unparseable
- * string (or `null`, meaning "the file does not exist") returns an
- * all-empty layer -- the whole-file-skip rule. Parses BOTH the `sandbox.*`
- * block and the `permissions.allow` / `permissions.deny` arrays. An
- * individual malformed entry inside either is skipped, not fatal. Never
- * throws.
+ * Parses one settings layer's raw JSON text into both the `sandbox.*` block
+ * and the `permissions.*` arrays. Content that is absent, empty or whitespace
+ * only gives an all-empty layer. Throws {@link SandboxSettingsError} for the
+ * cases listed in this module's header.
  *
  * `anchors` is this layer's {@link RulePathAnchors} -- required, since every
- * `Read(<path>)` / `Edit(<path>)` permission-rule path is resolved to an
- * absolute path at parse time (see {@link resolveRulePath}'s doc comment for
- * the measured per-form, per-layer resolution rules). The caller picks
- * `slashAnchorDir` per layer and `homeDir` / `cwd` once per resolution call.
+ * permission-rule path and `sandbox.filesystem.*` path is resolved to an
+ * absolute path at parse time. The caller picks `slashAnchorDir` per layer
+ * and `homeDir` / `cwd` (the project root) once per resolution call.
+ * `source` names the layer and its file.
  */
-export function parseClaudeSettingsLayer(rawJson: string | null, anchors: RulePathAnchors): ParsedSettingsLayer {
+export function parseClaudeSettingsLayer(
+  rawJson: string | null,
+  anchors: RulePathAnchors,
+  source: SettingsLayerSource,
+): ParsedSettingsLayer {
   const layer = emptyLayer();
-  if (rawJson === null) return layer;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    // Whole-file-skip: an unparseable layer contributes nothing, but
-    // sibling layers must still be merged normally by the caller.
-    return layer;
-  }
-  if (typeof parsed !== 'object' || parsed === null) return layer;
-  const obj = parsed as Record<string, unknown>;
+  const { kind, filePath } = source;
+  const obj = parseSettingsObject(rawJson, filePath);
+  if (obj === null) return layer;
 
   const sandbox = obj.sandbox;
   if (typeof sandbox === 'object' && sandbox !== null) {
@@ -354,26 +483,42 @@ export function parseClaudeSettingsLayer(rawJson: string | null, anchors: RulePa
     const filesystem = s.filesystem;
     if (typeof filesystem === 'object' && filesystem !== null) {
       const f = filesystem as Record<string, unknown>;
-      pushStrings(layer.filesystem.denyRead, f.denyRead);
-      pushStrings(layer.filesystem.allowRead, f.allowRead);
-      pushStrings(layer.filesystem.allowWrite, f.allowWrite);
-      pushStrings(layer.filesystem.denyWrite, f.denyWrite);
+      for (const key of ['denyRead', 'denyWrite'] as const) {
+        const name = `sandbox.filesystem.${key}`;
+        for (const entry of readDenyList(f[key], name, filePath)) {
+          const resolved = resolveFilesystemPath(entry, kind, anchors);
+          if (resolved === null) {
+            throw new SandboxSettingsError(filePath, `the "${name}" entry "${entry}" has no resolvable path`);
+          }
+          layer.filesystem[key].push(
+            key === 'denyWrite' ? toWriteDenyPath(entry, resolved, entry, filePath) : resolved,
+          );
+        }
+      }
+      for (const key of ['allowRead', 'allowWrite'] as const) {
+        for (const entry of readAllowList(f[key])) {
+          const resolved = resolveFilesystemPath(entry, kind, anchors);
+          if (resolved !== null) layer.filesystem[key].push(resolved);
+        }
+      }
     }
 
     const network = s.network;
     if (typeof network === 'object' && network !== null) {
       const n = network as Record<string, unknown>;
-      pushStrings(layer.network.allowedDomains, n.allowedDomains);
-      pushStrings(layer.network.deniedDomains, n.deniedDomains);
+      layer.network.allowedDomains.push(...readAllowList(n.allowedDomains));
+      layer.network.deniedDomains.push(
+        ...readDenyList(n.deniedDomains, 'sandbox.network.deniedDomains', filePath),
+      );
     }
   }
 
   const permissions = obj.permissions;
   if (typeof permissions === 'object' && permissions !== null) {
     const p = permissions as Record<string, unknown>;
-    applyPermissionRules(layer, 'allow', p.allow, anchors);
-    applyPermissionRules(layer, 'deny', p.deny, anchors);
-    applyPermissionRules(layer, 'ask', p.ask, anchors);
+    applyPermissionRules(layer, 'allow', p.allow, anchors, filePath);
+    applyPermissionRules(layer, 'deny', p.deny, anchors, filePath);
+    applyPermissionRules(layer, 'ask', p.ask, anchors, filePath);
   }
 
   return layer;
@@ -385,7 +530,7 @@ export function parseClaudeSettingsLayer(rawJson: string | null, anchors: RulePa
  * `layers` MUST be passed highest-precedence first (managed, project-local,
  * shared-project, user): for the scalar `enabled` key, the first layer in
  * the array that defines it wins. List keys (`filesystem.*`, `network.*`)
- * are unioned across every layer, deduplicated. `extraDenyWritePaths` (the
+ * are unioned across every layer, deduplicated. `protectedPaths` (the
  * self-widening mitigation -- see the server-side reader's own doc
  * comment) is unioned into the result's `filesystem.denyWrite`
  * unconditionally, regardless of what any layer declares.
@@ -397,7 +542,7 @@ export function parseClaudeSettingsLayer(rawJson: string | null, anchors: RulePa
  */
 export function mergeClaudeSettingsLayers(
   layers: ParsedSettingsLayer[],
-  extraDenyWritePaths: string[],
+  protectedPaths: string[],
 ): EmbeddedAgentSandboxConfig {
   let enabled = false;
   let enabledResolved = false;
@@ -429,7 +574,7 @@ export function mergeClaudeSettingsLayers(
     for (const value of layer.bashRules.allow) bashAllow.add(value);
     for (const value of layer.bashRules.ask) bashAsk.add(value);
   }
-  for (const value of extraDenyWritePaths) denyWrite.add(value);
+  for (const value of protectedPaths) denyWrite.add(value);
 
   return {
     enabled,

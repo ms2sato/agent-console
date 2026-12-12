@@ -367,7 +367,7 @@ describe('shared index exports', () => {
       slashAnchorDir: '/project',
       homeDir: '/home/user',
       cwd: '/project',
-    });
+    }, { kind: 'project', filePath: '/project/.claude/settings.json' });
     const merged = mod.mergeClaudeSettingsLayers([layer], []);
     expect(merged.enabled).toBe(true);
   });
