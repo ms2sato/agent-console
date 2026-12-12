@@ -11,11 +11,11 @@
  * Precondition (checked before anything else in `run`, before even pausing):
  *   the session must have ZERO conditional wakeups. A session with any
  *   wakeup refuses the conversion outright -- the owner deletes them via
- *   `delete_conditional_wakeup` first. (Issue #2393: a condition-check
- *   process tree's cancellation on the previous owner's behalf is only
- *   best-effort; refusing to convert while any wakeup exists avoids ever
- *   needing to prove a process tree is gone before handing the worktree to
- *   the shared account.)
+ *   `delete_conditional_wakeup` first. A condition-check process tree's
+ *   cancellation on the previous owner's behalf is only best-effort;
+ *   refusing to convert while any wakeup exists avoids ever needing to
+ *   prove a process tree is gone before handing the worktree to the shared
+ *   account.
  *
  * Sequence (each numbered step is marked in `run`):
  *   1. pause if running, list the conditional wakeups (read only; always

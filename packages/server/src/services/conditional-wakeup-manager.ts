@@ -203,8 +203,8 @@ interface StoredWakeup {
    * can await the SAME termination instead of re-signalling an
    * already-signalled process tree. Also set by `checkCondition`'s
    * natural-exit path, which runs the same group-verification-and-terminate
-   * pass after the leader exits on its own (Issue #2393), so a backgrounded
-   * group member left alive by the exited leader is still tracked here.
+   * pass after the leader exits on its own, so a backgrounded group member
+   * left alive by the exited leader is still tracked here.
    * `undefined` means "nothing has ever been signalled for this wakeup yet"
    * -- every reader treats that the same as `Promise.resolve(true)` via
    * `stored.pendingTermination ?? Promise.resolve(true)`, rather than this
