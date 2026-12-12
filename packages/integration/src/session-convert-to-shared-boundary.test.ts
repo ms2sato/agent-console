@@ -27,6 +27,8 @@
  * NOTE: packages/integration uses a FLAT sibling test layout (no __tests__/).
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+// Before every import whose graph reaches `fs`: what is loaded ahead of it keeps the real one.
+import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import * as path from 'path';
 import * as fsPromises from 'fs/promises';
 import * as os from 'os';
@@ -39,7 +41,6 @@ import {
   ensureTestAuthUser,
   TEST_AUTH_USER,
 } from '@agent-console/server/src/__tests__/test-utils';
-import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import { createTestContext, shutdownAppContext } from '@agent-console/server/src/app-context';
 import type { AppContext } from '@agent-console/server/src/app-context';
 import { createMockPtyFactory, createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';

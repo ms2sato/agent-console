@@ -212,17 +212,26 @@ function takeOutput(child: SpawnAsUserResult) {
   return child.subprocess.stdout.getReader();
 }
 
+/** Reads to the end of an output nobody uses, keeping nothing of it. */
+async function discardOutput(output: ReturnType<typeof takeOutput>): Promise<void> {
+  try {
+    while (!(await output.read()).done);
+  } catch {
+    // A stream that broke has nothing more to say.
+  }
+}
+
 /** One side of a copy that was spawned. */
 interface SpawnedSide {
   side: CopySide;
   username: string;
   child: SpawnAsUserResult;
-  /** The group it reported; null until then. */
   /** What the line naming its group is marked with. */
   marker: string;
+  /** The group it reported; null until then. */
   pgid: number | null;
-  /** Of the archiving side: taken when it is spawned, read by the pump. */
-  archive?: ReturnType<typeof takeOutput>;
+  /** Its stdout, taken when it is spawned: the pump reads the archiving side's, the other's is discarded. */
+  output: ReturnType<typeof takeOutput>;
 }
 
 /** Ended means that its processes are confirmed gone; the wrapper's exit says nothing about that. */
@@ -985,14 +994,16 @@ export class ConversationCarryOver {
         if (!child) await this.recordEnded(copy, [side]);
       }
       if (!child) return null;
-      const spawned: SpawnedSide = { side, username, child, marker, pgid: null };
+      // Before anything is awaited: Bun reads a child's output that has no
+      // reader into memory without limit, and holds it back only once one is taken.
+      const spawned: SpawnedSide = { side, username, child, marker, pgid: null, output: takeOutput(child) };
       sides.push(spawned);
       if (side === 'archive') {
-        // Before anything is awaited: Bun reads a child's output that has no
-        // reader into memory without limit, and holds it back only once one is taken.
-        spawned.archive = takeOutput(child);
         // The archiving side is fed nothing.
         endStdinSafely(child);
+      } else {
+        // Not awaited: whatever a login profile writes there must not decide when the copy is over.
+        void discardOutput(spawned.output);
       }
 
       const group = await readProcessGroupLine(child.subprocess.stderr, marker, pgidMs);
@@ -1014,7 +1025,7 @@ export class ConversationCarryOver {
       if (!sink) return 'timed out';
 
       const pump = async (): Promise<void> => {
-        const reader = source.spawned.archive!;
+        const reader = source.spawned.output;
         const { stdin } = sink.spawned.child;
         try {
           for (;;) {
@@ -1045,7 +1056,6 @@ export class ConversationCarryOver {
         source.stderr,
         sink.spawned.child.subprocess.exited,
         sink.stderr,
-        new Response(sink.spawned.child.subprocess.stdout).text(),
       ]);
       if (sinkExit !== 0) return `extract exit code ${sinkExit}: ${sinkErr.trim().slice(0, 500)}`;
       if (sourceExit !== 0) return `archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`;
@@ -1077,7 +1087,7 @@ export class ConversationCarryOver {
     const processes = await Promise.all(sides.map((side) => this.endCopyProcess(side, !ranOut)));
     // Only now, so that the closing of the archive cannot pass for its end while
     // the receiving side is still there. Rejects when the stream already failed.
-    await Promise.all(sides.map((side) => side.archive?.cancel().catch(() => {})));
+    await Promise.all(sides.map((side) => side.output.cancel().catch(() => {})));
     return { error, processes };
   }
 

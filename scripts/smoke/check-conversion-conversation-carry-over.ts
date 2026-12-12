@@ -600,7 +600,10 @@ async function main(): Promise<number> {
   }
   const scratchRoot = scratchResult.path;
   const prevUmask = scratchResult.prevUmask;
-  const homeResult = await createDisposableMultiUserHome('ac-carry-over-smoke-home-', { group: SHARED_GROUP });
+  // A throw is handled as a refusal: the umask and the first scratch root must not be left behind.
+  const homeResult = await createDisposableMultiUserHome('ac-carry-over-smoke-home-', { group: SHARED_GROUP }).catch(
+    (err: unknown) => ({ ok: false as const, reason: errorText(err) }),
+  );
   if (!homeResult.ok) {
     process.umask(prevUmask);
     await rm(scratchRoot, { recursive: true, force: true }).catch(() => {});

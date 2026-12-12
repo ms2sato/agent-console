@@ -698,6 +698,90 @@ describe('ConversationCarryOver', () => {
     expect(await homes.files(TO)).toEqual(conversationFiles());
   }, 15_000);
 
+  // A login profile of the shared account can write any amount to stdout before the copy's command runs.
+  describe('what the receiving side writes to stdout', () => {
+    const FLOOD_CHUNKS = 32;
+
+    /**
+     * The receiving side's stdout replaced by one that never ends and yields a
+     * chunk only when a reader asks, so that what was taken from it can be counted.
+     */
+    function flooding() {
+      const flood = { taken: 0, cancelled: false };
+      const stdout = new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            await Bun.sleep(1);
+            flood.taken += 1;
+            controller.enqueue(new Uint8Array(64 * 1024));
+          },
+          cancel() {
+            flood.cancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const spawnAsUserImpl: typeof homes.spawnAsUserImpl = (opts) => {
+        const child = homes.spawnAsUserImpl(opts);
+        if (!opts.command.includes('-xpf -')) return child;
+        return {
+          ...child,
+          subprocess: new Proxy(child.subprocess, {
+            get: (real, key) => {
+              if (key === 'stdout') return stdout;
+              const value: unknown = Reflect.get(real, key);
+              return typeof value === 'function' ? value.bind(real) : value;
+            },
+          }),
+        };
+      };
+      return { flood, spawnAsUserImpl };
+    }
+
+    /** Holds the record of the receiving side's group until the flood was taken, then runs `then`. */
+    function recordingAfter(flood: { taken: number }, then: () => void) {
+      const seen = { takenBeforeRecorded: 0 };
+      class Delayed extends ConversionManifestStore {
+        override async append(entries: Parameters<ConversionManifestStore['append']>[0]): Promise<void> {
+          if (entries.some((entry) => 'kind' in entry && entry.kind === 'copy-started' && entry.side === 'extract')) {
+            const deadline = Date.now() + 2_000;
+            while (flood.taken < FLOOD_CHUNKS && Date.now() < deadline) await Bun.sleep(5);
+            seen.takenBeforeRecorded = flood.taken;
+            then();
+          }
+          await super.append(entries);
+        }
+      }
+      return { seen, manifest: new Delayed(path.join(homes.root, 'manifests')) };
+    }
+
+    it('is read from the moment the process is spawned, and never decides when the copy is over', async () => {
+      await seedConversation();
+      const { flood, spawnAsUserImpl } = flooding();
+      const { seen, manifest } = recordingAfter(flood, () => {});
+
+      await carryKept([agent()], carryOver({ spawnAsUserImpl, manifest, timeouts: { copyMs: 8_000 } }));
+
+      expect(seen.takenBeforeRecorded).toBeGreaterThanOrEqual(FLOOD_CHUNKS);
+      expect(flood.cancelled).toBe(true);
+      expect(await homes.files(TO)).toEqual(conversationFiles());
+    }, 15_000);
+
+    it('is read also when the side cannot be started', async () => {
+      await seedConversation();
+      const { flood, spawnAsUserImpl } = flooding();
+      const { seen, manifest } = recordingAfter(flood, () => {
+        throw new Error('disk full');
+      });
+
+      const message = await failure(carry([agent()], carryOver({ spawnAsUserImpl, manifest })));
+
+      expect(message).toContain('disk full');
+      expect(seen.takenBeforeRecorded).toBeGreaterThanOrEqual(FLOOD_CHUNKS);
+      expect(flood.cancelled).toBe(true);
+    }, 15_000);
+  });
+
   describe('resolveDirectories', () => {
     const resolve = (workers: CarryOverWorker[], overrides: Partial<ConversationCarryOverDeps> = {}) =>
       carryOver(overrides).resolveDirectories({

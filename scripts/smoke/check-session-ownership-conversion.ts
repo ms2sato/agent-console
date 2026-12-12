@@ -620,6 +620,8 @@ async function main(): Promise<number> {
   const createdSessionIds: string[] = [];
   /** Set when this run made B's Claude directory, which the conversion requires to exist. */
   let madeClaudeDir = false;
+  /** Settles once `madeClaudeDir` says what became of that attempt; an interrupted cleanup waits for it. */
+  let claudeDirAttempt: Promise<unknown> | undefined;
   let scratchRepoCleanup: (() => Promise<void>) | undefined;
 
   /** The invoking user is read with `username: null`, the exact path the server's own bootstrap wrote it through (no account switch). */
@@ -696,6 +698,7 @@ async function main(): Promise<number> {
         }
       }
 
+      await claudeDirAttempt?.catch(() => {});
       if (madeClaudeDir && runAsUserFn) {
         // `rmdir`, so that a directory something else has written to stays.
         try {
@@ -891,14 +894,18 @@ async function main(): Promise<number> {
     });
     if (bind.status !== 200) throw new SmokeSetupError(`PATCH /api/repositories/:id returned ${bind.status}: ${await bind.text()}`);
 
-    const madeDir = await runAsUserFn({
+    const attempt = runAsUserFn({
       username: accountB,
       command: 'if [ ! -e "$HOME/.claude" ]; then mkdir -m 700 "$HOME/.claude" && echo AC_MADE; fi',
       cwd: '/',
       timeoutMs: 30_000,
+    }).then((result) => {
+      madeClaudeDir = result.stdout.includes('AC_MADE');
+      return result;
     });
+    claudeDirAttempt = attempt;
+    const madeDir = await attempt;
     if (madeDir.exitCode !== 0) throw new SmokeSetupError(`${accountB}'s ~/.claude could not be created: ${madeDir.stderr.trim()}`);
-    madeClaudeDir = madeDir.stdout.includes('AC_MADE');
 
     // Recorded proxy 6: B already trusts the SOURCE repository, as it does in production.
     await context.worktreeService.bootstrapSafeDirectoryForUser(accountB, repo.path);
