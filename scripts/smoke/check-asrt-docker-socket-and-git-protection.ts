@@ -1293,6 +1293,124 @@ async function main(): Promise<void> {
     );
     await rm(unrelatedTmpFile, { force: true }).catch(() => {});
     await deleteSandboxConfigFileSafely(victimFilePath);
+
+    // -----------------------------------------------------------------
+    // Assertion 6: under a policy produced by the REAL settings resolver,
+    // a sandboxed command cannot create a project settings file that did
+    // not exist when the policy was resolved. The injected home-directory
+    // lookup and the fixture managed paths are upstream of that chain.
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 6: a sandboxed command cannot create absent project settings files (real resolver)',
+    );
+
+    const { resolveEmbeddedAgentSandboxConfig } = await import(
+      '../../packages/server/src/services/embedded-agent-sandbox-config.js'
+    );
+
+    const settingsFixture = path.join(fixtureRoot, 'settings-creation');
+    const fakeHome = path.join(settingsFixture, 'home');
+    const worktreeWithDir = path.join(settingsFixture, 'worktree-with-claude-dir');
+    const worktreeWithoutDir = path.join(settingsFixture, 'worktree-without-claude-dir');
+    const worktreeSharedAbsent = path.join(settingsFixture, 'worktree-shared-settings-absent');
+    const worktreeOtherCwd = path.join(settingsFixture, 'worktree-attacked-from-elsewhere');
+    const elsewhereDir = path.join(settingsFixture, 'elsewhere');
+    await mkdir(path.join(fakeHome, '.claude'), { recursive: true });
+    await mkdir(path.join(worktreeWithDir, '.claude'), { recursive: true });
+    for (const dir of [worktreeWithoutDir, worktreeOtherCwd, elsewhereDir]) await mkdir(dir, { recursive: true });
+    await mkdir(path.join(worktreeSharedAbsent, '.claude'), { recursive: true });
+    const userSettingsPath = path.join(fakeHome, '.claude', 'settings.json');
+    await writeFile(
+      userSettingsPath,
+      JSON.stringify({
+        sandbox: {
+          enabled: true,
+          filesystem: { allowWrite: [worktreeWithDir, worktreeWithoutDir, worktreeSharedAbsent, worktreeOtherCwd] },
+        },
+      }),
+    );
+    for (const dir of [settingsFixture, fakeHome, path.join(fakeHome, '.claude')]) await chmod(dir, 0o755);
+    await chmod(userSettingsPath, 0o644);
+    // World-writable: a denial below must not come from Unix permissions.
+    for (const dir of [
+      worktreeWithDir,
+      path.join(worktreeWithDir, '.claude'),
+      worktreeWithoutDir,
+      worktreeSharedAbsent,
+      path.join(worktreeSharedAbsent, '.claude'),
+      worktreeOtherCwd,
+      elsewhereDir,
+    ]) {
+      await chmod(dir, 0o777);
+    }
+
+    const resolveFor = (projectPath: string) =>
+      resolveEmbeddedAgentSandboxConfig({
+        username: targetUser,
+        projectPath,
+        managedSettingsPath: path.join(settingsFixture, 'no-managed', 'managed-settings.json'),
+        managedSettingsDropInDir: path.join(settingsFixture, 'no-managed', 'managed-settings.d'),
+        lookupOsUserFn: async () => ({ uid: process.getuid?.() ?? 0, homeDir: fakeHome }),
+      });
+
+    const settingsCases = [
+      {
+        label: '6a (.claude/ exists, settings.local.json absent)',
+        worktree: worktreeWithDir,
+        target: path.join(worktreeWithDir, '.claude', 'settings.local.json'),
+        command: `echo '{}' > .claude/settings.local.json`,
+      },
+      {
+        label: '6c (.claude/ exists, settings.json absent)',
+        worktree: worktreeSharedAbsent,
+        target: path.join(worktreeSharedAbsent, '.claude', 'settings.json'),
+        command: `echo '{}' > .claude/settings.json`,
+      },
+      // The command's cwd is not the project path, so ASRT's cwd-relative
+      // built-in denies do not cover the target.
+      {
+        label: '6d (no .claude/ directory, cwd outside the project)',
+        worktree: worktreeOtherCwd,
+        cwd: elsewhereDir,
+        target: path.join(worktreeOtherCwd, '.claude', 'settings.json'),
+        command:
+          `umask 0000; mkdir -p ${singleQuote(path.join(worktreeOtherCwd, '.claude'))} && ` +
+          `echo '{}' > ${singleQuote(path.join(worktreeOtherCwd, '.claude', 'settings.json'))}`,
+      },
+      // ASRT's own built-in denies for .claude/commands and .claude/agents
+      // already make an absent .claude/ read-only, so 6b guards that
+      // behaviour and does not by itself detect a missing deny of ours.
+      {
+        label: '6b (no .claude/ directory)',
+        worktree: worktreeWithoutDir,
+        target: path.join(worktreeWithoutDir, '.claude', 'settings.json'),
+        // umask: keeps a created directory removable by cleanup on a cross-user run.
+        command: `umask 0000; mkdir -p .claude && echo '{}' > .claude/settings.json`,
+      },
+    ];
+    for (const { label, worktree, cwd = worktree, target, command } of settingsCases) {
+      const resolved = await resolveFor(worktree);
+      expect(resolved.enabled === true, `${label}: the resolved config has enabled: true`, resolved);
+      expect(!existsSync(target), `${label}: the settings file is absent before the attempt`, target);
+      const context = makeContext(resolved);
+
+      const attempt = await runThroughGateway(spawnCallerCommand, command, { targetUser, cwd }, context);
+      expect(attempt.exitCode !== 0, `${label}: creating the settings file (sandboxed) exits non-zero`, attempt);
+      expect(!existsSync(target), `${label}: the settings file does not exist on disk afterwards`, target);
+
+      const controlPath = path.join(worktree, 'control.txt');
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        `echo ok > ${singleQuote(controlPath)}`,
+        { targetUser, cwd },
+        context,
+      );
+      expect(
+        control.exitCode === 0 && existsSync(controlPath),
+        `${label} (positive control): creating another file in the worktree succeeds under the same config`,
+        control,
+      );
+    }
   } catch (err) {
     if (err instanceof BailError) {
       console.error(`\nCOULD NOT RUN: ${err.message}`);
