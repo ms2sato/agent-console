@@ -1270,6 +1270,18 @@ async function main(): Promise<number> {
           await resumeGate;
           return baseDeps.resumeSession(sessionId);
         },
+        // Both instances share this one `gatedDeps` object, so without this
+        // override they'd also share the real shared session-lifecycle lock.
+        // Since PR #2401 added that lock to `convert()`, the second instance
+        // to call `convert()` would be rejected by the lock itself,
+        // synchronously, before it ever reaches `bootstrapSafeDirectory` --
+        // so it would never reach the barrier above, `reachedBarrier` would
+        // never hit 2, and the whole scenario would hang waiting on it. This
+        // scenario exists specifically to prove the DB-level compare-and-set
+        // alone decides the winner, independent of the lock, so the lock is
+        // bypassed here rather than left to referee the race.
+        acquireLifecycleLock: (): boolean => true,
+        releaseLifecycleLock: (): void => {},
       };
       const first: SessionOwnershipConversionService = new ConversionServiceClass(gatedDeps);
       const second: SessionOwnershipConversionService = new ConversionServiceClass(gatedDeps);
@@ -1285,7 +1297,19 @@ async function main(): Promise<number> {
       const loserSettled = await waitFor(() => (outcomes.length > 0 ? true : undefined), 60_000);
       const heldSnapshot = [...outcomes];
       openResumeGate();
-      await Promise.all(racers);
+      // Each element of `racers` is `.then(onFulfilled, onRejected)` with both
+      // handlers pushing to `outcomes` and returning void, so the mapped
+      // promise itself never rejects -- it only resolves once the underlying
+      // `convert()` call has settled. A regression that makes a racer hang
+      // (e.g. the lock bypass above silently stops working) would otherwise
+      // hang this whole smoke run with no diagnostic, so bound the wait.
+      const allSettledOrTimeout = Promise.race([
+        Promise.all(racers).then(() => 'settled' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 30_000)),
+      ]);
+      if ((await allSettledOrTimeout) === 'timeout') {
+        throw new Error(`(e2) not all racers settled within 30000ms; outcomes so far: ${JSON.stringify(outcomes)}`);
+      }
       check(
         loserSettled === true && heldSnapshot.length === 1 && heldSnapshot[0].status === 'rejected',
         'the first racer to settle is the loser, rejected while the winner is still held before its resume',
