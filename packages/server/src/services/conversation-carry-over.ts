@@ -29,6 +29,7 @@ import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-
 import {
   CLAUDE_HOME_ASSIGNMENT,
   SCRIPT_END_MARKER,
+  findStartedConversations,
   resolveConversationTip,
   runMarkedScript,
   type ConversationTip,
@@ -95,6 +96,8 @@ export interface CarryOverInput {
   cwd: string;
   /** Whether the session's row still names the previous owner, read when asked. */
   isOwnedByPreviousOwner: () => Promise<boolean>;
+  /** Epoch milliseconds from before the running CLIs' records were read; see `refuseStartedSince`. */
+  resolvedSince: number;
 }
 
 export interface CarriedConversations {
@@ -135,6 +138,15 @@ interface Conversation {
   projectDirName: string;
   sessionId: string;
 }
+
+type Engine = 'claude-sdk' | 'terminal';
+
+/** What one worker needs: the id it keeps as it is, or a conversation to copy. */
+type WorkerPlan = {
+  worker: CarryOverWorker;
+  /** Whether the transcripts were consulted. */
+  resolved: boolean;
+} & ({ copy: null; sdkSessionId: string | null } | { copy: { engine: Engine; conversation: Conversation } });
 
 /** One archive unpacked into one staging directory. */
 interface Copy {
@@ -259,9 +271,11 @@ export class ConversationCarryOver {
     // Outside the `try`: its cleanup forgets the record, which must survive a failure to clear it.
     await this.clearLeftovers(input);
     try {
-      for (const worker of input.workers) {
-        sdkSessionIds.set(worker.id, await this.carryWorker(worker, input, run));
-      }
+      // Everything is resolved before anything is copied.
+      const plans: WorkerPlan[] = [];
+      for (const worker of input.workers) plans.push(await this.planWorker(worker, input));
+      await this.refuseStartedSince(plans, input);
+      for (const plan of plans) sdkSessionIds.set(plan.worker.id, await this.carryPlan(plan, input, run));
     } catch (err) {
       await this.removeRun(run);
       if (err instanceof ConversationCarryOverError) throw err;
@@ -274,21 +288,21 @@ export class ConversationCarryOver {
     };
   }
 
-  /** Returns the id the worker must hold; records what it copied in `run`. */
-  private async carryWorker(worker: CarryOverWorker, input: CarryOverInput, run: Run): Promise<string | null> {
+  private async planWorker(worker: CarryOverWorker, input: CarryOverInput): Promise<WorkerPlan> {
     const storedId = worker.sdkSessionId;
     const fail = (reason: string) => new ConversationCarryOverError(`worker ${worker.id}: ${reason}`);
+    const keep = (sdkSessionId: string | null, resolved = false) => ({ worker, resolved, copy: null, sdkSessionId });
     // Already marked to start a new conversation: there is nothing to copy.
-    if (isFreshStartSdkSessionId(storedId)) return storedId;
+    if (isFreshStartSdkSessionId(storedId)) return keep(storedId);
 
-    let engine: 'openai-api' | 'claude-sdk' | 'terminal' = 'terminal';
+    let engine: Engine = 'terminal';
     if (worker.type === 'embedded-agent') {
       const embeddedEngine = this.deps.getEmbeddedEngine(worker.embeddedAgentId);
       if (!embeddedEngine) throw fail('its agent definition no longer exists');
       // Rebuilt from the transcript the server itself holds.
-      if (embeddedEngine === 'openai-api') return storedId;
+      if (embeddedEngine === 'openai-api') return keep(storedId);
       // Never spoken to: no conversation.
-      if (storedId === null) return null;
+      if (storedId === null) return keep(null);
       engine = embeddedEngine;
     } else {
       const reason = this.findUncarriableReason([worker]);
@@ -300,8 +314,42 @@ export class ConversationCarryOver {
     if (tip.kind === 'no-conversation') {
       // A missing transcript of an embedded worker's reported id is a loss.
       if (engine !== 'terminal') throw fail(`the transcript of conversation ${storedId} was not found`);
-      return FRESH_START_SDK_SESSION_ID;
+      return keep(FRESH_START_SDK_SESSION_ID, true);
     }
+    return { worker, resolved: true, copy: { engine, conversation: tip } };
+  }
+
+  /**
+   * Refuses when a conversation nobody accounts for was started since the
+   * running CLIs were asked which one they are in: a `/clear` in between would
+   * otherwise leave the newer one behind. Run while the session is paused.
+   */
+  private async refuseStartedSince(plans: WorkerPlan[], input: CarryOverInput): Promise<void> {
+    if (!plans.some((plan) => plan.resolved)) return;
+    const conversations = plans.flatMap((plan) => (plan.copy === null ? [] : [plan.copy.conversation]));
+    const started = await findStartedConversations({
+      username: input.fromUsername,
+      projectDirNames: conversations.map((conversation) => conversation.projectDirName),
+      cwd: input.cwd,
+      since: input.resolvedSince,
+      explained: new Set(conversations.map((conversation) => conversation.sessionId)),
+      timeoutMs: this.scriptTimeoutMs,
+      runAsUserImpl: this.deps.runAsUserImpl,
+    });
+    if (!started.ok) {
+      throw new ConversationCarryOverError(`it could not be checked for a conversation started meanwhile (${started.reason})`);
+    }
+    if (started.ids.length > 0) {
+      logger.warn({ sessionId: input.sessionId, ids: started.ids }, 'A conversation was started while the conversion was starting');
+      throw new ConversationCarryOverError('the conversation changed while the conversion was starting; retry');
+    }
+  }
+
+  /** Returns the id the worker must hold; records what it copied in `run`. */
+  private async carryPlan(plan: WorkerPlan, input: CarryOverInput, run: Run): Promise<string | null> {
+    if (plan.copy === null) return plan.sdkSessionId;
+    const { engine, conversation: tip } = plan.copy;
+    const fail = (reason: string) => new ConversationCarryOverError(`worker ${plan.worker.id}: ${reason}`);
 
     await this.copyConversation(input, tip, run, fail);
 
@@ -329,7 +377,7 @@ export class ConversationCarryOver {
     conversation: Conversation,
     fail: (reason: string) => ConversationCarryOverError,
   ): Promise<string[]> {
-    const id = conversation.sessionId;
+    const id = shellEscape(conversation.sessionId);
     const transcript = transcriptPath(conversation);
     const script = [
       CLAUDE_HOME_ASSIGNMENT,
@@ -337,7 +385,7 @@ export class ConversationCarryOver {
       `t=${shellEscape(transcript)}`,
       '[ -r "$t" ] || exit 3',
       'echo "AC_ITEM:$t"',
-      `for p in ${shellEscape(`projects/${conversation.projectDirName}/${id}`)} file-history/${id} tasks/${id} todos/${id}*; do`,
+      `for p in ${shellEscape(`projects/${conversation.projectDirName}/${conversation.sessionId}`)} file-history/${id} tasks/${id} todos/${id}*; do`,
       '  if [ -e "$p" ]; then echo "AC_ITEM:$p"; fi',
       'done',
       // Shell snapshots live outside the conversation's own directories: only the referenced ones.
@@ -415,8 +463,21 @@ export class ConversationCarryOver {
     if (result === null) return;
     // Removing under a process that may still be writing would leave files behind unnoticed.
     copy.ended = result.stopped;
+    if (!result.stopped) await this.recordUnconfirmedStop(run, copy);
     const leftover = result.stopped ? '' : '; a copy process could not be confirmed to have ended, so its files were left in place';
     throw fail(`the conversation could not be copied to the shared account (${result.error}${leftover})`);
+  }
+
+  /** So that no later attempt takes the copy for one that ended. Never throws. */
+  private async recordUnconfirmedStop(run: Run, copy: Copy): Promise<void> {
+    const { sessionId, attemptId, account } = run;
+    try {
+      await this.manifest.append([
+        { sessionId, attemptId, account, staging: copy.staging, path: copy.items[0]!, stopUnconfirmed: true },
+      ]);
+    } catch (err) {
+      logger.error({ sessionId, err }, 'Could not record a copy process that was not confirmed to have ended');
+    }
   }
 
   /**
@@ -427,6 +488,15 @@ export class ConversationCarryOver {
   private async clearLeftovers({ sessionId, isOwnedByPreviousOwner }: CarryOverInput): Promise<void> {
     const entries = await this.manifest.read(sessionId);
     if (entries.length === 0) return;
+    if (entries.some((entry) => entry.stopUnconfirmed)) {
+      logger.error(
+        { sessionId },
+        'A copy process of an earlier conversion was never confirmed to have ended; check for it, then remove the conversion manifest',
+      );
+      throw new ConversationCarryOverError(
+        'a copy process of an earlier attempt was never confirmed to have ended, so nothing it left is removed; an administrator has to check for it',
+      );
+    }
     const copies = new Map<string, { account: string; copy: Copy }>();
     for (const entry of entries) {
       const key = `${entry.account}\n${entry.staging}`;
@@ -447,11 +517,11 @@ export class ConversationCarryOver {
   }
 
   private async removeRun(run: Run): Promise<void> {
+    // Cleanup never runs beside a copy that may still be writing; the record stays.
+    if (run.copies.some((copy) => !copy.ended)) return;
     let cleared = true;
     for (const copy of run.copies) {
-      // Its record stays, so that the next attempt clears it.
-      if (!copy.ended) cleared = false;
-      else cleared = (await this.runAsReceiver(run.account, uninstallScript(copy.staging, copy.items))) && cleared;
+      cleared = (await this.runAsReceiver(run.account, uninstallScript(copy.staging, copy.items))) && cleared;
     }
     if (cleared) await this.forgetManifest(run.sessionId);
   }
@@ -462,7 +532,7 @@ export class ConversationCarryOver {
   }
 
   private async dropStaging(run: Run): Promise<void> {
-    const staging = run.copies.filter((copy) => copy.ended).map((copy) => copy.staging);
+    const staging = run.copies.map((copy) => copy.staging);
     if (staging.length === 0) return;
     await this.runAsReceiver(run.account, dropStagingScript(staging));
   }
@@ -676,6 +746,14 @@ export class ConversationCarryOver {
   }
 }
 
+/**
+ * Defines `ac_plain <path relative to the home>`: false when a directory above
+ * that path, below the home itself, is a symbolic link. Nothing is installed or
+ * removed through one, as it can lead anywhere.
+ */
+const PLAIN_ANCESTORS_FUNCTION =
+  'ac_plain() { r=$1; a=$H; while :; do case "$r" in */*) ;; *) return 0 ;; esac; a="$a/${r%%/*}"; r=${r#*/}; [ ! -L "$a" ] || return 1; done; }';
+
 function dropStagingScript(staging: string[]): string {
   return [
     CLAUDE_HOME_ASSIGNMENT,
@@ -710,6 +788,11 @@ function extractScript(staging: string, items: string[]): string {
     'find "$S" -type f | while IFS= read -r f; do',
     `  case "\${f#"$S"/}" in ${patterns}) ;; *) printf 'refused entry outside the conversation: %s\\n' "$f" >&2; exit 5 ;; esac`,
     'done || exit 5',
+    PLAIN_ANCESTORS_FUNCTION,
+    // All of them first, so that a refusal installs nothing.
+    `for p in ${items.map(shellEscape).join(' ')}; do`,
+    '  ac_plain "$p" || { printf \'refused destination (a symbolic link above it): %s\\n\' "$p" >&2; exit 6; }',
+    'done',
     `for p in ${items.map(shellEscape).join(' ')}; do`,
     '  mkdir -p -- "$(dirname -- "$H/$p")" || exit 3',
     '  if [ -d "$S/$p" ]; then',
@@ -737,23 +820,28 @@ function extractScript(staging: string, items: string[]): string {
 function uninstallScript(staging: string, items: string[]): string {
   return [
     CLAUDE_HOME_ASSIGNMENT,
+    PLAIN_ANCESTORS_FUNCTION,
     `S="$H/"${shellEscape(staging)}`,
     'if [ -d "$S" ]; then',
+    '  left=0',
     `  for p in ${items.map(shellEscape).join(' ')}; do`,
     '    if [ -d "$S/$p" ]; then',
     '      ( cd "$S/$p" && find . -type f ) | {',
-    '        removed=0',
+    '        removed=0; kept=0',
     '        while IFS= read -r f; do',
-    '          if [ "$S/$p/$f" -ef "$H/$p/$f" ]; then rm -f -- "$H/$p/$f" || exit 3; removed=1; fi',
+    '          [ "$S/$p/$f" -ef "$H/$p/$f" ] || continue',
+    '          if ac_plain "$p/${f#./}"; then rm -f -- "$H/$p/$f" || exit 3; removed=1; else kept=1; fi',
     '        done',
     // `rmdir` refuses a directory that still holds something.
-    '        if [ "$removed" -eq 1 ]; then find "$H/$p" -depth -type d -exec rmdir -- {} \\; 2>/dev/null; fi',
-    '        :',
-    '      } || exit 3',
+    '        if [ "$removed" -eq 1 ] && ac_plain "$p/."; then find "$H/$p" -depth -type d -exec rmdir -- {} \\; 2>/dev/null; fi',
+    '        [ "$kept" -eq 0 ]',
+    '      } || left=1',
     '    elif [ "$S/$p" -ef "$H/$p" ]; then',
-    '      rm -f -- "$H/$p" || exit 3',
+    '      if ac_plain "$p"; then rm -f -- "$H/$p" || left=1; else left=1; fi',
     '    fi',
     '  done',
+    // The staging directory is the proof of what is still to be removed.
+    '  [ "$left" -eq 0 ] || exit 3',
     '  rm -rf -- "$S" || exit 3',
     'fi',
     `echo ${SCRIPT_END_MARKER}`,

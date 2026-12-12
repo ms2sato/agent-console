@@ -73,7 +73,14 @@ describe('ConversationCarryOver', () => {
   }
 
   /** As far as a conversion gets before its commit: neither kept nor removed. */
-  function carry(workers: CarryOverWorker[], service = carryOver(), sessionId = SESSION, stillPersonal = true) {
+  function carry(
+    workers: CarryOverWorker[],
+    service = carryOver(),
+    sessionId = SESSION,
+    stillPersonal = true,
+    // Later than every transcript a test writes, unless it says otherwise.
+    resolvedSince = Date.parse('2027-01-01T00:00:00.000Z'),
+  ) {
     return service.carry({
       sessionId,
       workers,
@@ -81,6 +88,7 @@ describe('ConversationCarryOver', () => {
       toUsername: TO,
       cwd: '/wt/feature',
       isOwnedByPreviousOwner: async () => stillPersonal,
+      resolvedSince,
     });
   }
 
@@ -483,6 +491,123 @@ describe('ConversationCarryOver', () => {
   });
 
   // A server that stops between the first copy and the commit runs neither `keep` nor `remove`.
+  describe('a symbolic link above a destination', () => {
+    const outside = () => path.join(homes.root, 'elsewhere');
+
+    /** Moves the shared account's `relative` out of its home and leaves a link to it. */
+    async function linkAway(relative: string) {
+      const inside = path.join(homes.homeOf(TO), relative);
+      await $`mv ${inside} ${outside()}`.quiet();
+      await $`ln -s ${outside()} ${inside}`.quiet();
+    }
+
+    const outsideFiles = async () => (await $`cd ${outside()} && find . -type f`.text()).split('\n').filter(Boolean).sort();
+
+    it('refuses to install through it, and installs nothing', async () => {
+      await seedConversation();
+      await $`mkdir -p ${homes.homeOf(TO)} ${outside()}`.quiet();
+      await $`ln -s ${outside()} ${path.join(homes.homeOf(TO), 'file-history')}`.quiet();
+
+      expect(await failure(carry([agent()]))).toContain('a symbolic link above it');
+
+      expect((await $`ls -A ${outside()}`.text()).trim()).toBe('');
+      expect(await homes.files(TO)).toEqual([]);
+      expect(await manifest().read(SESSION)).toEqual([]);
+    });
+
+    for (const [what, relative] of [
+      ['an ancestor of an installed item', 'file-history'],
+      ['a directory inside an installed item', `projects/${PROJECT_DIR}/${ID}/subagents`],
+    ] as const) {
+      it(`removes nothing through ${what}, and keeps the record`, async () => {
+        await seedConversation();
+        const carried = await carry([agent()]);
+        await linkAway(relative);
+        const moved = await outsideFiles();
+
+        await carried.remove();
+
+        expect(await outsideFiles()).toEqual(moved);
+        expect(await manifest().read(SESSION)).not.toEqual([]);
+      });
+    }
+  });
+
+  it('quotes the conversation id wherever the listing script names it', async () => {
+    await seedConversation();
+    const scripts: string[] = [];
+    await carry(
+      [agent()],
+      carryOver({
+        runAsUserImpl: (opts) => {
+          scripts.push(opts.command);
+          return homes.runAsUserImpl(opts);
+        },
+      }),
+    );
+
+    const listing = scripts.find((script) => script.includes('AC_ITEM:'))!;
+    expect(listing).toContain(`file-history/'${ID}' tasks/'${ID}' todos/'${ID}'*;`);
+  });
+
+  describe('a conversation started after the running CLI was asked', () => {
+    const SINCE = Date.parse('2026-12-05T00:00:00.000Z');
+    const after = '2026-12-05T00:00:01.000Z';
+    const carrySince = () => carry([agent({ liveSessionId: ID })], carryOver(), SESSION, true, SINCE);
+
+    it('refuses before anything is copied', async () => {
+      await seedConversation();
+      await homes.write(FROM, transcriptPathOf(NEXT_ID), transcriptLine(NEXT_ID, { timestamp: after }) + '\n');
+
+      expect(await failure(carrySince())).toContain('changed while the conversion was starting; retry');
+
+      expect(await homes.files(TO)).toEqual([]);
+    });
+
+    it('does not refuse for a conversation that existed before and is still being written', async () => {
+      await seedConversation();
+      await homes.write(
+        FROM,
+        transcriptPathOf(NEXT_ID),
+        [transcriptLine(NEXT_ID), transcriptLine(NEXT_ID, { timestamp: after })].join('\n') + '\n',
+      );
+
+      expect((await carrySince()).sdkSessionIds.get('w1')).toBe(ID);
+    });
+
+    it('does not refuse for a subprocess child', async () => {
+      await seedConversation();
+      await homes.write(
+        FROM,
+        transcriptPathOf(NEXT_ID),
+        [derivedFromLine(NEXT_ID, ID, 'subprocess'), transcriptLine(NEXT_ID, { timestamp: after })].join('\n') + '\n',
+      );
+
+      expect((await carrySince()).sdkSessionIds.get('w1')).toBe(ID);
+    });
+
+    it("does not refuse for another worker's conversation", async () => {
+      await seedConversation();
+      await homes.write(FROM, transcriptPathOf(NEXT_ID), transcriptLine(NEXT_ID, { timestamp: after }) + '\n');
+
+      const carried = await carry(
+        [agent({ liveSessionId: ID }), agent({ id: 'w2', sdkSessionId: NEXT_ID, liveSessionId: NEXT_ID })],
+        carryOver(),
+        SESSION,
+        true,
+        SINCE,
+      );
+
+      expect(carried.sdkSessionIds.get('w2')).toBe(NEXT_ID);
+    });
+
+    it('proceeds when there is no new conversation', async () => {
+      await seedConversation();
+
+      expect((await carrySince()).sdkSessionIds.get('w1')).toBe(ID);
+    });
+  });
+
   describe('what an attempt that never finished left', () => {
     const recorded = async (sessionId = SESSION) => (await manifest().read(sessionId)).map((entry) => entry.path).sort();
 
@@ -870,6 +995,51 @@ describe('ConversationCarryOver', () => {
       expect(await failure(carry([agent()], service))).toContain('left in place');
 
       expect(scripts.filter((script) => script.includes('rm -f -- '))).toEqual([]);
+    }, 10_000);
+
+    it('never cleans up after a copy that was not confirmed to have ended, in this attempt or a later one', async () => {
+      await seedConversation();
+      await seedConversation(NEXT_ID);
+      await homes.write(FROM, `projects/${PROJECT_DIR}/other-session.jsonl`, transcriptLine('other-session'));
+      const scripts: string[] = [];
+      const run: typeof homes.runAsUserImpl = (opts) => {
+        scripts.push(opts.command);
+        return homes.runAsUserImpl(opts);
+      };
+      const stuck = carryOver({
+        timeouts: { ...timeouts, killMs: 100 },
+        runAsUserImpl: run,
+        // The second worker's extraction never reports its exit.
+        spawnAsUserImpl: (opts) => {
+          const hang = opts.command.includes('-xpf -') && opts.command.includes(NEXT_ID);
+          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'exec sleep 30' } : opts);
+          if (!hang) return child;
+          const { subprocess } = child;
+          return {
+            ...child,
+            subprocess: {
+              pid: subprocess.pid,
+              exitCode: null,
+              exited: new Promise<number>(() => {}),
+              stdout: subprocess.stdout,
+              stderr: subprocess.stderr,
+              kill: (signal?: number) => subprocess.kill(signal),
+            } as typeof subprocess,
+          };
+        },
+      });
+      const workers = [agent({ liveSessionId: ID }), agent({ id: 'w2', sdkSessionId: NEXT_ID, liveSessionId: NEXT_ID })];
+
+      expect(await failure(carry(workers, stuck))).toContain('left in place');
+      const installed = await homes.files(TO);
+      expect(installed).toContain(transcriptPathOf(ID));
+      const recorded = await manifest().read(SESSION);
+
+      expect(await failure(carry(workers, carryOver({ runAsUserImpl: run })))).toContain('never confirmed to have ended');
+
+      expect(scripts.filter((script) => script.includes('rm -'))).toEqual([]);
+      expect(await homes.files(TO)).toEqual(installed);
+      expect(await manifest().read(SESSION)).toEqual(recorded);
     }, 10_000);
 
     it('kills an elevated copy process group as the account it runs as', async () => {

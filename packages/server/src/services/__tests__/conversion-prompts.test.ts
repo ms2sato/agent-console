@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from '../conversion-prompts.js';
+import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from '../conversion-prompts.js';
 
 describe('conversion prompts', () => {
   it('the completion message is the specified text, naming the shared account', () => {
@@ -8,10 +8,9 @@ describe('conversion prompts', () => {
     );
   });
 
-  it('the rollback message says it was rolled back, not cancelled', () => {
-    expect(CONVERSION_ROLLED_BACK_MESSAGE).toBe(
-      'The conversion could not be completed — the conversation could not be safely carried over, so it has been rolled back. You are still running as the previous owner. Restart what you stopped before preparing to convert, and recreate any conditional wakeups that were deleted for it.',
+  it('the rollback message states the state, names the previous owner, and gives no cause', () => {
+    expect(composeConversionRolledBackMessage('alice')).toBe(
+      'The move of this session to the shared account was not completed and has been undone. You are still running as alice, and this conversation is unchanged.',
     );
-    expect(CONVERSION_ROLLED_BACK_MESSAGE).not.toContain('cancelled');
   });
 });

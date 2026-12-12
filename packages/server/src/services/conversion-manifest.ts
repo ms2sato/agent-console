@@ -34,6 +34,8 @@ const ManifestEntrySchema = v.strictObject({
   account: v.pipe(v.string(), v.minLength(1)),
   staging: v.pipe(v.string(), v.regex(STAGING_PATTERN)),
   path: v.pipe(v.string(), v.check(isContainedPath)),
+  /** A process writing this copy could not be confirmed to have ended: nothing of it may be removed. */
+  stopUnconfirmed: v.optional(v.literal(true)),
 });
 
 export type ManifestEntry = v.InferOutput<typeof ManifestEntrySchema>;
@@ -51,18 +53,15 @@ export class ConversionManifestStore {
     if (entries.length === 0) return;
     const file = this.fileOf(entries[0].sessionId);
     await mkdir(path.dirname(file), { recursive: true });
-    await appendFile(file, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''), { mode: 0o600 });
+    // A line cut short by a stop must stay a line of its own, or it takes the next entry with it.
+    const before = await this.readText(file);
+    const separator = before === '' || before.endsWith('\n') ? '' : '\n';
+    await appendFile(file, separator + entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''), { mode: 0o600 });
   }
 
   /** Empty when the session has no record. A line cut short by a stop is skipped. */
   async read(sessionId: string): Promise<ManifestEntry[]> {
-    let text: string;
-    try {
-      text = await readFile(this.fileOf(sessionId), 'utf-8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw err;
-    }
+    const text = await this.readText(this.fileOf(sessionId));
     const entries: ManifestEntry[] = [];
     for (const line of text.split('\n')) {
       if (line === '') continue;
@@ -77,6 +76,15 @@ export class ConversionManifestStore {
       else logger.warn({ sessionId }, 'Skipping an unreadable line of a conversion manifest');
     }
     return entries;
+  }
+
+  private async readText(file: string): Promise<string> {
+    try {
+      return await readFile(file, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return '';
+      throw err;
+    }
   }
 
   async delete(sessionId: string): Promise<void> {

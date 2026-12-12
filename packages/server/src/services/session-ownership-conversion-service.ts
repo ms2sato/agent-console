@@ -51,7 +51,7 @@ import {
 } from './conversation-carry-over.js';
 import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import { isFreshStartSdkSessionId } from './startup-intent.js';
-import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from './conversion-prompts.js';
+import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from './conversion-prompts.js';
 import {
   ApiError,
   ConversionNotCompletedError,
@@ -289,8 +289,6 @@ export class SessionOwnershipConversionService {
       return await this.convertExclusively(sessionId, caller);
     } catch (err) {
       if (err instanceof ConversionNotCompletedError) {
-        // The ownership is unchanged, so a live session is the previous owner's.
-        err.runningAsPreviousOwner = this.deps.isSessionLive(sessionId);
         logger.error({ sessionId, err }, 'The session was not converted');
       }
       throw err;
@@ -314,6 +312,11 @@ export class SessionOwnershipConversionService {
     }
     try {
       return await this.run(target, caller);
+    } catch (err) {
+      if (err instanceof ConversionNotCompletedError) {
+        err.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, target.session.createdBy!);
+      }
+      throw err;
     } finally {
       this.deps.releaseLifecycleLock(sessionId);
     }
@@ -375,7 +378,7 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, liveConversations } = await this.preflight(session, previousOwnerId).catch((err: unknown) => {
+    const { fromUsername, liveConversations, resolvedSince } = await this.preflight(session, previousOwnerId).catch((err: unknown) => {
       throw asNotCompleted(err);
     });
 
@@ -415,6 +418,7 @@ export class SessionOwnershipConversionService {
           fromUsername,
           toUsername: sharedUsername,
           cwd: session.locationPath,
+          resolvedSince,
           isOwnedByPreviousOwner: () =>
             withinBound(
               this.isOwnedBy(sessionId, previousOwnerId),
@@ -482,15 +486,15 @@ export class SessionOwnershipConversionService {
         }
       }
       // While still paused, so that the resume delivers it.
-      await this.queueRolledBackNotice(sessionId, recipient?.id ?? null);
+      await this.queueRolledBackNotice(sessionId, recipient?.id ?? null, fromUsername);
       // A commit that threw while the row no longer names the previous owner
       // (or cannot be read) may have happened.
       const ownershipUnchanged = !(commitAttempted && owned);
       try {
         return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
       } catch (failure) {
-        if (pastPause && ownershipUnchanged && failure instanceof SessionConversionConflictError) {
-          failure.runningAsPreviousOwner = this.deps.isSessionLive(sessionId);
+        if (pastPause && failure instanceof SessionConversionConflictError) {
+          failure.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, previousOwnerId);
         }
         throw failure;
       }
@@ -555,6 +559,7 @@ export class SessionOwnershipConversionService {
       carried,
       queued,
       recipientWorkerId: recipient?.id ?? null,
+      previousOwnerName: fromUsername,
       sharedCopies,
       newSharedCopies,
       report,
@@ -566,7 +571,7 @@ export class SessionOwnershipConversionService {
   private async preflight(
     session: ConvertibleSessionInfo,
     previousOwnerId: string,
-  ): Promise<{ fromUsername: string | null; liveConversations: Map<string, string> }> {
+  ): Promise<{ fromUsername: string | null; liveConversations: Map<string, string>; resolvedSince: number }> {
     const sessionId = session.id;
 
     // Precondition: refuse outright while the session has any conditional
@@ -591,6 +596,8 @@ export class SessionOwnershipConversionService {
     if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
 
     // Step 1: what each running CLI is in can only be read while it runs.
+    // Taken before the read, on the system clock, which the CLI stamps its transcripts from.
+    const resolvedSince = (this.deps.now ?? (() => new Date()))().getTime();
     let fromUsername: string | null = null;
     let lookupError: unknown;
     let liveConversations = new Map<string, string>();
@@ -623,7 +630,7 @@ export class SessionOwnershipConversionService {
       });
     }
 
-    return { fromUsername, liveConversations };
+    return { fromUsername, liveConversations, resolvedSince };
   }
 
   /**
@@ -659,9 +666,10 @@ export class SessionOwnershipConversionService {
     }
   }
 
-  private async queueRolledBackNotice(sessionId: string, workerId: string | null): Promise<void> {
-    if (workerId === null || !this.deps.wasPreparePromptSent(sessionId)) return;
-    await this.queueMessage(sessionId, workerId, CONVERSION_ROLLED_BACK_MESSAGE);
+  private async queueRolledBackNotice(sessionId: string, workerId: string | null, previousOwnerName: string | null): Promise<void> {
+    // There is a name whenever there is a worker to tell.
+    if (workerId === null || previousOwnerName === null || !this.deps.wasPreparePromptSent(sessionId)) return;
+    await this.queueMessage(sessionId, workerId, composeConversionRolledBackMessage(previousOwnerName));
   }
 
   /** Best effort: a copy left behind is logged, never a reason to fail. */
@@ -683,6 +691,21 @@ export class SessionOwnershipConversionService {
       .select('created_by')
       .executeTakeFirst();
     return row?.created_by === userId;
+  }
+
+  /**
+   * Whether the session is running as the previous owner: undefined unless its
+   * row is read and still names that owner.
+   */
+  private async runningAsPreviousOwner(sessionId: string, previousOwnerId: string): Promise<boolean | undefined> {
+    const owns = await withinBound(
+      this.isOwnedBy(sessionId, previousOwnerId),
+      this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+    ).catch((err: unknown) => {
+      logger.warn({ sessionId, err }, 'Could not check the owner of a session that was not converted');
+      return false;
+    });
+    return owns ? this.deps.isSessionLive(sessionId) : undefined;
   }
 
   /** A failure before the commit changed no row: resume what we paused, then surface the error. */
@@ -896,6 +919,7 @@ export class SessionOwnershipConversionService {
     carried: CarriedConversations | undefined;
     queued: QueuedConversionMessage | undefined;
     recipientWorkerId: string | null;
+    previousOwnerName: string | null;
     /** Every artifact whose file the shared account holds: copied back to the previous owner. */
     sharedCopies: string[];
     /** The subset this conversion wrote: the only ones removed from the shared account. */
@@ -954,7 +978,7 @@ export class SessionOwnershipConversionService {
     await this.discardMessage(sessionId, queued);
     await carried?.remove();
     await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
-    await this.queueRolledBackNotice(sessionId, args.recipientWorkerId);
+    await this.queueRolledBackNotice(sessionId, args.recipientWorkerId, args.previousOwnerName);
 
     try {
       const resumed = await this.deps.resumeSession(sessionId);

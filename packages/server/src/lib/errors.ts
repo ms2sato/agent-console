@@ -128,9 +128,10 @@ export class SessionConversionConflictError extends ApiError {
 export class ConversionNotCompletedError extends ApiError {
   /**
    * Whether the session is running under the previous owner as the failure is
-   * reported; `false` means it is paused. The conversion service sets it.
+   * reported; `false` means it is paused. The conversion service sets it, and
+   * leaves it undefined when it cannot tell that owner still has the session.
    */
-  runningAsPreviousOwner = false;
+  runningAsPreviousOwner?: boolean;
 
   constructor(reason: string, options: { cause?: unknown } = {}) {
     super(reason, 409, 'conversion_not_completed');

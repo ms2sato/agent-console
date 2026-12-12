@@ -36,7 +36,7 @@ import {
 } from '../conversation-carry-over.js';
 import { ConversionManifestStore } from '../conversion-manifest.js';
 import { rootLogger } from '../../lib/logger.js';
-import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from '../conversion-prompts.js';
+import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from '../conversion-prompts.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
   createClaudeHomes,
@@ -331,7 +331,7 @@ describe('SessionOwnershipConversionService', () => {
       countLiveProcesses: () => processCount,
       queueAgentMessage: (id, workerId, content) => {
         const paused = !live.has(id);
-        const label = content === CONVERSION_ROLLED_BACK_MESSAGE ? 'rolled-back-notice' : 'completion';
+        const label = content.startsWith('The move of this session') ? 'rolled-back-notice' : 'completion';
         const store = async () => {
           const row = await db.selectFrom('sessions').where('id', '=', id).select('created_by').executeTakeFirst();
           queued.push({ workerId, content, owner: row?.created_by ?? null, paused });
@@ -1013,7 +1013,7 @@ describe('SessionOwnershipConversionService', () => {
       resumeResults = ['null', 'ok'];
       await makeRollbackService().convert(SID, CALLER);
       // The completion message is withdrawn before the notice is queued, both before the resume.
-      expect(queued[1]).toEqual({ workerId: 'w-embedded', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV, paused: true });
+      expect(queued[1]).toEqual({ workerId: 'w-embedded', content: composeConversionRolledBackMessage(`os-${PREV}`), owner: PREV, paused: true });
       const order = ['queue:completion', 'resume', 'discard:completion', 'queue:rolled-back-notice', 'resume'];
       expect(calls.filter((c) => order.includes(c))).toEqual(order);
     });
@@ -1570,7 +1570,7 @@ describe('SessionOwnershipConversionService', () => {
 
       await expectNotConverted(makeService(failingCarry), before);
 
-      expect(queued).toEqual([{ workerId: 'w-agent-1', content: CONVERSION_ROLLED_BACK_MESSAGE, owner: PREV, paused: true }]);
+      expect(queued).toEqual([{ workerId: 'w-agent-1', content: composeConversionRolledBackMessage(`os-${PREV}`), owner: PREV, paused: true }]);
       expect(calls.indexOf('queue:rolled-back-notice')).toBeLessThan(calls.indexOf('resume'));
     });
 
@@ -1584,6 +1584,39 @@ describe('SessionOwnershipConversionService', () => {
       expect(err.message).toContain('nope');
       expect(err.message).toContain('could not be resumed');
       expect(await dump()).toEqual(before);
+    });
+
+    it('gives the carry-over a moment from before the running CLI was read', async () => {
+      await seed();
+      let tick = FIXED_NOW.getTime();
+      let readAt = 0;
+      await makeService({
+        now: () => new Date(tick++),
+        getAgentPtyPid: () => 123,
+        readLiveConversations: async () => {
+          readAt = tick++;
+          return new Map();
+        },
+      }).convert(SID, CALLER);
+
+      expect(readAt).toBeGreaterThan(0);
+      expect(carryInputs[0]!.resolvedSince).toBeGreaterThanOrEqual(FIXED_NOW.getTime());
+      expect(carryInputs[0]!.resolvedSince).toBeLessThan(readAt);
+    });
+
+    it('sends the same rollback notice, without a cause, before and after the commit', async () => {
+      prepareSent = true;
+      await seed();
+      await makeService(failingCarry).convert(SID, CALLER).catch(() => {});
+      live.add(SID);
+      resumeResults = ['null', 'ok'];
+      await makeService().convert(SID, CALLER);
+
+      const notices = queued.filter((message) => message.content.startsWith('The move of this session'));
+      expect(notices.map((message) => message.content)).toEqual([
+        composeConversionRolledBackMessage(`os-${PREV}`),
+        composeConversionRolledBackMessage(`os-${PREV}`),
+      ]);
     });
 
     describe('the response a client gets', () => {
@@ -1620,6 +1653,28 @@ describe('SessionOwnershipConversionService', () => {
 
         expect(await responseFor(makeService(failingCarry))).toEqual(notCompleted('nope', false));
       });
+
+      /** The carry-over fails after `change`. */
+      const failingAfter = (change: () => Promise<unknown>): Partial<SessionOwnershipConversionDeps> => ({
+        carryOverConversations: async () => {
+          await change();
+          throw new ConversationCarryOverError('nope');
+        },
+      });
+
+      for (const [name, change] of [
+        ['another account owns the session', () => db.updateTable('sessions').set({ created_by: OTHER }).where('id', '=', SID).execute()],
+        ['the owner cannot be read', () => db.schema.alterTable('sessions').renameTo('sessions_elsewhere').execute()],
+      ] as const) {
+        it(`says nothing about the previous owner when ${name}`, async () => {
+          await seed();
+
+          const { body } = await responseFor(makeService(failingAfter(change)));
+
+          expect(body).toMatchObject({ code: 'conversion_not_completed' });
+          expect(body).not.toHaveProperty('runningAsPreviousOwner');
+        });
+      }
 
       describe('for a conflict', () => {
         /** Another request changes a row while the conversation is being copied, so the commit refuses. */
@@ -1662,6 +1717,18 @@ describe('SessionOwnershipConversionService', () => {
           );
 
           expect(await responseFor(makeService(lost))).toEqual(conflict('another conversion won'));
+        });
+
+        it('says nothing about the previous owner when a third account owns the session', async () => {
+          await seed();
+          const moved = duringCopy(() =>
+            db.updateTable('sessions').set({ created_by: OTHER }).where('id', '=', SID).execute(),
+          );
+
+          const { body } = await responseFor(makeService(moved));
+
+          expect(body).toMatchObject({ code: 'session_conversion_conflict' });
+          expect(body).not.toHaveProperty('runningAsPreviousOwner');
         });
 
         it('before the pause, has no runningAsPreviousOwner: another request holds the session', async () => {

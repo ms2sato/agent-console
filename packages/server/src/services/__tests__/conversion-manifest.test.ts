@@ -47,6 +47,15 @@ describe('ConversionManifestStore', () => {
     expect(await store.read('session-1')).toEqual([]);
   });
 
+  it('does not lose the next entries to a line a stop cut short', async () => {
+    await store.append([entry()]);
+    await appendFile(path.join(directory, 'session-1.jsonl'), '{"sessionId":"session-1","att');
+
+    await store.append([entry({ path: 'file-history/id' })]);
+
+    expect((await store.read('session-1')).map((e) => e.path)).toEqual(['projects/-wt/id.jsonl', 'file-history/id']);
+  });
+
   // What it lists gets removed: nothing may be taken from a line that is not exactly an entry.
   it('skips a line that is cut short, is for another session, or names a path that leaves the home', async () => {
     await store.append([entry()]);
