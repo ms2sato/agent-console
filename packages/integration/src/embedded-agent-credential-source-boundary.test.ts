@@ -10,7 +10,8 @@
  * NOTE: packages/integration uses a FLAT sibling test layout (no __tests__/).
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import type { Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { FileSink, Subprocess } from 'bun';
+import type { Query, SDKMessage, SDKSystemMessage } from '@anthropic-ai/claude-agent-sdk';
 
 import {
   setupTestEnvironment,
@@ -23,43 +24,27 @@ import { createTestContext, shutdownAppContext } from '@agent-console/server/src
 import type { AppContext } from '@agent-console/server/src/app-context';
 import { rootLogger } from '@agent-console/server/src/lib/logger';
 import { CLAUDE_SDK_AGENT_ID } from '@agent-console/server/src/services/embedded-agent-manager';
-import type { SpawnAsUserFn, SpawnAsUserResult } from '@agent-console/server/src/services/privilege-elevation';
+import type { SpawnAsUserFn } from '@agent-console/server/src/services/privilege-elevation';
 import { SdkEngine, type SdkEngineDeps } from '@agent-console/embedded-agent/src/sdk-engine';
 
 const LOCATION_PATH = '/test/credential-source-quick';
 const LOG_MESSAGE = 'Embedded-agent credential source';
 
-// ---------------------------------------------------------------------------
-// Fixture cast escape hatches: every partial fixture in this file is cast here,
-// in one place per type, and nowhere else.
-// ---------------------------------------------------------------------------
-
-/** The server reads only `subprocess`, `stdin` and `elevated` of a spawn result. */
-function asSpawnResult(value: object): SpawnAsUserResult {
-  return value as unknown as SpawnAsUserResult;
-}
-
-/** The engine reads only a few of the fields an `SDKMessage` variant requires. */
-function asSdkMessage(value: Record<string, unknown>): SDKMessage {
-  return value as unknown as SDKMessage;
-}
-
-/** The fake implements only what `SdkEngine` calls on a `Query`. */
-function asQuery(value: object): Query {
-  return value as unknown as Query;
-}
+// Each fake below is checked with `satisfies Pick<...>` against the members it
+// implements, then asserted directly to the full type.
+type PipedSubprocess = Subprocess<'pipe', 'pipe', 'pipe'>;
 
 function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) => void } {
   const encoder = new TextEncoder();
-  let stdoutController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let stdoutController: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
   const fn: SpawnAsUserFn = () => {
-    let stderrController: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const stdout = new ReadableStream<Uint8Array>({
+    let stderrController: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
+    const stdout = new ReadableStream<Uint8Array<ArrayBuffer>>({
       start(controller) {
         stdoutController = controller;
       },
     });
-    const stderr = new ReadableStream<Uint8Array>({
+    const stderr = new ReadableStream<Uint8Array<ArrayBuffer>>({
       start(controller) {
         stderrController = controller;
       },
@@ -68,7 +53,7 @@ function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) =>
     const exited = new Promise<number>((resolve) => {
       resolveExited = resolve;
     });
-    const stdin = {
+    const sink = {
       // Exit on `shutdown`, as the real engine does, so teardown does not
       // run out the kill escalation.
       write: (chunk: string | Uint8Array) => {
@@ -80,11 +65,19 @@ function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) =>
         }
         return 0;
       },
-      end: () => {},
+      end: () => 0,
       flush: () => 0,
-    };
-    const subprocess = { pid: 4242, exited, stdin, stdout, stderr, kill: () => {} };
-    return asSpawnResult({ subprocess, stdin, elevated: false });
+    } satisfies Pick<FileSink, 'write' | 'end' | 'flush'>;
+    const stdin = sink as FileSink;
+    const subprocess = {
+      pid: 4242,
+      exited,
+      stdin,
+      stdout,
+      stderr,
+      kill: () => {},
+    } satisfies Pick<PipedSubprocess, 'pid' | 'exited' | 'stdin' | 'stdout' | 'stderr' | 'kill'>;
+    return { subprocess: subprocess as PipedSubprocess, stdin, elevated: false };
   };
   return {
     fn,
@@ -99,24 +92,27 @@ function makeFakeSpawn(): { fn: SpawnAsUserFn; pushStdoutLine: (line: string) =>
 async function engineLinesAtFirstInit(): Promise<string[]> {
   const lines: string[] = [];
   const queryFn: SdkEngineDeps['queryFn'] = () => {
-    const messages = (async function* () {
-      yield asSdkMessage({
+    const messages = (async function* (): AsyncGenerator<SDKMessage, void> {
+      const init = {
         type: 'system',
         subtype: 'init',
         apiKeySource: 'ANTHROPIC_API_KEY',
         claude_code_version: '2.1.238',
         session_id: '22222222-2222-2222-2222-222222222222',
-        tools: [],
-        mcp_servers: [],
-      });
+        tools: [] as SDKSystemMessage['tools'],
+        mcp_servers: [] as SDKSystemMessage['mcp_servers'],
+      } satisfies Pick<
+        SDKSystemMessage,
+        'type' | 'subtype' | 'apiKeySource' | 'claude_code_version' | 'session_id' | 'tools' | 'mcp_servers'
+      >;
+      yield init as SDKMessage;
       await new Promise<never>(() => {});
     })();
-    return asQuery(
-      Object.assign(messages, {
-        accountInfo: async () => ({ email: 'email-marker', apiProvider: 'firstParty' as const }),
-        close: () => {},
-      }),
-    );
+    const methods = {
+      accountInfo: async () => ({ email: 'email-marker', apiProvider: 'firstParty' as const }),
+      close: () => {},
+    } satisfies Pick<Query, 'accountInfo' | 'close'>;
+    return Object.assign(messages, methods) as Query;
   };
 
   const engine = new SdkEngine({
