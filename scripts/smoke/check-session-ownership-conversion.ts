@@ -1188,6 +1188,18 @@ async function main(): Promise<number> {
       void convert(s.sessionId).catch(() => {}); // intentionally never awaited
       const reached = await waitFor(() => (suspended ? true : undefined), 60_000);
       context.sessionManager.resumeSessionAsConversionContinuation = realResume;
+      // The shared session-lifecycle lock (PR #2401) that convert() acquired
+      // for this call is never released by it: convert()'s own finally only
+      // runs after run() returns, and run() is stuck forever on the
+      // never-settling resume above. In production this scenario is a real
+      // process restart, and the lock lives in memory only -- a restart
+      // clears it along with everything else the process held, so a fresh
+      // process starts with no lock for this session. Release it here to
+      // model that. Nothing else the conversion touched before this point
+      // (the pause, the commit, the artifact copies, the wakeup deletion) is
+      // in-memory-only state a restart would clear -- all of it is already
+      // durable (DB rows, files) by the time run() reaches the resume step.
+      context.sessionManager.releaseSessionLifecycleLock(s.sessionId);
       check(reached === true, 'the conversion committed and is suspended at its own resume', reached);
       const row = await readSession(s.sessionId);
       check(row?.created_by === userB.id, 'the committed row is owned by B', row?.created_by);
