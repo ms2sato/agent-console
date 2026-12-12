@@ -252,4 +252,60 @@ describe('resolveConversationTip', () => {
       expect(await resolve('a')).toEqual(found('a'));
     });
   });
+
+  it('refuses a /clear successor whose id is not a valid id', async () => {
+    await transcript('a');
+    await transcript('not an id', derivedFromLine('not an id', 'a', 'clear'));
+
+    expect(await resolve('a')).toMatchObject({ kind: 'failed', reason: expect.stringContaining('valid id') });
+  });
+
+  describe("an entry's time", () => {
+    const check = { otherStoredIds: [], workerSpawnedAt: '2026-11-01T00:00:00.000Z', cwd: '/wt/feature' };
+    const nested = (day: string) => ({ toolUseResult: { timestamp: `2026-12-${day}T00:00:00.000Z` } });
+
+    async function lines(id: string, ...entries: string[]) {
+      await homes.write(USER, transcriptPathOf(id), entries.join('\n') + '\n');
+    }
+    const entry = (id: string, day: string, extra: Record<string, unknown> = {}) =>
+      transcriptLine(id, { timestamp: `2026-12-${day}T00:00:00.000Z`, ...extra });
+
+    it('is the top-level one, not a later-written nested one', async () => {
+      await lines('a', entry('a', '05'));
+      // Newer by its own time; the nested time written after it is older than the stored conversation.
+      await lines('other', entry('other', '09', nested('01')));
+
+      expect(await resolve('a', { unexplainedCheck: check })).toMatchObject({ kind: 'failed' });
+    });
+
+    it('is not taken from inside an entry that is older', async () => {
+      await lines('a', entry('a', '05'));
+      await lines('other', entry('other', '02', nested('09')));
+
+      expect(await resolve('a', { unexplainedCheck: check })).toEqual(found('a'));
+    });
+
+    it('is read from the entries before a line cut short', async () => {
+      await lines('a', entry('a', '05'));
+      await lines('other', entry('other', '02'), '{"timestamp":"2026-12-09T00:00:00.000Z","cut');
+
+      expect(await resolve('a', { unexplainedCheck: check })).toEqual(found('a'));
+    });
+
+    it('that cannot be read makes the outcome unreadable, not a missing time', async () => {
+      await lines('a', entry('a', '05'));
+      const failingGrep: typeof homes.runAsUserImpl = (opts) =>
+        homes.runAsUserImpl({
+          ...opts,
+          command: opts.command.includes('ac_time 0')
+            ? `grep() { case "$*" in *timestamp*) return 2 ;; esac; command grep "$@"; }\n${opts.command}`
+            : opts.command,
+        });
+
+      expect(await resolve('a', { unexplainedCheck: check, runAsUserImpl: failingGrep })).toMatchObject({
+        kind: 'failed',
+        unreadable: true,
+      });
+    });
+  });
 });

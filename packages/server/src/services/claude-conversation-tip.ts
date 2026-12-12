@@ -191,6 +191,10 @@ function walkClearChain(edges: DerivedEdge[], start: string): WalkResult {
     if (children.length > 1) {
       return { ok: false, reason: `conversation ${current} was cleared into more than one successor` };
     }
+    // A successor's id goes into file names and patterns like the one the walk started from.
+    if (!CONVERSATION_ID_PATTERN.test(children[0])) {
+      return { ok: false, reason: `a successor of conversation ${current} does not have a valid id` };
+    }
     if (chain.includes(children[0])) {
       return { ok: false, reason: `the /clear links of conversation ${current} form a cycle` };
     }
@@ -204,7 +208,40 @@ function projectKey(cwd: string): string {
 }
 
 /**
- * `AC_T:<dir>/<id>.jsonl<TAB><last "timestamp" field>` for every top-level
+ * Prints the `timestamp` of the first (`first=1`) or last entry that has one at
+ * its TOP level. Entries also carry nested timestamps (a file-history
+ * snapshot, a tool result), and a text search cannot tell them apart, so the
+ * depth is counted over the text outside the strings. A line cut short is not
+ * an entry. Exits 2 when the file could not be read through.
+ */
+const ENTRY_TIME_AWK = [
+  '/^AC_GREP:/ { status = substr($0, 9) + 0; next }',
+  '{',
+  '  s = $0',
+  '  if (s !~ /^[{].*[}][ \\t\\r]*$/) next',
+  // With the escapes gone, every quote that is left delimits a string.
+  '  gsub(/\\\\./, "", s)',
+  '  n = split(s, part, "\\"")',
+  '  depth = 0; found = ""',
+  '  for (i = 1; i <= n; i += 2) {',
+  '    t = part[i]',
+  '    depth += gsub(/[{[]/, "", t)',
+  '    depth -= gsub(/[]}]/, "", t)',
+  '    if (depth == 1 && part[i + 1] == "timestamp" && part[i + 2] ~ /^[ \\t]*:[ \\t]*$/) found = part[i + 3]',
+  '  }',
+  '  if (depth == 0 && found != "" && !(first && stamp != "")) stamp = found',
+  '}',
+  'END { if (status > 1) exit 2; print stamp }',
+].join('\n');
+
+/** Defines `ac_time <first: 0|1> <file>`; it fails when the file cannot be read. */
+const ENTRY_TIME_FUNCTION = `ac_time() { { grep -a -F -e '"timestamp"' -- "$2"; echo "AC_GREP:$?"; } | awk -v first="$1" ${shellEscape(ENTRY_TIME_AWK)}; }`;
+
+/** A directory that cannot be listed would silently match nothing. */
+const REFUSE_UNLISTABLE_DIRS = '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then exit 3; fi; done';
+
+/**
+ * `AC_T:<dir>/<id>.jsonl<TAB><time of its last entry>` for every top-level
  * transcript of one project directory, or (for `projectDirName === null`) of
  * every directory that is the worker's by name or whose transcript names its cwd.
  */
@@ -221,36 +258,98 @@ function lastEntryScript(projectDirName: string | null, cwd: string): string {
       : [];
   return [
     CLAUDE_HOME_ASSIGNMENT,
+    ENTRY_TIME_FUNCTION,
     'if [ -e "$H/projects" ]; then',
     '  cd "$H/projects" || exit 3',
-    // A directory that cannot be listed would silently match nothing.
-    '  for d in */; do if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then exit 3; fi; done',
+    REFUSE_UNLISTABLE_DIRS,
     `  for f in ${files}; do`,
     '  [ -f "$f" ] || continue',
     '  [ -r "$f" ] || exit 3',
     ...ownFilter,
-    `  printf 'AC_T:%s\\t%s\\n' "$f" "$(grep -o '"timestamp":"[^"]*"' -- "$f" | tail -n 1)"`,
+    '  at=$(ac_time 0 "$f") || exit 3',
+    `  printf 'AC_T:%s\\t%s\\n' "$f" "$at"`,
     '  done',
     'fi',
     `echo ${SCRIPT_END_MARKER}`,
   ].join('\n');
 }
 
-interface LastEntry {
+interface EntryTime {
   id: string;
-  /** Epoch milliseconds of its last entry; null when none can be read. */
+  /** Epoch milliseconds; null when the transcript has no entry with a time. */
   at: number | null;
 }
 
-function parseLastEntries(lines: string[]): LastEntry[] {
+function parseEntryTimes(lines: string[]): EntryTime[] {
   return lines
     .filter((line) => line.startsWith('AC_T:'))
     .map((line) => {
       const [file, stamp] = line.slice('AC_T:'.length).split('\t');
       const id = file.slice(file.lastIndexOf('/') + 1, -'.jsonl'.length);
-      const at = Date.parse(/"timestamp":"([^"]*)"/.exec(stamp ?? '')?.[1] ?? '');
+      const at = Date.parse(stamp ?? '');
       return { id, at: Number.isNaN(at) ? null : at };
     });
+}
+
+export interface FindStartedConversationsInput {
+  /** OS user who owns the transcripts. */
+  username: string;
+  /** The project directories to look in, besides the one the CLI names after `cwd`. */
+  projectDirNames: string[];
+  cwd: string;
+  /**
+   * Epoch milliseconds on this host's clock. The CLI stamps its entries from the
+   * same system clock, so the two compare directly; only a step of the clock
+   * inside the moments between could reorder them.
+   */
+  since: number;
+  /** Conversations that are accounted for. */
+  explained: ReadonlySet<string>;
+  timeoutMs?: number;
+  runAsUserImpl?: typeof runAsUser;
+}
+
+/**
+ * The unaccounted-for conversations whose FIRST entry is at or after `since`,
+ * a child `claude` process's excepted. A conversation that existed before and
+ * is still being written is not one. A transcript without any timed entry holds
+ * no turn yet and is passed over.
+ */
+export async function findStartedConversations(
+  input: FindStartedConversationsInput,
+): Promise<{ ok: true; ids: string[] } | { ok: false; reason: string }> {
+  const { username, projectDirNames, cwd, since, explained, runAsUserImpl = runAsUser } = input;
+  const run = (script: string) => runMarkedScript(username, script, input.timeoutMs ?? RESOLVE_TIMEOUT_MS, runAsUserImpl);
+  const dirs = [...new Set([...projectDirNames, projectKey(cwd)])];
+  const listed = await run(
+    [
+      CLAUDE_HOME_ASSIGNMENT,
+      ENTRY_TIME_FUNCTION,
+      'if [ -e "$H/projects" ]; then',
+      '  cd "$H/projects" || exit 3',
+      REFUSE_UNLISTABLE_DIRS,
+      `  for f in ${dirs.map((dir) => `${shellEscape(dir)}/*.jsonl`).join(' ')}; do`,
+      '  [ -f "$f" ] || continue',
+      '  [ -r "$f" ] || exit 3',
+      '  at=$(ac_time 1 "$f") || exit 3',
+      `  printf 'AC_T:%s\\t%s\\n' "$f" "$at"`,
+      '  done',
+      'fi',
+      `echo ${SCRIPT_END_MARKER}`,
+    ].join('\n'),
+  );
+  if (!listed.ok) return listed;
+  const started = parseEntryTimes(listed.lines)
+    .filter((entry) => entry.at !== null && entry.at >= since && !explained.has(entry.id))
+    .map((entry) => entry.id);
+  if (started.length === 0) return { ok: true, ids: [] };
+
+  const scanned = await run(derivedFromScript(null));
+  if (!scanned.ok) return scanned;
+  const edges = parseDerivedEdges(scanned.lines);
+  if (!edges) return { ok: false, reason: 'a transcript has a malformed derived-from line' };
+  const subprocessChildren = new Set(edges.filter((edge) => edge.via === 'subprocess').map((edge) => edge.child));
+  return { ok: true, ids: started.filter((id) => !subprocessChildren.has(id)) };
 }
 
 export async function resolveConversationTip(input: ResolveConversationTipInput): Promise<ConversationTip> {
@@ -303,7 +402,7 @@ export async function resolveConversationTip(input: ResolveConversationTipInput)
   if (unexplainedCheck) {
     const listed = await run(lastEntryScript(projectDirName, unexplainedCheck.cwd));
     if (!listed.ok) return unreadable(`the neighbouring transcripts could not be read (${listed.reason})`);
-    const entries = parseLastEntries(listed.lines);
+    const entries = parseEntryTimes(listed.lines);
     const reference =
       (hasFile ? entries.find((entry) => entry.id === tipId)?.at : null) ??
       Date.parse(unexplainedCheck.workerSpawnedAt);
