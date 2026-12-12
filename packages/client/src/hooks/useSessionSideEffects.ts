@@ -1,11 +1,12 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, type MutableRefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { Session, AgentActivityState, WorkerActivityInfo, WorktreeDeletionCompletedPayload, Repository } from '@agent-console/shared';
 import type { UseWorktreeCreationTasksReturn } from './useWorktreeCreationTasks';
 import type { UseWorktreeDeletionTasksReturn } from './useWorktreeDeletionTasks';
 import type { UseSessionStopTasksReturn } from './useSessionStopTasks';
 import { useAppWsEvent } from './useAppWs';
-import { worktreeKeys, sessionKeys, repositoryKeys } from '../lib/query-keys';
+import { worktreeKeys, sessionKeys, repositoryKeys, artifactKeys, bookmarkKeys } from '../lib/query-keys';
+import { becameShared } from '../components/sessions/convertToShared';
 import { disconnectSession } from '../lib/worker-websocket';
 import { clearDraftsForSession } from './useDraftMessage';
 import { updateFavicon, hasAnyAskingWorker } from '../lib/favicon-manager';
@@ -31,6 +32,8 @@ interface UseSessionSideEffectsOptions {
   handleSessionPaused: (session: Session) => void;
   handleSessionResumed: (session: Session, activityStates: WorkerActivityInfo[]) => void;
   handleWorkerActivity: (sessionId: string, workerId: string, activityState: AgentActivityState) => void;
+  /** The sessions as last applied by the handlers above; read BEFORE a handler replaces the entry. */
+  sessionsRef: MutableRefObject<Session[]>;
   workerActivityStates: Record<string, Record<string, AgentActivityState>>;
   worktreeCreationTasks: UseWorktreeCreationTasksReturn;
   worktreeDeletionTasks: UseWorktreeDeletionTasksReturn;
@@ -55,6 +58,7 @@ export function useSessionSideEffects({
   handleSessionPaused,
   handleSessionResumed,
   handleWorkerActivity,
+  sessionsRef,
   workerActivityStates,
   worktreeCreationTasks,
   worktreeDeletionTasks,
@@ -129,15 +133,35 @@ export function useSessionSideEffects({
     }
   }, [handleSessionsSync, invalidateValidation, sessionStopTasks]);
 
+  // A conversion to a shared session announces the new owner through the
+  // session-paused / session-resumed messages (there is no session-updated for
+  // it). The artifacts and bookmarks moved with the session, so the lists the
+  // panels already hold are stale; refresh them when a known personal session
+  // shows up as shared.
+  const invalidateOwnedListsIfConverted = useCallback((next: Session) => {
+    const previous = sessionsRef.current.find((s) => s.id === next.id);
+    if (!becameShared(previous, next)) return;
+    // `list()` is the key the artifacts page reads and a prefix of the
+    // per-session key, so one prefix invalidation refreshes both.
+    queryClient.invalidateQueries({ queryKey: artifactKeys.list() });
+    queryClient.invalidateQueries({ queryKey: bookmarkKeys.list() });
+  }, [queryClient, sessionsRef]);
+
+  const handleSessionResumedWithOwnership = useCallback((session: Session, activityStates: WorkerActivityInfo[]) => {
+    invalidateOwnedListsIfConverted(session);
+    handleSessionResumed(session, activityStates);
+  }, [handleSessionResumed, invalidateOwnedListsIfConverted]);
+
   // Wrap session paused handler to also disconnect lingering worker WebSocket connections
   const handleSessionPausedWithCleanup = useCallback((session: Session) => {
     // Disconnect all worker WebSocket connections for the paused session
     // to prevent them from attempting reconnection to a session that
     // no longer exists in server memory.
     disconnectSession(session.id);
+    invalidateOwnedListsIfConverted(session);
     handleSessionPaused(session);
     sessionStopTasks.markAsSucceeded(session.id);
-  }, [handleSessionPaused, sessionStopTasks]);
+  }, [handleSessionPaused, invalidateOwnedListsIfConverted, sessionStopTasks]);
 
   // Wrap worktree deletion completed handler to also invalidate worktree queries
   const handleWorktreeDeletionCompleted = useCallback((payload: WorktreeDeletionCompletedPayload) => {
@@ -223,7 +247,7 @@ export function useSessionSideEffects({
     onSessionUpdated: handleSessionUpdatedWithValidation,
     onSessionDeleted: handleSessionDeletedWithValidation,
     onSessionPaused: handleSessionPausedWithCleanup,
-    onSessionResumed: handleSessionResumed,
+    onSessionResumed: handleSessionResumedWithOwnership,
     onWorkerActivity: handleWorkerActivity,
     onWorkerRestarted: handleWorkerRestarted,
     onWorktreeCreationCompleted: worktreeCreationTasks.handleWorktreeCreationCompleted,

@@ -352,9 +352,9 @@ No user-facing component is added or moved. See [`html-artifacts.md`](html-artif
 
 This open model matches the "small-team coordination hub" usage described in `docs/strategy/strategy-overview.md` §5 (small-team orchestration). Participant restrictions, role-based access, and admin-only creation can be layered on later via a `sessions.visibility` / `participants` table extension — out of scope for the initial design.
 
-## Converting a Personal Session to a Shared Session (in development)
+## Converting a Personal Session to a Shared Session
 
-A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. This is the server side only; the button and dialog are a separate step (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)). It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
+A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. The browser entry point is the session settings menu item "Convert to shared session..." with a confirmation dialog (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)). It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
 
 Owner decisions (2026-12-11): the agent's conversation history is **not** copied and the session memo is the handoff; output already stored on the server stays visible; past artifacts move; there is no shared-to-personal conversion in this version.
 
@@ -429,7 +429,8 @@ The text says the session was converted, by whom and when, includes the memo con
 
 | Operation | UI | REST | MCP |
 |---|---|---|---|
-| Convert a personal session to shared | not here: Issue #2385 | do: `POST /api/sessions/:id/convert-to-shared` | not here: changing which account a session runs as is a person's decision, and no MCP tool creates shared sessions either |
+| Convert a personal session to shared | do: session settings menu item "Convert to shared session..." (between Pause and End) plus a confirmation dialog; owner-confirmed 2026-12-12 | do: `POST /api/sessions/:id/convert-to-shared` | not here: changing which account a session runs as is a person's decision, and no MCP tool creates shared sessions either |
+| Show cancelled wakeups | do: result message after the conversion (the dialog lists them, or says none were cancelled) | do: the convert response (`cancelledWakeups`) | not here: the agent gets the list in the handoff text |
 | Convert shared to personal | not here: owner decision, not in this version | not here: same reason | not here: same reason |
 | Roll back after a failed resume | not here: internal | not here: internal; the result is reported in the convert response | not here: internal |
 

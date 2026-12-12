@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { SessionSettingsMenu, type MenuAction } from './sessions/SessionSettingsMenu';
 import { EditSessionDialog } from './sessions/EditSessionDialog';
 import { RestartSessionDialog } from './sessions/RestartSessionDialog';
@@ -6,6 +7,10 @@ import { DeleteWorktreeDialog } from './sessions/DeleteWorktreeDialog';
 import { PauseSessionDialog } from './sessions/PauseSessionDialog';
 import { EndSessionDialog } from './sessions/EndSessionDialog';
 import { InitialPromptDialog } from './sessions/InitialPromptDialog';
+import { canConvertToShared, type ConvertToSharedRequest } from './sessions/convertToShared';
+import { fetchRepositories } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { repositoryKeys } from '../lib/query-keys';
 import type { AgentSelection } from './AgentSelector';
 import type { Session, AgentActivityState } from '@agent-console/shared';
 
@@ -38,6 +43,12 @@ interface SessionSettingsProps {
   workerActivityStates?: Record<string, AgentActivityState>;
   /** Disables the "Pause" menu entry, e.g. while a stop/pause task is already in flight */
   pauseDisabled?: boolean;
+  /**
+   * Asks the owner of the page to open the convert-to-shared dialog. The dialog
+   * is not rendered here: this component is unmounted while the page shows the
+   * paused state, which a conversion passes through.
+   */
+  onRequestConvertToShared?: (request: ConvertToSharedRequest) => void;
   onBranchChange?: (newBranch: string) => void;
   onTitleChange?: (newTitle: string) => void;
   onSessionRestart?: () => void;
@@ -56,13 +67,36 @@ export function SessionSettings({
   session,
   workerActivityStates,
   pauseDisabled,
+  onRequestConvertToShared,
   onBranchChange,
   onTitleChange,
   onSessionRestart,
 }: SessionSettingsProps) {
   const [activeDialog, setActiveDialog] = useState<DialogType>(null);
+  const { currentUser } = useAuth();
+
+  // Only look the repository up when the cheap conditions already hold. The
+  // query is the one the sidebar and dashboard share, so it is usually cached.
+  const isOwnPersonalWorktreeSession =
+    session?.type === 'worktree' && !session.isShared && !!currentUser && session.createdBy === currentUser.id;
+  const { data: repositoriesData } = useQuery({
+    queryKey: repositoryKeys.all(),
+    queryFn: fetchRepositories,
+    enabled: isOwnPersonalWorktreeSession,
+  });
+  const sharedAccountUsername =
+    repositoriesData?.repositories.find((r) => r.id === repositoryId)?.sharedAccountUsername ?? null;
+  const showConvertToShared = canConvertToShared({
+    session,
+    currentUserId: currentUser?.id,
+    repositorySharedAccountUsername: sharedAccountUsername,
+  });
 
   const handleMenuAction = (action: MenuAction) => {
+    if (action === 'convert-to-shared') {
+      onRequestConvertToShared?.({ sharedAccountUsername, sessionTitle: currentTitle });
+      return;
+    }
     setActiveDialog(action);
   };
 
@@ -78,6 +112,7 @@ export function SessionSettings({
         initialPrompt={initialPrompt}
         isMainWorktree={isMainWorktree}
         pauseDisabled={pauseDisabled}
+        showConvertToShared={showConvertToShared}
         onMenuAction={handleMenuAction}
       />
 
