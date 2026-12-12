@@ -108,12 +108,10 @@ export interface CallerCommandContext {
    *
    * `'unresolved'` means the resolver that would have
    * produced the rules object genuinely failed (an unreadable settings
-   * file, an elevation failure, etc.) -- NOT that no settings exist. A
-   * syntactically invalid settings file does NOT cause this: parsing is a
-   * whole-file-skip (an unparseable layer contributes nothing but resolves
-   * successfully), so only a read failure reaches here, never a parse
-   * failure -- see `parseClaudeSettingsLayer`'s own doc comment in
-   * `@agent-console/shared`. A settings file that is simply absent resolves
+   * file, an elevation failure, a settings file that is not valid JSON or
+   * states a restriction that cannot be enforced -- see
+   * `parseClaudeSettingsLayer` in `@agent-console/shared`) -- NOT that no
+   * settings exist. A settings file that is simply absent resolves
    * successfully to a real `{deny:[],ask:[],allow:[]}`-shaped object (or
    * one with real rules), which is `null`'s sibling value here, never
    * `'unresolved'`. `spawnCallerCommand` refuses the call outright on

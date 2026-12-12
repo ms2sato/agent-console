@@ -39,6 +39,7 @@ import { createMcpApp, type McpDependencies } from '../mcp-server.js';
 import { McpTokenRegistry, type McpAuthMode } from '../mcp-auth.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { rootLogger } from '../../lib/logger.js';
+import { resolveEmbeddedAgentSandboxConfig } from '../../services/embedded-agent-sandbox-config.js';
 import { createWorktreeWithSession } from '../../services/worktree-creation-service.js';
 import { deleteWorktree, _getDeletionsInProgress } from '../../services/worktree-deletion-service.js';
 import type { SuggestSessionMetadataFn } from '../../services/session-metadata-suggester.js';
@@ -6731,10 +6732,8 @@ describe('MCP Server Tools', () => {
         // `describe('run_process')` -> "(f)" / "(g)" -- not duplicated here.
 
         // Issue #2370: the settings.json resolver itself throws (an
-        // unreadable settings file, an elevation failure, etc. -- NOT a
-        // syntactically invalid one, which the resolver's whole-file-skip
-        // parsing resolves successfully instead of throwing) -- distinct
-        // from the planted-deny-rule case above, where
+        // unreadable or unparseable settings file, an elevation failure,
+        // etc.) -- distinct from the planted-deny-rule case above, where
         // the resolver succeeds and returns a rule set that matches. The
         // handler must refuse the call with the fixed, category-only
         // `BashPolicyUnresolvedError` message rather than letting the raw
@@ -6775,6 +6774,93 @@ describe('MCP Server Tools', () => {
           // The raw resolver failure reason must never reach the caller --
           // only the fixed, category-only message.
           expect(data.error).not.toContain('simulated unreadable settings file');
+        });
+      });
+
+      // Measured reach, mutation "the terminal branch passes an overridden cwd as the project path":
+      // - this describe: 'relative settings paths do not move with an overridden cwd'
+      // - "CallerCommandContext sandboxConfig / bashRules split by caller kind": "resolves bashRules from
+      //   the session's own locationPath, not an overridden cwd"
+      describe('resolution from real settings files', () => {
+        // The real resolver over memfs; only the OS-user lookup is faked.
+        async function createCaller(uid: number, projectPath: string) {
+          const alice = await userRepository.upsertByOsUid(uid, `alice-${uid}`, `/home/alice-${uid}`);
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: projectPath, agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId: session.id, workerId, userId: alice.id });
+          return { session, workerId, registry, headers: { Authorization: `Bearer ${token}` } };
+        }
+        const resolveWithFakeLookup: NonNullable<McpDependencies['resolveEmbeddedAgentSandboxConfigFn']> = (opts) =>
+          resolveEmbeddedAgentSandboxConfig({
+            ...opts,
+            lookupOsUserFn: async () => ({ uid: 1234, homeDir: '/home/settings-user' }),
+          });
+
+        it('an unparseable settings.local.json refuses the command with the fixed unresolved reason', async () => {
+          // The command is really spawned, so the project path must also exist
+          // outside memfs.
+          const projectPath = os.tmpdir();
+          vol.mkdirSync(`${projectPath}/.claude`, { recursive: true });
+          const settingsPath = `${projectPath}/.claude/settings.local.json`;
+          const { session, workerId, registry, headers } = await createCaller(93601, projectPath);
+          await remountMcpApp({ mcpTokenRegistry: registry, resolveEmbeddedAgentSandboxConfigFn: resolveWithFakeLookup });
+          const run = async () =>
+            parseToolResult(
+              await callTool(
+                app,
+                mcpSessionId,
+                'run_process',
+                { command: 'echo hi', sessionId: session.id, workerId },
+                nextId++,
+                headers,
+              ),
+            ) as { success?: boolean; error?: string };
+
+          // Positive control: the same caller is allowed with a readable file.
+          vol.writeFileSync(settingsPath, '{}');
+          expect((await run()).error).toBeUndefined();
+
+          vol.writeFileSync(settingsPath, '{ "permissions": ');
+          const refused = await run();
+          expect(refused.success).toBe(false);
+          expect(refused.error).toContain('Bash permission policy could not be resolved');
+          expect(refused.error).not.toContain(settingsPath);
+        });
+
+        it('relative settings paths do not move with an overridden cwd', async () => {
+          const projectPath = os.tmpdir();
+          vol.mkdirSync(`${projectPath}/.claude`, { recursive: true });
+          vol.writeFileSync(
+            `${projectPath}/.claude/settings.json`,
+            JSON.stringify({ sandbox: { filesystem: { denyWrite: ['./secret'] } } }),
+          );
+          const { session, workerId, registry, headers } = await createCaller(93602, projectPath);
+          const resolved: string[][] = [];
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async (opts) => {
+              const config = await resolveWithFakeLookup(opts);
+              resolved.push(config.filesystem.denyWrite);
+              return config;
+            },
+          });
+
+          await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            { command: 'echo hi', sessionId: session.id, workerId, cwd: '/usr' },
+            nextId++,
+            headers,
+          );
+
+          expect(resolved).toHaveLength(1);
+          expect(resolved[0]).toContain(`${projectPath}/secret`);
+          expect(resolved[0]).not.toContain('/usr/secret');
         });
       });
 

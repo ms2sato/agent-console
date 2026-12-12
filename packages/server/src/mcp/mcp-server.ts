@@ -2754,7 +2754,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // resolve a settings.json hierarchy from (explicit, accepted gap).
         // The resolver's own failure must never fail this call by throwing
         // out of this handler -- it refuses the `run_process` call instead:
-        // an unresolved settings read may be hiding a `deny` rule, so
+        // an unresolved policy may be hiding a `deny` rule, so
         // `bashRules = 'unresolved'` carries that
         // refusal through `spawnCallerCommand` (`BashPolicyUnresolvedError`)
         // rather than defaulting to empty rules. A settings file that is
@@ -2936,11 +2936,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         // The Bash permission policy could not be resolved at
         // all (an unreadable settings file, an elevation failure, etc.) --
-        // fail-closed, same convention as the rejection above. A
-        // syntactically invalid settings file does NOT reach this branch:
-        // parsing is a whole-file-skip that resolves successfully with an
-        // empty layer, so only a read failure gets here, never a parse
-        // failure. `err.message` is the fixed, category-only text
+        // fail-closed, same convention as the rejection above. A settings
+        // file that cannot be parsed or translated reaches this branch too.
+        // `err.message` is the fixed, category-only text
         // `BashPolicyUnresolvedError` carries; the raw resolver failure
         // reason is logged here but never returned to the caller.
         if (err instanceof BashPolicyUnresolvedError) {

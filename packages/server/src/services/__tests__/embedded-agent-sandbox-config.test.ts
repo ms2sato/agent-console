@@ -94,7 +94,6 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
-      expect(result.filesystem.denyWrite).toEqual([]);
     });
 
     it('existing but not a regular file (EISDIR) throws rather than silently treating it as absent', async () => {
@@ -129,6 +128,8 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
       });
       expect(result.enabled).toBe(true);
       expect(result.filesystem.denyRead).toEqual(['/x']);
+      expect(result.filesystem.denyWrite).toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`);
+      expect(result.filesystem.denyWrite).toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`);
       expect(result.filesystem.denyWrite).not.toContain(`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/readme.txt`);
     });
 
@@ -302,13 +303,53 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
     });
   });
 
+  // Measured reach, mutation "protect only the settings files that were read":
+  // - this describe: 'denyWrite covers every candidate settings path when none of the files exist',
+  //   'denyWrite covers every candidate settings path when some of the files exist'
+  // - "self-widening mitigation: drop-ins": 'denyWrite covers every listed drop-in file as well as
+  //   the five candidates'
+  // - caller-command-execution.test.ts, "hookCallerContextFromOriginSession": 'absent settings
+  //   everywhere -> resolves successfully to empty bashRules (positive control, not unresolved)'
   describe('self-widening mitigation', () => {
-    it('filesystem.denyWrite contains the absolute path of every settings file actually read', async () => {
+    const CANDIDATES = [
+      DEFAULT_MANAGED_SETTINGS_PATH,
+      DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
+      '/project/.claude/settings.local.json',
+      '/project/.claude/settings.json',
+      `${HOME}/.claude/settings.json`,
+    ];
+    const resolve = () =>
+      resolveEmbeddedAgentSandboxConfig({
+        username: 'alice',
+        projectPath: '/project',
+        lookupOsUserFn: fakeLookupOsUser(HOME),
+        runAsUserImpl: failingRunAsUser,
+      });
+
+    it('denyWrite covers every candidate settings path when none of the files exist', async () => {
+      setupMemfs({});
+      expect(new Set((await resolve()).filesystem.denyWrite)).toEqual(new Set(CANDIDATES));
+    });
+
+    it('denyWrite covers every candidate settings path when some of the files exist', async () => {
       setupMemfs({
         [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({}),
         '/project/.claude/settings.json': JSON.stringify({}),
-        [`${HOME}/.claude/settings.json`]: JSON.stringify({}),
       });
+      expect(new Set((await resolve()).filesystem.denyWrite)).toEqual(new Set(CANDIDATES));
+    });
+  });
+
+  // Measured reach, mutation "drop-in files are not added to the protected paths":
+  // - this describe: 'denyWrite covers every listed drop-in file as well as the five candidates'
+  // - "managed layer": 'drop-in directory: .json entries are read in alphabetical order and merged
+  //   after the base file; non-.json entries are ignored'
+  describe('self-widening mitigation: drop-ins', () => {
+    it('denyWrite covers every listed drop-in file as well as the five candidates', async () => {
+      // A drop-in may be a symlink, and denying its directory alone does not
+      // protect the file it points at.
+      const dropIns = [`${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`, `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/20-b.json`];
+      setupMemfs(Object.fromEntries(dropIns.map((file) => [file, '{}'])));
       const result = await resolveEmbeddedAgentSandboxConfig({
         username: 'alice',
         projectPath: '/project',
@@ -316,19 +357,79 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         runAsUserImpl: failingRunAsUser,
       });
       expect(new Set(result.filesystem.denyWrite)).toEqual(
-        new Set([DEFAULT_MANAGED_SETTINGS_PATH, '/project/.claude/settings.json', `${HOME}/.claude/settings.json`]),
+        new Set([
+          DEFAULT_MANAGED_SETTINGS_PATH,
+          DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
+          ...dropIns,
+          '/project/.claude/settings.local.json',
+          '/project/.claude/settings.json',
+          `${HOME}/.claude/settings.json`,
+        ]),
       );
     });
+  });
 
-    it('a file that was never read (ENOENT throughout) does not appear in denyWrite', async () => {
-      setupMemfs({});
-      const result = await resolveEmbeddedAgentSandboxConfig({
+  describe('unusable settings content', () => {
+    const LAYERS = [
+      ['managed base', DEFAULT_MANAGED_SETTINGS_PATH],
+      ['managed drop-in', `${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}/10-a.json`],
+      ['project-local', '/project/.claude/settings.local.json'],
+      ['project', '/project/.claude/settings.json'],
+      ['user', `${HOME}/.claude/settings.json`],
+    ] as const;
+    const resolve = () =>
+      resolveEmbeddedAgentSandboxConfig({
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
         runAsUserImpl: failingRunAsUser,
       });
-      expect(result.filesystem.denyWrite).toEqual([]);
+
+    for (const [layer, filePath] of LAYERS) {
+      it(`invalid JSON in the ${layer} file fails the resolution, naming the file and not its content`, async () => {
+        setupMemfs({ [filePath]: '{"env": "very-secret-value"' });
+        const error = await resolve().then(
+          () => null,
+          (e: unknown) => (e instanceof Error ? e : null),
+        );
+        expect(error?.message).toContain(filePath);
+        expect(error?.message).not.toContain('very-secret-value');
+      });
+
+      it(`an empty or whitespace-only ${layer} file is an empty layer`, async () => {
+        for (const content of ['', ' \n ']) {
+          setupMemfs({ [filePath]: content });
+          expect((await resolve()).bashRules).toEqual({ deny: [], allow: [], ask: [] });
+        }
+      });
+    }
+
+    // A direct read keeps the byte order mark, so the content is not JSON. An
+    // elevated read decodes it away and is not covered here.
+    it('a byte order mark in a directly read file fails the resolution', async () => {
+      setupMemfs({ '/project/.claude/settings.json': '\uFEFF{}' });
+      await expect(
+        resolveEmbeddedAgentSandboxConfig({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          runAsUserImpl: failingRunAsUser,
+        }),
+      ).rejects.toThrow('/project/.claude/settings.json');
+    });
+
+    it('a bare relative filesystem deny in managed settings fails the resolution', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ sandbox: { filesystem: { denyRead: ['rel'] } } }),
+      });
+      await expect(resolve()).rejects.toThrow(DEFAULT_MANAGED_SETTINGS_PATH);
+    });
+
+    it('a bare relative filesystem allowWrite in managed settings is ignored', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ sandbox: { filesystem: { allowWrite: ['rel'] } } }),
+      });
+      expect((await resolve()).filesystem.allowWrite).toEqual([]);
     });
   });
 
@@ -429,6 +530,27 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         const [context] = warns[0]! as [Record<string, unknown>, string];
         expect(context.files).toEqual([DEFAULT_MANAGED_SETTINGS_PATH]);
         expect(context.rules).toEqual([`${DEFAULT_MANAGED_SETTINGS_PATH}: Read(/etc/passwd)`]);
+      } finally {
+        logs.restore();
+      }
+    });
+
+    it('fires for a relative-form Write deny in the managed file', async () => {
+      setupMemfs({
+        [DEFAULT_MANAGED_SETTINGS_PATH]: JSON.stringify({ permissions: { deny: ['Write(/etc/passwd)'] } }),
+      });
+      const logs = captureServiceLogs('embedded-agent-sandbox-config');
+      try {
+        const { resolveEmbeddedAgentSandboxConfig: freshResolve } = await freshResolver();
+        await freshResolve({
+          username: 'alice',
+          projectPath: '/project',
+          lookupOsUserFn: fakeLookupOsUser(HOME),
+          runAsUserImpl: failingRunAsUser,
+        });
+        expect(
+          logs.calls.filter((args) => String(args[1]).includes('relative-form Read/Edit permission rule path')),
+        ).toHaveLength(1);
       } finally {
         logs.restore();
       }

@@ -23,8 +23,8 @@
  *      having any particular content.
  *   2. Calls the real `resolveEmbeddedAgentSandboxConfig` with that fixture
  *      tree and asserts every one of the five layers' markers reached the
- *      merged result, AND that `filesystem.denyWrite` carries the absolute
- *      path of every file actually read (the self-widening mitigation).
+ *      merged result, AND that `filesystem.denyWrite` carries every candidate
+ *      settings path, existing or not (the self-widening mitigation).
  *   2b. Asserts the Read/Edit permission-rule path anchor resolution
  *       (the thing most likely to be wrong is the SERVER-side construction
  *       of each layer's `slashAnchorDir`, not the parser itself -- that
@@ -183,9 +183,8 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
   );
   // README.txt (same directory, same valid-JSON shape, a DIFFERENT marker)
   // must be excluded: proves the `.json`-only filter actually kept out a
-  // file that WOULD have parsed and taken effect if admitted, rather than
-  // being saved by tolerant-parse-failure handling (which an invalid-JSON
-  // fixture could not distinguish from a working filter).
+  // file that WOULD have parsed and taken effect if admitted, so this marker's
+  // absence is attributable to the filter alone.
   expect(
     !config.filesystem.denyRead.includes('/readme-txt-marker'),
     'a non-.json drop-in entry (README.txt) is excluded by the extension filter, even though it is valid JSON',
@@ -252,6 +251,7 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
 
   const expectedDenyWrite = [
     managedSettingsPath,
+    managedSettingsDropInDir,
     path.join(managedSettingsDropInDir, '10-dropin.json'),
     path.join(projectPath, '.claude', 'settings.local.json'),
     path.join(projectPath, '.claude', 'settings.json'),
@@ -303,6 +303,12 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
     lookupOsUserFn: async () => ({ uid: 0, homeDir: path.join(root, `empty-home-${randomUUID()}`) }),
   });
   expect(
+    allAbsentConfig.filesystem.denyWrite.length === 5 &&
+      allAbsentConfig.filesystem.denyWrite.includes(path.join(emptyProjectPath, '.claude', 'settings.local.json')),
+    'fully controlled fixture: all five candidate settings paths are in filesystem.denyWrite although none exists',
+    allAbsentConfig.filesystem.denyWrite,
+  );
+  expect(
     allAbsentConfig.enabled === false,
     'fully controlled fixture: resolves enabled:false when every layer is genuinely absent',
     allAbsentConfig.enabled,
@@ -345,12 +351,9 @@ async function main(): Promise<void> {
       // assertion is about drop-in merge order, not anchor resolution.
       JSON.stringify({ permissions: { deny: ['Read(//managed-dropin-marker)'] } }),
     );
-    // A non-.json entry must be ignored by the EXTENSION filter specifically
-    // -- not merely by tolerant-parse-failure handling. Invalid JSON here
-    // would prove nothing: a parse failure is swallowed either way, so a
-    // filter regression would be silently indistinguishable from the
-    // filter working. Valid, parseable JSON with its own unique marker
-    // means the only thing keeping it out is the `.json`-only check.
+    // A non-.json entry must be ignored by the EXTENSION filter specifically.
+    // Valid, parseable JSON with its own unique marker means the only thing
+    // keeping it out is the `.json`-only check.
     //
     // Double-slash: the negative assertion below checks for the LITERAL
     // `/readme-txt-marker`. A single-slash rule here would resolve through

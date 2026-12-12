@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 // `resolveEmbeddedAgentSandboxConfig`, which reads real settings files;
 // memfs isolation keeps the cleanup-hook tests independent of the host's
 // own `~/.claude` / `/etc/claude-code` state.
+import * as os from 'node:os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import type { HookCommandResult, Worktree, Session } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
@@ -1109,7 +1110,9 @@ describe('deleteWorktree', () => {
         // since both sides would compute it identically. The literal is what
         // `resolveEmbeddedAgentSandboxConfig` resolves to against the completely
         // empty memfs state `beforeEach` seeds (no managed/project/user settings
-        // files exist, so every layer is absent and every list is empty).
+        // files exist, so every layer is absent and every list is empty except
+        // `denyWrite`, which names each candidate settings path whether or not it
+        // exists).
         expect(result.success).toBe(true);
         expect(mockExecuteHookCommand).toHaveBeenCalledWith(
           'echo cleanup',
@@ -1123,7 +1126,18 @@ describe('deleteWorktree', () => {
               status: 'resolved',
               config: {
                 enabled: false,
-                filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+                filesystem: {
+                  denyRead: [],
+                  allowRead: [],
+                  allowWrite: [],
+                  denyWrite: [
+                    '/etc/claude-code/managed-settings.json',
+                    '/etc/claude-code/managed-settings.d',
+                    `${WORKTREE_PATH}/.claude/settings.local.json`,
+                    `${WORKTREE_PATH}/.claude/settings.json`,
+                    `${os.userInfo().homedir}/.claude/settings.json`,
+                  ],
+                },
                 network: { allowedDomains: [], deniedDomains: [] },
                 bashRules: { deny: [], allow: [], ask: [] },
               },

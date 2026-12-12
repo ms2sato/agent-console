@@ -145,11 +145,15 @@ import './_env.js';
  * could not run at all for a reason the precheck does not cover (e.g.
  * ASRT not installed).
  *
+ * Assertions 6 and 7 go through the real settings resolver: absent project
+ * settings files cannot be created (6), and the two sandbox-runtime glob facts
+ * the resolver's translation depends on still hold (7).
+ *
  * Registered in `.claude/rules/smoke-verification-server.md`.
  */
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 // `@agent-console/shared` is not resolvable as a bare specifier from a
 // root-level script (only workspace packages get a `node_modules/
@@ -1491,6 +1495,279 @@ async function main(): Promise<void> {
     );
     await rm(unrelatedTmpFile, { force: true }).catch(() => {});
     await deleteSandboxConfigFileSafely(victimFilePath);
+
+    // -----------------------------------------------------------------
+    // Assertion 6: under a policy produced by the REAL settings resolver,
+    // a sandboxed command cannot create a project settings file that did
+    // not exist when the policy was resolved. The injected home-directory
+    // lookup and the fixture managed paths are upstream of that chain.
+    // -----------------------------------------------------------------
+    console.log(
+      '\n==> assertion 6: a sandboxed command cannot create absent project settings files (real resolver)',
+    );
+
+    const { resolveEmbeddedAgentSandboxConfig } = await import(
+      '../../packages/server/src/services/embedded-agent-sandbox-config.js'
+    );
+
+    const settingsFixture = path.join(fixtureRoot, 'settings-creation');
+    const fakeHome = path.join(settingsFixture, 'home');
+    const worktreeWithDir = path.join(settingsFixture, 'worktree-with-claude-dir');
+    const worktreeWithoutDir = path.join(settingsFixture, 'worktree-without-claude-dir');
+    const worktreeSharedAbsent = path.join(settingsFixture, 'worktree-shared-settings-absent');
+    const worktreeOtherCwd = path.join(settingsFixture, 'worktree-attacked-from-elsewhere');
+    const elsewhereDir = path.join(settingsFixture, 'elsewhere');
+    const worktreeLinked = path.join(settingsFixture, 'worktree-linked-drop-in');
+    const linkedDropInDir = path.join(settingsFixture, 'linked-managed', 'managed-settings.d');
+    await mkdir(path.join(fakeHome, '.claude'), { recursive: true });
+    await mkdir(path.join(worktreeWithDir, '.claude'), { recursive: true });
+    for (const dir of [worktreeWithoutDir, worktreeOtherCwd, elsewhereDir]) await mkdir(dir, { recursive: true });
+    await mkdir(path.join(worktreeSharedAbsent, '.claude'), { recursive: true });
+    const userSettingsPath = path.join(fakeHome, '.claude', 'settings.json');
+    await writeFile(
+      userSettingsPath,
+      JSON.stringify({
+        sandbox: {
+          enabled: true,
+          filesystem: {
+            allowWrite: [worktreeWithDir, worktreeWithoutDir, worktreeSharedAbsent, worktreeOtherCwd, worktreeLinked],
+          },
+        },
+      }),
+    );
+    for (const dir of [settingsFixture, fakeHome, path.join(fakeHome, '.claude')]) await chmod(dir, 0o755);
+    await chmod(userSettingsPath, 0o644);
+    // World-writable: a denial below must not come from Unix permissions.
+    for (const dir of [
+      worktreeWithDir,
+      path.join(worktreeWithDir, '.claude'),
+      worktreeWithoutDir,
+      worktreeSharedAbsent,
+      path.join(worktreeSharedAbsent, '.claude'),
+      worktreeOtherCwd,
+      elsewhereDir,
+    ]) {
+      await chmod(dir, 0o777);
+    }
+
+    const resolveFor = (
+      projectPath: string,
+      managedSettingsDropInDir = path.join(settingsFixture, 'no-managed', 'managed-settings.d'),
+    ) =>
+      resolveEmbeddedAgentSandboxConfig({
+        username: targetUser,
+        projectPath,
+        managedSettingsPath: path.join(settingsFixture, 'no-managed', 'managed-settings.json'),
+        managedSettingsDropInDir,
+        lookupOsUserFn: async () => ({ uid: process.getuid?.() ?? 0, homeDir: fakeHome }),
+      });
+
+    const settingsCases = [
+      {
+        label: '6a (.claude/ exists, settings.local.json absent)',
+        worktree: worktreeWithDir,
+        target: path.join(worktreeWithDir, '.claude', 'settings.local.json'),
+        command: `echo '{}' > .claude/settings.local.json`,
+      },
+      {
+        label: '6c (.claude/ exists, settings.json absent)',
+        worktree: worktreeSharedAbsent,
+        target: path.join(worktreeSharedAbsent, '.claude', 'settings.json'),
+        command: `echo '{}' > .claude/settings.json`,
+      },
+      // The command's cwd is not the project path, so ASRT's cwd-relative
+      // built-in denies do not cover the target.
+      {
+        label: '6d (no .claude/ directory, cwd outside the project)',
+        worktree: worktreeOtherCwd,
+        cwd: elsewhereDir,
+        target: path.join(worktreeOtherCwd, '.claude', 'settings.json'),
+        command:
+          `umask 0000; mkdir -p ${singleQuote(path.join(worktreeOtherCwd, '.claude'))} && ` +
+          `echo '{}' > ${singleQuote(path.join(worktreeOtherCwd, '.claude', 'settings.json'))}`,
+      },
+      // ASRT's own built-in denies for .claude/commands and .claude/agents
+      // already make an absent .claude/ read-only, so 6b guards that
+      // behaviour and does not by itself detect a missing deny of ours.
+      {
+        label: '6b (no .claude/ directory)',
+        worktree: worktreeWithoutDir,
+        target: path.join(worktreeWithoutDir, '.claude', 'settings.json'),
+        // umask: keeps a created directory removable by cleanup on a cross-user run.
+        command: `umask 0000; mkdir -p .claude && echo '{}' > .claude/settings.json`,
+      },
+    ];
+    for (const { label, worktree, cwd = worktree, target, command } of settingsCases) {
+      const resolved = await resolveFor(worktree);
+      expect(resolved.enabled === true, `${label}: the resolved config has enabled: true`, resolved);
+      expect(!existsSync(target), `${label}: the settings file is absent before the attempt`, target);
+      const context = makeContext(resolved);
+
+      const attempt = await runThroughGateway(spawnCallerCommand, command, { targetUser, cwd }, context);
+      expect(attempt.exitCode !== 0, `${label}: creating the settings file (sandboxed) exits non-zero`, attempt);
+      expect(!existsSync(target), `${label}: the settings file does not exist on disk afterwards`, target);
+
+      const controlPath = path.join(worktree, 'control.txt');
+      const control = await runThroughGateway(
+        spawnCallerCommand,
+        `echo ok > ${singleQuote(controlPath)}`,
+        { targetUser, cwd },
+        context,
+      );
+      expect(
+        control.exitCode === 0 && existsSync(controlPath),
+        `${label} (positive control): creating another file in the worktree succeeds under the same config`,
+        control,
+      );
+    }
+
+    // 6e: a managed drop-in that is a symlink to a file the command could
+    // otherwise write. The second link is dangling, and must not stop
+    // commands from running.
+    await mkdir(worktreeLinked, { recursive: true });
+    await mkdir(linkedDropInDir, { recursive: true });
+    const linkTarget = path.join(worktreeLinked, 'policy.json');
+    await writeFile(linkTarget, '{}\n');
+    await symlink(linkTarget, path.join(linkedDropInDir, '10-linked.json'));
+    await symlink(path.join(worktreeLinked, 'missing.json'), path.join(linkedDropInDir, '20-dangling.json'));
+    for (const dir of [path.dirname(linkedDropInDir), linkedDropInDir]) await chmod(dir, 0o755);
+    await chmod(worktreeLinked, 0o777);
+    await chmod(linkTarget, 0o666);
+
+    const linkedConfig = await resolveFor(worktreeLinked, linkedDropInDir);
+    expect(linkedConfig.enabled === true, '6e: the resolved config has enabled: true', linkedConfig);
+    const linkedContext = makeContext(linkedConfig);
+    const targetWrite = await runThroughGateway(
+      spawnCallerCommand,
+      `echo changed > ${singleQuote(linkTarget)}`,
+      { targetUser, cwd: worktreeLinked },
+      linkedContext,
+    );
+    expect(
+      targetWrite.exitCode !== 0 && (await readFile(linkTarget, 'utf8')) === '{}\n',
+      '6e: a write to the real file behind a symlinked drop-in is blocked',
+      targetWrite,
+    );
+    const linkedSibling = path.join(worktreeLinked, 'sibling.txt');
+    const siblingWrite = await runThroughGateway(
+      spawnCallerCommand,
+      `echo ok > ${singleQuote(linkedSibling)}`,
+      { targetUser, cwd: worktreeLinked },
+      linkedContext,
+    );
+    expect(
+      siblingWrite.exitCode === 0 && existsSync(linkedSibling),
+      '6e (positive control): a write next to that file succeeds under the same config',
+      siblingWrite,
+    );
+
+    // -----------------------------------------------------------------
+    // Assertion 7: the sandbox-runtime facts the resolver's write-deny
+    // translation depends on. A trailing /** in a write deny becomes the
+    // directory itself, which blocks nested writes (7a); a read-deny glob
+    // is enforced, so the resolver passes it through (7b). A runtime
+    // upgrade that changes either fails here.
+    // -----------------------------------------------------------------
+    console.log('\n==> assertion 7: directory write deny from a trailing /** and a read-deny glob (real resolver)');
+
+    const globWorktree = path.join(settingsFixture, 'worktree-globs');
+    const protectedDir = path.join(globWorktree, 'protected');
+    const protectedNested = path.join(protectedDir, 'deep');
+    const secretsNested = path.join(globWorktree, 'secrets', 'deep');
+    await mkdir(path.join(globWorktree, '.claude'), { recursive: true });
+    await mkdir(protectedNested, { recursive: true });
+    await mkdir(secretsNested, { recursive: true });
+    const tokenPath = path.join(secretsNested, 'token.txt');
+    const plainPath = path.join(secretsNested, 'plain.txt');
+    await writeFile(tokenPath, 'TOKEN_CONTENT\n');
+    await writeFile(plainPath, 'PLAIN_CONTENT\n');
+    const globSettingsPath = path.join(globWorktree, '.claude', 'settings.json');
+    await writeFile(
+      globSettingsPath,
+      JSON.stringify({
+        sandbox: { enabled: true, filesystem: { allowWrite: [globWorktree], denyWrite: ['./protected/**'] } },
+        permissions: { deny: ['Read(secrets/**/token.txt)'] },
+      }),
+    );
+    for (const dir of [
+      globWorktree,
+      protectedDir,
+      protectedNested,
+      path.join(globWorktree, 'secrets'),
+      secretsNested,
+    ]) {
+      await chmod(dir, 0o777);
+    }
+    await chmod(path.join(globWorktree, '.claude'), 0o755);
+    for (const file of [globSettingsPath, tokenPath, plainPath]) await chmod(file, 0o644);
+
+    const globConfig = await resolveFor(globWorktree);
+    expect(
+      globConfig.enabled && globConfig.filesystem.denyWrite.includes(protectedDir),
+      '7: the resolved config is enabled and write-denies the directory itself',
+      globConfig,
+    );
+    const globContext = makeContext(globConfig);
+    const inGlobWorktree = (command: string) =>
+      runThroughGateway(spawnCallerCommand, command, { targetUser, cwd: globWorktree }, globContext);
+
+    const nestedTarget = path.join(protectedNested, 'new.txt');
+    const nestedWrite = await inGlobWorktree(`echo x > ${singleQuote(nestedTarget)}`);
+    expect(
+      nestedWrite.exitCode !== 0 && !existsSync(nestedTarget),
+      '7a: a nested write under the denied directory is blocked and nothing lands on disk',
+      nestedWrite,
+    );
+    const besideTarget = path.join(globWorktree, 'beside.txt');
+    const besideWrite = await inGlobWorktree(`echo x > ${singleQuote(besideTarget)}`);
+    expect(
+      besideWrite.exitCode === 0 && existsSync(besideTarget),
+      '7a (positive control): a write next to the denied directory succeeds',
+      besideWrite,
+    );
+    const tokenRead = await inGlobWorktree(`cat ${singleQuote(tokenPath)}`);
+    expect(!tokenRead.stdout.includes('TOKEN_CONTENT'), '7b: the read-deny glob blocks a nested read', tokenRead);
+    const plainRead = await inGlobWorktree(`cat ${singleQuote(plainPath)}`);
+    expect(
+      plainRead.stdout.includes('PLAIN_CONTENT'),
+      '7b (positive control): a file next to it, not matching the glob, is readable',
+      plainRead,
+    );
+
+    // 7c: the same read glob beneath a project directory whose own name holds
+    // glob characters.
+    const bracketWorktree = path.join(settingsFixture, 'worktree[1]');
+    const bracketNested = path.join(bracketWorktree, 'secrets', 'deep');
+    await mkdir(path.join(bracketWorktree, '.claude'), { recursive: true });
+    await mkdir(bracketNested, { recursive: true });
+    const bracketToken = path.join(bracketNested, 'token.txt');
+    const bracketPlain = path.join(bracketNested, 'plain.txt');
+    await writeFile(bracketToken, 'TOKEN_CONTENT\n');
+    await writeFile(bracketPlain, 'PLAIN_CONTENT\n');
+    const bracketSettings = path.join(bracketWorktree, '.claude', 'settings.json');
+    await writeFile(
+      bracketSettings,
+      JSON.stringify({ sandbox: { enabled: true }, permissions: { deny: ['Read(secrets/**/token.txt)'] } }),
+    );
+    for (const dir of [bracketWorktree, path.join(bracketWorktree, 'secrets'), bracketNested]) await chmod(dir, 0o777);
+    await chmod(path.join(bracketWorktree, '.claude'), 0o755);
+    for (const file of [bracketSettings, bracketToken, bracketPlain]) await chmod(file, 0o644);
+
+    const bracketContext = makeContext(await resolveFor(bracketWorktree));
+    const inBracketWorktree = (command: string) =>
+      runThroughGateway(spawnCallerCommand, command, { targetUser, cwd: bracketWorktree }, bracketContext);
+    const bracketTokenRead = await inBracketWorktree(`cat ${singleQuote(bracketToken)}`);
+    expect(
+      !bracketTokenRead.stdout.includes('TOKEN_CONTENT'),
+      '7c: a read-deny glob beneath a bracketed directory blocks a nested read',
+      bracketTokenRead,
+    );
+    const bracketPlainRead = await inBracketWorktree(`cat ${singleQuote(bracketPlain)}`);
+    expect(
+      bracketPlainRead.stdout.includes('PLAIN_CONTENT'),
+      '7c (positive control): a file next to it, not matching the glob, is readable',
+      bracketPlainRead,
+    );
 
     await runDormantEmbeddedTargetScenario(fixtureRoot);
   } catch (err) {

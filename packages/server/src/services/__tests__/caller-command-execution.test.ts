@@ -1271,7 +1271,19 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
       status: 'resolved',
       config: {
         enabled: false,
-        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        filesystem: {
+          denyRead: [],
+          allowRead: [],
+          allowWrite: [],
+          // Every candidate settings path, although none of the files exist.
+          denyWrite: [
+            '/etc/claude-code/managed-settings.json',
+            '/etc/claude-code/managed-settings.d',
+            `${WORKTREE_PATH}/.claude/settings.local.json`,
+            `${WORKTREE_PATH}/.claude/settings.json`,
+            expect.stringMatching(/\/\.claude\/settings\.json$/),
+          ],
+        },
         network: { allowedDomains: [], deniedDomains: [] },
         bashRules: { deny: [], allow: [], ask: [] },
       },
