@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import * as path from 'node:path';
-import { parseArgs } from '../check-shared-account-binding.js';
+import { parseArgs, waitForStableOwner } from '../check-shared-account-binding.js';
 
 /**
  * `scripts/smoke/check-shared-account-binding.ts` has one pure, exported
@@ -50,5 +50,26 @@ describe('check-shared-account-binding smoke: argv parsing', () => {
       'usage: bun scripts/smoke/check-shared-account-binding.ts <account-A-username> <account-B-username>',
     );
     expect(stderrText).not.toContain('PROBE ERROR');
+  });
+});
+
+describe('waitForStableOwner', () => {
+  it('returns the owner once two consecutive readings agree', async () => {
+    let n = 0;
+    const readings = ['root', 'acct-a', 'acct-a', 'acct-a'];
+    const owner = await waitForStableOwner(1, 2_000, () => readings[Math.min(n++, readings.length - 1)], 5);
+    expect(owner).toBe('acct-a');
+  });
+
+  // POLARITY: before the fix this returned the LAST sample ('acct-b') on timeout,
+  // reporting an owner that never stabilised as if it were stable.
+  it('returns undefined, not the last sample, when the owner never stabilises', async () => {
+    let n = 0;
+    const owner = await waitForStableOwner(1, 200, () => (n++ % 2 === 0 ? 'acct-a' : 'acct-b'), 5);
+    expect(owner).toBeUndefined();
+  });
+
+  it('returns undefined when no owner can be read at all', async () => {
+    expect(await waitForStableOwner(1, 100, () => undefined, 5)).toBeUndefined();
   });
 });

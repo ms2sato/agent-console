@@ -23,7 +23,7 @@ import {
   EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES,
   EMBEDDED_AGENT_IMAGE_MIME_TYPES,
 } from '@agent-console/shared';
-import type { PtyNotificationKind } from '@agent-console/shared';
+import type { PausedSession, PtyNotificationKind } from '@agent-console/shared';
 import type {
   PersistedSession,
 } from '../repositories/persisted-types.js';
@@ -839,8 +839,8 @@ export class SessionManager {
       hasSessionHookCommand: (kind, session) => this.configuredHookCommand(kind, session) !== undefined,
       runSessionHookCommand: (kind, session, username, callerSessionId) =>
         this.runSessionHookCommand(kind, session, username, callerSessionId),
-      appendRestoreBoundaryMarker: (worker, sessionId, resolver, restoredAt) =>
-        this.workerManager.appendRestoreBoundaryMarker(worker, sessionId, resolver, restoredAt),
+      appendRestoreBoundaryMarker: (worker, sessionId, resolver, restoredAt, freshConversation) =>
+        this.workerManager.appendRestoreBoundaryMarker(worker, sessionId, resolver, restoredAt, freshConversation),
     });
   }
 
@@ -2027,6 +2027,21 @@ export class SessionManager {
   }
 
   /**
+   * Broadcast `session-paused` for a session that is paused as it is persisted NOW
+   * (e.g. after a failed ownership conversion left it paused under another owner),
+   * through the same lifecycle callback an ordinary pause uses. No-op when the
+   * session is not persisted or is live in memory.
+   */
+  async publishPersistedSessionAsPaused(sessionId: string): Promise<void> {
+    if (this.sessions.has(sessionId)) return;
+    const persisted = await this.getPersistedSession(sessionId);
+    if (!persisted) return;
+    // The lookup awaited: the session may have been resumed meanwhile. No await below.
+    if (this.sessions.has(sessionId)) return;
+    this.sessionLifecycleCallbacks?.onSessionPaused?.(persisted as PausedSession);
+  }
+
+  /**
    * Kill all workers in a session without deleting the session itself.
    * Used to release directory handles (e.g., cwd) before worktree deletion
    * while keeping the session recoverable if deletion fails.
@@ -2503,6 +2518,22 @@ export class SessionManager {
     }
     const resolver = this.getPathResolverForSession(session);
     return this.memoService.readMemo(sessionId, resolver);
+  }
+
+  /**
+   * Read a session's memo whether the session is live or paused. `readMemo`
+   * needs the in-memory session; the owner conversion reads the memo of a
+   * session that may already be paused. Null when there is no memo or no such
+   * session.
+   */
+  async readMemoOfLiveOrPausedSession(sessionId: string): Promise<string | null> {
+    const live = this.sessions.get(sessionId);
+    if (live) {
+      return this.memoService.readMemo(sessionId, this.getPathResolverForSession(live));
+    }
+    const persisted = await this.sessionRepository.findById(sessionId);
+    if (!persisted) return null;
+    return this.memoService.readMemo(sessionId, this.getPathResolverForPersistedSession(persisted));
   }
 
   /**

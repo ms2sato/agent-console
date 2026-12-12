@@ -98,13 +98,26 @@ export async function replaceArtifactFile(
  * Read an artifact's HTML content. Returns `null` when the file does not
  * exist (e.g. a DB row survives without its file, or vice versa).
  */
-export async function readArtifactFile(userId: string, artifactId: string): Promise<string | null> {
+export async function readArtifactFile(
+  userId: string,
+  artifactId: string,
+  deps: { afterExistenceCheck?: () => Promise<void> } = {},
+): Promise<string | null> {
   const filePath = getArtifactFilePath(userId, artifactId);
   const file = Bun.file(filePath);
   if (!(await file.exists())) {
     return null;
   }
-  return file.text();
+  await deps.afterExistenceCheck?.();
+  try {
+    return await file.text();
+  } catch (err) {
+    // A file removed between the check and the read (an ownership switch moves it) is "absent".
+    if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -126,4 +139,69 @@ export async function deleteArtifactFile(userId: string, artifactId: string): Pr
     throw err;
   }
   logger.debug({ userId, artifactId }, 'Artifact file deleted');
+}
+
+/** Test seam: runs after the destination was checked and the temp file written, before publication. */
+export interface CopyArtifactFileDeps {
+  afterExistenceCheck?: () => Promise<void>;
+}
+
+/** Outcome of {@link copyArtifactFile}. */
+export type CopyArtifactFileResult = 'copied' | 'skipped-exists' | 'source-missing';
+
+/**
+ * Copy an artifact's file from one user's directory to another's, byte for
+ * byte, keeping the same artifact id (so the artifact URL does not change).
+ *
+ * A destination that already exists is left alone (`skipped-exists`), which
+ * makes a retry after a failure between the copy and the database commit safe,
+ * and lets two concurrent conversions copy the same bytes to the same place.
+ * The bytes are written to a temp file in the destination directory and
+ * published by hard link, which never replaces: a destination that appears in
+ * the meantime wins and is never overwritten, and an existing destination is
+ * always complete. A
+ * missing source (a row without its file) is reported, not thrown. The source
+ * is never touched.
+ */
+export async function copyArtifactFile(
+  fromUserId: string,
+  toUserId: string,
+  artifactId: string,
+  deps: CopyArtifactFileDeps = {},
+): Promise<CopyArtifactFileResult> {
+  const sourcePath = getArtifactFilePath(fromUserId, artifactId);
+  const destinationPath = getArtifactFilePath(toUserId, artifactId);
+  if (await Bun.file(destinationPath).exists()) {
+    return 'skipped-exists';
+  }
+  const source = Bun.file(sourcePath);
+  if (!(await source.exists())) {
+    return 'source-missing';
+  }
+  const tempPath = `${destinationPath}.tmp-${crypto.randomUUID()}`;
+  let published = false;
+  try {
+    await Bun.write(tempPath, source);
+    await deps.afterExistenceCheck?.();
+    // A hard link publishes the complete temp file under the final name and
+    // fails if that name exists (link(2) never replaces), unlike `mv -f`.
+    const linked = await $`ln ${tempPath} ${destinationPath}`.quiet().nothrow();
+    published = linked.exitCode === 0;
+    if (!published && !(await Bun.file(destinationPath).exists())) {
+      throw new Error(`Could not publish the artifact copy at ${destinationPath}: ${linked.stderr.toString().trim()}`);
+    }
+  } finally {
+    try {
+      await Bun.file(tempPath).delete();
+    } catch (cleanupErr) {
+      if (!(cleanupErr instanceof Error && 'code' in cleanupErr && (cleanupErr as NodeJS.ErrnoException).code === 'ENOENT')) {
+        logger.warn({ err: cleanupErr, artifactId, toUserId }, 'Failed to remove the temp file after an artifact copy');
+      }
+    }
+  }
+  if (!published) {
+    return 'skipped-exists';
+  }
+  logger.debug({ fromUserId, toUserId, artifactId }, 'Artifact file copied');
+  return 'copied';
 }

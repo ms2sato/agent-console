@@ -88,6 +88,33 @@ export class SessionOrphanedError extends ApiError {
 }
 
 /**
+ * 409 Conflict - The session's owner is already a registered shared account,
+ * so there is nothing to convert. Distinct code so a client can tell it from a
+ * lost conversion race.
+ */
+export class SessionAlreadySharedError extends ApiError {
+  constructor(sessionId: string) {
+    super(`Session ${sessionId} is already a shared session`, 409, 'session_already_shared');
+    this.name = 'SessionAlreadySharedError';
+  }
+}
+
+/**
+ * 409 Conflict - Another conversion of the same session is in flight or won
+ * the compare-and-set on `sessions.created_by`; this request changed nothing.
+ */
+export class SessionConversionConflictError extends ApiError {
+  constructor(sessionId: string, detail?: string) {
+    super(
+      `Session ${sessionId} was changed by another request while it was being converted${detail ? `: ${detail}` : ''}`,
+      409,
+      'session_conversion_conflict',
+    );
+    this.name = 'SessionConversionConflictError';
+  }
+}
+
+/**
  * 409 Conflict - The session is being paused. Between killing its workers and
  * leaving memory the session still exists with every PTY cleared, so any path
  * that would re-activate a worker is refused until the pause finishes.

@@ -381,6 +381,9 @@ class EmbeddedAgentController implements EmbeddedAgentInstance {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private historyRequested = false; // per WS connection
   private noReconnect = false; // set on SESSION_DELETED / SESSION_PAUSED
+  // The latch above came from SESSION_PAUSED (not SESSION_DELETED), so a later
+  // session-resumed for this session may lift it.
+  private pausedByServer = false;
 
   // Offset/epoch tracking (§3.1/§3.4 of terminal-history-paging.md; the same
   // byte-offset/epoch framing is reused content-agnostically here).
@@ -530,6 +533,7 @@ class EmbeddedAgentController implements EmbeddedAgentInstance {
     if (this.disposed) return;
     this.patch({ workerError: null });
     this.noReconnect = false;
+    this.pausedByServer = false;
     this.reconnectAttempts = 0;
     this.reconnect();
   };
@@ -621,6 +625,21 @@ class EmbeddedAgentController implements EmbeddedAgentInstance {
     }
     if (msg.type === 'session-deleted' && msg.sessionId === this.sessionId) {
       this.dispose();
+      return;
+    }
+    // The server sent SESSION_PAUSED to this socket and closed it, which
+    // latched noReconnect. A pause and resume that finish within one page
+    // visit (an ownership conversion) leave that latch behind on an instance
+    // the page is about to reuse. A mounted worker reconnects now; an
+    // unmounted one opens no socket and is dropped, so its next mount creates
+    // a fresh, connecting instance.
+    if (msg.type === 'session-resumed' && msg.session.id === this.sessionId) {
+      if (!this.pausedByServer) return;
+      if (this.refCount > 0) {
+        this.retry();
+      } else {
+        this.dispose();
+      }
     }
   }
 
@@ -1624,6 +1643,7 @@ class EmbeddedAgentController implements EmbeddedAgentInstance {
     this.rejectPendingSend(message);
     if (code === 'SESSION_DELETED' || code === 'SESSION_PAUSED') {
       this.noReconnect = true;
+      this.pausedByServer = code === 'SESSION_PAUSED';
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;

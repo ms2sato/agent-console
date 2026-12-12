@@ -6,7 +6,12 @@
  * prompt, not-yet-delivered) that combine into "obligated".
  */
 import { describe, it, expect } from 'bun:test';
-import { resolveStartupIntent, type StartupIntentInput } from '../startup-intent.js';
+import {
+  FRESH_START_SDK_SESSION_ID,
+  isFreshStartSdkSessionId,
+  resolveStartupIntent,
+  type StartupIntentInput,
+} from '../startup-intent.js';
 
 const OBLIGATED: StartupIntentInput = {
   deliverInitialPromptOnActivation: true,
@@ -95,5 +100,40 @@ describe('resolveStartupIntent', () => {
       expect(resolveStartupIntent('fresh', input)).toBe('deliver-initial-prompt');
       expect(resolveStartupIntent('system', input)).toBe('deliver-initial-prompt');
     });
+  });
+});
+
+describe('fresh-start sentinel (#2384)', () => {
+  it('is a reserved string that can never be a conversation UUID', () => {
+    expect(FRESH_START_SDK_SESSION_ID).toBe('reserved:fresh-start');
+    expect(FRESH_START_SDK_SESSION_ID).not.toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+  });
+
+  it('predicate matches only the sentinel', () => {
+    expect(isFreshStartSdkSessionId(FRESH_START_SDK_SESSION_ID)).toBe(true);
+    expect(isFreshStartSdkSessionId(null)).toBe(false);
+    expect(isFreshStartSdkSessionId(undefined)).toBe(false);
+    expect(isFreshStartSdkSessionId('')).toBe(false);
+    expect(isFreshStartSdkSessionId('3f2a9c1e-0000-4000-8000-000000000000')).toBe(false);
+  });
+
+  it("resolveStartupIntent('fresh') never returns 'continue' (so the sentinel is always replaced by a minted id)", () => {
+    for (const deliver of [true, false]) {
+      for (const prompt of [undefined, '', 'text']) {
+        for (const delivered of [undefined, true, false]) {
+          const input = { deliverInitialPromptOnActivation: deliver, initialPrompt: prompt, initialPromptDelivered: delivered };
+          expect(resolveStartupIntent('fresh', input)).not.toBe('continue');
+        }
+      }
+    }
+  });
+
+  it('resolveStartupIntent is pure: the same input resolves identically on repeated calls', () => {
+    const input = { deliverInitialPromptOnActivation: true, initialPrompt: 'x', initialPromptDelivered: false };
+    const snapshot = { ...input };
+    expect(resolveStartupIntent('fresh', input)).toBe(resolveStartupIntent('fresh', input));
+    expect(input).toEqual(snapshot);
   });
 });

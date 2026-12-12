@@ -23,7 +23,7 @@ import { ArtifactSchema } from '@agent-console/shared';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteArtifactRepository } from '../../repositories/sqlite-artifact-repository.js';
-import { readArtifactFile } from '../../lib/artifact-storage.js';
+import { deleteArtifactFile, readArtifactFile, writeArtifactFile } from '../../lib/artifact-storage.js';
 import {
   mintArtifactViewerToken,
   consumeArtifactViewerToken,
@@ -143,6 +143,67 @@ describe('Artifact routes', () => {
   // =========================================================================
   // GET /api/artifacts/:id
   // =========================================================================
+
+  describe('GET /api/artifacts/:id across an ownership switch', () => {
+    /** Serves the first lookup from before the switch and the rest from the database. */
+    function staleFirstLookup(real: SqliteArtifactRepository, stale: Awaited<ReturnType<SqliteArtifactRepository['findById']>>) {
+      let first = true;
+      return new Proxy(real, {
+        get(target, prop, receiver) {
+          if (prop === 'findById') {
+            return async (id: string) => {
+              if (first) {
+                first = false;
+                return stale;
+              }
+              return target.findById(id);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+
+    async function moveToSharedOwner(id: string, content: string) {
+      await writeArtifactFile(SHARED_A.id, id, content);
+      await db.updateTable('artifacts').set({ user_id: SHARED_A.id }).where('id', '=', id).execute();
+      await deleteArtifactFile(OWNER.id, id);
+    }
+
+    it('serves the file when the row read before the switch named the old owner and the file is already under the new one', async () => {
+      const created = await repository.create({ id: randomUUID(), userId: OWNER.id, title: 'Moving', content: '<p>same bytes</p>', sourceSessionId: null });
+      const staleRow = await repository.findById(created.id);
+      await moveToSharedOwner(created.id, '<p>same bytes</p>');
+
+      const app = buildApp(staleFirstLookup(repository, staleRow), OWNER);
+      const res = await app.request(`/api/artifacts/${created.id}`, { headers: { 'Sec-Fetch-Dest': 'iframe' } });
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('<p>same bytes</p>');
+    });
+
+    it('still answers 404 when the owner did not change and the file is missing', async () => {
+      const created = await repository.create({ id: randomUUID(), userId: OWNER.id, title: 'Gone', content: '<p>x</p>', sourceSessionId: null });
+      await deleteArtifactFile(OWNER.id, created.id);
+
+      const app = buildApp(repository, OWNER);
+      const res = await app.request(`/api/artifacts/${created.id}`, { headers: { 'Sec-Fetch-Dest': 'iframe' } });
+
+      expect(res.status).toBe(404);
+    });
+
+    it('still answers 404 when the owner changed but the file is missing under the new owner too', async () => {
+      const created = await repository.create({ id: randomUUID(), userId: OWNER.id, title: 'Lost', content: '<p>x</p>', sourceSessionId: null });
+      const staleRow = await repository.findById(created.id);
+      await db.updateTable('artifacts').set({ user_id: SHARED_A.id }).where('id', '=', created.id).execute();
+      await deleteArtifactFile(OWNER.id, created.id);
+
+      const app = buildApp(staleFirstLookup(repository, staleRow), OWNER);
+      const res = await app.request(`/api/artifacts/${created.id}`, { headers: { 'Sec-Fetch-Dest': 'iframe' } });
+
+      expect(res.status).toBe(404);
+    });
+  });
 
   describe('GET /api/artifacts/:id', () => {
     it('serves stored HTML byte-verbatim with the exact CSP/headers, including a payload a sanitizer would alter', async () => {

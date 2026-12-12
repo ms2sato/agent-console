@@ -129,6 +129,37 @@ describe('SessionSettingsMenu', () => {
     });
   });
 
+  describe('Convert to shared session', () => {
+    async function openMenu() {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Session settings' }));
+      });
+    }
+
+    it('hides the item unless the caller offers it', async () => {
+      renderMenu();
+      await openMenu();
+      expect(screen.queryByRole('button', { name: /Convert to shared session/ })).toBeNull();
+    });
+
+    it('shows the item between Pause and End Session and reports convert-to-shared', async () => {
+      const onMenuAction = mock(() => {});
+      renderMenu({ showConvertToShared: true, onMenuAction });
+      await openMenu();
+
+      const labels = screen.getAllByRole('button').map((b) => b.textContent ?? '');
+      const pause = labels.findIndex((l) => l.includes('Pause'));
+      const convert = labels.findIndex((l) => l.includes('Convert to shared session...'));
+      const end = labels.findIndex((l) => l.includes('End Session'));
+      expect(pause).toBeGreaterThan(-1);
+      expect(convert).toBe(pause + 1);
+      expect(end).toBe(convert + 1);
+
+      fireEvent.click(screen.getByRole('button', { name: /Convert to shared session\.\.\./ }));
+      expect(onMenuAction).toHaveBeenCalledWith('convert-to-shared');
+    });
+  });
+
   describe('pauseDisabled (Issue #1247)', () => {
     it('disables the Pause menu entry and does not fire onMenuAction when clicked', async () => {
       const onMenuAction = mock(() => {});

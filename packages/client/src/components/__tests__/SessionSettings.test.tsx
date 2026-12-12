@@ -8,6 +8,7 @@ import type { UseWorktreeDeletionTasksReturn } from '../../hooks/useWorktreeDele
 import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks';
 import type { Session } from '@agent-console/shared';
 import { completeWireBody } from '../../test/wire-fixtures';
+import { setCurrentUser, _reset as resetAuth } from '../../lib/auth';
 
 // Helper to create mock Response
 function createMockResponse(body: unknown, options: { status?: number; ok?: boolean } = {}) {
@@ -473,6 +474,156 @@ describe('SessionSettings', () => {
       ).toBeNull();
       const newSessionButton = screen.getByText('New Session') as HTMLButtonElement;
       expect(newSessionButton.disabled).toBe(false);
+    });
+  });
+});
+
+/**
+ * "Convert to shared session..." is offered only when the session is personal,
+ * a worktree session, owned by the viewer, and its repository has a bound
+ * shared account. Each condition is flipped on its own against an otherwise
+ * eligible session (positive control: the all-true case shows the item).
+ */
+describe('SessionSettings - Convert to shared session visibility', () => {
+  let originalFetch: typeof fetch;
+  let repositories: Array<Record<string, unknown>>;
+  let repositoryRequests: number;
+
+  const OWNER = { id: 'user-1', username: 'me', homeDir: '/home/me' };
+
+  function worktreeSession(overrides: Record<string, unknown> = {}): Session {
+    return {
+      type: 'worktree',
+      id: 'test-session-id',
+      locationPath: '/path/to/worktree',
+      status: 'active',
+      activationState: 'running',
+      createdAt: '2026-01-01T00:00:00Z',
+      workers: [],
+      isShared: false,
+      recoveryState: 'healthy',
+      createdBy: 'user-1',
+      repositoryId: 'test-repo-id',
+      repositoryName: 'repo',
+      worktreeId: 'test-branch',
+      isMainWorktree: false,
+      ...overrides,
+    } as Session;
+  }
+
+  const baseProps = {
+    sessionId: 'test-session-id',
+    repositoryId: 'test-repo-id',
+    currentBranch: 'test-branch',
+    worktreePath: '/path/to/worktree',
+    isMainWorktree: false,
+  };
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    repositories = [{ id: 'test-repo-id', sharedAccountUsername: 'team-shared' }];
+    repositoryRequests = 0;
+    globalThis.fetch = Object.assign(
+      mock((input: RequestInfo | URL) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes('/pr-link')) return Promise.resolve(createMockResponse({ prUrl: null, branchName: 'test-branch', orgRepo: 'org/repo' }));
+        if (url.includes('/api/repositories')) {
+          repositoryRequests += 1;
+          return Promise.resolve(createMockResponse({ repositories }));
+        }
+        return Promise.resolve(new Response());
+      }),
+      { preconnect: () => {} },
+    ) as typeof fetch;
+    setCurrentUser(OWNER);
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    resetAuth();
+    cleanup();
+  });
+
+  async function openMenu() {
+    await act(async () => {
+      fireEvent.click(screen.getByTitle('Session settings'));
+    });
+  }
+
+  async function renderSettings(session: Session | undefined) {
+    await renderWithRouterAndContext(
+      <SessionSettings {...baseProps} session={session} />,
+      createMockDeletionTasks(),
+    );
+    // Let the repositories query settle before the menu is opened.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await openMenu();
+  }
+
+  it('shows the item when every condition holds', async () => {
+    await renderSettings(worktreeSession());
+    expect(screen.getByText('Convert to shared session...')).toBeTruthy();
+  });
+
+  it('hides the item when the session is already shared', async () => {
+    await renderSettings(worktreeSession({ isShared: true }));
+    expect(screen.queryByText('Convert to shared session...')).toBeNull();
+  });
+
+  it('hides the item for a session that is not a worktree session', async () => {
+    const quick: Session = {
+      type: 'quick',
+      id: 'test-session-id',
+      locationPath: '/path/to/worktree',
+      status: 'active',
+      activationState: 'running',
+      createdAt: '2026-01-01T00:00:00Z',
+      workers: [],
+      isShared: false,
+      recoveryState: 'healthy',
+      createdBy: 'user-1',
+    };
+    await renderSettings(quick);
+    expect(screen.queryByText('Convert to shared session...')).toBeNull();
+  });
+
+  it('hides the item when the viewer is not the session owner', async () => {
+    await renderSettings(worktreeSession({ createdBy: 'someone-else' }));
+    expect(screen.queryByText('Convert to shared session...')).toBeNull();
+  });
+
+  it('hides the item when nobody is logged in', async () => {
+    setCurrentUser(null);
+    await renderSettings(worktreeSession());
+    expect(screen.queryByText('Convert to shared session...')).toBeNull();
+  });
+
+  it('hides the item when the repository has no bound shared account', async () => {
+    repositories = [{ id: 'test-repo-id', sharedAccountUsername: null }];
+    await renderSettings(worktreeSession());
+    expect(screen.queryByText('Convert to shared session...')).toBeNull();
+    // Positive control: the repositories were actually read, so the hide above is the shared-account condition.
+    expect(repositoryRequests).toBeGreaterThan(0);
+  });
+
+  it('asks the page to open the dialog with the target account when the item is chosen', async () => {
+    const onRequestConvertToShared = mock(() => {});
+    await renderWithRouterAndContext(
+      <SessionSettings {...baseProps} currentTitle="My session" session={worktreeSession()} onRequestConvertToShared={onRequestConvertToShared} />,
+      createMockDeletionTasks(),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByText('Convert to shared session...'));
+    });
+    expect(onRequestConvertToShared).toHaveBeenCalledWith({
+      sharedAccountUsername: 'team-shared',
+      sessionTitle: 'My session',
     });
   });
 });

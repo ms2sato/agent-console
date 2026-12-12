@@ -58,6 +58,21 @@ function allText(instance: ReturnType<typeof getOrCreateTerminal>): string {
     .join('\n');
 }
 
+
+function resumedSession(sessionId: string): Session {
+  return {
+    type: 'quick',
+    id: sessionId,
+    locationPath: `/tmp/${sessionId}`,
+    status: 'active',
+    activationState: 'running',
+    createdAt: '2026-01-01T00:00:00Z',
+    workers: [],
+    isShared: false,
+    recoveryState: 'healthy',
+  };
+}
+
 describe('terminal-store', () => {
   let restoreWebSocket: () => void;
   let originalLocation: PropertyDescriptor | undefined;
@@ -1059,6 +1074,113 @@ describe('terminal-store', () => {
     ws!.simulateClose(); // reconnectable code, but noReconnect is set
     expect(_inspect(instance).reconnectPending).toBe(false);
     expect(_inspect(instance).reconnectAttempts).toBe(0);
+  });
+
+
+  // A pause and resume that finish within one page visit (an ownership
+  // conversion) leave the SESSION_PAUSED latch on the instance the page reuses.
+  // Reach, measured: removing the session-resumed handling fails the mounted
+  // and unmounted tests; reconnecting an unmounted worker fails the unmounted
+  // test; dropping the SESSION_PAUSED gate fails the SESSION_DELETED and
+  // never-paused tests (that gate is also what keeps a deleted worker closed).
+  describe('session-resumed after SESSION_PAUSED', () => {
+    function pauseAndClose(ws: MockWebSocket) {
+      ws.simulateOpen();
+      ws.simulateMessage(JSON.stringify({ type: 'error', message: 'Session paused', code: 'SESSION_PAUSED' }));
+      ws.simulateClose();
+    }
+    const resumed = (sessionId: string): AppServerMessage =>
+      ({ type: 'session-resumed', session: resumedSession(sessionId), activityStates: [] }) as AppServerMessage;
+
+    it('a mounted worker clears the pause error and opens a fresh connection', () => {
+      const bus = makeAppBus();
+      _setAppSubscribe(bus.subscribe);
+      const instance = getOrCreateTerminal('rp1', 'w');
+      instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      pauseAndClose(first);
+      expect(instance.getSnapshot().workerError?.code).toBe('SESSION_PAUSED');
+
+      bus.emit(resumed('rp1'));
+
+      const second = MockWebSocket.getLastInstance()!;
+      expect(second).not.toBe(first);
+      second.simulateOpen();
+      expect(instance.getSnapshot().workerError).toBeNull();
+      expect(_inspect(instance).disposed).toBe(false);
+    });
+
+    it('an unmounted worker opens no socket and is dropped, so its next mount starts fresh', () => {
+      const bus = makeAppBus();
+      _setAppSubscribe(bus.subscribe);
+      const instance = getOrCreateTerminal('rp2', 'w');
+      const release = instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      pauseAndClose(first);
+      release();
+
+      bus.emit(resumed('rp2'));
+
+      expect(MockWebSocket.getLastInstance()).toBe(first);
+      expect(_inspect(instance).disposed).toBe(true);
+      const fresh = getOrCreateTerminal('rp2', 'w');
+      expect(fresh).not.toBe(instance);
+      expect(fresh.getSnapshot().workerError).toBeNull();
+    });
+
+    it('an ordinary pause with no resume stays latched: no reconnect, error kept', () => {
+      const instance = getOrCreateTerminal('rp3', 'w');
+      instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      pauseAndClose(first);
+
+      expect(MockWebSocket.getLastInstance()).toBe(first);
+      expect(instance.getSnapshot().workerError?.code).toBe('SESSION_PAUSED');
+    });
+
+    it('ignores session-resumed for another session', () => {
+      const bus = makeAppBus();
+      _setAppSubscribe(bus.subscribe);
+      const instance = getOrCreateTerminal('rp4', 'w');
+      instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      pauseAndClose(first);
+
+      bus.emit(resumed('other-session'));
+
+      expect(MockWebSocket.getLastInstance()).toBe(first);
+      expect(instance.getSnapshot().workerError?.code).toBe('SESSION_PAUSED');
+    });
+
+    it('does not lift a SESSION_DELETED latch', () => {
+      const bus = makeAppBus();
+      _setAppSubscribe(bus.subscribe);
+      const instance = getOrCreateTerminal('rp5', 'w');
+      instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      first.simulateOpen();
+      first.simulateMessage(JSON.stringify({ type: 'error', message: 'gone', code: 'SESSION_DELETED' }));
+      first.simulateClose();
+
+      bus.emit(resumed('rp5'));
+
+      expect(MockWebSocket.getLastInstance()).toBe(first);
+      expect(instance.getSnapshot().workerError?.code).toBe('SESSION_DELETED');
+    });
+
+    it('does nothing to a worker that never received SESSION_PAUSED', () => {
+      const bus = makeAppBus();
+      _setAppSubscribe(bus.subscribe);
+      const instance = getOrCreateTerminal('rp6', 'w');
+      instance.acquire();
+      const first = MockWebSocket.getLastInstance()!;
+      first.simulateOpen();
+
+      bus.emit(resumed('rp6'));
+
+      expect(MockWebSocket.getLastInstance()).toBe(first);
+      expect(_inspect(instance).disposed).toBe(false);
+    });
   });
 
   it('records a history load duration for cold-start instrumentation', async () => {

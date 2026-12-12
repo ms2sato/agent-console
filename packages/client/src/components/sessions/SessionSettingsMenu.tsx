@@ -12,6 +12,7 @@ import {
   DocumentIcon,
   ExternalLinkIcon,
   VSCodeIcon,
+  UserCircleIcon,
 } from '../Icons';
 import { Spinner } from '../ui/Spinner';
 import { openPath, openInVSCode, fetchSessionPrLink } from '../../lib/api';
@@ -20,7 +21,7 @@ import { hasVSCode } from '../../lib/capabilities';
 import { logger } from '../../lib/logger';
 import { copyToClipboard } from '../../lib/clipboard';
 
-export type MenuAction = 'edit' | 'restart' | 'delete-worktree' | 'pause' | 'end-session' | 'view-initial-prompt';
+export type MenuAction = 'edit' | 'restart' | 'delete-worktree' | 'pause' | 'convert-to-shared' | 'end-session' | 'view-initial-prompt';
 
 export interface SessionSettingsMenuProps {
   sessionId: string;
@@ -29,6 +30,8 @@ export interface SessionSettingsMenuProps {
   isMainWorktree: boolean;
   /** Disables the "Pause" menu entry, e.g. while a stop/pause task is already in flight */
   pauseDisabled?: boolean;
+  /** Offers "Convert to shared session..."; the caller decides eligibility. */
+  showConvertToShared?: boolean;
   onMenuAction: (action: MenuAction) => void;
 }
 
@@ -38,6 +41,7 @@ export function SessionSettingsMenu({
   initialPrompt,
   isMainWorktree,
   pauseDisabled = false,
+  showConvertToShared = false,
   onMenuAction,
 }: SessionSettingsMenuProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -201,6 +205,15 @@ export function SessionSettingsMenu({
               <PauseIcon />
               Pause
             </button>
+            {showConvertToShared && (
+              <button
+                onClick={() => handleMenuAction('convert-to-shared')}
+                className="w-full px-4 py-2 text-left text-sm text-gray-300 hover:bg-slate-700 hover:text-white flex items-center gap-2"
+              >
+                <UserCircleIcon />
+                Convert to shared session...
+              </button>
+            )}
             <button
               onClick={() => handleMenuAction('end-session')}
               className="w-full px-4 py-2 text-left text-sm text-red-400 hover:bg-slate-700 hover:text-red-300 flex items-center gap-2"

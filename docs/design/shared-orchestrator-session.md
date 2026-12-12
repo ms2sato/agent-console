@@ -352,6 +352,88 @@ No user-facing component is added or moved. See [`html-artifacts.md`](html-artif
 
 This open model matches the "small-team coordination hub" usage described in `docs/strategy/strategy-overview.md` §5 (small-team orchestration). Participant restrictions, role-based access, and admin-only creation can be layered on later via a `sessions.visibility` / `participants` table extension — out of scope for the initial design.
 
+## Converting a Personal Session to a Shared Session
+
+A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. The browser entry point is the session settings menu item "Convert to shared session..." with a confirmation dialog (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)). It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
+
+Owner decisions (2026-12-11): the agent's conversation history is **not** copied and the session memo is the handoff; output already stored on the server stays visible; past artifacts move; there is no shared-to-personal conversion in this version.
+
+### Who may convert
+
+Checked in this order, and the first failure wins:
+
+1. `AUTH_MODE` is `multi-user`, otherwise 400.
+2. The caller is exactly `session.createdBy`, otherwise 403. This is stricter than `canOperateSession`.
+3. `session.createdBy` is not already a registered shared account, otherwise an explicit "already shared" error.
+4. The session is a worktree session, otherwise 400. Quick sessions cannot be shared.
+5. The repository has a bound shared account and its registry entry is resolvable, otherwise 400. The binding captured here is checked again inside the commit transaction (see the Sequence), because the repository can be rebound while the conversion pauses and copies.
+
+On success `initiated_by` becomes the converting user.
+
+### Sequence
+
+1. Pause the session if it is running, list its conditional wakeups (read only), then compose the handoff text with that list.
+2. Snapshot the exact previous values: session `createdBy`, `initiatedBy`, `initialPrompt`, `initialPromptDelivered`; per agent or embedded worker `sdkSessionId` and `deliverInitialPromptOnActivation`; and the ids of the artifacts and bookmarks to move.
+3. **Copy** (not move) each artifact file to the shared account's directory. Only rows with this `source_session_id` and a `user_id` equal to the previous owner are eligible. A copy whose destination exists is skipped, so a retry is safe. Before the first copy the shared account's `safe.directory` entry for the worktree is established strictly: if it cannot be set up, the request fails with a 500 before the commit and nothing is changed or deleted.
+4. One DB transaction: update the session with a compare-and-set (`WHERE id = ? AND created_by = ?`), reassign the artifact and bookmark rows, and write the per-worker and initial-prompt fields. In the same transaction, before any write, the repository's `shared_account_user_id` is read and must still equal the account captured at authorization, otherwise the request fails with the same conflict error as a lost race and the transaction rolls back.
+5. After commit: delete the old artifact files, then cancel the session's conditional wakeups. The current set is queried again here instead of reusing the list from step 1, so a wakeup created in between is cancelled too. The response reports the set actually cancelled, which may contain more than the handoff text names.
+6. Resume as the shared account.
+
+**Lost race.** When the compare-and-set updates zero rows, the request returns a conflict error and deletes nothing. Both racers copy the same bytes to the same destination, so the loser cannot tell its copy from the winner's.
+
+**Resume failure.** The snapshot is written back for exactly the recorded ids, never from a new query; artifact files are copied back before their rows are reassigned; and the session resumes as the previous owner. Cancelled wakeups are not restored, and the response says so. If that second resume also fails, the response reports that ownership was reverted and the session is paused. A session is never left paused under the new owner without saying so.
+
+**Server stops midway.** Before the commit the same request can simply be sent again. After the commit, an ordinary resume must produce the same fresh start and handoff as the conversion's own resume.
+
+### Fresh start under the new account
+
+| Worker | Agent memory after conversion | Output on screen |
+|---|---|---|
+| Claude Code (terminal) | new conversation, starts from the handoff | stays |
+| Embedded, claude-sdk engine | new conversation, starts from the handoff | stays |
+| Embedded, openai-api engine | continues, because it is rebuilt from the server transcript | stays |
+
+`resetWorkerOutput` is not called.
+
+Setting `sdk_session_id` to `null` on a terminal agent is not safe: a `null` id with the `continue` intent renders `-c`, which could attach to an unrelated conversation of the shared account. So each terminal agent worker gets a reserved sentinel string in the existing `sdk_session_id` column, and embedded workers get plain `null`. No DDL is involved.
+
+- **One shared check** turns the sentinel into a fresh start. Every terminal-agent activation path ends in `WorkerManager.activateAgentWorkerPty`, so the check lives there and no call site is patched. The six `resolveStartupIntent` callers (`session-pause-resume-service.ts` resume; `worker-lifecycle-manager.ts` create, revive, restart, embedded-to-terminal restart, restore) are listed with their disposition in the PR that implements this.
+- The sentinel must never reach a rendered command, as `--resume`, `--session-id` or otherwise. It is replaced by a real id on activation.
+- Resume-style callers resolve `continue` and pass no `initialPrompt`. The check therefore re-resolves the startup intent as a fresh start from the session's own prompt state, so the handoff is delivered. **Only `resolveStartupIntent` decides whether anything is delivered; the sentinel check in `activateAgentWorkerPty` merely corrects the intent and the `initialPrompt` it was handed.** The effective prompt after the correction is the session's own prompt only when that resolution is `deliver-initial-prompt`, and `undefined` otherwise, so a worker that is not owed the prompt never receives it through `{{prompt}}`. The whole correction sits inside the branch that has found the sentinel; "no `initialPrompt` was handed" means `undefined` or `null` only, never an empty string. A restart carries the sentinel into the new worker object (`restartAgentWorker`) and the activation that follows resolves it, so that ordering is load-bearing and is commented where the id is carried forward.
+- Workers with a legacy `null` id that were never converted behave exactly as today.
+
+### Handoff
+
+The text says the session was converted, by whom and when, includes the memo content or "(none left)", and lists the cancelled wakeups. It also mentions the known file-mode limit below. It is delivered through the existing initial-prompt mechanism.
+
+- If the original initial prompt was already delivered, the handoff replaces it. If it is still pending, the handoff is placed before it.
+- Exactly one worker receives it: the first-created agent worker, with an embedded agent preferred if both kinds exist. `deliverInitialPromptOnActivation` is explicitly set to `false` on every other agent worker in the same transaction.
+
+### Identity and files
+
+- Conditional wakeups exist only in memory and keep the username from creation time. They are cancelled, because otherwise a script in a worktree the whole team can write to would keep running as the previous owner.
+- The shared account needs a git `safe.directory` entry for the session's worktree path, in addition to the existing one for the source repository (`bootstrapSafeDirectoryForUser`, idempotent). That this is enough for git's ownership check is unverified until the real smoke runs.
+- Files the previous owner created with mode `0600` or `0700` in the worktree are not changed. This is a known limit, mentioned in the handoff text.
+- TODOs, the memo, timers, uploads and worker output need no change.
+- The existing app broadcasts carry the change: the pause and the resume each send the whole session (`session-paused`, `session-resumed`), and the resumed payload already shows the new owner. There is no new message type and no `API_SCHEMA_VERSION` change.
+
+### Response and status codes
+
+- `200` with `outcome: 'converted'`, the resumed session, the moved artifact and bookmark ids, the cancelled wakeups (`cancelledWakeupsRestored: false`) and the id of the worker that received the handoff.
+- `200` with `outcome: 'converted-handoff-pending'` and a `message` when ownership changed and the session resumed, but the worker that is to receive the handoff did not start and the handoff is still owed (`initialPromptDelivered` is not set; an embedded worker that took the handoff and then exited counts as delivered and the outcome is `converted`). Nothing is rolled back: the handoff text stays pending and is delivered when that worker next activates.
+- `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks, `403` for a caller who is not `createdBy`, `404` for an unknown session.
+- `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race or a conversion already running in this process (nothing was changed or deleted).
+- `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent, and the existing `session-paused` event is broadcast for the session as persisted then, so clients stop showing the previous owner.
+
+### Decision table
+
+| Operation | UI | REST | MCP |
+|---|---|---|---|
+| Convert a personal session to shared | do: session settings menu item "Convert to shared session..." (between Pause and End) plus a confirmation dialog; owner-confirmed 2026-12-12 | do: `POST /api/sessions/:id/convert-to-shared` | not here: changing which account a session runs as is a person's decision, and no MCP tool creates shared sessions either |
+| Show cancelled wakeups | do: result message after the conversion (the dialog lists them, or says none were cancelled) | do: the convert response (`cancelledWakeups`) | not here: the agent gets the list in the handoff text |
+| Convert shared to personal | not here: owner decision, not in this version | not here: same reason | not here: same reason |
+| Roll back after a failed resume | not here: internal | not here: internal; the result is reported in the convert response | not here: internal |
+
 ## Data Storage (Unchanged)
 
 - All session rows live in the server-side `data.db`.

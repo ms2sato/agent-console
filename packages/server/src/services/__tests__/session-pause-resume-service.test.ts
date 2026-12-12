@@ -7,6 +7,7 @@ import type { Session, AgentWorker, EmbeddedAgentWorker } from '@agent-console/s
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
+import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SessionOrphanedError } from '../../lib/errors.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
@@ -678,6 +679,16 @@ describe('SessionPauseResumeService', () => {
       await service.resumeSession('session-1', true, 'caller-session-9');
 
       expect(runSessionHookCommand.mock.calls[0]).toEqual(['resume', expect.anything(), expect.anything(), 'caller-session-9']);
+    });
+
+    it('puts the stored initiatedBy on the in-memory session (the next save writes it back)', async () => {
+      const deps = buildResumeDeps({}, { createdBy: 'shared-1', initiatedBy: 'person-1' });
+      const setSession = mock((_id: string, _session: unknown) => {});
+      const service = new SessionPauseResumeService({ ...deps, setSession });
+
+      await service.resumeSession('session-1', false);
+
+      expect((setSession.mock.calls[0]![1] as { initiatedBy?: string }).initiatedBy).toBe('person-1');
     });
 
     it('does not run the resume command when runResumeCommand is false, and still activates the workers', async () => {
@@ -1763,6 +1774,41 @@ describe('SessionPauseResumeService', () => {
         expect(appendRestoreBoundaryMarker).toHaveBeenCalledTimes(2);
         const notifiedWorkerIds = appendRestoreBoundaryMarker.mock.calls.map((call) => call[0].id);
         expect(notifiedWorkerIds.sort()).toEqual(['w1', 'w2']);
+      });
+
+      it('tells the marker a fresh conversation started only for the worker that held the fresh-start sentinel', async () => {
+        const converted = buildInternalAgentWorker({ id: 'w-converted', sdkSessionId: FRESH_START_SDK_SESSION_ID });
+        const ordinary = buildInternalAgentWorker({ id: 'w-ordinary', sdkSessionId: 'conversation-1' });
+        const restoredWorkers = new Map<string, InternalWorker>([
+          ['w-converted', converted],
+          ['w-ordinary', ordinary],
+        ]);
+        const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
+        const appendRestoreBoundaryMarker = mock(async (_worker: InternalWorker, _s: string, _r: SessionDataPathResolver, _d: Date, _fresh?: boolean) => {});
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+            update: mock(async () => true),
+          },
+          appendRestoreBoundaryMarker,
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(() => restoredWorkers),
+            // The real activation replaces the sentinel with a minted id; mimic that.
+            activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+              if (worker.sdkSessionId === FRESH_START_SDK_SESSION_ID) worker.sdkSessionId = 'minted-id';
+            }),
+            activateTerminalWorkerPty: mock(async () => {}),
+          } satisfies SessionPauseResumeDeps['workerManager'],
+        });
+
+        await new SessionPauseResumeService(deps).resumeSession('session-1');
+
+        const freshFlagByWorker = Object.fromEntries(
+          appendRestoreBoundaryMarker.mock.calls.map((call) => [call[0].id, call[4]]),
+        );
+        expect(freshFlagByWorker).toEqual({ 'w-converted': true, 'w-ordinary': false });
       });
 
       it('calls appendRestoreBoundaryMarker before sessionRepository.save', async () => {

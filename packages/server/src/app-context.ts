@@ -89,6 +89,7 @@ import { InterSessionMessageService as InterSessionMessageServiceClass } from '.
 import { renameLegacyMessageFiles } from './lib/message-file-migration.js';
 import { WorkerOutputFileManager } from './lib/worker-output-file.js';
 import { MemoService } from './services/memo-service.js';
+import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
 import { suggestSessionMetadata } from './services/session-metadata-suggester.js';
 import { fetchPullRequestUrl, findOpenPullRequest } from './services/github-pr-service.js';
@@ -291,6 +292,39 @@ export interface AppContext {
 
   /** Branch watcher service for dynamic branch tracking */
   branchWatcherService: BranchWatcherServiceType;
+
+  /** Converts a personal worktree session into a shared-account session (`POST /api/sessions/:id/convert-to-shared`) */
+  sessionOwnershipConversionService: SessionOwnershipConversionService;
+}
+
+/**
+ * Wire the personal-to-shared session conversion to the services it drives.
+ * Shared by the production and the test context so both build it identically.
+ */
+function buildSessionOwnershipConversionService(deps: {
+  db: Kysely<Database>;
+  sessionManager: SessionManager;
+  repositoryManager: RepositoryManager;
+  sharedAccountRegistry: SharedAccountRegistry;
+  conditionalWakeupManager: ConditionalWakeupManager;
+  worktreeService: WorktreeService;
+}): SessionOwnershipConversionService {
+  const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
+  return new SessionOwnershipConversionService({
+    db,
+    getAuthMode: () => serverConfig.AUTH_MODE,
+    sharedAccountRegistry,
+    getBoundSharedAccountUserId: (repositoryId) => repositoryManager.getSharedAccountUserId(repositoryId),
+    findSession: async (sessionId) =>
+      sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)),
+    isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+    pauseSession: (sessionId) => sessionManager.pauseSession(sessionId),
+    resumeSession: (sessionId) => sessionManager.resumeSession(sessionId),
+    readMemo: (sessionId) => sessionManager.readMemoOfLiveOrPausedSession(sessionId),
+    publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
+    conditionalWakeups: conditionalWakeupManager,
+    bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
+  });
 }
 
 /**
@@ -794,6 +828,14 @@ export async function createAppContext(
     notificationCursorRepository,
     notificationService,
     branchWatcherService,
+    sessionOwnershipConversionService: buildSessionOwnershipConversionService({
+      db,
+      sessionManager,
+      repositoryManager,
+      sharedAccountRegistry,
+      conditionalWakeupManager,
+      worktreeService,
+    }),
   };
 }
 
@@ -1193,6 +1235,14 @@ export async function createTestContext(
     notificationCursorRepository,
     notificationService,
     branchWatcherService: new BranchWatcherService(async () => {}),
+    sessionOwnershipConversionService: buildSessionOwnershipConversionService({
+      db,
+      sessionManager,
+      repositoryManager,
+      sharedAccountRegistry,
+      conditionalWakeupManager,
+      worktreeService,
+    }),
   };
 }
 

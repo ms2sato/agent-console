@@ -19,6 +19,7 @@ import {
   moveFileAtomically,
   readArtifactFile,
   deleteArtifactFile,
+  copyArtifactFile,
 } from '../artifact-storage.js';
 import { getArtifactFilePath } from '../config.js';
 
@@ -147,6 +148,69 @@ describe('artifact-storage', () => {
       // No temp file survives the failure (the temp was written before the move failed).
       expect(listDir(dir).filter((name) => name.includes('.tmp-'))).toEqual([]);
       expect(listDir(dir)).toEqual(['artifact-r3.html']);
+    });
+  });
+
+  describe('copyArtifactFile (Issue #2384)', () => {
+    it('copies the exact bytes to the destination owner and leaves the source in place', async () => {
+      written.push({ userId: 'user-c1', artifactId: 'a-c1' }, { userId: 'user-c1-dest', artifactId: 'a-c1' });
+      const bytes = '<p>\u00e9 bytes \u2713</p>';
+      await writeArtifactFile('user-c1', 'a-c1', bytes);
+
+      expect(await copyArtifactFile('user-c1', 'user-c1-dest', 'a-c1')).toBe('copied');
+
+      expect(await readArtifactFile('user-c1-dest', 'a-c1')).toBe(bytes);
+      expect(await readArtifactFile('user-c1', 'a-c1')).toBe(bytes);
+      const dir = path.dirname(getArtifactFilePath('user-c1-dest', 'a-c1'));
+      expect([...new Bun.Glob('*').scanSync({ cwd: dir, dot: true })]).toEqual(['a-c1.html']);
+    });
+
+    it('does not overwrite a destination that already exists (a retry or a concurrent winner)', async () => {
+      written.push({ userId: 'user-c2', artifactId: 'a-c2' }, { userId: 'user-c2-dest', artifactId: 'a-c2' });
+      await writeArtifactFile('user-c2', 'a-c2', '<p>source</p>');
+      await writeArtifactFile('user-c2-dest', 'a-c2', '<p>already there</p>');
+
+      expect(await copyArtifactFile('user-c2', 'user-c2-dest', 'a-c2')).toBe('skipped-exists');
+
+      expect(await readArtifactFile('user-c2-dest', 'a-c2')).toBe('<p>already there</p>');
+    });
+
+    it('never overwrites a destination that appears after the existence check, and leaves no temp file', async () => {
+      written.push({ userId: 'user-c4', artifactId: 'a-c4' }, { userId: 'user-c4-dest', artifactId: 'a-c4' });
+      await writeArtifactFile('user-c4', 'a-c4', '<p>source</p>');
+
+      const result = await copyArtifactFile('user-c4', 'user-c4-dest', 'a-c4', {
+        // The winner publishes between this call's check and its publication.
+        afterExistenceCheck: async () => {
+          await writeArtifactFile('user-c4-dest', 'a-c4', '<p>winner</p>');
+        },
+      });
+
+      expect(result).toBe('skipped-exists');
+      expect(await readArtifactFile('user-c4-dest', 'a-c4')).toBe('<p>winner</p>');
+      const dir = path.dirname(getArtifactFilePath('user-c4-dest', 'a-c4'));
+      expect([...new Bun.Glob('*').scanSync({ cwd: dir, dot: true })]).toEqual(['a-c4.html']);
+    });
+
+    it('reports a missing source and creates nothing', async () => {
+      written.push({ userId: 'user-c3-dest', artifactId: 'a-c3' });
+      expect(await copyArtifactFile('user-c3', 'user-c3-dest', 'a-c3')).toBe('source-missing');
+      expect(await readArtifactFile('user-c3-dest', 'a-c3')).toBeNull();
+    });
+  });
+
+  describe('readArtifactFile (file removed between the check and the read)', () => {
+    it('returns null instead of rejecting when the file vanishes after the existence check', async () => {
+      written.push({ userId: 'user-v1', artifactId: 'a-v1' });
+      await writeArtifactFile('user-v1', 'a-v1', '<p>x</p>');
+
+      const content = await readArtifactFile('user-v1', 'a-v1', {
+        afterExistenceCheck: async () => {
+          await deleteArtifactFile('user-v1', 'a-v1');
+        },
+      });
+
+      expect(content).toBeNull();
     });
   });
 });

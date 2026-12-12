@@ -221,6 +221,23 @@ const sessions = new Hono<AppBindings>()
       ...(resumed.resumeCommandResult ? { resumeCommandResult: resumed.resumeCommandResult } : {}),
     });
   })
+  // Convert a personal worktree session into a shared-account session (see
+  // docs/design/shared-orchestrator-session.md, "Converting a Personal Session to a
+  // Shared Session"). The five authorization checks live in the service, in the
+  // documented order. Success is 200. When the resume under the shared account
+  // fails the conversion did not happen: the body says what state the session was
+  // left in (`outcome`) and the status is 500, so a client cannot read it as done.
+  .post('/:id/convert-to-shared', async (c) => {
+    const sessionId = c.req.param('id');
+    const { sessionOwnershipConversionService } = c.get('appContext');
+    const authUser = c.get('authUser');
+
+    const result = await sessionOwnershipConversionService.convert(sessionId, {
+      id: authUser.id,
+      username: authUser.username,
+    });
+    return c.json(result, result.outcome === 'converted' || result.outcome === 'converted-handoff-pending' ? 200 : 500);
+  })
   // Update session metadata (title)
   .patch('/:id', vValidator(UpdateSessionRequestSchema), async (c) => {
     const sessionId = c.req.param('id');

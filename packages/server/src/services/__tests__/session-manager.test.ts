@@ -3530,6 +3530,33 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('readMemoOfLiveOrPausedSession (Issue #2384)', () => {
+    it('reads the memo of a live session and of the same session after it is paused', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      await manager.writeMemo(created.id, 'remember this');
+
+      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
+
+      const paused = await manager.pauseSession(created.id);
+      expect(paused.paused).toBe(true);
+      expect(manager.getSession(created.id)).toBeUndefined();
+      // `readMemo` needs the in-memory session; this variant must still find it.
+      expect(await manager.readMemoOfLiveOrPausedSession(created.id)).toBe('remember this');
+    });
+
+    it('returns null for an unknown session', async () => {
+      const manager = await getSessionManager();
+      expect(await manager.readMemoOfLiveOrPausedSession('nope')).toBeNull();
+    });
+  });
+
   describe('getSession', () => {
     it('should return session by id', async () => {
       const manager = await getSessionManager();
@@ -5257,6 +5284,67 @@ describe('SessionManager', () => {
       expect(() => manager.notifyRepositorySessionsUpdated('repo-1')).not.toThrow();
 
       expect(onSessionUpdated).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('publishPersistedSessionAsPaused', () => {
+    it('emits session-paused for a paused session as persisted now, and is a no-op for a live or unknown session', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      const onSessionPaused = mock((_session: unknown) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionPaused });
+
+      await manager.publishPersistedSessionAsPaused(created.id); // live
+      await manager.publishPersistedSessionAsPaused('unknown');
+      expect(onSessionPaused).not.toHaveBeenCalled();
+
+      await manager.pauseSession(created.id);
+      onSessionPaused.mockClear();
+      await manager.publishPersistedSessionAsPaused(created.id);
+
+      expect(onSessionPaused).toHaveBeenCalledTimes(1);
+      expect(onSessionPaused.mock.calls[0]![0]).toMatchObject({ id: created.id, activationState: 'hibernated' });
+    });
+
+    it('publishes nothing when the session is resumed while the persisted state is being read', async () => {
+      const manager = await getSessionManager();
+      const created = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'main',
+        agentId: 'claude-code',
+      });
+      await manager.pauseSession(created.id);
+      const onSessionPaused = mock((_session: unknown) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionPaused });
+
+      // Hold the lookup that publishPersistedSessionAsPaused awaits until the resume has landed.
+      const realLookup = manager.getPersistedSession.bind(manager);
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+      const lookupSpy = spyOn(manager, 'getPersistedSession').mockImplementation(async (id: string) => {
+        const persisted = await realLookup(id);
+        await lookupGate;
+        return persisted;
+      });
+      try {
+        const publishing = manager.publishPersistedSessionAsPaused(created.id);
+        await manager.resumeSession(created.id);
+        releaseLookup();
+        await publishing;
+      } finally {
+        lookupSpy.mockRestore();
+      }
+
+      expect(manager.getSession(created.id)).toBeDefined();
+      expect(onSessionPaused).not.toHaveBeenCalled();
     });
   });
 

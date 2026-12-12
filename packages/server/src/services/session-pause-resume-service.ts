@@ -29,7 +29,7 @@ import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.
 import { SessionOrphanedError } from '../lib/errors.js';
 import { createLogger } from '../lib/logger.js';
 import { hasUndeliveredInitialPrompt } from './embedded-agent-worker-service.js';
-import { resolveStartupIntent } from './startup-intent.js';
+import { isFreshStartSdkSessionId, resolveStartupIntent } from './startup-intent.js';
 
 const logger = createLogger('session-pause-resume');
 
@@ -129,6 +129,7 @@ export interface SessionPauseResumeDeps {
     sessionId: string,
     resolver: SessionDataPathResolver,
     restoredAt: Date,
+    freshConversation?: boolean,
   ) => Promise<void>;
 }
 
@@ -328,6 +329,7 @@ export class SessionPauseResumeService {
       parentSessionId: persisted.parentSessionId,
       parentWorkerId: persisted.parentWorkerId,
       createdBy: persisted.createdBy,
+      initiatedBy: persisted.initiatedBy,
       dataScope: persisted.dataScope,
       dataScopeSlug: persisted.dataScopeSlug,
       recoveryState: persisted.recoveryState,
@@ -380,6 +382,8 @@ export class SessionPauseResumeService {
         if (worker.type === 'agent') {
           // Reviving an already-existing worker (not a fresh start): the
           // conversation always continues, same as getAvailableWorker / restoreWorker.
+          // Read before the activation, which replaces the sentinel with a real id.
+          const freshConversation = isFreshStartSdkSessionId(worker.sdkSessionId);
           const startupIntent = resolveStartupIntent('continue', {
             deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
             initialPrompt: internalSession.initialPrompt,
@@ -400,9 +404,10 @@ export class SessionPauseResumeService {
               parentWorkerId: internalSession.parentWorkerId,
             },
             revived: true,
+            createdByUserId: internalSession.createdBy,
           });
           activatedWorkers.push(worker);
-          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt);
+          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, freshConversation);
         } else if (worker.type === 'terminal') {
           await this.deps.workerManager.activateTerminalWorkerPty(worker, {
             session: internalSession,

@@ -239,6 +239,10 @@ service user (`agentconsole`), against target user `alice`:
 - `check-embedded-agent-bash-env.ts`
 - `check-hook-command-elevated-delivery.ts` (repository hook commands keep
   newlines and shell variables on the elevated path)
+- `check-session-ownership-conversion.ts alice shared1` (Issue #2384: a personal
+  session owned by `alice` is converted to the shared account `shared1`; the
+  service user, `alice` and `shared1` are all in `agent-console-users`, the one
+  group they have in common)
 
 `--elevation-turn` (requires `--smokes`) additionally runs
 `check-embedded-agent-elevation.ts --turn`: **billable, one real provider turn as

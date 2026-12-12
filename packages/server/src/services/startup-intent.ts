@@ -31,6 +31,24 @@
 export type StartupIntent = 'continue' | 'deliver-initial-prompt' | 'fresh';
 
 /**
+ * Reserved value stored in `workers.sdk_session_id` to mark a terminal agent
+ * worker whose next activation must start a NEW conversation (a converted
+ * personal session now running under a different OS account). It can never
+ * collide with a real conversation id (a UUID). `null` cannot carry this
+ * meaning: a null id with the `continue` intent renders a bare `-c`, which can
+ * attach to an unrelated conversation.
+ *
+ * It must never reach a rendered command: `WorkerManager.activateAgentWorkerPty`
+ * is the single place that resolves it, replacing it with a real id.
+ */
+export const FRESH_START_SDK_SESSION_ID = 'reserved:fresh-start';
+
+/** Whether a worker's persisted conversation id is the fresh-start sentinel. */
+export function isFreshStartSdkSessionId(sdkSessionId: string | null | undefined): boolean {
+  return sdkSessionId === FRESH_START_SDK_SESSION_ID;
+}
+
+/**
  * The caller's preference, fed into `resolveStartupIntent` alongside the
  * worker/session obligation facts.
  * - `continue` - the caller explicitly chose to continue (e.g. the

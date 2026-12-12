@@ -47,7 +47,7 @@ import {
   validateEmbeddedAgentParameterOverride,
   type EmbeddedAgentParameterOverrideCreateInput,
 } from './embedded-agent-model-params.js';
-import { resolveStartupIntent, type StartupIntentPreference } from './startup-intent.js';
+import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntentPreference } from './startup-intent.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import type { InterSessionMessageService } from './inter-session-message-service.js';
 import type { AnnotationService } from './annotation-service.js';
@@ -816,8 +816,18 @@ export class WorkerLifecycleManager {
       // above. An agent CHANGE resets it to null (a different CLI/agent may not
       // understand the id or even support --resume) -- the next activation mints
       // a fresh one since startupIntent will not be 'continue' for a fresh agent
-      // change.
-      sdkSessionId: isAgentChanged ? null : existingWorker.sdkSessionId,
+      // change. The fresh-start sentinel is NOT reset to null: a null id with a
+      // continue-style activation renders a bare `-c`, so the sentinel must reach
+      // the activation intact.
+      //
+      // The fresh-start sentinel (startup-intent.ts, set when a personal
+      // session is converted to a shared one) is carried into the new worker
+      // object here and is resolved -- replaced by a real id, intent forced to
+      // a fresh start -- by the activateAgentWorkerPty call just below. That
+      // ordering is load-bearing: nothing between this literal and that
+      // activation may render a command from this worker.
+      sdkSessionId:
+        isAgentChanged && !isFreshStartSdkSessionId(existingWorker.sdkSessionId) ? null : existingWorker.sdkSessionId,
     });
     // Adopt the epoch minted by resetWorkerOutput so the manifest and the
     // in-memory worker agree from the first live chunk (activation is
@@ -1700,6 +1710,8 @@ export class WorkerLifecycleManager {
     }
 
     // If PTY is already active, return as-is (normal browser reload case)
+    // Read before the activation below, which replaces the fresh-start sentinel with a real id.
+    const freshConversation = existingWorker.type === 'agent' && isFreshStartSdkSessionId(existingWorker.sdkSessionId);
     if (existingWorker.pty) {
       return { success: true, worker: existingWorker, wasRestored: false };
     }
@@ -1775,7 +1787,7 @@ export class WorkerLifecycleManager {
       };
     }
 
-    await this.deps.workerManager.appendRestoreBoundaryMarker(existingWorker, sessionId, resolver, new Date());
+    await this.deps.workerManager.appendRestoreBoundaryMarker(existingWorker, sessionId, resolver, new Date(), freshConversation);
     await this.deps.persistSession(session);
 
     logger.info({ workerId, sessionId, workerType: existingWorker.type }, 'Worker PTY activated');

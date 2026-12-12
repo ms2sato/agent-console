@@ -67,6 +67,8 @@
 #   - check-embedded-agent-bash-env.ts
 #   - check-run-process-elevated-group-kill.ts (default arm + --expect-leak polarity arm, Issue #1953)
 #   - check-shared-account-binding.ts (alice + bob)
+#   - check-session-ownership-conversion.ts (alice = account A owns the personal
+#     session, shared1 = account B, the repository's bound shared account; Issue #2384)
 #   - check-hook-command-elevated-delivery.ts
 #   - check-run-as-user-delivery.ts
 #   - check-spawn-as-user-delivery.ts
@@ -2097,6 +2099,13 @@ if [ "$SMOKES" -eq 1 ]; then
   # of agent-console-users -- see the scratch-repo chmod rationale in the
   # smoke's own header).
   run_smoke "check-shared-account-binding" "check-shared-account-binding.ts" alice bob
+  # Personal-to-shared session conversion (Issue #2384): alice owns the
+  # personal session (account A), shared1 is the bound shared account
+  # (account B); bob is unused. The smoke's preconditions hold in this image:
+  # agentconsole (primary group agent-console-users), alice and shared1 are all
+  # members of agent-console-users, docker/sudoers-agentconsole lets the service
+  # user switch to them without a password, and git is installed.
+  run_smoke "check-session-ownership-conversion" "check-session-ownership-conversion.ts" alice shared1
   # Repository hook commands on the elevated path: newlines, shell variables
   # and a stdin-reading command survive the elevated login shell.
   run_smoke "check-hook-command-elevated-delivery" "check-hook-command-elevated-delivery.ts" alice

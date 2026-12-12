@@ -17,6 +17,7 @@ import { initializeDatabase, closeDatabase, getDatabase } from '../../database/c
 import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { WorkerManager } from '../worker-manager.js';
+import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode } from '../user-mode.js';
 import { WorkerLifecycleManager, type WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
 import type { InternalAgentWorker, InternalTerminalWorker, InternalGitDiffWorker } from '../worker-types.js';
@@ -879,6 +880,38 @@ describe('WorkerLifecycleManager', () => {
         expect(afterRestart.sdkSessionId).not.toBeNull();
         expect(afterRestart.sdkSessionId).not.toBe(originalSdkSessionId);
       }
+    });
+
+    it('a worker holding the fresh-start sentinel keeps it across an agent-changing restart, so even a continue-style restart renders a new session id (no bare -c, no --resume, no sentinel)', async () => {
+      const first = await agentManager.registerAgent({
+        name: 'Conv Agent A',
+        commandTemplate: 'cliA {{conversationId:+--session-id}}{{prompt}}',
+        continueTemplate: 'cliA {{conversationId:+--resume}}{{continueFallback}}',
+      });
+      const second = await agentManager.registerAgent({
+        name: 'Conv Agent B',
+        commandTemplate: 'cliB {{conversationId:+--session-id}}{{prompt}}',
+        continueTemplate: 'cliB {{conversationId:+--resume}}{{continueFallback}}',
+      });
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: first.id });
+      const internal = session.workers.get(worker!.id);
+      if (internal?.type !== 'agent') throw new Error('expected an agent worker');
+      // The state a converted session leaves behind.
+      internal.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+
+      await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'continue', second.id);
+
+      const command = lastPtyInstanceWrittenCommand();
+      expect(command).toContain('cliB');
+      expect(command).toMatch(/--session-id '?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i);
+      expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
+      expect(command).not.toContain('--resume');
+      expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+      expect(command).not.toContain('reserved:');
+      const after = session.workers.get(worker!.id);
+      expect(after?.type === 'agent' && after.sdkSessionId).toMatch(/^[0-9a-f-]{36}$/);
     });
 
     it("restart pin: a 'continue' restart preserves the worker's console-minted conversation id verbatim (Issue #1387)", async () => {
@@ -2248,6 +2281,61 @@ describe('WorkerLifecycleManager', () => {
 
       const after = session.workers.get(worker!.id) as InternalAgentWorker;
       expect(after.deliverInitialPromptOnActivation).toBe(false);
+    });
+  });
+
+  describe('fresh-start sentinel (#2384)', () => {
+    const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
+
+    function lastCommand(): string {
+      const pty = ptyFactory.instances[ptyFactory.instances.length - 1];
+      const cmd = pty.writtenData.find((d) => d.endsWith('\r'));
+      expect(cmd).toBeDefined();
+      return cmd!;
+    }
+
+    it('restartAgentWorker carries the sentinel into the new worker and the activation resolves it to a new id', async () => {
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
+      const internal = session.workers.get(worker!.id) as InternalAgentWorker;
+      internal.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+
+      // 'continue' would otherwise keep the carried id verbatim and render --resume <sentinel>.
+      await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'continue');
+
+      const after = session.workers.get(worker!.id) as InternalAgentWorker;
+      expect(after.sdkSessionId).toMatch(UUID_RE);
+      const command = lastCommand();
+      expect(command).toContain(`--session-id '${after.sdkSessionId}'`);
+      expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+      expect(command).not.toContain('--resume');
+      expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
+    });
+
+    it('restoreWorker (resume-style revive, continue) of a sentinel worker starts a new conversation with no prompt for a non-first worker', async () => {
+      const session = createTestSession({ initialPrompt: 'handoff', initialPromptDelivered: false });
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
+      const internal = session.workers.get(worker!.id) as InternalAgentWorker;
+      // Simulate a persisted-but-not-running worker carrying the sentinel.
+      internal.pty = null;
+      internal.sdkSessionId = FRESH_START_SDK_SESSION_ID;
+      internal.deliverInitialPromptOnActivation = false;
+      const before = ptyFactory.instances.length;
+
+      const result = await lifecycleManager.restoreWorker(session.id, worker!.id);
+
+      expect(result.success).toBe(true);
+      expect(ptyFactory.instances.length).toBe(before + 1);
+      const command = lastCommand();
+      const revived = session.workers.get(worker!.id) as InternalAgentWorker;
+      expect(revived.sdkSessionId).toMatch(UUID_RE);
+      expect(command).toContain(`--session-id '${revived.sdkSessionId}'`);
+      expect(command).not.toContain(FRESH_START_SDK_SESSION_ID);
+      expect(command).not.toContain('--resume');
+      expect(command).not.toMatch(/\s'?-c'?(\s|$)/);
+      expect(command).not.toContain('$(cat');
     });
   });
 

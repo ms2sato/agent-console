@@ -28,6 +28,7 @@ import { augmentWorktreeAddPermissionError } from '../lib/git-error-hints.js';
 import { canonicalPath } from '../lib/canonical-path.js';
 import { classifyRepositoryPath, type RepositoryPathStatus } from '../lib/repository-path-status.js';
 import { createLogger } from '../lib/logger.js';
+import { InternalError } from '../lib/errors.js';
 import { substituteVariables } from '../lib/template-variables.js';
 import { isErrnoException } from '../lib/type-guards.js';
 import {
@@ -779,32 +780,20 @@ export class WorktreeService {
    * creation; the subsequent `git worktree add` will surface a clearer
    * `dubious ownership` error if the bootstrap was actually needed.
    */
-  private async bootstrapSafeDirectoryForUser(
+  async bootstrapSafeDirectoryForUser(
     username: string,
     repoPath: string,
   ): Promise<void> {
-    const escapedPath = shellEscape(repoPath);
-    // `--get-all` returns one line per entry, exit 0 even if none match the
-    // value. We post-filter rather than relying on `--get` (which would only
-    // return the first match and could mis-report when the user has multiple
-    // entries).
-    const command = `if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq ${escapedPath}; then git config --global --add safe.directory ${escapedPath}; fi`;
-    let result: RunAsUserResult;
-    try {
-      result = await this._runAsUser({
-        username,
-        command,
-        timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
-      });
-    } catch (error) {
+    const outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
+    if (outcome.kind === 'spawn-failed') {
       logger.warn(
-        { err: error, username, repoPath },
+        { err: outcome.error, username, repoPath },
         'safe.directory bootstrap spawn failed; continuing with worktree creation',
       );
       return;
     }
-
-    if (result.timedOut || result.exitCode !== 0) {
+    if (outcome.kind === 'non-zero') {
+      const { result } = outcome;
       logger.warn(
         {
           username,
@@ -819,6 +808,59 @@ export class WorktreeService {
     }
 
     logger.info({ username, repoPath }, 'safe.directory bootstrap completed for user');
+  }
+
+  /**
+   * Strict variant of {@link bootstrapSafeDirectoryForUser}: the same idempotent
+   * command, but a failure is thrown instead of logged and swallowed. For
+   * callers (session ownership conversion) that must not proceed when the
+   * entry cannot be established.
+   */
+  async ensureSafeDirectoryForUser(username: string, repoPath: string): Promise<void> {
+    const outcome = await this.runSafeDirectoryBootstrap(username, repoPath);
+    if (outcome.kind === 'spawn-failed') {
+      const cause = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+      throw new InternalError(`Could not set up git trust (safe.directory) for the shared account: ${cause}`);
+    }
+    if (outcome.kind === 'non-zero') {
+      const { result } = outcome;
+      const cause = result.timedOut
+        ? 'the command timed out'
+        : `exit code ${result.exitCode}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ''}`;
+      throw new InternalError(`Could not set up git trust (safe.directory) for the shared account: ${cause}`);
+    }
+    logger.info({ username, repoPath }, 'safe.directory entry ensured for user');
+  }
+
+  private async runSafeDirectoryBootstrap(
+    username: string,
+    repoPath: string,
+  ): Promise<
+    | { kind: 'ok' }
+    | { kind: 'spawn-failed'; error: unknown }
+    | { kind: 'non-zero'; result: RunAsUserResult }
+  > {
+    const escapedPath = shellEscape(repoPath);
+    // `--fixed-value` makes git compare the whole stored value with the given
+    // one literally (exit 0 on an exact match, 1 when absent). Filtering the
+    // line-per-entry output with grep instead would split a path that contains
+    // a newline into several patterns, and an entry for one of them would
+    // wrongly skip the add.
+    const command = `if ! git config --global --fixed-value --get-all safe.directory ${escapedPath} >/dev/null 2>&1; then git config --global --add safe.directory ${escapedPath}; fi`;
+    let result: RunAsUserResult;
+    try {
+      result = await this._runAsUser({
+        username,
+        command,
+        timeoutMs: SAFE_DIRECTORY_BOOTSTRAP_TIMEOUT_MS,
+      });
+    } catch (error) {
+      return { kind: 'spawn-failed', error };
+    }
+    if (result.timedOut || result.exitCode !== 0) {
+      return { kind: 'non-zero', result };
+    }
+    return { kind: 'ok' };
   }
 
   /**

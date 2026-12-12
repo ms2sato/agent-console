@@ -75,9 +75,17 @@ export type CreateDisposableMultiUserHomeResult =
  * still included in the result for diagnostics/logging.
  *
  * @param prefix passed to `mkdtemp` (e.g. `'ac-embedded-smoke-cfg-'`).
+ * @param opts.group when given (e.g. `'agent-console-users'`), the home's group
+ *   is set to that named group with `chgrp` BEFORE the `chmod 2775` (the invoking
+ *   user must be a member), and the verification expects that group's gid instead
+ *   of this process's own primary gid. This is what production's data root has:
+ *   a group common to several OS accounts that do NOT share a primary group, so
+ *   everything created beneath the home inherits that group through setgid.
+ *   Omitted: behaviour unchanged (the process's own primary group).
  */
 export async function createDisposableMultiUserHome(
   prefix: string,
+  opts: { group?: string } = {},
 ): Promise<CreateDisposableMultiUserHomeResult> {
   const home = await mkdtemp(join(tmpdir(), prefix));
 
@@ -99,6 +107,27 @@ export async function createDisposableMultiUserHome(
   // `ok: false` branch was ever reached to clean up (CodeRabbit MINOR,
   // PR #1715 second review pass).
   try {
+    let expectedGid = typeof process.getgid === 'function' ? process.getgid() : undefined;
+    if (opts.group !== undefined) {
+      const getent = Bun.spawnSync(['getent', 'group', opts.group]);
+      const gid = getent.exitCode === 0 ? Number(getent.stdout.toString().split(':')[2]) : Number.NaN;
+      if (!Number.isInteger(gid)) {
+        await removeFailedHome();
+        return { ok: false, reason: `group '${opts.group}' does not resolve (getent group exit ${getent.exitCode})`, path: home };
+      }
+      expectedGid = gid;
+      const chgrpProc = Bun.spawn(['chgrp', opts.group, home], { stdout: 'pipe', stderr: 'pipe' });
+      const chgrpExit = await chgrpProc.exited;
+      if (chgrpExit !== 0) {
+        const stderr = await new Response(chgrpProc.stderr).text();
+        await removeFailedHome();
+        return {
+          ok: false,
+          reason: `chgrp ${opts.group} ${home} failed (exit ${chgrpExit}): ${stderr.trim()} -- the invoking user must be a member of '${opts.group}'`,
+          path: home,
+        };
+      }
+    }
     const chmodProc = Bun.spawn(['chmod', '2775', home], { stdout: 'pipe', stderr: 'pipe' });
     const chmodExit = await chmodProc.exited;
     if (chmodExit !== 0) {
@@ -126,12 +155,12 @@ export async function createDisposableMultiUserHome(
         path: home,
       };
     }
-    if (typeof process.getgid === 'function' && st.gid !== process.getgid()) {
+    if (expectedGid !== undefined && st.gid !== expectedGid) {
       await removeFailedHome();
       return {
         ok: false,
         reason:
-          `${home} has gid ${st.gid} (expected ${process.getgid()}, this process's own gid) -- ` +
+          `${home} has gid ${st.gid} (expected ${expectedGid}, ${opts.group !== undefined ? `the gid of '${opts.group}'` : "this process's own gid"}) -- ` +
           `the filesystem backing ${tmpdir()} assigns a fresh directory's group ownership ` +
           'differently than this process expects',
         path: home,

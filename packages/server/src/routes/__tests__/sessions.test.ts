@@ -28,6 +28,8 @@ import { serverConfig } from '../../lib/server-config.js';
 import { RepositoryManager } from '../../services/repository-manager.js';
 import { SqliteRepositoryRepository } from '../../repositories/index.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
+import { ForbiddenError, SessionAlreadySharedError, SessionConversionConflictError, ValidationError } from '../../lib/errors.js';
+import type { ConvertToSharedResult, SessionOwnershipConversionService } from '../../services/session-ownership-conversion-service.js';
 
 // Type pin: the client's wire schema for POST /api/sessions/restart-all-agents must stay
 // identical to what the route serializes (`c.json(result)` of the server-side interface,
@@ -1927,5 +1929,87 @@ describe('Sessions API - POST/DELETE /api/sessions/:id/orchestrator-designation 
     } finally {
       (serverConfig as { AUTH_MODE: string }).AUTH_MODE = originalAuthMode;
     }
+  });
+});
+
+
+describe('Sessions API - POST /api/sessions/:id/convert-to-shared (Issue #2384)', () => {
+  type Convert = SessionOwnershipConversionService['convert'];
+
+  // The service is a class with private state, so a structural stub is bridged once, here:
+  // `Pick` keeps `convert` checked against the real signature.
+  function stubConversionService(convert: Convert): SessionOwnershipConversionService {
+    const stub: Pick<SessionOwnershipConversionService, 'convert'> = { convert };
+    return stub as SessionOwnershipConversionService;
+  }
+
+  function buildApp(convert: Convert): Hono<AppBindings> {
+    const app = new Hono<AppBindings>();
+    app.use('*', async (c, next) => {
+      c.set(
+        'appContext',
+        asAppContext({ sessionOwnershipConversionService: stubConversionService(convert) }),
+      );
+      await next();
+    });
+    app.onError(onApiError);
+    app.route('/api', api);
+    return app;
+  }
+
+  const report = {
+    cancelledWakeups: [],
+    cancelledWakeupsRestored: false as const,
+    movedArtifactIds: ['a1'],
+    movedBookmarkIds: [],
+    artifactsWithoutFile: [],
+    handoffWorkerId: 'w1',
+  };
+
+  it('passes the session id and the authenticated user to the service and returns 200 with the result', async () => {
+    const convert = mock<Convert>(async (): Promise<ConvertToSharedResult> => ({
+      outcome: 'converted',
+      session: { id: 'session-9' } as never,
+      ...report,
+    }));
+    const res = await buildApp(convert).request('/api/sessions/session-9/convert-to-shared', { method: 'POST' });
+
+    expect(res.status).toBe(200);
+    expect(convert).toHaveBeenCalledTimes(1);
+    expect(convert).toHaveBeenCalledWith('session-9', { id: TEST_AUTH_USER.id, username: TEST_AUTH_USER.username });
+    const body = (await res.json()) as Record<string, unknown> & { message: string };
+    expect(body.outcome).toBe('converted');
+    expect(body.movedArtifactIds).toEqual(['a1']);
+    expect(body.cancelledWakeupsRestored).toBe(false);
+  });
+
+  it('a conversion that did not happen is 500 and the body says what state the session is in', async () => {
+    const convert = mock<Convert>(async (): Promise<ConvertToSharedResult> => ({
+      outcome: 'rolled-back-paused',
+      message: 'Ownership was reverted, but the session could not be resumed and is paused. Cancelled conditional wakeups were not restored.',
+      ...report,
+    }));
+    const res = await buildApp(convert).request('/api/sessions/session-9/convert-to-shared', { method: 'POST' });
+
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as Record<string, unknown> & { message: string };
+    expect(body.outcome).toBe('rolled-back-paused');
+    expect(body.message).toContain('paused');
+    expect(body.message).toContain('not restored');
+  });
+
+  it.each([
+    ['400 from a failed check', new ValidationError('no shared account'), 400, undefined],
+    ['403 for a caller who is not the owner', new ForbiddenError('Only the session owner'), 403, undefined],
+    ['409 with its own code for an already shared session', new SessionAlreadySharedError('session-9'), 409, 'session_already_shared'],
+    ['409 with its own code for a lost race', new SessionConversionConflictError('session-9'), 409, 'session_conversion_conflict'],
+  ])('maps %s', async (_label, error, status, code) => {
+    const app = buildApp(async () => {
+      throw error;
+    });
+    const res = await app.request('/api/sessions/session-9/convert-to-shared', { method: 'POST' });
+    expect(res.status).toBe(status);
+    const body = (await res.json()) as Record<string, unknown> & { message: string };
+    expect(body.code).toBe(code);
   });
 });
