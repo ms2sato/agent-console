@@ -1217,6 +1217,15 @@ describe('SessionOwnershipConversionService', () => {
 
     const never = () => new Promise<never>(() => {});
 
+    /** Fails the test, rather than hanging it, when a wait under the lock has no bound. */
+    const withinTwoSeconds = <T,>(work: Promise<T>): Promise<T> =>
+      Promise.race([
+        work,
+        Bun.sleep(2_000).then(() => {
+          throw new Error('the conversion did not finish: a wait is unbounded');
+        }),
+      ]);
+
     it('rolls back when the copy hangs, and releases the lock for the next resume', async () => {
       const before = await seed();
       await homes.write(`os-${PREV}`, transcriptPathOf('old-conversation-w-agent-1'), `${transcriptLine('old-conversation-w-agent-1')}\n`);
@@ -1242,7 +1251,7 @@ describe('SessionOwnershipConversionService', () => {
       const before = await seed();
       const service = makeService({ resolveUsername: never, timeouts: { usernameMs: 50 } });
 
-      expect(await expectRolledBack(await service.convert(SID, CALLER), before)).toContain('could not be resolved');
+      expect(await expectRolledBack(await withinTwoSeconds(service.convert(SID, CALLER)), before)).toContain('could not be resolved');
     });
 
     it('rolls back, keeping the copies, when the owner check before removing them hangs', async () => {
@@ -1268,7 +1277,7 @@ describe('SessionOwnershipConversionService', () => {
         },
       });
 
-      await expect(service.convert(SID, CALLER)).rejects.toThrow('safe.directory failed');
+      await expect(withinTwoSeconds(service.convert(SID, CALLER))).rejects.toThrow('safe.directory failed');
 
       expect(await dump()).toEqual(before);
       expect(calls).not.toContain('remove-carried');
@@ -1278,7 +1287,7 @@ describe('SessionOwnershipConversionService', () => {
       await seed();
       const service = makeService({ deliverWorkerMessage: never, timeouts: { deliveryMs: 50 } });
 
-      expect((await service.convert(SID, CALLER)).outcome).toBe('converted-handoff-pending');
+      expect((await withinTwoSeconds(service.convert(SID, CALLER))).outcome).toBe('converted-handoff-pending');
     });
 
     it('removes the copied conversations when a later step fails before the commit', async () => {
