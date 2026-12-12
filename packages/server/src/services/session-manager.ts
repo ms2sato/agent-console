@@ -536,6 +536,7 @@ export class SessionManager {
   private timerCleanupCallback?: (sessionId: string) => void;
   private pauseParticipants = new Map<string, PauseParticipant>();
   private conditionalWakeupCleanupCallback?: (sessionId: string) => Promise<void>;
+  private persistedTimerCleanupCallback?: (sessionId: string) => Promise<void>;
   private processCleanupCallback?: (sessionId: string) => void;
   private branchWatcherCallbacks?: {
     startWatching: (sessionId: string, locationPath: string, currentBranch: string) => Promise<void>;
@@ -799,6 +800,7 @@ export class SessionManager {
       getSessionLifecycleCallbacks: () => this.sessionLifecycleCallbacks,
       getWebSocketCallbacks: () => this.webSocketCallbacks,
       getTimerCleanupCallback: () => this.timerCleanupCallback,
+      getPersistedTimerCleanupCallback: () => this.persistedTimerCleanupCallback,
       getConditionalWakeupCleanupCallback: () => this.conditionalWakeupCleanupCallback,
       getProcessCleanupCallback: () => this.processCleanupCallback,
       stopBranchWatching: (sessionId) => this.branchWatcherCallbacks?.stopWatching(sessionId),
@@ -1741,6 +1743,14 @@ export class SessionManager {
    */
   setTimerCleanupCallback(callback: (sessionId: string) => void): void {
     this.timerCleanupCallback = callback;
+  }
+
+  /**
+   * Set a callback to remove a session's persisted timer rows when a session
+   * that is not in memory is deleted.
+   */
+  setPersistedTimerCleanupCallback(callback: (sessionId: string) => Promise<void>): void {
+    this.persistedTimerCleanupCallback = callback;
   }
 
   /**

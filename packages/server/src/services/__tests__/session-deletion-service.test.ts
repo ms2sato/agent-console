@@ -14,7 +14,12 @@ import { sessionAttentionTodoId } from '@agent-console/shared';
 import { rootLogger } from '../../lib/logger.js';
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { MessageService } from '../message-service.js';
-import type { InterSessionMessageService } from '../inter-session-message-service.js';
+import { InterSessionMessageService } from '../inter-session-message-service.js';
+import { TimerManager } from '../timer-manager.js';
+import { ConditionalWakeupManager } from '../conditional-wakeup-manager.js';
+import { InteractiveProcessManager } from '../interactive-process-manager.js';
+import { SqliteTimerRepository } from '../../repositories/sqlite-timer-repository.js';
+import { DataIntegrityError } from '../../database/mappers.js';
 import type { MemoService } from '../memo-service.js';
 import type { sweepOrphanProcesses } from '../orphan-process-sweeper.js';
 import {
@@ -117,6 +122,7 @@ function createMockDeps(overrides?: Partial<SessionDeletionDeps>): SessionDeleti
     getSessionLifecycleCallbacks: () => undefined,
     getWebSocketCallbacks: () => null,
     getTimerCleanupCallback: () => undefined,
+    getPersistedTimerCleanupCallback: () => undefined,
     getConditionalWakeupCleanupCallback: () => undefined,
     getProcessCleanupCallback: () => undefined,
     stopBranchWatching: () => {},
@@ -716,7 +722,7 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
     await Promise.race([db.destroy(), new Promise((resolve) => setTimeout(resolve, 1000))]);
   });
 
-  function createService(options: { withDb: boolean }) {
+  function createService(options: { withDb: boolean; overrides?: Partial<SessionDeletionDeps> }) {
     return new SessionDeletionService(createMockDeps({
       getSession: (id) => memory.get(id),
       setSession: (id, session) => memory.set(id, session),
@@ -724,6 +730,7 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
       sessionRepository,
       jobQueue,
       db: options.withDb ? db : null,
+      ...options.overrides,
     }));
   }
 
@@ -829,6 +836,184 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
         expect(await jobTypes()).toEqual([JOB_TYPES.CLEANUP_SESSION_OUTPUTS]);
         const fallbackWarns = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes('not atomic'));
         expect(fallbackWarns).toHaveLength(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    function createCleanupSpies() {
+      const processes = mock((_sessionId: string) => {});
+      const sweep = createSweepStub();
+      const timers = mock((_sessionId: string) => {});
+      const persistedTimers = mock(async (_sessionId: string) => {});
+      const wakeups = mock(async (_sessionId: string) => {});
+      const messages = mock(async (_sessionId: string, _resolver: SessionDataPathResolver) => {});
+      const overrides: Partial<SessionDeletionDeps> = {
+        getProcessCleanupCallback: () => processes,
+        sweepOrphanProcessesImpl: sweep,
+        getTimerCleanupCallback: () => timers,
+        getPersistedTimerCleanupCallback: () => persistedTimers,
+        getConditionalWakeupCleanupCallback: () => wakeups,
+        interSessionMessageService: asInterSessionMessageService({ deleteSessionMessages: messages }),
+      };
+      return { processes, sweep, timers, persistedTimers, wakeups, messages, overrides };
+    }
+
+    async function forceDeleteWithSpies(id: string) {
+      await seedSession(id, { inMemory: false });
+      const spies = createCleanupSpies();
+      await createService({ withDb: true, overrides: spies.overrides }).forceDeleteSession(id);
+      return spies;
+    }
+
+    it('stops the run_process processes of the session', async () => {
+      const spies = await forceDeleteWithSpies('o-processes');
+
+      expect(spies.processes.mock.calls).toEqual([['o-processes']]);
+    });
+
+    it('sweeps the orphan processes of the session', async () => {
+      const spies = await forceDeleteWithSpies('o-sweep');
+
+      expect(spies.sweep.mock.calls.map((call) => call[0])).toEqual(['o-sweep']);
+    });
+
+    it('deletes the in-memory timers of the session', async () => {
+      const spies = await forceDeleteWithSpies('o-timers');
+
+      expect(spies.timers.mock.calls).toEqual([['o-timers']]);
+    });
+
+    it('deletes the conditional wakeups of the session', async () => {
+      const spies = await forceDeleteWithSpies('o-wakeups');
+
+      expect(spies.wakeups.mock.calls).toEqual([['o-wakeups']]);
+    });
+
+    it('deletes the inter-session message files of the session', async () => {
+      const spies = await forceDeleteWithSpies('o-messages');
+
+      expect(spies.messages.mock.calls.map((call) => call[0])).toEqual(['o-messages']);
+    });
+
+    it('runs no cleanup when the row delete fails', async () => {
+      await seedSession('o-keep', { inMemory: false });
+      spyOn(sessionRepository, 'delete').mockRejectedValue(new Error('injected delete failure'));
+      const spies = createCleanupSpies();
+
+      await settle(
+        createService({ withDb: true, overrides: spies.overrides })
+          .forceDeleteSession('o-keep')
+          .catch(() => {}),
+      );
+
+      for (const spy of [spies.processes, spies.sweep, spies.timers, spies.persistedTimers, spies.wakeups, spies.messages]) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    });
+
+    it('runs the other cleanups, resolves and warns when one cleanup throws', async () => {
+      await seedSession('o-throw', { inMemory: false });
+      const spies = createCleanupSpies();
+      spies.processes.mockImplementation(() => { throw new Error('injected cleanup failure'); });
+      const warnSpy = spyOn(rootLogger, 'warn');
+      warnSpy.mockClear();
+      try {
+        expect(
+          await settle(createService({ withDb: true, overrides: spies.overrides }).forceDeleteSession('o-throw')),
+        ).toBe(true);
+
+        for (const spy of [spies.sweep, spies.timers, spies.persistedTimers, spies.wakeups, spies.messages]) {
+          expect(spy).toHaveBeenCalledTimes(1);
+        }
+        const failureWarns = warnSpy.mock.calls.filter((call) =>
+          JSON.stringify(call).includes('Cleanup after session delete failed'),
+        );
+        expect(failureWarns).toHaveLength(1);
+        expect(JSON.stringify(failureWarns[0])).toContain('o-throw');
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('runs the id-only cleanups and skips the sweep for an unreadable row', async () => {
+      await seedSession('o-unreadable', { inMemory: false });
+      spyOn(sessionRepository, 'findById').mockRejectedValue(
+        new DataIntegrityError('session', 'o-unreadable', 'type'),
+      );
+      const spies = createCleanupSpies();
+      const warnSpy = spyOn(rootLogger, 'warn');
+      warnSpy.mockClear();
+      try {
+        expect(
+          await settle(createService({ withDb: true, overrides: spies.overrides }).forceDeleteSession('o-unreadable')),
+        ).toBe(true);
+
+        for (const spy of [spies.processes, spies.timers, spies.persistedTimers, spies.wakeups]) {
+          expect(spy).toHaveBeenCalledTimes(1);
+        }
+        expect(spies.sweep).not.toHaveBeenCalled();
+        expect(spies.messages).not.toHaveBeenCalled();
+        expect(JSON.stringify(warnSpy.mock.calls)).toContain('skipping process sweep');
+        expect(JSON.stringify(warnSpy.mock.calls)).toContain('skipping inter-session message cleanup');
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('removes timer rows that exist in the database but not in memory', async () => {
+      await seedSession('o-timer-rows', { inMemory: false });
+      const timerRepository = new SqliteTimerRepository(db);
+      await timerRepository.save({
+        id: 'timer-1',
+        sessionId: 'o-timer-rows',
+        workerId: 'worker-1',
+        intervalSeconds: 60,
+        action: 'check',
+        createdAt: new Date().toISOString(),
+        backoffFactor: 1,
+        maxIntervalSeconds: 86400,
+      });
+      const timerManager = new TimerManager(() => {}, timerRepository);
+
+      await createService({
+        withDb: true,
+        overrides: {
+          getTimerCleanupCallback: () => (sessionId) => { timerManager.deleteTimersBySession(sessionId); },
+          getPersistedTimerCleanupCallback: () => (sessionId) =>
+            timerManager.deletePersistedTimersBySession(sessionId),
+        },
+      }).forceDeleteSession('o-timer-rows');
+
+      expect(await timerRepository.findAll()).toEqual([]);
+    });
+
+    it('succeeds for a session with no timers, wakeups, processes or message directory', async () => {
+      await seedSession('o-empty', { inMemory: false });
+      const timerManager = new TimerManager(() => {}, new SqliteTimerRepository(db));
+      const wakeupManager = new ConditionalWakeupManager(() => {});
+      const processManager = new InteractiveProcessManager(() => {}, () => {});
+      const warnSpy = spyOn(rootLogger, 'warn');
+      warnSpy.mockClear();
+      try {
+        const service = createService({
+          withDb: true,
+          overrides: {
+            getTimerCleanupCallback: () => (sessionId) => { timerManager.deleteTimersBySession(sessionId); },
+            getPersistedTimerCleanupCallback: () => (sessionId) =>
+              timerManager.deletePersistedTimersBySession(sessionId),
+            getConditionalWakeupCleanupCallback: () => async (sessionId) => {
+              await wakeupManager.deleteWakeupsBySession(sessionId);
+            },
+            getProcessCleanupCallback: () => (sessionId) => { processManager.deleteProcessesBySession(sessionId); },
+            interSessionMessageService: new InterSessionMessageService(),
+          },
+        });
+
+        expect(await settle(service.forceDeleteSession('o-empty'))).toBe(true);
+
+        expect(await sessionRepository.findById('o-empty')).toBeNull();
+        expect(warnSpy).not.toHaveBeenCalled();
       } finally {
         warnSpy.mockRestore();
       }

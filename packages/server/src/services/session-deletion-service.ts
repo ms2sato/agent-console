@@ -60,6 +60,8 @@ export interface SessionDeletionDeps {
     stopWorkerWatching: (sessionId: string, workerId: string) => void;
   } | null;
   getTimerCleanupCallback: () => ((sessionId: string) => void) | undefined;
+  /** Removes persisted timer rows that have no in-memory timer. */
+  getPersistedTimerCleanupCallback: () => ((sessionId: string) => Promise<void>) | undefined;
   getConditionalWakeupCleanupCallback: () => ((sessionId: string) => Promise<void>) | undefined;
   getProcessCleanupCallback: () => ((sessionId: string) => void) | undefined;
   stopBranchWatching: (sessionId: string) => void;
@@ -346,9 +348,9 @@ export class SessionDeletionService {
    * Force delete a session, whether it's in memory, only in persistence
    * (e.g. a paused or orphaned row), or unreadable (a row
    * `SessionRepository.findAll()` skips because hydration throws
-   * `DataIntegrityError`). An unreadable row's output and memo cleanup are
-   * skipped (there is no scope or path to resolve them from); the row
-   * itself is still deleted.
+   * `DataIntegrityError`). An unreadable row's output, memo and message-file
+   * cleanup and its process sweep are skipped (there is no scope, path or
+   * owner to resolve them from); the row itself is still deleted.
    * @returns true if session was deleted, false if not found
    */
   async forceDeleteSession(id: string): Promise<boolean> {
@@ -403,7 +405,11 @@ export class SessionDeletionService {
           'Skipping session-outputs cleanup for orphaned session'
         );
       }
+      // Unlike deleteSession, the row goes first and the cleanups follow, on
+      // purpose: there is no in-memory copy to restore here, so a failed row
+      // delete must leave the paused session whole.
       await this.deleteRowWithCleanupJob(id, scopeInfo);
+      await this.cleanUpAfterPersistedDelete(id, persisted, resolver);
       // Clean up memo file
       if (resolver) {
         try {
@@ -421,5 +427,45 @@ export class SessionDeletionService {
     }
 
     return false;
+  }
+
+  /**
+   * Release what a session that is not in memory can still own, after its row
+   * is gone. Every step is best-effort and independent of the others.
+   * `persisted` is null for an unreadable row.
+   */
+  private async cleanUpAfterPersistedDelete(
+    id: string,
+    persisted: PersistedSession | null,
+    resolver: SessionDataPathResolver | null,
+  ): Promise<void> {
+    const attempt = async (cleanup: string, run: () => unknown): Promise<void> => {
+      try {
+        await run();
+      } catch (err) {
+        logger.warn({ sessionId: id, cleanup, err }, 'Cleanup after session delete failed (continuing)');
+      }
+    };
+
+    await attempt('processes', () => this.deps.getProcessCleanupCallback()?.(id));
+    if (persisted) {
+      await attempt('process-sweep', () =>
+        SessionInitializationService.sweepSessionProcesses(persisted, this.deps.resolveSpawnUsername, {
+          sweepImpl: this.deps.sweepOrphanProcessesImpl,
+        }),
+      );
+    } else {
+      logger.warn({ sessionId: id }, 'Session row is unreadable; skipping process sweep');
+    }
+    await attempt('timers', () => this.deps.getTimerCleanupCallback()?.(id));
+    await attempt('persisted-timers', () => this.deps.getPersistedTimerCleanupCallback()?.(id));
+    await attempt('conditional-wakeups', () => this.deps.getConditionalWakeupCleanupCallback()?.(id));
+    if (resolver) {
+      await attempt('message-files', () =>
+        this.deps.interSessionMessageService.deleteSessionMessages(id, resolver),
+      );
+    } else {
+      logger.warn({ sessionId: id }, 'No resolver; skipping inter-session message cleanup');
+    }
   }
 }

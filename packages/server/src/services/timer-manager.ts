@@ -219,6 +219,15 @@ export class TimerManager {
   }
 
   /**
+   * Remove a session's persisted timer rows whether or not any timer of that
+   * session is in memory. Arms and cancels nothing: in-memory timers belong to
+   * `deleteTimersBySession`.
+   */
+  async deletePersistedTimersBySession(sessionId: string): Promise<void> {
+    await this.repository?.deleteBySessionId(sessionId);
+  }
+
+  /**
    * Freeze every armed timer of a session: the pending fire is cancelled and
    * its remaining wait remembered. Backoff state is untouched. Idempotent.
    */

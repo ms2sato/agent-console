@@ -111,6 +111,34 @@ describe('TimerManager with persistence', () => {
     });
   });
 
+  describe('deletePersistedTimersBySession', () => {
+    function record(id: string, sessionId: string) {
+      return {
+        id,
+        sessionId,
+        workerId: 'worker-1',
+        intervalSeconds: 60,
+        action: 'check status',
+        createdAt: new Date().toISOString(),
+        backoffFactor: 1,
+        maxIntervalSeconds: 86400,
+      };
+    }
+
+    it('removes only that session\'s rows, including ones with no timer in memory', async () => {
+      await repository.save(record('t-1', 'session-1'));
+      await repository.save(record('t-2', 'session-2'));
+
+      await manager.deletePersistedTimersBySession('session-1');
+
+      expect((await repository.findAll()).map((r) => r.id)).toEqual(['t-2']);
+    });
+
+    it('resolves without a repository', async () => {
+      await new TimerManager(onTick).deletePersistedTimersBySession('session-1');
+    });
+  });
+
   describe('restoreTimers', () => {
     it('should recreate timers from database', async () => {
       const timer = manager.createTimer({

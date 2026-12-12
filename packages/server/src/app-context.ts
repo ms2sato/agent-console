@@ -611,6 +611,9 @@ export async function createAppContext(
   sessionManager.setTimerCleanupCallback((sessionId) => {
     timerManager.deleteTimersBySession(sessionId);
   });
+  sessionManager.setPersistedTimerCleanupCallback((sessionId) =>
+    timerManager.deletePersistedTimersBySession(sessionId),
+  );
 
   // 6.6.1. Restore persisted timers
   await timerManager.restoreTimers({
@@ -1147,6 +1150,9 @@ export async function createTestContext(
   sessionManager.setTimerCleanupCallback((sessionId) => {
     timerManager.deleteTimersBySession(sessionId);
   });
+  sessionManager.setPersistedTimerCleanupCallback((sessionId) =>
+    timerManager.deletePersistedTimersBySession(sessionId),
+  );
 
   // Create conditional wakeup manager (no-op callback for tests). Wires
   // sessionManager/repositoryManager the same way the
@@ -1159,6 +1165,9 @@ export async function createTestContext(
     userRepository,
     overrides?.resolveSandboxConfigFn,
   );
+  sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
+    await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
+  });
   sessionManager.registerPauseParticipant('timer', {
     suspend: (sessionId) => timerManager.suspendTimersBySession(sessionId),
     resume: (sessionId) => timerManager.resumeTimersBySession(sessionId),
