@@ -79,6 +79,7 @@ describe('SessionOwnershipConversionService', () => {
   let authMode: 'none' | 'multi-user';
   let boundAccount: string | null | undefined;
   let sharedEntryResolvable: boolean;
+  let lifecycleLocks: Set<string>;
 
   beforeEach(async () => {
     scratchHome = path.join(os.tmpdir(), `agent-console-conversion-test-${randomUUID()}`);
@@ -94,6 +95,7 @@ describe('SessionOwnershipConversionService', () => {
     authMode = 'multi-user';
     boundAccount = SHARED;
     sharedEntryResolvable = true;
+    lifecycleLocks = new Set();
 
     const ts = new Date().toISOString();
     for (const id of [PREV, SHARED, OTHER]) {
@@ -239,6 +241,17 @@ describe('SessionOwnershipConversionService', () => {
     return {
       db,
       getAuthMode: () => authMode,
+      // Default in-process stand-in for the shared lifecycle lock
+      // (production: `SessionManager.acquireSessionLifecycleLock` /
+      // `.releaseSessionLifecycleLock`, backed by `SessionPauseResumeService`).
+      acquireLifecycleLock: (id) => {
+        if (lifecycleLocks.has(id)) return false;
+        lifecycleLocks.add(id);
+        return true;
+      },
+      releaseLifecycleLock: (id) => {
+        lifecycleLocks.delete(id);
+      },
       sharedAccountRegistry: {
         isSharedUserId: (id) => id === SHARED,
         getEntry: (id) => (id === SHARED ? { username: SHARED_USERNAME, resolvable: sharedEntryResolvable } : undefined),
