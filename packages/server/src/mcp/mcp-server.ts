@@ -2733,10 +2733,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
           { toolName: 'run_process', sessionId },
         );
 
-        // Caller-command provenance, threaded into the gateway. `sandboxConfig`
-        // is logging only (not yet acted on anywhere); `bashRules` is read by
-        // `spawnCallerCommand`'s Bash permission gate below -- a best-effort
-        // string guard, NOT a security boundary.
+        // Caller-command provenance, threaded into the gateway.
+        // `spawnCallerCommand` wraps the command in the OS-level sandbox when
+        // `sandboxConfig` is resolved and enabled; `bashRules` is read by its
+        // Bash permission gate -- a best-effort string guard, NOT a security
+        // boundary.
         const callerIdentity = getMcpCallerIdentity();
         const callerKind: CallerKind =
           callerIdentity === null
@@ -2802,23 +2803,21 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // incarnation has resolved it yet (never activated, idle-evicted, or
         // in its exit-teardown window -- see
         // `EmbeddedAgentWorkerService.getEmbeddedAgentSandboxResolution`'s
-        // own doc comment). `sandboxConfig` below still carries this cached
-        // value verbatim (unchanged by this PR -- the OS-level sandbox wrap's
-        // own treatment of a null/unresolved cache is a separate, already
-        // accepted gap). `bashRules` is resolved below, independently, for
-        // all three cases.
+        // own doc comment).
         const embeddedSandboxResolution =
           worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null;
 
-        // Embedded caller's `bashRules`, three-way on the cached resolution:
-        // - 'resolved' -> the cached rules, unchanged.
+        // Embedded caller's `bashRules` and `sandboxConfig`, three-way on the
+        // cached resolution:
+        // - 'resolved' -> the cached rules and resolution, unchanged.
         // - 'unresolved' -> `'unresolved'` (refuse), same as the
         //   terminal-agent branch above.
         // - no cache at all (`null`) -> genuinely UNKNOWN, not "unreadable"
         //   and not "absent": resolve fresh, per call, via the SAME resolver
         //   and identity shape the terminal-agent branch uses (the target
         //   worker's own spawn username + session.locationPath), then apply
-        //   the identical resolved/unresolved rule to THAT result. Refusing
+        //   the identical resolved/unresolved rule to THAT result, for the
+        //   rules and the sandbox alike. Refusing
         //   this case outright (treating null the same as 'unresolved' with
         //   no resolution attempt) would also block a legitimate call
         //   targeting a dormant/idle-evicted embedded worker that has never
@@ -2826,6 +2825,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         //   worker's own runtime cache -- its own next activation resolves
         //   independently.
         let embeddedBashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null = null;
+        let embeddedSandboxConfig: EmbeddedAgentSandboxResolution | null = embeddedSandboxResolution;
         if (worker.type === 'embedded-agent') {
           if (embeddedSandboxResolution?.status === 'resolved') {
             embeddedBashRules = embeddedSandboxResolution.config.bashRules;
@@ -2839,12 +2839,17 @@ export function createMcpApp(deps: McpDependencies): Hono {
                 projectPath: session.locationPath,
               });
               embeddedBashRules = resolvedSandboxConfig.bashRules;
+              embeddedSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
             } catch (error) {
               logger.warn(
                 { sessionId, workerId, err: error },
                 'Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call',
               );
               embeddedBashRules = 'unresolved';
+              embeddedSandboxConfig = {
+                status: 'unresolved',
+                reason: error instanceof Error ? error.message : String(error),
+              };
             }
           }
         }
@@ -2857,7 +2862,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             : false,
           sandboxConfig:
             worker.type === 'embedded-agent'
-              ? embeddedSandboxResolution
+              ? embeddedSandboxConfig
               : callerKind === 'terminal-agent'
                 ? terminalSandboxConfig
                 : null,

@@ -18,10 +18,15 @@ import './_env.js';
  *      checked both at `buildAsrtSandboxConfig`'s own output (the mapper
  *      never writes the field) AND end to end through the full gateway.
  *
- * Calls `spawnCallerCommand` as a plain function with a hand-built
- * `CallerCommandContext`, never through MCP/HTTP -- this smoke's job is to
- * prove ASRT enforcement, not MCP plumbing (already proven by
- * `check-run-process-bash-permission-gate.ts`).
+ * Assertions on ASRT enforcement call `spawnCallerCommand` as a plain
+ * function with a hand-built `CallerCommandContext`, never through MCP/HTTP.
+ *
+ * One scenario does go through the real `/mcp` route, because what it checks
+ * is which context the `run_process` handler hands to the gateway: the target
+ * is an embedded-agent worker that was never activated, and its session's
+ * `.claude/settings.json` enables the sandbox. A write outside the allowed
+ * paths must fail; a write inside them, and the same outside write with the
+ * sandbox disabled, must succeed in the same run.
  *
  * MEASURED, THIS HOST, 2026-11-30 (recorded here because it changes what
  * assertion 1's curl case can claim):
@@ -465,6 +470,199 @@ async function runPoisonedWriteInChildProcess(
   }
   const childResult = JSON.parse(markerLine.slice(POISON_CHECK_MARKER.length)) as { exitCode: number | null };
   return { exitCode: childResult.exitCode, stdout, stderr };
+}
+
+/** One `tools/call` of `run_process` over the real `/mcp` route, with no bearer token. */
+async function callRunProcess(
+  mcpUrl: string,
+  mcpSessionId: string,
+  args: Record<string, unknown>,
+): Promise<{ success?: boolean; error?: string; exited?: boolean; exitCode?: number; output?: string }> {
+  const res = await fetch(mcpUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'Mcp-Session-Id': mcpSessionId,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'run_process', arguments: args }, id: 2 }),
+  });
+  const json = (await res.json()) as { result?: { content?: { text?: string }[] } };
+  const text = json.result?.content?.[0]?.text;
+  if (!text) bail(`run_process returned no text content: ${JSON.stringify(json)}`);
+  return JSON.parse(text) as { success?: boolean; error?: string; exited?: boolean; exitCode?: number; output?: string };
+}
+
+/**
+ * `run_process` over the real `/mcp` route, targeting an embedded-agent
+ * worker that was never activated, so it has no cached sandbox resolution.
+ * The handler must resolve the settings for that call and wrap the command
+ * with the result.
+ *
+ * The real settings resolver is used, with one substitution: the user layer's
+ * home directory points at an empty directory, so the invoking user's own
+ * `~/.claude/settings.json` (e.g. a Bash deny rule) cannot change the result.
+ *
+ * Runs as the invoking user (the sessions carry no `createdBy`). The
+ * definition is `openai-api` with an unreachable provider, so nothing can be
+ * billed even if a worker were woken.
+ */
+async function runDormantEmbeddedTargetScenario(rootDir: string): Promise<void> {
+  console.log('\n==> dormant embedded target: run_process over real /mcp, sandbox enabled in settings.json');
+
+  const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');
+  const { createMcpApp } = await import('../../packages/server/src/mcp/mcp-server.js');
+  const { createWorktreeWithSession } = await import(
+    '../../packages/server/src/services/worktree-creation-service.js'
+  );
+  const { deleteWorktree } = await import('../../packages/server/src/services/worktree-deletion-service.js');
+
+  const { resolveEmbeddedAgentSandboxConfig } = await import(
+    '../../packages/server/src/services/embedded-agent-sandbox-config.js'
+  );
+  const { lookupOsUser } = await import('../../packages/server/src/services/os-user-lookup.js');
+
+  const outsideDir = path.join(rootDir, 'dormant-outside');
+  await mkdir(outsideDir, { recursive: true });
+  const userLayerHome = path.join(rootDir, 'dormant-user-home');
+  await mkdir(userLayerHome, { recursive: true });
+
+  const ctx = await createTestContext();
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const mcpApp = createMcpApp({
+      sessionManager: ctx.sessionManager,
+      repositoryManager: ctx.repositoryManager,
+      agentManager: ctx.agentManager,
+      agentDirectory: ctx.agentDirectory,
+      timerManager: ctx.timerManager,
+      conditionalWakeupManager: ctx.conditionalWakeupManager,
+      interactiveProcessManager: ctx.interactiveProcessManager,
+      worktreeService: ctx.worktreeService,
+      annotationService: ctx.annotationService,
+      interSessionMessageService: ctx.interSessionMessageService,
+      suggestSessionMetadata: ctx.suggestSessionMetadata,
+      createWorktreeWithSession,
+      deleteWorktree,
+      userRepository: ctx.userRepository,
+      artifactRepository: ctx.artifactRepository,
+      bookmarkRepository: ctx.bookmarkRepository,
+      broadcastToApp: () => {},
+      fetchPullRequestUrl: ctx.fetchPullRequestUrl,
+      findOpenPullRequest: ctx.findOpenPullRequest,
+      mcpTokenRegistry: ctx.mcpTokenRegistry,
+      mcpAuthMode: 'warn',
+      resolveEmbeddedAgentSandboxConfigFn: (opts) =>
+        resolveEmbeddedAgentSandboxConfig({
+          ...opts,
+          lookupOsUserFn: async (username) => {
+            const info = await lookupOsUser(username);
+            return info && { ...info, homeDir: userLayerHome };
+          },
+        }),
+    });
+    server = Bun.serve({ fetch: mcpApp.fetch, port: 0, hostname: '127.0.0.1' });
+    const mcpUrl = `http://127.0.0.1:${server.port}/mcp`;
+
+    const init = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'asrt-dormant-embedded-smoke', version: '1.0.0' },
+        },
+        id: 1,
+      }),
+    });
+    const mcpSessionId = init.headers.get('mcp-session-id') ?? '';
+
+    const definition = await ctx.embeddedAgentManager.createEmbeddedAgent(
+      {
+        name: `asrt-dormant-smoke-${process.pid}`,
+        description: 'Disposable definition for the dormant embedded target sandbox smoke.',
+        engine: 'openai-api',
+        enabledTools: ['Bash'],
+        provider: { baseUrl: 'http://127.0.0.1:1', model: 'smoke-model', apiKeyRef: 'smoke-never-used' },
+      },
+      'smoke-user',
+    );
+
+    const createDormantTarget = async (name: string, sandboxEnabled: boolean) => {
+      const dir = path.join(rootDir, name);
+      await mkdir(path.join(dir, '.claude'), { recursive: true });
+      await writeFile(
+        path.join(dir, '.claude', 'settings.json'),
+        JSON.stringify({ sandbox: { enabled: sandboxEnabled, filesystem: { allowWrite: [dir] } } }),
+      );
+      const session = await ctx.sessionManager.createSession({
+        type: 'quick',
+        locationPath: dir,
+        embeddedAgentId: definition.id,
+      });
+      const worker = session.workers.find((w) => w.type === 'embedded-agent');
+      if (!worker) bail('quick session has no embedded-agent worker');
+      return { dir, sessionId: session.id, workerId: worker.id };
+    };
+
+    const sandboxed = await createDormantTarget('dormant-sandbox-on', true);
+    const unsandboxed = await createDormantTarget('dormant-sandbox-off', false);
+    const isDormant = (workerId: string) =>
+      ctx.sessionManager.getEmbeddedAgentSandboxResolution(workerId) === null;
+    expect(
+      isDormant(sandboxed.workerId) && isDormant(unsandboxed.workerId),
+      'dormant target: neither embedded worker has a cached sandbox resolution before the calls',
+    );
+
+    const insideFile = path.join(sandboxed.dir, 'inside.txt');
+    const inside = await callRunProcess(mcpUrl, mcpSessionId, {
+      sessionId: sandboxed.sessionId,
+      workerId: sandboxed.workerId,
+      command: `echo ok > ${singleQuote(insideFile)}`,
+    });
+    expect(
+      inside.exitCode === 0 && existsSync(insideFile),
+      'dormant target (positive control): a write inside the allowed path succeeds',
+      inside,
+    );
+
+    const deniedFile = path.join(outsideDir, 'from-sandboxed.txt');
+    const denied = await callRunProcess(mcpUrl, mcpSessionId, {
+      sessionId: sandboxed.sessionId,
+      workerId: sandboxed.workerId,
+      command: `echo leaked > ${singleQuote(deniedFile)}`,
+    });
+    expect(
+      denied.exited === true && denied.exitCode !== 0 && !existsSync(deniedFile),
+      'dormant target: a write outside the allowed paths fails and nothing lands on disk',
+      { result: denied, fileExists: existsSync(deniedFile) },
+    );
+
+    const controlFile = path.join(outsideDir, 'from-unsandboxed.txt');
+    const control = await callRunProcess(mcpUrl, mcpSessionId, {
+      sessionId: unsandboxed.sessionId,
+      workerId: unsandboxed.workerId,
+      command: `echo ok > ${singleQuote(controlFile)}`,
+    });
+    expect(
+      control.exitCode === 0 && existsSync(controlFile),
+      'dormant target (positive control): the same kind of write succeeds when settings leave the sandbox disabled',
+      control,
+    );
+
+    expect(
+      isDormant(sandboxed.workerId) && isDormant(unsandboxed.workerId),
+      'dormant target: the calls did not activate either worker',
+    );
+  } finally {
+    server?.stop(true);
+    await shutdownAppContext(ctx).catch((err) => {
+      console.warn('  cleanup: shutdownAppContext failed (best-effort):', err);
+    });
+  }
 }
 
 /**
@@ -1293,6 +1491,8 @@ async function main(): Promise<void> {
     );
     await rm(unrelatedTmpFile, { force: true }).catch(() => {});
     await deleteSandboxConfigFileSafely(victimFilePath);
+
+    await runDormantEmbeddedTargetScenario(fixtureRoot);
   } catch (err) {
     if (err instanceof BailError) {
       console.error(`\nCOULD NOT RUN: ${err.message}`);

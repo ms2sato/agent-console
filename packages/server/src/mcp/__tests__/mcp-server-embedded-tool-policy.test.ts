@@ -75,6 +75,7 @@ import {
   parseToolResult,
   DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
 } from './mcp-protocol-test-helpers.js';
+import { resolveAsrtWrapMaterials } from '../../services/caller-command-execution.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 import { CLAUDE_SDK_AGENT_ID } from '../../services/embedded-agent-manager.js';
 
@@ -312,6 +313,20 @@ describe('embedded tool policy final state (Issue #2368)', () => {
     return registry.mint({ sessionId: ids.sessionId, workerId: ids.workerId, userId: ids.userId });
   }
 
+  /**
+   * Records the `context` each `run_process` call hands to the gateway.
+   * Install after any `mountMcpApp` remount, which replaces the manager.
+   *
+   * Measured reach of the `sandboxConfig` assertions in this block:
+   * passing the cached value (null on a cache miss) to the gateway fails
+   * (h), (h2), (i), (j), (k) and (l); leaving it null only when the resolver
+   * throws fails (i) and (l).
+   */
+  function spyOnGatewayContext() {
+    const spy = spyOn(interactiveProcessManager, 'runProcess');
+    return { spy, context: () => spy.mock.calls.at(-1)?.[0].context };
+  }
+
   /** Raw `tools/list` JSON-RPC call, returning the advertised tool names. */
   async function listToolNames(extraHeaders?: Record<string, string>): Promise<string[]> {
     const res = await app.request('/mcp', {
@@ -479,12 +494,14 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       }));
       const caller = await createWorktreeCaller('unresolved-run');
       const token = mintToken(caller);
+      const gateway = spyOnGatewayContext();
       // No `getEmbeddedAgentSandboxResolution` spy installed: it returns
       // `null`, exactly as the real never-activated worker in this fixture.
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
       expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+      expect(gateway.context()?.sandboxConfig).toMatchObject({ status: 'resolved', config: { enabled: false } });
     });
 
     // NO cache, fresh resolve SUCCEEDS but the resolved rules carry a REAL
@@ -501,6 +518,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       }));
       const caller = await createWorktreeCaller('nullcache-deny-run');
       const token = mintToken(caller);
+      const gateway = spyOnGatewayContext();
       const response = await callTool(
         app,
         mcpSessionId,
@@ -514,6 +532,10 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       expect(parseToolResult(response)).toMatchObject({
         success: false,
         error: expect.stringContaining('Bash permission rule'),
+      });
+      expect(gateway.context()?.sandboxConfig).toMatchObject({
+        status: 'resolved',
+        config: { bashRules: { deny: ['echo NULLCACHE_DENY_MARKER*'] } },
       });
     });
 
@@ -533,6 +555,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       });
       const caller = await createWorktreeCaller('unresolved-throws-run');
       const token = mintToken(caller);
+      const gateway = spyOnGatewayContext();
       const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
       expect(response.error).toBeUndefined();
       expect(response.result?.isError).toBeUndefined();
@@ -540,6 +563,71 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       expect(data.success).toBe(false);
       expect(data.error).toContain('Bash permission policy could not be resolved');
       expect(data.error).not.toContain('simulated unreadable settings for embedded null-cache case');
+      expect(gateway.context()?.sandboxConfig).toEqual({
+        status: 'unresolved',
+        reason: 'simulated unreadable settings for embedded null-cache case',
+      });
+    });
+
+    it('(j) embedded caller with NO cached resolution, settings enable the sandbox: the gateway receives the resolved, enabled sandbox', async () => {
+      const config = {
+        enabled: true,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+      await mountMcpApp(async () => config);
+      const caller = await createWorktreeCaller('nullcache-sandbox-on-run');
+      const token = mintToken(caller);
+      // Stops at the gateway's entry: an enabled sandbox would otherwise
+      // prepare a real OS-level wrap, which depends on the host.
+      const spy = spyOn(interactiveProcessManager, 'runProcess').mockRejectedValue(new Error('stopped at gateway'));
+
+      await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][0].context.sandboxConfig).toEqual({ status: 'resolved', config });
+    });
+
+    it('(k) embedded caller with NO cached resolution, settings disable the sandbox: resolved and not enabled, the command runs unwrapped', async () => {
+      const config = {
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      };
+      await mountMcpApp(async () => config);
+      const caller = await createWorktreeCaller('nullcache-sandbox-off-run');
+      const token = mintToken(caller);
+      const gateway = spyOnGatewayContext();
+
+      const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+
+      expect(parseToolResult(response)).toMatchObject({ command: 'echo hello', exited: true, exitCode: 0 });
+      const context = gateway.context()!;
+      expect(context.sandboxConfig).toEqual({ status: 'resolved', config });
+      expect(await resolveAsrtWrapMaterials({ username: null, cwd: os.tmpdir() }, context)).toBeNull();
+    });
+
+    it('(l) embedded caller with NO cached resolution, the resolver throws: rules and sandbox are both unresolved and nothing is spawned', async () => {
+      await mountMcpApp(async () => {
+        throw new Error('simulated resolver failure');
+      });
+      const caller = await createWorktreeCaller('nullcache-throws-both-run');
+      const token = mintToken(caller);
+      const gateway = spyOnGatewayContext();
+
+      const response = await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token));
+
+      expect(parseToolResult(response)).toMatchObject({
+        success: false,
+        error: expect.stringContaining('Bash permission policy could not be resolved'),
+      });
+      expect(gateway.context()).toMatchObject({
+        bashRules: 'unresolved',
+        sandboxConfig: { status: 'unresolved', reason: 'simulated resolver failure' },
+      });
+      expect(interactiveProcessManager.listProcesses(caller.sessionId)).toEqual([]);
     });
   });
 
