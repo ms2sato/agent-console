@@ -901,11 +901,13 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
       spyOn(sessionRepository, 'delete').mockRejectedValue(new Error('injected delete failure'));
       const spies = createCleanupSpies();
 
-      await settle(
+      const outcome = await settle(
         createService({ withDb: true, overrides: spies.overrides })
           .forceDeleteSession('o-keep')
-          .catch(() => {}),
+          .catch((err: unknown) => err),
       );
+
+      expect(outcome).toEqual(new Error('injected delete failure'));
 
       for (const spy of [spies.processes, spies.sweep, spies.timers, spies.persistedTimers, spies.wakeups, spies.messages]) {
         expect(spy).not.toHaveBeenCalled();

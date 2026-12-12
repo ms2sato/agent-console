@@ -28,12 +28,19 @@ import { createTestSessionRepository } from '../../__tests__/utils/test-session-
 import { UsernameLookupService, type UsernameLookup } from '../username-lookup.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
 import type { AuthUser } from '@agent-console/shared';
+import type { sweepOrphanProcesses } from '../orphan-process-sweeper.js';
 import * as fs from 'node:fs';
 import { SessionLifecycleBusyError } from '../../lib/errors.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { deleteWorktree, type DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 
 const TEST_CONFIG_DIR = '/test/config';
+
+// Keeps every deletion off the real `/proc` scan.
+const noopSweepOrphanProcessesImpl: typeof sweepOrphanProcesses = async () => ({
+  killedCount: 0,
+  raw: { stdout: 'SWEPT=0\n', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
+});
 
 let testJobQueue: JobQueue | null = null;
 const ptyFactory = createMockPtyFactory(10000);
@@ -84,6 +91,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: defaultRepositoryEnvLookup,
+      sweepOrphanProcessesImpl: noopSweepOrphanProcessesImpl,
     });
   }
 
@@ -98,6 +106,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: defaultRepositoryEnvLookup,
+      sweepOrphanProcessesImpl: noopSweepOrphanProcessesImpl,
       usernameLookup,
     });
   }
@@ -337,6 +346,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: defaultRepositoryEnvLookup,
+      sweepOrphanProcessesImpl: noopSweepOrphanProcessesImpl,
     });
     return { manager, sessionRepository, hooks, deleteCalls: () => deleteCalls };
   }
