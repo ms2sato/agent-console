@@ -58,17 +58,27 @@ const entry = (overrides: Partial<PrepareForConversion> = {}): PrepareForConvers
   ...overrides,
 });
 
-const sessionWith = (prepareForConversion: PrepareForConversion | null, overrides: Record<string, unknown> = {}) =>
-  ({
-    id: 'session-1',
-    type: 'worktree',
-    repositoryId: 'repo-1',
-    createdBy: 'user-1',
-    isShared: false,
-    workers: [],
-    prepareForConversion,
-    ...overrides,
-  }) as unknown as Session;
+const sessionWith = (
+  prepareForConversion: PrepareForConversion | null,
+  overrides: Partial<Pick<Session, 'createdBy' | 'isShared'>> = {},
+): Session => ({
+  id: 'session-1',
+  type: 'worktree',
+  repositoryId: 'repo-1',
+  repositoryName: 'repo',
+  worktreeId: 'feat/x',
+  isMainWorktree: false,
+  locationPath: '/tmp/session-1',
+  status: 'active',
+  activationState: 'running',
+  createdAt: '2026-01-01T00:00:00Z',
+  workers: [],
+  isShared: false,
+  recoveryState: 'healthy',
+  createdBy: 'user-1',
+  prepareForConversion,
+  ...overrides,
+});
 
 function Harness({ session, activity }: { session: Session; activity: Record<string, AgentActivityState> }) {
   const conversion = useBannerConversion('session-1');

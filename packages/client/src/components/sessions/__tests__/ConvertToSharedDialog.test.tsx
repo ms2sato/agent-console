@@ -13,7 +13,7 @@ interface PendingRequest {
 }
 let pending: PendingRequest[] = [];
 const mockFetch = mock(
-  () =>
+  (_input: string | URL | Request) =>
     new Promise<Response>((resolve, reject) => {
       pending.push({
         respond: (status, body) =>
@@ -628,7 +628,7 @@ describe('ConvertToSharedDialog', () => {
     it('confirming asks the agent to prepare, not to convert, and closes the dialog', async () => {
       const { onOpenChange } = renderDialog({ hasAgentWorker: true });
       await clickConvert();
-      const [input] = mockFetch.mock.calls[0] as unknown as [string | URL | Request];
+      const [input] = mockFetch.mock.calls[0];
       const url = input instanceof Request ? input.url : String(input);
       expect(url).toContain('/api/sessions/session-1/convert-to-shared/prepare');
       expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
@@ -657,7 +657,7 @@ describe('ConvertToSharedDialog', () => {
     it('a null answer keeps the dialog open in its no-agent form, and the second confirm converts', async () => {
       const { onOpenChange } = renderDialog({ hasAgentWorker: true });
       const urls = () =>
-        (mockFetch.mock.calls as unknown as [string | URL | Request][]).map(([input]) =>
+        mockFetch.mock.calls.map(([input]) =>
           input instanceof Request ? input.url : String(input),
         );
 
