@@ -316,6 +316,11 @@ describe('embedded tool policy final state (Issue #2368)', () => {
   /**
    * Records the `context` each `run_process` call hands to the gateway.
    * Install after any `mountMcpApp` remount, which replaces the manager.
+   *
+   * Measured reach of the `sandboxConfig` assertions in this block:
+   * passing the cached value (null on a cache miss) to the gateway fails
+   * (h), (h2), (i), (j), (k) and (l); leaving it null only when the resolver
+   * throws fails (i) and (l).
    */
   function spyOnGatewayContext() {
     const spy = spyOn(interactiveProcessManager, 'runProcess');
