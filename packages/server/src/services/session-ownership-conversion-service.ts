@@ -289,6 +289,12 @@ function asNotCompleted(err: unknown): unknown {
   return new ConversionNotCompletedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
 }
 
+/** The conversation that was carried for a worker: null when none was, or it starts a new one. */
+function carriedConversationId(sdkSessionIds: Map<string, string | null>, workerId: string): string | null {
+  const id = sdkSessionIds.get(workerId) ?? null;
+  return id === null || isFreshStartSdkSessionId(id) ? null : id;
+}
+
 async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -497,6 +503,8 @@ export class SessionOwnershipConversionService {
         freshRecipient: freshPrompt === null || recipient === null ? null : { workerId: recipient.id, prompt: freshPrompt },
       });
     } catch (err) {
+      // First, and before the session is resumed: what is resumed is what the row says.
+      if (carried && snapshot) await this.keepCarriedIds(sessionId, previousOwnerId, snapshot.workers, carried.sdkSessionIds);
       // A lost race: the winner copied to the same paths, so what is there may be its own.
       // Unknown counts as owned: leaving copies behind is better than removing a winner's.
       const owned = await withinBound(
@@ -1074,6 +1082,47 @@ export class SessionOwnershipConversionService {
   }
 
   /**
+   * After a failure before the commit: the conversations were carried over, so
+   * which one each worker was in is known, and the resume as the previous owner
+   * continues it. Writes only that column, and only while the previous owner
+   * owns the session. Never throws: the conversion has failed already, for its
+   * own reason.
+   */
+  private async keepCarriedIds(
+    sessionId: string,
+    previousOwnerId: string,
+    workers: AgentWorkerSnapshot[],
+    sdkSessionIds: Map<string, string | null>,
+  ): Promise<void> {
+    const write = async (): Promise<void> => {
+      for (const worker of workers) {
+        const carriedId = carriedConversationId(sdkSessionIds, worker.id);
+        if (carriedId === null || carriedId === worker.sdkSessionId) continue;
+        await this.deps.db
+          .updateTable('workers')
+          .set({ sdk_session_id: carriedId })
+          .where('id', '=', worker.id)
+          .where('session_id', '=', sessionId)
+          .where((eb) =>
+            eb.exists(
+              eb
+                .selectFrom('sessions')
+                .select('sessions.id')
+                .where('sessions.id', '=', sessionId)
+                .where('sessions.created_by', '=', previousOwnerId),
+            ),
+          )
+          .execute();
+      }
+    };
+    try {
+      await withinBound(write(), this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS);
+    } catch (err) {
+      logger.error({ sessionId, err }, 'Could not record which conversation the previous owner was in');
+    }
+  }
+
+  /**
    * Writes the snapshot back, for the recorded ids only. A carried conversation
    * id stays (`sdkSessionIds`, as the commit wrote them): it names the
    * conversation the previous owner was in at the pause, whose transcript is
@@ -1121,11 +1170,10 @@ export class SessionOwnershipConversionService {
           .execute();
       }
       for (const worker of snapshot.workers) {
-        const carriedId = sdkSessionIds.get(worker.id) ?? null;
         await trx
           .updateTable('workers')
           .set({
-            sdk_session_id: carriedId === null || isFreshStartSdkSessionId(carriedId) ? worker.sdkSessionId : carriedId,
+            sdk_session_id: carriedConversationId(sdkSessionIds, worker.id) ?? worker.sdkSessionId,
             deliver_initial_prompt_on_activation: worker.deliverInitialPromptOnActivation,
           })
           .where('id', '=', worker.id)

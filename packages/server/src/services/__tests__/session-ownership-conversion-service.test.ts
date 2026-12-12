@@ -242,6 +242,11 @@ describe('SessionOwnershipConversionService', () => {
     };
   }
 
+  /** `dumped`, with the conversation ids written for what the stand-in carry-over reports. */
+  function withCarriedIds(dumped: Awaited<ReturnType<typeof dump>>) {
+    return { ...dumped, workers: dumped.workers.map((worker) => ({ ...worker, sdk_session_id: `carried-${worker.id}` })) };
+  }
+
   async function sessionRow() {
     return db.selectFrom('sessions').where('id', '=', SID).selectAll().executeTakeFirstOrThrow();
   }
@@ -766,19 +771,19 @@ describe('SessionOwnershipConversionService', () => {
       expect(calls.filter((c) => c === 'pause')).toHaveLength(1);
     });
 
-    it('a session resumed by someone else during the conversion aborts the commit (nothing is written)', async () => {
+    it('a session resumed by someone else during the conversion aborts the commit (only the carried conversation ids are written)', async () => {
       await seedWorktreeSession();
       const before = await dump();
       // Live at every check: it was running, and someone resumed it before the commit.
       const service = makeService({ isSessionLive: () => true });
       const err = await service.convert(SID, CALLER).catch((e) => e);
       expect(err).toBeInstanceOf(SessionConversionConflictError);
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
     });
   });
 
   describe('git trust and repository binding are settled before the commit', () => {
-    it('a strict safe.directory failure aborts before the commit: nothing changes, nothing is deleted, the session resumes as its owner', async () => {
+    it('a strict safe.directory failure aborts before the commit: nothing but the carried conversation ids changes, nothing is deleted, the session resumes as its owner', async () => {
       await seedWorktreeSession();
       await addArtifact('art-1', PREV, SID, '<p>one</p>');
       const before = await dump();
@@ -804,7 +809,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(err.statusCode).toBe(409);
       expect(err.cause).toBeInstanceOf(InternalError);
       expect(err.message).toContain('safe.directory');
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
       expect(await readArtifactFile(SHARED, 'art-1')).toBeNull(); // the copy had not started
       expect(calls).not.toContain('cancel-wakeups');
@@ -812,7 +817,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(ownerSeenByResume).toEqual([PREV]);
     });
 
-    it('a repository rebound to another account after authorization gives a conflict and changes nothing', async () => {
+    it('a repository rebound to another account after authorization gives a conflict and commits nothing', async () => {
       await seedWorktreeSession();
       await addArtifact('art-1', PREV, SID, '<p>one</p>');
       const before = await dump();
@@ -832,7 +837,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(err.message).toContain('binding changed');
       const reposAfter = await db.selectFrom('repositories').selectAll().execute();
       expect(reposAfter).toEqual(reposBefore.map((r) => ({ ...r, shared_account_user_id: OTHER })));
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
       expect(calls).not.toContain('cancel-wakeups');
       expect(ownerSeenByResume).toEqual([PREV]);
@@ -849,7 +854,7 @@ describe('SessionOwnershipConversionService', () => {
       });
       const err = await service.convert(SID, CALLER).catch((e) => e);
       expect(err).toBeInstanceOf(SessionConversionConflictError);
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
     });
   });
 
@@ -893,11 +898,6 @@ describe('SessionOwnershipConversionService', () => {
         },
         ...overrides,
       });
-    }
-
-    /** `dumped`, with the conversation ids the commit writes for the stand-in carry-over. */
-    function withCarriedIds(dumped: Awaited<ReturnType<typeof dump>>) {
-      return { ...dumped, workers: dumped.workers.map((worker) => ({ ...worker, sdk_session_id: `carried-${worker.id}` })) };
     }
 
     describe('the conversation id a rollback resumes', () => {
@@ -1218,6 +1218,156 @@ describe('SessionOwnershipConversionService', () => {
       expect(await readArtifactFile(SHARED, 'art-1')).toBe('<p>one</p>');
       expect(calls).not.toContain('remove-carried');
       expect(calls).not.toContain('discard:completion');
+    });
+  });
+
+  describe('the conversation id a failure before the commit resumes', () => {
+    async function seedTwo() {
+      await seedWorktreeSession({
+        workers: [
+          defaultAgentWorker('w-agent-1', '2026-01-01T00:00:01.000Z'),
+          defaultAgentWorker('w-agent-2', '2026-01-01T00:00:02.000Z'),
+        ],
+      });
+    }
+
+    async function conversationIds(): Promise<Record<string, string | null>> {
+      const rows = await db.selectFrom('workers').select(['id', 'sdk_session_id']).execute();
+      return Object.fromEntries(rows.map((row) => [row.id, row.sdk_session_id]));
+    }
+
+    const STORED = { 'w-agent-1': 'old-conversation-w-agent-1', 'w-agent-2': 'old-conversation-w-agent-2' };
+
+    /** Every UPDATE statement issued against `workers`, whether or not it changes a row. */
+    function watchingWorkerUpdates() {
+      const issued: string[] = [];
+      const watched = db.withPlugin({
+        transformQuery: ({ node }) => {
+          if (node.kind === 'UpdateQueryNode' && JSON.stringify(node.table).includes('"workers"')) issued.push(node.kind);
+          return node;
+        },
+        transformResult: async ({ result }) => result,
+      });
+      return { issued, db: watched };
+    }
+
+    /**
+     * A conversion whose carry-over reports `ids` and which then fails at the
+     * step after it. `seenByResume` is what the rows held when the session was resumed.
+     */
+    function failing(ids: Record<string, string | null>, overrides: Partial<SessionOwnershipConversionDeps> = {}) {
+      const seenByResume: Array<Record<string, string | null>> = [];
+      const service = makeService({
+        carryOverConversations: async () => ({
+          sdkSessionIds: new Map(Object.entries(ids)),
+          remove: async () => {},
+          keep: async () => {},
+        }),
+        bootstrapSafeDirectory: async () => {
+          throw new Error('git config is locked');
+        },
+        resumeSession: async (id) => {
+          seenByResume.push(await conversationIds());
+          live.add(id);
+          return { session: buildWorktreeSession({ id }) as Session };
+        },
+        ...overrides,
+      });
+      live.add(SID);
+      return { convert: () => service.convert(SID, CALLER), seenByResume };
+    }
+
+    it('is the carried one, and nothing else of the rows changes', async () => {
+      await seedTwo();
+      const before = await dump();
+      const run = failing({ 'w-agent-1': 'after-clear' });
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(run.seenByResume).toEqual([{ ...STORED, 'w-agent-1': 'after-clear' }]);
+      expect(await dump()).toEqual({
+        ...before,
+        workers: before.workers.map((w) => (w.id === 'w-agent-1' ? { ...w, sdk_session_id: 'after-clear' } : w)),
+      });
+    });
+
+    it('issues no write when the carried ids are the stored ones', async () => {
+      await seedTwo();
+      const watched = watchingWorkerUpdates();
+      const run = failing(STORED, { db: watched.db });
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(run.seenByResume).toEqual([STORED]);
+      expect(watched.issued).toEqual([]);
+    });
+
+    it('leaves the row of a worker marked to start a new conversation', async () => {
+      await seedTwo();
+      const watched = watchingWorkerUpdates();
+      const run = failing({ 'w-agent-1': FRESH_START_SDK_SESSION_ID, 'w-agent-2': null }, { db: watched.db });
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(run.seenByResume).toEqual([STORED]);
+      expect(watched.issued).toEqual([]);
+    });
+
+    it('is the stored one when the carry-over itself failed', async () => {
+      await seedTwo();
+      const watched = watchingWorkerUpdates();
+      const run = failing({}, {
+        db: watched.db,
+        carryOverConversations: async () => {
+          throw new Error('the copy failed');
+        },
+      });
+
+      await expect(run.convert()).rejects.toThrow('the copy failed');
+
+      expect(run.seenByResume).toEqual([STORED]);
+      expect(watched.issued).toEqual([]);
+    });
+
+    it('is not written once the session has another owner', async () => {
+      await seedTwo();
+      const run = failing(
+        { 'w-agent-1': 'after-clear' },
+        {
+          bootstrapSafeDirectory: async () => {
+            await db.updateTable('sessions').set({ created_by: OTHER }).where('id', '=', SID).execute();
+            throw new Error('git config is locked');
+          },
+        },
+      );
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(await conversationIds()).toEqual(STORED);
+    });
+
+    it('a write that fails changes neither the resume nor what the conversion answers', async () => {
+      await seedTwo();
+      await injectFault('workers-update');
+      const run = failing({ 'w-agent-1': 'after-clear' });
+
+      const err = await run.convert().then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect((err as ConversionNotCompletedError).message).toBe('git config is locked');
+      expect(run.seenByResume).toEqual([STORED]);
+    });
+
+    it('is decided for each worker on its own', async () => {
+      await seedTwo();
+      const run = failing({ 'w-agent-1': 'after-clear', 'w-agent-2': FRESH_START_SDK_SESSION_ID });
+
+      await expect(run.convert()).rejects.toThrow('git config is locked');
+
+      expect(await conversationIds()).toEqual({ ...STORED, 'w-agent-1': 'after-clear' });
     });
   });
 
@@ -1595,7 +1745,7 @@ describe('SessionOwnershipConversionService', () => {
       expect(err).toBeInstanceOf(ConversionNotCompletedError);
       expect(err.statusCode).toBe(409);
       expect(err.message).toContain('run_process');
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
       expect(ownerSeenByResume).toEqual([PREV]);
       expect(calls).toContain('remove-carried');
     });
@@ -2064,7 +2214,7 @@ describe('SessionOwnershipConversionService', () => {
 
       await expect(withinTwoSeconds(service.convert(SID, CALLER))).rejects.toThrow('safe.directory failed');
 
-      expect(await dump()).toEqual(before);
+      expect(await dump()).toEqual(withCarriedIds(before));
       expect(calls).not.toContain('remove-carried');
     });
 
