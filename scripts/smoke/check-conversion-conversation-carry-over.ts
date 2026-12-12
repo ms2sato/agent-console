@@ -177,7 +177,9 @@ async function main(): Promise<number> {
   const { accountA, accountB } = parsed;
   process.chdir('/');
 
-  const invokingName = os.userInfo().username;
+  // `os.userInfo()` reads the environment, which `docker compose exec` does not fill in.
+  const whoami = Bun.spawnSync(['id', '-un']);
+  const invokingName = whoami.exitCode === 0 ? whoami.stdout.toString().trim() : os.userInfo().username;
   for (const name of [invokingName, accountA, accountB]) {
     const groups = Bun.spawnSync(['id', '-nG', name]);
     if (groups.exitCode !== 0 || !isMemberOfGroup(groups.stdout.toString(), SHARED_GROUP)) {
