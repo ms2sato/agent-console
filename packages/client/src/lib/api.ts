@@ -590,6 +590,33 @@ export async function convertSessionToShared(sessionId: string): Promise<Convert
 }
 
 /**
+ * Ask the session's agent to prepare for a conversion to a shared session. The
+ * prepare state reaches the client on the session (`prepareForConversion`).
+ */
+export async function prepareConversion(sessionId: string): Promise<void> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.$post({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to prepare the conversion');
+  }
+}
+
+/** Ask the agent of a prepare in progress to reply again. */
+export async function remindConversionPrepare(sessionId: string): Promise<void> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.remind.$post({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to ask the agent again');
+  }
+}
+
+/** Cancel the prepare step of a conversion. */
+export async function cancelConversionPrepare(sessionId: string): Promise<void> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.$delete({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to cancel the prepare');
+  }
+}
+
+/**
  * Resume a paused session.
  * Loads session from database and restores workers with new PTY processes.
  */

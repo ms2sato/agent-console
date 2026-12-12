@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import type { Session } from '@agent-console/shared';
-import { canConvertToShared, becameShared } from '../convertToShared';
+import { canConvertToShared, becameShared, hasAgentWorker } from '../convertToShared';
 
 function worktreeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -86,5 +86,20 @@ describe('becameShared', () => {
     expect(becameShared(worktreeSession({ isShared: true }), worktreeSession({ isShared: true }))).toBe(false);
     expect(becameShared(worktreeSession({ isShared: false }), worktreeSession({ isShared: false }))).toBe(false);
     expect(becameShared(undefined, worktreeSession({ isShared: true }))).toBe(false);
+  });
+});
+
+describe('hasAgentWorker', () => {
+  const withWorkers = (...types: string[]) =>
+    worktreeSession({ workers: types.map((type, i) => ({ id: `w${i}`, type })) as unknown as Session['workers'] });
+
+  it('is true for a terminal agent and for an embedded agent worker', () => {
+    expect(hasAgentWorker(withWorkers('agent'))).toBe(true);
+    expect(hasAgentWorker(withWorkers('git-diff', 'embedded-agent'))).toBe(true);
+  });
+
+  it('is false with no workers or only non-agent workers', () => {
+    expect(hasAgentWorker(withWorkers())).toBe(false);
+    expect(hasAgentWorker(withWorkers('terminal', 'git-diff', 'file-viewer'))).toBe(false);
   });
 });

@@ -67,10 +67,17 @@ function worktreeSession(overrides: Record<string, unknown> = {}) {
 
 let finishConvert: ((status: number, body: unknown) => void) | null = null;
 let convertRequests = 0;
+/** Method and path of every request to a prepare route. */
+let prepareRequests: string[] = [];
+let sessionOnServer: Record<string, unknown> = {};
 
 function routeFetch() {
   mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/convert-to-shared/prepare')) {
+      prepareRequests.push(`${init?.method ?? 'GET'} ${url.slice(url.indexOf('/api/'))}`);
+      return Promise.resolve(jsonResponse({ prepareForConversion: null }));
+    }
     if (url.includes('/convert-to-shared') && (init?.method ?? 'GET') === 'POST') {
       convertRequests += 1;
       return new Promise<Response>((resolve) => {
@@ -87,7 +94,7 @@ function routeFetch() {
     if (url.includes('/api/agents')) return Promise.resolve(jsonResponse({ agents: [] }));
     if (url.includes('/api/embedded-agents')) return Promise.resolve(jsonResponse({ embeddedAgents: [] }));
     if (url.includes('/api/sessions/session-1')) {
-      return Promise.resolve(jsonResponse({ session: worktreeSession() }));
+      return Promise.resolve(jsonResponse({ session: sessionOnServer }));
     }
     return Promise.resolve(jsonResponse({}, 404));
   });
@@ -147,6 +154,8 @@ describe('SessionPage convert-to-shared dialog', () => {
     mockFetch.mockReset();
     convertRequests = 0;
     finishConvert = null;
+    prepareRequests = [];
+    sessionOnServer = worktreeSession();
     routeFetch();
     setCurrentUser(OWNER);
     originalLocation = window.location;
@@ -296,5 +305,118 @@ describe('SessionPage convert-to-shared dialog', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     });
     await waitForAbsent(() => screen.queryByText('Every team member will be able to operate the session.'));
+  });
+
+  describe('prepare banner', () => {
+    const agentWorker = {
+      id: 'w1',
+      name: 'Claude',
+      type: 'embedded-agent',
+      embeddedAgentId: 'e1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      activated: true,
+      autoCompaction: true,
+      reasoningEffort: null,
+      hasParameterOverride: false,
+    };
+    const entry = (ready: boolean) => ({
+      startedAt: '2026-01-02T00:00:00.000Z',
+      workerId: 'w1',
+      wakeupCount: 0,
+      runProcessCount: 0,
+      ready,
+    });
+    const preparing = (ready: boolean) => worktreeSession({ prepareForConversion: entry(ready) });
+    const BANNER = 'Shared session preparation';
+
+    it('confirming the dialog of a session with an agent worker prepares, and the broadcast brings the banner', async () => {
+      sessionOnServer = worktreeSession({ workers: [agentWorker] });
+      await renderPage();
+      const settings = await waitFor(() => screen.getByTitle('Session settings'));
+      await act(async () => {
+        fireEvent.click(settings);
+      });
+      const item = await waitFor(() => screen.getByText('Convert to shared session...'));
+      await act(async () => {
+        fireEvent.click(item);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Convert to shared session' }));
+      });
+      await waitForAbsent(() => screen.queryByText('Every team member will be able to operate the session.'));
+      expect(prepareRequests).toEqual(['POST /api/sessions/session-1/convert-to-shared/prepare']);
+      expect(convertRequests).toBe(0);
+      expect(screen.queryByRole('region', { name: BANNER })).toBeNull();
+
+      sendAppMessage({ type: 'session-updated', session: preparing(false) });
+      expect(await screen.findByRole('region', { name: BANNER })).toBeTruthy();
+      expect(screen.getByText('Waiting for the agent to finish preparing.')).toBeTruthy();
+      // The rest of the page stays: the banner is not modal.
+      expect(screen.getByRole('tablist', { name: 'Worker tabs' })).toBeTruthy();
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+
+      sendAppMessage({ type: 'session-updated', session: worktreeSession() });
+      await waitForAbsent(() => screen.queryByRole('region', { name: BANNER }));
+    });
+
+    it('a reload restores the banner from the session field', async () => {
+      sessionOnServer = preparing(true);
+      await renderPage();
+      expect(await screen.findByRole('region', { name: BANNER })).toBeTruthy();
+      expect(screen.getByText('Ready to convert.')).toBeTruthy();
+    });
+
+    it('keeps the in-progress state and then the outcome through pause, resume and the entry removal', async () => {
+      sessionOnServer = preparing(true);
+      await renderPage();
+      const convert = await screen.findByRole('button', { name: 'Convert' });
+      await act(async () => {
+        fireEvent.click(convert);
+      });
+      await waitFor(() => expect(convertRequests).toBe(1));
+
+      sendAppMessage({ type: 'session-paused', session: pausedSession() });
+      await waitFor(() => expect(screen.getByText('Session Paused')).toBeTruthy());
+      expect(screen.getByText('Converting...')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+      sendAppMessage({ type: 'session-resumed', session: resumedShared(), activityStates: [] });
+      await waitForAbsent(() => screen.queryByText('Session Paused'));
+      expect(screen.getByText('Converting...')).toBeTruthy();
+
+      await act(async () => {
+        finishConvert!(200, {
+          outcome: 'converted',
+          session: resumedShared(),
+          cancelledWakeups: [],
+          movedArtifactIds: [],
+          movedBookmarkIds: [],
+          handoffWorkerId: null,
+        });
+      });
+      expect(await screen.findByText('Converted. This session now runs as team-shared.')).toBeTruthy();
+      expect(screen.queryByText('Waiting for the agent to finish preparing.')).toBeNull();
+    });
+
+    it('shows a rollback that leaves the session paused on the paused page', async () => {
+      sessionOnServer = preparing(true);
+      await renderPage();
+      const convert = await screen.findByRole('button', { name: 'Convert' });
+      await act(async () => {
+        fireEvent.click(convert);
+      });
+      sendAppMessage({ type: 'session-paused', session: pausedSession() });
+      await act(async () => {
+        finishConvert!(500, {
+          outcome: 'rolled-back-paused',
+          cancelledWakeups: [],
+          movedArtifactIds: [],
+          movedBookmarkIds: [],
+          handoffWorkerId: null,
+          message: 'second resume failed',
+        });
+      });
+      expect(await screen.findByText('The conversion failed and was reverted, but the session is paused.')).toBeTruthy();
+      expect(screen.getByText('Session Paused')).toBeTruthy();
+    });
   });
 });

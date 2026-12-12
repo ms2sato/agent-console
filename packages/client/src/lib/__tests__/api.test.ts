@@ -72,6 +72,9 @@ import {
   clearInboundWebhookEndpointPreviousSecret,
   resumeSession,
   convertSessionToShared,
+  prepareConversion,
+  remindConversionPrepare,
+  cancelConversionPrepare,
   ConversionFailedError,
   ConvertOutcomeUnknownError,
   pauseSession,
@@ -2452,6 +2455,29 @@ describe('API Client', () => {
       const result = await resumeSession('s1');
       expect(result.session).toEqual(validQuickSession);
       expect(result.resumeCommandResult).toEqual(failure);
+    });
+  });
+
+  describe('conversion prepare', () => {
+    const calls = [
+      ['prepareConversion', prepareConversion, 'POST', '/convert-to-shared/prepare'],
+      ['remindConversionPrepare', remindConversionPrepare, 'POST', '/convert-to-shared/prepare/remind'],
+      ['cancelConversionPrepare', cancelConversionPrepare, 'DELETE', '/convert-to-shared/prepare'],
+    ] as const;
+
+    it.each(calls)('%s sends its request', async (_name, call, method, path) => {
+      mockFetch.mockResolvedValue(createMockResponse({ prepareForConversion: null }));
+      await call('session-1');
+      expect(getLastFetchUrl().endsWith(`/api/sessions/session-1${path}`)).toBe(true);
+      expect(getLastFetchMethod()).toBe(method);
+    });
+
+    it.each(calls)('%s throws the server reason and code', async (_name, call) => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ error: 'no prepare is in progress', code: 'conversion_prepare_failed' }, { ok: false, status: 409 }),
+      );
+      const error = await call('session-1').catch((err: unknown) => err);
+      expect(error).toMatchObject({ message: 'no prepare is in progress', code: 'conversion_prepare_failed', status: 409 });
     });
   });
 
