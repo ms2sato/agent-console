@@ -46,6 +46,8 @@ export interface ResolveConversationTipInput {
    * must be new enough to have linked every `/clear`.
    */
   requireClearLinkingVersion: boolean;
+  /** Bound of each script run; one that exceeds it is a failed step. */
+  timeoutMs?: number;
   runAsUserImpl?: typeof runAsUser;
 }
 
@@ -238,9 +240,10 @@ function latestVersion(lines: string[]): string | null {
 
 export async function resolveConversationTip(input: ResolveConversationTipInput): Promise<ConversationTip> {
   const { storedSessionId, username, requireClearLinkingVersion, runAsUserImpl = runAsUser } = input;
+  const timeoutMs = input.timeoutMs ?? RESOLVE_TIMEOUT_MS;
   const failed = (reason: string): ConversationTip => ({ kind: 'failed', reason });
   if (!CONVERSATION_ID_PATTERN.test(storedSessionId)) return failed('the stored conversation id is not a valid id');
-  const run = (script: string) => runMarkedScript(username, script, RESOLVE_TIMEOUT_MS, runAsUserImpl);
+  const run = (script: string) => runMarkedScript(username, script, timeoutMs, runAsUserImpl);
 
   const located = await run(locateScript(storedSessionId));
   if (!located.ok) return failed(`the conversation transcript could not be looked up (${located.reason})`);

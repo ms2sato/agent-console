@@ -8,9 +8,19 @@
  * extracted as the receiving one, streamed from one process into the other.
  * Either everything is carried and verified, or this throws after removing what
  * it had copied.
+ *
+ * This runs while the session's lifecycle lock is held, so every process it
+ * starts is bounded: a step that exceeds its bound has failed, and its
+ * processes are killed.
  */
 
-import { runAsUser, spawnAsUser, type SpawnAsUserResult } from './privilege-elevation.js';
+import {
+  discoverElevatedPgid,
+  killProcessGroupAsUser,
+  runAsUser,
+  spawnAsUser,
+  type SpawnAsUserResult,
+} from './privilege-elevation.js';
 import { shellEscape } from './elevation-args.js';
 import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-intent.js';
 import {
@@ -31,6 +41,8 @@ const logger = createLogger('conversation-carry-over');
 const SCRIPT_TIMEOUT_MS = 30_000;
 const COPY_TIMEOUT_MS = 120_000;
 const PROBE_TIMEOUT_MS = 30_000;
+/** Bound of each command that kills a timed-out copy's processes. */
+const KILL_TIMEOUT_MS = 5_000;
 
 /** A worker's template placeholder through which a resume names the conversation. */
 const CONVERSATION_ID_PLACEHOLDER = /\{\{conversationId(:\+[^}]*)?\}\}/;
@@ -73,7 +85,14 @@ export interface ConversationCarryOverDeps {
   getEmbeddedProbeCommand: () => { bunPath: string; entryPath: string };
   runAsUserImpl?: typeof runAsUser;
   spawnAsUserImpl?: typeof spawnAsUser;
-  copyTimeoutMs?: number;
+  timeouts?: {
+    /** Each locate, scan, listing, verification and cleanup script. */
+    scriptMs?: number;
+    /** One archive-and-extract pair. */
+    copyMs?: number;
+    /** The embedded-agent probe process. */
+    probeMs?: number;
+  };
 }
 
 interface Conversation {
@@ -88,6 +107,10 @@ function transcriptPath(conversation: Conversation): string {
 
 export class ConversationCarryOver {
   constructor(private readonly deps: ConversationCarryOverDeps) {}
+
+  private get scriptTimeoutMs(): number {
+    return this.deps.timeouts?.scriptMs ?? SCRIPT_TIMEOUT_MS;
+  }
 
   async carry(input: CarryOverInput): Promise<CarriedConversations> {
     const copied: string[] = [];
@@ -134,6 +157,7 @@ export class ConversationCarryOver {
       storedSessionId: storedId,
       username: input.fromUsername,
       requireClearLinkingVersion: engine === 'terminal',
+      timeoutMs: this.scriptTimeoutMs,
       runAsUserImpl: this.deps.runAsUserImpl,
     });
     if (tip.kind === 'failed') throw fail(tip.reason);
@@ -186,7 +210,7 @@ export class ConversationCarryOver {
       'done',
       `echo ${SCRIPT_END_MARKER}`,
     ].join('\n');
-    const listed = await runMarkedScript(username, script, SCRIPT_TIMEOUT_MS, this.deps.runAsUserImpl);
+    const listed = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
     if (!listed.ok) throw fail(`the conversation files could not be listed (${listed.reason})`);
     return listed.lines.filter((line) => line.startsWith('AC_ITEM:')).map((line) => line.slice('AC_ITEM:'.length));
   }
@@ -204,7 +228,7 @@ export class ConversationCarryOver {
       'done',
       `echo ${SCRIPT_END_MARKER}`,
     ].join('\n');
-    const found = await runMarkedScript(username, script, SCRIPT_TIMEOUT_MS, this.deps.runAsUserImpl);
+    const found = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
     if (!found.ok) throw fail(`the shared account's Claude directory could not be read (${found.reason})`);
     return new Set(
       found.lines.filter((line) => line.startsWith('AC_EXISTS:')).map((line) => line.slice('AC_EXISTS:'.length)),
@@ -238,24 +262,18 @@ export class ConversationCarryOver {
     to: { username: string; command: string },
   ): Promise<string | null> {
     const spawn = this.deps.spawnAsUserImpl ?? spawnAsUser;
-    const spawned: SpawnAsUserResult[] = [];
+    const spawned: Array<{ child: SpawnAsUserResult; username: string }> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const killAll = (): void => {
-      for (const child of spawned) {
-        try {
-          child.subprocess.kill(9);
-        } catch (err) {
-          logger.warn({ err }, 'Failed to kill a copy process');
-        }
-        endStdinSafely(child);
-      }
+    const killAll = async (): Promise<void> => {
+      await Promise.all(spawned.map(({ child, username }) => this.killCopyProcess(child, username)));
     };
     try {
-      const source = spawn({ username: from.username, command: from.command, cwd: '/' });
-      spawned.push(source);
+      // Each side gets its own process group, so that a kill reaches `tar` and not only the shell around it.
+      const source = spawn({ username: from.username, command: from.command, cwd: '/', newProcessGroup: true });
+      spawned.push({ child: source, username: from.username });
       endStdinSafely(source);
-      const sink = spawn({ username: to.username, command: to.command, cwd: '/' });
-      spawned.push(sink);
+      const sink = spawn({ username: to.username, command: to.command, cwd: '/', newProcessGroup: true });
+      spawned.push({ child: sink, username: to.username });
 
       const pump = async (): Promise<void> => {
         const reader = source.subprocess.stdout.getReader();
@@ -266,6 +284,10 @@ export class ConversationCarryOver {
             await sink.stdin.write(value);
             await sink.stdin.flush();
           }
+        } catch (err) {
+          // Nothing reads the archive any more: close it, so that the archiving side ends.
+          await reader.cancel();
+          throw err;
         } finally {
           await sink.stdin.end();
         }
@@ -282,12 +304,12 @@ export class ConversationCarryOver {
         new Response(sink.subprocess.stdout).text(),
       ]);
       const deadline = new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), this.deps.copyTimeoutMs ?? COPY_TIMEOUT_MS);
+        timer = setTimeout(() => resolve('timeout'), this.deps.timeouts?.copyMs ?? COPY_TIMEOUT_MS);
       });
       const outcome = await Promise.race([finished, deadline]);
       if (outcome === 'timeout') {
-        killAll();
         finished.catch(() => {});
+        await killAll();
         return 'timed out';
       }
       const [pumpError, sourceExit, sourceErr, sinkExit, sinkErr] = outcome;
@@ -295,11 +317,38 @@ export class ConversationCarryOver {
       if (sourceExit !== 0) return `archive exit code ${sourceExit}: ${sourceErr.trim().slice(0, 500)}`;
       return pumpError;
     } catch (err) {
-      killAll();
+      await killAll();
       return err instanceof Error ? err.message : String(err);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Kill one side of a copy with everything it started, and close its stdin.
+   * An elevated side's group belongs to that user, so it is signalled as them.
+   */
+  private async killCopyProcess(child: SpawnAsUserResult, username: string): Promise<void> {
+    const { pid } = child.subprocess;
+    const options = { timeoutMs: KILL_TIMEOUT_MS, runAsUserImpl: this.deps.runAsUserImpl };
+    try {
+      if (child.ownsProcessGroup) {
+        process.kill(-pid, 'SIGKILL');
+      } else if (child.elevatedGroup) {
+        const pgid = await discoverElevatedPgid(pid, username, options);
+        if (pgid === null) logger.warn({ username, pid }, 'Could not find the process group of a copy process');
+        else await killProcessGroupAsUser(pgid, 'SIGKILL', username, options);
+      }
+    } catch (err) {
+      // ESRCH: the whole group had already ended.
+      if ((err as { code?: string }).code !== 'ESRCH') logger.warn({ username, pid, err }, 'Failed to kill a copy process group');
+    }
+    try {
+      child.subprocess.kill(9);
+    } catch (err) {
+      logger.warn({ username, pid, err }, 'Failed to kill a copy process');
+    }
+    endStdinSafely(child);
   }
 
   /**
@@ -321,7 +370,7 @@ export class ConversationCarryOver {
       'fi',
       `echo ${SCRIPT_END_MARKER}`,
     ].join('\n');
-    const result = await runMarkedScript(username, script, SCRIPT_TIMEOUT_MS, this.deps.runAsUserImpl);
+    const result = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
     if (!result.ok) return { probe: 'error', detail: `it could not be read: ${result.reason}` };
     if (result.lines.includes('AC_ABSENT')) return { probe: 'not-found', detail: 'the file is not there' };
 
@@ -343,7 +392,8 @@ export class ConversationCarryOver {
     const command = [bunPath, entryPath, SDK_SESSION_PROBE_ARG, sdkSessionId, cwd].map(shellEscape).join(' ');
     const run = this.deps.runAsUserImpl ?? runAsUser;
     // From `/`, so that bun does not pick up configuration files from the worktree.
-    const result = await run({ username, command, cwd: '/', timeoutMs: PROBE_TIMEOUT_MS });
+    const timeoutMs = this.deps.timeouts?.probeMs ?? PROBE_TIMEOUT_MS;
+    const result = await run({ username, command, cwd: '/', timeoutMs });
     if (result.timedOut || result.exitCode !== 0) {
       logger.warn({ username, exitCode: result.exitCode, stderr: result.stderr }, 'SDK session probe did not run');
       return 'error';
@@ -361,7 +411,7 @@ export class ConversationCarryOver {
       `echo ${SCRIPT_END_MARKER}`,
     ].join('\n');
     try {
-      const result = await runMarkedScript(username, script, SCRIPT_TIMEOUT_MS, this.deps.runAsUserImpl);
+      const result = await runMarkedScript(username, script, this.scriptTimeoutMs, this.deps.runAsUserImpl);
       if (!result.ok) logger.warn({ username, items, reason: result.reason }, 'Could not remove the copied conversation files');
     } catch (err) {
       logger.warn({ username, items, err }, 'Could not remove the copied conversation files');

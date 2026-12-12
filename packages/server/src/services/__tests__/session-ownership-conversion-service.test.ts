@@ -1215,6 +1215,72 @@ describe('SessionOwnershipConversionService', () => {
       expect(carryInputs).toEqual([]);
     });
 
+    const never = () => new Promise<never>(() => {});
+
+    it('rolls back when the copy hangs, and releases the lock for the next resume', async () => {
+      const before = await seed();
+      await homes.write(`os-${PREV}`, transcriptPathOf('old-conversation-w-agent-1'), `${transcriptLine('old-conversation-w-agent-1')}\n`);
+      const hung = new ConversationCarryOver({
+        getContinueTemplate: () => 'claude {{conversationId:+--resume}}',
+        getEmbeddedEngine: () => 'claude-sdk',
+        getEmbeddedProbeCommand: () => ({ bunPath: process.execPath, entryPath: '/unused' }),
+        runAsUserImpl: homes.runAsUserImpl,
+        spawnAsUserImpl: (opts) => homes.spawnAsUserImpl({ ...opts, command: 'sleep 30' }),
+        timeouts: { copyMs: 200 },
+      });
+      const released: string[] = [];
+      const service = makeService({
+        carryOverConversations: (input) => hung.carry(input),
+        releaseLifecycleLock: (id) => released.push(id),
+      });
+
+      expect(await expectRolledBack(await service.convert(SID, CALLER), before)).toContain('timed out');
+      expect(released).toEqual([SID]);
+    }, 10_000);
+
+    it("rolls back when looking up the previous owner's account hangs", async () => {
+      const before = await seed();
+      const service = makeService({ resolveUsername: never, timeouts: { usernameMs: 50 } });
+
+      expect(await expectRolledBack(await service.convert(SID, CALLER), before)).toContain('could not be resolved');
+    });
+
+    it('rolls back, keeping the copies, when the owner check before removing them hangs', async () => {
+      const before = await seed();
+      const sessionsRead = db.selectFrom.bind(db);
+      let hang = false;
+      const hangingDb = new Proxy(db, {
+        get(target, property) {
+          if (property !== 'selectFrom') {
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+          return (table: Parameters<typeof sessionsRead>[0]) =>
+            hang ? { where: () => ({ select: () => ({ executeTakeFirst: never }) }) } : sessionsRead(table);
+        },
+      });
+      const service = makeService({
+        db: hangingDb,
+        timeouts: { ownershipMs: 50 },
+        bootstrapSafeDirectory: async () => {
+          hang = true;
+          throw new Error('safe.directory failed');
+        },
+      });
+
+      await expect(service.convert(SID, CALLER)).rejects.toThrow('safe.directory failed');
+
+      expect(await dump()).toEqual(before);
+      expect(calls).not.toContain('remove-carried');
+    });
+
+    it('reports the message as pending when starting its recipient hangs', async () => {
+      await seed();
+      const service = makeService({ deliverWorkerMessage: never, timeouts: { deliveryMs: 50 } });
+
+      expect((await service.convert(SID, CALLER)).outcome).toBe('converted-handoff-pending');
+    });
+
     it('removes the copied conversations when a later step fails before the commit', async () => {
       await seedWorktreeSession();
       await injectFault('workers-update');

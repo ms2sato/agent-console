@@ -420,6 +420,18 @@ No step runs as root and nothing is `chown`ed. The previous owner's files are re
 - A terminal conversation switched with `/resume` to an unrelated earlier one leaves no link, so the recorded conversation is the one carried.
 - An embedded claude-sdk worker converted between a `/clear` and its next turn carries the conversation from before the `/clear`, because the new id is reported with the next turn.
 
+**Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step that takes the ordinary rollback path.
+
+| Wait | Bound | On expiry |
+|---|---|---|
+| Looking up the previous owner's account | 10 s | conversion ends, nothing changed |
+| Each locate, `/clear` scan, version, listing, existing-file, terminal verification script | 30 s | conversion ends; the process tree is killed |
+| One archive-and-extract pair | 120 s | conversion ends; both process groups are killed and their stdin closed |
+| The embedded probe process | 30 s | conversion ends; the process tree is killed |
+| Each cleanup script | 30 s | logged; the copies may remain in the shared account |
+| The owner check before cleanup | 10 s | the copies are kept |
+| Starting the recipient of a message | 60 s | `converted-handoff-pending` (or, for the rollback message, nothing); the start is not cancelled |
+
 ### Messages to the agent
 
 Each is an ordinary follow-up message, never part of a spawn command, a continue template or the initial prompt. It goes to exactly one worker: the first-created agent worker, with an embedded agent preferred if both kinds exist. A terminal agent gets it after `waitForWorkerReady`, by the same injection a message from the browser uses; an embedded agent through the ordinary user-message path. It is sent at most once, is not written into a session that was paused while it waited, and is not persisted: a message that could not be sent is held in memory and sent when that worker is next activated.

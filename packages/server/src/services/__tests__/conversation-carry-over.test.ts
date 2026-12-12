@@ -191,7 +191,7 @@ describe('ConversationCarryOver', () => {
     it('fails and leaves nothing behind when the copy does not finish in time', async () => {
       await seedConversation();
       const service = carryOver({
-        copyTimeoutMs: 200,
+        timeouts: { copyMs: 200 },
         spawnAsUserImpl: (opts) =>
           homes.spawnAsUserImpl(opts.command.includes('-xpf') ? { ...opts, command: 'exec sleep 30' } : opts),
       });
@@ -299,6 +299,119 @@ describe('ConversationCarryOver', () => {
       const service = carryOver({ getEmbeddedEngine: () => undefined });
       expect(await failure(carry([embedded()], service))).toContain('no longer exists');
     });
+  });
+
+  // Each step runs while the session's lifecycle lock is held: a hang must end as a failed step.
+  describe('time bounds', () => {
+    const BOUND = 300;
+    const timeouts = { scriptMs: BOUND, copyMs: BOUND, probeMs: BOUND };
+
+    /** The real helper, with the command containing `marker` replaced by one that never finishes. */
+    function hangingRun(marker: string, seen: string[] = []): typeof homes.runAsUserImpl {
+      return (opts) => {
+        const hang = opts.command.includes(marker);
+        if (hang) seen.push(opts.command);
+        return homes.runAsUserImpl(hang ? { ...opts, command: 'sleep 30' } : opts);
+      };
+    }
+
+    const scriptSteps = [
+      ['locating the transcript', `-name '${ID}.jsonl'`, 'could not be looked up (timed out)'],
+      ['walking the /clear chain', 'derived-from', 'neighbouring transcripts could not be read (timed out)'],
+      ['reading the CLI version', '"version":"', 'version could not be read (timed out)'],
+      ['listing the conversation files', 'AC_ITEM:', 'could not be listed (timed out)'],
+      ["checking the shared account's files", 'AC_EXISTS:', 'could not be read (timed out)'],
+      ['verifying the terminal conversation', 'AC_LAST:', 'could not be verified (it could not be read: timed out)'],
+    ] as const;
+
+    for (const [step, marker, reason] of scriptSteps) {
+      it(`fails, leaving nothing, when ${step} hangs`, async () => {
+        await seedConversation();
+        const seen: string[] = [];
+        const service = carryOver({ timeouts, runAsUserImpl: hangingRun(marker, seen) });
+
+        expect(await failure(carry([agent()], service))).toContain(reason);
+
+        expect(seen.length).toBeGreaterThan(0);
+        expect(await homes.files(TO)).toEqual([]);
+      }, 10_000);
+    }
+
+    it('fails, leaving nothing, when the embedded probe process hangs', async () => {
+      await seedConversation();
+      const service = carryOver({ timeouts, runAsUserImpl: hangingRun('--probe-session') });
+
+      expect(await failure(carry([embedded()], service))).toContain('could not be run');
+
+      expect(await homes.files(TO)).toEqual([]);
+    }, 10_000);
+
+    it('gives up on a cleanup that hangs, and still reports why the carry-over failed', async () => {
+      await seedConversation();
+      const service = carryOver({ timeouts, runAsUserImpl: hangingRun('rm -rf -- ') });
+
+      expect(await failure(carry([agent(), agent({ id: 'w2', sdkSessionId: null })], service))).toContain(
+        'no recorded conversation id',
+      );
+    }, 10_000);
+
+    async function isRunning(pid: number): Promise<boolean> {
+      // A killed process may linger as a zombie until it is reaped.
+      const state = (await $`ps -o stat= -p ${pid}`.nothrow().text()).trim();
+      return state !== '' && !state.startsWith('Z');
+    }
+
+    for (const [side, marker] of [
+      ['archiving', '-cf - --'],
+      ['extracting', '-xpf -'],
+    ] as const) {
+      it(`fails and leaves no process behind when the ${side} side of a copy hangs`, async () => {
+        await seedConversation();
+        const pidFile = path.join(homes.root, 'hung.pid');
+        const service = carryOver({
+          timeouts,
+          spawnAsUserImpl: (opts) =>
+            homes.spawnAsUserImpl(
+              // A child of the shell, as `tar` is: killing the shell alone would leave it running.
+              opts.command.includes(marker) ? { ...opts, command: `sleep 30 & echo $! > '${pidFile}'; wait` } : opts,
+            ),
+        });
+
+        expect(await failure(carry([agent()], service))).toContain('could not be copied to the shared account (timed out)');
+
+        expect(await isRunning(Number((await Bun.file(pidFile).text()).trim()))).toBe(false);
+        expect(await homes.files(TO)).toEqual([]);
+      }, 10_000);
+    }
+
+    it('kills an elevated copy process group as the account it runs as', async () => {
+      await seedConversation();
+      const kills: Array<{ username: string | null | undefined; command: string }> = [];
+      const leaders: number[] = [];
+      const service = carryOver({
+        timeouts,
+        spawnAsUserImpl: (opts) => {
+          const hang = opts.command.includes('-xpf -');
+          const child = homes.spawnAsUserImpl(hang ? { ...opts, command: 'sleep 30 & wait' } : opts);
+          if (hang) leaders.push(child.subprocess.pid);
+          // What an elevated spawn reports: the group belongs to the other user.
+          return { ...child, ownsProcessGroup: false, elevatedGroup: true };
+        },
+        runAsUserImpl: async (opts) => {
+          // Discovery of the group behind the elevation wrapper; here the wrapper leads it itself.
+          if (opts.command === 'sh -s') {
+            const wrapper = /pgrep -P (\d+)/.exec(String(opts.stdin))![1]!;
+            return { exitCode: 0, stdout: `PGID=${wrapper}\n`, stderr: '', timedOut: false, cwdFailed: false };
+          }
+          if (opts.command.startsWith('kill ')) kills.push({ username: opts.username, command: opts.command });
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      expect(await failure(carry([agent()], service))).toContain('timed out');
+
+      expect(kills).toContainEqual({ username: TO, command: `kill -s KILL -- -${leaders[0]}` });
+    }, 10_000);
   });
 
   it('uses CLAUDE_CONFIG_DIR of the account, falling back to ~/.claude', async () => {

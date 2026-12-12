@@ -110,6 +110,15 @@ export interface SessionOwnershipConversionDeps {
   deliverWorkerMessage: (sessionId: string, workerId: string, content: string) => Promise<boolean>;
   /** Whether this conversion's agent was asked to prepare for it (so a rollback must tell it). */
   wasPreparePromptSent: (sessionId: string) => boolean;
+  /**
+   * Bounds of the waits this service makes while the lifecycle lock is held
+   * (the carry-over bounds its own processes).
+   */
+  timeouts?: {
+    usernameMs?: number;
+    ownershipMs?: number;
+    deliveryMs?: number;
+  };
   conditionalWakeups: {
     listWakeups(sessionId?: string): ConditionalWakeupInfo[];
     // ConditionalWakeupManager.deleteWakeupsBySession is async so it can
@@ -209,6 +218,23 @@ export function selectHandoffRecipient<T extends { id: string; type: 'agent' | '
   workers: T[],
 ): T | null {
   return workers.find((w) => w.type === 'embedded-agent') ?? workers.find((w) => w.type === 'agent') ?? null;
+}
+
+const USERNAME_TIMEOUT_MS = 10_000;
+const OWNERSHIP_TIMEOUT_MS = 10_000;
+const DELIVERY_TIMEOUT_MS = 60_000;
+
+/** `work`, or a rejection once `ms` has passed. The work itself is not cancelled. */
+async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class SessionOwnershipConversionService {
@@ -325,7 +351,13 @@ export class SessionOwnershipConversionService {
 
       // Step 3: carry the conversations over. A session with no agent worker has none.
       if (snapshot.workers.length > 0) {
-        const fromUsername = await this.deps.resolveUsername(previousOwnerId);
+        const fromUsername = await withinBound(
+          this.deps.resolveUsername(previousOwnerId),
+          this.deps.timeouts?.usernameMs ?? USERNAME_TIMEOUT_MS,
+        ).catch((err: unknown) => {
+          logger.warn({ sessionId, err }, "Looking up the previous owner's OS account failed");
+          return null;
+        });
         if (fromUsername === null) {
           throw new ConversationCarryOverError("the previous owner's OS account could not be resolved");
         }
@@ -365,7 +397,17 @@ export class SessionOwnershipConversionService {
       );
     } catch (err) {
       // A lost race: the winner copied to the same paths, so what is there may be its own.
-      if (carried && !(await this.isOwnedBy(sessionId, sharedUserId))) await carried.remove();
+      if (carried) {
+        // Unknown counts as owned: leaving copies behind is better than removing a winner's.
+        const owned = await withinBound(
+          this.isOwnedBy(sessionId, sharedUserId),
+          this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+        ).catch((ownershipErr: unknown) => {
+          logger.warn({ sessionId, err: ownershipErr }, 'Could not check the owner; keeping the copied conversations');
+          return true;
+        });
+        if (!owned) await carried.remove();
+      }
       if (err instanceof ConversationCarryOverError) {
         return await this.rolledBackBeforeCommit(sessionId, wasRunning, handoffWorkerId, err);
       }
@@ -442,7 +484,11 @@ export class SessionOwnershipConversionService {
   /** A delivery that fails must not change what the conversion reports: the DB fact already stands. */
   private async deliverMessage(sessionId: string, workerId: string, content: string): Promise<boolean> {
     try {
-      return await this.deps.deliverWorkerMessage(sessionId, workerId, content);
+      // A delivery still starting its worker at the bound goes on by itself.
+      return await withinBound(
+        this.deps.deliverWorkerMessage(sessionId, workerId, content),
+        this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS,
+      );
     } catch (err) {
       logger.warn({ sessionId, workerId, err }, 'Could not send the conversion message to the agent');
       return false;
