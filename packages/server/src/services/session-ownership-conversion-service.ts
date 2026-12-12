@@ -32,6 +32,8 @@
  *   7. resume as the shared account, which delivers what was queued
  * A failure before the commit removes what was copied (conversations, artifact
  * files, the `safe.directory` entry), resumes as the previous owner and throws.
+ * A failure known to have left the ownership unchanged is a 409 with its reason;
+ * a 5xx means it is not known whether the commit happened.
  * A resume failure after the commit writes the snapshot back (recorded ids
  * only), removes the copies and the queued message, and resumes as the previous
  * owner.
@@ -52,8 +54,8 @@ import { isFreshStartSdkSessionId } from './startup-intent.js';
 import { CONVERSION_ROLLED_BACK_MESSAGE, composeConversionCompleteMessage } from './conversion-prompts.js';
 import {
   ApiError,
+  ConversionNotCompletedError,
   ForbiddenError,
-  InternalError,
   NotFoundError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
@@ -258,6 +260,15 @@ function runningProcessesRefusal(count: number): string {
   return `This session has ${count} running process(es) started with run_process. Stop them before converting.`;
 }
 
+/**
+ * For a failure that left the ownership unchanged: the caller's mistakes and
+ * conflicts (4xx) as they are, anything else as `ConversionNotCompletedError`.
+ */
+function asNotCompleted(err: unknown): unknown {
+  if (err instanceof ApiError && err.statusCode < 500) return err;
+  return new ConversionNotCompletedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
+}
+
 async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -274,7 +285,20 @@ export class SessionOwnershipConversionService {
   constructor(private readonly deps: SessionOwnershipConversionDeps) {}
 
   async convert(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
-    const target = await this.authorize(sessionId, caller);
+    try {
+      return await this.convertExclusively(sessionId, caller);
+    } catch (err) {
+      if (err instanceof ConversionNotCompletedError) {
+        logger.error({ sessionId, err }, 'The session was not converted');
+      }
+      throw err;
+    }
+  }
+
+  private async convertExclusively(sessionId: string, caller: ConversionCaller): Promise<ConvertToSharedResult> {
+    const target = await this.authorize(sessionId, caller).catch((err: unknown) => {
+      throw asNotCompleted(err);
+    });
 
     // One lifecycle exclusion shared with ordinary resume: rejects
     // immediately (no wait) whether the lock is held by another conversion or by
@@ -349,58 +373,9 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    // Precondition: refuse outright while the session has any conditional
-    // wakeup, before pausing or touching anything else. The owner deletes
-    // wakeups via `delete_conditional_wakeup` first. Checked here (inside
-    // `run`), not in `authorize`: a wakeup can be created in the gap between
-    // `authorize` resolving the target and `run` actually starting, and this
-    // check must see the LIVE state at the moment the conversion commits to
-    // proceeding.
-    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
-    if (existingWakeups.length > 0) {
-      throw new ValidationError(
-        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
-      );
-    }
-
-    // `run_process` processes survive a pause.
-    const liveProcesses = this.deps.countLiveProcesses(sessionId);
-    if (liveProcesses > 0) throw new ValidationError(runningProcessesRefusal(liveProcesses));
-    const agentWorkers = await this.readAgentWorkers(sessionId);
-    const uncarriable = this.deps.findUncarriableReason(agentWorkers);
-    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
-
-    // Step 1: what each running CLI is in can only be read while it runs.
-    let fromUsername: string | null = null;
-    let liveConversations = new Map<string, string>();
-    if (agentWorkers.length > 0) {
-      fromUsername = await withinBound(
-        this.deps.resolveUsername(previousOwnerId),
-        this.deps.timeouts?.usernameMs ?? USERNAME_TIMEOUT_MS,
-      ).catch((err: unknown) => {
-        logger.warn({ sessionId, err }, "Looking up the previous owner's OS account failed");
-        return null;
-      });
-      if (fromUsername === null) {
-        throw new ConversationCarryOverError("the previous owner's OS account could not be resolved");
-      }
-      const running = agentWorkers.flatMap((worker) => {
-        const ptyPid = worker.type === 'agent' ? this.deps.getAgentPtyPid(sessionId, worker.id) : null;
-        return ptyPid === null ? [] : [{ id: worker.id, ptyPid }];
-      });
-      if (running.length > 0) {
-        liveConversations = await this.deps.readLiveConversations({
-          workers: running,
-          username: fromUsername,
-          cwd: session.locationPath,
-        });
-      }
-      await this.deps.refuseUnresolvableConversations({
-        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
-        fromUsername,
-        cwd: session.locationPath,
-      });
-    }
+    const { fromUsername, liveConversations } = await this.preflight(session, previousOwnerId).catch((err: unknown) => {
+      throw asNotCompleted(err);
+    });
 
     let snapshot: Snapshot | undefined;
     let carried: CarriedConversations | undefined;
@@ -411,6 +386,7 @@ export class SessionOwnershipConversionService {
     const sharedCopies: string[] = [];
     /** The subset of `sharedCopies` this run wrote; only these are removed when nothing is converted. */
     const newSharedCopies: string[] = [];
+    let commitAttempted = false;
 
     try {
       if (wasRunning) {
@@ -464,6 +440,7 @@ export class SessionOwnershipConversionService {
       }
 
       // Step 5: one transaction.
+      commitAttempted = true;
       await this.commit({
         sessionId,
         repositoryId: session.repositoryId,
@@ -497,7 +474,10 @@ export class SessionOwnershipConversionService {
       }
       // While still paused, so that the resume delivers it.
       await this.queueRolledBackNotice(sessionId, recipient?.id ?? null);
-      return await this.failBeforeCommit(sessionId, wasRunning, err);
+      // A commit that threw while the row no longer names the previous owner
+      // (or cannot be read) may have happened.
+      const ownershipUnchanged = !(commitAttempted && owned);
+      return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
     }
 
     // Step 6: after commit, delete the old files, then cancel the CURRENT wakeup set.
@@ -564,6 +544,70 @@ export class SessionOwnershipConversionService {
       report,
       resumeFailure: resumeError instanceof Error ? resumeError.message : 'the session could not be resumed',
     });
+  }
+
+  /** Everything decided while the session is still untouched. */
+  private async preflight(
+    session: ConvertibleSessionInfo,
+    previousOwnerId: string,
+  ): Promise<{ fromUsername: string | null; liveConversations: Map<string, string> }> {
+    const sessionId = session.id;
+
+    // Precondition: refuse outright while the session has any conditional
+    // wakeup, before pausing or touching anything else. The owner deletes
+    // wakeups via `delete_conditional_wakeup` first. Checked here, after
+    // and not in `authorize`: a wakeup can be created in the gap between
+    // `authorize` resolving the target and the conversion starting, and this
+    // check must see the LIVE state at the moment the conversion commits to
+    // proceeding.
+    const existingWakeups = this.deps.conditionalWakeups.listWakeups(sessionId);
+    if (existingWakeups.length > 0) {
+      throw new ValidationError(
+        `This session has ${existingWakeups.length} conditional wakeup(s). Delete them before converting.`,
+      );
+    }
+
+    // `run_process` processes survive a pause.
+    const liveProcesses = this.deps.countLiveProcesses(sessionId);
+    if (liveProcesses > 0) throw new ValidationError(runningProcessesRefusal(liveProcesses));
+    const agentWorkers = await this.readAgentWorkers(sessionId);
+    const uncarriable = this.deps.findUncarriableReason(agentWorkers);
+    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
+
+    // Step 1: what each running CLI is in can only be read while it runs.
+    let fromUsername: string | null = null;
+    let lookupError: unknown;
+    let liveConversations = new Map<string, string>();
+    if (agentWorkers.length > 0) {
+      fromUsername = await withinBound(
+        this.deps.resolveUsername(previousOwnerId),
+        this.deps.timeouts?.usernameMs ?? USERNAME_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        lookupError = err;
+        return null;
+      });
+      if (fromUsername === null) {
+        throw new ConversationCarryOverError("the previous owner's OS account could not be resolved", { cause: lookupError });
+      }
+      const running = agentWorkers.flatMap((worker) => {
+        const ptyPid = worker.type === 'agent' ? this.deps.getAgentPtyPid(sessionId, worker.id) : null;
+        return ptyPid === null ? [] : [{ id: worker.id, ptyPid }];
+      });
+      if (running.length > 0) {
+        liveConversations = await this.deps.readLiveConversations({
+          workers: running,
+          username: fromUsername,
+          cwd: session.locationPath,
+        });
+      }
+      await this.deps.refuseUnresolvableConversations({
+        workers: agentWorkers.map((worker) => ({ ...worker, liveSessionId: liveConversations.get(worker.id) })),
+        fromUsername,
+        cwd: session.locationPath,
+      });
+    }
+
+    return { fromUsername, liveConversations };
   }
 
   /**
@@ -642,10 +686,14 @@ export class SessionOwnershipConversionService {
       throw new SessionConversionConflictError(sessionId, `${err.message}; ${resumeNote}`);
     }
     const message = err instanceof Error ? err.message : 'unknown error';
+    if (err instanceof ConversionNotCompletedError) {
+      throw new ConversionNotCompletedError(`${message}; ${resumeNote}`, { cause: err.cause ?? err });
+    }
     if (err instanceof ApiError) {
       throw new ApiError(`${message}; ${resumeNote}`, err.statusCode, err.code);
     }
-    throw new InternalError(`${message}; ${resumeNote}`);
+    // The server does not know whether it committed: stays a 5xx.
+    throw new Error(`${message}; ${resumeNote}`, { cause: err });
   }
 
   /** The session's agent workers, in creation order. */
@@ -748,7 +796,7 @@ export class SessionOwnershipConversionService {
       }
       // Another session's caller can start a process for this one while it is paused.
       const liveProcesses = this.deps.countLiveProcesses(sessionId);
-      if (liveProcesses > 0) throw new SessionConversionConflictError(sessionId, runningProcessesRefusal(liveProcesses));
+      if (liveProcesses > 0) throw new ConversionNotCompletedError(runningProcessesRefusal(liveProcesses));
 
       // The repository may have been rebound to another account since `authorize`
       // captured the binding; read it inside the transaction, before any write.

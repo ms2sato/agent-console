@@ -46,6 +46,7 @@ import {
 import { copyArtifactFile, deleteArtifactFile, readArtifactFile, writeArtifactFile } from '../../lib/artifact-storage.js';
 import { getArtifactFilePath } from '../../lib/config.js';
 import {
+  ConversionNotCompletedError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -649,6 +650,8 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await makeService().convert(SID, CALLER).catch((e) => e);
 
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(err.statusCode).toBe(409);
       expect(String(err.message)).toContain('forced failure');
       expect(await dump()).toEqual(before);
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
@@ -786,8 +789,9 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await service.convert(SID, CALLER).catch((e) => e);
 
-      expect(err).toBeInstanceOf(InternalError);
-      expect(err.statusCode).toBe(500);
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(err.statusCode).toBe(409);
+      expect(err.cause).toBeInstanceOf(InternalError);
       expect(err.message).toContain('safe.directory');
       expect(await dump()).toEqual(before);
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
@@ -892,6 +896,38 @@ describe('SessionOwnershipConversionService', () => {
       expect(await readArtifactFile(SHARED, 'art-2')).toBeNull();
       expect(await readArtifactFile(PREV, 'art-1')).toBe('<p>one</p>');
       expect(await readArtifactFile(PREV, 'art-2')).toBe('<p>two</p>');
+    });
+
+    it('resumes as the shared account only once the completion message is stored', async () => {
+      await seedForRollback();
+      const service = makeRollbackService({
+        queueAgentMessage: () => ({
+          stored: Bun.sleep(20).then(() => void calls.push('stored')),
+          discard: async () => {},
+        }),
+      });
+
+      expect((await service.convert(SID, CALLER)).outcome).toBe('converted');
+
+      expect(calls.filter((c) => c === 'stored' || c === 'resume')).toEqual(['stored', 'resume']);
+    });
+
+    it('finishes withdrawing the completion message before resuming the previous owner', async () => {
+      await seedForRollback();
+      resumeResults = ['null', 'ok'];
+      const service = makeRollbackService({
+        queueAgentMessage: () => ({
+          stored: Promise.resolve(),
+          discard: async () => {
+            await Bun.sleep(20);
+            calls.push('withdrawn');
+          },
+        }),
+      });
+
+      expect((await service.convert(SID, CALLER)).outcome).toBe('rolled-back');
+
+      expect(calls.filter((c) => c === 'withdrawn' || c === 'resume')).toEqual(['resume', 'withdrawn', 'resume']);
     });
 
     it('withdraws a completion message that was still being stored, before resuming the previous owner', async () => {
@@ -1090,7 +1126,7 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await makeService(overrides).convert(SID, CALLER).catch((e) => e);
 
-      expect(err).toBeInstanceOf(status === 400 ? ValidationError : ConversationCarryOverError);
+      expect(err).toBeInstanceOf(status === 400 ? ValidationError : ConversionNotCompletedError);
       expect(err.statusCode).toBe(status);
       expect(err.message).toContain(message);
       expect(calls).not.toContain('pause');
@@ -1155,13 +1191,42 @@ describe('SessionOwnershipConversionService', () => {
 
     it("when the previous owner has no resolvable OS account", async () => {
       await seedWorktreeSession();
-      await expectRefused({ resolveUsername: async () => null }, 'could not be resolved', 500);
+      await expectRefused({ resolveUsername: async () => null }, 'could not be resolved', 409);
     });
 
     it("when looking up the previous owner's account hangs, and the lock is released", async () => {
       await seedWorktreeSession();
-      await expectRefused({ resolveUsername: () => new Promise<never>(() => {}), timeouts: { usernameMs: 50 } }, 'could not be resolved', 500);
+      await expectRefused({ resolveUsername: () => new Promise<never>(() => {}), timeouts: { usernameMs: 50 } }, 'could not be resolved', 409);
       expect(lifecycleLocks.size).toBe(0);
+    });
+
+    it("when the previous owner's transcripts cannot be looked up, and logs it as an error with the cause", async () => {
+      await seedWorktreeSession();
+      const before = await dump();
+      const cause = new Error('the listing could not be started');
+      const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        const err = await makeService({
+          refuseUnresolvableConversations: async () => {
+            throw cause;
+          },
+        })
+          .convert(SID, CALLER)
+          .catch((e) => e);
+
+        expect(err).toBeInstanceOf(ConversionNotCompletedError);
+        expect(err.statusCode).toBe(409);
+        expect(err.message).toContain('the listing could not be started');
+        expect(calls).not.toContain('pause');
+        expect(await dump()).toEqual(before);
+        const logged = errorSpy.mock.calls.filter((call) => call[1] === 'The session was not converted');
+        expect(logged).toHaveLength(1);
+        const context = logged[0]![0] as unknown as { sessionId: string; err: Error };
+        expect(context.sessionId).toBe(SID);
+        expect(context.err.cause).toBe(cause);
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 
@@ -1367,7 +1432,7 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await service.convert(SID, CALLER).catch((e) => e);
 
-      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
       expect(err.statusCode).toBe(409);
       expect(err.message).toContain('run_process');
       expect(await dump()).toEqual(before);
@@ -1441,7 +1506,8 @@ describe('SessionOwnershipConversionService', () => {
     async function expectNotConverted(service: SessionOwnershipConversionService, before: unknown) {
       const err = await withinTwoSeconds(service.convert(SID, CALLER).then(() => null, (e) => e));
       expect(err).toBeInstanceOf(ConversationCarryOverError);
-      expect(err.statusCode).toBe(500);
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(err.statusCode).toBe(409);
       expect(err.message).toContain('Nothing was converted');
       expect(await dump()).toEqual(before as Awaited<ReturnType<typeof dump>>);
       expect(ownerSeenByResume).toEqual([PREV]);
@@ -1512,7 +1578,7 @@ describe('SessionOwnershipConversionService', () => {
 
       const err = await makeService(failingCarry).convert(SID, CALLER).catch((e) => e);
 
-      expect(err.statusCode).toBe(500);
+      expect(err.statusCode).toBe(409);
       expect(err.message).toContain('nope');
       expect(err.message).toContain('could not be resumed');
       expect(await dump()).toEqual(before);
@@ -1576,6 +1642,32 @@ describe('SessionOwnershipConversionService', () => {
 
       expect(await dump()).toEqual(before);
       expect(calls).not.toContain('remove-carried');
+    });
+
+    it('stays a server error when the commit may have happened', async () => {
+      await seed();
+      const transaction = db.transaction.bind(db);
+      // Commits, then reports a failure: the caller cannot tell which happened.
+      const landing = new Proxy(db, {
+        get(target, property) {
+          if (property !== 'transaction') {
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+          return () => ({
+            execute: async (work: Parameters<ReturnType<typeof transaction>['execute']>[0]) => {
+              await transaction().execute(work);
+              throw new Error('connection lost after commit');
+            },
+          });
+        },
+      });
+
+      const err = await makeService({ db: landing }).convert(SID, CALLER).catch((e) => e);
+
+      expect(err).not.toBeInstanceOf(ConversionNotCompletedError);
+      expect(String(err.message)).toContain('connection lost after commit');
+      expect((await sessionRow()).created_by).toBe(SHARED);
     });
 
     it('is still converted when queueing the message hangs', async () => {

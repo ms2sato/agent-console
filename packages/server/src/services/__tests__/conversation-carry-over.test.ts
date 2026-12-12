@@ -74,7 +74,13 @@ describe('ConversationCarryOver', () => {
 
   /** As far as a conversion gets before its commit: neither kept nor removed. */
   function carry(workers: CarryOverWorker[], service = carryOver(), sessionId = SESSION) {
-    return service.carry({ sessionId, workers, fromUsername: FROM, toUsername: TO, cwd: '/wt/feature' });
+    return service.carry({
+      sessionId,
+      workers,
+      fromUsername: FROM,
+      toUsername: TO,
+      cwd: '/wt/feature',
+    });
   }
 
   /** A conversion that stands. */
@@ -699,23 +705,23 @@ describe('ConversationCarryOver', () => {
       }
     });
 
-    it('reports a look-up that did not run as a server failure', async () => {
+    it('reports a look-up that did not run as a conversion that did not complete', async () => {
       await seedConversation();
       const service = carryOver({ runAsUserImpl: (opts) => homes.runAsUserImpl({ ...opts, command: 'exit 9' }) });
 
       const err = await unresolved([agent()], service);
 
       expect(err).toBeInstanceOf(ConversationCarryOverError);
-      expect((err as ConversationCarryOverError).statusCode).toBe(500);
+      expect((err as ConversationCarryOverError).statusCode).toBe(409);
     });
 
-    it('reports a failed copy as a server failure', async () => {
+    it('reports a failed copy as a conversion that did not complete', async () => {
       await seedConversation();
       await homes.write(TO, 'file-history', 'in the way');
 
       const err = await refusal(carry([agent()]));
 
-      expect((err as ConversationCarryOverError).statusCode).toBe(500);
+      expect((err as ConversationCarryOverError).statusCode).toBe(409);
     });
 
     it("counts a conversation that another worker's running CLI is in as accounted for", async () => {

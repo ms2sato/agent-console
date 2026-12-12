@@ -115,6 +115,18 @@ export class SessionConversionConflictError extends ApiError {
 }
 
 /**
+ * 409 Conflict - A conversion failed and the server knows the ownership did not
+ * change; the message says why. A 5xx is left for when it does not know.
+ */
+export class ConversionNotCompletedError extends ApiError {
+  constructor(reason: string, options: { cause?: unknown } = {}) {
+    super(reason, 409);
+    this.name = 'ConversionNotCompletedError';
+    this.cause = options.cause;
+  }
+}
+
+/**
  * 409 Conflict - The session is being paused. Between killing its workers and
  * leaving memory the session still exists with every PTY cleared, so any path
  * that would re-activate a worker is refused until the pause finishes.

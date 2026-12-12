@@ -41,7 +41,7 @@ import {
   type SdkSessionProbe,
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
-import { InternalError, ValidationError } from '../lib/errors.js';
+import { ConversionNotCompletedError, ValidationError } from '../lib/errors.js';
 
 const logger = createLogger('conversation-carry-over');
 
@@ -67,9 +67,9 @@ export class ConversationRefusedError extends ValidationError {
 }
 
 /** Carrying over failed: the request was fine and the server could not do it. */
-export class ConversationCarryOverError extends InternalError {
-  constructor(reason: string) {
-    super(notCarried(reason));
+export class ConversationCarryOverError extends ConversionNotCompletedError {
+  constructor(reason: string, options: { cause?: unknown } = {}) {
+    super(notCarried(reason), options);
     this.name = 'ConversationCarryOverError';
   }
 }
@@ -263,8 +263,7 @@ export class ConversationCarryOver {
     } catch (err) {
       await this.removeRun(run);
       if (err instanceof ConversationCarryOverError) throw err;
-      logger.error({ err }, 'Carrying a conversation over failed unexpectedly');
-      throw new ConversationCarryOverError(err instanceof Error ? err.message : 'unknown error');
+      throw new ConversationCarryOverError(err instanceof Error ? err.message : 'unknown error', { cause: err });
     }
     return {
       sdkSessionIds,
