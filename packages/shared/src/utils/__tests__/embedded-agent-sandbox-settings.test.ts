@@ -609,11 +609,8 @@ describe('wrong shapes: containers and sandbox.enabled', () => {
   });
 });
 
-// Measured reach, mutation "an ask entry that cannot be translated is ignored":
-// - this describe: every "throws as an ask rule" case (' Bash(rm:*)', 'Bash()', 'Read', 'Edit',
-//   'Write', 'WebFetch', 'WebFetch(*)'). The two "is ignored" cases hold in both worlds.
 describe('ask rules that must not be dropped', () => {
-  test.each([' Bash(rm:*)', 'Bash()', 'Read', 'Edit', 'Write', 'WebFetch', 'WebFetch(*)'])(
+  test.each([' Bash(rm:*)', 'Bash()'])(
     '%j throws as an ask rule, naming the rule and the file',
     (rule) => {
       const run = () => parse({ permissions: { ask: [rule] } });
@@ -622,6 +619,17 @@ describe('ask rules that must not be dropped', () => {
       expect(run).toThrow('/settings/project.json');
     },
   );
+
+  test.each(['Read', 'Edit', 'Write', 'WebFetch', 'WebFetch(*)', 'Write(//x/**)', ' Edit', 'Read()'])(
+    '%j as an ask for a file or web tool is not translated, in any form',
+    (rule) => {
+      expect(parse({ permissions: { ask: [rule] } })).toEqual(emptyLayer());
+    },
+  );
+
+  test.each(['Read', 'Edit', 'Write', 'WebFetch', 'WebFetch(*)'])('%j still throws as a deny rule', (rule) => {
+    expect(() => parse({ permissions: { deny: [rule] } })).toThrow(`the deny rule "${rule}"`);
+  });
 
   test('an ask for a tool the sandbox does not model is ignored', () => {
     expect(parse({ permissions: { ask: ['mcp__server__tool', 'mcp__server', 'Task(agent)'] } })).toEqual(emptyLayer());

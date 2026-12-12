@@ -104,7 +104,9 @@ A restriction the resolver cannot enforce is either translated or the resolution
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
-**What fails the resolution** is listed once, under "User-visible behaviour changes" below. Bare `Bash` in deny or ask matches every command, `Write(<path>)` is translated like `Edit(<path>)`, a well-formed `ask` rule for Read/Edit/Write/WebFetch is ignored (there is no ask-side mapping), and rules for other tools, such as MCP tools, are ignored.
+**What fails the resolution** is listed once, under "User-visible behaviour changes" below. Bare `Bash` in deny or ask matches every command, `Write(<path>)` is translated like `Edit(<path>)`, and rules for other tools, such as MCP tools, are ignored.
+
+**`ask` on file and web tools is not translated.** A `permissions.ask` entry for `Read`, `Edit`, `Write` or `WebFetch` has no counterpart in the sandbox, which can only permit or refuse, so it is left out in any form. This is a documented non-translation: the sandbox policy gets no restriction from it. The embedded engines add no handling of their own either: the openai-api engine ignores it (`tools/read.ts`, `tools/edit.ts` and `tools/write.ts` consult no permission rules), and the claude-sdk engine leaves its file tools to the SDK (`sdk-engine.ts` hooks only `Bash`, runs `bypassPermissions` and supplies no `canUseTool`); what the SDK itself does there with a user's `ask` has not been measured.
 
 **`sandbox.filesystem` path prefixes** follow the settings reference ("Sandbox path prefixes"), not the permission-rule anchors. Results are absolute and normalized.
 
@@ -135,6 +137,21 @@ A `..` after a glob is a separate case. Measured: a read deny of that shape is *
 --- read, denyRead R/[slug]/../w/b/secret (.. after a bracketed directory that exists): out=''
 --- write, allowWrite R/w (control): out='written'
 --- write, allowWrite R/w/*/.. as written: out='blocked'
+```
+
+A plain `..` in a write deny is enforced too, so permission-rule paths are passed on as written. The runtime resolves the `..` lexically: after a symlinked segment (`link -> R/elsewhere/deep`) a deny of `R/link/../b` protects `R/b`, not the `R/elsewhere/b` that the same path reaches through the filesystem. Write the real path in such a deny. An allow with a `..` after a glob grants nothing.
+
+```
+--- write, no deny (control): out='b/x=written elsewhere/b/x=written'
+--- write, denyWrite R/b (exact control): out='b/x=blocked'
+--- write, denyWrite R/sub/../b: out='b/x=blocked'
+--- write, denyWrite R/nothing/../b (.. over a missing name): out='b/x=blocked'
+--- write, denyWrite R/sub/../b/x (file, absent): out='b/x=blocked b/other=written'
+--- write, denyWrite R/link/../b (link -> R/elsewhere/deep): out='b/x=blocked elsewhere/b/x=written link/../b/x=written'
+--- read, denyRead R, no allow (control): out='a/b/secret= b/secret='
+--- read, denyRead R, allowRead R/b (control): out='a/b/secret= b/secret=S'
+--- read, denyRead R, allowRead R/a/b (control): out='a/b/secret=S b/secret='
+--- read, denyRead R, allowRead R/a/**/../b: out='a/b/secret= b/secret='
 ```
 
 The check applies to the entry as written, not to the resolved path, because a directory whose own name has glob characters does not weaken an exact-path deny:
@@ -196,7 +213,8 @@ Check every host user's settings for these before deploying. Each one makes `run
    - A `sandbox.enabled` that is not a boolean, such as `"true"`.
    - `permissions.deny`, `permissions.ask`, `sandbox.filesystem.denyRead`, `sandbox.filesystem.denyWrite` or `sandbox.network.deniedDomains` that is not an array of strings.
 3. **A restriction that cannot be translated.**
-   - A `permissions.deny` or `permissions.ask` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
+   - A `permissions.deny` entry for `Bash`, `Read`, `Edit`, `Write` or `WebFetch` in an unrecognised form: `Bash()`, a leading space as in `" Bash(rm:*)"`, a bare `Read` / `Edit` / `Write` / `WebFetch`, or `WebFetch(*)`.
+   - A `permissions.ask` entry for `Bash` in an unrecognised form: `Bash()` or `" Bash(rm:*)"`.
    - A `sandbox.filesystem.denyRead` or `denyWrite` entry with no resolvable path: an empty string, `~user/...`, or a relative path in managed settings.
    - A read deny (`Read(...)` or `sandbox.filesystem.denyRead`) with a `..` after a glob, such as `/srv/a/*/../b`.
 4. **A glob in a write-side deny** (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
