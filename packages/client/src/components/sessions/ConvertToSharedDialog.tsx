@@ -9,7 +9,7 @@ import {
   AlertDialogFooter,
   AlertDialogCancel,
 } from '../ui/alert-dialog';
-import { ApiError, convertSessionToShared, getSession, type ConvertToSharedResponse } from '../../lib/api';
+import { ApiError, ConvertOutcomeUnknownError, convertSessionToShared, getSession, type ConvertToSharedResponse } from '../../lib/api';
 import { artifactKeys, bookmarkKeys } from '../../lib/query-keys';
 
 export interface ConvertToSharedDialogProps {
@@ -27,7 +27,7 @@ type Result =
   | { kind: 'conflict'; code: string | undefined; message: string }
   // The request got no HTTP response, so nobody knows whether the server converted
   // the session. `ownership` is what a follow-up read of the session found.
-  | { kind: 'unknown'; ownership: 'checking' | 'shared' | 'not-shared' | 'unverified' };
+  | { kind: 'unknown'; cause: 'connection' | 'response'; ownership: 'checking' | 'shared' | 'not-shared' | 'unverified' };
 
 type Tone = 'success' | 'warning' | 'error';
 
@@ -51,14 +51,17 @@ function presentResult(result: Result, account: string): Presentation {
         };
   }
   if (result.kind === 'unknown') {
-    const title = 'The connection was lost, so it is not known whether the session was converted.';
+    const title =
+      result.cause === 'connection'
+        ? 'The connection was lost, so it is not known whether the session was converted.'
+        : 'The server\u2019s answer could not be used, so it is not known whether the session was converted.';
     switch (result.ownership) {
       case 'checking':
         return { tone: 'warning', title, detail: 'Checking the session...' };
       case 'shared':
         return { tone: 'success', title, detail: `The session now runs as ${account}.` };
       case 'not-shared':
-        return { tone: 'warning', title, detail: 'The session was not converted.' };
+        return { tone: 'warning', title, detail: 'The session is still a personal session at this moment. The conversion may still be finishing; check the session again in a moment.' };
       case 'unverified':
         return { tone: 'warning', title, detail: 'The current owner could not be read. Check the session before trying again.' };
       default: {
@@ -161,8 +164,10 @@ export function ConvertToSharedDialog({
         setResult({ kind: 'rejected', message: err.message });
         release();
       } else {
-        // No HTTP response: the server may or may not have converted the session.
-        setResult({ kind: 'unknown', ownership: 'checking' });
+        // No usable answer (no HTTP response, or a 2xx/5xx that does not say what
+        // happened): the server may or may not have converted the session.
+        const cause = err instanceof ConvertOutcomeUnknownError ? 'response' : 'connection';
+        setResult({ kind: 'unknown', cause, ownership: 'checking' });
         release();
         await refreshOwnership();
       }
@@ -188,7 +193,7 @@ export function ConvertToSharedDialog({
       ownership = 'unverified';
     }
     // Ignore the answer when the dialog was closed or the result replaced meanwhile.
-    setResult((prev) => (prev?.kind === 'unknown' ? { kind: 'unknown', ownership } : prev));
+    setResult((prev) => (prev?.kind === 'unknown' ? { ...prev, ownership } : prev));
     if (ownership === 'shared') {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: artifactKeys.list() }),

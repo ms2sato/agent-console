@@ -323,7 +323,7 @@ describe('ConvertToSharedDialog', () => {
       expect(await screen.findByText('The session now runs as team-shared.')).toBeTruthy();
     });
 
-    it('after a transport failure, a session still personal is reported as not converted', async () => {
+    it('after a transport failure, a session still personal is reported as not yet confirmed, not as not converted', async () => {
       renderDialog();
       await clickConvert();
       await waitFor(() => expect(pending.length).toBe(1));
@@ -337,7 +337,10 @@ describe('ConvertToSharedDialog', () => {
       await act(async () => {
         pending[1].respond(200, personal);
       });
-      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      // A snapshot taken while the conversion may still be running proves nothing.
+      expect(await screen.findByText(/still a personal session at this moment/)).toBeTruthy();
+      expect(screen.getByText(/may still be finishing/)).toBeTruthy();
+      expect(screen.queryByText('The session was not converted.')).toBeNull();
       expect(screen.getByText('The connection was lost, so it is not known whether the session was converted.')).toBeTruthy();
     });
 
@@ -363,13 +366,43 @@ describe('ConvertToSharedDialog', () => {
       expect(pending.length).toBe(1);
     });
 
-    it('a 500 without an outcome body is an error message, not a conversion result', async () => {
+    const UNKNOWN_RESPONSE = 'The server\u2019s answer could not be used, so it is not known whether the session was converted.';
+
+    it('a 500 without an outcome body is an unknown outcome, then the session is read again', async () => {
       renderDialog();
       await clickConvert();
       await answer(500, { error: 'Internal error' });
 
-      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
-      expect(screen.getByText('Internal error')).toBeTruthy();
+      expect(await screen.findByText(UNKNOWN_RESPONSE)).toBeTruthy();
+      expect(screen.queryByText('The session was not converted.')).toBeNull();
+      await waitFor(() => expect(pending.length).toBe(2));
+      await act(async () => {
+        pending[1].respond(200, session);
+      });
+      expect(await screen.findByText('The session now runs as team-shared.')).toBeTruthy();
+    });
+
+    it('a 502 from a proxy is an unknown outcome too', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(502, 'Bad gateway');
+
+      expect(await screen.findByText(UNKNOWN_RESPONSE)).toBeTruthy();
+      await waitFor(() => expect(pending.length).toBe(2));
+    });
+
+    it('a 200 whose body is not a recognised outcome is an unknown outcome, then the session is read again', async () => {
+      renderDialog();
+      await clickConvert();
+      await answer(200, { success: true });
+
+      expect(await screen.findByText(UNKNOWN_RESPONSE)).toBeTruthy();
+      expect(screen.queryByText('The session was not converted.')).toBeNull();
+      await waitFor(() => expect(pending.length).toBe(2));
+      await act(async () => {
+        pending[1].respond(200, session);
+      });
+      expect(await screen.findByText('The session now runs as team-shared.')).toBeTruthy();
     });
 
     it('shows each outcome with a different headline', async () => {

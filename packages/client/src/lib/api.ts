@@ -526,11 +526,28 @@ function isConvertToSharedResponse(body: unknown): body is ConvertToSharedRespon
 }
 
 /**
+ * Thrown by `convertSessionToShared` when the server may have committed the
+ * conversion but the response cannot say so: a 2xx whose body is unreadable or
+ * unrecognised, or a 5xx that carries no outcome body (a proxy's 502/504). It is
+ * deliberately not an `ApiError`, which callers read as an explicit rejection.
+ */
+export class ConvertOutcomeUnknownError extends Error {
+  public readonly status: number;
+
+  constructor(status: number) {
+    super(`The server's response (HTTP ${status}) does not say whether the session was converted`);
+    this.name = 'ConvertOutcomeUnknownError';
+    this.status = status;
+  }
+}
+
+/**
  * Convert a personal worktree session into a shared-account session.
  * Resolves with the outcome for HTTP 200 and for the 500 outcomes that describe
- * what state the session was left in. Any other failure (409 `session_already_shared`
- * / `session_conversion_conflict`, 403, 404, 400, ...) throws an `ApiError` carrying
- * the server's message and `code`.
+ * what state the session was left in. A 2xx or 5xx without a recognised outcome
+ * body throws `ConvertOutcomeUnknownError`. Any other failure (409
+ * `session_already_shared` / `session_conversion_conflict`, 403, 404, 400, ...)
+ * throws an `ApiError` carrying the server's message and `code`.
  */
 export async function convertSessionToShared(sessionId: string): Promise<ConvertToSharedResponse> {
   const res = await api.sessions[':id']['convert-to-shared'].$post({ param: { id: sessionId } });
@@ -538,8 +555,8 @@ export async function convertSessionToShared(sessionId: string): Promise<Convert
   if (isConvertToSharedResponse(body) && (res.ok || res.status === 500)) {
     return body;
   }
-  if (res.ok) {
-    throw new ApiError('Unexpected response from the server', res.status);
+  if (res.ok || res.status >= 500) {
+    throw new ConvertOutcomeUnknownError(res.status);
   }
   const error = body as { error?: string; message?: string; code?: string } | null;
   const serverMessage = error?.error?.trim() || error?.message?.trim() || undefined;

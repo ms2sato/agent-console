@@ -72,6 +72,7 @@ import {
   clearInboundWebhookEndpointPreviousSecret,
   resumeSession,
   convertSessionToShared,
+  ConvertOutcomeUnknownError,
   pauseSession,
   openInVSCode,
   fetchArtifacts,
@@ -2479,17 +2480,41 @@ describe('API Client', () => {
       expect(await convertSessionToShared('session-1')).toEqual(body);
     });
 
-    it('throws an ApiError for HTTP 500 without a valid outcome body, with the server message', async () => {
+    /** A response whose body cannot be read as JSON. */
+    function unreadableResponse(status: number): Response {
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: 'x',
+        json: mock(() => Promise.reject(new SyntaxError('Unexpected token <'))),
+      } as unknown as Response;
+    }
+
+    it('throws the unknown-outcome error (not an ApiError) for HTTP 500 without an outcome body', async () => {
       mockFetch.mockResolvedValue(createMockResponse({ error: 'Internal error' }, { status: 500, ok: false }));
       const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(ApiError);
-      expect((error as ApiError).status).toBe(500);
-      expect((error as ApiError).message).toBe('Internal error');
+      expect(error).toBeInstanceOf(ConvertOutcomeUnknownError);
+      expect(error).not.toBeInstanceOf(ApiError);
+      expect((error as ConvertOutcomeUnknownError).status).toBe(500);
     });
 
-    it('throws for HTTP 500 whose outcome is not one of the known outcomes', async () => {
+    it.each([502, 504])('throws the unknown-outcome error for HTTP %i with an unparseable body', async (status) => {
+      mockFetch.mockResolvedValue(unreadableResponse(status));
+      const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConvertOutcomeUnknownError);
+      expect(error).not.toBeInstanceOf(ApiError);
+    });
+
+    it('throws the unknown-outcome error for HTTP 200 whose body cannot be read as JSON', async () => {
+      mockFetch.mockResolvedValue(unreadableResponse(200));
+      const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConvertOutcomeUnknownError);
+      expect(error).not.toBeInstanceOf(ApiError);
+    });
+
+    it('throws the unknown-outcome error for HTTP 500 whose outcome is not one of the known outcomes', async () => {
       mockFetch.mockResolvedValue(createMockResponse({ outcome: 'exploded', ...report }, { status: 500, ok: false }));
-      await expect(convertSessionToShared('session-1')).rejects.toThrow();
+      await expect(convertSessionToShared('session-1')).rejects.toBeInstanceOf(ConvertOutcomeUnknownError);
     });
 
     it.each(['session_already_shared', 'session_conversion_conflict'])(
@@ -2513,11 +2538,13 @@ describe('API Client', () => {
       expect((error as ApiError).status).toBe(403);
     });
 
-    it('throws for HTTP 200 with a malformed body', async () => {
-      mockFetch.mockResolvedValue(createMockResponse({ success: true }));
-      await expect(convertSessionToShared('session-1')).rejects.toThrow();
-      mockFetch.mockResolvedValue(createMockResponse({ outcome: 'converted' }));
-      await expect(convertSessionToShared('session-1')).rejects.toThrow();
+    it('throws the unknown-outcome error (not an ApiError) for HTTP 200 with a malformed body', async () => {
+      for (const body of [{ success: true }, { outcome: 'converted' }]) {
+        mockFetch.mockResolvedValue(createMockResponse(body));
+        const error = await convertSessionToShared('session-1').catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ConvertOutcomeUnknownError);
+        expect(error).not.toBeInstanceOf(ApiError);
+      }
     });
   });
 
