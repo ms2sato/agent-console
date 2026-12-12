@@ -11,7 +11,7 @@ import {
   CONVERSION_PREPARE_MESSAGE,
   CONVERSION_REMINDER_MESSAGE,
 } from '../conversion-prompts.js';
-import { ConversionPrepareFailedError, ForbiddenError, SessionConversionConflictError, ValidationError } from '../../lib/errors.js';
+import { ConversionPrepareFailedError, ForbiddenError, SessionConversionConflictError, ValidationError, SessionAlreadySharedError } from '../../lib/errors.js';
 import { rootLogger } from '../../lib/logger.js';
 
 const SID = 'session-1';
@@ -104,6 +104,39 @@ describe('prepare', () => {
     expect(state.read(SID)?.ready).toBe(false);
   });
 
+  describe('what changed between the first check and the lock', () => {
+    /** The first check passes for `worker-1`; `second` answers the one made under the lock. */
+    function changingSetup(second: () => { recipientWorkerId: string | null }) {
+      let checks = 0;
+      return setup({
+        conversion: {
+          checkPreparable: async () => (++checks === 1 ? { recipientWorkerId: 'worker-1' } : second()),
+          authorizeOwner: async () => ({ id: SID, type: 'worktree', locationPath: '/wt' }),
+        },
+      });
+    }
+
+    it('refuses a session converted in between, sends nothing and releases the lock', async () => {
+      const { service, state, sent, locks } = changingSetup(() => {
+        throw new SessionAlreadySharedError(SID);
+      });
+
+      await expect(service.prepare(SID, CALLER)).rejects.toBeInstanceOf(SessionAlreadySharedError);
+
+      expect(sent).toEqual([]);
+      expect(state.has(SID)).toBe(false);
+      expect(locks.size).toBe(0);
+    });
+
+    it('asks the recipient read under the lock', async () => {
+      const { service, sent } = changingSetup(() => ({ recipientWorkerId: 'worker-2' }));
+
+      await service.prepare(SID, CALLER);
+
+      expect(sent.map((message) => message.workerId)).toEqual(['worker-2']);
+    });
+  });
+
   it('a second call changes nothing and sends nothing', async () => {
     const { service, sent, broadcast } = setup();
     const first = await service.prepare(SID, CALLER);
@@ -180,8 +213,12 @@ describe('prepare', () => {
       control.delivery = delivery;
       const logged = spyOn(rootLogger, 'error');
 
-      const err = await service.prepare(SID, CALLER).catch((e) => e);
-      logged.mockRestore();
+      let err;
+      try {
+        err = await service.prepare(SID, CALLER).catch((e) => e);
+      } finally {
+        logged.mockRestore();
+      }
 
       expect(err).toBeInstanceOf(ConversionPrepareFailedError);
       expect(err).toMatchObject({ statusCode: 409, code: 'conversion_prepare_failed' });
@@ -288,11 +325,14 @@ describe('cancel', () => {
     await service.prepare(SID, CALLER);
     control.delivery = 'throw';
     const logged = spyOn(rootLogger, 'error');
+    try {
 
-    expect(await service.cancel(SID, CALLER)).toEqual({ prepareForConversion: null });
+      expect(await service.cancel(SID, CALLER)).toEqual({ prepareForConversion: null });
 
-    expect(logged.mock.calls.map((call) => call[1])).toContain('Could not tell the agent that the conversion was cancelled');
-    logged.mockRestore();
+      expect(logged.mock.calls.map((call) => call[1])).toContain('Could not tell the agent that the conversion was cancelled');
+    } finally {
+      logged.mockRestore();
+    }
     expect(state.has(SID)).toBe(false);
     expect(control.discarded).toBe(1);
     expect(locks.size).toBe(0);

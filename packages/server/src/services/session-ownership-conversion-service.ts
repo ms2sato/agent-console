@@ -558,7 +558,8 @@ export class SessionOwnershipConversionService {
       const ownershipUnchanged = !(commitAttempted && owned);
       // While still paused, so that the resume delivers it.
       if (progress.pastPause && ownershipUnchanged) {
-        await this.queueNotCompletedNotice(sessionId, recipient?.id ?? recipientWorkerId, previousOwnerId, fromUsername);
+        // To the recipient named by the checks before the pause: a worker added since was never asked.
+        await this.queueNotCompletedNotice(sessionId, recipientWorkerId, previousOwnerId, fromUsername);
       }
       try {
         return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);

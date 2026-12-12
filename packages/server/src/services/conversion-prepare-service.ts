@@ -52,13 +52,14 @@ export class ConversionPrepareService {
   constructor(private readonly deps: ConversionPrepareServiceDeps) {}
 
   async prepare(sessionId: string, caller: ConversionCaller): Promise<PrepareForConversionResponse> {
-    const { recipientWorkerId } = await this.deps.conversion.checkPreparable(sessionId, caller);
+    // Refuse before asking for the lock, so that a refusal reads as itself.
+    await this.deps.conversion.checkPreparable(sessionId, caller);
 
     // No await between this and registering the run: concurrent calls share it.
     const inFlight = this.preparing.get(sessionId);
     if (inFlight) return inFlight;
     this.lock(sessionId);
-    const run = this.runPrepare(sessionId, recipientWorkerId).finally(() => {
+    const run = this.runPrepare(sessionId, caller).finally(() => {
       this.preparing.delete(sessionId);
       this.deps.releaseLifecycleLock(sessionId);
     });
@@ -115,8 +116,10 @@ export class ConversionPrepareService {
     }
   }
 
-  private async runPrepare(sessionId: string, workerId: string | null): Promise<PrepareForConversionResponse> {
+  private async runPrepare(sessionId: string, caller: ConversionCaller): Promise<PrepareForConversionResponse> {
     const { state } = this.deps;
+    // Again under the lock: a conversion may have completed since the first check.
+    const { recipientWorkerId: workerId } = await this.deps.conversion.checkPreparable(sessionId, caller);
     if (!this.deps.isSessionLive(sessionId)) {
       throw new ValidationError('This session is paused; resume the session first');
     }

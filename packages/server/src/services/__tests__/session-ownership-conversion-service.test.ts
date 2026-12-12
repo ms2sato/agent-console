@@ -2416,6 +2416,33 @@ describe('SessionOwnershipConversionService', () => {
       expect(notices()).toHaveLength(1);
     });
 
+    /** An embedded worker, which the recipient rule prefers, appears while the session is being paused. */
+    const addWorkerDuringPause: Partial<SessionOwnershipConversionDeps> = {
+      pauseSession: async (id) => {
+        live.delete(id);
+        const session = (await repo.findById(id))!;
+        await repo.save({
+          ...session,
+          workers: [
+            ...session.workers,
+            buildPersistedEmbeddedAgentWorker({
+              id: 'w-late',
+              createdAt: '2026-01-01T00:00:09.000Z',
+              sdkSessionId: null,
+              deliverInitialPromptOnActivation: false,
+            }),
+          ],
+        });
+        return { paused: true };
+      },
+    };
+
+    it('tells the worker named before the pause, not one added since, after a failure before the commit', async () => {
+      await convertIgnoringFailure({ ...addWorkerDuringPause, ...failingCarry });
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
     for (const [outcome, results] of [
       ['rolled-back', ['null', 'ok']],
       ['rolled-back-paused', ['null', 'null']],
