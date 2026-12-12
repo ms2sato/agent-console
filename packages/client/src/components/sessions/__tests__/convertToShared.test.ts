@@ -12,6 +12,7 @@ function worktreeSession(overrides: Partial<Session> = {}): Session {
     createdAt: '2026-01-01T00:00:00Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     createdBy: 'user-1',
     repositoryId: 'repo-1',
@@ -47,6 +48,7 @@ describe('canConvertToShared', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
     };

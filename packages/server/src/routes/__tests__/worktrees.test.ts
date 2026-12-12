@@ -144,6 +144,7 @@ function buildSessionFixture(overrides: Partial<Session> & Pick<Session, 'id'>):
     createdAt: '2024-01-01T00:00:00.000Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   } as Session;

@@ -53,7 +53,7 @@ import {
 } from './conversation-carry-over.js';
 import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import { isFreshStartSdkSessionId } from './startup-intent.js';
-import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from './conversion-prompts.js';
+import { composeConversionCompleteMessage, composeConversionNotCompletedMessage } from './conversion-prompts.js';
 import {
   ApiError,
   ConversionNotCompletedError,
@@ -64,6 +64,7 @@ import {
   ValidationError,
 } from '../lib/errors.js';
 import { copyArtifactFile, deleteArtifactFile } from '../lib/artifact-storage.js';
+import { withinBound } from '../lib/within-bound.js';
 import { createLogger } from '../lib/logger.js';
 
 const logger = createLogger('session-ownership-conversion');
@@ -151,8 +152,13 @@ export interface SessionOwnershipConversionDeps {
    * `discard` removes it again.
    */
   queueAgentMessage: (sessionId: string, workerId: string, content: string) => QueuedConversionMessage;
-  /** Whether this conversion's agent was asked to prepare for it (so a rollback must tell it). */
+  /** Whether this conversion's agent was asked to prepare for it (so a failure must tell it). */
   wasPreparePromptSent: (sessionId: string) => boolean;
+  /**
+   * A conversion that got past the pause is over, whatever its outcome: the
+   * prepare entry is removed. Called after every message has been decided.
+   */
+  endPrepare: (sessionId: string) => void;
   /**
    * Bounds of the waits this service makes while the lifecycle lock is held
    * (the carry-over bounds its own processes).
@@ -275,7 +281,6 @@ const USERNAME_TIMEOUT_MS = 10_000;
 const OWNERSHIP_TIMEOUT_MS = 10_000;
 const DELIVERY_TIMEOUT_MS = 60_000;
 
-/** `work`, or a rejection once `ms` has passed. The work itself is not cancelled. */
 function runningProcessesRefusal(count: number): string {
   return `This session has ${count} running process(es) started with run_process. Stop them before converting.`;
 }
@@ -293,18 +298,6 @@ function asNotCompleted(err: unknown): unknown {
 function carriedConversationId(sdkSessionIds: Map<string, string | null>, workerId: string): string | null {
   const id = sdkSessionIds.get(workerId) ?? null;
   return id === null || isFreshStartSdkSessionId(id) ? null : id;
-}
-
-async function withinBound<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 export class SessionOwnershipConversionService {
@@ -336,16 +329,57 @@ export class SessionOwnershipConversionService {
     if (!this.deps.acquireLifecycleLock(sessionId)) {
       throw new SessionConversionConflictError(sessionId, 'a resume, another conversion or a deletion of this session is already in progress');
     }
+    const progress = { pastPause: false };
     try {
-      return await this.run(target, caller);
+      const result = await this.run(target, caller, progress);
+      // The entry ends with this call, so the session answered must not show it.
+      if (progress.pastPause && 'session' in result) {
+        return { ...result, session: { ...result.session, prepareForConversion: null } };
+      }
+      return result;
     } catch (err) {
       if (err instanceof ConversionNotCompletedError) {
         err.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, target.session.createdBy!);
       }
       throw err;
     } finally {
+      if (progress.pastPause) this.deps.endPrepare(sessionId);
       this.deps.releaseLifecycleLock(sessionId);
     }
+  }
+
+  /**
+   * What a prepare refuses: everything `convert` refuses that the agent cannot
+   * resolve by preparing (so not wakeups or `run_process`). Also answers which
+   * worker the conversion's messages go to.
+   */
+  async checkPreparable(sessionId: string, caller: ConversionCaller): Promise<{ recipientWorkerId: string | null }> {
+    try {
+      await this.authorize(sessionId, caller);
+      const workers = await this.readAgentWorkers(sessionId);
+      this.refuseUncarriable(workers);
+      return { recipientWorkerId: selectHandoffRecipient(workers)?.id ?? null };
+    } catch (err) {
+      throw asNotCompleted(err);
+    }
+  }
+
+  /** The session, when it exists and `caller` is exactly its owner. */
+  async authorizeOwner(sessionId: string, caller: ConversionCaller): Promise<ConvertibleSessionInfo> {
+    const session = await this.deps.findSession(sessionId);
+    if (!session) {
+      throw new NotFoundError('Session');
+    }
+    // Stricter than canOperateSession: the owner alone.
+    if (session.createdBy === undefined || session.createdBy !== caller.id) {
+      throw new ForbiddenError('Only the session owner can convert it to a shared session');
+    }
+    return session;
+  }
+
+  private refuseUncarriable(workers: AgentWorkerSnapshot[]): void {
+    const uncarriable = this.deps.findUncarriableReason(workers);
+    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
   }
 
   /** Section "Who may convert": five checks, in this order, the first failure wins. */
@@ -358,18 +392,12 @@ export class SessionOwnershipConversionService {
       throw new ValidationError('Converting a session to a shared session requires multi-user mode');
     }
 
-    const session = await this.deps.findSession(sessionId);
-    if (!session) {
-      throw new NotFoundError('Session');
-    }
-
-    // 2. The caller is exactly the session's owner (stricter than canOperateSession).
-    if (session.createdBy === undefined || session.createdBy !== caller.id) {
-      throw new ForbiddenError('Only the session owner can convert it to a shared session');
-    }
+    // 2. The caller is exactly the session's owner.
+    const session = await this.authorizeOwner(sessionId, caller);
+    const createdBy = session.createdBy!;
 
     // 3. Not already shared.
-    if (this.deps.sharedAccountRegistry.isSharedUserId(session.createdBy)) {
+    if (this.deps.sharedAccountRegistry.isSharedUserId(createdBy)) {
       throw new SessionAlreadySharedError(sessionId);
     }
 
@@ -398,13 +426,14 @@ export class SessionOwnershipConversionService {
   private async run(
     target: { session: ConvertibleSessionInfo & { repositoryId: string }; sharedUserId: string; sharedUsername: string },
     caller: ConversionCaller,
+    progress: { pastPause: boolean },
   ): Promise<ConvertToSharedResult> {
     const { session, sharedUserId, sharedUsername } = target;
     const sessionId = session.id;
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
+    const { fromUsername, readWorkerIds, recipientWorkerId, liveConversations, resolvedSince, directories } = await this.preflight(
       session,
       previousOwnerId,
       sharedUsername,
@@ -422,7 +451,6 @@ export class SessionOwnershipConversionService {
     /** The subset of `sharedCopies` this run wrote; only these are removed when nothing is converted. */
     const newSharedCopies: string[] = [];
     let commitAttempted = false;
-    let pastPause = false;
 
     try {
       // A `/clear` needs a running CLI: nothing started after this is one.
@@ -433,7 +461,7 @@ export class SessionOwnershipConversionService {
           throw new SessionConversionConflictError(sessionId, 'the session could not be paused');
         }
       }
-      pastPause = true;
+      progress.pastPause = true;
 
       // Step 2: snapshot the exact previous values and the ids to move.
       snapshot = await this.readSnapshot(sessionId, previousOwnerId);
@@ -525,15 +553,17 @@ export class SessionOwnershipConversionService {
           }
         }
       }
-      // While still paused, so that the resume delivers it.
-      await this.queueRolledBackNotice(sessionId, recipient?.id ?? null, fromUsername);
       // A commit that threw while the row no longer names the previous owner
       // (or cannot be read) may have happened.
       const ownershipUnchanged = !(commitAttempted && owned);
+      // While still paused, so that the resume delivers it.
+      if (progress.pastPause && ownershipUnchanged) {
+        await this.queueNotCompletedNotice(sessionId, recipient?.id ?? recipientWorkerId, previousOwnerId, fromUsername);
+      }
       try {
         return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
       } catch (failure) {
-        if (pastPause && failure instanceof SessionConversionConflictError) {
+        if (progress.pastPause && failure instanceof SessionConversionConflictError) {
           failure.runningAsPreviousOwner = await this.runningAsPreviousOwner(sessionId, previousOwnerId);
         }
         throw failure;
@@ -616,6 +646,8 @@ export class SessionOwnershipConversionService {
     fromUsername: string | null;
     /** The agent workers the checks here were made for. */
     readWorkerIds: Set<string>;
+    /** The one of them the conversion's messages are addressed to. */
+    recipientWorkerId: string | null;
     liveConversations: LiveConversations;
     resolvedSince: number;
     directories: ClaudeDirectories;
@@ -640,8 +672,7 @@ export class SessionOwnershipConversionService {
     const liveProcesses = this.deps.countLiveProcesses(sessionId);
     if (liveProcesses > 0) throw new ValidationError(runningProcessesRefusal(liveProcesses));
     const agentWorkers = await this.readAgentWorkers(sessionId);
-    const uncarriable = this.deps.findUncarriableReason(agentWorkers);
-    if (uncarriable !== null) throw new ConversationRefusedError(uncarriable);
+    this.refuseUncarriable(agentWorkers);
 
     let fromUsername: string | null = null;
     let lookupError: unknown;
@@ -702,7 +733,8 @@ export class SessionOwnershipConversionService {
     }
 
     const readWorkerIds = new Set(agentWorkers.map((worker) => worker.id));
-    return { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories };
+    const recipientWorkerId = selectHandoffRecipient(agentWorkers)?.id ?? null;
+    return { fromUsername, readWorkerIds, recipientWorkerId, liveConversations, resolvedSince, directories };
   }
 
   /** The system clock in production, which the CLI stamps its transcripts from. */
@@ -743,10 +775,24 @@ export class SessionOwnershipConversionService {
     }
   }
 
-  private async queueRolledBackNotice(sessionId: string, workerId: string | null, previousOwnerName: string | null): Promise<void> {
+  /** Tells a prepared agent that the move did not complete, only while its owner is still the previous one. */
+  private async queueNotCompletedNotice(
+    sessionId: string,
+    workerId: string | null,
+    previousOwnerId: string,
+    previousOwnerName: string | null,
+  ): Promise<void> {
     // There is a name whenever there is a worker to tell.
     if (workerId === null || previousOwnerName === null || !this.deps.wasPreparePromptSent(sessionId)) return;
-    await this.queueMessage(sessionId, workerId, composeConversionRolledBackMessage(previousOwnerName));
+    const stillPrevious = await withinBound(
+      this.isOwnedBy(sessionId, previousOwnerId),
+      this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS,
+    ).catch((err: unknown) => {
+      logger.warn({ sessionId, err }, 'Could not check the owner; the agent is not told that the move did not complete');
+      return false;
+    });
+    if (!stillPrevious) return;
+    await this.queueMessage(sessionId, workerId, composeConversionNotCompletedMessage(previousOwnerName));
   }
 
   /** Best effort: a copy left behind is logged, never a reason to fail. */
@@ -1057,7 +1103,7 @@ export class SessionOwnershipConversionService {
     await this.discardMessage(sessionId, queued);
     await carried?.remove();
     await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
-    await this.queueRolledBackNotice(sessionId, args.recipientWorkerId, args.previousOwnerName);
+    await this.queueNotCompletedNotice(sessionId, args.recipientWorkerId, previousOwnerId, args.previousOwnerName);
 
     try {
       const resumed = await this.deps.resumeSession(sessionId);

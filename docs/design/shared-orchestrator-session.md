@@ -354,7 +354,7 @@ This open model matches the "small-team coordination hub" usage described in `do
 
 ## Converting a Personal Session to a Shared Session
 
-A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. The browser entry point is the session settings menu item "Convert to shared session..." with a confirmation dialog (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)). It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
+A personal session cannot otherwise be handed to the team: starting a new shared session on the same branch loses the link to the session's TODOs, memo, timers and artifacts. `POST /api/sessions/:id/convert-to-shared` keeps the session id and changes the owner to the shared account bound to the session's repository (`repositories.shared_account_user_id`). "Shared account" below always means that bound account. The browser entry point is the session settings menu item "Convert to shared session..." with a confirmation dialog (Issue [#2385](https://github.com/ms2sato/agent-console/issues/2385)); for a session with an agent worker the dialog starts a [prepare step](#preparing), and the conversion is started from its banner. It relies on the team-wide visibility rule of [Artifacts and bookmarks owned by a shared account](#artifacts-and-bookmarks-owned-by-a-shared-account): without it, moved artifacts would vanish from every team member's list.
 
 Owner decisions (2026-12-11): output already stored on the server stays visible; past artifacts move; there is no shared-to-personal conversion in this version. Owner decision (2026-12-12), which replaces the earlier "start a new conversation from the session memo": the point of a conversion is that only the account changes and the work goes on, so **the agent's conversation itself is carried over**, and it is acceptable that the team can read it. The session memo is only a backup.
 
@@ -379,6 +379,43 @@ Each leaves the session running and nothing changed. A refusal is a 400 with its
 - A terminal agent has no recorded conversation id, or its continue command does not take `{{conversationId}}`: it cannot be resumed by id.
 - A terminal agent's conversation cannot be told, from the running CLI's record or from the transcripts (see [Which conversation](#which-conversation)).
 - A Claude config directory cannot be told or cannot be copied between (see [Claude config directories](#claude-config-directories)). These are a 409.
+
+### Preparing
+
+Before a session with an agent worker is converted from the browser, its agent is asked to stop, reversibly, what the conversion cannot take over (background processes, conditional wakeups), keeping enough in the session memo to restart it. Nothing about the conversion is final at this point: it can be cancelled.
+
+**State.** The server keeps one entry per session, in memory only: when it started, the worker it is addressed to (the same recipient as the conversion's [messages](#messages-to-the-agent)) and whether that worker has gone idle after working on the request. A session with no agent worker never has an entry, and its dialog converts directly. `ready` is true when the worker has gone idle after working on the request and the session has no conditional wakeup and no `run_process` process that is running or being started. The counts are read on every read and never stored.
+
+**When the worker counts as having worked on the request.** Only state-change events count; the worker's current state is never read. The first event to a state other than `idle`, received after the entry exists and the prepare message has been handed to delivery, records that the worker was active. An event to `idle` counts only after that; an earlier one is ignored, which covers the forced `idle` about 150 ms after the message's own Enter on a terminal worker, and the end of a turn that was running when the message was queued on an embedded worker. A terminal worker reports `active`, `idle` and `asking` (waiting for an answer), and `asking` counts as active and never as idle. An embedded worker reports `active` and `idle`. Both facts are kept until the entry is removed. There is no timeout.
+
+**Removal.** The entry is removed when the prepare is cancelled, when a conversion of the session gets past the pause (whatever its outcome, including a 5xx), when the session is deleted, and when the server restarts. It is kept when a conversion is refused before the pause, so that the cause can be fixed and the conversion tried again.
+
+**REST.** All three routes are authorized like the conversion (the session's owner only).
+
+- `POST /api/sessions/:id/convert-to-shared/prepare` answers the conversion's static refusals (quick session, unbound account, `AUTH_MODE`, already shared, no resumable conversation id) with the same status and reason. It does not refuse for wakeups or `run_process` processes, which are what preparing resolves. A paused session is refused with 400 "resume the session first". A session with no agent worker answers 200 with `prepareForConversion: null`, creates no entry and sends nothing. Otherwise it creates the entry and sends the prepare message; a second call while the entry exists changes nothing and sends nothing (200, same state), and concurrent calls share one run.
+- `POST .../prepare/remind` sends the reminder to the entry's worker through the same delivery as the prepare message. It does not reset the entry or what it has recorded, so an event after the original hand-off still counts. There is no limit on how often, and the server schedules none of them. Without an entry it is a 409 `conversion_prepare_failed` "no prepare is in progress".
+- `DELETE .../prepare` removes the entry and sends the cancel message; without an entry it answers 200 and sends nothing.
+
+Each takes the session's lifecycle lock for its run: while a resume, a conversion, a deletion or another of these is in progress, it is a 409 `session_conversion_conflict`. `POST .../convert-to-shared` does not require a prepare: only the browser waits for `ready`.
+
+**A message that could not be delivered.** Delivery has the same time bound as the conversion's own messages. When the prepare message fails or runs out of time, the request is a 409 `conversion_prepare_failed` with the reason, no entry remains, nothing was broadcast, and no later message is owed. The entry is not shown to any client until the message is delivered. A reminder that cannot be delivered is the same 409, and the entry is kept. A cancel message that cannot be delivered is logged as an error; the entry is removed and the answer is 200.
+
+The server never reads the agent's reply: `ready` is decided only as above.
+
+**Wire.** The session carries `prepareForConversion: { startedAt, workerId, wakeupCount, runProcessCount, ready } | null`, and is broadcast on every change of the entry, of `ready` or of a count.
+
+**Banner.** The session page shows a non-modal banner to every viewer while the entry exists, and the terminal stays usable: the request was sent, the worker's activity state, both counts, and whether it is ready. Convert and Cancel are shown under the same rule as the menu item, and Convert is enabled only when ready. While it is not ready the banner also says "Waiting for the agent to finish preparing." and offers the button "Ask the agent again", which sends the reminder; the button is disabled while that request is pending and when ready, and a failure shows its reason in the banner. While the conversion request is pending the banner shows one in-progress state and no Cancel; there is no step-level progress. The outcome is shown with the same texts as before (see [Response and status codes](#response-and-status-codes)). After a refusal before the pause the banner stays, with the reason. A reload restores it from the session's wire field.
+
+**Known limits.**
+
+- A server restart loses the entry and the banner; preparing again sends the request again, and no not-completed message is sent for the lost one.
+- A terminal agent that was busy when the request arrived, and is silent for about 2 s between its earlier work and its work on the request, is marked ready before it has worked on it.
+- A terminal agent whose reply still does not reach the activity detector's `active` threshold is not marked ready. "Ask the agent again" sends the reminder; there is no automatic retry. The banner keeps Cancel.
+- An embedded worker whose process exits after an `active` event is marked ready: it reports `idle` as it ends.
+- When the cancel message cannot be delivered, the agent is not told that the conversion was cancelled.
+- A delivery that ran out of time cannot be withdrawn from the worker: the agent may still receive the message.
+- An embedded agent with other messages queued ahead of the request is marked ready by the turn on one of them, before the request is handled.
+- In every case the wakeup and process counts still gate `ready`, and the conversion still refuses while either exists.
 
 ### Sequence
 
@@ -500,10 +537,23 @@ The resume calls themselves and the artifact file copies have no bound of their 
 
 ### Messages to the agent
 
-Each goes to exactly one worker: the first-created agent worker, with an embedded agent preferred if both kinds exist. It is never part of a spawn command or a continue template. It is queued as an `internal:message` notification for the paused session, the same seam a message sent to a paused session uses: the text is a message file, and the resume delivers a digest pointing at it once the worker is ready (an embedded agent is started by that delivery). It survives a server restart. The one exception is a terminal recipient with no conversation yet, which gets the completion message as its first prompt; if that worker does not start, the outcome is `converted-handoff-pending`.
+Each goes to exactly one worker: the first-created agent worker, with an embedded agent preferred if both kinds exist. It is never part of a spawn command or a continue template. The prepare, reminder and cancel messages are sent to the running worker, the same way as a message sent with `send_session_message`. The completion and not-completed messages are queued as an `internal:message` notification for the paused session, the same seam a message sent to a paused session uses: the text is a message file, and the resume delivers a digest pointing at it once the worker is ready (an embedded agent is started by that delivery). It survives a server restart. The one exception is a terminal recipient with no conversation yet, which gets the completion message as its first prompt; if that worker does not start, the outcome is `converted-handoff-pending`.
 
+- **Prepare**, when a [prepare step](#preparing) starts: "A conversion to a shared session may happen, but it can still be cancelled or rolled back at any point — nothing is final yet. Please prepare reversibly:
+  1. For each background process you plan to stop (dev servers, long-running commands, subagents), first note in the memo how to restart it, then stop it. Only stop processes — do not delete files, data, branches, or uncommitted work, and do not run anything destructive or irreversible.
+  2. For each conditional wakeup you plan to delete, first note its full parameters in the memo, then delete it using your own tool calls.
+  3. If something cannot be stopped reversibly, leave it running and say so — in your reply and in the memo.
+
+  You do not need to write a full summary — your conversation continues either way, whether this proceeds, is cancelled, or has to roll back. Just keep enough of a record in the memo to restart or recreate exactly what you stopped or deleted.
+
+  When you are done, always reply in full, even if there was nothing to do:
+  1. What you stopped or deleted, one line each, or 'Nothing was stopped or deleted.'
+  2. What you left running and why, or 'Nothing was left running.'
+  End your reply with this line on its own: Ready for the conversion." The record goes under the memo heading `### Stopped and deleted (for restart)`.
+- **Reminder**, each time a person asks the agent again: "Please reply now to the prepare request in the form it asked for, in full, ending with the line: Ready for the conversion."
+- **Cancelled**, when a prepare is cancelled: "The conversion was cancelled. Restart what you stopped before preparing to convert, and recreate any conditional wakeups that were deleted for it."
 - **Completion**, after a successful conversion: "The conversion is complete. You now run as the repository's shared account <name>. Restart what you stopped before the conversion, and recreate any conditional wakeups that were deleted for this conversion, then continue the work. Report anything you could not restart or access (for example, a path under the previous owner's home directory that this account cannot reach)."
-- **Rolled back**, only when the agent had been asked to prepare for the conversion (that request is not implemented yet, so this is not sent today): "The move of this session to the shared account was not completed and has been undone. You are still running as <previous owner>, and this conversation is unchanged." The same text is sent for every cause; it states the resulting state, and the cause is in the server log and in the dialog.
+- **Not completed**: "The move of this session to the shared account was not completed. You are still running as <previous owner>. Restart what you stopped while preparing for it, and recreate any conditional wakeups you deleted for it (see 'Stopped and deleted (for restart)' in the memo), then continue the work." It is sent once, when the prepare message was sent, the conversion got past the pause and the session ends under the previous owner: a failure before the commit, `rolled-back`, or `rolled-back-paused` (delivered at the next resume). It is not sent for a refusal before the pause, for `rollback-failed`, or for a 5xx after which the ownership is not known. It names no cause and says nothing about the conversation; the cause is in the server log and in the browser.
 
 ### Identity and files
 
@@ -511,7 +561,7 @@ Each goes to exactly one worker: the first-created agent worker, with an embedde
 - The shared account needs a git `safe.directory` entry for the session's worktree path, in addition to the existing one for the source repository (`bootstrapSafeDirectoryForUser`, idempotent). That this is enough for git's ownership check is unverified until the real smoke runs.
 - Files the previous owner created with mode `0600` or `0700` in the worktree are not changed. This is a known limit; the completion message asks the agent to report what it cannot reach.
 - TODOs, the memo, timers, uploads and worker output need no change.
-- The existing app broadcasts carry the change: the pause and the resume each send the whole session (`session-paused`, `session-resumed`), and the resumed payload already shows the new owner. There is no new message type and no `API_SCHEMA_VERSION` change.
+- The existing app broadcasts carry the change: the pause and the resume each send the whole session (`session-paused`, `session-resumed`), and the resumed payload already shows the new owner. There is no new message type; the session's `prepareForConversion` field ([Preparing](#preparing)) is the one schema addition.
 
 ### Response and status codes
 
@@ -519,6 +569,7 @@ Each goes to exactly one worker: the first-created agent worker, with an embedde
 - `200` with `outcome: 'converted-handoff-pending'` and a `message` when ownership changed and the session resumed, but the terminal worker that had no conversation yet, and receives the completion message as its first prompt, did not start. Nothing is rolled back: the prompt is delivered when that worker next activates.
 - `400` for the quick-session, unbound-account and wrong-`AUTH_MODE` checks and for a refusal [before anything is paused](#refused-before-anything-is-paused) that says the session as it is cannot be converted, `403` for a caller who is not `createdBy`, `404` for an unknown session.
 - `409` with code `session_already_shared` when the owner is already a shared account, and `409` with code `session_conversion_conflict` for a lost race or a conversion already running in this process (the ownership is not changed by this request; one raised after the pause, while the previous owner still owns the session, also carries `runningAsPreviousOwner`; one raised before the pause, or once the session has another owner, has no such field).
+- `409` with code `conversion_prepare_failed`, from the prepare and reminder routes only, when the agent could not be sent the message (or a reminder is asked with no prepare in progress); `error` says why. The dialog shows the reason under the heading "The agent could not be asked to prepare" and says nothing about the session's owner or whether it runs.
 - `409` with code `conversion_not_completed` when the conversion failed and the ownership is unchanged (a look-up, a Claude config directory that cannot be told or copied between, a conversation switched while the conversion was starting, the copy, its verification, a time bound, a `run_process` process started during the conversion). The body is `{ error, code, runningAsPreviousOwner }`: `error` says why, and `runningAsPreviousOwner` says whether the session is running again under the previous owner. The field is left out when the session's row cannot be read or no longer names the previous owner. For this code the dialog shows `error` as sent and says that the session is still a personal session; when `runningAsPreviousOwner` is `false` it also says the session is paused and must be resumed by hand, and when the value is missing or not a boolean it asks to check whether the session is running. It does not use the conflict heading and does not say that nothing was changed. A `session_conversion_conflict` raised after the pause carries `runningAsPreviousOwner` too: the dialog keeps the conflict heading and reason, drops the statement that nothing was changed, and when the value is `false` says the session is paused and must be resumed by hand. Without the value (a conflict raised before the pause), and for any other 409, the conflict text is unchanged (`session_already_shared` has its own).
 - `500` without an `outcome` when it is not known whether the commit happened, or when a step after the commit throws. The dialog reads any 5xx without an outcome as "not known whether the session was converted" and then reads the session.
 - `500` with `outcome` `rolled-back`, `rolled-back-paused` or `rollback-failed` when the resume under the shared account failed: the conversion did not happen, the `message` says why, and the body says what state the session was left in. `rollback-failed` means the revert itself failed and the session is paused under the shared account; it is reported, never silent, and the existing `session-paused` event is broadcast for the session as persisted then, so clients stop showing the previous owner.
@@ -531,6 +582,12 @@ Each goes to exactly one worker: the first-created agent worker, with an embedde
 | Show cancelled wakeups | do: result message after the conversion (the dialog lists them, or says none were cancelled) | do: the convert response (`cancelledWakeups`) | not here: the completion message asks the agent to recreate deleted wakeups; the list is shown to the person |
 | Convert shared to personal | not here: owner decision, not in this version | not here: same reason | not here: same reason |
 | Roll back after a failed resume | not here: internal | not here: internal; the result is reported in the convert response | not here: internal |
+| Start preparing | do: confirming the dialog, for a session with an agent worker; owner-confirmed 2026-12-13 | do: `POST /api/sessions/:id/convert-to-shared/prepare` | not here: a person's decision, like the conversion |
+| Cancel preparing | do: the banner's Cancel; owner-confirmed 2026-12-13 | do: `DELETE /api/sessions/:id/convert-to-shared/prepare` | not here: same reason |
+| Remind the agent during a prepare | do: the banner button "Ask the agent again" | do: `POST /api/sessions/:id/convert-to-shared/prepare/remind` | not here: a person's decision, like the conversion |
+| Show the prepare state | do: the banner on the session page; owner-confirmed 2026-12-13 | do: `prepareForConversion` on the session | not here: same reason |
+| Convert without preparing | not here: never offered when the session has an agent worker; owner-confirmed 2026-12-13 | do: the convert route is unchanged and does not require a prepare | not here: same reason as converting |
+| Show step-level progress | not here: one in-progress state; owner-confirmed 2026-12-13 | not here: no wire field for it | not here: same reason |
 
 ## Data Storage (Unchanged)
 

@@ -2333,4 +2333,36 @@ describe('InteractiveProcessManager', () => {
       }
     });
   });
+
+  describe('the live process count and its listener', () => {
+    it('counts a spawn from its start, and tells the listener on start, kill and session cleanup', async () => {
+      const seen: number[] = [];
+      manager.setCountChangeListener((sessionId) => seen.push(manager.countLiveProcesses(sessionId)));
+
+      const starting = manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'w', command: 'sleep 30' });
+      expect(manager.countLiveProcesses('session-1')).toBe(1);
+      const started = await starting;
+      expect(seen[0]).toBe(1);
+      expect(seen.at(-1)).toBe(1);
+
+      manager.killProcess(started.id);
+      expect(seen.at(-1)).toBe(0);
+
+      await manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'w', command: 'sleep 30' });
+      manager.deleteProcessesBySession('session-1');
+      expect(seen.at(-1)).toBe(0);
+    });
+
+    it('tells the listener when a process exits by itself, and survives a listener that throws', async () => {
+      const counts: number[] = [];
+      manager.setCountChangeListener((sessionId) => {
+        counts.push(manager.countLiveProcesses(sessionId));
+        throw new Error('listener broke');
+      });
+
+      await manager.runProcess({ ...NO_INLINE, sessionId: 'session-1', workerId: 'w', command: 'true' });
+
+      await waitFor(() => counts.at(-1) === 0);
+    });
+  });
 });

@@ -53,6 +53,7 @@ function completeSession(session: unknown): unknown {
     createdAt: FIXED_CREATED_AT,
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...session,
   };

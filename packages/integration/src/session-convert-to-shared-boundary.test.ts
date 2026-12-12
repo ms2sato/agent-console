@@ -200,6 +200,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
           content,
         ),
       wasPreparePromptSent: () => false,
+      endPrepare: () => {},
       conditionalWakeups: ctx.conditionalWakeupManager,
       bootstrapSafeDirectory: async () => ({ added: false }),
       removeSafeDirectory: async () => {},

@@ -5,7 +5,12 @@
  */
 import { describe, it, expect } from 'bun:test';
 import type { Session } from '@agent-console/shared';
-import { queueConversionMessage, type ConversionMessageQueueDeps } from '../conversion-message-queue.js';
+import {
+  queueConversionMessage,
+  sendConversionMessage,
+  type ConversionMessageQueueDeps,
+  type ConversionMessageSenderDeps,
+} from '../conversion-message-queue.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 
@@ -175,5 +180,72 @@ describe('queueConversionMessage', () => {
     await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c').stored).rejects.toThrow('disk full');
 
     expect(removedFiles).toEqual([PATH]);
+  });
+});
+
+describe('sendConversionMessage', () => {
+  const LIVE = new SessionDataPathResolver('/live', '/live');
+
+  function senderDeps(overrides: Partial<ConversionMessageSenderDeps> = {}) {
+    const base = makeDeps({ deliverWorkerNotification: async () => ({ ok: true }) });
+    const deps: ConversionMessageSenderDeps = { ...base.deps, getLiveResolver: () => LIVE, ...overrides };
+    return { ...base, deps };
+  }
+
+  it('delivers to a running session, calling onHandOff right before the delivery', async () => {
+    const order: string[] = [];
+    const { deps, sent } = senderDeps({
+      deliverWorkerNotification: async () => {
+        order.push('deliver');
+        return { ok: true };
+      },
+    });
+
+    await sendConversionMessage(deps, 'session-1', 'w-1', 'c', {
+      requireRunning: true,
+      onHandOff: () => order.push('hand-off'),
+    }).stored;
+
+    expect(order).toEqual(['hand-off', 'deliver']);
+    expect(sent[0]!.resolver).toBe(LIVE);
+  });
+
+  it('with requireRunning, a message that was only deferred is withdrawn and rejected', async () => {
+    const { deps, discarded, removedFiles } = senderDeps({
+      deliverWorkerNotification: async () => ({ ok: true, deferred: true }),
+    });
+
+    await expect(
+      sendConversionMessage(deps, 'session-1', 'w-1', 'c', { requireRunning: true }).stored,
+    ).rejects.toThrow('not running');
+    expect(discarded).toEqual([['session-1', PATH]]);
+    expect(removedFiles).toContain(PATH);
+  });
+
+  it('without requireRunning, a paused session keeps the message', async () => {
+    const { deps, discarded } = senderDeps({
+      getLiveResolver: () => null,
+      deliverWorkerNotification: async () => ({ ok: true, deferred: true }),
+    });
+
+    await sendConversionMessage(deps, 'session-1', 'w-1', 'c', { requireRunning: false }).stored;
+
+    expect(discarded).toEqual([]);
+  });
+
+  it('rejects when the session can take no message, and removes the file of a failed delivery', async () => {
+    const gone = senderDeps({ getLiveResolver: () => null, resolvePausedMessageTarget: async () => null });
+    await expect(
+      sendConversionMessage(gone.deps, 'session-1', 'w-1', 'c', { requireRunning: false }).stored,
+    ).rejects.toThrow('cannot receive');
+    expect(gone.sent).toEqual([]);
+
+    const failing = senderDeps({
+      deliverWorkerNotification: async () => ({ ok: false, error: 'PTY is not active', reason: 'pty-inactive' }),
+    });
+    await expect(
+      sendConversionMessage(failing.deps, 'session-1', 'w-1', 'c', { requireRunning: true }).stored,
+    ).rejects.toThrow('PTY is not active');
+    expect(failing.removedFiles).toEqual([PATH]);
   });
 });

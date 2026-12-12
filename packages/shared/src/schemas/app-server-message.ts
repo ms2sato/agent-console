@@ -160,6 +160,25 @@ export type Worker = v.InferOutput<typeof WorkerSchema>;
 
 // === Session schemas ===
 
+/**
+ * The prepare step before a conversion to a shared session, while the server
+ * holds one for the session. Spec: docs/design/shared-orchestrator-session.md,
+ * "Preparing".
+ */
+export const PrepareForConversionSchema = v.strictObject({
+  startedAt: v.string(),
+  /** The agent worker that was asked to prepare. */
+  workerId: v.string(),
+  /** Conditional wakeups of the session. */
+  wakeupCount: v.number(),
+  /** `run_process` processes of the session that are running or being started. */
+  runProcessCount: v.number(),
+  /** Computed by the server; clients do not derive it. */
+  ready: v.boolean(),
+});
+
+export type PrepareForConversion = v.InferOutput<typeof PrepareForConversionSchema>;
+
 export const SessionBaseSchema = v.strictObject({
   id: v.string(),
   /** Working directory (always required) */
@@ -220,6 +239,8 @@ export const SessionBaseSchema = v.strictObject({
   isShared: v.boolean(),
   /** Session recovery state, surfaced from server. 'healthy' | 'orphaned'. */
   recoveryState: v.picklist(['healthy', 'orphaned']),
+  /** Non-null while the session is being prepared for a conversion to a shared session. */
+  prepareForConversion: v.nullable(PrepareForConversionSchema),
 });
 
 export const WorktreeSessionSchema = v.strictObject({

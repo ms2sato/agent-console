@@ -1,0 +1,159 @@
+/**
+ * Starts, repeats and cancels the prepare step before a conversion to a shared
+ * session (`POST` / `DELETE /api/sessions/:id/convert-to-shared/prepare`, and
+ * `POST .../prepare/remind`). Spec:
+ * docs/design/shared-orchestrator-session.md, "Preparing".
+ *
+ * Each holds the session's lifecycle lock for its run, so that no resume,
+ * conversion or deletion overtakes them.
+ */
+
+import type { PrepareForConversionResponse } from '@agent-console/shared';
+import type { ConversionPrepareState } from './conversion-prepare-state.js';
+import type { QueuedConversionMessage } from './conversion-message-queue.js';
+import type { ConversionCaller, SessionOwnershipConversionService } from './session-ownership-conversion-service.js';
+import {
+  CONVERSION_CANCELLED_MESSAGE,
+  CONVERSION_PREPARE_MESSAGE,
+  CONVERSION_REMINDER_MESSAGE,
+} from './conversion-prompts.js';
+import { ConversionPrepareFailedError, SessionConversionConflictError, ValidationError } from '../lib/errors.js';
+import { withinBound } from '../lib/within-bound.js';
+import { createLogger } from '../lib/logger.js';
+
+const logger = createLogger('conversion-prepare');
+
+/** The same bound as the conversion's own messages. */
+const DELIVERY_TIMEOUT_MS = 60_000;
+
+export interface ConversionPrepareServiceDeps {
+  state: ConversionPrepareState;
+  conversion: Pick<SessionOwnershipConversionService, 'checkPreparable' | 'authorizeOwner'>;
+  isSessionLive: (sessionId: string) => boolean;
+  acquireLifecycleLock: (sessionId: string) => boolean;
+  releaseLifecycleLock: (sessionId: string) => void;
+  /**
+   * Send a message to a worker. `onHandOff` is called just before the delivery
+   * itself. With `requireRunning`, a message that could only be kept for a
+   * later resume counts as not delivered.
+   */
+  sendAgentMessage: (
+    sessionId: string,
+    workerId: string,
+    content: string,
+    options: { requireRunning: boolean; onHandOff?: () => void },
+  ) => QueuedConversionMessage;
+  timeouts?: { deliveryMs?: number };
+}
+
+export class ConversionPrepareService {
+  private readonly preparing = new Map<string, Promise<PrepareForConversionResponse>>();
+
+  constructor(private readonly deps: ConversionPrepareServiceDeps) {}
+
+  async prepare(sessionId: string, caller: ConversionCaller): Promise<PrepareForConversionResponse> {
+    const { recipientWorkerId } = await this.deps.conversion.checkPreparable(sessionId, caller);
+
+    // No await between this and registering the run: concurrent calls share it.
+    const inFlight = this.preparing.get(sessionId);
+    if (inFlight) return inFlight;
+    this.lock(sessionId);
+    const run = this.runPrepare(sessionId, recipientWorkerId).finally(() => {
+      this.preparing.delete(sessionId);
+      this.deps.releaseLifecycleLock(sessionId);
+    });
+    this.preparing.set(sessionId, run);
+    return run;
+  }
+
+  /** Ask the agent of a prepare in progress to reply again. The entry is left as it is. */
+  async remind(sessionId: string, caller: ConversionCaller): Promise<PrepareForConversionResponse> {
+    await this.deps.conversion.authorizeOwner(sessionId, caller);
+    this.lock(sessionId);
+    try {
+      const workerId = this.deps.state.recipient(sessionId);
+      if (workerId === null) throw new ConversionPrepareFailedError('no prepare is in progress');
+      try {
+        await this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, { requireRunning: true });
+      } catch (err) {
+        logger.error({ sessionId, workerId, err }, 'Could not remind the agent to reply to the prepare request');
+        throw new ConversionPrepareFailedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
+      }
+      return { prepareForConversion: this.deps.state.read(sessionId) };
+    } finally {
+      this.deps.releaseLifecycleLock(sessionId);
+    }
+  }
+
+  async cancel(sessionId: string, caller: ConversionCaller): Promise<PrepareForConversionResponse> {
+    await this.deps.conversion.authorizeOwner(sessionId, caller);
+    this.lock(sessionId);
+    try {
+      const removed = this.deps.state.remove(sessionId);
+      if (removed) {
+        await this.send(sessionId, removed.workerId, CONVERSION_CANCELLED_MESSAGE, { requireRunning: false }).catch(
+          (err: unknown) => {
+            logger.error(
+              { sessionId, workerId: removed.workerId, err },
+              'Could not tell the agent that the conversion was cancelled',
+            );
+          },
+        );
+      }
+      return { prepareForConversion: null };
+    } finally {
+      this.deps.releaseLifecycleLock(sessionId);
+    }
+  }
+
+  private lock(sessionId: string): void {
+    if (!this.deps.acquireLifecycleLock(sessionId)) {
+      throw new SessionConversionConflictError(
+        sessionId,
+        'a resume, a conversion, a deletion or a prepare of this session is already in progress',
+      );
+    }
+  }
+
+  private async runPrepare(sessionId: string, workerId: string | null): Promise<PrepareForConversionResponse> {
+    const { state } = this.deps;
+    if (!this.deps.isSessionLive(sessionId)) {
+      throw new ValidationError('This session is paused; resume the session first');
+    }
+    if (workerId === null) return { prepareForConversion: null };
+    if (state.has(sessionId)) return { prepareForConversion: state.read(sessionId) };
+
+    state.begin(sessionId, workerId);
+    try {
+      await this.send(sessionId, workerId, CONVERSION_PREPARE_MESSAGE, {
+        requireRunning: true,
+        onHandOff: () => state.markHandedOff(sessionId),
+      });
+    } catch (err) {
+      state.remove(sessionId);
+      logger.error({ sessionId, workerId, err }, 'Could not ask the agent to prepare for a conversion');
+      throw new ConversionPrepareFailedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
+    }
+    state.publish(sessionId);
+    return { prepareForConversion: state.read(sessionId) };
+  }
+
+  /** Rejects when the message could not be delivered in time, after withdrawing what was stored. */
+  private async send(
+    sessionId: string,
+    workerId: string,
+    content: string,
+    options: { requireRunning: boolean; onHandOff?: () => void },
+  ): Promise<void> {
+    const deliveryMs = this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS;
+    const message = this.deps.sendAgentMessage(sessionId, workerId, content, options);
+    try {
+      await withinBound(message.stored, deliveryMs);
+    } catch (err) {
+      await withinBound(message.discard(), deliveryMs).catch((discardErr: unknown) => {
+        logger.warn({ sessionId, err: discardErr }, 'Failed to discard an undelivered conversion message');
+      });
+      throw err;
+    }
+  }
+}

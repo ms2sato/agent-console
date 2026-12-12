@@ -41,6 +41,7 @@ const session = completeWireBody({
     type: 'worktree',
     id: 'session-1',
     isShared: true,
+    prepareForConversion: null,
     repositoryId: 'repo-1',
     repositoryName: 'repo',
     worktreeId: 'feat/x',

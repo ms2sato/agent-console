@@ -1,4 +1,5 @@
 import type { AgentActivityState, ExitReason } from './worker.js';
+import type { PrepareForConversion } from '../schemas/app-server-message.js';
 
 export type SessionStatus = 'active' | 'inactive';
 
@@ -254,4 +255,10 @@ export interface SessionValidationResult {
 export interface SessionsValidationResponse {
   results: SessionValidationResult[];
   hasIssues: boolean;
+}
+
+/** Response of `POST` / `DELETE /api/sessions/:id/convert-to-shared/prepare` and `POST .../prepare/remind`. */
+export interface PrepareForConversionResponse {
+  /** Null after a cancel, and for a session with no agent worker. */
+  prepareForConversion: PrepareForConversion | null;
 }

@@ -3496,4 +3496,29 @@ describe('ConditionalWakeupManager', () => {
       }
     });
   });
+
+  describe('the count listener', () => {
+    const params = {
+      sessionId: 'session-1',
+      workerId: 'worker-1',
+      intervalSeconds: 30,
+      conditionScript: 'true',
+      onTrueMessage: 'done',
+    };
+
+    it('is told after a wakeup is added and after it is removed, and may throw', async () => {
+      const counts: number[] = [];
+      manager.setCountChangeListener((sessionId) => {
+        counts.push(manager.listWakeups(sessionId).length);
+        throw new Error('listener broke');
+      });
+
+      const first = manager.createWakeup(params);
+      manager.createWakeup(params);
+      await manager.deleteWakeup(first.id);
+      await manager.deleteWakeupsBySession('session-1');
+
+      expect(counts).toEqual([1, 2, 1, 0]);
+    });
+  });
 });

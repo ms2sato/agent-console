@@ -29,7 +29,7 @@ import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.
 import { setupWebSocketRoutes, EMBEDDED_USER_MESSAGE_MAX_BYTES } from '../routes.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { PROVIDER_KEY_STORE_UI_MESSAGES } from '../../services/provider-key-store.js';
-import { asWSContext, asUpgradeWebSocket } from './ws-test-helpers.js';
+import { asWSContext, asUpgradeWebSocket, createIdlePrepareState } from './ws-test-helpers.js';
 import { asAppContext } from '../../__tests__/test-utils.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
@@ -218,7 +218,7 @@ describe('Worker WebSocket: embedded-agent branch', () => {
     const repositoryManager = await RepositoryManager.create({ repository: repositoryRepository, jobQueue: testJobQueue });
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
 
-    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode });
+    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, conversionPrepareState: createIdlePrepareState() });
 
     const app = new Hono();
     const upgradeWebSocket = (handlerFactory: WebSocketHandlerFactory) => {

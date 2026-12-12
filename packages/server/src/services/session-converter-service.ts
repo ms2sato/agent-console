@@ -10,6 +10,7 @@ import type {
   Worker,
   SessionActivationState,
   EmbeddedAgentDefinition,
+  PrepareForConversion,
 } from '@agent-console/shared';
 import { resolveEffectiveContextWindow } from './embedded-agent-context-window.js';
 import {
@@ -61,6 +62,8 @@ export interface SessionConverterDeps {
   toPublicWorker: (worker: InternalWorker) => Worker;
   toPersistedWorker: (worker: InternalWorker) => PersistedWorker;
   getServerPid: () => number | null;
+  /** The session's `prepareForConversion`; absent in unit tests, meaning none. */
+  getPrepareForConversion?: (sessionId: string) => PrepareForConversion | null;
   /**
    * Definition lookup for embedded-agent wire conversions (#1556).
    * Optional, matching `WorkerManager`'s `getEmbeddedAgentFn` test-seam
@@ -192,6 +195,7 @@ export class SessionConverterService {
       initiatedBy: session.initiatedBy,
       isShared: this.deriveIsShared(session.createdBy),
       recoveryState: session.recoveryState ?? 'healthy',
+      prepareForConversion: this.deps.getPrepareForConversion?.(session.id) ?? null,
     };
 
     if (session.type === 'worktree') {
@@ -293,6 +297,7 @@ export class SessionConverterService {
       initiatedBy: p.initiatedBy,
       isShared: this.deriveIsShared(p.createdBy),
       recoveryState: p.recoveryState ?? 'healthy',
+      prepareForConversion: this.deps.getPrepareForConversion?.(p.id) ?? null,
     };
 
     if (p.type === 'worktree') {

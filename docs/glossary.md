@@ -237,6 +237,12 @@ Converting a [PersonalSession](#personalsession) into a [SharedSession](#shareds
 - **Contrast:** [SharedSession](#sharedsession) creation through the `shared: true` request field
 - **See:** [Converting a Personal Session to a Shared Session in shared-orchestrator-session.md](design/shared-orchestrator-session.md#converting-a-personal-session-to-a-shared-session)
 
+### Prepare for Conversion
+The step before a [Session Ownership Conversion](#session-ownership-conversion) started from the browser: the session's agent is asked to stop, reversibly, its background processes and conditional wakeups, recording in the session memo how to restart them. The server holds one in-memory entry per session, shown as a banner, and calls it ready once that agent has gone idle after working on the request and the session has no wakeup and no `run_process` process. It can be cancelled, and it is lost on a server restart.
+- **Aliases:** prepare step
+- **Identifier:** `Session.prepareForConversion`; `POST` / `DELETE /api/sessions/:id/convert-to-shared/prepare`, `POST .../prepare/remind`
+- **See:** [Preparing in shared-orchestrator-session.md](design/shared-orchestrator-session.md#preparing)
+
 ### Fresh-Start Sentinel
 A reserved string stored in `workers.sdk_session_id` of a terminal [AgentWorker](#agentworker) that had no conversation yet when its session went through a [Session Ownership Conversion](#session-ownership-conversion). It means "the next activation must start a new conversation". A `null` id cannot express this, because `null` with the continue intent renders a bare `-c` that could attach to an unrelated conversation. A single check in `WorkerManager.activateAgentWorkerPty` turns it into a fresh start and replaces it with a real id; it never reaches a rendered command. Unrelated to the [Login-Shell Sentinel](#login-shell-sentinel).
 - **Key code:** `WorkerManager.activateAgentWorkerPty` ([worker-manager.ts](../packages/server/src/services/worker-manager.ts))

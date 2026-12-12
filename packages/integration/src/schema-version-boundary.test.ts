@@ -114,6 +114,7 @@ const worktreeSession = {
   worktreeId: 'feature-branch',
   isMainWorktree: false,
   isShared: false,
+  prepareForConversion: null,
   recoveryState: 'healthy' as const,
 };
 

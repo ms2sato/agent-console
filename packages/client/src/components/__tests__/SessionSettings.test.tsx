@@ -349,6 +349,7 @@ describe('SessionSettings', () => {
           },
         ],
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy',
       };
     }
@@ -372,6 +373,7 @@ describe('SessionSettings', () => {
           },
         ],
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy',
       };
     }
@@ -501,6 +503,7 @@ describe('SessionSettings - Convert to shared session visibility', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
       repositoryId: 'test-repo-id',
@@ -582,6 +585,7 @@ describe('SessionSettings - Convert to shared session visibility', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
     };

@@ -47,6 +47,7 @@ function createMockSession(overrides: Partial<Session> & { id: string }): Sessio
     workers: [],
     createdAt: '2026-01-01T00:00:00Z',
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   } as Session;

@@ -169,6 +169,7 @@ export class InteractiveProcessManager {
    * became `async`.
    */
   private pendingSpawnsBySession = new Map<string, number>();
+  private countChangeListener?: (sessionId: string) => void;
   /**
    * The ids (the per-call `id` reserved before `await spawnCallerCommand`)
    * of every spawn currently in that pending window, grouped by session.
@@ -292,6 +293,7 @@ export class InteractiveProcessManager {
     // Released in `finally` below, on BOTH the spawn-failure and the
     // successful-insertion paths.
     this.pendingSpawnsBySession.set(sessionId, pendingCount + 1);
+    this.countChanged(sessionId);
     let reservationReleased = false;
     // References `id`, declared just below -- safe because this closure is
     // only ever invoked (further down, or from the `catch` right after the
@@ -308,6 +310,7 @@ export class InteractiveProcessManager {
         if (pendingIds.size === 0) this.pendingSpawnIdsBySession.delete(sessionId);
       }
       this.tornDownPendingIds.delete(id);
+      this.countChanged(sessionId);
     };
 
     const id = crypto.randomUUID();
@@ -474,6 +477,7 @@ export class InteractiveProcessManager {
         }
         current.info.status = 'exited';
         current.info.exitCode = exitCode;
+        this.countChanged(sessionId);
         logger.info({ processId: id, exitCode }, 'Process exited');
         const heldWindow = current.inlineWindow;
         if (heldWindow) {
@@ -684,6 +688,7 @@ export class InteractiveProcessManager {
 
     stored.info.status = 'exited';
     this.processes.delete(processId);
+    this.countChanged(stored.info.sessionId);
     logger.info({ processId }, 'Process killed');
     return true;
   }
@@ -800,6 +805,27 @@ export class InteractiveProcessManager {
     return this.pendingSpawnsBySession.get(sessionId) ?? 0;
   }
 
+  /** `run_process` processes of the session that are running or being started. */
+  countLiveProcesses(sessionId: string): number {
+    return (
+      this.listProcesses(sessionId).filter((process) => process.status === 'running').length +
+      this.getPendingSpawnCountForSession(sessionId)
+    );
+  }
+
+  /** Told after the live process count of a session may have changed. */
+  setCountChangeListener(listener: (sessionId: string) => void): void {
+    this.countChangeListener = listener;
+  }
+
+  private countChanged(sessionId: string): void {
+    try {
+      this.countChangeListener?.(sessionId);
+    } catch (err) {
+      logger.warn({ sessionId, err }, 'Process count listener failed');
+    }
+  }
+
   listProcesses(sessionId?: string): InteractiveProcessInfo[] {
     const all = Array.from(this.processes.values(), (stored) => ({
       ...stored.info,
@@ -840,6 +866,7 @@ export class InteractiveProcessManager {
     }
     if (count > 0) {
       logger.info({ sessionId, count }, 'Deleted processes for session');
+      this.countChanged(sessionId);
     }
     return count;
   }

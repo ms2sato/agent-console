@@ -92,7 +92,13 @@ import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
 import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
-import { queueConversionMessage } from './services/conversion-message-queue.js';
+import {
+  queueConversionMessage,
+  sendConversionMessage,
+  type ConversionMessageSenderDeps,
+} from './services/conversion-message-queue.js';
+import { ConversionPrepareState } from './services/conversion-prepare-state.js';
+import { ConversionPrepareService } from './services/conversion-prepare-service.js';
 import { resolveRequestUsername } from './services/resolve-spawn-username.js';
 import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
@@ -300,16 +306,22 @@ export interface AppContext {
 
   /** Converts a personal worktree session into a shared-account session (`POST /api/sessions/:id/convert-to-shared`) */
   sessionOwnershipConversionService: SessionOwnershipConversionService;
+
+  /** In-memory state of the prepare step before a conversion; fed the workers' activity events */
+  conversionPrepareState: ConversionPrepareState;
+
+  /** Starts, repeats and cancels the prepare step (`/api/sessions/:id/convert-to-shared/prepare`) */
+  conversionPrepareService: ConversionPrepareService;
 }
 
 /** Under the carry-over's bound on each step, so that a probe's shell is ended by the probe itself. */
 const CONFIG_DIR_TIMEOUT_MS = 20_000;
 
 /**
- * Wire the personal-to-shared session conversion to the services it drives.
+ * Wire the personal-to-shared session conversion, and its prepare step, to the services they drive.
  * Shared by the production and the test context so both build it identically.
  */
-function buildSessionOwnershipConversionService(deps: {
+function buildSessionConversion(deps: {
   db: Kysely<Database>;
   sessionManager: SessionManager;
   repositoryManager: RepositoryManager;
@@ -322,10 +334,26 @@ function buildSessionOwnershipConversionService(deps: {
   interactiveProcessManager: InteractiveProcessManager;
   interSessionMessageService: InterSessionMessageService;
   userMode: UserMode;
-}): SessionOwnershipConversionService {
+}): Pick<AppContext, 'sessionOwnershipConversionService' | 'conversionPrepareState' | 'conversionPrepareService'> {
   const { db, sessionManager, repositoryManager, sharedAccountRegistry, conditionalWakeupManager, worktreeService } = deps;
   const { agentManager, embeddedAgentManager, userRepository } = deps;
   const { interactiveProcessManager, interSessionMessageService, userMode } = deps;
+  const conversionPrepareState = new ConversionPrepareState({
+    countWakeups: (sessionId) => conditionalWakeupManager.listWakeups(sessionId).length,
+    countProcesses: (sessionId) => interactiveProcessManager.countLiveProcesses(sessionId),
+    broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
+  });
+  sessionManager.setConversionPrepare(conversionPrepareState);
+  conditionalWakeupManager.setCountChangeListener((sessionId) => conversionPrepareState.onCountsChanged(sessionId));
+  interactiveProcessManager.setCountChangeListener((sessionId) => conversionPrepareState.onCountsChanged(sessionId));
+  const messageDeps: ConversionMessageSenderDeps = {
+    getLiveResolver: (sessionId) => sessionManager.getPathResolverForSessionId(sessionId),
+    resolvePausedMessageTarget: (id) => sessionManager.resolvePausedMessageTarget(id),
+    sendMessage: (params) => interSessionMessageService.sendMessage(params),
+    deliverWorkerNotification: (s, w, params, options) => sessionManager.deliverWorkerNotification(s, w, params, options),
+    discardDeferredNotifications: (id, sourceId) => sessionManager.discardDeferredNotifications(id, sourceId),
+    removeMessageFile: (path) => fsPromises.rm(path, { force: true }),
+  };
   const carryOver = new ConversationCarryOver({
     // Within the carry-over's own bound on each step.
     readConfigDir: async (engine, { sessionId, username, cwd }) =>
@@ -352,7 +380,7 @@ function buildSessionOwnershipConversionService(deps: {
       entryPath: resolveConstructorEntryPath(undefined, serverConfig.EMBEDDED_AGENT_ENTRY_PATH),
     }),
   });
-  return new SessionOwnershipConversionService({
+  const sessionOwnershipConversionService = new SessionOwnershipConversionService({
     db,
     getAuthMode: () => serverConfig.AUTH_MODE,
     sharedAccountRegistry,
@@ -375,29 +403,25 @@ function buildSessionOwnershipConversionService(deps: {
     confirmLiveConversations: (input) => carryOver.confirmLiveConversations(input),
     refuseUnresolvableConversations: (input) => carryOver.refuseUnresolvable(input),
     carryOverConversations: (input) => carryOver.carry(input),
-    countLiveProcesses: (sessionId) =>
-      interactiveProcessManager.listProcesses(sessionId).filter((process) => process.status === 'running').length +
-      interactiveProcessManager.getPendingSpawnCountForSession(sessionId),
-    queueAgentMessage: (sessionId, workerId, content) =>
-      queueConversionMessage(
-        {
-          resolvePausedMessageTarget: (id) => sessionManager.resolvePausedMessageTarget(id),
-          sendMessage: (params) => interSessionMessageService.sendMessage(params),
-          deliverWorkerNotification: (s, w, params, options) => sessionManager.deliverWorkerNotification(s, w, params, options),
-          discardDeferredNotifications: (id, sourceId) => sessionManager.discardDeferredNotifications(id, sourceId),
-          removeMessageFile: (path) => fsPromises.rm(path, { force: true }),
-        },
-        sessionId,
-        workerId,
-        content,
-      ),
-    // No prepare step exists, so no agent is ever asked to prepare.
-    wasPreparePromptSent: () => false,
+    countLiveProcesses: (sessionId) => interactiveProcessManager.countLiveProcesses(sessionId),
+    queueAgentMessage: (sessionId, workerId, content) => queueConversionMessage(messageDeps, sessionId, workerId, content),
+    wasPreparePromptSent: (sessionId) => conversionPrepareState.has(sessionId),
+    endPrepare: (sessionId) => conversionPrepareState.remove(sessionId),
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
     removeSafeDirectory: (username, path) => worktreeService.removeSafeDirectoryForUser(username, path),
   });
+  const conversionPrepareService = new ConversionPrepareService({
+    state: conversionPrepareState,
+    conversion: sessionOwnershipConversionService,
+    isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+    acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId, 'prepare'),
+    releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
+    sendAgentMessage: (sessionId, workerId, content, options) =>
+      sendConversionMessage(messageDeps, sessionId, workerId, content, options),
+  });
+  return { sessionOwnershipConversionService, conversionPrepareState, conversionPrepareService };
 }
 
 /**
@@ -904,7 +928,7 @@ export async function createAppContext(
     notificationCursorRepository,
     notificationService,
     branchWatcherService,
-    sessionOwnershipConversionService: buildSessionOwnershipConversionService({
+    ...buildSessionConversion({
       db,
       sessionManager,
       repositoryManager,
@@ -1323,7 +1347,7 @@ export async function createTestContext(
     notificationCursorRepository,
     notificationService,
     branchWatcherService: new BranchWatcherService(async () => {}),
-    sessionOwnershipConversionService: buildSessionOwnershipConversionService({
+    ...buildSessionConversion({
       db,
       sessionManager,
       repositoryManager,
