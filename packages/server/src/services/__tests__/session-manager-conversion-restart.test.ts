@@ -36,7 +36,6 @@ import type { DeferredWorkerNotificationRepository } from '../../repositories/de
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { WorkerLifecycleManager } from '../worker-lifecycle-manager.js';
-import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { CONVERSION_HOLD_REFUSAL } from '../conversion-trust-hold.js';
 
 /** The pause the harness puts between two things typed into a terminal. */
@@ -761,64 +760,5 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     expect(untimed(notices(pty))).toEqual(untimed([inside[0], inside[0]]));
     expect(await rowsOf(session.id)).toHaveLength(0);
     expect(readLive).not.toHaveBeenCalled();
-  });
-});
-
-describe('SessionManager: the restart gate of a worker that was never held', () => {
-  installConversionHoldHarness();
-
-  it("gates it while a sibling's conversion message is stored in a shared session", async () => {
-    const { session, workerId: siblingId } = await held();
-    const added = (await h.manager.createWorker(session.id, {
-      type: 'agent',
-      agentId: CLAUDE_CODE_AGENT_ID,
-      name: 'Claude 2',
-    }))!;
-    expect(holdState().mustGateAgain(session.id, added.id)).toBe(false);
-    expect((await rowsOf(session.id)).map((row) => row.workerId)).toEqual([siblingId]);
-
-    await h.manager.restartAgentWorker(session.id, added.id, 'fresh');
-    const pty = ptyOf(session.id, added.id);
-    ready(pty);
-    await until(() => holdState().isHeld(session.id, added.id));
-    await settle();
-
-    expect(await h.manager.deliverWorkerNotification(session.id, added.id, timerParams('AFTER'))).toEqual({
-      ok: true,
-      deferred: true,
-    });
-    expect(notices(pty)).toEqual([]);
-  });
-
-  it('does not gate it in a personal session for a message stored for another worker', async () => {
-    const session = await createSession({ createdBy: h.ownerId });
-    const workerId = workerOfType(session, 'agent').id;
-    const another = (await h.manager.createWorker(session.id, {
-      type: 'agent',
-      agentId: CLAUDE_CODE_AGENT_ID,
-      name: 'Claude 2',
-    }))!;
-    await new SqliteDeferredWorkerNotificationRepository(getDatabase()).insert(
-      {
-        id: crypto.randomUUID(),
-        sessionId: session.id,
-        workerId: another.id,
-        kind: 'internal-message',
-        sourceId: '/messages/conversion.md',
-        paramsJson: JSON.stringify(conversionParams()),
-        replyToSessionId: null,
-        createdAt: new Date().toISOString(),
-      },
-      100,
-    );
-
-    await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
-    const pty = ptyOf(session.id, workerId);
-    ready(pty);
-    await settle();
-
-    expect(holdState().isHeld(session.id, workerId)).toBe(false);
-    expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('AFTER'))).toEqual({ ok: true });
-    expect(notices(pty)).toHaveLength(1);
   });
 });

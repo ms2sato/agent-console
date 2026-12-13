@@ -712,6 +712,8 @@ async function restartingWorker() {
 /** Everything a refusal must leave as it was. */
 async function observeStores(setup: Awaited<ReturnType<typeof preparing>>) {
   const insert = spyOn(SqliteDeferredWorkerNotificationRepository.prototype, 'insert');
+  // On the prototype, so that a failed test must not leave it to the next one.
+  beforeClose.push(async () => insert.mockRestore());
   const write = spyOn(setup.messages, 'sendMessage');
   const rows = (await rowsOf(setup.sessionId)).length;
   const updates: Session[] = [];
@@ -725,7 +727,6 @@ async function observeStores(setup: Awaited<ReturnType<typeof preparing>>) {
       rows: (await rowsOf(setup.sessionId)).length,
       broadcasts: updates.filter((update) => update.id === setup.sessionId).length,
     }).toEqual({ sent: [], rowsStored: 0, messageFiles: 0, rows, broadcasts: 0 });
-    insert.mockRestore();
   };
 }
 
