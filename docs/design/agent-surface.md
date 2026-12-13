@@ -178,7 +178,7 @@ Owner-confirmed 2026-12-13 (UI cells).
 | Change reasoning effort for next spawn | do: same dialog, shown only when the agent's templates carry the placeholder | do: same route | not here: #2443 | not here: change, then restart, are two steps; one writer only |
 | See the stored value | do: read-only "Model: <value or default>" on the terminal agent worker's screen, and the dialog shows it, labelled as applying from the next start | do: session payload (`AgentWorkerSchema.model` / `reasoningEffort`) | not here: #2443 | not here: a restart request reads nothing |
 
-After a save the UI states: "Applies the next time this worker starts (resume or restart)." The save does not restart the worker.
+The dialog states: "Applies the next time this worker starts (resume or restart)." The save does not restart the worker. A successful save closes the dialog; a refused save keeps it open with the entered value and the message.
 
 The menu item "Model..." acts on one worker, the one the Restart item targets, and is rendered only when that worker is a terminal agent worker (an embedded-agent worker has its own parameter UI). The Worker UI cells it therefore does not cover:
 
