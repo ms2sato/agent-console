@@ -2,6 +2,20 @@
  * Topic-split test for `SessionManager`: a pause and a deletion of the same
  * session never run at the same time (Issue #2476). Uses the SQLite session
  * repository, because what is left in the row is the thing under test.
+ *
+ * Measured reach, one guard broken at a time (failing tests named):
+ * - no `isPausing` check at the lock acquire: both "refuses ... issued during
+ *   the pause command", both "refuses the removal of a ... worktree", "releases
+ *   the lock it took ...", "refuses the deletion lock ...", "reports the refusal
+ *   through the async job's failure broadcast";
+ * - `pauseSession` not reading the lock holder: "refuses a pause issued while
+ *   the worktree is being removed";
+ * - `pauseSession` not reading `isDeleting`: none. Every deletion holds the lock
+ *   while `deleting` has its entry, so no public call separates the two;
+ * - the worktree removal not releasing on a pausing session: "releases the lock
+ *   it took ...";
+ * - the worktree removal not turning `SessionPausingError` into a refusal: both
+ *   "refuses the removal of a ... worktree", "releases the lock it took ...".
  */
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';

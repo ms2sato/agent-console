@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { onApiError } from '../../lib/error-handler.js';
 import { api } from '../api.js';
@@ -1882,6 +1882,63 @@ describe('Worktrees API', () => {
         expect(res.status).toBe(409);
         const body = (await res.json()) as { error: string };
         expect(body.error).toContain('Retry once that finishes');
+        expect(mockWorktreeService.removeWorktree).not.toHaveBeenCalled();
+        expect(sessionManager.getSession(session.id)).toBeDefined();
+      } finally {
+        await jobQueue.stop();
+        await db.destroy();
+      }
+    });
+
+    // `isPausing` stands for a pause held in flight; the lock acquire and the
+    // route's mapping are the real ones. Failed on unmodified main (580daaa7):
+    // the worktree was removed.
+    it('should return 409 and keep the worktree while one of its sessions is pausing', async () => {
+      const db = await createDatabaseForTest();
+      const jobQueue = new JobQueue(db);
+      try {
+        const sessionManager = await SessionManager.create({
+          userMode: new SingleUserMode(createMockPtyFactory(40000).provider, {
+            id: 'test-user-id',
+            username: 'testuser',
+            homeDir: '/home/testuser',
+          }),
+          pathExists: async () => true,
+          sessionRepository: new JsonSessionRepository(`${TEST_CONFIG_DIR}/sessions.json`),
+          jobQueue,
+          agentManager: await AgentManagerClass.create(new SqliteAgentRepository(db)),
+          mcpTokenRegistry: new McpTokenRegistry(),
+          repositoryLookup: defaultRepositoryLookup,
+          repositoryEnvLookup: defaultRepositoryEnvLookup,
+        });
+        const session = await sessionManager.createSession({
+          type: 'worktree',
+          locationPath: WORKTREE_PATH,
+          repositoryId: TEST_REPO.id,
+          worktreeId: 'feature-branch',
+          agentId: CLAUDE_CODE_AGENT_ID,
+        });
+        spyOn(sessionManager, 'isPausing').mockReturnValue(true);
+        app = new Hono<AppBindings>();
+        app.use('*', async (c, next) => {
+          c.set('appContext', asAppContext({
+            repositoryManager: mockRepositoryManager,
+            worktreeService: mockWorktreeService,
+            sessionManager,
+          }));
+          await next();
+        });
+        app.onError(onApiError);
+        app.route('/api', api);
+
+        const res = await app.request(
+          `/api/repositories/${TEST_REPO.id}/worktrees/${encodedPath(WORKTREE_PATH)}?force=true`,
+          { method: 'DELETE' },
+        );
+
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as { error: string };
+        expect(body.error).toBe(`Session ${session.id} is pausing`);
         expect(mockWorktreeService.removeWorktree).not.toHaveBeenCalled();
         expect(sessionManager.getSession(session.id)).toBeDefined();
       } finally {
