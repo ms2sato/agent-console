@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { type FSWatcher } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { parseBranchFromHead, resolveHeadFilePath, BranchWatcherService } from '../branch-watcher-service.js';
+import { SessionPausingError } from '../../lib/errors.js';
+import { rootLogger } from '../../lib/logger.js';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
@@ -490,6 +492,44 @@ describe('BranchWatcherService', () => {
 
       service.stopAll();
     } finally {
+      await removeTempDir(tmpDir);
+    }
+  });
+
+  // Failed on unmodified main (9c309d2b): both refusals were logged as errors.
+  it('logs a sync refused by a pausing session below error level, on start and on change', async () => {
+    const tmpDir = await createTempDir('branch-watcher-svc-');
+    const errorSpy = spyOn(rootLogger, 'error');
+    const infoSpy = spyOn(rootLogger, 'info');
+    try {
+      const gitDir = path.join(tmpDir, '.git');
+      await createDir(gitDir);
+      const headPath = path.join(gitDir, 'HEAD');
+      await Bun.write(headPath, 'ref: refs/heads/main\n');
+
+      const mockWatch = createMockWatch();
+      const service = new BranchWatcherService(async () => {
+        throw new SessionPausingError('session-1');
+      }, mockWatch);
+      await service.startWatching('session-1', tmpDir, 'stale');
+
+      await Bun.write(headPath, 'ref: refs/heads/feature-branch\n');
+      mockWatchCallbacks.get(gitDir)?.('change', 'HEAD');
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      const refusals = infoSpy.mock.calls.filter(
+        (call) => (call[0] as Record<string, unknown>).reason === 'session-pausing',
+      );
+      expect(refusals.map((call) => String(call[1]))).toEqual([
+        'Failed to reconcile stale branch',
+        'Failed to handle HEAD change',
+      ]);
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      service.stopAll();
+    } finally {
+      errorSpy.mockRestore();
+      infoSpy.mockRestore();
       await removeTempDir(tmpDir);
     }
   });

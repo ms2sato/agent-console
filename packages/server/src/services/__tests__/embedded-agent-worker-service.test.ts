@@ -7456,3 +7456,62 @@ describe('credential-source log line', () => {
     expect(fieldsOf(infoSpy, MESSAGE)[0]).toMatchObject({ engine: 'openai-api', apiKeyRef: null });
   });
 });
+
+// All three tests here failed on unmodified main (9c309d2b): the exit handling
+// stopped at the rejected save, and both replacements logged nothing at info.
+describe('EmbeddedAgentWorkerService — saves refused because the session is pausing', () => {
+  function refuseSaves(h: ReturnType<typeof setup>) {
+    h.persistSession.mockImplementation(async () => {
+      throw new SessionPausingError(h.sessionId);
+    });
+  }
+
+  it('finishes the exit handling when the exit cannot be saved', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    h.recorder.onExit.mockClear();
+    refuseSaves(h);
+    const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      h.fake.simulateExit(1);
+      await waitFor(() => h.recorder.onExit.mock.calls.length === 1);
+
+      expect(h.recorder.onExit).toHaveBeenCalledWith(1, null, 'unexpected');
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  for (const [name, trigger, message] of [
+    ['an engine fatal', FATAL_LINE, 'incarnation not replaced: the session is pausing'],
+    ['a refused resume', `${JSON.stringify({ v: 1, type: 'sdk-resume-failed', requestedSdkSessionId: 'sess-prev', reason: 'refused' })}\n`, 'worker not re-activated: the session is pausing'],
+  ] as const) {
+    it(`logs the replacement after ${name} below error level`, async () => {
+      const fake = makeMultiChildFakeSpawn();
+      const h = setup({
+        definition: SDK_DEFINITION,
+        everActivated: true,
+        sdkSessionId: 'sess-prev',
+        readHistoryWithOffsetResult: { data: COMPLETED_TURN_STREAM },
+        spawnAsUserFnOverride: fake.fn,
+        shutdownGraceMs: 10,
+        sigtermTimeoutMs: 10,
+      });
+      await h.service.activate(h.sessionId, h.workerId);
+      fake.children[0].setOnKill(() => fake.children[0].simulateExit(137));
+      refuseSaves(h);
+      const errorSpy = spyOn(rootLogger, 'error');
+      const infoSpy = spyOn(rootLogger, 'info');
+      try {
+        fake.children[0].pushStdout(trigger);
+        await waitFor(() => infoSpy.mock.calls.some((call) => String(call[1]).includes(message)), 3000);
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+        infoSpy.mockRestore();
+      }
+    });
+  }
+});

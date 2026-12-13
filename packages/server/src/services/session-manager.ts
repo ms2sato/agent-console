@@ -119,6 +119,7 @@ import {
   type PauseSessionOutcome,
   type ResumeSessionOutcome,
 } from './session-pause-resume-service.js';
+import { SessionSaveGate } from './session-save-gate.js';
 import type { WorktreeService } from './worktree-service.js';
 import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
@@ -496,6 +497,7 @@ async function writeDeferredReadMore(resolver: SessionDataPathResolver, filePath
 }
 
 export class SessionManager {
+  private readonly sessionSaveGate = new SessionSaveGate();
   private sessions: Map<string, InternalSession> = new Map();
   private sessionLifecycleCallbacks?: SessionLifecycleCallbacks;
   private readonly repositoryLookup: RepositoryLookup;
@@ -661,6 +663,10 @@ export class SessionManager {
       if (!session || session.initialPromptDelivered) return;
       session.initialPromptDelivered = true;
       this.persistSession(session).catch((err: unknown) => {
+        if (err instanceof SessionPausingError) {
+          logger.info({ sessionId, workerId }, 'initialPromptDelivered not saved: the session is pausing');
+          return;
+        }
         logger.error({ sessionId, workerId, err }, 'Failed to persist initialPromptDelivered after prompt injection');
       });
     });
@@ -771,6 +777,7 @@ export class SessionManager {
       pathExists: this.pathExists,
       getSession: (id) => this.sessions.get(id),
       persistSession: (session, executor) => this.persistSession(session, executor),
+      saveGate: this.sessionSaveGate,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       toPublicSession: (session) => this.toPublicSession(session),
       getJobQueue: () => this.jobQueue,
@@ -861,6 +868,7 @@ export class SessionManager {
       getSession: (id) => this.sessions.get(id),
       setSession: (id, session) => this.sessions.set(id, session),
       deleteSession: (id) => { this.sessions.delete(id); },
+      saveGate: this.sessionSaveGate,
       sessionRepository: this.sessionRepository,
       workerManager: this.workerManager,
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
@@ -2408,6 +2416,7 @@ export class SessionManager {
         if (deleted) {
           this.conversionPrepare?.forget(id);
           this.conversionHolds?.forgetSession(id);
+          this.sessionSaveGate.forget(id);
         }
         return deleted;
       } finally {
@@ -2722,6 +2731,7 @@ export class SessionManager {
 
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
+    this.assertNotPausingOrDeleting(sessionId);
     const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
       this.workerLifecycleManager.deleteWorker(sessionId, workerId),
     );
@@ -3103,9 +3113,20 @@ export class SessionManager {
     return result;
   }
 
-  private async persistSession(session: InternalSession, executor?: Kysely<Database>): Promise<void> {
-    const persisted = this.sessionConverterService.toPersistedSession(session);
-    await this.sessionRepository.save(persisted, executor);
+  /**
+   * The one save of a live session. Rejects with `SessionPausingError` from the
+   * moment a pause has taken its snapshot (see {@link SessionSaveGate}).
+   */
+  private persistSession(session: InternalSession, executor?: Kysely<Database>): Promise<void> {
+    return this.sessionSaveGate.track(session, async () => {
+      const persisted = this.sessionConverterService.toPersistedSession(session);
+      await this.sessionRepository.save(persisted, executor);
+    });
+  }
+
+  /** @internal Exported for testing. Whether a save of the session is still counted as in flight. */
+  hasSessionSaveEntry(sessionId: string): boolean {
+    return this.sessionSaveGate.hasEntry(sessionId);
   }
 
   private toPersistedSessionWithServerPid(session: InternalSession, serverPid: number | null): PersistedSession {

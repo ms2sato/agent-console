@@ -44,6 +44,7 @@ import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
 import { ValidationError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import type { SessionSaveGate } from './session-save-gate.js';
 import {
   validateEmbeddedAgentParameterOverride,
   type EmbeddedAgentParameterOverrideCreateInput,
@@ -138,6 +139,8 @@ export interface WorkerLifecycleDeps {
   pathExists: (path: string) => Promise<boolean>;
   getSession: (sessionId: string) => InternalSession | undefined;
   persistSession: (session: InternalSession, executor?: Kysely<Database>) => Promise<void>;
+  /** Counts a worker removal as one save of its session, so a pause waits for all of it. */
+  saveGate: Pick<SessionSaveGate, 'track'>;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
   toPublicSession: (session: InternalSession) => Session;
   getJobQueue: () => JobQueue | null;
@@ -2046,8 +2049,21 @@ export class WorkerLifecycleManager {
    * With nothing to schedule, or without an injected `db`, the writes run as
    * before (memory first, then persist; enqueue first when there is a job) and
    * the missing handle is logged.
+   *
+   * The whole removal counts as one save in flight: a pause snapshots the
+   * session before all of it or after all of it, never between the commit and
+   * the in-memory removal. A removal refused because the session is pausing
+   * enqueues nothing and changes nothing.
    */
-  private async removeWorkerAndPersist(
+  private removeWorkerAndPersist(
+    session: InternalSession,
+    workerId: string,
+    cleanupPayload: WorkerOutputCleanupPayload | null,
+  ): Promise<void> {
+    return this.deps.saveGate.track(session, () => this.writeWorkerRemoval(session, workerId, cleanupPayload));
+  }
+
+  private async writeWorkerRemoval(
     session: InternalSession,
     workerId: string,
     cleanupPayload: WorkerOutputCleanupPayload | null,

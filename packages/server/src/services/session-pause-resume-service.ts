@@ -24,6 +24,7 @@ import type { NotificationManager } from './notifications/notification-manager.j
 import type { SessionLifecycleCallbacks, PauseParticipant } from './session-lifecycle-types.js';
 import type { WebSocketCallbacks } from './session-manager.js';
 import type { MessageService } from './message-service.js';
+import type { SessionSaveGate } from './session-save-gate.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { SessionOrphanedError } from '../lib/errors.js';
@@ -97,6 +98,8 @@ export interface SessionPauseResumeDeps {
   stopBranchWatching: (sessionId: string) => void;
   /** Registered pause participants as [name, participant], in registration order. */
   getPauseParticipants: () => ReadonlyArray<readonly [string, PauseParticipant]>;
+  /** Orders the pause's snapshot after the saves in flight and refuses later ones. */
+  saveGate: Pick<SessionSaveGate, 'sealWhenIdle' | 'unseal'>;
   /** True while a pause for the session is in flight. */
   isPausing: (id: string) => boolean;
   /**
@@ -262,11 +265,21 @@ export class SessionPauseResumeService {
       this.deps.messageService.clearSession(id);
 
       // Save session with serverPid = null, worker PIDs cleared, and pausedAt timestamp
-      // Using save() instead of update() to persist the full session state including worker PID changes
-      const persistedSession = this.deps.toPersistedSessionWithServerPid(session, null);
-      const pausedAt = new Date().toISOString();
-      persistedSession.pausedAt = pausedAt;
-      await this.deps.sessionRepository.save(persistedSession);
+      // Using save() instead of update() to persist the full session state including worker PID changes.
+      // The snapshot waits for the saves in flight; later ones are refused, so
+      // none can commit the live shape over this write.
+      const persistedSession = await this.deps.saveGate.sealWhenIdle(session, () => {
+        const snapshot = this.deps.toPersistedSessionWithServerPid(session, null);
+        snapshot.pausedAt = new Date().toISOString();
+        return snapshot;
+      });
+      try {
+        await this.deps.sessionRepository.save(persistedSession);
+      } catch (error) {
+        // The session stays live, so its saves must work again.
+        this.deps.saveGate.unseal(session);
+        throw error;
+      }
 
       // Remove from in-memory sessions Map (after successful persistence)
       this.deps.deleteSession(id);
