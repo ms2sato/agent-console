@@ -599,7 +599,7 @@ A restart that does not complete after the kill, a failed write, a pause, or the
 - If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
 - A held worker with nothing stored has no todo, but a composer send to it is still refused; the refusal text is the only notice.
-- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2456](https://github.com/ms2sato/agent-console/issues/2456)).
+- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2461](https://github.com/ms2sato/agent-console/issues/2461)).
 - A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, and the record of holds that ended without delivery is in memory, so after a server restart a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
