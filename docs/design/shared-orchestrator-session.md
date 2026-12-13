@@ -554,7 +554,7 @@ Every other flush behaves as before. After `waitForWorkerReady` resolves, the ru
 | a read failed on a host that supports the check: the config-directory read times out or errors, or the record read errors or returns something unreadable | hold; nothing is typed; the read is tried again |
 | the host has no `/proc`, so it cannot support the check at all (decided once, before any read) | deliver, and log a warning; no hold and no todo |
 
-A failed read is never cached and logs a warning with the session, the worker and the kind (`timeout`, `error` or `unreadable`), never a path or a record's contents. A successful config-directory read may be kept for the life of the hold; the record is read every time.
+A failed read is never cached. Within one hold a warning is logged for the first failed read and again when the kind changes (`timeout`, `error` or `unreadable`), with the session, the worker and the kind, never a path or a record's contents; the record reader's own warning (the account and the script's error text) follows the same rule. A successful config-directory read may be kept for the life of the hold; the record is read every time.
 
 In a gated flush a row is deleted only after its text was written to the PTY. The held rows of a worker are typed as one digest, the conversion message first and never omitted, then the rest as they arrived. Its text and read-more file say the entries arrived while the agent was waiting for an answer in the terminal, and carry no `pausedAt` / `resumedAt`; the notification kind and the `internal:paused-digest` tag are those of a pause's digest.
 
@@ -566,7 +566,28 @@ In a gated flush a row is deleted only after its text was written to the PTY. Th
 
 Keystrokes typed in the terminal are never held.
 
-**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued; this and a worker restart are also when a failed read is tried again. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an agent that is never held, ends its hold and withdraws its open todo. A deleted session removes its rows and todo. No timer or listener outlives the hold.
+**While a held-kind worker is being restarted.** When the worker being restarted is a terminal worker of the builtin Claude Code agent and the gate may apply to its session (`mightGate`), the worker is marked from immediately before its old PTY is killed. The mark has two parts, which end at different times:
+
+| Part | What happens to what arrives | Ends |
+|---|---|---|
+| Refuse | a composer send is refused and the `run_process` response echo is dropped, as for a held worker | when the restart path has decided: a new hold exists, or no gate applies |
+| Store | server notifications are stored, as for a held worker | when the new hold takes over, or, with no gate, when the last stored row has been typed and no store is in flight |
+
+When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held and no conversion message is stored, the host has no `/proc`, or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send and a response echo are typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
+
+A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone. One that reaches its kill while the mark is still set takes it over, also when the worker by then runs another agent: the new mark waits for the stores still in flight, and while that mark is set the earlier restart's flush does nothing. If the later restart is already over when the earlier one flushes (its mark handed to a hold, replayed to the end, or dropped because it failed), the earlier flush decides the gate for the live worker as usual.
+
+Ruling log. `open()` gates every builtin Claude Code terminal worker of the
+session on any conversion row, because the folder prompt appears on each
+of them at the first resume after a conversion. A sibling gated there has
+a hold, or an ended-without-delivery key, and the restart path gates on
+those. The restart path's own "conversion row for THIS worker" test is
+therefore only the entry for a worker that was never opened by a flush.
+Known gap, not changed here: a builtin Claude Code worker that has no hold
+and no key (for example one added to the shared session after the flush)
+is restarted ungated while a sibling's conversion row is still stored.
+
+**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued; this and a worker restart are also when a failed read is tried again. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an embedded agent, ends its hold and withdraws its open todo; restarting it as another terminal agent delivers what is stored instead (above). A deleted session removes its rows and todo, and the record of its holds that ended without delivery. No timer or listener outlives the hold.
 
 **Telling the user.** A held worker with something stored for it has one todo (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". A held worker with nothing stored has none; a later look creates it if something arrived meanwhile. While the hold's latest read failed, the body ends with one more line: "The server could not check the terminal (<kind>). It checks again when the terminal shows new output." (the wording awaits owner confirmation). The line is removed when a later read succeeds and the hold goes on. Delivery resolves the todo. The conversion's outcome and response are unchanged, and there is no wire or schema change.
 
@@ -582,10 +603,14 @@ Keystrokes typed in the terminal are never held.
 **Limits.**
 
 - Without `/proc` nothing is held.
+- A restart that switches another agent's worker to the builtin Claude Code agent is not marked while it restarts, unless an earlier restart's mark is still set; when a conversion message is stored, the flush after the restart is still gated.
+- A restart of a terminal worker as an embedded agent is not marked. Rows stored for the worker stay stored until the session's next resume delivers them.
+- A restart in a session the gate cannot apply to is not marked.
+- In a shared session every builtin Claude Code restart is marked: notifications wait for the CLI to be ready, and a composer send is refused until the gate decision.
 - If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
 - A held worker with nothing stored has no todo, but a composer send to it is still refused; the refusal text is the only notice.
-- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2456](https://github.com/ms2sato/agent-console/issues/2456)).
+- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2461](https://github.com/ms2sato/agent-console/issues/2461)).
 - A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, and the record of holds that ended without delivery is in memory, so after a server restart a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.

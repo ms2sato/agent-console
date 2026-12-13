@@ -2,10 +2,11 @@
  * The CLI's per-process session record, read by the real script: real record
  * files (see `claude-home-fixtures.ts`), real processes and the real `/proc`.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { $ } from 'bun';
 import * as path from 'node:path';
 import { readLiveConversation } from '../claude-live-session.js';
+import { rootLogger } from '../../lib/logger.js';
 import { createClaudeHomes, type ClaudeHomes } from '../../__tests__/utils/claude-home-fixtures.js';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 
@@ -223,6 +224,22 @@ describe('readLiveConversation', () => {
   it('finds nothing when there are no records', async () => {
     const { root } = await tree();
     expect(await read(root)).toEqual(NONE);
+  });
+
+  it('warns every time it cannot read, for a caller that does not say otherwise', async () => {
+    const warn = spyOn(rootLogger, 'warn');
+    warn.mockClear();
+    const failing = async () => ({ stdout: '', stderr: '', exitCode: 137, timedOut: true, cwdFailed: false });
+    try {
+      await read(1234, { runAsUserImpl: failing });
+      await read(1234, { runAsUserImpl: failing });
+
+      const logged = warn.mock.calls.filter((call) => call[1] === "Could not read the CLI's session records");
+      expect(logged).toHaveLength(2);
+      expect(logged[1][0]).toMatchObject({ username: USER, reason: 'timed out' });
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('finds nothing when the records cannot be read in time', async () => {

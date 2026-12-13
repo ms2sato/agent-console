@@ -9,6 +9,10 @@
  * exists, what arrives for the worker is stored instead of typed. A read that
  * fails keeps the hold; only a host with no `/proc` gets no hold at all.
  *
+ * Restarting such a terminal marks the worker from just before the old PTY is
+ * killed, so that nothing is typed while it is not yet decided whether the new
+ * CLI is held.
+ *
  * See docs/design/shared-orchestrator-session.md "Holding the completion message".
  */
 import { randomUUID } from 'crypto';
@@ -54,6 +58,7 @@ type ReadFailure = 'timeout' | 'error' | 'unreadable';
 type Look = 'started' | 'waiting' | ReadFailure;
 /** The reason both readers give for a read that ran out of time. */
 const TIMED_OUT = 'timed out';
+const recordFailure = (reason: string): ReadFailure => (reason === TIMED_OUT ? 'timeout' : 'unreadable');
 const unreadLine = (kind: ReadFailure) =>
   `The server could not check the terminal (${kind}). It checks again when the terminal shows new output.`;
 const todoBody = (account: string, failure: ReadFailure | null) =>
@@ -99,7 +104,26 @@ interface FlushTimes {
   resumedAt: string;
 }
 
-export interface ConversionHold {
+/** What is being stored for a worker, so that the end of a wait cannot pass it by. */
+interface StoreTracker {
+  /** Stores in flight, and how many were ever started. */
+  readonly pending: Set<Promise<unknown>>;
+  stored: number;
+}
+
+/**
+ * A worker being restarted. While the entry exists, what arrives for it is
+ * stored; while `deciding`, what a person or a process response sends is
+ * refused too. To the restart that set it, it is the token that ends it.
+ */
+export interface RestartMark extends StoreTracker {
+  /** True until the restart path has decided whether the new CLI is held. */
+  deciding: boolean;
+  /** Ends the current pause between two replayed rows early. */
+  wake: (() => void) | null;
+}
+
+export interface ConversionHold extends StoreTracker {
   readonly sessionId: string;
   readonly workerId: string;
   /** The worker object the hold was opened for; a restart makes another one. */
@@ -113,17 +137,17 @@ export interface ConversionHold {
   quietTimer: ReturnType<typeof setTimeout> | undefined;
   /** Ends the current pause between two digests early. */
   wake: (() => void) | null;
-  /** Stores in flight, and how many were ever started. */
-  readonly pending: Set<Promise<unknown>>;
-  stored: number;
   /** Rows already typed, so that a failed delete is not followed by typing them again. */
   readonly typed: Set<string>;
   /** Set by the first successful read of it; a failed one is not kept. */
   configDir: string | undefined;
+  /** Kind of the last failure that was logged; a repeat of it is not. */
+  warnedFailure: ReadFailure | null;
   readonly onOutput: () => void;
 }
 
-function isGatedWorker(worker: unknown): worker is InternalAgentWorker {
+// Narrower than InternalAgentWorker, so that "not gated" still leaves the other agents' workers.
+function isGatedWorker(worker: unknown): worker is InternalAgentWorker & { agentId: typeof CLAUDE_CODE_AGENT_ID } {
   const candidate = worker as InternalAgentWorker;
   return candidate.type === 'agent' && candidate.agentId === CLAUDE_CODE_AGENT_ID;
 }
@@ -139,12 +163,25 @@ function isConversionEntry(entry: PausedDigestEntry): boolean {
 
 const keyOf = (sessionId: string, workerId: string) => `${sessionId}:${workerId}`;
 
+/** Make `to` wait for the stores `from` still has in flight; each counts as stored when it lands. */
+function carryStores(from: StoreTracker, to: StoreTracker): void {
+  for (const store of from.pending) {
+    to.pending.add(store);
+    const settled = () => {
+      to.pending.delete(store);
+      to.stored += 1;
+    };
+    void store.then(settled, settled);
+  }
+}
+
 export class ConversionTrustHolds {
   private readonly holds = new Map<string, ConversionHold>();
   /** Todo writes per worker run one after another, so that two are never open. */
   private readonly todoWrites = new Map<string, Promise<void>>();
   /** Workers whose hold ended without delivery; their next restart is gated. */
   private readonly undelivered = new Set<string>();
+  private readonly restarting = new Map<string, RestartMark>();
   /** Whether this host can look at a CLI at all; decided by the first gated flush. */
   private lookSupported: boolean | undefined;
   private disposed = false;
@@ -153,6 +190,53 @@ export class ConversionTrustHolds {
 
   isHeld(sessionId: string, workerId: string): boolean {
     return this.holds.has(keyOf(sessionId, workerId));
+  }
+
+  /** Whether a composer send or a process response must not reach the worker's PTY. */
+  refusesInput(sessionId: string, workerId: string): boolean {
+    return this.isHeld(sessionId, workerId) || this.restarting.get(keyOf(sessionId, workerId))?.deciding === true;
+  }
+
+  /** Whether a server notification for the worker is stored instead of typed. */
+  storesNotifications(sessionId: string, workerId: string): boolean {
+    return this.isHeld(sessionId, workerId) || this.restarting.has(keyOf(sessionId, workerId));
+  }
+
+  /**
+   * Called right before a restart kills the worker's PTY, with nothing awaited
+   * between this and the kill. Followed by {@link flushRestartedWorker}, or by
+   * {@link abortRestart} with the returned mark when the restart did not
+   * complete. Undefined when the restart is not marked. A mark an earlier
+   * restart still has is taken over, whatever the worker runs by now.
+   */
+  markRestarting(session: InternalSession, worker: InternalAgentWorker): RestartMark | undefined {
+    if (this.disposed) return undefined;
+    const key = keyOf(session.id, worker.id);
+    const previous = this.restarting.get(key);
+    if (!previous && (!isGatedWorker(worker) || !this.mightGate(session))) return undefined;
+    this.dropMark(key);
+    const mark: RestartMark = { deciding: true, pending: new Set(), stored: 0, wake: null };
+    if (previous) carryStores(previous, mark);
+    this.restarting.set(key, mark);
+    return mark;
+  }
+
+  /**
+   * The restart that set `mark` did not complete: the rows stay, and the next
+   * resume or restart gates again. Does nothing once another mark replaced it.
+   */
+  abortRestart(sessionId: string, workerId: string, mark: RestartMark): void {
+    const key = keyOf(sessionId, workerId);
+    if (this.restarting.get(key) !== mark) return;
+    this.dropMark(key);
+    const hold = this.holds.get(key);
+    if (hold) this.end(hold);
+    if (this.deps.getSession(sessionId)) this.undelivered.add(key);
+  }
+
+  private dropMark(key: string): void {
+    this.restarting.get(key)?.wake?.();
+    this.restarting.delete(key);
   }
 
   /** A worker whose hold is open, or ended without delivery. */
@@ -195,27 +279,120 @@ export class ConversionTrustHolds {
 
   /**
    * The flush of one restarted worker: gated when it was held (also by a hold
-   * that ended without delivery), or still has a conversion message stored.
+   * that ended without delivery), or still has a conversion message stored. A
+   * marked worker the gate does not apply to is replayed what was stored.
+   * `mark` is what the restart got from {@link markRestarting}; it may be gone
+   * by now, also because a later restart was over first. The flush stands down
+   * only while another restart's mark is set.
    */
-  async flushRestartedWorker(sessionId: string, workerId: string, wasHeld: boolean): Promise<void> {
-    const times = { pausedAt: null, resumedAt: new Date().toISOString() };
-    const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
-    if (!worker) return;
-    if (!isGatedWorker(worker)) {
-      await this.forget(sessionId, workerId);
-      return;
+  async flushRestartedWorker(
+    sessionId: string,
+    workerId: string,
+    wasHeld: boolean,
+    mark: RestartMark | undefined,
+  ): Promise<void> {
+    const key = keyOf(sessionId, workerId);
+    // Another restart has marked the worker: the flush is that restart's now.
+    const superseded = () => {
+      const current = this.restarting.get(key);
+      return current !== undefined && current !== mark;
+    };
+    // Only a mark that is still set is replayed.
+    const markStillSet = () => (this.restarting.get(key) === mark ? mark : undefined);
+    if (this.disposed || superseded()) return;
+    try {
+      const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
+      const previous = this.holds.get(key);
+      if (previous && previous.worker !== worker) this.end(previous);
+      if (!worker) return;
+      if (!isGatedWorker(worker)) {
+        // Another agent: the gate is for the Claude Code CLI's folder prompt.
+        const set = markStillSet();
+        if (set && worker.type === 'agent') await this.replay(sessionId, worker, set);
+        else await this.forget(sessionId, workerId);
+        return;
+      }
+      let gated = wasHeld || this.undelivered.has(key);
+      if (!gated) {
+        const rows = await this.deps.repository.listBySession(sessionId);
+        if (superseded()) return;
+        gated = rows.some((row) => row.workerId === workerId && isConversionRow(row));
+      }
+      // Not awaited once known, so that a held worker's new CLI is gated without a gap.
+      if (gated && (this.lookSupported === true || (await this.canLook(sessionId)))) {
+        if (superseded()) return;
+        if (this.deps.getSession(sessionId)?.workers.get(workerId) !== worker || this.deps.isPausing(sessionId)) return;
+        const hold = this.create(sessionId, worker, { pausedAt: null, resumedAt: new Date().toISOString() });
+        if (!hold) return;
+        if (mark) this.handOver(key, mark, hold);
+        await this.deps.waitForWorkerReady(sessionId, workerId);
+        await this.start(hold);
+        return;
+      }
+      // Also reached when the look found no `/proc`, after an await.
+      const set = markStillSet();
+      if (set) await this.replay(sessionId, worker, set);
+    } finally {
+      // A mark still here was neither taken over by a hold nor replayed to its end.
+      if (mark) this.abortRestart(sessionId, workerId, mark);
     }
-    if (!wasHeld && !this.undelivered.has(keyOf(sessionId, workerId))) {
-      const rows = await this.deps.repository.listBySession(sessionId);
-      if (!rows.some((row) => row.workerId === workerId && isConversionRow(row))) return;
-    }
-    // Not awaited once known, so that a held worker's new CLI is gated without a gap.
-    if (this.lookSupported !== true && !(await this.canLook(sessionId))) return;
-    if (this.deps.getSession(sessionId)?.workers.get(workerId) !== worker || this.deps.isPausing(sessionId)) return;
-    const hold = this.create(sessionId, worker, times);
-    if (!hold) return;
+  }
+
+  /** The new hold takes over from the mark in one tick, with the stores still on their way. */
+  private handOver(key: string, mark: RestartMark, hold: ConversionHold): void {
+    carryStores(mark, hold);
+    this.restarting.delete(key);
+  }
+
+  /**
+   * The gate does not apply to the new CLI: type what is stored for the worker
+   * as it would have been typed on arrival, the conversion message first, then
+   * in the order received. Returns early, leaving the mark, when it cannot.
+   */
+  private async replay(sessionId: string, worker: InternalAgentWorker, mark: RestartMark): Promise<void> {
+    const workerId = worker.id;
+    const key = keyOf(sessionId, workerId);
+    const stopped = () =>
+      this.restarting.get(key) !== mark ||
+      this.deps.isPausing(sessionId) ||
+      !worker.pty ||
+      this.deps.getSession(sessionId)?.workers.get(workerId) !== worker;
+
+    mark.deciding = false;
     await this.deps.waitForWorkerReady(sessionId, workerId);
-    await this.start(hold);
+    for (;;) {
+      if (stopped()) return;
+      const storedBefore = mark.stored;
+      const rows = (await this.deps.repository.listBySession(sessionId)).filter((row) => row.workerId === workerId);
+      // The write below is synchronous, so nothing can change between this check and it.
+      if (stopped()) return;
+      const row = rows.find(isConversionRow) ?? rows[0];
+      if (!row) {
+        if (mark.pending.size === 0 && mark.stored === storedBefore) break;
+        await Promise.allSettled([...mark.pending]);
+        continue;
+      }
+      const entry = toPausedDigestEntry(row);
+      if (entry) {
+        const { written } = writePtyNotification({
+          ...entry.params,
+          writeInput: (data) => this.deps.writeInput(sessionId, workerId, data),
+        } as WritePtyNotificationParams);
+        if (!written) {
+          logger.warn({ sessionId, workerId }, 'Failed to type a stored notification: the worker PTY is not active');
+          return;
+        }
+      } else {
+        logger.warn({ sessionId, rowId: row.id, workerId, kind: row.kind }, 'Skipping a corrupt deferred notification; deleting it');
+      }
+      await this.deps.repository.deleteByIds([row.id]);
+      // Also after the last one: its delayed Enter must go out before anything else is typed.
+      if (entry && this.restarting.get(key) === mark) await this.pause(mark);
+    }
+    // In the same tick as the last look, so that nothing is stored and then left behind.
+    this.restarting.delete(key);
+    this.undelivered.delete(key);
+    await this.resolveTodo(sessionId, workerId);
   }
 
   /** First look at the record: delivers, or leaves the worker held and tells the user. */
@@ -247,6 +424,7 @@ export class ConversionTrustHolds {
    */
   async forget(sessionId: string, workerId: string): Promise<void> {
     const key = keyOf(sessionId, workerId);
+    this.dropMark(key);
     const hold = this.holds.get(key);
     if (hold) this.end(hold);
     this.undelivered.delete(key);
@@ -258,24 +436,39 @@ export class ConversionTrustHolds {
     });
   }
 
+  /** The session was deleted: drop what is remembered about its workers. */
+  forgetSession(sessionId: string): void {
+    for (const key of this.restarting.keys()) {
+      if (key.startsWith(`${sessionId}:`)) this.dropMark(key);
+    }
+    for (const key of this.undelivered) {
+      if (key.startsWith(`${sessionId}:`)) this.undelivered.delete(key);
+    }
+  }
+
   /** Server shutdown. No hold is opened afterwards. */
   dispose(): void {
     this.disposed = true;
+    for (const key of [...this.restarting.keys()]) this.dropMark(key);
     for (const hold of [...this.holds.values()]) this.end(hold);
     this.undelivered.clear();
   }
 
-  /** Run the store of something that arrived for a held worker, so that a release cannot pass it by. */
+  /** Run the store of something that arrived for a held or restarting worker, so that a release cannot pass it by. */
   async storeWhileHeld<T>(sessionId: string, workerId: string, store: () => Promise<T>): Promise<T> {
-    const hold = this.holds.get(keyOf(sessionId, workerId));
+    const key = keyOf(sessionId, workerId);
+    const trackers: StoreTracker[] = [this.holds.get(key), this.restarting.get(key)].filter(
+      (tracker) => tracker !== undefined,
+    );
     const stored = store();
-    if (!hold) return stored;
-    hold.stored += 1;
-    hold.pending.add(stored);
+    for (const tracker of trackers) {
+      tracker.stored += 1;
+      tracker.pending.add(stored);
+    }
     try {
       return await stored;
     } finally {
-      hold.pending.delete(stored);
+      for (const tracker of trackers) tracker.pending.delete(stored);
     }
   }
 
@@ -301,6 +494,7 @@ export class ConversionTrustHolds {
       stored: 0,
       typed: new Set(),
       configDir: undefined,
+      warnedFailure: null,
       // Called on every output chunk after the command was typed, and when the PTY goes away.
       onOutput: () => {
         if (hold.ended) return;
@@ -365,7 +559,10 @@ export class ConversionTrustHolds {
   private async lookAtCli(hold: ConversionHold): Promise<Look> {
     const { sessionId, workerId } = hold;
     const failed = (kind: ReadFailure): ReadFailure => {
-      logger.warn({ sessionId, workerId, kind }, "Could not read the CLI's state; holding the message");
+      if (kind !== hold.warnedFailure) {
+        hold.warnedFailure = kind;
+        logger.warn({ sessionId, workerId, kind }, "Could not read the CLI's state; holding the message");
+      }
       return kind;
     };
     try {
@@ -394,13 +591,14 @@ export class ConversionTrustHolds {
         cwd: session.locationPath,
         configDir: hold.configDir,
         timeoutMs: RECORD_READ_TIMEOUT_MS,
+        shouldWarn: (reason) => recordFailure(reason) !== hold.warnedFailure,
       });
       switch (record.kind) {
         case 'live':
           return 'started';
         case 'none':
           if (record.unreadable === undefined) return 'waiting';
-          return failed(record.unreadable === TIMED_OUT ? 'timeout' : 'unreadable');
+          return failed(recordFailure(record.unreadable));
         case 'refused':
         case 'elsewhere':
           return 'waiting';
@@ -436,27 +634,27 @@ export class ConversionTrustHolds {
         if (hold.pending.size === 0 && hold.stored === storedBefore) {
           this.end(hold);
           this.undelivered.delete(keyOf(hold.sessionId, hold.workerId));
-          await this.resolveTodo(hold);
+          await this.resolveTodo(hold.sessionId, hold.workerId);
           return;
         }
         await Promise.allSettled([...hold.pending]);
         continue;
       }
       if (!(await this.type(hold, rows))) return;
-      await this.pauseBetweenDigests(hold);
+      if (!hold.ended) await this.pause(hold);
     }
   }
 
-  private pauseBetweenDigests(hold: ConversionHold): Promise<void> {
-    if (hold.ended) return Promise.resolve();
+  /** Wait out the delayed Enter of what was just typed; `target.wake` ends the wait early. */
+  private pause(target: { wake: (() => void) | null }): Promise<void> {
     return new Promise((resolve) => {
       const finish = () => {
         clearTimeout(timer);
-        hold.wake = null;
+        target.wake = null;
         resolve();
       };
       const timer = setTimeout(finish, this.deps.submitSettleMs ?? SUBMIT_SETTLE_MS);
-      hold.wake = finish;
+      target.wake = finish;
     });
   }
 
@@ -561,11 +759,11 @@ export class ConversionTrustHolds {
     });
   }
 
-  private resolveTodo(hold: ConversionHold): Promise<void> {
-    return this.writeTodo(hold.sessionId, hold.workerId, async (todos) => {
-      for (const { id } of await this.openTodos(todos, hold.sessionId, hold.workerId)) {
+  private resolveTodo(sessionId: string, workerId: string): Promise<void> {
+    return this.writeTodo(sessionId, workerId, async (todos) => {
+      for (const { id } of await this.openTodos(todos, sessionId, workerId)) {
         await todos.resolve(id, { text: 'the message was delivered', resolvedByUserId: null });
-        emitTodosUpdated(this.deps.broadcast, hold.sessionId);
+        emitTodosUpdated(this.deps.broadcast, sessionId);
       }
     });
   }

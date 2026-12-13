@@ -71,7 +71,7 @@ import { getConfigDir, getServerPid } from '../lib/config.js';
 import { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
-import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams } from './conversion-trust-hold.js';
+import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
 import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
@@ -1121,7 +1121,7 @@ export class SessionManager {
       return message;
     }
 
-    if (this.conversionHolds?.isHeld(sessionId, toWorkerId)) throw new ConversionHoldRefusedError();
+    if (this.conversionHolds?.refusesInput(sessionId, toWorkerId)) throw new ConversionHoldRefusedError();
 
     const message: WorkerMessage = {
       id: crypto.randomUUID(),
@@ -1256,9 +1256,9 @@ export class SessionManager {
     /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
     opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
   ): Promise<WorkerNotificationResult> {
-    // (0) A held worker takes nothing typed: every kind is stored, whatever its pause disposition.
+    // (0) A held or restarting worker takes nothing typed: every kind is stored, whatever its pause disposition.
     const holds = this.conversionHolds;
-    if (holds?.isHeld(sessionId, workerId)) {
+    if (holds?.storesNotifications(sessionId, workerId)) {
       const held = await holds.storeWhileHeld(sessionId, workerId, () =>
         this.deferWorkerNotification(sessionId, workerId, params, opts, undefined),
       );
@@ -2316,7 +2316,10 @@ export class SessionManager {
           }
         }
         const deleted = await run();
-        if (deleted) this.conversionPrepare?.forget(id);
+        if (deleted) {
+          this.conversionPrepare?.forget(id);
+          this.conversionHolds?.forgetSession(id);
+        }
         return deleted;
       } finally {
         // Only the call that installed the entry may remove it: an earlier call's settle must not drop a replacement.
@@ -2665,7 +2668,7 @@ export class SessionManager {
 
   /** A process's response echo is not stored for a held worker: it is dropped. */
   private dropsForHold(sessionId: string, workerId: string, text: string): boolean {
-    if (!this.conversionHolds?.isHeld(sessionId, workerId)) return false;
+    if (!this.conversionHolds?.refusesInput(sessionId, workerId)) return false;
     logger.warn(
       { sessionId, workerId, bytes: Buffer.byteLength(text, 'utf-8') },
       'Dropped a response echo for a worker waiting at its terminal prompt',
@@ -2734,14 +2737,26 @@ export class SessionManager {
     this.assertNotPausingOrDeleting(sessionId);
     const holds = this.conversionHolds;
     const wasHeld = holds?.isHeld(sessionId, workerId) ?? false;
-    const worker = await this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
-    if (worker && holds) {
-      // Not awaited: the restart answers while the new CLI is still starting.
-      void holds.flushRestartedWorker(sessionId, workerId, wasHeld).catch((err: unknown) => {
-        logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
-      });
+    let flushing = false;
+    // Set only if this call reaches its kill: an earlier restart's mark is not this call's to end.
+    let mark: RestartMark | undefined;
+    try {
+      const worker = await this.workerLifecycleManager.restartAgentWorker(
+        sessionId, workerId, startupPreference, agentId, branch,
+        (session, existing) => { mark = holds?.markRestarting(session, existing); },
+      );
+      if (worker && holds) {
+        flushing = true;
+        // Not awaited: the restart answers while the new CLI is still starting.
+        void holds.flushRestartedWorker(sessionId, workerId, wasHeld, mark).catch((err: unknown) => {
+          logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
+        });
+      }
+      return worker;
+    } finally {
+      // The flush ends the mark itself; a restart that never reached it must not leave one.
+      if (!flushing && mark) holds?.abortRestart(sessionId, workerId, mark);
     }
-    return worker;
   }
 
   /**

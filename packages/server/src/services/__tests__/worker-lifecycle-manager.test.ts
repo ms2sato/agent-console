@@ -19,7 +19,7 @@ import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repositor
 import { WorkerManager } from '../worker-manager.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode } from '../user-mode.js';
-import { WorkerLifecycleManager, type WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
+import { WorkerLifecycleManager, type BeforeAgentWorkerKill, type WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
 import type { InternalAgentWorker, InternalTerminalWorker, InternalGitDiffWorker } from '../worker-types.js';
 import type { InternalSession } from '../internal-types.js';
 import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
@@ -2126,6 +2126,35 @@ describe('WorkerLifecycleManager', () => {
       }
 
       expect(order).toEqual(['resolver', 'kill']);
+    });
+
+    it('calls the before-kill callback with the running worker, right before the kill', async () => {
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
+      const existing = session.workers.get(worker!.id) as InternalAgentWorker;
+
+      const order: string[] = [];
+      const originalKill = workerManager.killWorker.bind(workerManager);
+      const killSpy = spyOn(workerManager, 'killWorker').mockImplementation(
+        async (...args: Parameters<typeof originalKill>) => {
+          order.push('kill');
+          return originalKill(...args);
+        }
+      );
+      const beforeKill = mock<BeforeAgentWorkerKill>(() => {
+        order.push('before');
+        // Anything awaited between the hook and the kill would let this run first.
+        queueMicrotask(() => order.push('yielded'));
+      });
+      try {
+        await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'fresh', undefined, undefined, beforeKill);
+      } finally {
+        killSpy.mockRestore();
+      }
+
+      expect(order.slice(0, 3)).toEqual(['before', 'kill', 'yielded']);
+      expect(beforeKill.mock.calls).toEqual([[session, existing]]);
     });
 
     it('leaves the existing PTY worker untouched when the path resolver throws (orphaned session)', async () => {
