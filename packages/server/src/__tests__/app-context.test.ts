@@ -13,7 +13,7 @@ import { InterSessionMessageService } from '../services/inter-session-message-se
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
@@ -243,7 +243,10 @@ describe('AppContext', () => {
 
     it('removes the output listener of a running prepare-for-conversion watch', async () => {
       const originalHome = process.env.AGENT_CONSOLE_HOME;
-      const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'app-context-shutdown-')));
+      // A recursive mkdir, not mkdtemp: another file in this process may have
+      // switched fs to memfs, which has no temp directory yet.
+      const home = path.join(os.tmpdir(), `app-context-shutdown-${process.pid}-${Date.now()}`);
+      await mkdir(home, { recursive: true });
       process.env.AGENT_CONSOLE_HOME = home;
       try {
         const context = await createTestContext({ ptyProvider: createMockPtyProvider() });
