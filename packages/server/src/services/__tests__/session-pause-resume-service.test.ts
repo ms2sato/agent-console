@@ -2249,16 +2249,38 @@ describe('SessionPauseResumeService', () => {
   });
 
   describe('the lock held for a parameter write (Issue #2410)', () => {
-    it('excludes a conversion, a deletion and a resume of a session not in memory until released', async () => {
-      const service = new SessionPauseResumeService(createMockDeps());
+    it('excludes a conversion, a deletion and a resume of a paused session until released', async () => {
+      const persisted = buildPersistedWorktreeSession({
+        id: 'session-1',
+        serverPid: null,
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        workers: [buildPersistedAgentWorker({ id: 'w1', agentId: 'test-agent' })],
+      });
+      const findById = mock(async () => persisted);
+      const activateAgentWorkerPty = mock(async () => {});
+      const service = new SessionPauseResumeService(
+        createMockDeps({
+          sessionRepository: { ...createMockDeps().sessionRepository, findById, update: mock(async () => true) },
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalAgentWorker({ id: 'w1' })]])),
+            activateAgentWorkerPty,
+            activateTerminalWorkerPty: mock(async () => {}),
+          } satisfies SessionPauseResumeDeps['workerManager'],
+        }),
+      );
 
       expect(service.acquireLifecycleLock('session-1', 'parameters')).toBe(true);
-      expect(service.peekLifecycleLockHolder('session-1')).toBe('parameters');
       expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
       expect(service.acquireDeletionLock('session-1')).toBe(false);
       expect(await service.resumeSession('session-1')).toBeNull();
+      expect(findById).not.toHaveBeenCalled();
+      expect(activateAgentWorkerPty).not.toHaveBeenCalled();
+      expect(service.peekLifecycleLockHolder('session-1')).toBe('parameters');
+
       service.releaseLifecycleLock('session-1');
-      expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
+      expect(await service.resumeSession('session-1')).not.toBeNull();
+      expect(activateAgentWorkerPty).toHaveBeenCalledTimes(1);
     });
   });
 });

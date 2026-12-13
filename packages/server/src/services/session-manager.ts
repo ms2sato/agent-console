@@ -1728,10 +1728,17 @@ export class SessionManager {
       });
       if (agent) assertContinueTemplateCarriesParameters(agent, normalized);
 
+      const previous = { model: worker.model, reasoningEffort: worker.reasoningEffort };
       if (normalized.model !== undefined) worker.model = normalized.model;
       if (normalized.reasoningEffort !== undefined) worker.reasoningEffort = normalized.reasoningEffort;
 
-      await this.persistSession(session);
+      try {
+        await this.persistSession(session);
+      } catch (error) {
+        // A refused write must not reach the next spawn or a later save.
+        Object.assign(worker, previous);
+        throw error;
+      }
       this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
 
       return this.workerManager.toPublicWorker(worker);

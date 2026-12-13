@@ -57,7 +57,7 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
     cleanupMemfs();
   });
 
-  async function createManager() {
+  async function createManager(assertSpawnCwdFn?: (cwd: string, username: string | null) => Promise<void>) {
     const module = (await import(`../session-manager.js?v=terminal-params-${++importCounter}`)) as typeof import('../session-manager.js');
     return module.SessionManager.create({
       sessionRepository,
@@ -69,6 +69,7 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: defaultRepositoryEnvLookup,
       sweepOrphanProcessesImpl: noopSweepOrphanProcessesImpl,
+      assertSpawnCwdFn,
     });
   }
 
@@ -167,6 +168,31 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       await manager.renameWorker(sessionId, workerId, 'Renamed');
 
       expect(await persistedWorker(sessionId, workerId)).toMatchObject({ name: 'Renamed', model: 'opus-x' });
+    });
+
+    it('restores the previous values and broadcasts nothing when the save fails', async () => {
+      const manager = await createManager();
+      const agent = await registerEffortAgent();
+      const { sessionId, workerId } = await createQuickSession(manager, agent.id, 'opus-x');
+      const onSessionUpdated = mock(() => {});
+      manager.setSessionLifecycleCallbacks({ onSessionUpdated });
+      const save = sessionRepository.save.bind(sessionRepository);
+      sessionRepository.save = async () => {
+        throw new Error('disk full');
+      };
+
+      await expect(
+        manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-y', reasoningEffort: 'high' }),
+      ).rejects.toThrow('disk full');
+
+      expect(onSessionUpdated).not.toHaveBeenCalled();
+      const inMemory = agentWorkerOf(manager.getSession(sessionId)!);
+      expect(inMemory.model).toBe('opus-x');
+      expect(inMemory).not.toHaveProperty('reasoningEffort');
+
+      sessionRepository.save = save;
+      await manager.renameWorker(sessionId, workerId, 'Renamed');
+      expect(await persistedWorker(sessionId, workerId)).toMatchObject({ model: 'opus-x', reasoningEffort: null });
     });
 
     it('refuses a plain terminal worker, an embedded-agent worker and an unknown id', async () => {
@@ -325,6 +351,49 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
 
       expect(ptyFactory.spawn.mock.calls.length).toBeGreaterThan(spawns);
       expect(lastSpawnCommand()).toContain("--model 'opus-x'");
+    });
+
+    /** Start a restart and stop it inside the new worker's activation. */
+    async function restartHeldInActivation(differentAgent: boolean) {
+      let holding = false;
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const manager = await createManager(async () => {
+        if (!holding) return;
+        entered.resolve();
+        await release.promise;
+      });
+      const agent = await registerEffortAgent();
+      const { sessionId, workerId } = await createQuickSession(manager);
+      holding = true;
+      const restart = manager.restartAgentWorker(sessionId, workerId, 'fresh', differentAgent ? agent.id : undefined);
+      await entered.promise;
+      const finish = () => {
+        release.resolve();
+        return restart;
+      };
+      return { manager, sessionId, workerId, finish };
+    }
+
+    it('keeps a value written while the restart activation is pending', async () => {
+      const { manager, sessionId, workerId, finish } = await restartHeldInActivation(false);
+
+      await manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-x' });
+      const restarted = await finish();
+
+      expect(restarted).toMatchObject({ model: 'opus-x' });
+      expect(agentWorkerOf(manager.getSession(sessionId)!).model).toBe('opus-x');
+      expect((await persistedWorker(sessionId, workerId)).model).toBe('opus-x');
+    });
+
+    it('does not carry a value written during a restart to a different agent', async () => {
+      const { manager, sessionId, workerId, finish } = await restartHeldInActivation(true);
+
+      await manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-x' });
+      const restarted = await finish();
+
+      expect(restarted).not.toHaveProperty('model');
+      expect((await persistedWorker(sessionId, workerId)).model).toBeNull();
     });
 
     it('drops the override when the worker restarts with a different agent', async () => {

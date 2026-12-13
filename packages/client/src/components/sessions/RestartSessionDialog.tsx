@@ -12,7 +12,7 @@ import {
 import { restartAgentWorker, restartWorkerAsEmbeddedAgent, getSession } from '../../lib/api';
 import { UnifiedAgentSelector, useResolvedEmbeddedAgentId, type AgentSelection } from '../AgentSelector';
 import { useResolvedAgentId } from '../../hooks/useAgents';
-import { findRestartTargetWorker } from './restartTarget';
+import { findRestartTargetWorker } from './restart-target';
 
 export interface RestartSessionDialogProps {
   open: boolean;

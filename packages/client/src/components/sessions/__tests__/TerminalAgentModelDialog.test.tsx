@@ -82,7 +82,8 @@ describe('TerminalAgentModelDialog', () => {
     await user.click(save());
 
     await waitFor(() => expect(patchBodies).toEqual([{ model: 'sonnet' }]));
-    await waitFor(() => expect(save()).toBeTruthy());
+    // The button reads "Save" again only once the request has finished.
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save' }) !== null).toBe(true));
     expect(screen.getByText('Model: opus')).toBeTruthy();
     expect(onOpenChange).not.toHaveBeenCalled();
 

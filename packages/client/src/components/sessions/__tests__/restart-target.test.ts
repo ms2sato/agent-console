@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import type { Worker } from '@agent-console/shared';
-import { findRestartTargetWorker, type RestartTargetWorker } from '../restartTarget';
+import { findRestartTargetWorker, type RestartTargetWorker } from '../restart-target';
 import { createTerminalAgentWorker } from '../../../test/terminal-agent-fixtures';
 
 const shell: Worker = { id: 'shell', type: 'terminal', name: 'Shell', createdAt: 'x', activated: true };

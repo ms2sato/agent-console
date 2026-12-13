@@ -833,6 +833,14 @@ export class WorkerLifecycleManager {
       return null;
     }
 
+    // A parameter write during the awaits above lands on the worker object
+    // being replaced; carry it over. An agent change keeps its reset.
+    const replacedWorker = currentSession.workers.get(workerId);
+    if (!isAgentChanged && replacedWorker?.type === 'agent') {
+      newWorker.model = replacedWorker.model;
+      newWorker.reasoningEffort = replacedWorker.reasoningEffort;
+    }
+
     currentSession.workers.set(workerId, newWorker);
     await this.deps.persistSession(currentSession);
 

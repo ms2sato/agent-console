@@ -7,7 +7,7 @@ import { PauseSessionDialog } from './sessions/PauseSessionDialog';
 import { EndSessionDialog } from './sessions/EndSessionDialog';
 import { InitialPromptDialog } from './sessions/InitialPromptDialog';
 import { TerminalAgentModelDialog } from './sessions/TerminalAgentModelDialog';
-import { findRestartTargetWorker, useModelMenuWorker } from './sessions/restartTarget';
+import { findRestartTargetWorker, useModelMenuWorker } from './sessions/restart-target';
 import { hasAgentWorker, type ConvertToSharedRequest } from './sessions/convertToShared';
 import { useConvertToSharedEligibility } from './sessions/hooks/useConvertToSharedEligibility';
 import type { AgentSelection } from './AgentSelector';
