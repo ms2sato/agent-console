@@ -34,6 +34,7 @@ import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ExecuteHookCommand, SessionManager, WorkerReadinessConfig } from '../session-manager.js';
 import { WORKER_READY_CAP_MS, WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_SETTLE_MS } from '../session-manager.js';
+import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
 
@@ -1129,6 +1130,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   });
 
   afterEach(async () => {
+    setSystemTime();
     await closeDatabase();
     cleanupMemfs();
     delete process.env.AGENT_CONSOLE_HOME;
@@ -1138,6 +1140,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
   /** Loop processes that cancel their turn (`idle`) and exit when told to shut down. */
   function fakeLoops() {
+    /** While `holdExit` is true a shutdown is only recorded; `release` then completes it. */
+    const stop: { holdExit: boolean; release?: () => void } = { holdExit: false };
     const children: Array<{ texts: string[]; push: (event: object) => void }> = [];
     const spawn: SpawnAsUserFn = () => {
       let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
@@ -1161,8 +1165,12 @@ describe('SessionManager: a queued notification of an embedded worker across a s
           const command = JSON.parse(String(chunk)) as { type: string; text?: string };
           if (command.type === 'user-message') texts.push(command.text ?? '');
           if (command.type === 'shutdown') {
-            push({ v: 1, type: 'state', state: 'idle' });
-            exit();
+            const finish = () => {
+              push({ v: 1, type: 'state', state: 'idle' });
+              exit();
+            };
+            if (stop.holdExit) stop.release = finish;
+            else finish();
           }
           return 0;
         },
@@ -1173,7 +1181,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       const subprocess: FakeSubprocess = { pid: 7000 + children.length, exited, stdin, stdout, stderr, kill: exit };
       return toSpawnAsUserResult({ subprocess, stdin, elevated: false });
     };
-    return { children, spawn };
+    return { children, spawn, stop };
   }
 
   async function busyWorker(
@@ -1298,12 +1306,99 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect(service.getHeldNotificationCount(workerId)).toBe(0);
   });
 
+  // The assertions on the replacement process pass with the production files of
+  // cbc1197b too; the stored-kinds assertion failed on 66fdf1f1.
   it('a kind the pause disposition drops is dropped at the hand-over too', async () => {
-    const { manager, sessionId } = await busyWorker([TIMER_PARAMS, messageParams('/messages/q1.md')]);
+    const { manager, loops, sessionId } = await busyWorker([TIMER_PARAMS, messageParams('/messages/q1.md')]);
 
     await manager.pauseSession(sessionId);
 
     expect((await rowsOf(sessionId)).map((r) => r.kind)).toEqual(['internal-message']);
+
+    await manager.resumeSession(sessionId);
+    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    await settle();
+    // `ready` and a turn's end give the replacement the chance to drain its queue.
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await settle();
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('Message from session sender');
+    expect(loops.children[1].texts[0]).not.toContain('timerId=t1');
+  });
+
+  /**
+   * N1 is queued at 10:00, N2 reaches the pausing session directly at 10:01,
+   * and the stopping process exits (handing N1 over) at 10:02.
+   */
+  async function directArrivalBeforeHandOver(beforeExit?: (sessionId: string, workerId: string) => Promise<void>) {
+    setSystemTime(new Date('2026-01-01T10:00:00.000Z'));
+    const context = await busyWorker([messageParams('/messages/queued.md')]);
+    const { manager, loops, sessionId, workerId } = context;
+    loops.stop.holdExit = true;
+    const pausing = manager.pauseSession(sessionId);
+    await until(() => loops.stop.release !== undefined);
+    setSystemTime(new Date('2026-01-01T10:01:00.000Z'));
+    await beforeExit?.(sessionId, workerId);
+    await manager.deliverWorkerNotification(sessionId, workerId, messageParams('/messages/direct.md'), {
+      sourceId: 'direct',
+    });
+    setSystemTime(new Date('2026-01-01T10:02:00.000Z'));
+    loops.stop.release!();
+    await pausing;
+    return context;
+  }
+
+  // Fails with the production files of cbc1197b: the handed-over row got the
+  // time of the hand-over (10:02) and sorted after the direct arrival.
+  it('a queued notification is listed before a direct arrival that came after it', async () => {
+    const { manager, loops, sessionId } = await directArrivalBeforeHandOver();
+
+    expect((await rowsOf(sessionId)).map((r) => [r.sourceId, r.createdAt])).toEqual([
+      ['source-0', '2026-01-01T10:00:00.000Z'],
+      ['direct', '2026-01-01T10:01:00.000Z'],
+    ]);
+
+    await manager.resumeSession(sessionId);
+    await until(() => (loops.children[1]?.texts.length ?? 0) > 0);
+    await settle();
+    const deferredDir = manager.getPathResolverForSessionId(sessionId)!.getDeferredDir();
+    const [file] = fs.readdirSync(deferredDir);
+    const digest = fs.readFileSync(`${deferredDir}/${file}`, 'utf-8');
+    expect(digest).toContain('/messages/queued.md');
+    expect(digest.indexOf('/messages/queued.md')).toBeLessThan(digest.indexOf('/messages/direct.md'));
+  });
+
+  // Fails with the production files of cbc1197b: the handed-over row was the
+  // newest, so a row queued after it (`filler-0`) was evicted in its place.
+  it('with the cap reached, the row evicted is the one queued first', async () => {
+    const repository = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+    const { sessionId } = await directArrivalBeforeHandOver(async (id, workerId) => {
+      // One below the cap, so the direct arrival fills it.
+      for (let i = 0; i < MAX_DEFERRED_NOTIFICATIONS_PER_SESSION - 1; i++) {
+        await repository.insert(
+          {
+            id: `filler-${i}`,
+            sessionId: id,
+            workerId,
+            kind: 'internal-message',
+            sourceId: `filler-${i}`,
+            paramsJson: JSON.stringify(messageParams()),
+            replyToSessionId: null,
+            createdAt: '2026-01-01T10:00:30.000Z',
+          },
+          MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
+        );
+      }
+    });
+
+    const sources = (await rowsOf(sessionId)).map((r) => r.sourceId);
+    expect(sources).toHaveLength(MAX_DEFERRED_NOTIFICATIONS_PER_SESSION);
+    expect(sources).not.toContain('source-0');
+    expect(sources).toContain('filler-0');
+    expect(sources).toContain('direct');
   });
 
   it('a restart to another embedded definition delivers the queue once to the new process', async () => {

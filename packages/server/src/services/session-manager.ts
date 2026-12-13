@@ -1362,7 +1362,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string },
+    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string },
   ): Promise<WorkerNotificationResult | null> {
     const worker = this.sessions.get(sessionId)?.workers.get(workerId);
     if (!worker || !canReceiveNotifications(this.workerManager.toPublicWorker(worker))) return null;
@@ -1425,7 +1425,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string },
+    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string },
     pausedAt: string | undefined,
   ): Promise<WorkerNotificationResult | null> {
     const repository = this.deferredNotificationRepository;
@@ -1440,7 +1440,8 @@ export class SessionManager {
           sourceId: opts.sourceId ?? null,
           paramsJson: JSON.stringify(params),
           replyToSessionId: opts.replyToSessionId ?? null,
-          createdAt: new Date().toISOString(),
+          // A queued notification keeps the time it was queued.
+          createdAt: opts.queuedAt ?? new Date().toISOString(),
         },
         MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
         CONVERSION_SENDER,

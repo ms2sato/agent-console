@@ -7622,9 +7622,8 @@ describe('EmbeddedAgentWorkerService — a queued notification and a mid-turn st
  * Only because `getHeldNotificationCount` did not exist there, so they say
  * nothing about that build's behavior:
  * - "a ready reported after a shutdown request writes no inherited notification"
- * - "an evicted exit keeps the queue for the next activation"
+ * - "the exit policy for the evicted reason keeps the queue for the next activation"
  * - "a next activation failing before it has a runtime keeps nothing"
- * - "a restart whose activation fails after spawning delivers to no one and throws only the activation error"
  */
 describe('EmbeddedAgentWorkerService — a queued notification across incarnations (#2472)', () => {
   const READY_LINE = `${JSON.stringify({ v: 1, type: 'ready' })}\n`;
@@ -7684,6 +7683,8 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     await settle();
   }
 
+  // Also the case where the activation's save resolves before `ready`; passes
+  // with the production files of cbc1197b too (unchanged behavior).
   it('a restart delivers one queued notification once, after ready', async () => {
     const { h, fake } = await busyWorker(['queued-one']);
 
@@ -7790,9 +7791,10 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
   });
 
-  // `evicting` is set by hand: eviction commits only with no turn active, and the
-  // `idle` that ends a turn flushes the queue, so no public path evicts with one.
-  it('an evicted exit keeps the queue for the next activation', async () => {
+  // Exit-policy coverage, not eviction coverage: `evicting` is set by hand.
+  // Eviction commits only with no turn active, and the `idle` that ends a turn
+  // flushes the queue, so no public path evicts with one.
+  it('the exit policy for the evicted reason keeps the queue for the next activation', async () => {
     const { h } = await busyWorker(['queued-one']);
     h.deps.isSessionPausing = () => false;
     getRuntimesForTest(h.service).get(h.workerId)!.evicting = true;
@@ -7831,18 +7833,177 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(fake.children).toHaveLength(1);
   });
 
-  it('a restart whose activation fails after spawning delivers to no one and throws only the activation error', async () => {
-    const { h, fake } = await busyWorker(['queued-one']);
-    const failure = new Error('persist failed');
-    h.persistSession.mockImplementation(async () => {
-      if (fake.children.length === 2) throw failure;
+  /** Hold the replacement's activation save open until the test settles it. */
+  function holdReplacementSave(h: ReturnType<typeof setup>, fake: ReturnType<typeof makeMultiChildFakeSpawn>) {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const save = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
     });
+    let held = false;
+    h.persistSession.mockImplementation(async () => {
+      if (held || fake.children.length !== 2) return;
+      held = true;
+      await save;
+    });
+    return { resolve, reject, isHeld: () => held };
+  }
 
-    await expect(h.service.restartIfActive(h.sessionId, h.workerId)).rejects.toBe(failure);
+  /** The texts of the persisted `user-message` rows that carry a queued notification. */
+  const queuedRows = (bufferOutput: ReturnType<typeof mock>) =>
+    appendedLines(bufferOutput)
+      .map((line) => JSON.parse(line) as { type: string; text?: string })
+      .filter((event) => event.type === 'user-message' && event.text?.includes('queued-'))
+      .map((event) => event.text);
+
+  /** Restart a busy worker and stop at the replacement's pending save. */
+  async function pendingRestart(queued: string[], opts: Parameters<typeof setup>[0] = {}) {
+    const context = await busyWorker(queued, opts);
+    const save = holdReplacementSave(context.h, context.fake);
+    const restarted = context.h.service.restartIfActive(context.h.sessionId, context.h.workerId);
+    // A rejection is asserted by the test, later than it can happen.
+    restarted.catch(() => {});
+    await waitFor(save.isHeld);
+    return { ...context, save, restarted, next: context.fake.children[1] };
+  }
+
+  // Fails with the production files of cbc1197b: `ready` wrote `queued-one` to
+  // the process that is then rolled back.
+  it('a restart whose save fails after ready writes nothing inherited and throws only the activation error', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+    const failure = new Error('persist failed');
+
+    save.reject(failure);
+
+    await expect(restarted).rejects.toBe(failure);
+    await settle();
+    expect(textsTo(next)).toEqual([]);
+    expect(queuedRows(h.bufferOutput)).toEqual([]);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+  });
+
+  // Fails with the production files of cbc1197b: the `idle` of the initial
+  // prompt's turn delivered `queued-one` while the save was pending.
+  it('delivers inherited notifications once, in order, after the initial prompt and the completed activation', async () => {
+    const { save, restarted, next } = await pendingRestart(['queued-one', 'queued-two'], {
+      initialPrompt: 'the initial prompt',
+      deliverInitialPromptOnActivation: true,
+    });
+    await push(next, READY_LINE);
+    await push(next, IDLE_LINE);
+    expect(textsTo(next)).toEqual(['the initial prompt']);
+
+    save.resolve();
+    await restarted;
+    await settle();
+    await push(next, IDLE_LINE);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(3);
+    expect(textsTo(next)[1]).toContain('queued-one');
+    expect(textsTo(next)[2]).toContain('queued-two');
+  });
+
+  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // `ready`, before the activation completed.
+  it('a notification arriving between ready and completion is delivered after the inherited ones', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('queued-late'))).toEqual({
+      ok: true,
+      queued: true,
+    });
+    expect(textsTo(next)).toEqual([]);
+
+    save.resolve();
+    await restarted;
+    await settle();
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(2);
+    expect(textsTo(next)[0]).toContain('queued-one');
+    expect(textsTo(next)[1]).toContain('queued-late');
+  });
+
+  // Fails with the production files of cbc1197b: the entry was in the runtime
+  // that the rollback removed, after being written on `ready`.
+  it('a save refused for a pause after ready keeps the inherited notifications', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+
+    save.reject(new SessionPausingError(h.sessionId));
+
+    await expect(restarted).rejects.toBeInstanceOf(SessionPausingError);
+    expect(textsTo(next)).toEqual([]);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+  });
+
+  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // `ready`, so one entry was left instead of two.
+  it('a shutdown between ready and completion keeps inherited and later notifications once each', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+    await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('queued-late'));
+    exitOnShutdown(next);
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+    save.resolve();
+    await restarted;
     await settle();
 
-    expect(textsTo(fake.children[1])).toEqual([]);
+    expect(textsTo(next)).toEqual([]);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(2);
+  });
+
+  // Fails with the production files of cbc1197b (`queued-one` was written on
+  // `ready`), and when `releaseInheritedQueue` stops checking
+  // `shutdownRequested`.
+  it('an activation completing while a shutdown is pending writes no inherited notification', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+    const stopping = h.service.deactivate(h.sessionId, h.workerId);
+
+    save.resolve();
+    await restarted;
+    await settle();
+
+    expect(textsTo(next)).toEqual([]);
+    next.simulateExit(0);
+    await stopping;
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+  });
+
+  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // `ready`.
+  it('an unexpected exit between ready and completion drops the inherited notifications', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+
+    next.simulateExit(1);
+    await settle();
+    save.resolve();
+    await restarted;
+    await settle();
+
+    expect(textsTo(next)).toEqual([]);
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+  });
+
+  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // `ready`.
+  it('a discard between ready and completion leaves nothing to deliver', async () => {
+    const { h, save, restarted, next } = await pendingRestart(['queued-one']);
+    await push(next, READY_LINE);
+
+    h.service.discardHeldNotifications(h.workerId);
+    save.resolve();
+    await restarted;
+    await settle();
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toEqual([]);
   });
 
   // Failed with the production files of 66fdf1f1 only because

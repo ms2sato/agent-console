@@ -526,7 +526,7 @@ export interface EmbeddedAgentWorkerServiceDeps {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: QueuedNotificationOptions,
+    opts: QueuedNotificationOptions & { queuedAt: string },
   ) => Promise<boolean>;
 }
 
@@ -539,6 +539,8 @@ export interface QueuedNotificationOptions {
 interface QueuedNotification {
   params: PtyNotificationParams;
   opts: QueuedNotificationOptions;
+  /** ISO 8601 time the entry was queued; a stored entry keeps it. */
+  queuedAt: string;
 }
 
 interface HeldNotifications {
@@ -835,11 +837,15 @@ interface Runtime {
    */
   pendingNotifications: QueuedNotification[];
   /**
-   * True from activation until `ready` when this incarnation inherited
-   * notifications from the previous one. While true, the queue is not flushed
-   * on `idle` and a new notification queues behind the inherited ones.
+   * True while this incarnation's inherited notifications are still in
+   * `heldNotifications`. While true, the queue is not flushed on `idle` and a
+   * new notification queues behind the inherited ones.
    */
-  holdQueueUntilReady: boolean;
+  holdsInheritedQueue: boolean;
+  /** `ready` was reported and the initial-prompt delivery has been tried. */
+  readyHandled: boolean;
+  /** `activate` can no longer roll this process back. */
+  activationCompleted: boolean;
   /**
    * Last STDERR_TAIL_CAP characters (UTF-16 code units, not bytes and not an
    * overall wire-size bound -- JSON-escaping can inflate the serialized size
@@ -1788,8 +1794,6 @@ export class EmbeddedAgentWorkerService {
       this.writeCommand(stdin, initCommand);
 
       // Step 7: start readers, register the exit observer, and mark idle.
-      const inherited = this.heldNotifications.get(workerId)?.entries ?? [];
-      this.heldNotifications.delete(workerId);
       const runtime: Runtime = {
         ctx,
         turnActive: false,
@@ -1815,8 +1819,10 @@ export class EmbeddedAgentWorkerService {
           sessionOwner: createdByUserId,
         },
         credentialSourceLogged: false,
-        pendingNotifications: inherited,
-        holdQueueUntilReady: inherited.length > 0,
+        pendingNotifications: [],
+        holdsInheritedQueue: (this.heldNotifications.get(workerId)?.entries.length ?? 0) > 0,
+        readyHandled: false,
+        activationCompleted: false,
         stderrTail: '',
         projectDiscovery: null,
         sandboxConfig,
@@ -1900,6 +1906,10 @@ export class EmbeddedAgentWorkerService {
           CREDENTIAL_SOURCE_LOG_MESSAGE,
         );
       }
+
+      // Activation is complete: nothing from here on rolls the process back.
+      runtime.activationCompleted = true;
+      if (runtime.holdsInheritedQueue) await this.releaseInheritedQueue(runtime);
     } catch (err) {
       // Revoke the minted token and tear down any spawned subprocess so the
       // failed activation leaves no orphaned token or process.
@@ -2138,6 +2148,46 @@ export class EmbeddedAgentWorkerService {
   }
 
   /**
+   * Empty the runtime's queue: inherited entries not yet released come first,
+   * then what queued behind them. Over the cap the oldest are dropped.
+   */
+  private takeQueue(runtime: Runtime): QueuedNotification[] {
+    const queued = runtime.pendingNotifications;
+    runtime.pendingNotifications = [];
+    if (!runtime.holdsInheritedQueue) return queued;
+    runtime.holdsInheritedQueue = false;
+    const { workerId } = runtime.ctx;
+    const inherited = this.heldNotifications.get(workerId)?.entries ?? [];
+    this.heldNotifications.delete(workerId);
+    const all = [...inherited, ...queued];
+    for (const dropped of all.splice(0, Math.max(0, all.length - MAX_PENDING_NOTIFICATIONS))) {
+      logger.warn({ workerId, droppedKind: dropped.params.kind }, 'Notification queue overflow, dropping oldest');
+    }
+    return all;
+  }
+
+  /**
+   * Move the inherited entries from the holding place into the runtime's queue
+   * and start delivering, once the process has reported `ready` AND the
+   * activation has completed; the later of the two calls does the work. Never
+   * throws: it runs inside the activation's try block.
+   */
+  private async releaseInheritedQueue(runtime: Runtime): Promise<void> {
+    if (!runtime.holdsInheritedQueue || !runtime.readyHandled || !runtime.activationCompleted) return;
+    const { sessionId, workerId } = runtime.ctx;
+    // A stopping or exited process takes nothing: `handleExit` settles the entries.
+    if (runtime.shutdownRequested || runtime.exitObserved) return;
+    runtime.pendingNotifications = this.takeQueue(runtime);
+    // With a turn already active, its `idle` delivers them.
+    if (runtime.turnActive) return;
+    try {
+      await this.flushPendingNotification(runtime, sessionId, workerId);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'Failed to deliver an inherited notification');
+    }
+  }
+
+  /**
    * Shared admission/write/append logic for both `sendUserMessage` and
    * `sendSystemNotification` (a pure extraction -- no behavior change to the
    * pre-existing sendUserMessage path). Admission is
@@ -2168,7 +2218,7 @@ export class EmbeddedAgentWorkerService {
        * this, so a busy worker still rejects a human message exactly as
        * before this queue existed.
        */
-      queueOnBusy?: QueuedNotification;
+      queueOnBusy?: Omit<QueuedNotification, 'queuedAt'>;
     } = {},
   ): Promise<SendUserMessageResult> {
     const failure = await this.ensureDeliverable(sessionId, workerId);
@@ -2190,8 +2240,11 @@ export class EmbeddedAgentWorkerService {
       return { ok: false, code: 'NOT_ACTIVATED', error: 'not activated' };
     }
     const stdin = worker.stdin;
-    if (opts.queueOnBusy && (runtime.turnActive || runtime.holdQueueUntilReady)) {
-      this.enqueuePendingNotification(runtime, workerId, opts.queueOnBusy);
+    if (opts.queueOnBusy && (runtime.turnActive || runtime.holdsInheritedQueue)) {
+      this.enqueuePendingNotification(runtime, workerId, {
+        ...opts.queueOnBusy,
+        queuedAt: new Date().toISOString(),
+      });
       return { ok: true, queued: true };
     }
     if (runtime.turnActive) {
@@ -2943,7 +2996,7 @@ export class EmbeddedAgentWorkerService {
         // `turnActive` back to true when it delivers.
         // A stopping loop reports `idle` for the turn it cancels: nothing is
         // written into it, and the queue is left for `handleExit`.
-        if (!runtime.shutdownRequested && !runtime.holdQueueUntilReady) {
+        if (!runtime.shutdownRequested && !runtime.holdsInheritedQueue) {
           await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
         }
       }
@@ -2957,16 +3010,12 @@ export class EmbeddedAgentWorkerService {
     // (d): deliver the session's initialPrompt as this worker's first user
     // message, exactly once, right after the loop reports readiness.
     if (event.type === 'ready') {
-      const inheritedQueue = runtime.holdQueueUntilReady;
       try {
         await this.maybeDeliverInitialPrompt(ctx);
       } finally {
-        runtime.holdQueueUntilReady = false;
-      }
-      // Inherited notifications go after the initial prompt; with a turn
-      // already active, its `idle` delivers them.
-      if (inheritedQueue && !runtime.turnActive && !runtime.shutdownRequested) {
-        await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
+        runtime.readyHandled = true;
+        // Inherited notifications go after the initial prompt.
+        if (runtime.holdsInheritedQueue) await this.releaseInheritedQueue(runtime);
       }
 
       // Transcript Restore completion (#1205): a successful restore leaves
@@ -3603,8 +3652,7 @@ export class EmbeddedAgentWorkerService {
     // The queue leaves the runtime before any `await`: a concurrent
     // `deactivate` returns as soon as `worker.subprocess` is null, so a
     // deletion's discard must not be followed by entries reappearing.
-    const pending = runtime.pendingNotifications;
-    runtime.pendingNotifications = [];
+    const pending = this.takeQueue(runtime);
     let toStore: HeldNotifications | null = null;
     if (pending.length > 0) {
       if (reason === 'unexpected') {
@@ -3788,7 +3836,7 @@ export class EmbeddedAgentWorkerService {
         held.sessionId,
         workerId,
         entry.params,
-        entry.opts,
+        { ...entry.opts, queuedAt: entry.queuedAt },
       );
       const index = held.entries.indexOf(entry);
       if (!failed && index !== -1) held.entries.splice(index, 1);
