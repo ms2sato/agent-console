@@ -5100,6 +5100,7 @@ interface FakeChild {
   pushStderr: (s: string) => void;
   simulateExit: (code: number) => void;
   setOnKill: (fn: (signal: number) => void) => void;
+  setOnStdinWrite: (fn: (chunk: string) => void) => void;
 }
 
 interface MultiChildFakeSpawn {
@@ -5115,6 +5116,7 @@ function makeMultiChildFakeSpawn(): MultiChildFakeSpawn {
     const stdinWrites: string[] = [];
     const killSignals: number[] = [];
     let onKill: ((signal: number) => void) | undefined;
+    let onStdinWrite: ((chunk: string) => void) | undefined;
     let resolveExited!: (code: number) => void;
     const exited = new Promise<number>((resolve) => {
       resolveExited = resolve;
@@ -5123,9 +5125,9 @@ function makeMultiChildFakeSpawn(): MultiChildFakeSpawn {
       write: (chunk) => {
         // Real FileSink.write also accepts SharedArrayBuffer; this fixture is only
         // ever driven with string/Uint8Array chunks in practice, so narrow the cast.
-        stdinWrites.push(
-          typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk as Uint8Array)
-        );
+        const text = typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk as Uint8Array);
+        stdinWrites.push(text);
+        onStdinWrite?.(text);
         return 0;
       },
       end: () => 0,
@@ -5158,6 +5160,9 @@ function makeMultiChildFakeSpawn(): MultiChildFakeSpawn {
       },
       setOnKill: (f) => {
         onKill = f;
+      },
+      setOnStdinWrite: (f) => {
+        onStdinWrite = f;
       },
     });
     const result: Pick<SpawnAsUserResult, 'elevated'> & { subprocess: FakeSubprocess; stdin: FakeFileSink } = {
@@ -7512,6 +7517,90 @@ describe('EmbeddedAgentWorkerService — saves refused because the session is pa
         errorSpy.mockRestore();
         infoSpy.mockRestore();
       }
+    });
+  }
+});
+
+/**
+ * A stop in the middle of a turn: the loop cancels the turn and reports `idle`
+ * before it exits, while the subprocess is still set. A notification queued for
+ * that turn must not be handed to it.
+ *
+ * Failed on unmodified main (66fdf1f1), all six:
+ * - "pause: writes nothing to the process after the shutdown command"
+ * - "pause: persists no user-message row for the queued notification"
+ * - "pause: does not tell the parent a turn was interrupted"
+ * - "restart: writes nothing to the process after the shutdown command"
+ * - "restart: persists no user-message row for the queued notification"
+ * - "restart: does not tell the parent a turn was interrupted"
+ *
+ * The negative control (a normal turn-end `idle` still flushes) is "q1" in the
+ * sendSystemNotification block. Idle eviction has no case here: it commits only
+ * with no turn active, and the queue is flushed by the `idle` that ends a turn.
+ */
+describe('EmbeddedAgentWorkerService — a queued notification and a mid-turn stop (#2472)', () => {
+  const QUEUED: PtyNotificationParams = {
+    kind: 'internal-timer',
+    tag: 'internal:timer',
+    fields: {
+      timerId: 'queued-at-stop',
+      action: 'check the build',
+      fireCount: '1',
+      nextIntervalSeconds: '60',
+      nextFireAt: '2026-01-01T00:01:00.000Z',
+    },
+    intent: 'inform',
+  };
+
+  // `deactivate` is what a pause calls for an embedded worker.
+  const STOPS = [
+    ['pause', (h: Harness) => h.service.deactivate(h.sessionId, h.workerId)],
+    ['restart', (h: Harness) => h.service.restartIfActive(h.sessionId, h.workerId)],
+  ] as const;
+
+  async function stopMidTurnWithQueuedNotification(stop: (h: Harness) => Promise<unknown>) {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({
+      spawnAsUserFnOverride: fake.fn,
+      everActivated: true,
+      parentSessionId: 'parent-session',
+      parentWorkerId: 'parent-worker',
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+    const child = fake.children[0];
+    await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, QUEUED)).toEqual({
+      ok: true,
+      queued: true,
+    });
+    child.setOnStdinWrite((chunk) => {
+      if (!chunk.includes('"shutdown"')) return;
+      child.pushStdout(IDLE_LINE);
+      child.simulateExit(0);
+    });
+
+    await stop(h);
+
+    const writes = child.stdinWrites.map((w) => JSON.parse(w) as { type: string });
+    const shutdownAt = writes.findIndex((w) => w.type === 'shutdown');
+    expect(shutdownAt).toBeGreaterThanOrEqual(0);
+    return { h, afterShutdown: writes.slice(shutdownAt + 1) };
+  }
+
+  for (const [name, stop] of STOPS) {
+    it(`${name}: writes nothing to the process after the shutdown command`, async () => {
+      const { afterShutdown } = await stopMidTurnWithQueuedNotification(stop);
+      expect(afterShutdown).toEqual([]);
+    });
+
+    it(`${name}: persists no user-message row for the queued notification`, async () => {
+      const { h } = await stopMidTurnWithQueuedNotification(stop);
+      expect(appendedLines(h.bufferOutput).filter((line) => line.includes('queued-at-stop'))).toEqual([]);
+    });
+
+    it(`${name}: does not tell the parent a turn was interrupted`, async () => {
+      const { h } = await stopMidTurnWithQueuedNotification(stop);
+      expect(h.deliverWorkerNotification).not.toHaveBeenCalled();
     });
   }
 });
