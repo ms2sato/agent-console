@@ -19,11 +19,10 @@ import type {
 import {
   isPtyBackedWorker,
   canReceiveNotifications,
-  PTY_NOTIFICATION_KINDS,
   EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES,
   EMBEDDED_AGENT_IMAGE_MIME_TYPES,
 } from '@agent-console/shared';
-import type { PausedSession, PtyNotificationKind } from '@agent-console/shared';
+import type { PausedSession } from '@agent-console/shared';
 import type {
   PersistedSession,
 } from '../repositories/persisted-types.js';
@@ -64,7 +63,9 @@ import { substituteVariables } from '../lib/template-variables.js';
 import { getConfigDir, getServerPid } from '../lib/config.js';
 import { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
-import { composeDeferredReadMore, composePausedDigest, type PausedDigestEntry } from '../lib/paused-digest.js';
+import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
+import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams } from './conversion-trust-hold.js';
+import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
 import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
@@ -253,6 +254,8 @@ interface SessionManagerOptions {
   deferredNotificationRepository?: DeferredWorkerNotificationRepository;
   /** Overrides for the agent-worker readiness gate ({@link SessionManager.waitForWorkerReady}); production uses the defaults. */
   readiness?: Partial<WorkerReadinessConfig>;
+  /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
+  conversionTrustHold?: ConversionTrustHoldSeams;
   /**
    * Human TODO list repository. Session deletion withdraws the session's open
    * session-scoped items through it. Optional: callers that never hold TODO items omit it.
@@ -464,15 +467,6 @@ function isPausedRow(persisted: PersistedSession): boolean {
   return (persisted.serverPid === null || persisted.serverPid === undefined) && persisted.recoveryState !== 'orphaned';
 }
 
-function parseStoredParams(paramsJson: string): PtyNotificationParams | null {
-  try {
-    const parsed: unknown = JSON.parse(paramsJson);
-    return typeof parsed === 'object' && parsed !== null ? (parsed as PtyNotificationParams) : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Write the read-more file atomically, creating its directory through the trusted-dir walker. */
 async function writeDeferredReadMore(resolver: SessionDataPathResolver, filePath: string, content: string): Promise<void> {
   await writeFileInTrustedDir(resolver.getTrustedRoot(), filePath, content);
@@ -494,6 +488,7 @@ export class SessionManager {
   /** Sessions whose deletion is in flight (set before the deletion service's first statement). */
   private readonly deleting = new Map<string, DeletionInFlight>();
   private webSocketCallbacks: WebSocketCallbacks | null = null;
+  private readonly conversionHolds: ConversionTrustHolds | null;
   private workerManager: WorkerManager;
   private workerLifecycleManager: WorkerLifecycleManager;
   private embeddedAgentWorkerService: EmbeddedAgentWorkerService;
@@ -653,6 +648,23 @@ export class SessionManager {
       capMs: options.readiness?.capMs ?? WORKER_READY_CAP_MS,
     };
     this.todoRepository = options.todoRepository ?? null;
+    this.conversionHolds = this.deferredNotificationRepository
+      ? new ConversionTrustHolds({
+          ...options.conversionTrustHold,
+          repository: this.deferredNotificationRepository,
+          todoRepository: this.todoRepository,
+          getSession: (id) => this.sessions.get(id),
+          isPausing: (id) => this.isPausing(id),
+          isSharedUserId: (userId) => this.sharedAccountLookup.isSharedUserId(userId),
+          resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
+          getRepositoryEnvVars: (id) => this.getWorkerRepositoryEnvVars(id),
+          spawnPty: (request) => userMode.spawnPty(request),
+          getPathResolver: (session) => this.getPathResolverForSession(session),
+          waitForWorkerReady: (sessionId, workerId) => this.waitForWorkerReady(sessionId, workerId),
+          writeInput: (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data),
+          broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
+        })
+      : null;
 
     // Embedded-agent subprocess lifecycle. Constructed before the
     // WorkerLifecycleManager / deletion / pause services so their
@@ -1082,6 +1094,8 @@ export class SessionManager {
       return message;
     }
 
+    if (this.conversionHolds?.isHeld(sessionId, toWorkerId)) throw new ConversionHoldRefusedError();
+
     const message: WorkerMessage = {
       id: crypto.randomUUID(),
       sessionId,
@@ -1215,6 +1229,15 @@ export class SessionManager {
     /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
     opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
   ): Promise<WorkerNotificationResult> {
+    // (0) A held worker takes nothing typed: every kind is stored, whatever its pause disposition.
+    const holds = this.conversionHolds;
+    if (holds?.isHeld(sessionId, workerId)) {
+      const held = await holds.storeWhileHeld(sessionId, workerId, () =>
+        this.deferWorkerNotification(sessionId, workerId, params, opts, undefined),
+      );
+      if (held) return held;
+    }
+
     // (1) A pause in flight: the session is still in memory with its workers
     // going down, so a live delivery would fail. Store what the disposition
     // table says to store; anything else keeps today's failure.
@@ -1350,6 +1373,7 @@ export class SessionManager {
           createdAt: new Date().toISOString(),
         },
         MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
+        CONVERSION_SENDER,
       );
     } catch (err) {
       logger.error({ sessionId, workerId, kind: params.kind, err }, 'Failed to store a deferred notification');
@@ -1423,6 +1447,12 @@ export class SessionManager {
       .filter((w) => canReceiveNotifications(this.workerManager.toPublicWorker(w)))
       .map((w) => w.id);
 
+    // A converted session's Claude Code terminals are held from here, before the wait.
+    const holds = this.conversionHolds;
+    const held = holds?.mightGate(live)
+      ? await holds.open(live, { pausedAt: pausedAt ?? null, resumedAt })
+      : [];
+
     // Readiness gate, even with nothing stored: only a PTY agent has a prompt to wait for
     // (waitForWorkerReady resolves at once for every other type).
     await Promise.all(capableWorkerIds.map((id) => this.waitForWorkerReady(sessionId, id)));
@@ -1433,9 +1463,17 @@ export class SessionManager {
     // (inserts a freshly built object) and the deletion rollback (puts back the SAME object);
     // pause deletes the entry and never re-inserts it, so identity changes on resume only. (A
     // completed pause also empties the map entry, which the identity check below treats as stale.)
-    if (this.isPausing(sessionId) || this.sessions.get(sessionId) !== live) return;
+    if (this.isPausing(sessionId) || this.sessions.get(sessionId) !== live) {
+      for (const hold of held) holds?.end(hold);
+      return;
+    }
 
-    const rows = await repository.listBySession(sessionId);
+    // A held worker's rows are delivered, and deleted, by its hold only.
+    await Promise.all(held.map((hold) => holds?.start(hold)));
+    // The look takes time: a pause that began meanwhile must find the other workers' rows still stored.
+    if (this.isPausing(sessionId) || this.sessions.get(sessionId) !== live) return;
+    const heldWorkerIds = new Set(held.map((hold) => hold.workerId));
+    const rows = (await repository.listBySession(sessionId)).filter((row) => !heldWorkerIds.has(row.workerId));
     if (rows.length === 0) return;
 
     const entries: PausedDigestEntry[] = [];
@@ -1444,21 +1482,12 @@ export class SessionManager {
       const ids = idsByWorker.get(row.workerId);
       if (ids) ids.push(row.id);
       else idsByWorker.set(row.workerId, [row.id]);
-      const params = parseStoredParams(row.paramsJson);
-      const kind = (PTY_NOTIFICATION_KINDS as readonly string[]).includes(row.kind) ? (row.kind as PtyNotificationKind) : null;
-      if (!params || !kind) {
+      const entry = toPausedDigestEntry(row);
+      if (!entry) {
         logger.warn({ sessionId, rowId: row.id, workerId: row.workerId, kind: row.kind }, 'Skipping a corrupt deferred notification; deleting it');
         continue;
       }
-      entries.push({
-        id: row.id,
-        workerId: row.workerId,
-        kind,
-        params,
-        sourceId: row.sourceId,
-        replyToSessionId: row.replyToSessionId,
-        createdAt: row.createdAt,
-      });
+      entries.push(entry);
     }
 
     const header = { pausedAt: pausedAt ?? rows[0].createdAt, resumedAt };
@@ -2472,7 +2501,9 @@ export class SessionManager {
 
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
-    return this.workerLifecycleManager.deleteWorker(sessionId, workerId);
+    const deleted = await this.workerLifecycleManager.deleteWorker(sessionId, workerId);
+    if (deleted) await this.conversionHolds?.forget(sessionId, workerId);
+    return deleted;
   }
 
   /** Attach callbacks for a WebSocket connection to a worker. */
@@ -2492,13 +2523,30 @@ export class SessionManager {
 
   /** Inject content into a worker's PTY as submitted input (CR conversion + delayed Enter; sends ESC first to cancel an active interactive prompt when the worker is in the asking state). */
   injectPtyMessage(sessionId: string, workerId: string, content: string): boolean {
+    if (this.dropsForHold(sessionId, workerId, content)) return false;
     const isAsking = this.getWorkerActivityState(sessionId, workerId) === 'asking';
     return this.ptyMessageInjectionService.injectMessage(sessionId, workerId, content, undefined, isAsking);
   }
 
   /** Write raw data to a worker's PTY (no CR conversion, no delayed Enter). */
   writePtyData(sessionId: string, workerId: string, data: string): boolean {
+    if (this.dropsForHold(sessionId, workerId, data)) return false;
     return this.writeWorkerInput(sessionId, workerId, data);
+  }
+
+  /** A process's response echo is not stored for a held worker: it is dropped. */
+  private dropsForHold(sessionId: string, workerId: string, text: string): boolean {
+    if (!this.conversionHolds?.isHeld(sessionId, workerId)) return false;
+    logger.warn(
+      { sessionId, workerId, bytes: Buffer.byteLength(text, 'utf-8') },
+      'Dropped a response echo for a worker waiting at its terminal prompt',
+    );
+    return true;
+  }
+
+  /** Server shutdown: end every held message, keeping its rows. */
+  disposeConversionHolds(): void {
+    this.conversionHolds?.dispose();
   }
 
   /** Resize a worker's PTY. */
@@ -2555,7 +2603,16 @@ export class SessionManager {
     branch?: string
   ): Promise<Worker | null> {
     this.assertNotPausingOrDeleting(sessionId);
-    return this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
+    const holds = this.conversionHolds;
+    const wasHeld = holds?.isHeld(sessionId, workerId) ?? false;
+    const worker = await this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
+    if (worker && holds) {
+      // Not awaited: the restart answers while the new CLI is still starting.
+      void holds.flushRestartedWorker(sessionId, workerId, wasHeld).catch((err: unknown) => {
+        logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
+      });
+    }
+    return worker;
   }
 
   /**
@@ -2571,7 +2628,9 @@ export class SessionManager {
     branch?: string
   ): Promise<Worker | null> {
     this.assertNotPausingOrDeleting(sessionId);
-    return this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch);
+    const worker = await this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch);
+    if (worker) await this.conversionHolds?.forget(sessionId, workerId);
+    return worker;
   }
 
   /** Restore a PTY worker, activating its PTY if needed after server restart. */

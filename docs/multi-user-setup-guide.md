@@ -1794,6 +1794,11 @@ repository has a shared account bound). Confirm `whoami` in the session
 terminal reports the shared account and the agent responds via the
 configured vendor.
 
+With Claude Code, the folder-trust prompt appears once per shared account
+and repository; answering yes in any session of that repository covers its
+worktrees (measured with Claude Code 2.1.346). After a conversion, the
+completion message is held until the prompt is answered in the terminal.
+
 ### 6. A conversion refused after an earlier attempt
 
 Converting a personal session to a shared one copies its conversation into

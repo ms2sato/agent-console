@@ -178,6 +178,16 @@ describe('SqliteDeferredWorkerNotificationRepository', () => {
       expect(ids[ids.length - 1]).toBe('r000');
     });
 
+    it('never evicts a row from the sender the caller keeps, and drops the oldest of the others', async () => {
+      const from = (sender: string) => JSON.stringify({ fields: { from: sender } });
+      await repo.insert(row({ id: 'kept', paramsJson: from('session-conversion'), createdAt: '2026-10-24T00:00:00.000Z' }), 2);
+      await repo.insert(row({ id: 'old', paramsJson: from('other'), createdAt: '2026-10-24T00:00:01.000Z' }), 2);
+
+      await repo.insert(row({ id: 'new', paramsJson: '{}', createdAt: '2026-10-24T00:00:02.000Z' }), 2, 'session-conversion');
+
+      expect((await repo.listBySession(SESSION)).map((r) => r.id)).toEqual(['kept', 'new']);
+    });
+
     it('counts per session: another session at the cap does not evict this one', async () => {
       await repo.insert(row({ id: 'other-1', sessionId: SENDER, workerId: 'sender-w' }), 1);
       await repo.insert(row({ id: 'a' }), 1);

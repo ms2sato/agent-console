@@ -42,7 +42,7 @@ interface Delivery {
 }
 
 /** The sender named on the message; not a session, so there is nothing to reply to. */
-const SENDER = 'session-conversion';
+export const SENDER = 'session-conversion';
 
 export interface QueuedConversionMessage {
   /** Settles when the message is stored; rejects when it could not be, or was discarded first. */

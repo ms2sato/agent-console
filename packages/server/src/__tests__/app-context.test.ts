@@ -241,6 +241,15 @@ describe('AppContext', () => {
       await shutdownAppContext(newContext);
     });
 
+    it('ends every held conversion message', async () => {
+      const context = await createTestContext();
+      const dispose = spyOn(context.sessionManager, 'disposeConversionHolds');
+
+      await shutdownAppContext(context);
+
+      expect(dispose).toHaveBeenCalledTimes(1);
+    });
+
     it('removes the output listener of a running prepare-for-conversion watch', async () => {
       const originalHome = process.env.AGENT_CONSOLE_HOME;
       // A recursive mkdir, not mkdtemp: another file in this process may have

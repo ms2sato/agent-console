@@ -28,6 +28,8 @@ import { isMultiUserAuthMode, type SpawnAsUserFn, type SpawnAsUserOpts } from '.
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE } from '../../services/embedded-agent-worker-service.js';
 import { serverConfig } from '../../lib/server-config.js';
+import { rootLogger } from '../../lib/logger.js';
+import { ConversionHoldRefusedError } from '../../services/conversion-trust-hold.js';
 import type { McpPermissionScope } from '../../lib/mcp-server-permissions.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
@@ -965,6 +967,48 @@ describe('Workers API', () => {
       const body = (await res.json()) as { error: string };
       expect(body.error).toBe('unexpected internal failure');
       expect(body.error).not.toContain('Embedded-agent activation failed');
+    });
+
+    it('answers a refusal for a held worker with its text, removes the saved files, and logs no delivery failure', async () => {
+      const session = await sessionManager.createSession({
+        type: 'quick',
+        locationPath: '/test/path',
+        agentId: 'claude-code',
+      });
+      const worker = await sessionManager.createWorker(session.id, { type: 'agent', agentId: 'claude-code' });
+      const { vol } = await import('memfs');
+      const saved: string[] = [];
+      const originalBunWrite = Bun.write;
+      Bun.write = (async (dest: unknown) => {
+        saved.push(dest as string);
+        vol.writeFileSync(dest as string, 'data');
+        return 4;
+      }) as typeof Bun.write;
+      const sendMessageSpy = spyOn(sessionManager, 'sendMessage').mockImplementation(async () => {
+        throw new ConversionHoldRefusedError();
+      });
+      const logError = spyOn(rootLogger, 'error');
+      try {
+        const formData = new FormData();
+        formData.append('toWorkerId', worker!.id);
+        formData.append('content', 'hello');
+        formData.append('files', new File(['data'], 'test.txt', { type: 'text/plain' }));
+
+        const res = await app.request(`/api/sessions/${session.id}/messages`, { method: 'POST', body: formData });
+
+        expect(res.status).toBe(400);
+        const body = (await res.json()) as { error: string };
+        expect(body.error).toBe(
+          'The agent is not ready: answer the prompt in the terminal first. Your message was not sent.',
+        );
+        expect(saved).toHaveLength(1);
+        expect(vol.existsSync(saved[0])).toBe(false);
+        expect(logError).not.toHaveBeenCalled();
+      } finally {
+        Bun.write = originalBunWrite;
+        sendMessageSpy.mockRestore();
+        logError.mockRestore();
+      }
     });
   });
 

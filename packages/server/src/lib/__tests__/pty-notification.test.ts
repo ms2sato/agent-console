@@ -668,6 +668,19 @@ describe('buildPtyNotificationText -- body and timestamp override', () => {
     expect(result).toContain('[internal:paused-digest] ');
     expect(result).toContain('count=3 omitted=0 path=/data/deferred/x.md summary="3 notifications arrived while paused" intent=triage');
   });
+
+  it('names no pause times on an internal-paused-digest header that carries none', () => {
+    const result = buildPtyNotificationText({
+      kind: 'internal-paused-digest',
+      tag: 'internal:paused-digest',
+      fields: { count: '1', omitted: '0', path: '/data/deferred/x.md', summary: '1 notifications' },
+      intent: 'triage',
+    });
+    expect(result).toContain('count=1 omitted=0 path=/data/deferred/x.md');
+    expect(result).not.toContain('pausedAt');
+    expect(result).not.toContain('resumedAt');
+    expect(result).not.toContain('undefined');
+  });
 });
 
 describe('buildPtyNotificationText: external:message fields', () => {
