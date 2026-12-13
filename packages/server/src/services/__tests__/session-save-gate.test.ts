@@ -1,6 +1,6 @@
 import { describe, it, expect, mock } from 'bun:test';
 import { SessionSaveGate } from '../session-save-gate.js';
-import { SessionPausingError } from '../../lib/errors.js';
+import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import { buildInternalWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 
 function deferred() {
@@ -143,23 +143,18 @@ describe('SessionSaveGate', () => {
     await gate.track(session, async () => {});
   });
 
-  it('forget drops the entry, and a forgotten save settling late does not drop its successor', async () => {
+  // Fails on f53ece98: a sealed object was always refused as pausing.
+  it('refuses an object sealed for a deletion as being deleted, until it is unsealed', async () => {
     const gate = new SessionSaveGate();
     const session = buildInternalWorktreeSession();
-    const old = deferred();
-    const next = deferred();
+    await gate.sealWhenIdle(session, () => null, 'deletion');
+    const run = mock(async () => {});
 
-    const oldTracked = gate.track(session, () => old.promise);
-    gate.forget(session.id);
-    expect(gate.hasEntry(session.id)).toBe(false);
+    await expect(gate.track(session, run)).rejects.toBeInstanceOf(SessionDeletingError);
+    expect(run).not.toHaveBeenCalled();
 
-    const nextTracked = gate.track(session, () => next.promise);
-    old.resolve();
-    await oldTracked;
-    expect(gate.hasEntry(session.id)).toBe(true);
-
-    next.resolve();
-    await nextTracked;
-    expect(gate.hasEntry(session.id)).toBe(false);
+    gate.unseal(session);
+    await gate.track(session, run);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 });

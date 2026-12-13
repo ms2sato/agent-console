@@ -13,7 +13,7 @@
 import { watch, type FSWatcher } from 'node:fs';
 import * as path from 'node:path';
 import { createLogger } from '../lib/logger.js';
-import { SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 
 const logger = createLogger('branch-watcher');
 
@@ -93,10 +93,14 @@ export interface BranchChangeCallback {
 
 type WatchFn = typeof watch;
 
-/** A sync refused because the session is pausing is expected, not a fault. */
+/** A sync refused because the session is pausing or being deleted is expected, not a fault. */
 function logSyncFailure(context: { sessionId: string; headFilePath?: string; err: unknown }, message: string): void {
   if (context.err instanceof SessionPausingError) {
     logger.info({ ...context, reason: 'session-pausing' }, message);
+    return;
+  }
+  if (context.err instanceof SessionDeletingError) {
+    logger.info({ ...context, reason: 'session-deleting' }, message);
     return;
   }
   logger.error(context, message);

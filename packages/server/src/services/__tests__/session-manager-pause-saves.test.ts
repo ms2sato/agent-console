@@ -558,10 +558,12 @@ describe('SessionManager: saves that race with a pause', () => {
     await held.held;
     expect(manager.hasSessionSaveEntry(deleted.id)).toBe(true);
 
-    expect(await manager.deleteSession(deleted.id)).toBe(true);
-
-    expect(manager.hasSessionSaveEntry(deleted.id)).toBe(false);
+    // The deletion waits for the save in flight, so release it before awaiting.
+    const deleting = manager.deleteSession(deleted.id);
     held.release();
     await renaming;
+    expect(await deleting).toBe(true);
+
+    expect(manager.hasSessionSaveEntry(deleted.id)).toBe(false);
   });
 });

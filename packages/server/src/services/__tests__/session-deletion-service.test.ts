@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:te
 import type { Kysely } from 'kysely';
 import { SessionDeletionService, type SessionDeletionDeps } from '../session-deletion-service.js';
 import type { InternalSession } from '../internal-types.js';
+import { SessionSaveGate } from '../session-save-gate.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import type { WorkerManager } from '../worker-manager.js';
 import { JobQueue as RealJobQueue, JOB_TYPES, type JobQueue } from '../../jobs/index.js';
@@ -85,6 +86,7 @@ function createMockDeps(overrides?: Partial<SessionDeletionDeps>): SessionDeleti
     getSession: (id) => sessions.get(id),
     setSession: (id, session) => sessions.set(id, session),
     deleteSessionFromMemory: (id) => sessions.delete(id),
+    saveGate: new SessionSaveGate(),
     sessionRepository: {
       findAll: mock(async () => []),
       findById: mock(async () => null),

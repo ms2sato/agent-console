@@ -21,7 +21,7 @@ import type { InternalSession } from './internal-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import type { SessionLifecycleCallbacks } from './session-lifecycle-types.js';
 import { createLogger } from '../lib/logger.js';
-import { SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 
 const logger = createLogger('session-metadata');
 
@@ -191,9 +191,16 @@ export class SessionMetadataService {
     try {
       await apply(session);
     } catch (err) {
-      if (!(err instanceof SessionPausingError)) throw err;
-      // The row already holds the edit.
-      logger.info({ sessionId }, 'Edit not applied in memory: the session is pausing');
+      if (err instanceof SessionPausingError) {
+        // The row already holds the edit.
+        logger.info({ sessionId }, 'Edit not applied in memory: the session is pausing');
+        return;
+      }
+      if (err instanceof SessionDeletingError) {
+        logger.info({ sessionId }, 'Edit not applied in memory: the session is being deleted');
+        return;
+      }
+      throw err;
     }
   }
 

@@ -16,6 +16,7 @@ import { JOB_TYPES } from '../jobs/index.js';
 import { createLogger } from '../lib/logger.js';
 import { SessionInitializationService } from './session-initialization-service.js';
 import type { sweepOrphanProcesses } from './orphan-process-sweeper.js';
+import type { SessionSaveGate } from './session-save-gate.js';
 import { sessionAttentionTodoId } from '@agent-console/shared';
 import { DataIntegrityError } from '../database/mappers.js';
 
@@ -25,6 +26,8 @@ export interface SessionDeletionDeps {
   getSession: (id: string) => InternalSession | undefined;
   setSession: (id: string, session: InternalSession) => void;
   deleteSessionFromMemory: (id: string) => void;
+  /** Refuses the session's saves from the moment it leaves memory. */
+  saveGate: Pick<SessionSaveGate, 'sealWhenIdle' | 'unseal'>;
   sessionRepository: SessionRepository;
   workerManager: WorkerManager;
   jobQueue: JobQueue | null;
@@ -309,18 +312,24 @@ export class SessionDeletionService {
         logger.warn({ sessionId: id }, 'No resolver; skipping memo cleanup');
       }
 
-      // A socket accepted before the deletion can finish opening during the awaited cleanup above, while the
-      // session still exists, and start a diff or viewer watch. After the session leaves memory its socket's
-      // cleanup cannot find the worker, so release the worker-wide watches once more right before removal
-      // (idempotent; the first teardown above stays for sockets that were already open).
-      for (const worker of session.workers.values()) {
-        if (worker.type === 'git-diff' || worker.type === 'file-viewer') {
-          this.deps.getWebSocketCallbacks()?.stopWorkerWatching(id, worker.id);
+      // A save is an upsert, so one that commits after the row delete would
+      // recreate the row. The seal refuses later saves; waiting for those in
+      // flight is required because the connection mutex is not first-in,
+      // first-out (R1 in docs/design/session-pause-resume.md).
+      await this.deps.saveGate.sealWhenIdle(session, () => {
+        // A socket accepted before the deletion can finish opening during the awaited cleanup above, while the
+        // session still exists, and start a diff or viewer watch. After the session leaves memory its socket's
+        // cleanup cannot find the worker, so release the worker-wide watches once more right before removal
+        // (idempotent; the first teardown above stays for sockets that were already open).
+        for (const worker of session.workers.values()) {
+          if (worker.type === 'git-diff' || worker.type === 'file-viewer') {
+            this.deps.getWebSocketCallbacks()?.stopWorkerWatching(id, worker.id);
+          }
         }
-      }
 
-      // 3. Remove from in-memory map
-      this.deps.deleteSessionFromMemory(id);
+        // 3. Remove from in-memory map
+        this.deps.deleteSessionFromMemory(id);
+      }, 'deletion');
 
       // 4. Delete from persistence (this is the critical operation), together
       // with the cleanup-job enqueue so the output files are only scheduled for
@@ -342,6 +351,7 @@ export class SessionDeletionService {
     } catch (err) {
       // Restore in-memory session if it was removed
       // This ensures UI and server state remain consistent
+      this.deps.saveGate.unseal(session);
       this.deps.setSession(id, session);
       logger.error({ sessionId: id, err }, 'Failed to delete session, restored in-memory state');
       throw err;
