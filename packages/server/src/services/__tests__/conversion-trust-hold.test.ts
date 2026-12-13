@@ -4,6 +4,8 @@
  * `session-manager-conversion-hold.test.ts`.
  */
 import { describe, it, expect, mock, spyOn } from 'bun:test';
+import { NOTIFICATION_ENTER_DELAY_MS } from '../../lib/pty-notification.js';
+import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
 import {
   h,
   installConversionHoldHarness,
@@ -444,5 +446,11 @@ describe('holding the completion message of a converted session', () => {
 
       await until(async () => (await openTodos(session.id)).length === 1);
     });
+  });
+});
+
+describe('SUBMIT_SETTLE_MS', () => {
+  it('outlasts the delayed Enter of a notification, so that one is sent before the next digest is typed', () => {
+    expect(SUBMIT_SETTLE_MS).toBeGreaterThan(NOTIFICATION_ENTER_DELAY_MS);
   });
 });
