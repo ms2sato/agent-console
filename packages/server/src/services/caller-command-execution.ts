@@ -68,8 +68,11 @@ import {
 
 const logger = createLogger('caller-command-execution');
 
-/** The kind of caller whose data ultimately authored this command string. */
-export type CallerKind = 'embedded-agent' | 'terminal-agent' | 'tokenless';
+/**
+ * The kind of worker this command string is attributed to. Says nothing about
+ * whether the caller proved that identity (`CallerCommandContext.callerVerified`).
+ */
+export type CallerKind = 'embedded-agent' | 'terminal-agent';
 
 /**
  * `originSessionId`'s type is a single named type alias specifically so it
@@ -84,6 +87,11 @@ export interface CallerCommandContext {
   callerKind: CallerKind;
   originSessionId: CallerCommandOriginSessionId;
   /**
+   * Whether the call presented a verified bearer token. Logged only. Set by
+   * `run_process`; absent where the call site does not determine it.
+   */
+  callerVerified?: boolean;
+  /**
    * Whether `originSessionId` is a designated Orchestrator of its own
    * repository at the moment this command is about to run (re-checked at
    * execution time, not cached from an earlier authorship/creation time --
@@ -93,16 +101,15 @@ export interface CallerCommandContext {
   /**
    * Cached only for a `run_process` target that is an embedded worker with a
    * live runtime (resolved at its activation). Otherwise resolved per call:
-   * `run_process` for a terminal-agent caller or an embedded target with no
-   * live runtime, each `create_conditional_wakeup` check, and each hook
-   * command (`hookCallerContextFromOriginSession`).
+   * every other `run_process` target, with or without a caller token, each
+   * `create_conditional_wakeup` check, and each hook command
+   * (`hookCallerContextFromOriginSession`).
    */
   sandboxConfig: EmbeddedAgentSandboxResolution | null;
   /**
-   * Resolved per-call (terminal-agent / embedded-agent caller, see Layer 2
-   * PR B2's `run_process` handler and `ConditionalWakeupManager`'s own
-   * `resolveCallerContext`; hook-command call sites via
-   * `hookCallerContextFromOriginSession`) from the SAME
+   * Resolved by the `run_process` handler (keyed on the target worker),
+   * `ConditionalWakeupManager.resolveCallerContext` and
+   * `hookCallerContextFromOriginSession`, from the SAME
    * settings.json hierarchy #2347 reads. When non-null and not
    * `'unresolved'`, `spawnCallerCommand` / `runCallerHookCommand` run
    * `checkBashPermission` before spawning. Best-effort string guard, NOT a
@@ -240,7 +247,7 @@ export function resolveEffectiveSpawnUsername(requestUsername: string | null | u
  * `sandboxConfig`/`bashRules` fresh, from the SAME settings.json hierarchy
  * #2347 reads, keyed by the hook's own run-time identity
  * (`requestUsername`) and the worktree path the hook runs in -- the same
- * two inputs `run_process`'s terminal-agent branch and
+ * two inputs `run_process`'s per-call resolution and
  * `ConditionalWakeupManager.resolveCallerContext` use.
  *
  * `originSessionId === null` (no live caller in the call stack -- a
@@ -560,11 +567,8 @@ async function prepareAsrtWrappedCommand(
 
 /**
  * Gateway for the long-lived-subprocess shape (`run_process` /
- * `create_conditional_wakeup`'s periodic recheck). A pure pass-through to
- * `spawnAsUserImpl` for every caller with `context.bashRules === null`
- * (`create_conditional_wakeup`'s periodic recheck, and every `run_process`
- * caller other than a terminal-agent -- see `CallerCommandContext.bashRules`'s
- * doc comment). When `context.bashRules` is non-null, runs
+ * `create_conditional_wakeup`'s periodic recheck). With
+ * `context.bashRules === null` there is no Bash permission check. When `context.bashRules` is non-null, runs
  * `checkBashPermission` against `opts.command` first and throws
  * `BashPermissionDeniedError` BEFORE calling `spawnAsUserImpl` on a
  * `blocked` decision -- the success-path return shape is otherwise

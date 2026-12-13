@@ -39,7 +39,7 @@ import { InteractiveProcessManager } from '../../packages/server/src/services/in
 import { ENV_VALUES } from './check-run-as-user-delivery.js';
 
 const CONTEXT: CallerCommandContext = {
-  callerKind: 'tokenless',
+  callerKind: 'terminal-agent',
   originSessionId: null,
   isDesignatedOrchestrator: false,
   sandboxConfig: null,

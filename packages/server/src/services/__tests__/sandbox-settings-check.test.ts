@@ -12,6 +12,7 @@ import {
   type SandboxSettingsFinding,
 } from '@agent-console/shared';
 import { Hono } from 'hono';
+import { vol } from 'memfs';
 import { setupMemfs, cleanupMemfs, createMockGitRepoFiles } from '../../__tests__/utils/mock-fs-helper.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -23,7 +24,10 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { deleteWorktree } from '../worktree-deletion-service.js';
 import { createWorktreeWithSession } from '../worktree-creation-service.js';
 import { assertBashPermissionAllowed, BashPolicyUnresolvedError } from '../caller-command-execution.js';
-import type { inspectEmbeddedAgentSandboxConfig } from '../embedded-agent-sandbox-config.js';
+import {
+  resolveEmbeddedAgentSandboxConfig,
+  type inspectEmbeddedAgentSandboxConfig,
+} from '../embedded-agent-sandbox-config.js';
 import { REINSPECTION_QUIET_MS, SandboxSettingsCheck, sessionSettingsSubject } from '../sandbox-settings-check.js';
 
 const TEST_CONFIG_DIR = '/test/config';
@@ -73,6 +77,8 @@ describe('settings checks', () => {
   let atActivation: SandboxSettingsFinding[] | null;
   /** When set, every read waits for it. */
   let held: Promise<void> | null;
+  /** When set, activation resolves through this instead of the fake above. */
+  let activationResolver: typeof resolveEmbeddedAgentSandboxConfig | null;
   let inspected: Parameters<Inspect>[0][];
   /** Who creates the sessions, so the item has a creator to name. */
   let alice: string;
@@ -104,12 +110,14 @@ describe('settings checks', () => {
     findings = [];
     atActivation = null;
     held = null;
+    activationResolver = null;
     inspected = [];
     ctx = await createTestContext({
       ptyProvider: createMockPtyFactory().provider,
       inspectSandboxSettingsFn: inspect,
       // Activation's one read of the settings, as the real resolver reports it.
       resolveSandboxConfigFn: async (opts) => {
+        if (activationResolver) return activationResolver(opts);
         opts.onInspection?.(inspectionOf(atActivation ?? findings));
         throw new SandboxSettingsError(atActivation ?? findings);
       },
@@ -412,6 +420,70 @@ describe('settings checks', () => {
       check.mockRestore();
 
       expect(result).toEqual({ error: 'The settings check failed; see the server log.' });
+    });
+
+    it('a tokenless run_process on a dormant embedded worker writes the item an activation writes', async () => {
+      // The real resolver over memfs for both paths; only the OS-user lookup is faked.
+      const resolve: typeof resolveEmbeddedAgentSandboxConfig = (opts) =>
+        resolveEmbeddedAgentSandboxConfig({
+          ...opts,
+          lookupOsUserFn: async () => ({ uid: 1234, homeDir: '/home/alice' }),
+        });
+      activationResolver = resolve;
+      vol.mkdirSync('/home/alice/.claude', { recursive: true });
+      vol.writeFileSync(
+        USER_FILE,
+        JSON.stringify({ sandbox: { enabled: 'yes' }, permissions: { ask: ['Read(~/private/**)'] } }),
+      );
+      const definition = await ctx.embeddedAgentManager.createEmbeddedAgent(
+        { engine: 'claude-sdk', name: 'Stub', provider: { model: 'stub' } },
+        alice,
+      );
+      const createWorker = async () => {
+        const session = await ctx.sessionManager.createSession(
+          { type: 'worktree', repositoryId, worktreeId: 'main', locationPath: PROJECT_DIR, embeddedAgentId: definition.id },
+          { createdBy: alice },
+        );
+        await ctx.sandboxSettingsCheck.settled();
+        return { sessionId: session.id, workerId: session.workers.find((w) => w.type === 'embedded-agent')!.id };
+      };
+      const activated = await createWorker();
+      const dormant = await createWorker();
+
+      await ctx.sessionManager.activateEmbeddedAgentWorker(activated.sessionId, activated.workerId);
+      await ctx.sandboxSettingsCheck.settled();
+      const [fromActivation] = await items();
+      expect(fromActivation!.body).toContain('## Every command is refused');
+      expect(fromActivation!.body).toContain('## Restrictions that agent-console does not enforce');
+      await ctx.todoRepository.resolve(fromActivation!.id, { text: 'cleared by the test', resolvedByUserId: null });
+
+      const app = new Hono().route(
+        '',
+        createMcpApp({ ...ctx, createWorktreeWithSession, deleteWorktree, resolveEmbeddedAgentSandboxConfigFn: resolve }),
+      );
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+      const post = (body: unknown, mcpSessionId = '') =>
+        app.request('/mcp', {
+          method: 'POST',
+          headers: { ...headers, ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}) },
+          body: JSON.stringify(body),
+        });
+      const initialized = await post({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } },
+        id: 1,
+      });
+      await post(
+        { jsonrpc: '2.0', method: 'tools/call', params: { name: 'run_process', arguments: { command: 'echo hi', ...dormant } }, id: 2 },
+        initialized.headers.get('mcp-session-id') ?? '',
+      );
+      await ctx.sandboxSettingsCheck.settled();
+
+      const fromRunProcess = (await items()).filter((item) => item.id !== fromActivation!.id);
+      expect(fromRunProcess.map(({ title, body }) => ({ title, body }))).toEqual([
+        { title: fromActivation!.title, body: fromActivation!.body },
+      ]);
     });
 
     it("check_sandbox_settings refuses another session's id", async () => {

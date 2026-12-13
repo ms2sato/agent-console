@@ -86,13 +86,22 @@
  *      `BashPermissionDeniedError` shape; (b) a command matching no rule
  *      (positive control, same run) succeeds normally.
  *
+ * The same terminal worker is also called with NO bearer token (the shape a
+ * terminal agent without a header helper has), naming it by `sessionId` /
+ * `workerId`:
+ *
+ *   4. A command matching the terminal worktree's planted deny rule is
+ *      rejected with the same documented shape.
+ *   5. (Positive control, same run) A command matching no rule succeeds.
+ *
  * **Polarity mode**: `bun scripts/smoke/check-run-process-bash-permission-gate.ts
  * [<target-user>] -- --expect-unblocked` overrides `createMcpApp`'s
  * `resolveEmbeddedAgentSandboxConfigFn` DI seam (the SAME seam production
  * exposes specifically so a test can bypass the real settings.json
  * resolution) to always return empty `bashRules` regardless of the real,
  * on-disk file this script just planted, then re-runs the SAME
- * deny-matching command from assertion 1 and asserts it now SUCCEEDS. This
+ * deny-matching command from assertions 1 and 4 (with and without the token)
+ * and asserts each now SUCCEEDS. This
  * is chosen over a scratch revert of `spawnCallerCommand`'s gate (the
  * Issue's alternative) because it is simpler and equally faithful: with
  * `bashRules` resolved to empty arrays, `checkBashPermission` has nothing
@@ -509,6 +518,7 @@ async function main(): Promise<void> {
       );
     }
     const terminalAuth = `Bearer ${terminalToken}`;
+    const terminalTarget = { sessionId: terminalSession.id, workerId: terminalWorker.id };
 
     console.log(`==> planting a real .claude/settings.json deny rule in the terminal worktree (elevated: ${!degenerate})`);
     const fixtureResult = await runAsUser({
@@ -531,18 +541,24 @@ async function main(): Promise<void> {
         '\n==> POLARITY MODE (--expect-unblocked): resolveEmbeddedAgentSandboxConfigFn overridden to always' +
           ' return empty bashRules, bypassing the real settings.json this smoke just planted',
       );
-      const res = await callMcpTool(mcpBaseUrl, mcpSessionId, 'run_process', { command: DENIED_COMMAND }, terminalAuth);
-      expect(
-        !isBlockedResult(res.data),
-        'POLARITY: the same deny-matching command SUCCEEDS once the resolver is overridden to empty rules (confirms the apparatus reaches the gate)',
-        res.data,
-      );
-      const polarityData = res.data as { exited?: boolean; exitCode?: number };
-      expect(
-        polarityData.exited === true && polarityData.exitCode === 0,
-        'POLARITY: the command actually ran to completion (not merely "not blocked")',
-        res.data,
-      );
+      const polarityCalls = [
+        { caller: 'token', args: { command: DENIED_COMMAND }, auth: terminalAuth },
+        { caller: 'tokenless', args: { command: DENIED_COMMAND, ...terminalTarget }, auth: undefined },
+      ];
+      for (const { caller, args, auth } of polarityCalls) {
+        const res = await callMcpTool(mcpBaseUrl, mcpSessionId, 'run_process', args, auth);
+        expect(
+          !isBlockedResult(res.data),
+          `POLARITY (${caller}): the same deny-matching command SUCCEEDS once the resolver is overridden to empty rules (confirms the apparatus reaches the gate)`,
+          res.data,
+        );
+        const polarityData = res.data as { exited?: boolean; exitCode?: number };
+        expect(
+          polarityData.exited === true && polarityData.exitCode === 0,
+          `POLARITY (${caller}): the command actually ran to completion (not merely "not blocked")`,
+          res.data,
+        );
+      }
     } else {
       console.log('\n==> assertion 1: a command matching the planted deny rule is rejected with the documented error shape');
       const denied = await callMcpTool(mcpBaseUrl, mcpSessionId, 'run_process', { command: DENIED_COMMAND }, terminalAuth);
@@ -571,6 +587,31 @@ async function main(): Promise<void> {
         allowedData.exited === true && allowedData.exitCode === 0,
         'run_process (terminal, no match) actually ran to completion',
         allowed.data,
+      );
+
+      console.log('\n==> assertion 4: a TOKENLESS call to the terminal worker is refused by the same planted deny rule');
+      const tokenlessDenied = await callMcpTool(mcpBaseUrl, mcpSessionId, 'run_process', {
+        command: DENIED_COMMAND,
+        ...terminalTarget,
+      });
+      const tokenlessDeniedData = tokenlessDenied.data as { success?: boolean; error?: string };
+      expect(
+        tokenlessDeniedData.success === false &&
+          tokenlessDeniedData.error === expectedBlockedMessage(DENY_PATTERN_PREFIX, DENIED_COMMAND),
+        "run_process (tokenless, terminal target, deny match) is refused with BashPermissionDeniedError's documented text",
+        tokenlessDenied.data,
+      );
+
+      console.log('\n==> assertion 5 (positive control, same run): a tokenless command NOT matching any rule succeeds');
+      const tokenlessAllowed = await callMcpTool(mcpBaseUrl, mcpSessionId, 'run_process', {
+        command: ALLOWED_COMMAND,
+        ...terminalTarget,
+      });
+      const tokenlessAllowedData = tokenlessAllowed.data as { exited?: boolean; exitCode?: number };
+      expect(
+        tokenlessAllowedData.exited === true && tokenlessAllowedData.exitCode === 0,
+        'run_process (tokenless, terminal target, no match) actually ran to completion',
+        tokenlessAllowed.data,
       );
 
       console.log(

@@ -54,7 +54,7 @@ import type { CallerCommandContext } from '../../packages/server/src/services/ca
 
 /** No real MCP caller in this smoke; context is logged only (Issue #2333). */
 const SMOKE_CONTEXT: CallerCommandContext = {
-  callerKind: 'tokenless',
+  callerKind: 'terminal-agent',
   originSessionId: null,
   isDesignatedOrchestrator: false,
   sandboxConfig: null,

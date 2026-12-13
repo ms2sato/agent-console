@@ -629,6 +629,49 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       });
       expect(interactiveProcessManager.listProcesses(caller.sessionId)).toEqual([]);
     });
+
+    it('(m) tokenless caller, embedded target: the target settings are resolved and its deny rule applies', async () => {
+      const config = {
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: ['echo TOKENLESS_EMBEDDED_DENY'], allow: [], ask: [] },
+      };
+      await mountMcpApp(async () => config);
+      const { sessionId, workerId } = await createWorktreeCaller('tokenless-embedded-target');
+      const gateway = spyOnGatewayContext();
+
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'run_process',
+        { command: 'echo TOKENLESS_EMBEDDED_DENY', sessionId, workerId },
+        nextId++,
+      );
+
+      expect(parseToolResult(response)).toMatchObject({
+        success: false,
+        error: expect.stringContaining('Bash permission rule'),
+      });
+      expect(gateway.context()).toMatchObject({
+        callerKind: 'embedded-agent',
+        callerVerified: false,
+        sandboxConfig: { status: 'resolved', config },
+      });
+    });
+
+    it('(n) only a verified token makes the call a designated Orchestrator call', async () => {
+      const caller = await createWorktreeCaller('designated-run');
+      await repositoryManager.addOrchestratorSession(TEST_REPO_ID, caller.sessionId);
+      const gateway = spyOnGatewayContext();
+      const args = { command: 'echo hello', sessionId: caller.sessionId, workerId: caller.workerId };
+
+      await callTool(app, mcpSessionId, 'run_process', args, nextId++);
+      expect(gateway.context()).toMatchObject({ callerVerified: false, isDesignatedOrchestrator: false });
+
+      await callTool(app, mcpSessionId, 'run_process', args, nextId++, authHeader(mintToken(caller)));
+      expect(gateway.context()).toMatchObject({ callerVerified: true, isDesignatedOrchestrator: true });
+    });
   });
 
   describe('the settings refusal text (Issue #2440)', () => {
