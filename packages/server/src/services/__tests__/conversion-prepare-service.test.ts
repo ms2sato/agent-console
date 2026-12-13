@@ -22,6 +22,7 @@ type Delivery = 'ok' | 'throw' | 'hang';
 function setup(overrides: Partial<ConversionPrepareServiceDeps> = {}) {
   const broadcast = { calls: 0 };
   const state = new ConversionPrepareState({
+    findTerminalWorker: () => null,
     countWakeups: () => 0,
     countProcesses: () => 0,
     broadcastSession: async () => {

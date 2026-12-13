@@ -238,7 +238,7 @@ Converting a [PersonalSession](#personalsession) into a [SharedSession](#shareds
 - **See:** [Converting a Personal Session to a Shared Session in shared-orchestrator-session.md](design/shared-orchestrator-session.md#converting-a-personal-session-to-a-shared-session)
 
 ### Prepare for Conversion
-The step before a [Session Ownership Conversion](#session-ownership-conversion) started from the browser: the session's agent is asked to stop, reversibly, its background processes and conditional wakeups, recording in the session memo how to restart them. The server holds one in-memory entry per session, shown as a banner, and calls it ready once that agent has gone idle after working on the request and the session has no wakeup and no `run_process` process. It can be cancelled, and it is lost on a server restart.
+The step before a [Session Ownership Conversion](#session-ownership-conversion) started from the browser: the session's agent is asked to stop, reversibly, its background processes and conditional wakeups, recording in the session memo how to restart them. The server holds one in-memory entry per session, shown as a banner, and calls it ready once that agent has replied (a terminal agent: output after the request's Enter followed by a quiet time; an embedded agent: it has gone idle after being active) and the session has no wakeup and no `run_process` process. It can be cancelled, and it is lost on a server restart.
 - **Aliases:** prepare step
 - **Identifier:** `Session.prepareForConversion`; `POST` / `DELETE /api/sessions/:id/convert-to-shared/prepare`, `POST .../prepare/remind`
 - **See:** [Preparing in shared-orchestrator-session.md](design/shared-orchestrator-session.md#preparing)

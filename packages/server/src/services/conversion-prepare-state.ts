@@ -5,10 +5,15 @@
  *
  * An entry is created unpublished, and becomes visible (on the session and to
  * `has`) only once the prepare message was delivered.
+ *
+ * Whether the worker has replied is decided by its kind: a terminal agent by
+ * its output (see `terminal-reply-watch.ts`), an embedded agent by its
+ * state-change events.
  */
 
 import type { AgentActivityState, PrepareForConversion } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
+import { TERMINAL_REPLY_QUIET_MS, watchTerminalReply, type TerminalReplySource } from './terminal-reply-watch.js';
 
 const logger = createLogger('conversion-prepare-state');
 
@@ -18,16 +23,24 @@ export interface ConversionPrepareStateDeps {
   countProcesses: (sessionId: string) => number;
   /** Send the session, as it is now, to every client. */
   broadcastSession: (sessionId: string) => Promise<void>;
+  /** The worker when it is a terminal agent worker of the session, else null. */
+  findTerminalWorker: (sessionId: string, workerId: string) => TerminalReplySource | null;
   now?: () => Date;
+  terminalQuietMs?: number;
 }
 
 interface Entry {
   startedAt: string;
   workerId: string;
-  /** The prepare message was handed to delivery; no earlier event counts. */
+  terminal: boolean;
+  /** Embedded: the prepare message was handed to delivery; no earlier event counts. */
   handedOff: boolean;
+  /** Embedded: a state other than `idle` was reported since the hand-off. */
   sawActiveSincePrompt: boolean;
-  wentIdleSincePrompt: boolean;
+  /** The worker has replied; stays so until the entry is removed. */
+  replied: boolean;
+  /** Terminal: stops the watch of the output; null when none is running. */
+  stopWatch: (() => void) | null;
   /** The wire value last broadcast; null while the entry is not published. */
   published: string | null;
 }
@@ -42,9 +55,11 @@ export class ConversionPrepareState {
     this.entries.set(sessionId, {
       startedAt: (this.deps.now ?? (() => new Date()))().toISOString(),
       workerId,
+      terminal: this.deps.findTerminalWorker(sessionId, workerId) !== null,
       handedOff: false,
       sawActiveSincePrompt: false,
-      wentIdleSincePrompt: false,
+      replied: false,
+      stopWatch: null,
       published: null,
     });
   }
@@ -53,6 +68,31 @@ export class ConversionPrepareState {
   markHandedOff(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (entry) entry.handedOff = true;
+  }
+
+  /**
+   * For one delivery to the entry's worker: the function to call when that
+   * delivery's Enter has been written to the terminal. It does nothing once
+   * the entry it was made for is gone.
+   */
+  submitListener(sessionId: string): () => void {
+    const entry = this.entries.get(sessionId);
+    return () => {
+      if (!entry || this.entries.get(sessionId) !== entry) return;
+      if (!entry.terminal || entry.replied || entry.stopWatch) return;
+      const worker = this.deps.findTerminalWorker(sessionId, entry.workerId);
+      if (!worker?.pty) return;
+      entry.stopWatch = watchTerminalReply(worker, this.deps.terminalQuietMs ?? TERMINAL_REPLY_QUIET_MS, {
+        onReplied: () => {
+          entry.stopWatch = null;
+          entry.replied = true;
+          this.broadcastIfChanged(sessionId);
+        },
+        onGone: () => {
+          entry.stopWatch = null;
+        },
+      });
+    };
   }
 
   publish(sessionId: string): void {
@@ -84,28 +124,30 @@ export class ConversionPrepareState {
   remove(sessionId: string): { workerId: string } | null {
     const entry = this.entries.get(sessionId);
     if (!entry) return null;
-    this.entries.delete(sessionId);
+    this.discard(sessionId, entry);
     if (entry.published !== null) this.broadcast(sessionId);
     return { workerId: entry.workerId };
   }
 
   /** Remove the entry of a session that no longer exists: nothing to broadcast. */
   forget(sessionId: string): void {
-    this.entries.delete(sessionId);
+    const entry = this.entries.get(sessionId);
+    if (entry) this.discard(sessionId, entry);
   }
 
   /**
-   * A state-change event of a worker. Only events count: the worker is taken to
-   * have worked on the prepare message when, after the hand-off, it reports a
-   * state other than `idle` and only then `idle`.
+   * A state-change event of a worker, counted for an embedded agent only. Only
+   * events count: the worker is taken to have worked on the prepare message
+   * when, after the hand-off, it reports a state other than `idle` and only
+   * then `idle`.
    */
   onActivity(sessionId: string, workerId: string, state: AgentActivityState): void {
     const entry = this.entries.get(sessionId);
-    if (!entry || entry.workerId !== workerId || !entry.handedOff) return;
+    if (!entry || entry.terminal || entry.workerId !== workerId || !entry.handedOff) return;
     if (state !== 'idle') {
       entry.sawActiveSincePrompt = true;
     } else if (entry.sawActiveSincePrompt) {
-      entry.wentIdleSincePrompt = true;
+      entry.replied = true;
       this.broadcastIfChanged(sessionId);
     }
   }
@@ -113,6 +155,12 @@ export class ConversionPrepareState {
   /** The session's wakeup or process count may have changed. */
   onCountsChanged(sessionId: string): void {
     this.broadcastIfChanged(sessionId);
+  }
+
+  private discard(sessionId: string, entry: Entry): void {
+    entry.stopWatch?.();
+    entry.stopWatch = null;
+    this.entries.delete(sessionId);
   }
 
   private broadcastIfChanged(sessionId: string): void {
@@ -132,7 +180,7 @@ export class ConversionPrepareState {
       workerId: entry.workerId,
       wakeupCount,
       runProcessCount,
-      ready: entry.wentIdleSincePrompt && wakeupCount === 0 && runProcessCount === 0,
+      ready: entry.replied && wakeupCount === 0 && runProcessCount === 0,
     };
   }
 

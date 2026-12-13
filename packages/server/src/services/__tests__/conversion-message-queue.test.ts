@@ -210,6 +210,23 @@ describe('sendConversionMessage', () => {
     expect(sent[0]!.resolver).toBe(LIVE);
   });
 
+  it('hands onSubmitted to the delivery, which alone knows when the Enter is written', async () => {
+    let submitted = 0;
+    const { deps } = senderDeps({
+      deliverWorkerNotification: async (_sessionId, _workerId, _params, opts) => {
+        opts?.onSubmitted?.();
+        return { ok: true };
+      },
+    });
+
+    await sendConversionMessage(deps, 'session-1', 'w-1', 'c', {
+      requireRunning: true,
+      onSubmitted: () => (submitted += 1),
+    }).stored;
+
+    expect(submitted).toBe(1);
+  });
+
   it('with requireRunning, a message that was only deferred is withdrawn and rejected', async () => {
     const { deps, discarded, removedFiles } = senderDeps({
       deliverWorkerNotification: async () => ({ ok: true, deferred: true }),

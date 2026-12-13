@@ -342,6 +342,10 @@ function buildSessionConversion(deps: {
     countWakeups: (sessionId) => conditionalWakeupManager.listWakeups(sessionId).length,
     countProcesses: (sessionId) => interactiveProcessManager.countLiveProcesses(sessionId),
     broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
+    findTerminalWorker: (sessionId, workerId) => {
+      const worker = sessionManager.getWorker(sessionId, workerId);
+      return worker?.type === 'agent' ? worker : null;
+    },
   });
   sessionManager.setConversionPrepare(conversionPrepareState);
   conditionalWakeupManager.setCountChangeListener((sessionId) => conversionPrepareState.onCountsChanged(sessionId));

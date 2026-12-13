@@ -1212,7 +1212,8 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string } = {},
+    /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
+    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
   ): Promise<WorkerNotificationResult> {
     // (1) A pause in flight: the session is still in memory with its workers
     // going down, so a live delivery would fail. Store what the disposition
@@ -1255,7 +1256,7 @@ export class SessionManager {
         const { written } = writePtyNotification({
           ...params,
           writeInput: (data) => this.writeWorkerInput(sessionId, workerId, data),
-        } as WritePtyNotificationParams);
+        } as WritePtyNotificationParams, opts.onSubmitted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }

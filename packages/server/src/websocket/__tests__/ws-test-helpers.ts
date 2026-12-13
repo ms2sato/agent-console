@@ -66,5 +66,10 @@ export function asUpgradeWebSocket(fn: (...args: never[]) => unknown): UpgradeWe
 
 /** The prepare state the activity callback of `setupWebSocketRoutes` feeds; no entry, so it does nothing. */
 export function createIdlePrepareState(): ConversionPrepareState {
-  return new ConversionPrepareState({ countWakeups: () => 0, countProcesses: () => 0, broadcastSession: async () => {} });
+  return new ConversionPrepareState({
+    countWakeups: () => 0,
+    countProcesses: () => 0,
+    broadcastSession: async () => {},
+    findTerminalWorker: () => null,
+  });
 }

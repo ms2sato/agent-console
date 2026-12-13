@@ -352,6 +352,32 @@ describe('writePtyNotification', () => {
   });
 });
 
+describe('writePtyNotification: onSubmitted', () => {
+  const params = {
+    kind: 'internal-timer' as const,
+    tag: 'internal:timer' as const,
+    fields: { timerId: 't', action: 'check', fireCount: '1', nextIntervalSeconds: '60', nextFireAt: '2026-01-01T00:01:00.000Z' },
+    intent: 'inform' as const,
+  };
+
+  for (const enterAccepted of [true, false]) {
+    it(`is ${enterAccepted ? '' : 'not '}called when the delayed Enter is ${enterAccepted ? 'written' : 'rejected'}`, () => {
+      jest.useFakeTimers();
+      try {
+        const onSubmitted = mock(() => {});
+        writePtyNotification({ ...params, writeInput: (data) => data !== '\r' || enterAccepted }, onSubmitted);
+
+        expect(onSubmitted).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(150);
+
+        expect(onSubmitted).toHaveBeenCalledTimes(enterAccepted ? 1 : 0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  }
+});
+
 describe('buildPtyNotificationText', () => {
   it('produces the exact same string writePtyNotification writes to the PTY (same-output equivalence)', () => {
     const written: string[] = [];

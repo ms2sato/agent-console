@@ -14,6 +14,7 @@ function setup() {
   const counts = { wakeups: 0, processes: 0 };
   const broadcasts: Array<ReturnType<ConversionPrepareState['read']>> = [];
   const state: ConversionPrepareState = new ConversionPrepareState({
+    findTerminalWorker: () => null,
     countWakeups: () => counts.wakeups,
     countProcesses: () => counts.processes,
     broadcastSession: async (sessionId) => {

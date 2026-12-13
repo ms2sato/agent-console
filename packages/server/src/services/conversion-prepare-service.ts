@@ -34,14 +34,15 @@ export interface ConversionPrepareServiceDeps {
   releaseLifecycleLock: (sessionId: string) => void;
   /**
    * Send a message to a worker. `onHandOff` is called just before the delivery
-   * itself. With `requireRunning`, a message that could only be kept for a
+   * itself, and `onSubmitted` once a PTY worker's Enter for it has been
+   * written. With `requireRunning`, a message that could only be kept for a
    * later resume counts as not delivered.
    */
   sendAgentMessage: (
     sessionId: string,
     workerId: string,
     content: string,
-    options: { requireRunning: boolean; onHandOff?: () => void },
+    options: { requireRunning: boolean; onHandOff?: () => void; onSubmitted?: () => void },
   ) => QueuedConversionMessage;
   timeouts?: { deliveryMs?: number };
 }
@@ -75,7 +76,10 @@ export class ConversionPrepareService {
       const workerId = this.deps.state.recipient(sessionId);
       if (workerId === null) throw new ConversionPrepareFailedError('no prepare is in progress');
       try {
-        await this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, { requireRunning: true });
+        await this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, {
+          requireRunning: true,
+          onSubmitted: this.deps.state.submitListener(sessionId),
+        });
       } catch (err) {
         logger.error({ sessionId, workerId, err }, 'Could not remind the agent to reply to the prepare request');
         throw new ConversionPrepareFailedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
@@ -131,6 +135,7 @@ export class ConversionPrepareService {
       await this.send(sessionId, workerId, CONVERSION_PREPARE_MESSAGE, {
         requireRunning: true,
         onHandOff: () => state.markHandedOff(sessionId),
+        onSubmitted: state.submitListener(sessionId),
       });
     } catch (err) {
       state.remove(sessionId);
@@ -146,7 +151,7 @@ export class ConversionPrepareService {
     sessionId: string,
     workerId: string,
     content: string,
-    options: { requireRunning: boolean; onHandOff?: () => void },
+    options: { requireRunning: boolean; onHandOff?: () => void; onSubmitted?: () => void },
   ): Promise<void> {
     const deliveryMs = this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS;
     const message = this.deps.sendAgentMessage(sessionId, workerId, content, options);

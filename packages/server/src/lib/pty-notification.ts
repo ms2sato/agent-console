@@ -295,7 +295,11 @@ export function buildPtyNotificationText(params: PtyNotificationParams): string 
  * `\r`'s own write result is not observed here (its failure stays
  * swallowed, same as before).
  */
-export function writePtyNotification(params: WritePtyNotificationParams): { notification: string; written: boolean } {
+export function writePtyNotification(
+  params: WritePtyNotificationParams,
+  /** Called when the delayed Enter that submits the notification has been written. */
+  onSubmitted?: () => void,
+): { notification: string; written: boolean } {
   const { writeInput } = params;
   const notification = buildPtyNotificationText(params);
   const written = writeInput(notification);
@@ -303,11 +307,13 @@ export function writePtyNotification(params: WritePtyNotificationParams): { noti
     // Send Enter keystroke separately after a delay so TUI agents can process the text input first.
     // The PTY may have been disposed by the time the callback fires, so guard against errors.
     setTimeout(() => {
+      let submitted = false;
       try {
-        writeInput('\r');
+        submitted = writeInput('\r');
       } catch {
         // PTY may have been disposed; ignore
       }
+      if (submitted) onSubmitted?.();
     }, 150);
   }
 

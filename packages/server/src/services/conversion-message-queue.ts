@@ -37,6 +37,8 @@ interface Delivery {
   /** Keeping the message for a later resume counts as not delivered. */
   requireRunning?: boolean;
   onHandOff?: () => void;
+  /** Called once a PTY worker's Enter for this message has been written. */
+  onSubmitted?: () => void;
 }
 
 /** The sender named on the message; not a session, so there is nothing to reply to. */
@@ -75,7 +77,7 @@ export function sendConversionMessage(
   sessionId: string,
   workerId: string,
   content: string,
-  options: { requireRunning: boolean; onHandOff?: () => void },
+  options: { requireRunning: boolean; onHandOff?: () => void; onSubmitted?: () => void },
 ): QueuedConversionMessage {
   return deliver(deps, sessionId, workerId, content, {
     ...options,
@@ -136,7 +138,7 @@ function deliver(
         intent: 'triage',
       },
       // The file identifies this entry, so that it can be removed again.
-      { sourceId: path },
+      { sourceId: path, onSubmitted: delivery.onSubmitted },
     );
     if (!result.ok) {
       await deps.removeMessageFile(path);
