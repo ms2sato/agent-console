@@ -15,6 +15,7 @@ import { JobQueue } from '../../jobs/index.js';
 import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { InterSessionMessageService } from '../inter-session-message-service.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
@@ -293,15 +294,13 @@ describe('SessionManager: saves that race with a deletion', () => {
 
   // Fails on f53ece98: the removal succeeded and recreated the session row.
   it('refuses a worker removal that resumes after the deletion', async () => {
-    const manager = await createManager();
+    const interSessionMessageService = new InterSessionMessageService();
+    const manager = await createManager({ interSessionMessageService });
     const session = await createSession(manager);
     const worker = workerOfType(session, 'agent');
-    const messages = (manager as unknown as {
-      interSessionMessageService: { deleteWorkerMessages: (...args: unknown[]) => Promise<void> };
-    }).interSessionMessageService;
     const held = gate();
     const released = gate();
-    messages.deleteWorkerMessages = async () => {
+    interSessionMessageService.deleteWorkerMessages = async () => {
       held.open();
       await released.opened;
     };
