@@ -428,7 +428,11 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
     release();
     await restart;
-    await becomeReady(session.id, workerId, 1);
+    await until(() => listeners(session.id, workerId) === 1);
+    await settle();
+    // Nothing is typed before the new CLI is ready.
+    expect(notices(ptyOf(session.id, workerId))).toEqual([]);
+    ready(ptyOf(session.id, workerId));
     await until(async () => (await rowsOf(session.id)).length === 0);
     await until(async () => (await openTodos(session.id)).length === 0);
     await settle();
