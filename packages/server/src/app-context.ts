@@ -93,6 +93,7 @@ import { SessionOwnershipConversionService } from './services/session-ownership-
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
 import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
 import { queueConversionMessage } from './services/conversion-message-queue.js';
+import type { ConversionTrustHoldSeams } from './services/conversion-trust-hold.js';
 import { resolveRequestUsername } from './services/resolve-spawn-username.js';
 import { resolveConstructorEntryPath } from './services/embedded-agent-worker-service.js';
 import { BranchWatcherService } from './services/branch-watcher-service.js';
@@ -1022,6 +1023,12 @@ export interface CreateTestContextOptions {
    * constants. Test-context override only.
    */
   readiness?: Partial<WorkerReadinessConfig>;
+  /**
+   * How the hold of a converted session's completion message looks at the CLI
+   * (`SessionManager`'s option of the same name). A mock PTY answers no probe,
+   * so without it the look only ends by timing out.
+   */
+  conversionTrustHold?: ConversionTrustHoldSeams;
   /** Callback to broadcast messages to app WebSocket clients (default: no-op). */
   broadcastToApp?: (msg: AppServerMessage) => void;
 }
@@ -1153,6 +1160,7 @@ export async function createTestContext(
     ensureMemoryDirFn: overrides?.ensureMemoryDirFn,
     resolveSandboxConfigFn: overrides?.resolveSandboxConfigFn,
     ...(overrides?.readiness ? { readiness: overrides.readiness } : {}),
+    conversionTrustHold: overrides?.conversionTrustHold,
     notificationManager,
     annotationService,
     workerOutputFileManager,
