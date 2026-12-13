@@ -45,8 +45,6 @@ import { mockGit } from '../../__tests__/utils/mock-git-helper.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
-import type { WorkerLifecycleManager, WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
-import type { WorkerManager } from '../worker-manager.js';
 
 const OTHER_EMBEDDED_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
 
@@ -56,12 +54,11 @@ const REFUSAL = {
   message: 'This agent is already restarting. Try again in a moment.',
 };
 
-const lifecycle = () =>
-  (h.manager as unknown as { workerLifecycleManager: WorkerLifecycleManager }).workerLifecycleManager;
-const lifecycleDeps = () => (lifecycle() as unknown as { deps: WorkerLifecycleDeps }).deps;
-const workerManager = () => (h.manager as unknown as { workerManager: WorkerManager }).workerManager;
+const lifecycle = () => h.manager['workerLifecycleManager'];
+const lifecycleDeps = () => lifecycle()['deps'];
+const workerManager = () => h.manager['workerManager'];
 /** -1 where there is no in-flight set at all, so that "empty" cannot pass for want of it. */
-const inFlight = () => (lifecycle() as unknown as { restartsInFlight?: Map<string, { startedAt: number }> }).restartsInFlight?.size ?? -1;
+const inFlight = () => lifecycle()['restartsInFlight']?.size ?? -1;
 
 /** No embedded loop is spawned, and a second definition exists. */
 function stubEmbedded() {
@@ -311,12 +308,12 @@ function holdRestartActivation() {
 
 /** Stop the first terminal activation from now on at its last await before the spawn. */
 function holdBeforeSpawn() {
-  const manager = workerManager() as unknown as { assertSpawnCwdFn: (...args: unknown[]) => Promise<void> };
-  const original = manager.assertSpawnCwdFn;
+  const manager = workerManager();
+  const original = manager['assertSpawnCwdFn'];
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   let held = false;
-  manager.assertSpawnCwdFn = async (...args) => {
+  manager['assertSpawnCwdFn'] = async (...args) => {
     if (!held) {
       held = true;
       reached.resolve();
@@ -456,6 +453,8 @@ describe('WorkerLifecycleManager: a restart that does not end', () => {
 
   it('logs a refusal with the age of the running restart, as a warning past a minute', async () => {
     const target = await sessionWithWorker();
+    let now = Date.now();
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
     const hold = holdActivation();
     const first = BODIES['a terminal restart'](target);
     await hold.reached;
@@ -468,13 +467,11 @@ describe('WorkerLifecycleManager: a restart that does not end', () => {
       expect(refusals(info)).toEqual([{ ...target, ageSeconds: 0 }]);
       expect(refusals(warn)).toEqual([]);
 
-      const [record] = [
-        ...(lifecycle() as unknown as { restartsInFlight: Map<string, { startedAt: number }> }).restartsInFlight.values(),
-      ];
-      record!.startedAt -= 61_000;
+      now += 61_000;
       await expect(BODIES['a terminal restart'](target)).rejects.toMatchObject(REFUSAL);
       expect(refusals(warn)).toEqual([{ ...target, ageSeconds: 61 }]);
     } finally {
+      clock.mockRestore();
       info.mockRestore();
       warn.mockRestore();
     }

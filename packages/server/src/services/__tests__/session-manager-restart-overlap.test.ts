@@ -30,9 +30,6 @@ import {
 } from './conversion-hold-harness.js';
 import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import type { EmbeddedAgentWorkerService } from '../embedded-agent-worker-service.js';
-import type { WorkerLifecycleManager, WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
-import type { WorkerManager } from '../worker-manager.js';
 
 const REFUSAL = {
   statusCode: 409,
@@ -41,14 +38,9 @@ const REFUSAL = {
 };
 const SKIPPED = { outcome: 'skipped', error: 'Restart already in progress' } as const;
 
-const lifecycleDeps = () =>
-  (
-    (h.manager as unknown as { workerLifecycleManager: WorkerLifecycleManager })
-      .workerLifecycleManager as unknown as { deps: WorkerLifecycleDeps }
-  ).deps;
-const workerManager = () => (h.manager as unknown as { workerManager: WorkerManager }).workerManager;
-const embeddedService = () =>
-  (h.manager as unknown as { embeddedAgentWorkerService: EmbeddedAgentWorkerService }).embeddedAgentWorkerService;
+const lifecycleDeps = () => h.manager['workerLifecycleManager']['deps'];
+const workerManager = () => h.manager['workerManager'];
+const embeddedService = () => h.manager['embeddedAgentWorkerService'];
 
 function gatedOnce() {
   const reached = Promise.withResolvers<void>();
@@ -223,7 +215,7 @@ describe('SessionManager: a restart of a worker already restarting', () => {
       abortRestart: (...args: never[]) => void;
       forget: (...args: never[]) => Promise<void>;
     }
-    const holds = () => (h.manager as unknown as { conversionHolds: Holds }).conversionHolds;
+    const holds = () => h.manager['conversionHolds'] as unknown as Holds;
 
     const seconds = {
       'a terminal restart': (sessionId: string, workerId: string) =>

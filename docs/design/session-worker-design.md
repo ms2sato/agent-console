@@ -221,12 +221,14 @@ A restart is `POST /api/sessions/:sessionId/workers/:workerId/restart` (same age
 - Restarts of two different workers of one session may overlap; the gate does not take the session lifecycle lock.
 - `restart_all_agents` reports such a worker as `skipped` with "Restart already in progress".
 
-An attach (`restoreWorker`) during a restart spawns nothing. It waits for the restart to end, without a time limit, then reads the session and worker again and answers by the usual rules. An attach already past that check when a restart begins is stopped by a second check at the spawn itself, and then does the same.
+An attach (`restoreWorker`) during a restart spawns nothing. It waits for the restart to end, without a time limit, then reads the session and worker again and answers by the usual rules. An attach already past that check when a restart begins is stopped by a second check at the spawn itself, and then does the same. An attach that fails for another reason after a restart took its worker over (writing its MCP token file, for one) is not reported as a failed activation: it is logged, and the attach starts over too.
+
+A terminal agent's new conversation id is installed on the worker only once the process has been spawned. A refused or failed activation leaves the worker's previous id (or none, or the fresh-start mark of a converted session) in place.
 
 Limits:
 
 - A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it can put the deleted worker back. Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
-- In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart.
+- In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
 - Two concurrent attaches of one worker can still spawn twice ([#2491](https://github.com/ms2sato/agent-console/issues/2491)).
 
 #### Surfaces: worker name

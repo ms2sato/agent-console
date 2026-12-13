@@ -512,6 +512,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     ] as const;
 
     for (const [when, setup] of lateFlushes) {
+      // #2494: the path this test drives is not reachable through the public entry.
       it(`leaves the second restart's mark alone when the first flush starts after it, and ${when}`, async () => {
         allowOverlappingRestarts();
         const { session, workerId } = await setup();
@@ -599,6 +600,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     }
 
     for (const [who, setup] of gated) {
+      // #2494: the path this test drives is not reachable through the public entry.
       it(`${who}: gates the live worker when the second restart's mark went to a hold`, async () => {
         const { session, workerId } = await setup();
         const first = await restartStopped(POINTS[0], session.id, workerId);
@@ -609,6 +611,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       });
     }
 
+    // #2494: the path this test drives is not reachable through the public entry.
     it("gates the live worker when the second restart's mark ended in a replay", async () => {
       const { session, workerId } = await held();
       const other = await registerOtherAgent();
@@ -621,6 +624,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await expectLiveWorkerGated(session.id, workerId, first);
     });
 
+    // #2494: the path this test drives is not reachable through the public entry.
     it('gates the live worker when the second restart failed after its kill', async () => {
       const { session, workerId } = await sharedWithoutConversion();
       const first = await restartStopped(POINTS[0], session.id, workerId);

@@ -19,7 +19,6 @@ import { JobQueue } from '../../jobs/job-queue.js';
 import { registerJobHandlers } from '../../jobs/handlers.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SessionManager } from '../../services/session-manager.js';
-import type { WorkerManager } from '../../services/worker-manager.js';
 import { JsonSessionRepository } from '../../repositories/index.js';
 import { MAX_MESSAGE_FILES, MAX_TOTAL_FILE_SIZE, MAX_IMAGE_ATTACHMENT_BYTES } from '@agent-console/shared';
 import type { Worker as SharedWorker } from '@agent-console/shared';
@@ -1761,7 +1760,7 @@ describe('Workers API', () => {
         { createdBy: 'test-user-id' },
       );
       const worker = await sessionManager.createWorker(session.id, { type: 'agent', agentId: 'claude-code' });
-      const { workerManager } = sessionManager as unknown as { workerManager: WorkerManager };
+      const workerManager = sessionManager['workerManager'];
       const activate = workerManager.activateAgentWorkerPty.bind(workerManager);
       const reached = Promise.withResolvers<void>();
       const gate = Promise.withResolvers<void>();
