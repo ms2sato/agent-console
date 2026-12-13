@@ -517,8 +517,13 @@ describe('BranchWatcherService', () => {
       mockWatchCallbacks.get(gitDir)?.('change', 'HEAD');
       await new Promise(resolve => setTimeout(resolve, 300));
 
-      const refusals = infoSpy.mock.calls.filter((call) => String(call[1]).includes('the session is pausing'));
-      expect(refusals).toHaveLength(2);
+      const refusals = infoSpy.mock.calls.filter(
+        (call) => (call[0] as Record<string, unknown>).reason === 'session-pausing',
+      );
+      expect(refusals.map((call) => String(call[1]))).toEqual([
+        'Failed to reconcile stale branch',
+        'Failed to handle HEAD change',
+      ]);
       expect(errorSpy).not.toHaveBeenCalled();
 
       service.stopAll();

@@ -96,7 +96,7 @@ type WatchFn = typeof watch;
 /** A sync refused because the session is pausing is expected, not a fault. */
 function logSyncFailure(context: { sessionId: string; headFilePath?: string; err: unknown }, message: string): void {
   if (context.err instanceof SessionPausingError) {
-    logger.info(context, `${message}: the session is pausing`);
+    logger.info({ ...context, reason: 'session-pausing' }, message);
     return;
   }
   logger.error(context, message);
