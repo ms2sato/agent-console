@@ -2116,6 +2116,37 @@ describe('WorkerLifecycleManager', () => {
       expect(order).toEqual(['resolver', 'kill']);
     });
 
+    it('calls beforeAgentWorkerKill with the running worker, right before the kill', async () => {
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
+      const existing = session.workers.get(worker!.id) as InternalAgentWorker;
+
+      const order: string[] = [];
+      const originalKill = workerManager.killWorker.bind(workerManager);
+      const killSpy = spyOn(workerManager, 'killWorker').mockImplementation(
+        async (...args: Parameters<typeof originalKill>) => {
+          order.push('kill');
+          return originalKill(...args);
+        }
+      );
+      const beforeKill = mock<NonNullable<WorkerLifecycleDeps['beforeAgentWorkerKill']>>(() => {
+        order.push('before');
+        // Anything awaited between the hook and the kill would let this run first.
+        queueMicrotask(() => order.push('yielded'));
+      });
+      const manager = new WorkerLifecycleManager(createDeps({ beforeAgentWorkerKill: beforeKill }));
+
+      try {
+        await manager.restartAgentWorker(session.id, worker!.id, 'fresh');
+      } finally {
+        killSpy.mockRestore();
+      }
+
+      expect(order.slice(0, 3)).toEqual(['before', 'kill', 'yielded']);
+      expect(beforeKill.mock.calls).toEqual([[session, existing]]);
+    });
+
     it('leaves the existing PTY worker untouched when the path resolver throws (orphaned session)', async () => {
       const session = createTestSession();
       sessions.set(session.id, session);

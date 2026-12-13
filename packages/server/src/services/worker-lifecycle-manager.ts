@@ -28,6 +28,7 @@ import type {
 import { getAgentParameterCapabilities, EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES } from '@agent-console/shared';
 import type { EmbeddedAgentEngineParameterCapabilities } from '@agent-console/shared';
 import type {
+  InternalAgentWorker,
   InternalWorker,
   InternalPtyWorker,
   WorkerCallbacks,
@@ -131,6 +132,11 @@ export interface WorkerLifecycleDeps {
   getSession: (sessionId: string) => InternalSession | undefined;
   persistSession: (session: InternalSession, executor?: Kysely<Database>) => Promise<void>;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
+  /**
+   * Called by restartAgentWorker immediately before it kills the existing
+   * worker's PTY. Synchronous: nothing may run between it and the kill.
+   */
+  beforeAgentWorkerKill?: (session: InternalSession, worker: InternalAgentWorker) => void;
   toPublicSession: (session: InternalSession) => Session;
   getJobQueue: () => JobQueue | null;
   /**
@@ -779,7 +785,8 @@ export class WorkerLifecycleManager {
     // prerequisite must be resolved before the destructive kill below.
     const resolver = this.deps.getPathResolver(session);
 
-    // Kill existing worker
+    // Kill existing worker. Nothing may be awaited between the hook and the kill.
+    this.deps.beforeAgentWorkerKill?.(session, existingWorker);
     await this.deps.workerManager.killWorker(existingWorker, sessionId);
 
     // Reset the output file to prevent offset mismatch with client cache. This

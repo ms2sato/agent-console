@@ -756,6 +756,7 @@ export class SessionManager {
       getSessionLifecycleCallbacks: () => this.sessionLifecycleCallbacks,
       resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
       getPathResolver: (session) => this.getPathResolverForSession(session),
+      beforeAgentWorkerKill: (session, worker) => this.conversionHolds?.markRestarting(session, worker),
       getSessionScope: (session) => this.getSessionScopeForCleanup(session),
       getPathResolverByPersistedSessionId: async (id) => {
         const persisted = await this.sessionRepository.findById(id);
@@ -1105,7 +1106,7 @@ export class SessionManager {
       return message;
     }
 
-    if (this.conversionHolds?.isHeld(sessionId, toWorkerId)) throw new ConversionHoldRefusedError();
+    if (this.conversionHolds?.refusesInput(sessionId, toWorkerId)) throw new ConversionHoldRefusedError();
 
     const message: WorkerMessage = {
       id: crypto.randomUUID(),
@@ -1240,9 +1241,9 @@ export class SessionManager {
     /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
     opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
   ): Promise<WorkerNotificationResult> {
-    // (0) A held worker takes nothing typed: every kind is stored, whatever its pause disposition.
+    // (0) A held or restarting worker takes nothing typed: every kind is stored, whatever its pause disposition.
     const holds = this.conversionHolds;
-    if (holds?.isHeld(sessionId, workerId)) {
+    if (holds?.storesNotifications(sessionId, workerId)) {
       const held = await holds.storeWhileHeld(sessionId, workerId, () =>
         this.deferWorkerNotification(sessionId, workerId, params, opts, undefined),
       );
@@ -2559,7 +2560,7 @@ export class SessionManager {
 
   /** A process's response echo is not stored for a held worker: it is dropped. */
   private dropsForHold(sessionId: string, workerId: string, text: string): boolean {
-    if (!this.conversionHolds?.isHeld(sessionId, workerId)) return false;
+    if (!this.conversionHolds?.refusesInput(sessionId, workerId)) return false;
     logger.warn(
       { sessionId, workerId, bytes: Buffer.byteLength(text, 'utf-8') },
       'Dropped a response echo for a worker waiting at its terminal prompt',
@@ -2628,14 +2629,21 @@ export class SessionManager {
     this.assertNotPausingOrDeleting(sessionId);
     const holds = this.conversionHolds;
     const wasHeld = holds?.isHeld(sessionId, workerId) ?? false;
-    const worker = await this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
-    if (worker && holds) {
-      // Not awaited: the restart answers while the new CLI is still starting.
-      void holds.flushRestartedWorker(sessionId, workerId, wasHeld).catch((err: unknown) => {
-        logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
-      });
+    let flushing = false;
+    try {
+      const worker = await this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
+      if (worker && holds) {
+        flushing = true;
+        // Not awaited: the restart answers while the new CLI is still starting.
+        void holds.flushRestartedWorker(sessionId, workerId, wasHeld).catch((err: unknown) => {
+          logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
+        });
+      }
+      return worker;
+    } finally {
+      // The flush ends the mark itself; a restart that never reached it must not leave one.
+      if (!flushing) holds?.abortRestart(sessionId, workerId);
     }
-    return worker;
   }
 
   /**

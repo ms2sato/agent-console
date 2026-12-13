@@ -445,14 +445,18 @@ describe('SessionManager: the conversion hold', () => {
       await expectWithdrawn(session.id);
     });
 
-    it('restarting it as an agent that is never held withdraws its todo', async () => {
+    it('restarting it as an agent that is never held delivers what is stored and resolves its todo', async () => {
       const { session, workerId } = await held();
       const other = await registerOtherAgent();
 
       await h.manager.restartAgentWorker(session.id, workerId, 'fresh', other);
+      await until(() => listeners(session.id, workerId) === 1);
+      ready(ptyOf(session.id, workerId));
 
-      await expectWithdrawn(session.id);
-      expect(listeners(session.id, workerId)).toBe(0);
+      await until(async () => (await openTodos(session.id)).length === 0);
+      expect((await allTodos(session.id)).map((todo) => todo.status)).toEqual(['done']);
+      expect(await rowsOf(session.id)).toHaveLength(0);
+      await until(() => listeners(session.id, workerId) === 0);
     });
 
     it('restarting it as an embedded agent withdraws its todo', async () => {
