@@ -319,3 +319,26 @@ describe('composePausedDigest: pinned entries', () => {
     expect(digest.fields).toMatchObject({ count: '3', omitted: '2' });
   });
 });
+
+describe('the digest of a held worker', () => {
+  const held: PausedDigestOptions = { ...OPTIONS, held: true };
+  const entries = [message('a', at(1))];
+
+  it('names the wait at the terminal and no pause', () => {
+    const digest = composePausedDigest(entries, held)!;
+
+    expect(digest.fields.summary).toBe('1 notifications arrived while the agent was waiting for an answer in the terminal');
+    expect(digest.fields).not.toHaveProperty('pausedAt');
+    expect(digest.fields).not.toHaveProperty('resumedAt');
+    expect(digest.body).toContain('while the agent was waiting for an answer in the terminal');
+    expect(digest.body).not.toMatch(/paused|resume/i);
+    expect(digest.kind).toBe('internal-paused-digest');
+  });
+
+  it('writes a read-more file that names no pause', () => {
+    const readMore = composeDeferredReadMore(entries, held);
+
+    expect(readMore).toContain('# Notifications that arrived while the agent was waiting for an answer in the terminal');
+    expect(readMore).not.toMatch(/paused|resumed/i);
+  });
+});

@@ -106,6 +106,8 @@ export interface ConversionHold {
   /** Stores in flight, and how many were ever started. */
   readonly pending: Set<Promise<unknown>>;
   stored: number;
+  /** Rows already typed, so that a failed delete is not followed by typing them again. */
+  readonly typed: Set<string>;
   configDir: ConfigDirResult | undefined;
   readonly onOutput: () => void;
 }
@@ -130,6 +132,8 @@ export class ConversionTrustHolds {
   private readonly holds = new Map<string, ConversionHold>();
   /** Todo writes per worker run one after another, so that two are never open. */
   private readonly todoWrites = new Map<string, Promise<void>>();
+  /** Workers whose hold ended without delivery; their next restart is gated. */
+  private readonly undelivered = new Set<string>();
   private disposed = false;
 
   constructor(private readonly deps: ConversionTrustHoldDeps) {}
@@ -159,16 +163,23 @@ export class ConversionTrustHolds {
     return opened;
   }
 
-  /** The flush of one restarted worker: gated when it was held, or still has a conversion message stored. */
+  /**
+   * The flush of one restarted worker: gated when it was held (also by a hold
+   * that ended without delivery), or still has a conversion message stored.
+   */
   async flushRestartedWorker(sessionId: string, workerId: string, wasHeld: boolean): Promise<void> {
     const times = { pausedAt: null, resumedAt: new Date().toISOString() };
-    if (!wasHeld) {
+    const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
+    if (!worker) return;
+    if (!isGatedWorker(worker)) {
+      await this.forget(sessionId, workerId);
+      return;
+    }
+    if (!wasHeld && !this.undelivered.has(keyOf(sessionId, workerId))) {
       const rows = await this.deps.repository.listBySession(sessionId);
       if (!rows.some((row) => row.workerId === workerId && isConversionRow(row))) return;
     }
-    const session = this.deps.getSession(sessionId);
-    const worker = session?.workers.get(workerId);
-    if (!session || !worker || !isGatedWorker(worker) || this.deps.isPausing(sessionId)) return;
+    if (this.deps.getSession(sessionId)?.workers.get(workerId) !== worker || this.deps.isPausing(sessionId)) return;
     const hold = this.create(sessionId, worker, times);
     if (!hold) return;
     await this.deps.waitForWorkerReady(sessionId, workerId);
@@ -195,12 +206,31 @@ export class ConversionTrustHolds {
     hold.worker.postInjectionOutputWaiters.delete(hold.onOutput);
     const key = keyOf(hold.sessionId, hold.workerId);
     if (this.holds.get(key) === hold) this.holds.delete(key);
+    this.undelivered.add(key);
+  }
+
+  /**
+   * The worker was deleted, or is no longer one that is ever held: end its hold
+   * and withdraw its open todo.
+   */
+  async forget(sessionId: string, workerId: string): Promise<void> {
+    const key = keyOf(sessionId, workerId);
+    const hold = this.holds.get(key);
+    if (hold) this.end(hold);
+    this.undelivered.delete(key);
+    await this.writeTodo(sessionId, workerId, async (todos) => {
+      for (const id of await this.openTodoIds(todos, sessionId, workerId)) {
+        await todos.withdrawOpenById(id);
+        emitTodosUpdated(this.deps.broadcast, sessionId);
+      }
+    });
   }
 
   /** Server shutdown. No hold is opened afterwards. */
   dispose(): void {
     this.disposed = true;
     for (const hold of [...this.holds.values()]) this.end(hold);
+    this.undelivered.clear();
   }
 
   /** Run the store of something that arrived for a held worker, so that a release cannot pass it by. */
@@ -237,6 +267,7 @@ export class ConversionTrustHolds {
       wake: null,
       pending: new Set(),
       stored: 0,
+      typed: new Set(),
       configDir: undefined,
       // Called on every output chunk after the command was typed, and when the PTY goes away.
       onOutput: () => {
@@ -367,6 +398,7 @@ export class ConversionTrustHolds {
       if (rows.length === 0) {
         if (hold.pending.size === 0 && hold.stored === storedBefore) {
           this.end(hold);
+          this.undelivered.delete(keyOf(hold.sessionId, hold.workerId));
           await this.resolveTodo(hold);
           return;
         }
@@ -397,14 +429,19 @@ export class ConversionTrustHolds {
     const session = this.deps.getSession(sessionId);
     if (!session) return false;
     const entries: PausedDigestEntry[] = [];
-    for (const row of rows) {
+    const untyped = rows.filter((row) => !hold.typed.has(row.id));
+    for (const row of untyped) {
       const entry = toPausedDigestEntry(row);
       if (entry) entries.push({ ...entry, pinned: isConversionEntry(entry) });
       else logger.warn({ sessionId, rowId: row.id, workerId, kind: row.kind }, 'Skipping a corrupt deferred notification; deleting it');
     }
 
     if (entries.length > 0) {
-      const header = { pausedAt: hold.times.pausedAt ?? rows[0].createdAt, resumedAt: hold.times.resumedAt };
+      const header = {
+        pausedAt: hold.times.pausedAt ?? untyped[0].createdAt,
+        resumedAt: hold.times.resumedAt,
+        held: true,
+      };
       const resolver = this.deps.getPathResolver(session);
       const readMorePath = path.join(resolver.getDeferredDir(), `${new Date().toISOString()}-${workerId}.md`);
       await writeFileInTrustedDir(resolver.getTrustedRoot(), readMorePath, composeDeferredReadMore(entries, header));
@@ -421,18 +458,19 @@ export class ConversionTrustHolds {
       }
       logger.info({ sessionId, workerId, count: entries.length, path: readMorePath }, 'Delivered held notifications');
     }
+    for (const row of untyped) hold.typed.add(row.id);
     await this.deps.repository.deleteByIds(rows.map((row) => row.id));
     return true;
   }
 
-  private writeTodo(hold: ConversionHold, write: (todos: TodoRepository) => Promise<void>): Promise<void> {
+  private writeTodo(sessionId: string, workerId: string, write: (todos: TodoRepository) => Promise<void>): Promise<void> {
     const todos = this.deps.todoRepository;
     if (!todos) return Promise.resolve();
-    const key = keyOf(hold.sessionId, hold.workerId);
+    const key = keyOf(sessionId, workerId);
     const next = (this.todoWrites.get(key) ?? Promise.resolve())
       .then(() => write(todos))
       .catch((err: unknown) => {
-        logger.error({ sessionId: hold.sessionId, workerId: hold.workerId, err }, 'Failed to write the held-message todo');
+        logger.error({ sessionId, workerId, err }, 'Failed to write the held-message todo');
       })
       .finally(() => {
         if (this.todoWrites.get(key) === next) this.todoWrites.delete(key);
@@ -441,15 +479,18 @@ export class ConversionTrustHolds {
     return next;
   }
 
-  private async openTodoIds(todos: TodoRepository, hold: ConversionHold): Promise<string[]> {
-    const prefix = todoIdPrefix(hold.sessionId, hold.workerId);
-    const open = await todos.list({ status: 'open', sessionId: hold.sessionId });
+  private async openTodoIds(todos: TodoRepository, sessionId: string, workerId: string): Promise<string[]> {
+    const prefix = todoIdPrefix(sessionId, workerId);
+    const open = await todos.list({ status: 'open', sessionId });
     return open.map((todo) => todo.id).filter((id) => id.startsWith(prefix));
   }
 
   private tellUser(hold: ConversionHold): Promise<void> {
-    return this.writeTodo(hold, async (todos) => {
-      if ((await this.openTodoIds(todos, hold)).length > 0) return;
+    return this.writeTodo(hold.sessionId, hold.workerId, async (todos) => {
+      if ((await this.openTodoIds(todos, hold.sessionId, hold.workerId)).length > 0) return;
+      // Nothing stored for this worker: there is no message to tell the user about.
+      const rows = await this.deps.repository.listBySession(hold.sessionId);
+      if (!rows.some((row) => row.workerId === hold.workerId)) return;
       const session = this.deps.getSession(hold.sessionId);
       const userId = session?.initiatedBy ?? session?.createdBy;
       if (!session || !userId) return;
@@ -470,8 +511,8 @@ export class ConversionTrustHolds {
   }
 
   private resolveTodo(hold: ConversionHold): Promise<void> {
-    return this.writeTodo(hold, async (todos) => {
-      for (const id of await this.openTodoIds(todos, hold)) {
+    return this.writeTodo(hold.sessionId, hold.workerId, async (todos) => {
+      for (const id of await this.openTodoIds(todos, hold.sessionId, hold.workerId)) {
         await todos.resolve(id, { text: 'the message was delivered', resolvedByUserId: null });
         emitTodosUpdated(this.deps.broadcast, hold.sessionId);
       }

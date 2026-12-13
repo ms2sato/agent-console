@@ -60,6 +60,8 @@ export function toPausedDigestEntry(row: DeferredWorkerNotificationRecord): Paus
 export interface PausedDigestOptions {
   pausedAt: string;
   resumedAt: string;
+  /** The entries were held while the CLI waited at a prompt: the text says so, and names no pause. */
+  held?: boolean;
   /** Absolute path of the read-more file; named in every digest header and in the omitted line. */
   path: string;
   /** At most this many entries are shown; the oldest beyond it are dropped. */
@@ -75,6 +77,11 @@ const FRAMING =
   'These notifications arrived while this session was paused. They are listed oldest first, each with the time it originally arrived. ' +
   'Some may need action, some may be stale by now, and some may need confirming with the sender before you act on them. ' +
   'Timers and wakeups were suspended while paused and resume after this digest.';
+
+const HELD_FRAMING =
+  'These notifications arrived while the agent was waiting for an answer in the terminal. A message about the conversion of this session, if present, is listed first; ' +
+  'the rest are listed oldest first, each with the time it originally arrived. ' +
+  'Some may need action, some may be stale by now, and some may need confirming with the sender before you act on them.';
 
 /**
  * Oldest first by `createdAt` ONLY. The sort is stable, so entries sharing a
@@ -101,10 +108,10 @@ function renderEntry(entry: PausedDigestEntry): string {
   return line;
 }
 
-function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: string): string {
+function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: string, framing: string): string {
   const lines: string[] = [];
   if (omitted > 0) lines.push(`${omitted} older entries omitted, full list at ${path}`);
-  lines.push(FRAMING);
+  lines.push(framing);
   for (const entry of shown) lines.push(renderEntry(entry));
   return lines.join('\n');
 }
@@ -130,7 +137,8 @@ export function composePausedDigest(
   const ordered = oldestFirst(entries);
   const pinned = ordered.filter((entry) => entry.pinned);
   const rest = ordered.filter((entry) => !entry.pinned);
-  const compose = (dropped: number) => buildBody([...pinned, ...rest.slice(dropped)], dropped, options.path);
+  const framing = options.held ? HELD_FRAMING : FRAMING;
+  const compose = (dropped: number) => buildBody([...pinned, ...rest.slice(dropped)], dropped, options.path, framing);
   let omitted = Math.min(rest.length, Math.max(0, ordered.length - options.maxEntries));
   let body = compose(omitted);
   while (body.length > options.maxChars && omitted < rest.length) {
@@ -143,12 +151,13 @@ export function composePausedDigest(
     kind: 'internal-paused-digest',
     tag: 'internal:paused-digest',
     fields: {
-      pausedAt: options.pausedAt,
-      resumedAt: options.resumedAt,
+      ...(options.held ? {} : { pausedAt: options.pausedAt, resumedAt: options.resumedAt }),
       count: String(count),
       omitted: String(omitted),
       path: options.path,
-      summary: `${count} notifications arrived while paused`,
+      summary: options.held
+        ? `${count} notifications arrived while the agent was waiting for an answer in the terminal`
+        : `${count} notifications arrived while paused`,
     },
     intent: 'triage',
     body,
@@ -162,7 +171,7 @@ export function composePausedDigest(
  */
 export function composeDeferredReadMore(
   entries: readonly PausedDigestEntry[],
-  options: Pick<PausedDigestOptions, 'pausedAt' | 'resumedAt'>,
+  options: Pick<PausedDigestOptions, 'pausedAt' | 'resumedAt' | 'held'>,
 ): string {
   const ordered = oldestFirst(entries);
   const byWorker = new Map<string, PausedDigestEntry[]>();
@@ -173,10 +182,11 @@ export function composeDeferredReadMore(
   }
 
   const lines = [
-    '# Notifications that arrived while the session was paused',
+    options.held
+      ? '# Notifications that arrived while the agent was waiting for an answer in the terminal'
+      : '# Notifications that arrived while the session was paused',
     '',
-    `pausedAt: ${options.pausedAt}`,
-    `resumedAt: ${options.resumedAt}`,
+    ...(options.held ? [] : [`pausedAt: ${options.pausedAt}`, `resumedAt: ${options.resumedAt}`]),
     `count: ${ordered.length}`,
   ];
   for (const [workerId, group] of byWorker) {

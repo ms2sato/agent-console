@@ -1464,6 +1464,8 @@ export class SessionManager {
 
     // A held worker's rows are delivered, and deleted, by its hold only.
     await Promise.all(held.map((hold) => holds?.start(hold)));
+    // The look takes time: a pause that began meanwhile must find the other workers' rows still stored.
+    if (this.isPausing(sessionId) || this.sessions.get(sessionId) !== live) return;
     const heldWorkerIds = new Set(held.map((hold) => hold.workerId));
     const rows = (await repository.listBySession(sessionId)).filter((row) => !heldWorkerIds.has(row.workerId));
     if (rows.length === 0) return;
@@ -2473,7 +2475,9 @@ export class SessionManager {
 
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
-    return this.workerLifecycleManager.deleteWorker(sessionId, workerId);
+    const deleted = await this.workerLifecycleManager.deleteWorker(sessionId, workerId);
+    if (deleted) await this.conversionHolds?.forget(sessionId, workerId);
+    return deleted;
   }
 
   /** Attach callbacks for a WebSocket connection to a worker. */
@@ -2598,7 +2602,9 @@ export class SessionManager {
     branch?: string
   ): Promise<Worker | null> {
     this.assertNotPausingOrDeleting(sessionId);
-    return this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch);
+    const worker = await this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch);
+    if (worker) await this.conversionHolds?.forget(sessionId, workerId);
+    return worker;
   }
 
   /** Restore a PTY worker, activating its PTY if needed after server restart. */
