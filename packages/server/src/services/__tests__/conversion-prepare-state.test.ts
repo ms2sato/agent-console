@@ -30,7 +30,7 @@ function setup() {
   /** As a prepare does: the entry, the hand-off of the message, then the publication. */
   const prepare = () => {
     state.begin(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     state.publish(SID);
   };
   const ready = () => state.read(SID)?.ready;
@@ -78,7 +78,7 @@ describe('when the worker counts as having worked on the prepare message', () =>
     const { state, emit, ready } = setup();
     state.begin(SID, WORKER);
     emit('active', 'idle', 'active');
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     state.publish(SID);
 
     emit('idle');
@@ -124,7 +124,7 @@ describe('the entry and its broadcasts', () => {
   it('shows nothing and broadcasts nothing until it is published', () => {
     const { state, counts, broadcasts, emit } = setup();
     state.begin(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     emit('active', 'idle');
     counts.wakeups = 1;
     state.onCountsChanged(SID);
@@ -221,7 +221,7 @@ describe('whether the entry still waits for a reply', () => {
     const { state, emit } = setup();
     expect(state.awaitsReply(SID, WORKER)).toBe(false);
     state.begin(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     expect(state.awaitsReply(SID, WORKER)).toBe(false);
     state.publish(SID);
     expect(state.awaitsReply(SID, WORKER)).toBe(true);
@@ -244,7 +244,7 @@ describe('the idle an embedded process reports as it goes away', () => {
     running.value = true;
     emit('active', 'idle');
     expect(ready()).toBe(false);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     emit('idle');
     expect(ready()).toBe(false);
     emit('active', 'idle');
@@ -282,7 +282,7 @@ describe('workerEnded', () => {
     const onSubmitted = state.submitListener(SID);
 
     state.workerEnded(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     emit('active', 'idle');
     onSubmitted();
     state.publish(SID);

@@ -370,6 +370,30 @@ describe('the reminder to a worker that came back', () => {
     return harness;
   }
 
+  it('a reminder still in flight across a cancel and a new prepare does not count as the new hand-off', async () => {
+    const { service, state, control } = setup();
+    await service.prepare(SID, CALLER);
+    const reminder = Promise.withResolvers<void>();
+    control.gate = reminder.promise;
+    const reminding = service.remindReturnedWorker(SID, 'worker-1', same);
+    control.gate = undefined;
+    await service.cancel(SID, CALLER);
+    const request = Promise.withResolvers<void>();
+    control.gate = request.promise;
+    const preparing = service.prepare(SID, CALLER);
+    await Bun.sleep(0);
+
+    reminder.resolve();
+    await reminding;
+    // A turn that ran before the new request reached the agent.
+    state.onActivity(SID, 'worker-1', 'active');
+    state.onActivity(SID, 'worker-1', 'idle');
+    request.resolve();
+    await preparing;
+
+    expect(state.read(SID)?.ready).toBe(false);
+  });
+
   it('sends the reminder without taking the lifecycle lock', async () => {
     const { service, sent, locks } = await preparing();
     locks.add(SID); // a resume or a conversion holds it

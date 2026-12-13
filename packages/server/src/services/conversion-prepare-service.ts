@@ -144,7 +144,7 @@ export class ConversionPrepareService {
   private sendReminder(sessionId: string, workerId: string): Promise<void> {
     return this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, {
       requireRunning: true,
-      onHandOff: () => this.deps.state.markHandedOff(sessionId),
+      onHandOff: this.deps.state.handOffListener(sessionId),
       onSubmitted: this.deps.state.submitListener(sessionId),
     });
   }
@@ -172,7 +172,7 @@ export class ConversionPrepareService {
     try {
       await this.send(sessionId, workerId, CONVERSION_PREPARE_MESSAGE, {
         requireRunning: true,
-        onHandOff: () => state.markHandedOff(sessionId),
+        onHandOff: state.handOffListener(sessionId),
         onSubmitted: state.submitListener(sessionId),
       });
     } catch (err) {

@@ -136,7 +136,7 @@ describe('AppContext', () => {
         if (worker.type !== 'embedded-agent') throw new Error('expected an embedded worker');
         const state = context.conversionPrepareState;
         const turn = () => {
-          state.markHandedOff(session.id);
+          state.handOffListener(session.id)();
           state.onActivity(session.id, workerId, 'active');
           state.onActivity(session.id, workerId, 'idle');
         };

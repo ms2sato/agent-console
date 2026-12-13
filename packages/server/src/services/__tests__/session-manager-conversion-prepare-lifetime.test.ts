@@ -81,7 +81,7 @@ async function prepared(options: { embedded?: boolean } = {}) {
   const workerId = workerOfType(session, options.embedded ? 'embedded-agent' : 'agent').id;
   const state = wirePrepareState();
   state.begin(session.id, workerId);
-  state.markHandedOff(session.id);
+  state.handOffListener(session.id)();
   state.publish(session.id);
   await settle();
   const updates: Session[] = [];
@@ -332,7 +332,7 @@ async function preparing(options: { embedded?: boolean; createdBy?: string; wire
   });
   if (options.wireReminder !== false) h.manager.setPrepareReminder(service);
   state.begin(sessionId, workerId);
-  state.markHandedOff(sessionId);
+  state.handOffListener(sessionId)();
   state.publish(sessionId);
   const reminders = () => sent.filter((content) => content === CONVERSION_REMINDER_MESSAGE).length;
   return { session, sessionId, workerId, state, service, sent, control, reminders };

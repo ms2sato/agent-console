@@ -70,10 +70,16 @@ export class ConversionPrepareState {
     });
   }
 
-  /** From now on, state-change events of the worker count. */
-  markHandedOff(sessionId: string): void {
+  /**
+   * For one delivery to the entry's worker: the function to call when that
+   * delivery hands the message over, from which the worker's state-change
+   * events count. It does nothing once the entry it was made for is gone.
+   */
+  handOffListener(sessionId: string): () => void {
     const entry = this.entries.get(sessionId);
-    if (entry) entry.handedOff = true;
+    return () => {
+      if (entry && this.entries.get(sessionId) === entry) entry.handedOff = true;
+    };
   }
 
   /**
