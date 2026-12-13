@@ -13,6 +13,7 @@ import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
+import { SessionPausingError } from '../../lib/errors.js';
 import {
   hookCallerContextFromOriginSession,
   assertBashPermissionAllowed,
@@ -1441,6 +1442,37 @@ describe('deleteWorktree session deletion locks', () => {
     expect(mockExecuteHookCommand).not.toHaveBeenCalled();
     expect(deps.sessionManager.killSessionWorkers).not.toHaveBeenCalled();
     expect(mockRemoveWorktree).not.toHaveBeenCalled();
+    expect(deps.sessionManager.releaseSessionDeletionLock.mock.calls).toEqual([['sess-1']]);
+    expect(_getDeletionsInProgress().size).toBe(0);
+  });
+
+  // Failed on unmodified main (580daaa7): the error escaped `deleteWorktree`
+  // and the first session's lock stayed held.
+  it('answers a conflict with the pause message when one session is pausing, and releases what it took', async () => {
+    const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION, second] });
+    deps.sessionManager.acquireSessionDeletionLock.mockImplementation((id: string) => {
+      if (id === 'sess-2') throw new SessionPausingError(id);
+      return true;
+    });
+
+    const result = await deleteWorktree(params, deps);
+
+    expect(result).toEqual({ success: false, errorType: 'conflict', error: 'Session sess-2 is pausing' });
+    expect(mockRemoveWorktree).not.toHaveBeenCalled();
+    expect(deps.sessionManager.releaseSessionDeletionLock.mock.calls).toEqual([['sess-1']]);
+    expect(_getDeletionsInProgress().size).toBe(0);
+  });
+
+  // Failed on unmodified main (580daaa7): the first session's lock stayed held.
+  it('rethrows any other acquire failure after releasing what it took', async () => {
+    const deps = createMockDeps({ sessions: [DEFAULT_WORKTREE_SESSION, second] });
+    deps.sessionManager.acquireSessionDeletionLock.mockImplementation((id: string) => {
+      if (id === 'sess-2') throw new Error('boom');
+      return true;
+    });
+
+    await expect(deleteWorktree(params, deps)).rejects.toThrow('boom');
+
     expect(deps.sessionManager.releaseSessionDeletionLock.mock.calls).toEqual([['sess-1']]);
     expect(_getDeletionsInProgress().size).toBe(0);
   });

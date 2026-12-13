@@ -2347,6 +2347,7 @@ export class SessionManager {
   /**
    * Delete a session. Holds the lifecycle lock as a deletion for the whole run.
    * @throws SessionLifecycleBusyError while a resume or a conversion holds it
+   * @throws SessionPausingError while a pause is in flight
    */
   async deleteSession(id: string): Promise<boolean> {
     return this.withDeletionLock(id, () => this.deleteSessionAsDeletionLockHolder(id));
@@ -2362,10 +2363,13 @@ export class SessionManager {
 
   /**
    * Acquire the lifecycle lock as a deletion, for a caller that must refuse
-   * before it touches anything the session depends on. False while a resume or
-   * a conversion holds it. Pair every true with one release.
+   * before it touches anything the session depends on. Pair every true with one
+   * release. Two refusals with two meanings: false means another lifecycle
+   * operation holds the lock; a throw means a pause is in flight.
+   * @throws SessionPausingError while a pause is in flight
    */
   acquireSessionDeletionLock(sessionId: string): boolean {
+    if (this.isPausing(sessionId)) throw new SessionPausingError(sessionId);
     return this.sessionPauseResumeService.acquireDeletionLock(sessionId);
   }
 
@@ -2514,11 +2518,17 @@ export class SessionManager {
   /**
    * Pause a session: kill all PTY workers, remove from memory, preserve persistence.
    * Delegates to SessionPauseResumeService.
+   * @throws SessionDeletingError while a deletion is in flight or holds the lifecycle lock
    */
   async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
     // A second pause joins the one in flight: same outcome, no second hook run.
     const inFlight = this.pausing.get(id);
     if (inFlight) return inFlight;
+
+    // The lock covers a worktree removal, during which `deleting` is still empty.
+    if (this.isDeleting(id) || this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'deletion') {
+      throw new SessionDeletingError(id);
+    }
 
     // Registered before the service runs (an async function executes
     // synchronously up to its first await, and the service issues its first
@@ -2611,6 +2621,7 @@ export class SessionManager {
    * Holds the lifecycle lock as a deletion for the whole run.
    * @returns true if session was deleted, false if not found
    * @throws SessionLifecycleBusyError while a resume or a conversion holds it
+   * @throws SessionPausingError while a pause is in flight
    */
   async forceDeleteSession(id: string): Promise<boolean> {
     return this.withDeletionLock(id, () => this.forceDeleteSessionAsDeletionLockHolder(id));

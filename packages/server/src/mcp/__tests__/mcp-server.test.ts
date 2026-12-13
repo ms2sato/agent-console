@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock, jest } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
 import { inspectClaudeSettingsLayer, buildSandboxRefusalText } from '@agent-console/shared';
 import { vol } from 'memfs';
 import { Hono } from 'hono';
@@ -5232,6 +5232,34 @@ describe('MCP Server Tools', () => {
       expect(data.error).toContain('already in progress');
 
       _getDeletionsInProgress().delete(WT_WORKTREE_PATH);
+    });
+
+    // `isPausing` stands for a pause held in flight; the lock acquire and the
+    // tool's mapping are the real ones. Failed on unmodified main (580daaa7):
+    // the worktree was removed.
+    it('should refuse while the session is pausing and keep the worktree', async () => {
+      await setupForDeletion();
+
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: WT_WORKTREE_PATH,
+        repositoryId: 'test-repo',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      mockGit.removeWorktree.mockImplementation(async () => {});
+      mockGit.removeWorktree.mockClear();
+      const pausing = spyOn(sessionManager, 'isPausing').mockReturnValue(true);
+
+      const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+        sessionId: session.id,
+      }, nextId++);
+      pausing.mockRestore();
+
+      expect(response.result?.isError).toBe(true);
+      expect((parseToolResult(response) as { error: string }).error).toBe(`Session ${session.id} is pausing`);
+      expect(mockGit.removeWorktree).not.toHaveBeenCalled();
+      expect(sessionManager.getSession(session.id)).toBeDefined();
     });
 
     it('should successfully remove worktree and delete session', async () => {
