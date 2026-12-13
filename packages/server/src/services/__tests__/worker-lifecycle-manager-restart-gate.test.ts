@@ -456,13 +456,14 @@ describe('WorkerLifecycleManager: a restart that does not end', () => {
     let now = Date.now();
     const clock = spyOn(Date, 'now').mockImplementation(() => now);
     const hold = holdActivation();
-    const first = BODIES['a terminal restart'](target);
-    await hold.reached;
     const info = spyOn(rootLogger, 'info');
     const warn = spyOn(rootLogger, 'warn');
     const refusals = (spy: typeof info) =>
       spy.mock.calls.filter((call) => String(call[1]).startsWith('Refused a restart')).map((call) => call[0] as unknown);
+    let first: Promise<unknown> | undefined;
     try {
+      first = BODIES['a terminal restart'](target);
+      await hold.reached;
       await expect(BODIES['a terminal restart'](target)).rejects.toMatchObject(REFUSAL);
       expect(refusals(info)).toEqual([{ ...target, ageSeconds: 0 }]);
       expect(refusals(warn)).toEqual([]);
