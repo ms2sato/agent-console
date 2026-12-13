@@ -393,14 +393,18 @@ describe('SessionManager: the conversion hold', () => {
       (h.manager as unknown as { conversionHolds: { undelivered: Set<string> } }).conversionHolds.undelivered;
     const keysOf = (sessionId: string) => [...endedKeys()].filter((key) => key.startsWith(`${sessionId}:`));
 
-    it('deleting a session forgets its ended-without-delivery keys', async () => {
+    it('deleting a session forgets its ended-without-delivery keys, and only its own', async () => {
       const { session } = await held();
+      const { session: kept } = await held();
       await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(kept.id);
       expect(keysOf(session.id)).toHaveLength(1);
+      expect(keysOf(kept.id)).toHaveLength(1);
 
       expect(await h.manager.forceDeleteSession(session.id)).toBe(true);
 
       expect(keysOf(session.id)).toEqual([]);
+      expect(keysOf(kept.id)).toHaveLength(1);
     });
 
     it('a deletion that did not succeed keeps the ended-without-delivery keys', async () => {

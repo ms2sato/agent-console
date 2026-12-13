@@ -575,7 +575,7 @@ Keystrokes typed in the terminal are never held.
 
 When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held and no conversion message is stored, the host has no `/proc`, or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send and a response echo are typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
 
-A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone; one that reaches its kill replaces it, and the new mark waits for the stores still in flight.
+A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone. One that reaches its kill while the mark is still set takes it over, also when the worker by then runs another agent: the new mark waits for the stores still in flight, and the earlier restart's flush does nothing further with the mark and opens no hold.
 
 Ruling log. `open()` gates every builtin Claude Code terminal worker of the
 session on any conversion row, because the folder prompt appears on each
@@ -603,7 +603,7 @@ is restarted ungated while a sibling's conversion row is still stored.
 **Limits.**
 
 - Without `/proc` nothing is held.
-- A restart that switches another agent's worker to the builtin Claude Code agent is not marked while it restarts; when a conversion message is stored, the flush after the restart is still gated.
+- A restart that switches another agent's worker to the builtin Claude Code agent is not marked while it restarts, unless an earlier restart's mark is still set; when a conversion message is stored, the flush after the restart is still gated.
 - A restart of a terminal worker as an embedded agent is not marked. Rows stored for the worker stay stored until the session's next resume delivers them.
 - A restart in a session the gate cannot apply to is not marked.
 - In a shared session every builtin Claude Code restart is marked: notifications wait for the CLI to be ready, and a composer send is refused until the gate decision.

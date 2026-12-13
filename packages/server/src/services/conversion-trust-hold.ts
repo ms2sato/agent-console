@@ -206,12 +206,14 @@ export class ConversionTrustHolds {
    * Called right before a restart kills the worker's PTY, with nothing awaited
    * between this and the kill. Followed by {@link flushRestartedWorker}, or by
    * {@link abortRestart} with the returned mark when the restart did not
-   * complete. Undefined when the restart is not marked.
+   * complete. Undefined when the restart is not marked. A mark an earlier
+   * restart still has is taken over, whatever the worker runs by now.
    */
   markRestarting(session: InternalSession, worker: InternalAgentWorker): RestartMark | undefined {
-    if (this.disposed || !isGatedWorker(worker) || !this.mightGate(session)) return undefined;
+    if (this.disposed) return undefined;
     const key = keyOf(session.id, worker.id);
     const previous = this.restarting.get(key);
+    if (!previous && (!isGatedWorker(worker) || !this.mightGate(session))) return undefined;
     this.dropMark(key);
     const mark: RestartMark = { deciding: true, pending: new Set(), stored: 0, wake: null };
     if (previous) carryStores(previous, mark);
@@ -279,10 +281,18 @@ export class ConversionTrustHolds {
    * The flush of one restarted worker: gated when it was held (also by a hold
    * that ended without delivery), or still has a conversion message stored. A
    * marked worker the gate does not apply to is replayed what was stored.
+   * `mark` is what the restart got from {@link markRestarting}.
    */
-  async flushRestartedWorker(sessionId: string, workerId: string, wasHeld: boolean): Promise<void> {
+  async flushRestartedWorker(
+    sessionId: string,
+    workerId: string,
+    wasHeld: boolean,
+    mark: RestartMark | undefined,
+  ): Promise<void> {
     const key = keyOf(sessionId, workerId);
-    const mark = this.restarting.get(key);
+    // A later restart has marked the worker: the flush is that restart's now.
+    const superseded = () => this.restarting.get(key) !== mark;
+    if (superseded()) return;
     try {
       const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
       const previous = this.holds.get(key);
@@ -297,10 +307,12 @@ export class ConversionTrustHolds {
       let gated = wasHeld || this.undelivered.has(key);
       if (!gated) {
         const rows = await this.deps.repository.listBySession(sessionId);
+        if (superseded()) return;
         gated = rows.some((row) => row.workerId === workerId && isConversionRow(row));
       }
       // Not awaited once known, so that a held worker's new CLI is gated without a gap.
       if (gated && (this.lookSupported === true || (await this.canLook(sessionId)))) {
+        if (superseded()) return;
         if (this.deps.getSession(sessionId)?.workers.get(workerId) !== worker || this.deps.isPausing(sessionId)) return;
         const hold = this.create(sessionId, worker, { pausedAt: null, resumedAt: new Date().toISOString() });
         if (!hold) return;
@@ -309,7 +321,8 @@ export class ConversionTrustHolds {
         await this.start(hold);
         return;
       }
-      if (mark) await this.replay(sessionId, worker, mark);
+      // Also reached when the look found no `/proc`, after an await.
+      if (mark && !superseded()) await this.replay(sessionId, worker, mark);
     } finally {
       // A mark still here was neither taken over by a hold nor replayed to its end.
       if (mark) this.abortRestart(sessionId, workerId, mark);

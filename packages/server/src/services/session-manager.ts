@@ -2639,7 +2639,7 @@ export class SessionManager {
       if (worker && holds) {
         flushing = true;
         // Not awaited: the restart answers while the new CLI is still starting.
-        void holds.flushRestartedWorker(sessionId, workerId, wasHeld).catch((err: unknown) => {
+        void holds.flushRestartedWorker(sessionId, workerId, wasHeld, mark).catch((err: unknown) => {
           logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
         });
       }

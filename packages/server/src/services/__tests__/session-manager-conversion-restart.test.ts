@@ -26,7 +26,10 @@ import {
   createSession,
   workerOfType,
   held,
+  canLook,
+  beforeClose,
 } from './conversion-hold-harness.js';
+import { rootLogger } from '../../lib/logger.js';
 import { getDatabase } from '../../database/connection.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../../repositories/sqlite-deferred-worker-notification-repository.js';
 import type { DeferredWorkerNotificationRepository } from '../../repositories/deferred-worker-notification-repository.js';
@@ -96,6 +99,10 @@ async function restartStopped(point: Point, sessionId: string, workerId: string,
   }
   const restart = h.manager.restartAgentWorker(sessionId, workerId, 'fresh', agentId);
   restart.catch(() => {});
+  beforeClose.push(() => {
+    gate.resolve();
+    return restart;
+  });
   await reached.promise;
   return {
     oldPty,
@@ -223,10 +230,18 @@ describe('SessionManager: the restart window of the conversion hold', () => {
   it('drops a response echo inside the window with the usual warn', async () => {
     const { session, workerId } = await held();
     const { restart, release } = await restartStopped(POINTS[1], session.id, workerId);
-
-    expect(h.manager.writePtyData(session.id, workerId, 'echo-inside')).toBe(false);
-    expect(h.manager.injectPtyMessage(session.id, workerId, 'echo-inside')).toBe(false);
-    expect(ptyOf(session.id, workerId).writtenData.join('')).not.toContain('echo-inside');
+    const warn = spyOn(rootLogger, 'warn');
+    warn.mockClear();
+    try {
+      expect(h.manager.writePtyData(session.id, workerId, 'echo-inside')).toBe(false);
+      expect(h.manager.injectPtyMessage(session.id, workerId, 'echo-inside')).toBe(false);
+      expect(ptyOf(session.id, workerId).writtenData.join('')).not.toContain('echo-inside');
+      const dropped = warn.mock.calls.filter((call) => String(call[1]).startsWith('Dropped a response echo'));
+      expect(dropped).toHaveLength(2);
+      expect(dropped[0][0]).toMatchObject({ sessionId: session.id, workerId, bytes: 11 });
+    } finally {
+      warn.mockRestore();
+    }
 
     release();
     await restart;
@@ -301,9 +316,13 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         .deferredNotificationRepository;
       const insert = repository.insert.bind(repository);
       const gate = Promise.withResolvers<void>();
-      spyOn(repository, 'insert').mockImplementationOnce(async (...args: Parameters<typeof insert>) => {
-        await gate.promise;
-        return insert(...args);
+      spyOn(repository, 'insert').mockImplementationOnce((...args: Parameters<typeof insert>) => {
+        const blocked = gate.promise.then(() => insert(...args));
+        beforeClose.push(() => {
+          gate.resolve();
+          return blocked;
+        });
+        return blocked;
       });
       return () => gate.resolve();
     }
@@ -410,6 +429,114 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         expect(await rowsOf(session.id)).toHaveLength(0);
       });
     }
+  });
+
+  describe('a second restart that kills while the first flush is deciding', () => {
+    /** Keep the next call of the gate's lookup open until the test ends it. */
+    const lookups = {
+      'reading the stored rows': () => {
+        const repository = (h.manager as unknown as { deferredNotificationRepository: DeferredWorkerNotificationRepository })
+          .deferredNotificationRepository;
+        const list = repository.listBySession.bind(repository);
+        const gate = Promise.withResolvers<void>();
+        const reached = Promise.withResolvers<void>();
+        spyOn(repository, 'listBySession').mockImplementationOnce((sessionId: string) => {
+          reached.resolve();
+          const blocked = gate.promise.then(() => list(sessionId));
+          beforeClose.push(() => {
+            gate.resolve();
+            return blocked;
+          });
+          return blocked;
+        });
+        return { reached: reached.promise, open: () => gate.resolve() };
+      },
+      'asking whether the host can look': () => {
+        const gate = Promise.withResolvers<boolean>();
+        const reached = Promise.withResolvers<void>();
+        canLook.mockImplementationOnce(() => {
+          reached.resolve();
+          return gate.promise;
+        });
+        beforeClose.push(async () => gate.resolve(true));
+        return { reached: reached.promise, open: () => gate.resolve(true) };
+      },
+    };
+
+    /** The second restart's window still holds back, and what arrived in it is delivered once. */
+    async function expectWindowIntact(sessionId: string, workerId: string) {
+      expect(marks()).toBe(1);
+      expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('INSIDE'))).toEqual({
+        ok: true,
+        deferred: true,
+      });
+      await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
+        CONVERSION_HOLD_REFUSAL,
+      );
+    }
+
+    for (const [where, stopLookup] of Object.entries(lookups)) {
+      it(`leaves the second restart's mark alone when the first was ${where}`, async () => {
+        const { session, workerId } = await storedNotHeld();
+        const lookup = stopLookup();
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await lookup.reached;
+        const second = await restartStopped(POINTS[0], session.id, workerId);
+
+        lookup.open();
+        await settle();
+        await expectWindowIntact(session.id, workerId);
+
+        second.release();
+        await second.restart;
+        await releaseNewHold(session.id, workerId);
+        expect(occurrences([ptyOf(session.id, workerId)], 'action=INSIDE')).toBe(1);
+        expect(marks()).toBe(0);
+      });
+    }
+
+    const lateFlushes = [
+      ['the gate applies', storedNotHeld],
+      ['the gate does not apply', sharedWithoutConversion],
+    ] as const;
+
+    for (const [when, setup] of lateFlushes) {
+      it(`leaves the second restart's mark alone when the first flush starts after it, and ${when}`, async () => {
+        const { session, workerId } = await setup();
+        const first = await restartStopped(POINTS[1], session.id, workerId);
+        const second = await restartStopped(POINTS[0], session.id, workerId);
+
+        first.release();
+        await first.restart;
+        await settle();
+        await expectWindowIntact(session.id, workerId);
+
+        second.release();
+        await second.restart;
+        if (setup === storedNotHeld) {
+          await releaseNewHold(session.id, workerId);
+        } else {
+          await becomeReady(session.id, workerId, 1);
+          await until(() => marks() === 0);
+        }
+        expect(occurrences([ptyOf(session.id, workerId)], 'action=INSIDE')).toBe(1);
+        expect(marks()).toBe(0);
+      });
+    }
+
+    it('takes over the mark of an earlier restart that switched to an agent that is never gated', async () => {
+      const { session, workerId } = await sharedWithoutConversion();
+      const other = await registerOtherAgent();
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh', other);
+      await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('ONE'));
+
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+      await becomeReady(session.id, workerId, 1);
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await until(() => marks() === 0);
+      expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
+    });
   });
 
   describe('a restart the gate does not apply to, in a session it may apply to', () => {

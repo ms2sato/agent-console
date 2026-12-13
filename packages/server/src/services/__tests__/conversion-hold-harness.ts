@@ -94,6 +94,12 @@ export const h = {} as {
 
 export const readLive = mock<NonNullable<ConversionTrustHoldSeams['readLive']>>(async () => h.record);
 
+/**
+ * What a test left suspended, to be let go and awaited while the database is
+ * still open, also when an assertion failed before the test released it.
+ */
+export const beforeClose: Array<() => Promise<unknown>> = [];
+
 /** Set up and tear down a manager for each test of the calling suite. */
 export function installConversionHoldHarness(): void {
   beforeEach(async () => {
@@ -155,6 +161,7 @@ export function installConversionHoldHarness(): void {
   });
 
   afterEach(async () => {
+    await Promise.allSettled(beforeClose.splice(0).map((release) => release()));
     h.manager.disposeConversionHolds();
     await closeDatabase();
     cleanupMemfs();
