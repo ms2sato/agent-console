@@ -11,6 +11,7 @@ import {
   installConversionHoldHarness,
   readLive,
   LIVE,
+  NONE,
   QUIET_MS,
   conversionParams,
   timerParams,
@@ -32,6 +33,7 @@ import {
 } from './conversion-hold-harness.js';
 import type { Worker } from '@agent-console/shared';
 import type { WorkerLifecycleManager } from '../worker-lifecycle-manager.js';
+import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { rootLogger } from '../../lib/logger.js';
@@ -318,6 +320,70 @@ describe('SessionManager: the conversion hold', () => {
 
       await until(() => readLive.mock.calls.length > before);
       expect(h.manager.writePtyData(session.id, agent.id, 'echo')).toBe(false);
+    });
+  });
+
+  describe('the flush after a hold that ended without delivery', () => {
+    const message = (summary: string): PtyNotificationParams => ({
+      kind: 'internal-message',
+      tag: 'internal:message',
+      fields: { source: 'session', from: 'another', summary, path: '/m.md' },
+      intent: 'triage',
+    });
+
+    it('holds again when a pause left only other messages stored', async () => {
+      const { session, workerId, pty } = await held();
+      // Stored while the conversion message is being released, and the pause follows before its turn.
+      let paused: Promise<unknown> | undefined;
+      const write = pty.write.bind(pty);
+      pty.write = (data: string) => {
+        write(data);
+        if (paused || !data.includes('CONVERSION-NOTICE')) return;
+        paused = h.manager
+          .deliverWorkerNotification(session.id, workerId, message('DURING-RELEASE'))
+          .then(() => h.manager.pauseSession(session.id));
+      };
+      answer(pty);
+      await until(() => paused !== undefined);
+      await paused;
+      const kept = await rowsOf(session.id);
+      expect(kept).toHaveLength(1);
+      expect(kept[0].paramsJson).toContain('DURING-RELEASE');
+      h.record = NONE;
+      const before = readLive.mock.calls.length;
+
+      await h.manager.resumeSession(session.id);
+      const resumedPty = ptyOf(session.id, workerId);
+      const from = resumedPty.writtenData.length;
+      ready(resumedPty);
+
+      await until(() => readLive.mock.calls.length > before);
+      await settle();
+      expect(typed(resumedPty, from)).toEqual([]);
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      answer(resumedPty);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(typed(resumedPty, from).join('')).toContain('DURING-RELEASE');
+    });
+
+    it('is no longer gated once a later hold has delivered', async () => {
+      const { session, workerId, pty } = await held();
+      await h.manager.pauseSession(session.id);
+      h.record = LIVE;
+      await h.manager.resumeSession(session.id);
+      ready(ptyOf(session.id, workerId));
+      await until(async () => (await rowsOf(session.id)).length === 0 && (await openTodos(session.id)).length === 0);
+      expect(pty).not.toBe(ptyOf(session.id, workerId));
+
+      await h.manager.pauseSession(session.id);
+      await h.manager.deliverWorkerNotification(session.id, workerId, message('LATER'));
+      const before = readLive.mock.calls.length;
+      await h.manager.resumeSession(session.id);
+      ready(ptyOf(session.id, workerId));
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(readLive.mock.calls.length).toBe(before);
     });
   });
 

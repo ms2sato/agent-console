@@ -498,7 +498,7 @@ When the shared account has not trusted the repository, the CLI shows the folder
 **Where the gate applies.** It sits in the flush of deferred notifications (`SessionManager.flushDeferredNotifications`), per worker, for terminal workers of the builtin Claude Code agent, when either:
 
 - the session's stored rows include a conversion message (sender `session-conversion`) and the session's owner is a registered shared account (so a rolled-back notice, delivered to the previous owner, is not gated), or
-- the worker already has a hold.
+- the worker already has a hold, or had one that ended without delivery.
 
 Every other flush behaves as before. After `waitForWorkerReady` resolves, the running CLI's record is read as the session's OS user (`readLiveConversation`, with the config directory the worker gets):
 
@@ -537,7 +537,7 @@ Keystrokes typed in the terminal are never held.
 - Without `/proc` nothing is held.
 - If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
-- A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, so once their holds are gone (a server restart, a pause or an exited PTY) a later flush or restart does not gate them.
+- A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, and the record of holds that ended without delivery is in memory, so after a server restart a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
 

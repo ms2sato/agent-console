@@ -155,10 +155,15 @@ export class ConversionTrustHolds {
     return this.holds.has(keyOf(sessionId, workerId));
   }
 
+  /** A worker whose hold is open, or ended without delivery. */
+  private mustGateAgain(sessionId: string, workerId: string): boolean {
+    return this.isHeld(sessionId, workerId) || this.undelivered.has(keyOf(sessionId, workerId));
+  }
+
   /** Whether a flush of this session needs {@link open}; false costs the caller nothing. */
   mightGate(session: InternalSession): boolean {
     if (session.createdBy !== undefined && this.deps.isSharedUserId(session.createdBy)) return true;
-    return [...session.workers.keys()].some((workerId) => this.isHeld(session.id, workerId));
+    return [...session.workers.keys()].some((workerId) => this.mustGateAgain(session.id, workerId));
   }
 
   private async canLook(sessionId: string): Promise<boolean> {
@@ -176,7 +181,7 @@ export class ConversionTrustHolds {
       session.createdBy !== undefined && this.deps.isSharedUserId(session.createdBy) && rows.some(isConversionRow);
     const gated = [...session.workers.values()].filter(
       (worker): worker is InternalAgentWorker =>
-        isGatedWorker(worker) && (converted || this.isHeld(session.id, worker.id)),
+        isGatedWorker(worker) && (converted || this.mustGateAgain(session.id, worker.id)),
     );
     if (gated.length === 0 || !(await this.canLook(session.id))) return [];
     if (this.deps.getSession(session.id) !== session || this.deps.isPausing(session.id)) return [];
