@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { AgentWorker } from '@agent-console/shared';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
 import { AgentParameterFields, useAgentParameterCapabilities } from '../agents/AgentParameterFields';
@@ -36,14 +36,25 @@ export function TerminalAgentModelDialog({
         {/* Mounted only while open, so the fields are prefilled anew each time. */}
         {worker && (
           // An agent switch keeps the worker id, and a draft typed for the old agent must not survive it.
-          <ModelForm key={`${worker.id}:${worker.agentId}`} sessionId={sessionId} worker={worker} />
+          <ModelForm
+            key={`${worker.id}:${worker.agentId}`}
+            sessionId={sessionId}
+            worker={worker}
+            onSaved={() => onOpenChange(false)}
+          />
         )}
       </DialogContent>
     </Dialog>
   );
 }
 
-function ModelForm({ sessionId, worker }: { sessionId: string; worker: AgentWorker }) {
+interface ModelFormProps {
+  sessionId: string;
+  worker: AgentWorker;
+  onSaved: () => void;
+}
+
+function ModelForm({ sessionId, worker, onSaved }: ModelFormProps) {
   const [model, setModel] = useState(worker.model ?? '');
   const [reasoningEffort, setReasoningEffort] = useState(worker.reasoningEffort ?? '');
   const [isSaving, setIsSaving] = useState(false);
@@ -52,6 +63,15 @@ function ModelForm({ sessionId, worker }: { sessionId: string; worker: AgentWork
   const capabilities = useAgentParameterCapabilities(selection);
   const showModel = capabilities?.model ?? false;
   const showReasoningEffort = capabilities?.reasoningEffort ?? false;
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    // Set here too: StrictMode runs the cleanup once before the form is really gone.
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -68,9 +88,12 @@ function ModelForm({ sessionId, worker }: { sessionId: string; worker: AgentWork
       } else {
         setError(err instanceof Error ? err.message : 'Failed to update worker');
       }
+      return;
     } finally {
       setIsSaving(false);
     }
+    // The owner closes whichever dialog is active, so a form that is gone must stay silent.
+    if (isMountedRef.current) onSaved();
   };
 
   return (

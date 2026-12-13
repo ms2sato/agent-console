@@ -3,7 +3,8 @@
 // Schema-level wire validation lives in packages/integration/src/.
 // Adding a new derived field requires updating BOTH places.
 import { describe, it, expect, mock, afterEach, beforeEach } from 'bun:test';
-import { render, screen, cleanup, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { act, render, screen, cleanup, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AgentWorker } from '@agent-console/shared';
@@ -42,13 +43,30 @@ afterEach(() => {
 function renderDialog(worker: AgentWorker) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onOpenChange = mock((_open: boolean) => {});
-  const ui = (current: AgentWorker) => (
-    <QueryClientProvider client={queryClient}>
-      <TerminalAgentModelDialog open onOpenChange={onOpenChange} sessionId="session-1" worker={current} />
-    </QueryClientProvider>
+  const ui = (current: AgentWorker, open: boolean) => (
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TerminalAgentModelDialog open={open} onOpenChange={onOpenChange} sessionId="session-1" worker={current} />
+      </QueryClientProvider>
+    </StrictMode>
   );
-  const view = render(ui(worker));
-  return { onOpenChange, update: (next: AgentWorker) => view.rerender(ui(next)) };
+  const view = render(ui(worker, true));
+  return { onOpenChange, update: (next: AgentWorker, open = true) => view.rerender(ui(next, open)) };
+}
+
+/** Holds the next PATCH open until the returned function resolves it with a success. */
+function holdPatch(): () => Promise<void> {
+  let resolvePatch: (response: Response) => void = () => {};
+  patchResponse = () =>
+    new Promise<Response>((resolve) => {
+      resolvePatch = resolve;
+    });
+  return () =>
+    act(async () => {
+      resolvePatch(json({ worker: createTerminalAgentWorker() }));
+      // Lets the request and the submit handler run to the end.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
 }
 
 const modelInput = () => screen.findByRole<HTMLInputElement>('textbox', { name: 'Model' });
@@ -72,7 +90,7 @@ describe('TerminalAgentModelDialog', () => {
     expect(screen.queryByText(/Reasoning effort:/)).toBeNull();
   });
 
-  it('saves, stays open, and shows the new value only once the worker prop carries it', async () => {
+  it('closes on a successful save, and the stored line still comes from the worker prop', async () => {
     const user = userEvent.setup();
     const { onOpenChange, update } = renderDialog(createTerminalAgentWorker({ model: 'opus' }));
 
@@ -81,14 +99,45 @@ describe('TerminalAgentModelDialog', () => {
     await user.type(input, 'sonnet');
     await user.click(save());
 
-    await waitFor(() => expect(patchBodies).toEqual([{ model: 'sonnet' }]));
-    // The button reads "Save" again only once the request has finished.
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save' }) !== null).toBe(true));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledTimes(1));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(patchBodies).toEqual([{ model: 'sonnet' }]);
     expect(screen.getByText('Model: opus')).toBeTruthy();
-    expect(onOpenChange).not.toHaveBeenCalled();
 
     update(createTerminalAgentWorker({ model: 'sonnet' }));
     expect(screen.getByText('Model: sonnet')).toBeTruthy();
+  });
+
+  it('does not close anything when a save resolves after the dialog was dismissed and reopened', async () => {
+    const user = userEvent.setup();
+    const resolveSave = holdPatch();
+    const worker = createTerminalAgentWorker();
+    const { onOpenChange, update } = renderDialog(worker);
+    await user.type(await modelInput(), 'sonnet');
+    await user.click(save());
+
+    await user.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    update(worker, false);
+    expect(screen.queryByRole('dialog') === null).toBe(true);
+    update(worker, true);
+    onOpenChange.mockClear();
+    await resolveSave();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('does not close when a save resolves after the form was remounted for another agent', async () => {
+    const user = userEvent.setup();
+    const resolveSave = holdPatch();
+    const { onOpenChange, update } = renderDialog(createTerminalAgentWorker());
+    await user.type(await modelInput(), 'sonnet');
+    await user.click(save());
+
+    update(createTerminalAgentWorker({ agentId: 'with-effort' }));
+    await resolveSave();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 
   it('sends null for a cleared field', async () => {
@@ -119,7 +168,7 @@ describe('TerminalAgentModelDialog', () => {
     const user = userEvent.setup();
     patchResponse = () =>
       json({ error: 'server detail', code }, 409);
-    renderDialog(createTerminalAgentWorker());
+    const { onOpenChange } = renderDialog(createTerminalAgentWorker());
 
     await user.type(await modelInput(), 'sonnet');
     await user.click(save());
@@ -128,12 +177,13 @@ describe('TerminalAgentModelDialog', () => {
       'This session is busy (resuming, converting or being deleted). Try again in a moment.',
     );
     expect((await modelInput()).value).toBe('sonnet');
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 
   it('shows the server message for a validation refusal', async () => {
     const user = userEvent.setup();
     patchResponse = () => json({ error: 'its continueTemplate has no model placeholder' }, 400);
-    renderDialog(createTerminalAgentWorker({ agentId: 'resume-drops-model' }));
+    const { onOpenChange } = renderDialog(createTerminalAgentWorker({ agentId: 'resume-drops-model' }));
 
     await user.type(await modelInput(), 'sonnet');
     await user.click(save());
@@ -141,6 +191,8 @@ describe('TerminalAgentModelDialog', () => {
     expect((await screen.findByRole('alert')).textContent).toBe(
       'its continueTemplate has no model placeholder',
     );
+    expect((await modelInput()).value).toBe('sonnet');
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 
   it('locks the form while a save is pending, unlocks it on failure, and lets a retry succeed', async () => {
@@ -150,7 +202,7 @@ describe('TerminalAgentModelDialog', () => {
       new Promise<Response>((resolve) => {
         fail = () => resolve(json({ error: 'refused' }, 400));
       });
-    renderDialog(createTerminalAgentWorker({ agentId: 'with-effort' }));
+    const { onOpenChange } = renderDialog(createTerminalAgentWorker({ agentId: 'with-effort' }));
 
     const inputs = () =>
       ['Model', 'Reasoning effort'].map((name) => screen.getByRole<HTMLInputElement>('textbox', { name }));
@@ -165,6 +217,7 @@ describe('TerminalAgentModelDialog', () => {
     expect((await screen.findByRole('alert')).textContent).toBe('refused');
     expect((save() as HTMLButtonElement).disabled).toBe(false);
     expect(inputs().map((input) => input.disabled)).toEqual([false, false]);
+    expect(onOpenChange).not.toHaveBeenCalled();
 
     patchResponse = () => json({ worker: createTerminalAgentWorker() });
     await user.click(save());
@@ -172,6 +225,7 @@ describe('TerminalAgentModelDialog', () => {
     await waitFor(() => expect(patchBodies.length).toBe(2));
     await waitFor(() => expect(screen.queryByRole('alert') === null).toBe(true));
     expect(patchBodies[1]).toEqual({ model: 'sonnet', reasoningEffort: null });
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
   it('drops the typed draft when the same worker switches to another agent', async () => {
