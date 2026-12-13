@@ -1213,6 +1213,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
         { username: null, command: 'echo hi' },
         {
           callerKind: 'embedded-agent',
+          callerVerified: false,
           originSessionId: 'sess-42',
           isDesignatedOrchestrator: true,
           sandboxConfig: null,
@@ -1226,6 +1227,7 @@ describe('spawnCallerCommand (Issue #2333)', () => {
       expect(message).toBe('Executing caller-supplied command');
       expect(context).toEqual({
         callerKind: 'embedded-agent',
+        callerVerified: false,
         originSessionId: 'sess-42',
         isDesignatedOrchestrator: true,
         sandboxConfig: null,

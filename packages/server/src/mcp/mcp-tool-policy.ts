@@ -21,8 +21,8 @@
  * deleted with that change (#2368); `isEmbeddedAgentCaller` and
  * `isCallerDesignatedOrchestrator` survive because they still have callers
  * outside the removed block (`conditional-wakeup-manager.ts`'s caller-kind
- * resolution, and `run_process`'s own caller-provenance logging in
- * `mcp-server.ts`).
+ * and Orchestrator resolution, and `run_process`'s own caller-provenance
+ * logging of the latter in `mcp-server.ts`).
  */
 import type { McpCallerIdentity } from './mcp-auth.js';
 

@@ -69,7 +69,6 @@ import {
 } from './mcp-auth.js';
 import { resolveSelfIdentity } from './self-identity.js';
 import {
-  isEmbeddedAgentCaller,
   isCallerDesignatedOrchestrator,
 } from './mcp-tool-policy.js';
 import {
@@ -2704,6 +2703,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       // Hoisted so the catch block below can log which caller kind was
       // blocked (set once `callerKind` is known, inside the try).
       let callerKindForLog: CallerKind | undefined;
+      let callerVerifiedForLog: boolean | undefined;
 
       try {
         const session = sessionManager.getSession(sessionId);
@@ -2748,136 +2748,61 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // Bash permission gate -- a best-effort string guard, NOT a security
         // boundary.
         const callerIdentity = getMcpCallerIdentity();
-        const callerKind: CallerKind =
-          callerIdentity === null
-            ? 'tokenless'
-            : isEmbeddedAgentCaller(callerIdentity, sessionManager)
-              ? 'embedded-agent'
-              : 'terminal-agent';
+        // Derived from the target worker, not from the caller: a call without a
+        // token is held to the same settings as the target's own call.
+        const callerKind: CallerKind = worker.type === 'embedded-agent' ? 'embedded-agent' : 'terminal-agent';
         callerKindForLog = callerKind;
+        const callerVerified = callerIdentity !== null;
+        callerVerifiedForLog = callerVerified;
 
-        // Resolved per-call (not cached): terminal workers have no
-        // activation-lifecycle hook analogous to
-        // `EmbeddedAgentWorkerService.activate()` to cache against. Only for
-        // a terminal-agent caller -- a tokenless caller has no identity to
-        // resolve a settings.json hierarchy from (explicit, accepted gap).
-        // The resolver's own failure must never fail this call by throwing
-        // out of this handler -- it refuses the `run_process` call instead:
-        // an unresolved policy may be hiding a `deny` rule, so
-        // `bashRules = 'unresolved'` carries that
-        // refusal through `spawnCallerCommand` (`BashPolicyUnresolvedError`)
-        // rather than defaulting to empty rules. A settings file that is
-        // genuinely ABSENT (no file found anywhere in the hierarchy) is a
-        // different, successful resolution -- it reaches here as a real,
-        // empty-but-resolved `bashRules` object, never `'unresolved'`.
-        let bashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null = null;
-        // Populated from the SAME resolver call as `bashRules` above, for a
-        // terminal-agent caller only. `bashRules` and `sandboxConfig`
-        // degrade independently on the resolver's own
-        // failure -- the catch block below sets `bashRules` to `'unresolved'`
-        // AND `sandboxConfig` to `'unresolved'`, never one without the
-        // other.
-        let terminalSandboxConfig: EmbeddedAgentSandboxResolution | null = null;
-        if (callerKind === 'terminal-agent') {
+        // An embedded worker with a live runtime has the resolution from its
+        // activation cached. Everything else (a PTY worker, or an embedded
+        // worker never activated, idle-evicted or in its exit teardown) is
+        // resolved here, per call, from the target session, and not written
+        // back to any cache.
+        const cachedResolution =
+          worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null;
+        let sandboxConfig: EmbeddedAgentSandboxResolution;
+        if (cachedResolution) {
+          sandboxConfig = cachedResolution;
+        } else {
+          // A resolver failure refuses the call: an unresolved policy may be
+          // hiding a `deny` rule. A settings file that is absent is a
+          // successful resolution with empty rules.
           try {
             const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
-            // Always the CALLER's own session directory, never the
-            // (optionally overridden) execution `cwd` -- the caller's own
-            // project settings.json must still apply when `cwd` points
-            // elsewhere: a deny rule that lives only in the session's
-            // project would otherwise silently drop out of this resolution
-            // the moment a caller passes a `cwd` override, even though the
-            // command still runs as that same caller.
-            const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
+            // The session's own directory, never an overridden `cwd`: a deny
+            // rule in the session's project must still apply.
+            const config = await resolveEmbeddedAgentSandboxConfigFn({
               username: spawnUsername,
               projectPath: session.locationPath,
               sessionId,
             });
-            bashRules = resolvedSandboxConfig.bashRules;
-            terminalSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
+            sandboxConfig = { status: 'resolved', config };
           } catch (error) {
             logger.warn(
               { sessionId, workerId, err: error },
               'Failed to resolve Bash permission rules for run_process; refusing the call',
             );
-            bashRules = 'unresolved';
-            terminalSandboxConfig = unresolvedSandboxResolution(error);
-          }
-        }
-
-        // Embedded caller: read from the worker's cached runtime-state
-        // resolution (set once at activation); `null` when no live
-        // incarnation has resolved it yet (never activated, idle-evicted, or
-        // in its exit-teardown window -- see
-        // `EmbeddedAgentWorkerService.getEmbeddedAgentSandboxResolution`'s
-        // own doc comment).
-        const embeddedSandboxResolution =
-          worker.type === 'embedded-agent' ? sessionManager.getEmbeddedAgentSandboxResolution(workerId) : null;
-
-        // Embedded caller's `bashRules` and `sandboxConfig`, three-way on the
-        // cached resolution:
-        // - 'resolved' -> the cached rules and resolution, unchanged.
-        // - 'unresolved' -> `'unresolved'` (refuse), same as the
-        //   terminal-agent branch above.
-        // - no cache at all (`null`) -> genuinely UNKNOWN, not "unreadable"
-        //   and not "absent": resolve fresh, per call, via the SAME resolver
-        //   and identity shape the terminal-agent branch uses (the target
-        //   worker's own spawn username + session.locationPath), then apply
-        //   the identical resolved/unresolved rule to THAT result, for the
-        //   rules and the sandbox alike. Refusing
-        //   this case outright (treating null the same as 'unresolved' with
-        //   no resolution attempt) would also block a legitimate call
-        //   targeting a dormant/idle-evicted embedded worker that has never
-        //   had the chance to cache anything. Not written back to the
-        //   worker's own runtime cache -- its own next activation resolves
-        //   independently.
-        let embeddedBashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null = null;
-        let embeddedSandboxConfig: EmbeddedAgentSandboxResolution | null = embeddedSandboxResolution;
-        if (worker.type === 'embedded-agent') {
-          if (embeddedSandboxResolution?.status === 'resolved') {
-            embeddedBashRules = embeddedSandboxResolution.config.bashRules;
-          } else if (embeddedSandboxResolution?.status === 'unresolved') {
-            embeddedBashRules = 'unresolved';
-          } else {
-            try {
-              const spawnUsername = await resolveSpawnUsername(session.createdBy, userRepository);
-              const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
-                username: spawnUsername,
-                projectPath: session.locationPath,
-                sessionId,
-              });
-              embeddedBashRules = resolvedSandboxConfig.bashRules;
-              embeddedSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
-            } catch (error) {
-              logger.warn(
-                { sessionId, workerId, err: error },
-                'Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call',
-              );
-              embeddedBashRules = 'unresolved';
-              embeddedSandboxConfig = unresolvedSandboxResolution(error);
-            }
+            sandboxConfig = unresolvedSandboxResolution(error);
           }
         }
 
         const context: CallerCommandContext = {
           callerKind,
+          callerVerified,
           originSessionId: sessionId,
           isDesignatedOrchestrator: callerIdentity
             ? isCallerDesignatedOrchestrator(callerIdentity, sessionManager, repositoryManager)
             : false,
-          sandboxConfig:
-            worker.type === 'embedded-agent'
-              ? embeddedSandboxConfig
-              : callerKind === 'terminal-agent'
-                ? terminalSandboxConfig
-                : null,
-          bashRules: worker.type === 'embedded-agent' ? embeddedBashRules : bashRules,
+          sandboxConfig,
+          bashRules: sandboxConfig.status === 'resolved' ? sandboxConfig.config.bashRules : 'unresolved',
           onSandboxRefusal: (findings) => {
             const subject = async () =>
               sessionSettingsSubject(session, await resolveSpawnUsername(session.createdBy, userRepository));
             // A stored resolution is as old as the worker's activation: its
             // findings are not reported.
-            if (embeddedSandboxResolution?.status === 'unresolved') {
+            if (cachedResolution?.status === 'unresolved') {
               sandboxSettingsCheck?.reinspectInBackground(async () => ({
                 subject: await subject(),
                 projectPath: session.locationPath,
@@ -2948,6 +2873,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               sessionId,
               workerId,
               callerKind: callerKindForLog,
+              callerVerified: callerVerifiedForLog,
               matchedPattern: matchedRule.pattern,
               matchedMode: matchedRule.mode,
               matchedSubcommand: matchedRule.subcommand,
@@ -2970,6 +2896,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               sessionId,
               workerId,
               callerKind: callerKindForLog,
+              callerVerified: callerVerifiedForLog,
               command: command.slice(0, COMMAND_LOG_TRUNCATION_LENGTH),
             },
             'run_process refused: Bash permission policy could not be resolved',

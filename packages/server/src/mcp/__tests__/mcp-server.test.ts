@@ -57,7 +57,7 @@ import type {
   DeferredWorkerNotificationRepository,
   NewDeferredWorkerNotification,
 } from '../../repositories/deferred-worker-notification-repository.js';
-import type { runAsUser, SpawnAsUserFn, SpawnAsUserOpts } from '../../services/privilege-elevation.js';
+import { spawnAsUser, type runAsUser, type SpawnAsUserFn, type SpawnAsUserOpts } from '../../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
@@ -6533,12 +6533,17 @@ describe('MCP Server Tools', () => {
       });
 
       // Issue #2333: run_process builds a CallerCommandContext and threads
-      // it to InteractiveProcessManager.runProcess. This test's caller is
-      // tokenless (callTool sends no bearer token in this file's fixture),
-      // so callerKind must resolve to 'tokenless' and isDesignatedOrchestrator
-      // to false; originSessionId is the resolved (self) session id.
+      // it to InteractiveProcessManager.runProcess. callTool sends no bearer
+      // token, so the caller kind comes from the target worker.
       it('threads a tokenless CallerCommandContext to InteractiveProcessManager.runProcess', async () => {
         const { sessionId, workerId } = await createSessionWithWorker();
+        const config = {
+          enabled: false,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: [], allow: [], ask: [] },
+        };
+        await remountMcpApp({ resolveEmbeddedAgentSandboxConfigFn: async () => config });
         const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
 
         await callTool(app, mcpSessionId, 'run_process', {
@@ -6550,11 +6555,12 @@ describe('MCP Server Tools', () => {
         expect(runProcessSpy).toHaveBeenCalledTimes(1);
         const params = runProcessSpy.mock.calls[0]![0];
         expect(params.context).toEqual({
-          callerKind: 'tokenless',
+          callerKind: 'terminal-agent',
+          callerVerified: false,
           originSessionId: sessionId,
           isDesignatedOrchestrator: false,
-          sandboxConfig: null,
-          bashRules: null,
+          sandboxConfig: { status: 'resolved', config },
+          bashRules: config.bashRules,
           onSandboxRefusal: expect.any(Function),
         });
         runProcessSpy.mockRestore();
@@ -6672,6 +6678,161 @@ describe('MCP Server Tools', () => {
           );
 
           expect(seenProjectPaths).toEqual([session.locationPath]);
+        });
+      });
+
+      describe('a tokenless call resolves the target session settings (Issue #2415)', () => {
+        const settings = (enabled: boolean) => ({
+          enabled,
+          filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+          network: { allowedDomains: [], deniedDomains: [] },
+          bashRules: { deny: ['echo DENIED_2415'], allow: [], ask: [] },
+        });
+
+        async function createTarget(uid: number) {
+          const alice = await userRepository.upsertByOsUid(uid, `alice-${uid}`, `/home/alice-${uid}`);
+          const session = await sessionManager.createSession(
+            { type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' },
+            { createdBy: alice.id },
+          );
+          const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+          return { userId: alice.id, sessionId: session.id, workerId };
+        }
+
+        /** Records the command handed to the spawn primitive and runs `true` in its place. */
+        function recordSpawns(): string[] {
+          const commands: string[] = [];
+          interactiveProcessManager = new InteractiveProcessManager(
+            () => {},
+            () => {},
+            undefined,
+            undefined,
+            (opts) => {
+              commands.push(opts.command);
+              return spawnAsUser({ ...opts, command: 'true' });
+            },
+            undefined,
+            undefined,
+            RUN_PROCESS_INLINE_WINDOW_MS,
+          );
+          return commands;
+        }
+
+        const run = async (args: Record<string, unknown>, headers?: Record<string, string>) =>
+          parseToolResult(await callTool(app, mcpSessionId, 'run_process', args, nextId++, headers)) as {
+            success?: boolean;
+            error?: string;
+          };
+
+        // The settings file name is random per spawn.
+        const withoutSettingsPath = (command: string) => command.replace(/--settings '[^']*'/, '--settings X');
+
+        it('a tokenless call to a PTY agent worker is checked against the deny rule and gets the sandbox', async () => {
+          const { sessionId, workerId } = await createTarget(93490);
+          const commands = recordSpawns();
+          await remountMcpApp({ resolveEmbeddedAgentSandboxConfigFn: async () => settings(true) });
+          const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
+
+          expect(await run({ command: 'echo DENIED_2415', sessionId, workerId })).toMatchObject({
+            success: false,
+            error: expect.stringContaining("Blocked by this agent's Bash permission rule"),
+          });
+          expect(runProcessSpy.mock.calls[0]![0].context.sandboxConfig).toMatchObject({
+            status: 'resolved',
+            config: { enabled: true },
+          });
+          expect(commands).toEqual([]);
+        });
+
+        it('a tokenless allowed command is spawned wrapped when the settings enable the sandbox', async () => {
+          const { sessionId, workerId } = await createTarget(93491);
+          const commands = recordSpawns();
+          await remountMcpApp({ resolveEmbeddedAgentSandboxConfigFn: async () => settings(true) });
+
+          expect((await run({ command: 'echo allowed', sessionId, workerId })).error).toBeUndefined();
+
+          expect(commands).toHaveLength(1);
+          expect(commands[0]).toContain(' --settings ');
+          expect(commands[0]).toEndWith(" -c 'echo allowed'");
+        });
+
+        it('a tokenless allowed command is spawned unwrapped when the settings disable the sandbox', async () => {
+          const { sessionId, workerId } = await createTarget(93492);
+          const commands = recordSpawns();
+          await remountMcpApp({ resolveEmbeddedAgentSandboxConfigFn: async () => settings(false) });
+
+          expect((await run({ command: 'echo allowed', sessionId, workerId })).error).toBeUndefined();
+
+          expect(commands).toEqual(['echo allowed']);
+        });
+
+        it('a tokenless and a token-bearing call to the same target get the same rules and the same wrap', async () => {
+          const { userId, sessionId, workerId } = await createTarget(93493);
+          const registry = new McpTokenRegistry();
+          const token = registry.mint({ sessionId, workerId, userId });
+          const commands = recordSpawns();
+          const resolverInputs: unknown[] = [];
+          await remountMcpApp({
+            mcpTokenRegistry: registry,
+            resolveEmbeddedAgentSandboxConfigFn: async (opts) => {
+              resolverInputs.push(opts);
+              return settings(true);
+            },
+          });
+          const runProcessSpy = jest.spyOn(interactiveProcessManager, 'runProcess');
+
+          await run({ command: 'echo allowed', sessionId, workerId });
+          await run({ command: 'echo allowed', sessionId, workerId }, { Authorization: `Bearer ${token}` });
+
+          const [tokenless, verified] = runProcessSpy.mock.calls.map((call) => call[0].context);
+          expect([tokenless!.callerVerified, verified!.callerVerified]).toEqual([false, true]);
+          expect(tokenless!.callerKind).toBe(verified!.callerKind);
+          expect(tokenless!.bashRules).toEqual(verified!.bashRules);
+          expect(tokenless!.sandboxConfig).toEqual(verified!.sandboxConfig);
+          expect(resolverInputs[0]).toEqual(resolverInputs[1]);
+          // Equality alone would hold for two calls that both resolved the wrong target.
+          expect(resolverInputs[0]).toEqual({ username: 'alice-93493', projectPath: os.tmpdir(), sessionId });
+          expect(commands).toHaveLength(2);
+          expect(commands[0]).toContain(' --settings ');
+          expect(withoutSettingsPath(commands[0]!)).toBe(withoutSettingsPath(commands[1]!));
+        });
+
+        it('a tokenless call is refused and nothing is spawned when the resolver throws', async () => {
+          const { sessionId, workerId } = await createTarget(93494);
+          const commands = recordSpawns();
+          await remountMcpApp({
+            resolveEmbeddedAgentSandboxConfigFn: async () => {
+              throw new Error('simulated unreadable settings file');
+            },
+          });
+
+          expect(await run({ command: 'echo allowed', sessionId, workerId })).toMatchObject({
+            success: false,
+            error: expect.stringContaining('Bash permission policy could not be resolved'),
+          });
+          expect(commands).toEqual([]);
+        });
+
+        it.each(['session', 'worker'])('a tokenless call naming a missing %s is refused, nothing spawned', async (missing) => {
+          const target = await createTarget(93495);
+          const commands = recordSpawns();
+          await remountMcpApp({ resolveEmbeddedAgentSandboxConfigFn: async () => settings(false) });
+
+          const response = await callTool(
+            app,
+            mcpSessionId,
+            'run_process',
+            {
+              command: 'echo allowed',
+              sessionId: missing === 'session' ? 'no-such-session' : target.sessionId,
+              workerId: missing === 'worker' ? 'no-such-worker' : target.workerId,
+            },
+            nextId++,
+          );
+
+          expect(response.result?.isError).toBe(true);
+          expect(response.result?.content[0]?.text).toContain('not found');
+          expect(commands).toEqual([]);
         });
       });
 
