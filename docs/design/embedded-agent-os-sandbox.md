@@ -822,7 +822,7 @@ Embedded worker activation (the findings it already has), session create and res
 
 An embedded refusal re-inspects, it does not report the worker's stored result: `run_process` on an embedded worker whose stored resolution is unresolved starts a background inspection of the same user and project (trigger class embedded), at most one at a time per user and project and none within 10 s of the last one's finish.
 
-Known limit: the worker's refusal text can name a file since fixed, until the worker is restarted; the todo is the current state.
+Known limit: the worker's refusal text can name a file since fixed, until the worker is restarted; the todo is the newer record. Its `weaker` section can itself be out of date: a trigger that reports `blocks` only keeps the stored one until an `embedded` trigger refreshes it.
 
 ### On demand
 

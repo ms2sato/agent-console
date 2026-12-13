@@ -21,12 +21,12 @@ import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as os from 'node:os';
 import * as v from 'valibot';
 
+import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import {
   createTestApp,
   setupTestEnvironment,
   cleanupTestEnvironment,
 } from '@agent-console/server/src/__tests__/test-utils';
-import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
 import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
 import { createTestContext, shutdownAppContext } from '@agent-console/server/src/app-context';
 import type { AppContext } from '@agent-console/server/src/app-context';
