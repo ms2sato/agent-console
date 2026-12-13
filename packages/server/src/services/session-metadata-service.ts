@@ -8,7 +8,8 @@
  *
  * Supports two code paths:
  * - Active sessions: modifies in-memory InternalSession and persists
- * - Inactive sessions: reads from and writes to SessionRepository directly
+ * - Inactive sessions: writes the one edited column to SessionRepository, then
+ *   applies the edit as for an active session if it has entered memory meanwhile
  *
  * Also provides syncBranchFromGit, which updates worktreeId after an
  * external branch change detected by fs.watch. This does NOT call git
@@ -17,10 +18,10 @@
 
 import type { Session } from '@agent-console/shared';
 import type { InternalSession } from './internal-types.js';
-import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import type { SessionLifecycleCallbacks } from './session-lifecycle-types.js';
 import { createLogger } from '../lib/logger.js';
+import { SessionPausingError } from '../lib/errors.js';
 
 const logger = createLogger('session-metadata');
 
@@ -51,7 +52,7 @@ export class SessionMetadataService {
    * Update session metadata (title).
    *
    * For active sessions: modifies the in-memory session, persists, and broadcasts.
-   * For inactive sessions: reads from and writes to the session repository directly.
+   * For inactive sessions: writes only the title column of the stored row.
    */
   async updateSessionMetadata(
     sessionId: string,
@@ -83,6 +84,15 @@ export class SessionMetadataService {
       // For inactive sessions, update persistence directly
       return this.syncBranchForInactiveSession(sessionId, newBranch);
     }
+
+    return this.syncBranchForActiveSession(session, newBranch);
+  }
+
+  private async syncBranchForActiveSession(
+    session: InternalSession,
+    newBranch: string
+  ): Promise<SessionMetadataUpdateResult> {
+    const sessionId = session.id;
 
     if (session.type !== 'worktree') {
       return { success: false, error: 'Can only sync branch for worktree sessions' };
@@ -134,8 +144,12 @@ export class SessionMetadataService {
     // Git-diff workers persist a branch-agnostic base *spec* that re-resolves on
     // every diff, so a branch sync does NOT require recomputing or freezing a
     // base hash here. Leave each worker's spec unchanged.
-    const toSave = { ...metadata, worktreeId: newBranch };
-    await this.deps.sessionRepository.save(toSave);
+    // One column only: writing back the row read above would undo whatever a
+    // resume or a deletion did to it since.
+    if (!(await this.deps.sessionRepository.update(sessionId, { worktreeId: newBranch }))) {
+      return { success: false, error: 'session_not_found' };
+    }
+    await this.applyIfInMemory(sessionId, (session) => this.syncBranchForActiveSession(session, newBranch));
 
     logger.info({ sessionId, newBranch }, 'Branch synced from git (inactive session)');
 
@@ -151,15 +165,36 @@ export class SessionMetadataService {
       return { success: false, error: 'session_not_found' };
     }
 
-    const result: SessionMetadataUpdateResult = { success: true };
-
-    if (updates.title !== undefined) {
-      const toSave = { ...metadata, title: updates.title } as PersistedSession;
-      await this.deps.sessionRepository.save(toSave);
-      result.title = updates.title;
+    if (updates.title === undefined) {
+      return { success: true };
     }
 
-    return result;
+    if (!(await this.deps.sessionRepository.update(sessionId, { title: updates.title }))) {
+      return { success: false, error: 'session_not_found' };
+    }
+    await this.applyIfInMemory(sessionId, (session) => this.updateActiveSession(session, updates));
+
+    return { success: true, title: updates.title };
+  }
+
+  /**
+   * A resume may have loaded the row before the write above; its next save from
+   * memory would restore the old value.
+   */
+  private async applyIfInMemory(
+    sessionId: string,
+    apply: (session: InternalSession) => Promise<unknown>
+  ): Promise<void> {
+    const session = this.deps.getSession(sessionId);
+    if (!session) return;
+
+    try {
+      await apply(session);
+    } catch (err) {
+      if (!(err instanceof SessionPausingError)) throw err;
+      // The row already holds the edit.
+      logger.info({ sessionId }, 'Edit not applied in memory: the session is pausing');
+    }
   }
 
   private async updateActiveSession(

@@ -7,8 +7,8 @@ import {
   buildPersistedGitDiffWorker,
 } from '../../__tests__/utils/build-test-data.js';
 import { SessionMetadataService, type SessionMetadataDeps } from '../session-metadata-service.js';
+import { SessionPausingError } from '../../lib/errors.js';
 import type { InternalSession } from '../internal-types.js';
-import type { PersistedSession, PersistedWorktreeSession } from '../../repositories/persisted-types.js';
 import type { Session } from '@agent-console/shared';
 import type { SessionRepository } from '../../repositories/session-repository.js';
 
@@ -81,23 +81,83 @@ describe('SessionMetadataService', () => {
 
     it('should update title for inactive session', async () => {
       const persisted = buildPersistedWorktreeSession({ id: 'session-3', worktreeId: 'old-branch', locationPath: '/test/path' });
-      const saveMock = mock((_session: PersistedSession) => Promise.resolve());
       deps = createMockDeps({
         sessionRepository: createMockSessionRepository({
           findById: mock(() => Promise.resolve(persisted)),
-          save: saveMock,
         }),
       });
       service = new SessionMetadataService(deps);
 
       const result = await service.updateSessionMetadata('session-3', { title: 'Updated Title' });
 
-      expect(result.success).toBe(true);
-      expect(result.title).toBe('Updated Title');
-      expect(saveMock).toHaveBeenCalledTimes(1);
-      const savedSession = saveMock.mock.calls[0][0] as PersistedWorktreeSession;
-      expect(savedSession.title).toBe('Updated Title');
+      expect(result).toEqual({ success: true, title: 'Updated Title' });
+      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-3', { title: 'Updated Title' });
+      expect(deps.sessionRepository.save).not.toHaveBeenCalled();
     });
+  });
+
+  describe('a session that enters memory during the write', () => {
+    const paths = [
+      {
+        name: 'title edit',
+        write: (target: SessionMetadataService) => target.updateSessionMetadata('session-3', { title: 'New Title' }),
+      },
+      {
+        name: 'branch sync',
+        write: (target: SessionMetadataService) => target.syncBranchFromGit('session-3', 'new-branch'),
+      },
+    ];
+
+    function depsWithResumeDuringWrite(persistSession: SessionMetadataDeps['persistSession']) {
+      const persisted = buildPersistedWorktreeSession({ id: 'session-3', worktreeId: 'old-branch' });
+      const live = buildInternalWorktreeSession([], { id: 'session-3', worktreeId: 'old-branch' });
+      let resumed = false;
+      return createMockDeps({
+        getSession: mock(() => (resumed ? live : undefined)),
+        persistSession,
+        sessionRepository: createMockSessionRepository({
+          findById: mock(() => Promise.resolve(persisted)),
+          update: mock(() => {
+            resumed = true;
+            return Promise.resolve(true);
+          }),
+        }),
+      });
+    }
+
+    for (const path of paths) {
+      it(`answers session_not_found when the row is gone at the write of a ${path.name}`, async () => {
+        const persisted = buildPersistedWorktreeSession({ id: 'session-3', worktreeId: 'old-branch' });
+        deps = createMockDeps({
+          sessionRepository: createMockSessionRepository({
+            findById: mock(() => Promise.resolve(persisted)),
+            update: mock(() => Promise.resolve(false)),
+          }),
+        });
+
+        const result = await path.write(new SessionMetadataService(deps));
+
+        expect(result).toEqual({ success: false, error: 'session_not_found' });
+        // One lookup only: nothing is looked up in memory for a row that is gone.
+        expect(deps.getSession).toHaveBeenCalledTimes(1);
+      });
+
+      it(`answers success when the live save of a ${path.name} is refused by a pause`, async () => {
+        const persistSession = mock(() => Promise.reject(new SessionPausingError('session-3')));
+        deps = depsWithResumeDuringWrite(persistSession);
+
+        const result = await path.write(new SessionMetadataService(deps));
+
+        expect(persistSession).toHaveBeenCalledTimes(1);
+        expect(result.success).toBe(true);
+      });
+
+      it(`rejects when the live save of a ${path.name} fails otherwise`, async () => {
+        deps = depsWithResumeDuringWrite(mock(() => Promise.reject(new Error('disk full'))));
+
+        await expect(path.write(new SessionMetadataService(deps))).rejects.toThrow('disk full');
+      });
+    }
   });
 
   describe('callback broadcasting', () => {
@@ -202,11 +262,9 @@ describe('SessionMetadataService', () => {
           buildPersistedGitDiffWorker({ id: 'w1', name: 'Diff', baseCommit: 'old-commit' }),
         ],
       });
-      const saveMock = mock((_session: PersistedSession) => Promise.resolve());
       deps = createMockDeps({
         sessionRepository: createMockSessionRepository({
           findById: mock(() => Promise.resolve(persisted)),
-          save: saveMock,
         }),
       });
       service = new SessionMetadataService(deps);
@@ -215,9 +273,8 @@ describe('SessionMetadataService', () => {
 
       expect(result.success).toBe(true);
       expect(result.branch).toBe('new-branch');
-      expect(saveMock).toHaveBeenCalledTimes(1);
-      const savedSession = saveMock.mock.calls[0][0] as PersistedWorktreeSession;
-      expect(savedSession.worktreeId).toBe('new-branch');
+      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-3', { worktreeId: 'new-branch' });
+      expect(deps.sessionRepository.save).not.toHaveBeenCalled();
       // gitRenameBranch should NOT have been called
       expect(mockGit.renameBranch).not.toHaveBeenCalled();
     });
