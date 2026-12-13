@@ -747,7 +747,7 @@ A user's settings never block or weaken anything without that user being told wh
 
 `packages/shared/src/utils/embedded-agent-sandbox-settings.ts` collects every finding of every layer instead of throwing at the first, and the resolver is built on it: resolution is `unresolved` exactly when a finding of class `blocks` exists. There is no second classification of the same input.
 
-A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, line?, column? }`. `problem` says what is wrong (for a parse failure, the parser's message). Classes:
+A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, line?, column? }`. `problem` says what is wrong, in words the collector wrote itself. For a file that is not valid JSON it names a byte-order mark, a comment or a trailing comma with its line and column, or else says `syntax error` with no position. The JSON parser's message is dropped, neither shown nor logged: it can quote the file, and settings can hold secrets. It reports no position either. Classes:
 
 - `blocks`: every command of the user is refused.
 - `weaker`: a restriction is written and not enforced.
@@ -755,7 +755,7 @@ A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, 
 
 Order: layers by precedence (managed base, drop-ins, project-local, project, user), and file order inside one file.
 
-A layer that cannot be read names only the kind of error: timed out, permission denied, not found, the account could not be used, or other. The raw error goes to the server log at `warn` with the session and the path, never into a finding.
+A layer that cannot be read names only the kind of error: timed out, permission denied, not found, the account could not be used, or other. The raw error goes to the server log at `warn` with the session and the path, never into a finding; for `other`, the fix says to see that log.
 
 Timing: the layers are read concurrently, so a collection is bounded by one read timeout. A timed-out or failed layer gives one `blocks` finding and the other layers' findings are still returned in the same order.
 
@@ -771,7 +771,7 @@ Timing: the layers are read concurrently, so a collection is bounded by one read
 | A non-`.json` entry in the drop-in directory | no finding (not a settings file) |
 | Managed rule with a relative path | no finding (the existing WARN log) |
 | File of zero bytes or only whitespace ("the file is empty; write {} or delete it") | info |
-| Not valid JSON; the first byte-order mark, comment or trailing comma is named with line and column | blocks |
+| Not valid JSON; the first byte-order mark, comment and trailing comma are each named with line and column, any other syntax error is named without a position | blocks |
 | Top level not an object | blocks |
 | `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` not an object | blocks |
 | `sandbox.enabled` not a boolean | blocks |
@@ -813,6 +813,7 @@ One open todo per file path: kind `action`, scope `global`, title `Settings file
 - The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When the `blocks` findings disappear and `weaker` findings remain, the open item stays open with its title and its body drops the `blocks` section.
 - Assignee: user file, that user. Project and project-local file, the owner of the session whose check found it, or nobody when that owner is a shared account; `sessionId` is provenance. Managed file, nobody.
 - `createdBy` must be a user id (table constraint): it is the user whose action ran the check. Known limit: a managed-file item (and a shared account's project item) has no assignee, so it has no navigation badge and shows by default only to that creator; the refusal text is what reaches everyone. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
+- Known limit: a defect in the shared account's own user settings is assigned to the shared account's user, so no human gets a badge.
 - A failed write is logged at error and changes nothing else.
 
 ### When the check runs

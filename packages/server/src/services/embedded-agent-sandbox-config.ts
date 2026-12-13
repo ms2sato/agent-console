@@ -295,7 +295,10 @@ function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unkn
   return sandboxSettingsFinding('blocks', {
     ...where,
     problem,
-    fix: `Make ${filePath} a readable file, for example: chmod ${mode} ${filePath}`,
+    fix:
+      failure === 'other'
+        ? `See the server log for why reading ${filePath} failed, then try again.`
+        : `Make ${filePath} a readable file, for example: chmod ${mode} ${filePath}`,
   });
 }
 
@@ -477,12 +480,16 @@ export async function inspectEmbeddedAgentSandboxConfig(
 
   if (!dropIns.listing.ok) {
     logFailure(managedSettingsDropInDir, dropIns.listing.error);
+    const failure = readFailureKind(dropIns.listing.error);
     findings.push(
       sandboxSettingsFinding('blocks', {
         file: managedSettingsDropInDir,
         layer: 'managed',
-        problem: `the drop-in directory cannot be listed: ${readFailureKind(dropIns.listing.error)}`,
-        fix: `Make ${managedSettingsDropInDir} a directory the server can list, for example: chmod 755 ${managedSettingsDropInDir}`,
+        problem: `the drop-in directory cannot be listed: ${failure}`,
+        fix:
+          failure === 'other'
+            ? `See the server log for why listing ${managedSettingsDropInDir} failed, then try again.`
+            : `Make ${managedSettingsDropInDir} a directory the server can list, for example: chmod 755 ${managedSettingsDropInDir}`,
       }),
     );
   }

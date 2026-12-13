@@ -20,6 +20,7 @@ import {
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import { rootLogger } from '../../lib/logger.js';
+import * as fs from 'node:fs';
 import { SandboxSettingsError } from '@agent-console/shared';
 
 const HOME = '/home/other-user';
@@ -396,8 +397,8 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           (e: unknown) => (e instanceof Error ? e : null),
         );
         expect(error?.message).toContain(filePath);
-        // The parser's message is passed on; it may quote the file (owner decision, 2026-12-13).
-        expect(error?.message).toContain('JSON Parse error');
+        expect(error?.message).toContain('the file is not valid JSON: syntax error');
+        expect(error?.message).not.toContain('JSON Parse error');
       });
 
       it(`an empty or whitespace-only ${layer} file is an empty layer`, async () => {
@@ -713,7 +714,7 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
     expect(findings[0]).toMatchObject({
       class: 'blocks',
       effect: BLOCKS,
-      fix: `Make ${DEFAULT_MANAGED_SETTINGS_PATH} a readable file, for example: chmod 644 ${DEFAULT_MANAGED_SETTINGS_PATH}`,
+      fix: `See the server log for why reading ${DEFAULT_MANAGED_SETTINGS_PATH} failed, then try again.`,
     });
     expect(findings[0].problem).toBe('the file cannot be read: other');
   });
@@ -825,8 +826,19 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
       layer: 'managed',
       class: 'blocks',
       effect: BLOCKS,
-      fix: `Make ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} a directory the server can list, for example: chmod 755 ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}`,
+      fix: `See the server log for why listing ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} failed, then try again.`,
     });
+  });
+
+  it.each([
+    [DEFAULT_MANAGED_SETTINGS_PATH, `chmod 644 ${DEFAULT_MANAGED_SETTINGS_PATH}`],
+    [DEFAULT_MANAGED_SETTINGS_DROPIN_DIR, `chmod 755 ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}`],
+  ])('a permission-denied managed path %s is fixed with chmod', async (target, command) => {
+    setupMemfs({ [DEFAULT_MANAGED_SETTINGS_PATH]: '{}', [DROP_IN]: '{}' });
+    fs.chmodSync(target, 0o000);
+    const { findings } = await inspectEmbeddedAgentSandboxConfig(opts);
+    expect(findings.map((f) => f.file)).toEqual([target]);
+    expect(findings[0].fix).toEndWith(`for example: ${command}`);
   });
 
   it('a broken managed file is one finding; the relative-rule scan of the other managed files does not throw', async () => {

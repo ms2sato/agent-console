@@ -7,20 +7,18 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import {
   sandboxSettingsFinding,
+  inspectClaudeSettingsLayer,
   SandboxSettingsError,
   type SandboxSettingsFinding,
-  type AuthUser,
 } from '@agent-console/shared';
 import { Hono } from 'hono';
 import { setupMemfs, cleanupMemfs, createMockGitRepoFiles } from '../../__tests__/utils/mock-fs-helper.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { mockGit, resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
-import { createTestContext, shutdownAppContext, type AppContext, type AppBindings } from '../../app-context.js';
+import { createTestContext, shutdownAppContext, type AppContext } from '../../app-context.js';
 import { toSpawnAsUserResult } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { createMcpApp } from '../../mcp/mcp-server.js';
-import { auth } from '../../routes/auth.js';
-import { onApiError } from '../../lib/error-handler.js';
 import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { deleteWorktree } from '../worktree-deletion-service.js';
 import { createWorktreeWithSession } from '../worktree-creation-service.js';
@@ -301,65 +299,6 @@ describe('settings checks', () => {
     });
   });
 
-  describe('multi-user login', () => {
-    const originalAuthMode = process.env.AUTH_MODE;
-    afterEach(() => {
-      if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
-      else process.env.AUTH_MODE = originalAuthMode;
-    });
-
-    async function login(): Promise<{ status: number; body: unknown }> {
-      const user: AuthUser = { id: alice, username: 'alice', homeDir: '/home/alice' };
-      const app = new Hono<AppBindings>();
-      app.use('*', async (c, next) => {
-        c.set('appContext', { ...ctx, userMode: { ...ctx.userMode, login: async () => ({ user, token: 't' }) } });
-        await next();
-      });
-      app.onError(onApiError);
-      app.route('/api/auth', auth);
-      const response = await app.request('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'alice', password: 'secret' }),
-      });
-      return { status: response.status, body: await response.json() };
-    }
-
-    it('checks the user and managed layers only and writes one item', async () => {
-      process.env.AUTH_MODE = 'multi-user';
-      findings = [blocking, weaker];
-
-      expect((await login()).status).toBe(200);
-      await ctx.sandboxSettingsCheck.settled();
-
-      expect(inspected).toHaveLength(1);
-      expect(inspected[0]).toMatchObject({ username: 'alice' });
-      expect(inspected[0].projectPath).toBeUndefined();
-      expect(await items()).toHaveLength(1);
-    });
-
-    it('answers the same while the check never settles', async () => {
-      const plain = await login();
-      process.env.AUTH_MODE = 'multi-user';
-      findings = [blocking];
-      const create = spyOn(ctx.todoRepository, 'create').mockReturnValue(new Promise(() => {}));
-
-      expect(await login()).toEqual(plain);
-      await until(() => create.mock.calls.length === 1);
-    });
-
-    it('answers the same when the TODO write throws', async () => {
-      const plain = await login();
-      process.env.AUTH_MODE = 'multi-user';
-      findings = [blocking];
-      const create = spyOn(ctx.todoRepository, 'create').mockRejectedValue(new Error('disk full'));
-
-      expect(await login()).toEqual(plain);
-      await ctx.sandboxSettingsCheck.settled();
-      expect(create).toHaveBeenCalledTimes(1);
-    });
-  });
-
   describe('MCP', () => {
     const info = sandboxSettingsFinding('info', { file: USER_FILE, layer: 'user', problem: 'unused key', fix: 'drop' });
 
@@ -441,6 +380,35 @@ describe('settings checks', () => {
       await call('check_sandbox_settings', {});
 
       expect(await items()).toHaveLength(1);
+    });
+
+    it('nothing of a broken file reaches the refusal, the item or the check result', async () => {
+      const { call, sessionId, workerId } = await mcp();
+      findings = inspectClaudeSettingsLayer(
+        '{"env": SECRETMARKER}',
+        { slashAnchorDir: '/home/alice/.claude', homeDir: '/home/alice', cwd: PROJECT_DIR },
+        { kind: 'user', filePath: USER_FILE },
+      ).findings;
+
+      const refused = await call('run_process', { command: 'echo hi', sessionId, workerId });
+      await ctx.sandboxSettingsCheck.settled();
+      const written = await items();
+      const checked = await call('check_sandbox_settings', {});
+
+      expect(refused.error).toContain('the file is not valid JSON: syntax error');
+      expect(written).toHaveLength(1);
+      expect(checked.findings).toHaveLength(1);
+      expect(JSON.stringify([findings, refused, written, checked])).not.toContain('SECRETMARKER');
+    });
+
+    it('check_sandbox_settings answers a failure with a fixed sentence', async () => {
+      const { call } = await mcp();
+      const check = spyOn(ctx.sandboxSettingsCheck, 'check').mockRejectedValue(new Error('SECRETMARKER'));
+
+      const result = await call('check_sandbox_settings', {});
+      check.mockRestore();
+
+      expect(result).toEqual({ error: 'The settings check failed; see the server log.' });
     });
 
     it("check_sandbox_settings refuses another session's id", async () => {

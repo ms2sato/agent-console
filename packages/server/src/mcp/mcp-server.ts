@@ -3738,9 +3738,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
         );
         return textResult({ username, findings: findings.map(toShownSettingsFinding) });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
+        // A fixed sentence: what failed may quote a settings file.
         logger.error({ err, sessionId }, 'check_sandbox_settings failed');
-        return errorResult(message);
+        return errorResult('The settings check failed; see the server log.');
       }
     },
   );

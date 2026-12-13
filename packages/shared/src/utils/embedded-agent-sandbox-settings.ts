@@ -257,15 +257,16 @@ function readDocument(
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
-  } catch (error) {
+  } catch {
+    // The parser's message is dropped: it can quote the file, and settings
+    // can hold secrets. It carries no position.
     const defects = detectJsonDefects(rawJson);
-    const parserMessage = error instanceof Error ? error.message : String(error);
     const named = defects.map((d) => `${d.name} at ${d.line}:${d.column}`).join(', ');
     return {
       document: null,
       finding: sandboxSettingsFinding('blocks', {
         ...where,
-        problem: `the file is not valid JSON (${parserMessage})${named && `; it has ${named}`}`,
+        problem: `the file is not valid JSON${named ? `; it has ${named}` : ': syntax error'}`,
         fix:
           defects.length > 0
             ? `Make the file plain JSON: ${defects.map((d) => d.fix).join(', ')}.`

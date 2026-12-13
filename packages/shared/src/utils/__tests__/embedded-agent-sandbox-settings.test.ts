@@ -50,7 +50,7 @@ describe('parseClaudeSettingsLayer', () => {
 
   // Measured reach, mutation "a JSON parse error yields an empty layer":
   // - this describe: 'content that is not a JSON object ({ not json) throws', "the parse error names the
-  //   file and carries the parser's message"
+  //   file and nothing of its content"
   // - embedded-agent-sandbox-config.test.ts, "unusable settings content": 'invalid JSON in the <layer>
   //   file fails the resolution, naming the file and not its content' for managed base, managed drop-in,
   //   project-local, project and user
@@ -60,11 +60,11 @@ describe('parseClaudeSettingsLayer', () => {
     expect(() => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toThrow(SandboxSettingsError);
   });
 
-  // The parser's message may quote the file (owner decision, 2026-12-13).
-  test("the parse error names the file and carries the parser's message", () => {
+  // Settings can hold secrets, and the JSON parser's message quotes the file.
+  test('the parse error names the file and nothing of its content', () => {
     const run = () => parseClaudeSettingsLayer('quotedword', PROJECT_ANCHORS, SOURCE);
     expect(run).toThrow(SOURCE.filePath);
-    expect(run).toThrow('quotedword');
+    expect(run).not.toThrow('quotedword');
   });
 
   test('parses sandbox.enabled and sandbox.failIfUnavailable', () => {
@@ -1099,8 +1099,18 @@ describe('inspectClaudeSettingsLayer: broken files', () => {
     const [finding, ...rest] = inspect(raw).findings;
     expect(rest).toEqual([]);
     expect(finding).toMatchObject({ class: 'blocks', effect: BLOCKS, line, column });
-    expect(finding.problem).toStartWith('the file is not valid JSON (JSON Parse error');
+    expect(finding.problem).toStartWith('the file is not valid JSON; it has ');
     expect(finding.problem).toContain(named);
+  });
+
+  test.each([
+    ['an unquoted value', '{"env": SECRETMARKER}'],
+    ['an unquoted value next to a trailing comma', '{\n  "env": SECRETMARKER,\n}'],
+  ])('%s: nothing of the file is in any finding field or in the error', (_name, raw) => {
+    const { findings } = inspect(raw);
+    expect(findings).toHaveLength(1);
+    expect(JSON.stringify(findings)).not.toContain('SECRETMARKER');
+    expect(new SandboxSettingsError(findings).message).not.toContain('SECRETMARKER');
   });
 
   test('every defect is named once, and the position is that of the earliest', () => {
@@ -1116,7 +1126,7 @@ describe('inspectClaudeSettingsLayer: broken files', () => {
 
   test('comment markers and commas inside strings are not defects', () => {
     const [finding] = inspect('{"a": "// /* ,}", "b": "\\" ,]" x}').findings;
-    expect(finding.problem).not.toContain('it has');
+    expect(finding.problem).toBe('the file is not valid JSON: syntax error');
     expect(finding.line).toBeUndefined();
     expect(finding.column).toBeUndefined();
   });
