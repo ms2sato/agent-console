@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import type { Session, Worker } from '@agent-console/shared';
 import { setupTestEnvironment, cleanupTestEnvironment, createTestApp } from './test-utils.js';
 import { AnnotationService } from '../services/annotation-service.js';
+import { writePtyNotification, type WritePtyNotificationParams } from '../lib/pty-notification.js';
 
 /**
  * `Session` has no private fields, so `Partial<Session>` retains the same
@@ -49,6 +50,14 @@ describe('PATCH /api/review-queue/:workerId/status', () => {
     return {
       getSession: mock((id: string) => sessions[id]),
       writeWorkerInput: mockWriteWorkerInput,
+      // The live-target path of the real delivery: typed into the PTY, or refused when it is not active.
+      deliverWorkerNotification: async (sessionId: string, workerId: string, params: object) => {
+        const { written } = writePtyNotification({
+          ...params,
+          writeInput: (data: string) => mockWriteWorkerInput(sessionId, workerId, data),
+        } as WritePtyNotificationParams);
+        return written ? { ok: true } : { ok: false, error: 'inactive', reason: 'pty-inactive' };
+      },
     };
   }
 
@@ -112,6 +121,10 @@ describe('PATCH /api/review-queue/:workerId/status', () => {
     expect(notificationText).toContain('status=completed');
     expect(notificationText).toContain('comments=2');
     expect(notificationText).toContain('intent=triage');
+
+    // The submitting Enter follows later; waited for, so that it lands in this test.
+    for (let i = 0; i < 200 && mockWriteWorkerInput.mock.calls.length < 2; i++) await Bun.sleep(10);
+    expect(mockWriteWorkerInput.mock.calls[1]).toEqual([SOURCE_SESSION_ID, AGENT_WORKER_ID, '\r']);
   });
 
   it('does not throw when source session has no agent worker', async () => {

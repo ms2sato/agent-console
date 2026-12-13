@@ -76,13 +76,13 @@ describe('PTY-notification-to-plain-user-message containment (Issue #1351, grep-
  * `app-context.ts`) and the stdout content-routing notification
  * (`process-output-router.ts`) both now go through `SessionManager.
  * deliverWorkerNotification` instead of calling `writePtyNotification`
- * directly. As a result, every DIRECT caller of `writePtyNotification`
+ * directly, as do the inbound-event handler (`services/inbound/handlers.ts`,
+ * #1739) and the review-queue route (`routes/review-queue.ts`): a session
+ * that is paused, or a worker that must not be typed into yet, is the seam's
+ * to handle. As a result, the one DIRECT caller of `writePtyNotification`
  * outside `pty-notification.ts` itself (the function's own defining file,
- * excluded the same way the sibling test above excludes it) is now
- * PERMANENTLY just the file below -- nothing else. (The inbound-event
- * handler, `services/inbound/handlers.ts`, was a second direct caller
- * until it, too, moved onto the seam so embedded-agent workers can receive
- * `[inbound:*]` events -- see the AC of #1739; the set shrank by one.)
+ * excluded the same way the sibling test above excludes it) and the seam is
+ * the file listed below.
  *
  * This is an EXACT-SET assertion, not merely "the app-context.ts callbacks
  * and mcp-server.ts's send_session_message don't call it directly anymore" --
@@ -100,17 +100,12 @@ describe('writePtyNotification direct-caller exact-set (Issue #1574, R1, grep-ba
   // DEFINING_FILE is, not counted as a fifth expected entry.
   const SEAM_FILE = path.join('services', 'session-manager.ts');
 
-  // PERMANENTLY out of scope: unrelated notification kinds
-  // (`internal-review-comment` / `internal-reviewed`), hard-scoped to
-  // `.type === 'agent'` workers only -- #1574 does not touch this call site
-  // and never will (it is not a notification TARGET in the create_timer/
-  // create_conditional_wakeup/run_process sense this Issue's guard
-  // predicates govern). `services/inbound/handlers.ts` (`inbound-event`)
-  // used to be listed here too; since #1739 it delivers through the seam,
-  // so a direct `writePtyNotification(` call reappearing there is exactly
-  // the regression this exact-set now catches.
-  const PERMANENTLY_OUT_OF_SCOPE = [
-    path.join('routes', 'review-queue.ts'),
+  // `services/conversion-trust-hold.ts` releases what was stored for a held
+  // worker. It has to write directly: the seam stores whatever arrives for a
+  // held worker, so a release through it would store the digest again instead
+  // of typing it.
+  const EXPECTED_DIRECT_CALLERS = [
+    path.join('services', 'conversion-trust-hold.ts'),
   ];
 
   /**
@@ -176,8 +171,8 @@ describe('writePtyNotification direct-caller exact-set (Issue #1574, R1, grep-ba
     return JSON.parse(stdout) as string[];
   }
 
-  it('the full set of direct writePtyNotification callers outside its own defining file is EXACTLY the one permanently-out-of-scope file -- no more, no fewer', async () => {
-    const expected = [...PERMANENTLY_OUT_OF_SCOPE].sort();
+  it('the full set of direct writePtyNotification callers outside its own defining file is EXACTLY the one file that must bypass the seam -- no more, no fewer', async () => {
+    const expected = [...EXPECTED_DIRECT_CALLERS].sort();
     const actual = await findDirectCallers(SERVER_SRC, [DEFINING_FILE, SEAM_FILE]);
 
     expect(actual).toEqual(expected);

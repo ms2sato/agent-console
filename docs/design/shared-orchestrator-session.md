@@ -475,9 +475,9 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 - A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. After a `/clear` or `/resume` the stored id had not followed, the resume as the previous owner opens the earlier conversation, as an ordinary pause and resume does.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
-- The folder-trust dialog is not handled. When the shared account has not trusted the folder, the CLI shows the dialog on `--resume`, with "No, exit" preselected; the worker still reports ready (at the 60 s cap), and a message typed into it with Enter exits the CLI without reaching the model. The server never records trust on the user's behalf; holding the carried text until the user answers is being designed (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447)). The measurements that design rests on are below.
+- The folder-trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
 
-**The folder-trust dialog, measured** with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+**The folder-trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
 
 | # | Question | Measured |
 |---|---|---|
@@ -490,6 +490,58 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 | M6 | Answering no (Enter on "No, exit", or Esc) | The CLI exits, the PTY and its shell stay, no record and no trust are written. The detector says `idle` (observed, not asserted) |
 
 Not measured: a plain directory inside a git repository, a bare repository, macOS, and text typed into the dialog. The probe waits 1.5 s before answering: in one run without the wait, the answer produced no record (the cause was not confirmed).
+
+### Holding the completion message
+
+When the shared account has not trusted the repository, the CLI shows the folder-trust dialog on `--resume` with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
+
+**Where the gate applies.** It sits in the flush of deferred notifications (`SessionManager.flushDeferredNotifications`), per worker, for terminal workers of the builtin Claude Code agent, when either:
+
+- the session's stored rows include a conversion message (sender `session-conversion`) and the session's owner is a registered shared account (so a rolled-back notice, delivered to the previous owner, is not gated), or
+- the worker already has a hold, or had one that ended without delivery.
+
+Every other flush behaves as before. After `waitForWorkerReady` resolves, the running CLI's record is read as the session's OS user (`readLiveConversation`, with the config directory the worker gets):
+
+| Record | Action |
+|---|---|
+| `live`, no dialog open | deliver |
+| `none`, a dialog open, more than one Claude process, or a record found in another directory | hold; nothing is typed |
+| a read failed on a host that supports the check: the config-directory read times out or errors, or the record read errors or returns something unreadable | hold; nothing is typed; the read is tried again |
+| the host has no `/proc`, so it cannot support the check at all (decided once, before any read) | deliver, and log a warning; no hold and no todo |
+
+A failed read is never cached and logs a warning with the session, the worker and the kind (`timeout`, `error` or `unreadable`), never a path or a record's contents. A successful config-directory read may be kept for the life of the hold; the record is read every time.
+
+In a gated flush a row is deleted only after its text was written to the PTY. The held rows of a worker are typed as one digest, the conversion message first and never omitted, then the rest as they arrived. Its text and read-more file say the entries arrived while the agent was waiting for an answer in the terminal, and carry no `pausedAt` / `resumedAt`; the notification kind and the `internal:paused-digest` tag are those of a pause's digest.
+
+**While a worker is held.** Nothing the server would type reaches its PTY. There are three branches, and a hold does not use pause's discard rule:
+
+- **Server notifications** (timers, wakeups, inter-session and inbound messages, todo resolutions, process output, review comments) are stored with the held rows, whatever their kind, and delivered on release. Conversion rows are never evicted by the per-session row cap.
+- **A message from the composer** is refused; nothing is typed or stored.
+- **The `run_process` response echo** is dropped, and a warning records the session, the worker and the byte count.
+
+Keystrokes typed in the terminal are never held.
+
+**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued; this and a worker restart are also when a failed read is tried again. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an agent that is never held, ends its hold and withdraws its open todo. A deleted session removes its rows and todo. No timer or listener outlives the hold.
+
+**Telling the user.** A held worker with something stored for it has one todo (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". A held worker with nothing stored has none; a later look creates it if something arrived meanwhile. While the hold's latest read failed, the body ends with one more line: "The server could not check the terminal (<kind>). It checks again when the terminal shows new output." (the wording awaits owner confirmation). The line is removed when a later read succeeds and the hold goes on. Delivery resolves the todo. The conversion's outcome and response are unchanged, and there is no wire or schema change.
+
+| Operation | UI | REST | MCP |
+|---|---|---|---|
+| Be told the completion message is held | do: the todo (session panel, `/todos`, badge) | not here: the todo routes carry it | not here: the agent has not received the message |
+| Send a message from the composer to a held worker | do: refused with "The agent is not ready: answer the prompt in the terminal first. Your message was not sent."; the composer keeps the message | do: `POST /sessions/:id/messages` answers the refusal | n/a |
+| A server notification reaches a held worker | not here: it has no control of its own; the todo tells the user the terminal is waiting | do: a review comment is stored and delivered on release | do: `send_session_message` and the other server senders are stored and delivered on release |
+| The `run_process` response echo reaches a held worker | not here: server-originated, no UI action | not here: no route writes the echo | do: dropped, and a warning is logged |
+| Release the held message | not here: answering the prompt in the terminal releases it; no button | not here: same | not here: same |
+| Trust the folder for the shared account | not here: only the person answers, in the terminal | not here: same | not here: same |
+
+**Limits.**
+
+- Without `/proc` nothing is held.
+- If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
+- After a server restart, held rows wait for the next resume or worker restart.
+- A held worker with nothing stored has no todo, but a composer send to it is still refused; the refusal text is the only notice.
+- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2456](https://github.com/ms2sato/agent-console/issues/2456)).
+- A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, and the record of holds that ended without delivery is in memory, so after a server restart a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
 
@@ -508,7 +560,7 @@ Not measured: a plain directory inside a git repository, a bare repository, macO
 | Writing the carried conversation ids after a failure before the commit | 10 s | logged as an error; the session is resumed |
 | Queueing a message | 60 s | logged as an error; the message is withdrawn, so that it is not published later |
 
-Adding or removing a `safe.directory` entry writes an account's global git config, which two writers cannot do at once. Every such write the server makes (the conversion's, its rollback's, worktree creation's, and repository registration's for the server's own account) takes turns per OS account, and is tried again up to three times when git reports the config file locked (a writer outside the server). A write that timed out is not tried again. Two smokes also write an account's global git config, outside these turns: `scripts/smoke/check-asrt-docker-socket-and-git-protection.ts` adds `safe.directory` entries, and `scripts/smoke/check-conversion-conversation-carry-over.ts` removes those its run added. A write can therefore wait for the ones ahead of it. Only the conversion's addition treats a failure as fatal; worktree creation and registration log it and go on, as before.
+Adding or removing a `safe.directory` entry writes an account's global git config, which two writers cannot do at once. Every such write the server makes (the conversion's, its rollback's, worktree creation's, and repository registration's for the server's own account) takes turns per OS account, and is tried again up to three times when git reports the config file locked (a writer outside the server). A write that timed out is not tried again. Three smokes also write an account's global git config, outside these turns: `scripts/smoke/check-asrt-docker-socket-and-git-protection.ts` adds `safe.directory` entries, and `scripts/smoke/check-conversion-conversation-carry-over.ts` and `scripts/smoke/check-conversion-trust-hold.ts` remove those their runs added. A write can therefore wait for the ones ahead of it. Only the conversion's addition treats a failure as fatal; worktree creation and registration log it and go on, as before.
 
 The resume calls themselves and the artifact file copies have no bound of their own.
 

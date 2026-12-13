@@ -40,13 +40,13 @@ const INPUT_SETTLE_MS = 1500;
 class ProbeSetupError extends Error {}
 
 /** Screen text with escape sequences and all whitespace removed (the TUI positions words with cursor moves). */
-function squash(output: string): string {
+export function squash(output: string): string {
   // eslint-disable-next-line no-control-regex
   return output.replace(/\x1b\][^\x07]*\x07/g, '').replace(/\x1b\[[0-9;?<>]*[a-zA-Z]/g, '').replace(/\s+/g, '');
 }
 
 /** What the CLI shows after the last command typed into the shell. */
-function startupScreen(output: string): 'dialog' | 'ready' | 'neither' {
+export function startupScreen(output: string): 'dialog' | 'ready' | 'neither' {
   const text = squash(output);
   const start = Math.max(text.lastIndexOf('claude--session-id'), text.lastIndexOf('claude--resume'));
   if (start < 0) return 'neither';

@@ -9,7 +9,8 @@
  *
  * See docs/design/session-pause-resume.md.
  */
-import type { PtyNotificationKind } from '@agent-console/shared';
+import { PTY_NOTIFICATION_KINDS, type PtyNotificationKind } from '@agent-console/shared';
+import type { DeferredWorkerNotificationRecord } from '../repositories/deferred-worker-notification-repository.js';
 import {
   buildPtyNotificationText,
   type InternalPausedDigestPtyNotification,
@@ -27,11 +28,40 @@ export interface PausedDigestEntry {
   replyToSessionId: string | null;
   /** ISO 8601 UTC time the notification arrived (the row's `created_at`). */
   createdAt: string;
+  /** Shown before the other entries, and never omitted by the entry or character budget. */
+  pinned?: boolean;
+}
+
+function parseStoredParams(paramsJson: string): PtyNotificationParams | null {
+  try {
+    const parsed: unknown = JSON.parse(paramsJson);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as PtyNotificationParams) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The entry for a stored row, or `null` when its params or kind cannot be read. */
+export function toPausedDigestEntry(row: DeferredWorkerNotificationRecord): PausedDigestEntry | null {
+  const params = parseStoredParams(row.paramsJson);
+  const kind = (PTY_NOTIFICATION_KINDS as readonly string[]).includes(row.kind) ? (row.kind as PtyNotificationKind) : null;
+  if (!params || !kind) return null;
+  return {
+    id: row.id,
+    workerId: row.workerId,
+    kind,
+    params,
+    sourceId: row.sourceId,
+    replyToSessionId: row.replyToSessionId,
+    createdAt: row.createdAt,
+  };
 }
 
 export interface PausedDigestOptions {
   pausedAt: string;
   resumedAt: string;
+  /** The entries were held while the CLI waited at a prompt: the text says so, and names no pause. */
+  held?: boolean;
   /** Absolute path of the read-more file; named in every digest header and in the omitted line. */
   path: string;
   /** At most this many entries are shown; the oldest beyond it are dropped. */
@@ -47,6 +77,11 @@ const FRAMING =
   'These notifications arrived while this session was paused. They are listed oldest first, each with the time it originally arrived. ' +
   'Some may need action, some may be stale by now, and some may need confirming with the sender before you act on them. ' +
   'Timers and wakeups were suspended while paused and resume after this digest.';
+
+const HELD_FRAMING =
+  'These notifications arrived while the agent was waiting for an answer in the terminal. A message about the conversion of this session, if present, is listed first; ' +
+  'the rest are listed oldest first, each with the time it originally arrived. ' +
+  'Some may need action, some may be stale by now, and some may need confirming with the sender before you act on them.';
 
 /**
  * Oldest first by `createdAt` ONLY. The sort is stable, so entries sharing a
@@ -73,10 +108,10 @@ function renderEntry(entry: PausedDigestEntry): string {
   return line;
 }
 
-function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: string): string {
+function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: string, framing: string): string {
   const lines: string[] = [];
   if (omitted > 0) lines.push(`${omitted} older entries omitted, full list at ${path}`);
-  lines.push(FRAMING);
+  lines.push(framing);
   for (const entry of shown) lines.push(renderEntry(entry));
   return lines.join('\n');
 }
@@ -87,7 +122,8 @@ function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: s
  * body would exceed `maxChars`, the OLDEST entries are dropped (the newest are
  * what the worker most needs) and the header's `omitted` and the body's first
  * line say how many; the read-more file at `path` has them all. The budget is
- * strict: if even the newest entry does not fit, none is shown.
+ * strict: if even the newest entry does not fit, none is shown. Pinned entries
+ * come first and are outside both budgets' dropping.
  *
  * The char budget is the binding limit at typical entry sizes (measured ~175 chars per rendered entry on 2026-10-24, so about 34 entries fit); the entry cap is a backstop for short entries.
  * If more inline content is wanted, raise the char budget, never the entry cap.
@@ -99,11 +135,15 @@ export function composePausedDigest(
   if (entries.length === 0) return null;
 
   const ordered = oldestFirst(entries);
-  let omitted = Math.max(0, ordered.length - options.maxEntries);
-  let body = buildBody(ordered.slice(omitted), omitted, options.path);
-  while (body.length > options.maxChars && omitted < ordered.length) {
+  const pinned = ordered.filter((entry) => entry.pinned);
+  const rest = ordered.filter((entry) => !entry.pinned);
+  const framing = options.held ? HELD_FRAMING : FRAMING;
+  const compose = (dropped: number) => buildBody([...pinned, ...rest.slice(dropped)], dropped, options.path, framing);
+  let omitted = Math.min(rest.length, Math.max(0, ordered.length - options.maxEntries));
+  let body = compose(omitted);
+  while (body.length > options.maxChars && omitted < rest.length) {
     omitted += 1;
-    body = buildBody(ordered.slice(omitted), omitted, options.path);
+    body = compose(omitted);
   }
 
   const count = ordered.length;
@@ -111,12 +151,13 @@ export function composePausedDigest(
     kind: 'internal-paused-digest',
     tag: 'internal:paused-digest',
     fields: {
-      pausedAt: options.pausedAt,
-      resumedAt: options.resumedAt,
+      ...(options.held ? {} : { pausedAt: options.pausedAt, resumedAt: options.resumedAt }),
       count: String(count),
       omitted: String(omitted),
       path: options.path,
-      summary: `${count} notifications arrived while paused`,
+      summary: options.held
+        ? `${count} notifications arrived while the agent was waiting for an answer in the terminal`
+        : `${count} notifications arrived while paused`,
     },
     intent: 'triage',
     body,
@@ -130,7 +171,7 @@ export function composePausedDigest(
  */
 export function composeDeferredReadMore(
   entries: readonly PausedDigestEntry[],
-  options: Pick<PausedDigestOptions, 'pausedAt' | 'resumedAt'>,
+  options: Pick<PausedDigestOptions, 'pausedAt' | 'resumedAt' | 'held'>,
 ): string {
   const ordered = oldestFirst(entries);
   const byWorker = new Map<string, PausedDigestEntry[]>();
@@ -141,10 +182,11 @@ export function composeDeferredReadMore(
   }
 
   const lines = [
-    '# Notifications that arrived while the session was paused',
+    options.held
+      ? '# Notifications that arrived while the agent was waiting for an answer in the terminal'
+      : '# Notifications that arrived while the session was paused',
     '',
-    `pausedAt: ${options.pausedAt}`,
-    `resumedAt: ${options.resumedAt}`,
+    ...(options.held ? [] : [`pausedAt: ${options.pausedAt}`, `resumedAt: ${options.resumedAt}`]),
     `count: ${ordered.length}`,
   ];
   for (const [workerId, group] of byWorker) {

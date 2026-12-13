@@ -241,6 +241,15 @@ describe('AppContext', () => {
       await shutdownAppContext(newContext);
     });
 
+    it('ends every held conversion message', async () => {
+      const context = await createTestContext();
+      const dispose = spyOn(context.sessionManager, 'disposeConversionHolds');
+
+      await shutdownAppContext(context);
+
+      expect(dispose).toHaveBeenCalledTimes(1);
+    });
+
     it('should reset global database when using createAppContext', async () => {
       // This test verifies that the global db variable is reset after shutdown,
       // which is important for dev server restart and test re-execution.

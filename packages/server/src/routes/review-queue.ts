@@ -5,7 +5,6 @@ import type { AppBindings } from '../app-context.js';
 import { NotFoundError, ValidationError } from '../lib/errors.js';
 import { vValidator } from '../middleware/validation.js';
 import { createLogger } from '../lib/logger.js';
-import { writePtyNotification } from '../lib/pty-notification.js';
 
 const logger = createLogger('api:review-queue');
 
@@ -74,10 +73,7 @@ export const reviewQueue = new Hono<AppBindings>()
           const targetSession = meta ? sessionManager.getSession(meta.sessionId) : undefined;
           const targetTitle = targetSession?.title ?? 'Unknown session';
 
-          const writeInput = (data: string) =>
-            sessionManager.writeWorkerInput(annotationSet.sourceSessionId!, agentWorker.id, data);
-
-          const { written } = writePtyNotification({
+          const result = await sessionManager.deliverWorkerNotification(annotationSet.sourceSessionId, agentWorker.id, {
             kind: 'internal-review-comment',
             tag: 'internal:review-comment',
             fields: {
@@ -87,9 +83,8 @@ export const reviewQueue = new Hono<AppBindings>()
               body,
             },
             intent: 'triage',
-            writeInput,
           });
-          if (!written) {
+          if (!result.ok) {
             logger.warn(
               { workerId, sourceSessionId: annotationSet.sourceSessionId, agentWorkerId: agentWorker.id },
               'Comment annotation recorded, but the PTY nudge to the source session failed: worker PTY is not active',
@@ -108,7 +103,7 @@ export const reviewQueue = new Hono<AppBindings>()
 
     return c.json(comment, 201);
   })
-  .patch('/:workerId/status', vValidator(UpdateStatusSchema), (c) => {
+  .patch('/:workerId/status', vValidator(UpdateStatusSchema), async (c) => {
     const workerId = c.req.param('workerId');
     const { sessionManager, annotationService, broadcastToApp } = c.get('appContext');
     const { status } = c.req.valid('json');
@@ -129,10 +124,7 @@ export const reviewQueue = new Hono<AppBindings>()
           const targetSession = meta ? sessionManager.getSession(meta.sessionId) : undefined;
           const targetTitle = targetSession?.title ?? 'Unknown session';
 
-          const writeInput = (data: string) =>
-            sessionManager.writeWorkerInput(annotationSet.sourceSessionId!, agentWorker.id, data);
-
-          const { written } = writePtyNotification({
+          const result = await sessionManager.deliverWorkerNotification(annotationSet.sourceSessionId, agentWorker.id, {
             kind: 'internal-reviewed',
             tag: 'internal:reviewed',
             fields: {
@@ -142,9 +134,8 @@ export const reviewQueue = new Hono<AppBindings>()
               comments: String(annotationSet.comments.length),
             },
             intent: 'triage',
-            writeInput,
           });
-          if (!written) {
+          if (!result.ok) {
             logger.warn(
               { workerId, sourceSessionId: annotationSet.sourceSessionId, agentWorkerId: agentWorker.id },
               'Review status recorded, but the PTY nudge to the source session failed: worker PTY is not active',

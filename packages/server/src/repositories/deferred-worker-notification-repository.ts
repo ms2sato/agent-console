@@ -32,9 +32,10 @@ export interface DeferredWorkerNotificationRepository {
   /**
    * Insert one row and, in the SAME transaction, delete the oldest rows of the
    * session beyond `cap` (ordered by `created_at`, then arrival order). A dropped row is
-   * logged at warn with its kind.
+   * logged at warn with its kind. Rows whose params name `neverEvictFrom` as
+   * their sender (`fields.from`) are never dropped.
    */
-  insert(row: NewDeferredWorkerNotification, cap: number): Promise<void>;
+  insert(row: NewDeferredWorkerNotification, cap: number, neverEvictFrom?: string): Promise<void>;
 
   /** All rows of a session, oldest first (`created_at`, then arrival order). */
   listBySession(sessionId: string): Promise<DeferredWorkerNotificationRecord[]>;
