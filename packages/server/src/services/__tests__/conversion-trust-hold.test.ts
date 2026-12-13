@@ -33,7 +33,7 @@ import {
   ready,
 } from './conversion-hold-harness.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import type { LiveConversation } from '../claude-live-session.js';
+import { readLiveConversation, type LiveConversation } from '../claude-live-session.js';
 import { rootLogger } from '../../lib/logger.js';
 
 describe('holding the completion message of a converted session', () => {
@@ -168,6 +168,66 @@ describe('holding the completion message of a converted session', () => {
       expect(readLive.mock.calls[0][0]).toMatchObject({ username: 'shared1', ptyPid: pty.pid, cwd: '/test/path', configDir: '/cfg' });
       expect(readConfigDir).toHaveBeenCalledTimes(1);
       expect(readConfigDir.mock.calls[0][0]).toMatchObject({ username: 'shared1', cwd: '/test/path' });
+    });
+  });
+
+  describe('warning about failed reads', () => {
+    const READER = "Could not read the CLI's session records";
+    const HOLD = "Could not read the CLI's state; holding the message";
+    /** What the stubbed elevation answers to the reader's script. */
+    let failure: 'timeout' | 'unreadable';
+
+    /** The real reader, with only the run as the session's user stubbed. */
+    const useRealReader = () =>
+      readLive.mockImplementation((input) =>
+        readLiveConversation({
+          ...input,
+          runAsUserImpl: async () => ({
+            stdout: '',
+            stderr: 'cannot read /secret/dir',
+            exitCode: failure === 'timeout' ? 137 : 3,
+            timedOut: failure === 'timeout',
+            cwdFailed: false,
+          }),
+        }),
+      );
+
+    it('warns once per kind of failure within a hold, and again in a new hold', async () => {
+      failure = 'timeout';
+      useRealReader();
+      const warn = spyOn(rootLogger, 'warn');
+      warn.mockClear();
+      const count = (message: string) => warn.mock.calls.filter((call) => call[1] === message).length;
+      const counts = () => [count(READER), count(HOLD)];
+      try {
+        const { session, workerId, pty } = await held();
+        const readAgain = async (on: typeof pty) => {
+          const before = readLive.mock.calls.length;
+          on.simulateData('.');
+          await until(() => readLive.mock.calls.length > before);
+          await settle();
+        };
+        await settle();
+        await readAgain(pty);
+        await readAgain(pty);
+        expect(readLive.mock.calls.length).toBe(3);
+        expect(counts()).toEqual([1, 1]);
+
+        failure = 'unreadable';
+        await readAgain(pty);
+        await readAgain(pty);
+        expect(counts()).toEqual([2, 2]);
+
+        await h.manager.pauseSession(session.id);
+        const before = readLive.mock.calls.length;
+        await h.manager.resumeSession(session.id);
+        ready(ptyOf(session.id, workerId));
+        await until(() => readLive.mock.calls.length > before);
+        await settle();
+        expect(counts()).toEqual([3, 3]);
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 

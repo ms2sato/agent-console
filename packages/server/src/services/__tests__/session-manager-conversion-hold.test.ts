@@ -33,6 +33,7 @@ import {
 } from './conversion-hold-harness.js';
 import type { Worker } from '@agent-console/shared';
 import type { WorkerLifecycleManager } from '../worker-lifecycle-manager.js';
+import type { SessionDeletionService } from '../session-deletion-service.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
@@ -384,6 +385,33 @@ describe('SessionManager: the conversion hold', () => {
 
       await until(async () => (await rowsOf(session.id)).length === 0);
       expect(readLive.mock.calls.length).toBe(before);
+    });
+  });
+
+  describe('what a deleted session leaves behind', () => {
+    const endedKeys = () =>
+      (h.manager as unknown as { conversionHolds: { undelivered: Set<string> } }).conversionHolds.undelivered;
+    const keysOf = (sessionId: string) => [...endedKeys()].filter((key) => key.startsWith(`${sessionId}:`));
+
+    it('deleting a session forgets its ended-without-delivery keys', async () => {
+      const { session } = await held();
+      await h.manager.pauseSession(session.id);
+      expect(keysOf(session.id)).toHaveLength(1);
+
+      expect(await h.manager.forceDeleteSession(session.id)).toBe(true);
+
+      expect(keysOf(session.id)).toEqual([]);
+    });
+
+    it('a deletion that did not succeed keeps the ended-without-delivery keys', async () => {
+      const { session } = await held();
+      await h.manager.pauseSession(session.id);
+      const deletion = (h.manager as unknown as { sessionDeletionService: SessionDeletionService }).sessionDeletionService;
+      spyOn(deletion, 'forceDeleteSession').mockResolvedValueOnce(false);
+
+      expect(await h.manager.forceDeleteSession(session.id)).toBe(false);
+
+      expect(keysOf(session.id)).toHaveLength(1);
     });
   });
 

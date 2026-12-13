@@ -51,6 +51,8 @@ export interface ReadLiveConversationInput {
   configDir: string;
   timeoutMs: number;
   runAsUserImpl?: typeof runAsUser;
+  /** Asked before a failed read is logged, for a caller that reads repeatedly; absent: every one is. */
+  shouldWarn?: (reason: string) => boolean;
 }
 
 /**
@@ -138,11 +140,13 @@ function isLeftOver(text: string, startTime: string): boolean {
 }
 
 export async function readLiveConversation(input: ReadLiveConversationInput): Promise<LiveConversation> {
-  const { username, ptyPid, cwd, configDir, timeoutMs, runAsUserImpl } = input;
+  const { username, ptyPid, cwd, configDir, timeoutMs, runAsUserImpl, shouldWarn } = input;
   if (!Number.isInteger(ptyPid) || ptyPid <= 1) return { kind: 'none' };
   const result = await runMarkedScript(username, script(ptyPid, cwd, configDir), timeoutMs, runAsUserImpl);
   if (!result.ok) {
-    logger.warn({ username, reason: result.reason }, "Could not read the CLI's session records");
+    if (shouldWarn?.(result.reason) ?? true) {
+      logger.warn({ username, reason: result.reason }, "Could not read the CLI's session records");
+    }
     return { kind: 'none', unreadable: result.reason };
   }
 

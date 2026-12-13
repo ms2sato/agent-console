@@ -54,6 +54,7 @@ type ReadFailure = 'timeout' | 'error' | 'unreadable';
 type Look = 'started' | 'waiting' | ReadFailure;
 /** The reason both readers give for a read that ran out of time. */
 const TIMED_OUT = 'timed out';
+const recordFailure = (reason: string): ReadFailure => (reason === TIMED_OUT ? 'timeout' : 'unreadable');
 const unreadLine = (kind: ReadFailure) =>
   `The server could not check the terminal (${kind}). It checks again when the terminal shows new output.`;
 const todoBody = (account: string, failure: ReadFailure | null) =>
@@ -120,6 +121,8 @@ export interface ConversionHold {
   readonly typed: Set<string>;
   /** Set by the first successful read of it; a failed one is not kept. */
   configDir: string | undefined;
+  /** Kind of the last failure that was logged; a repeat of it is not. */
+  warnedFailure: ReadFailure | null;
   readonly onOutput: () => void;
 }
 
@@ -258,6 +261,13 @@ export class ConversionTrustHolds {
     });
   }
 
+  /** The session was deleted: drop what is remembered about its workers. */
+  forgetSession(sessionId: string): void {
+    for (const key of this.undelivered) {
+      if (key.startsWith(`${sessionId}:`)) this.undelivered.delete(key);
+    }
+  }
+
   /** Server shutdown. No hold is opened afterwards. */
   dispose(): void {
     this.disposed = true;
@@ -301,6 +311,7 @@ export class ConversionTrustHolds {
       stored: 0,
       typed: new Set(),
       configDir: undefined,
+      warnedFailure: null,
       // Called on every output chunk after the command was typed, and when the PTY goes away.
       onOutput: () => {
         if (hold.ended) return;
@@ -365,7 +376,10 @@ export class ConversionTrustHolds {
   private async lookAtCli(hold: ConversionHold): Promise<Look> {
     const { sessionId, workerId } = hold;
     const failed = (kind: ReadFailure): ReadFailure => {
-      logger.warn({ sessionId, workerId, kind }, "Could not read the CLI's state; holding the message");
+      if (kind !== hold.warnedFailure) {
+        hold.warnedFailure = kind;
+        logger.warn({ sessionId, workerId, kind }, "Could not read the CLI's state; holding the message");
+      }
       return kind;
     };
     try {
@@ -394,13 +408,14 @@ export class ConversionTrustHolds {
         cwd: session.locationPath,
         configDir: hold.configDir,
         timeoutMs: RECORD_READ_TIMEOUT_MS,
+        shouldWarn: (reason) => recordFailure(reason) !== hold.warnedFailure,
       });
       switch (record.kind) {
         case 'live':
           return 'started';
         case 'none':
           if (record.unreadable === undefined) return 'waiting';
-          return failed(record.unreadable === TIMED_OUT ? 'timeout' : 'unreadable');
+          return failed(recordFailure(record.unreadable));
         case 'refused':
         case 'elsewhere':
           return 'waiting';

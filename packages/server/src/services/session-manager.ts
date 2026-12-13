@@ -2210,7 +2210,10 @@ export class SessionManager {
           }
         }
         const deleted = await run();
-        if (deleted) this.conversionPrepare?.forget(id);
+        if (deleted) {
+          this.conversionPrepare?.forget(id);
+          this.conversionHolds?.forgetSession(id);
+        }
         return deleted;
       } finally {
         // Only the call that installed the entry may remove it: an earlier call's settle must not drop a replacement.
