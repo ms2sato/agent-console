@@ -6,6 +6,7 @@ import {
   buildPtyNotificationText,
   buildReplyInstructions,
   extractNotificationSummary,
+  NOTIFICATION_ENTER_DELAY_MS,
 } from '../pty-notification.js';
 
 describe('stripControlChars', () => {
@@ -376,6 +377,30 @@ describe('writePtyNotification: onSubmitted', () => {
       }
     });
   }
+});
+
+describe('writePtyNotification: NOTIFICATION_ENTER_DELAY_MS', () => {
+  it('is the exact time between the text and its Enter', () => {
+    jest.useFakeTimers();
+    try {
+      const writeInput = mock((_data: string) => true);
+      writePtyNotification({
+        kind: 'internal-timer',
+        tag: 'internal:timer',
+        fields: { timerId: 't1', action: 'check', fireCount: '1', nextIntervalSeconds: '60', nextFireAt: '2026-01-01T00:00:00.000Z' },
+        intent: 'inform',
+        writeInput,
+      });
+
+      jest.advanceTimersByTime(NOTIFICATION_ENTER_DELAY_MS - 1);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+
+      jest.advanceTimersByTime(1);
+      expect(writeInput.mock.calls.map(([data]) => data).slice(1)).toEqual(['\r']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('buildPtyNotificationText', () => {

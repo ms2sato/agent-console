@@ -13,7 +13,9 @@ const STARTED_AT = '2026-12-13T00:00:00.000Z';
 function setup() {
   const counts = { wakeups: 0, processes: 0 };
   const broadcasts: Array<ReturnType<ConversionPrepareState['read']>> = [];
+  const running = { value: true };
   const state: ConversionPrepareState = new ConversionPrepareState({
+    isEmbeddedWorkerServing: () => running.value,
     findTerminalWorker: () => null,
     countWakeups: () => counts.wakeups,
     countProcesses: () => counts.processes,
@@ -28,11 +30,11 @@ function setup() {
   /** As a prepare does: the entry, the hand-off of the message, then the publication. */
   const prepare = () => {
     state.begin(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     state.publish(SID);
   };
   const ready = () => state.read(SID)?.ready;
-  return { state, counts, broadcasts, emit, prepare, ready };
+  return { state, counts, running, broadcasts, emit, prepare, ready };
 }
 
 describe('when the worker counts as having worked on the prepare message', () => {
@@ -76,7 +78,7 @@ describe('when the worker counts as having worked on the prepare message', () =>
     const { state, emit, ready } = setup();
     state.begin(SID, WORKER);
     emit('active', 'idle', 'active');
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     state.publish(SID);
 
     emit('idle');
@@ -122,7 +124,7 @@ describe('the entry and its broadcasts', () => {
   it('shows nothing and broadcasts nothing until it is published', () => {
     const { state, counts, broadcasts, emit } = setup();
     state.begin(SID, WORKER);
-    state.markHandedOff(SID);
+    state.handOffListener(SID)();
     emit('active', 'idle');
     counts.wakeups = 1;
     state.onCountsChanged(SID);
@@ -198,6 +200,153 @@ describe('the entry and its broadcasts', () => {
   });
 });
 
+describe('an entry that is ending', () => {
+  it('is not shown from then on, keeps naming its worker, and is broadcast only when removed', () => {
+    const { state, broadcasts, prepare } = setup();
+    prepare();
+
+    state.markEnding(SID);
+
+    expect(state.read(SID)).toBeNull();
+    expect(state.recipient(SID)).toBe(WORKER);
+    expect(state.awaitsReply(SID, WORKER)).toBe(false);
+    expect(broadcasts).toHaveLength(1);
+    expect(state.remove(SID)).toEqual({ workerId: WORKER });
+    expect(broadcasts.slice(1)).toEqual([null]);
+  });
+});
+
+describe('whether the entry still waits for a reply', () => {
+  it('does only while published, for its own worker, and not replied', () => {
+    const { state, emit } = setup();
+    expect(state.awaitsReply(SID, WORKER)).toBe(false);
+    state.begin(SID, WORKER);
+    state.handOffListener(SID)();
+    expect(state.awaitsReply(SID, WORKER)).toBe(false);
+    state.publish(SID);
+    expect(state.awaitsReply(SID, WORKER)).toBe(true);
+    expect(state.awaitsReply(SID, 'other-worker')).toBe(false);
+    emit('active', 'idle');
+    expect(state.awaitsReply(SID, WORKER)).toBe(false);
+  });
+});
+
+describe('the idle an embedded process reports as it goes away', () => {
+  it('is not a reply, and counting starts again at the next hand-off', () => {
+    const { state, running, emit, prepare, ready } = setup();
+    prepare();
+    emit('active');
+
+    running.value = false;
+    emit('idle');
+    expect(ready()).toBe(false);
+
+    running.value = true;
+    emit('active', 'idle');
+    expect(ready()).toBe(false);
+    state.handOffListener(SID)();
+    emit('idle');
+    expect(ready()).toBe(false);
+    emit('active', 'idle');
+    expect(ready()).toBe(true);
+  });
+
+  it('leaves a worker that had replied ready', () => {
+    const { running, emit, prepare, ready } = setup();
+    prepare();
+    emit('active', 'idle');
+
+    running.value = false;
+    emit('idle');
+
+    expect(ready()).toBe(true);
+  });
+});
+
+describe('workerEnded', () => {
+  it('removes a published entry of that worker and broadcasts its absence once, telling nobody twice', () => {
+    const { state, broadcasts, prepare } = setup();
+    prepare();
+
+    state.workerEnded(SID, WORKER);
+    state.workerEnded(SID, WORKER);
+
+    expect(state.has(SID)).toBe(false);
+    expect(state.read(SID)).toBeNull();
+    expect(broadcasts.slice(1)).toEqual([null]);
+  });
+
+  it('removes an unpublished entry without a broadcast, and the send still in flight finds nothing', () => {
+    const { state, broadcasts, emit } = setup();
+    state.begin(SID, WORKER);
+    const onSubmitted = state.submitListener(SID);
+
+    state.workerEnded(SID, WORKER);
+    state.handOffListener(SID)();
+    emit('active', 'idle');
+    onSubmitted();
+    state.publish(SID);
+
+    // What the failed send does next.
+    expect(state.remove(SID)).toBeNull();
+    expect(state.read(SID)).toBeNull();
+    expect(broadcasts).toEqual([]);
+  });
+
+  it('keeps the entry of another worker or session', () => {
+    const { state, broadcasts, prepare } = setup();
+    prepare();
+
+    state.workerEnded(SID, 'other-worker');
+    state.workerEnded('other-session', WORKER);
+
+    expect(state.read(SID)).toMatchObject({ workerId: WORKER });
+    expect(broadcasts).toHaveLength(1);
+  });
+
+  it('stops a running watch of the terminal', () => {
+    jest.useFakeTimers();
+    try {
+      let timerReads = 0;
+      const broadcasts: unknown[] = [];
+      const waiters = new Set<() => void>();
+      const worker = {
+        pty: {},
+        /** Read only when the quiet timer fires. */
+        get activityState(): AgentActivityState {
+          timerReads += 1;
+          return 'idle';
+        },
+        postInjectionOutputWaiters: waiters,
+      };
+      const state: ConversionPrepareState = new ConversionPrepareState({
+        isEmbeddedWorkerServing: () => true,
+        findTerminalWorker: () => worker,
+        countWakeups: () => 0,
+        countProcesses: () => 0,
+        broadcastSession: async () => {
+          broadcasts.push(state.read(SID));
+        },
+        terminalQuietMs: 1_000,
+      });
+      state.begin(SID, WORKER);
+      state.publish(SID);
+      state.submitListener(SID)();
+      for (const onOutput of waiters) onOutput();
+      expect(waiters.size).toBe(1);
+
+      state.workerEnded(SID, WORKER);
+      jest.advanceTimersByTime(10_000);
+
+      expect(waiters.size).toBe(0);
+      expect(timerReads).toBe(0);
+      expect(broadcasts.slice(1)).toEqual([null]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
 describe('dispose', () => {
   it('stops a running watch, drops the entry and broadcasts nothing', () => {
     jest.useFakeTimers();
@@ -215,6 +364,7 @@ describe('dispose', () => {
         postInjectionOutputWaiters: waiters,
       };
       const state = new ConversionPrepareState({
+        isEmbeddedWorkerServing: () => true,
         findTerminalWorker: () => worker,
         countWakeups: () => 0,
         countProcesses: () => 0,

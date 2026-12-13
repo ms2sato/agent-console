@@ -70,6 +70,7 @@ export function createIdlePrepareState(): ConversionPrepareState {
     countWakeups: () => 0,
     countProcesses: () => 0,
     broadcastSession: async () => {},
+    isEmbeddedWorkerServing: () => true,
     findTerminalWorker: () => null,
   });
 }

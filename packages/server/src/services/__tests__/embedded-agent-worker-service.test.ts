@@ -11,6 +11,7 @@ import {
   EMBEDDED_AGENT_SLASH_COMMANDS,
   sandboxSettingsFinding,
   SandboxSettingsError,
+  type AgentActivityState,
   type EmbeddedAgentDefinition,
   type SdkResumeFailureReason,
 } from '@agent-console/shared';
@@ -45,6 +46,7 @@ await mkdir(TEST_BASE_DIR, { recursive: true });
 afterAll(async () => {
   await rm(TEST_BASE_DIR, { recursive: true, force: true }).catch(() => {});
 });
+import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import {
   EmbeddedAgentWorkerService,
   type EmbeddedAgentWorkerServiceDeps,
@@ -2342,7 +2344,89 @@ describe('hasUndeliveredInitialPrompt (Issue #1264)', () => {
   });
 });
 
+describe('EmbeddedAgentWorkerService and the reply of a prepare entry', () => {
+  /** The real prepare state, fed by the service's own activity reports. */
+  function preparing(h: ReturnType<typeof setup>) {
+    const state = new ConversionPrepareState({
+      isEmbeddedWorkerServing: (sessionId, workerId) => h.service.isServing(sessionId, workerId),
+      findTerminalWorker: () => null,
+      countWakeups: () => 0,
+      countProcesses: () => 0,
+      broadcastSession: async () => {},
+    });
+    h.globalActivity.mockImplementation((...args: unknown[]) => {
+      state.onActivity(args[0] as string, args[1] as string, args[2] as AgentActivityState);
+    });
+    state.begin(h.sessionId, h.workerId);
+    state.publish(h.sessionId);
+    return state;
+  }
+
+  /** One state line of the loop on stdout, read by the service. */
+  async function report(h: ReturnType<typeof setup>, fake: FakeSpawn, activity: 'active' | 'idle') {
+    const before = h.globalActivity.mock.calls.length;
+    fake.pushStdout(`{"v":1,"type":"state","state":"${activity}"}\n`);
+    await waitFor(() => h.globalActivity.mock.calls.length > before);
+  }
+
+  it('marks the entry ready at the end of a turn of a process nobody is stopping', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    const state = preparing(h);
+    state.handOffListener(h.sessionId)();
+
+    await report(h, h.fake, 'active');
+    await report(h, h.fake, 'idle');
+
+    expect(state.read(h.sessionId)?.ready).toBe(true);
+  });
+
+  it('does not count the idle reported while the process is being stopped, and drops what it had counted', async () => {
+    const first = makeFakeSpawn();
+    const second = makeFakeSpawn();
+    let spawned = 0;
+    const h = setup({ spawnAsUserFnOverride: (opts) => [first, second][spawned++]!.fn(opts) });
+    await h.service.activate(h.sessionId, h.workerId);
+    const state = preparing(h);
+    state.handOffListener(h.sessionId)();
+    await report(h, first, 'active');
+
+    const stopping = h.service.deactivate(h.sessionId, h.workerId);
+    // The turn the loop cancels as it shuts down.
+    await report(h, first, 'idle');
+    expect(h.worker.subprocess).not.toBeNull();
+    expect(state.read(h.sessionId)?.ready).toBe(false);
+    first.simulateExit(0);
+    await stopping;
+
+    // Nothing was handed to the next process.
+    await h.service.activate(h.sessionId, h.workerId);
+    await report(h, second, 'active');
+    await report(h, second, 'idle');
+    expect(state.read(h.sessionId)?.ready).toBe(false);
+
+    state.handOffListener(h.sessionId)();
+    await report(h, second, 'active');
+    await report(h, second, 'idle');
+    expect(state.read(h.sessionId)?.ready).toBe(true);
+  });
+});
+
 describe('EmbeddedAgentWorkerService exit handling', () => {
+  it('reports the idle of an exit with the subprocess already gone, so it can be told from the end of a turn', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    const seen: Array<{ state: unknown; running: boolean }> = [];
+    h.globalActivity.mockImplementation((...args: unknown[]) => {
+      seen.push({ state: args[2], running: h.worker.subprocess !== null });
+    });
+
+    h.fake.simulateExit(1);
+    await waitFor(() => seen.length === 1);
+
+    expect(seen).toEqual([{ state: 'idle', running: false }]);
+  });
+
   it('appends an exited event, revokes the token, clears the handle, and reports unexpected on crash', async () => {
     const h = setup();
     await h.service.activate(h.sessionId, h.workerId);

@@ -2512,6 +2512,17 @@ export class EmbeddedAgentWorkerService {
   }
 
   /**
+   * Whether the worker has a process that no deactivation is stopping. A loop
+   * told to shut down cancels its turn and still reports that turn's `idle`
+   * before it exits.
+   */
+  isServing(sessionId: string, workerId: string): boolean {
+    const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
+    if (worker?.type !== 'embedded-agent' || worker.subprocess === null) return false;
+    return !(this.runtimes.get(workerId)?.shutdownRequested ?? false);
+  }
+
+  /**
    * Gracefully deactivate: request shutdown, then escalate SIGTERM -> SIGKILL on
    * the configured timeouts. Resolves only after the exit observer's cleanup
    * (exited event append, token revocation) has run.

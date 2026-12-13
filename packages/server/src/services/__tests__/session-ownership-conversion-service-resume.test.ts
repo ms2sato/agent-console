@@ -268,6 +268,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       },
       preparedWorkerId: () => null,
       endPrepare: () => {},
+      markPrepareEnding: () => {},
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
       bootstrapSafeDirectory: async () => ({ added: false }),
       removeSafeDirectory: async () => {},

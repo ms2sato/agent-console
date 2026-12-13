@@ -281,6 +281,9 @@ export function buildPtyNotificationText(params: PtyNotificationParams): string 
   return `${header}\n${stripControlChars(body).replace(/\r/g, '')}`;
 }
 
+/** How long after a notification's text its Enter is written. */
+export const NOTIFICATION_ENTER_DELAY_MS = 150;
+
 /**
  * Build and send a structured notification to a PTY process.
  *
@@ -315,7 +318,7 @@ export function writePtyNotification(
         // PTY may have been disposed; ignore
       }
       if (submitted) onSubmitted?.();
-    }, 150);
+    }, NOTIFICATION_ENTER_DELAY_MS);
   }
 
   return { notification, written };

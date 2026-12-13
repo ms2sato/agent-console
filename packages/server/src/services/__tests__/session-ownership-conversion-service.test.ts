@@ -37,6 +37,7 @@ import {
 import { ConversionManifestStore } from '../conversion-manifest.js';
 import { rootLogger } from '../../lib/logger.js';
 import { composeConversionCompleteMessage, composeConversionNotCompletedMessage } from '../conversion-prompts.js';
+import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
   createClaudeHomes,
@@ -368,6 +369,7 @@ describe('SessionOwnershipConversionService', () => {
       endPrepare: (id) => {
         ended.push(id);
       },
+      markPrepareEnding: () => {},
       conditionalWakeups: {
         listWakeups: () => [...wakeups],
         deleteWakeupsBySession: async () => {
@@ -2499,6 +2501,60 @@ describe('SessionOwnershipConversionService', () => {
         expect(ended).toEqual([SID]);
       });
     }
+
+    for (const [path, overrides, results] of [
+      ['a failure before the commit', failingCarry, ['ok']],
+      ['a rollback', {}, ['null', 'ok']],
+    ] as const) {
+      it(`publishes no entry with the resume after ${path}, still tells its worker, and removes it`, async () => {
+        const state = new ConversionPrepareState({
+          countWakeups: () => 0,
+          countProcesses: () => 0,
+          broadcastSession: async () => {},
+          findTerminalWorker: () => null,
+          isEmbeddedWorkerServing: () => true,
+        });
+        state.begin(SID, 'w-agent-1');
+        state.publish(SID);
+        const attempts: Array<'ok' | 'null'> = [...results];
+        /** The entry as the frame of each resume would carry it. */
+        const published: unknown[] = [];
+
+        await convertIgnoringFailure({
+          ...overrides,
+          preparedWorkerId: (id) => state.recipient(id),
+          markPrepareEnding: (id) => state.markEnding(id),
+          endPrepare: (id) => state.remove(id),
+          resumeSession: async (id) => {
+            published.push(state.read(id));
+            if (attempts.shift() === 'null') return null;
+            live.add(id);
+            return { session: buildWorktreeSession({ id }) as Session };
+          },
+        });
+
+        expect(published.at(-1)).toBeNull();
+        expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+        expect(state.recipient(SID)).toBeNull();
+      });
+    }
+
+    it('publishes no entry with the resume of a successful conversion', async () => {
+      const marked: string[] = [];
+      /** Which sessions were marked by the time each resume ran. */
+      const atResume: string[][] = [];
+
+      await convertIgnoringFailure({
+        markPrepareEnding: (id) => marked.push(id),
+        resumeSession: async (id) => {
+          atResume.push([...marked]);
+          live.add(id);
+          return { session: buildWorktreeSession({ id }) as Session };
+        },
+      });
+
+      expect(atResume).toEqual([[SID]]);
+    });
 
     it('tells nothing for a refusal before the pause, and keeps the prepare', async () => {
       wakeups = [wakeup('wk-1')];

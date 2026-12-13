@@ -358,6 +358,7 @@ function buildSessionConversion(deps: {
       const worker = sessionManager.getWorker(sessionId, workerId);
       return worker?.type === 'agent' ? worker : null;
     },
+    isEmbeddedWorkerServing: (sessionId, workerId) => sessionManager.isEmbeddedWorkerServing(sessionId, workerId),
   });
   sessionManager.setConversionPrepare(conversionPrepareState);
   conditionalWakeupManager.setCountChangeListener((sessionId) => conversionPrepareState.onCountsChanged(sessionId));
@@ -423,6 +424,7 @@ function buildSessionConversion(deps: {
     queueAgentMessage: (sessionId, workerId, content) => queueConversionMessage(messageDeps, sessionId, workerId, content),
     preparedWorkerId: (sessionId) => conversionPrepareState.recipient(sessionId),
     endPrepare: (sessionId) => conversionPrepareState.remove(sessionId),
+    markPrepareEnding: (sessionId) => conversionPrepareState.markEnding(sessionId),
     publishPausedSession: (sessionId) => sessionManager.publishPersistedSessionAsPaused(sessionId),
     conditionalWakeups: conditionalWakeupManager,
     bootstrapSafeDirectory: (username, path) => worktreeService.ensureSafeDirectoryForUser(username, path),
@@ -437,6 +439,7 @@ function buildSessionConversion(deps: {
     sendAgentMessage: (sessionId, workerId, content, options) =>
       sendConversionMessage(messageDeps, sessionId, workerId, content, options),
   });
+  sessionManager.setPrepareReminder(conversionPrepareService);
   return { sessionOwnershipConversionService, conversionPrepareState, conversionPrepareService };
 }
 

@@ -163,6 +163,11 @@ export interface SessionOwnershipConversionDeps {
    */
   endPrepare: (sessionId: string) => void;
   /**
+   * The prepare entry will be removed by this conversion: from now on the session
+   * does not show it, so that a resume's frame carries none.
+   */
+  markPrepareEnding: (sessionId: string) => void;
+  /**
    * Bounds of the waits this service makes while the lifecycle lock is held
    * (the carry-over bounds its own processes).
    */
@@ -563,6 +568,8 @@ export class SessionOwnershipConversionService {
       if (progress.pastPause && ownershipUnchanged) {
         await this.queueNotCompletedNotice(sessionId, previousOwnerId, fromUsername);
       }
+      // After the notice, which asks who was prepared, and before the resume.
+      if (progress.pastPause) this.deps.markPrepareEnding(sessionId);
       try {
         return await this.failBeforeCommit(sessionId, wasRunning, ownershipUnchanged ? asNotCompleted(err) : err);
       } catch (failure) {
@@ -596,6 +603,9 @@ export class SessionOwnershipConversionService {
       recipient !== null && freshPrompt === null
         ? await this.queueMessage(sessionId, recipient.id, composeConversionCompleteMessage(sharedUsername))
         : undefined;
+
+    // The prepare was for this move, so the resume must neither show it nor remind.
+    this.deps.markPrepareEnding(sessionId);
 
     // Step 7: resume as the shared account.
     let resumeError: unknown = null;
@@ -1106,6 +1116,7 @@ export class SessionOwnershipConversionService {
     await carried?.remove();
     await this.deleteCopies(sessionId, sharedUserId, newSharedCopies);
     await this.queueNotCompletedNotice(sessionId, previousOwnerId, args.previousOwnerName);
+    this.deps.markPrepareEnding(sessionId);
 
     try {
       const resumed = await this.deps.resumeSession(sessionId);

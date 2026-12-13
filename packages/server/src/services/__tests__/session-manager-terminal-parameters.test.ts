@@ -355,6 +355,8 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       manager.setConversionPrepare({
         read: () => ({ startedAt: '2026-01-01T00:00:00.000Z', workerId, wakeupCount: 0, runProcessCount: 0, ready: false }),
         forget: () => {},
+        recipient: () => workerId,
+        workerEnded: () => {},
       });
 
       expect(await manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-x' })).toMatchObject({

@@ -21,7 +21,9 @@ type Delivery = 'ok' | 'throw' | 'hang';
 
 function setup(overrides: Partial<ConversionPrepareServiceDeps> = {}) {
   const broadcast = { calls: 0 };
+  const running = { value: true };
   const state = new ConversionPrepareState({
+    isEmbeddedWorkerServing: () => running.value,
     findTerminalWorker: () => null,
     countWakeups: () => 0,
     countProcesses: () => 0,
@@ -75,7 +77,7 @@ function setup(overrides: Partial<ConversionPrepareServiceDeps> = {}) {
     timeouts: { deliveryMs: 20 },
     ...overrides,
   });
-  return { service, state, sent, locks, control, broadcast };
+  return { service, state, sent, locks, control, broadcast, running };
 }
 
 describe('prepare', () => {
@@ -300,6 +302,63 @@ describe('remind', () => {
   });
 });
 
+describe('a reminder that could not be delivered', () => {
+  const same = { isSame: () => true, isHeld: () => false };
+  const senders = [
+    ['the user asks for', (service: ConversionPrepareService) => service.remind(SID, CALLER).catch(() => {})],
+    ['the server sends itself', (service: ConversionPrepareService) => service.remindReturnedWorker(SID, 'worker-1', same)],
+  ] as const;
+
+  /** A turn of the embedded worker. */
+  function turn(state: ConversionPrepareState) {
+    state.onActivity(SID, 'worker-1', 'active');
+    state.onActivity(SID, 'worker-1', 'idle');
+  }
+
+  for (const [who, send] of senders) {
+    it(`which ${who}, leaves a dropped hand-off dropped, so a later turn is not a reply`, async () => {
+      const { service, state, control, running } = setup();
+      await service.prepare(SID, CALLER);
+      // The process goes away: what was handed to it no longer counts.
+      running.value = false;
+      state.onActivity(SID, 'worker-1', 'idle');
+      running.value = true;
+      control.delivery = 'throw';
+
+      await send(service);
+      turn(state);
+
+      expect(state.read(SID)?.ready).toBe(false);
+    });
+
+    it(`which ${who}, keeps the hand-off of the request, so a later turn is still a reply`, async () => {
+      const { service, state, control } = setup();
+      await service.prepare(SID, CALLER);
+      control.delivery = 'throw';
+
+      await send(service);
+      turn(state);
+
+      expect(state.read(SID)?.ready).toBe(true);
+    });
+  }
+
+  it('which follows a delivered one of the user, keeps what that one handed over', async () => {
+    const { service, state, control, running } = setup();
+    await service.prepare(SID, CALLER);
+    running.value = false;
+    state.onActivity(SID, 'worker-1', 'idle');
+    running.value = true;
+    await service.remind(SID, CALLER);
+    control.delivery = 'throw';
+
+    await service.remindReturnedWorker(SID, 'worker-1', same);
+    turn(state);
+
+    expect(state.read(SID)?.ready).toBe(true);
+  });
+});
+
 describe('cancel', () => {
   it('removes the entry and tells the agent', async () => {
     const { service, state, sent, broadcast, locks } = setup();
@@ -355,5 +414,119 @@ describe('cancel', () => {
 
     await expect(service.cancel(SID, CALLER)).rejects.toBeInstanceOf(ForbiddenError);
     expect(state.has(SID)).toBe(true);
+  });
+});
+
+describe('the reminder to a worker that came back', () => {
+  const same = { isSame: () => true, isHeld: () => false };
+
+  async function preparing() {
+    const harness = setup();
+    await harness.service.prepare(SID, CALLER);
+    harness.sent.length = 0;
+    return harness;
+  }
+
+  it('a reminder still in flight across a cancel and a new prepare does not count as the new hand-off', async () => {
+    const { service, state, control } = setup();
+    await service.prepare(SID, CALLER);
+    const reminder = Promise.withResolvers<void>();
+    control.gate = reminder.promise;
+    const reminding = service.remindReturnedWorker(SID, 'worker-1', same);
+    control.gate = undefined;
+    await service.cancel(SID, CALLER);
+    const request = Promise.withResolvers<void>();
+    control.gate = request.promise;
+    const preparing = service.prepare(SID, CALLER);
+    await Bun.sleep(0);
+
+    reminder.resolve();
+    await reminding;
+    // A turn that ran before the new request reached the agent.
+    state.onActivity(SID, 'worker-1', 'active');
+    state.onActivity(SID, 'worker-1', 'idle');
+    request.resolve();
+    await preparing;
+
+    expect(state.read(SID)?.ready).toBe(false);
+  });
+
+  it('sends the reminder without taking the lifecycle lock', async () => {
+    const { service, sent, locks } = await preparing();
+    locks.add(SID); // a resume or a conversion holds it
+
+    await service.remindReturnedWorker(SID, 'worker-1', same);
+
+    expect(sent).toEqual([{ workerId: 'worker-1', content: CONVERSION_REMINDER_MESSAGE, requireRunning: true }]);
+  });
+
+  for (const [name, arrange] of [
+    ['there is no entry', (h) => void h.state.remove(SID)],
+    ['the entry is ending', (h) => h.state.markEnding(SID)],
+    [
+      'the worker has replied',
+      (h) => {
+        h.state.onActivity(SID, 'worker-1', 'active');
+        h.state.onActivity(SID, 'worker-1', 'idle');
+      },
+    ],
+  ] as Array<[string, (h: Awaited<ReturnType<typeof preparing>>) => void]>) {
+    it(`sends nothing when ${name}`, async () => {
+      const harness = await preparing();
+      arrange(harness);
+
+      await harness.service.remindReturnedWorker(SID, 'worker-1', same);
+
+      expect(harness.sent).toEqual([]);
+    });
+  }
+
+  it('sends nothing to another worker, a replaced one, or a held one, and warns for the held one', async () => {
+    const { service, sent } = await preparing();
+    const warn = spyOn(rootLogger, 'warn');
+    warn.mockClear();
+    try {
+      await service.remindReturnedWorker(SID, 'other-worker', same);
+      await service.remindReturnedWorker(SID, 'worker-1', { ...same, isSame: () => false });
+      expect(warn).not.toHaveBeenCalled();
+      await service.remindReturnedWorker(SID, 'worker-1', { ...same, isHeld: () => true });
+
+      expect(sent).toEqual([]);
+      expect(warn.mock.calls[0]?.[0]).toMatchObject({ sessionId: SID, workerId: 'worker-1', reason: 'held' });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('only warns when the send fails, and keeps the entry', async () => {
+    const { service, state, control } = await preparing();
+    control.delivery = 'throw';
+    const warn = spyOn(rootLogger, 'warn');
+    warn.mockClear();
+    try {
+      await service.remindReturnedWorker(SID, 'worker-1', same);
+
+      expect(warn.mock.calls.length).toBeGreaterThan(0);
+      expect(state.read(SID)).toMatchObject({ workerId: 'worker-1', ready: false });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('makes an embedded worker ready by a turn after it, not by one before it', async () => {
+    const { service, state, running } = await preparing();
+    state.onActivity(SID, 'worker-1', 'active');
+    running.value = false;
+    state.onActivity(SID, 'worker-1', 'idle'); // its process went away
+    running.value = true;
+    state.onActivity(SID, 'worker-1', 'active'); // a turn before the reminder
+    state.onActivity(SID, 'worker-1', 'idle');
+    expect(state.read(SID)?.ready).toBe(false);
+
+    await service.remindReturnedWorker(SID, 'worker-1', same);
+    state.onActivity(SID, 'worker-1', 'active');
+    state.onActivity(SID, 'worker-1', 'idle');
+
+    expect(state.read(SID)?.ready).toBe(true);
   });
 });

@@ -85,6 +85,8 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
   /** What the resumed CLI has recorded about its conversation, and how often that was read. */
   let cliRecord: LiveConversation;
   let cliLooks: number;
+  /** Settles what the conversion still does after its resume returned. */
+  let afterResume: Promise<void>;
 
   async function createWorktreeSession(createdBy: string): Promise<string> {
     const session = await ctx.sessionManager.createSession(
@@ -131,6 +133,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     resumeFails = false;
     cliRecord = { kind: 'live', sessionId: 'conversation', process: '1:1' };
     cliLooks = 0;
+    afterResume = Promise.resolve();
     ctx = await createTestContext({
       // No real CLI here: the look at its record is answered by the test.
       conversionTrustHold: {
@@ -189,7 +192,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
         return {
           sdkSessionIds: new Map(input.workers.map((w) => [w.id, w.sdkSessionId])),
           remove: async () => {},
-          keep: async () => {},
+          keep: () => afterResume,
         };
       },
       resolveClaudeDirectories: async () => ({}),
@@ -216,8 +219,9 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
           workerId,
           content,
         ),
-      preparedWorkerId: () => null,
-      endPrepare: () => {},
+      preparedWorkerId: (id) => ctx.conversionPrepareState.recipient(id),
+      endPrepare: (id) => ctx.conversionPrepareState.remove(id),
+      markPrepareEnding: (id) => ctx.conversionPrepareState.markEnding(id),
       conditionalWakeups: ctx.conditionalWakeupManager,
       bootstrapSafeDirectory: async () => ({ added: false }),
       removeSafeDirectory: async () => {},
@@ -305,6 +309,37 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     expect(typed(restarted())).not.toContain('About the conversion');
     expect(typed(restarted())).not.toContain('conversion is complete');
     expect(sentMessages).toHaveLength(1);
+  }, 15_000);
+
+  it('sends no reminder into the converted session for a prepare that had no reply, only the completion message', async () => {
+    const sessionId = await createWorktreeSession(TEST_AUTH_USER.id);
+    const workerId = ctx.sessionManager.getSession(sessionId)!.workers.find((w) => w.type === 'agent')!.id;
+    ctx.conversionPrepareState.begin(sessionId, workerId);
+    ctx.conversionPrepareState.publish(sessionId);
+    const messages = spyOn(ctx.interSessionMessageService, 'sendMessage');
+    // Holds the conversion open after its resume, long enough for a reminder to have gone out.
+    const gate = Promise.withResolvers<void>();
+    afterResume = gate.promise;
+    const spawnedBefore = ptyFactory.instances.length;
+    const resumed = () => ptyFactory.instances[spawnedBefore];
+    const typed = () => resumed()?.writtenData.join('') ?? '';
+    try {
+      const response = convert(sessionId);
+      await until(resumed, () => typed().includes('About the conversion of this session'));
+      // Past the settle pause after the digest, with the readiness gate long resolved.
+      for (let i = 0; i < 60; i++) await Bun.sleep(20);
+      gate.resolve();
+      expect(((await (await response).json()) as ConvertBody).outcome).toBe('converted');
+
+      expect(messages.mock.calls.map(([params]) => params.content)).toEqual([
+        composeConversionCompleteMessage(SHARED.username),
+      ]);
+      expect(typed().split('About the conversion of this session')).toHaveLength(2);
+      expect(ctx.conversionPrepareState.recipient(sessionId)).toBeNull();
+    } finally {
+      gate.resolve();
+      messages.mockRestore();
+    }
   }, 15_000);
 
   for (const running of [true, false]) {

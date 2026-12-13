@@ -4,7 +4,8 @@
  * docs/design/shared-orchestrator-session.md, "Preparing".
  *
  * An entry is created unpublished, and becomes visible (on the session and to
- * `has`) only once the prepare message was delivered.
+ * `has`) only once the prepare message was delivered. It lives only while the
+ * worker it is addressed to keeps its id, type and agent.
  *
  * Whether the worker has replied is decided by its kind: a terminal agent by
  * its output (see `terminal-reply-watch.ts`), an embedded agent by its
@@ -25,6 +26,8 @@ export interface ConversionPrepareStateDeps {
   broadcastSession: (sessionId: string) => Promise<void>;
   /** The worker when it is a terminal agent worker of the session, else null. */
   findTerminalWorker: (sessionId: string, workerId: string) => TerminalReplySource | null;
+  /** Whether the worker is an embedded agent with a process that is not being stopped. */
+  isEmbeddedWorkerServing: (sessionId: string, workerId: string) => boolean;
   now?: () => Date;
   terminalQuietMs?: number;
 }
@@ -41,8 +44,20 @@ interface Entry {
   replied: boolean;
   /** Terminal: stops the watch of the output; null when none is running. */
   stopWatch: (() => void) | null;
+  /** The entry is about to be removed: it is not shown, and needs no reminder. */
+  ending: boolean;
   /** The wire value last broadcast; null while the entry is not published. */
   published: string | null;
+}
+
+/** Called when a delivery hands its message over, from which the worker's state-change events count. */
+export interface HandOffListener {
+  (): void;
+  /**
+   * The delivery failed: take the hand-off back, unless one already stood when
+   * this delivery handed over.
+   */
+  withdraw: () => void;
 }
 
 export class ConversionPrepareState {
@@ -60,14 +75,31 @@ export class ConversionPrepareState {
       sawActiveSincePrompt: false,
       replied: false,
       stopWatch: null,
+      ending: false,
       published: null,
     });
   }
 
-  /** From now on, state-change events of the worker count. */
-  markHandedOff(sessionId: string): void {
+  /**
+   * For one delivery to the entry's worker. It does nothing once the entry it
+   * was made for is gone.
+   */
+  handOffListener(sessionId: string): HandOffListener {
     const entry = this.entries.get(sessionId);
-    if (entry) entry.handedOff = true;
+    const isLive = () => !!entry && this.entries.get(sessionId) === entry;
+    let began = false;
+    const listener = () => {
+      if (!entry || !isLive() || entry.handedOff) return;
+      entry.handedOff = true;
+      began = true;
+    };
+    return Object.assign(listener, {
+      withdraw: () => {
+        if (!entry || !isLive() || !began) return;
+        entry.handedOff = false;
+        entry.sawActiveSincePrompt = false;
+      },
+    });
   }
 
   /**
@@ -113,10 +145,25 @@ export class ConversionPrepareState {
     return entry && entry.published !== null ? entry.workerId : null;
   }
 
+  /** Whether the published entry for this worker still waits for its reply. */
+  awaitsReply(sessionId: string, workerId: string): boolean {
+    const entry = this.entries.get(sessionId);
+    return !!entry && entry.published !== null && !entry.ending && !entry.replied && entry.workerId === workerId;
+  }
+
+  /**
+   * The entry is about to be removed: from now on the session does not show it,
+   * while `recipient` still names its worker until it is removed.
+   */
+  markEnding(sessionId: string): void {
+    const entry = this.entries.get(sessionId);
+    if (entry) entry.ending = true;
+  }
+
   /** The value of the session's `prepareForConversion`. The counts are read now. */
   read(sessionId: string): PrepareForConversion | null {
     const entry = this.entries.get(sessionId);
-    if (!entry || entry.published === null) return null;
+    if (!entry || entry.published === null || entry.ending) return null;
     return this.toWire(sessionId, entry);
   }
 
@@ -127,6 +174,14 @@ export class ConversionPrepareState {
     this.discard(sessionId, entry);
     if (entry.published !== null) this.broadcast(sessionId);
     return { workerId: entry.workerId };
+  }
+
+  /**
+   * The worker is no longer the one that was asked to prepare (deleted, or of
+   * another type or agent now): remove its entry. Another worker changes nothing.
+   */
+  workerEnded(sessionId: string, workerId: string): void {
+    if (this.entries.get(sessionId)?.workerId === workerId) this.remove(sessionId);
   }
 
   /** Remove the entry of a session that no longer exists: nothing to broadcast. */
@@ -144,11 +199,18 @@ export class ConversionPrepareState {
    * A state-change event of a worker, counted for an embedded agent only. Only
    * events count: the worker is taken to have worked on the prepare message
    * when, after the hand-off, it reports a state other than `idle` and only
-   * then `idle`.
+   * then `idle`. The `idle` reported while a process is being stopped, or as it
+   * goes away, is not a reply: what was counted is dropped, and counting starts
+   * again at the next hand-off.
    */
   onActivity(sessionId: string, workerId: string, state: AgentActivityState): void {
     const entry = this.entries.get(sessionId);
     if (!entry || entry.terminal || entry.workerId !== workerId || !entry.handedOff) return;
+    if (state === 'idle' && !this.deps.isEmbeddedWorkerServing(sessionId, workerId)) {
+      entry.handedOff = false;
+      entry.sawActiveSincePrompt = false;
+      return;
+    }
     if (state !== 'idle') {
       entry.sawActiveSincePrompt = true;
     } else if (entry.sawActiveSincePrompt) {

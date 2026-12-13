@@ -38,6 +38,7 @@ import type { InternalSession, SessionCreationContext } from './internal-types.j
 import { WorkerManager } from './worker-manager.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
+import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
   EmbeddedAgentWorkerService,
   EmbeddedMessageDeliveryError,
@@ -71,13 +72,14 @@ import { getConfigDir, getServerPid } from '../lib/config.js';
 import { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
-import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark } from './conversion-trust-hold.js';
+import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
 import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
   writePtyNotification,
+  NOTIFICATION_ENTER_DELAY_MS,
   type PtyNotificationParams,
   type WritePtyNotificationParams,
 } from '../lib/pty-notification.js';
@@ -180,7 +182,8 @@ export type { InternalWorker, InternalPtyWorker } from './worker-types.js';
 
 export type { SessionLifecycleCallbacks, PauseParticipant } from './session-lifecycle-types.js';
 
-type ConversionPrepareSource = Pick<ConversionPrepareState, 'read' | 'forget'>;
+type ConversionPrepareSource = Pick<ConversionPrepareState, 'read' | 'forget' | 'recipient' | 'workerEnded'>;
+type PrepareReminder = Pick<ConversionPrepareService, 'remindReturnedWorker'>;
 
 export type { RestoreWorkerResult } from './worker-lifecycle-manager.js';
 
@@ -533,6 +536,8 @@ export class SessionManager {
    */
   private globalActivityCallback?: (sessionId: string, workerId: string, state: AgentActivityState) => void;
   private conversionPrepare?: ConversionPrepareSource;
+  private prepareReminder?: PrepareReminder;
+  private readonly submitSettleMs: number;
   private globalWorkerExitCallback?: (sessionId: string, workerId: string, exitCode: number, reason: ExitReason) => void;
   private messageService = new MessageService();
   private pathExists: (path: string) => Promise<boolean>;
@@ -734,6 +739,7 @@ export class SessionManager {
     // construct SessionManager directly do not need to thread through the
     // registry just to satisfy the converter dep.
     const sharedAccountLookup = options.sharedAccountLookup ?? { isSharedUserId: () => false };
+    this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.sharedAccountLookup = sharedAccountLookup;
 
     this.sessionConverterService = new SessionConverterService({
@@ -1297,6 +1303,16 @@ export class SessionManager {
     }
 
     if (isPtyBackedWorker(worker)) {
+      // The delayed Enter goes to the terminal that took the text, or nowhere.
+      let tookText: unknown = null;
+      const writeInput = (data: string): boolean => {
+        const current = this.getWorker(sessionId, workerId);
+        const pty = current && 'pty' in current ? current.pty : null;
+        if (tookText !== null && pty !== tookText) return false;
+        const written = this.writeWorkerInput(sessionId, workerId, data);
+        if (written) tookText ??= pty;
+        return written;
+      };
       try {
         // TS does not distribute an object spread over a union type's
         // discriminant the way this reconstructs WritePtyNotificationParams
@@ -1305,7 +1321,7 @@ export class SessionManager {
         // `writeInput` is the only field Omit removed.
         const { written } = writePtyNotification({
           ...params,
-          writeInput: (data) => this.writeWorkerInput(sessionId, workerId, data),
+          writeInput,
         } as WritePtyNotificationParams, opts.onSubmitted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
@@ -1463,6 +1479,69 @@ export class SessionManager {
    * without one the digest reports the earliest entry's arrival instead.
    */
   async flushDeferredNotifications(sessionId: string, pausedAt?: string | null): Promise<void> {
+    const prepared = this.conversionPrepare?.recipient(sessionId) ?? null;
+    const flush = this.flushStoredNotifications(sessionId, pausedAt);
+    if (prepared !== null) {
+      this.remindInBackground(sessionId, prepared, async () => {
+        await Promise.all([this.waitForWorkerReady(sessionId, prepared), flush]);
+        // So that the delayed Enter of a digest just typed cannot merge with the
+        // reminder: the flush resolves at the digest's text, before that Enter.
+        await Bun.sleep(NOTIFICATION_ENTER_DELAY_MS + this.submitSettleMs);
+      });
+    }
+    return flush;
+  }
+
+  /**
+   * A worker of the same type and agent is back (resume or restart): once
+   * `ready` resolves, ask a prepare still open for it to be replied to again.
+   * Dropped when the worker or its terminal was replaced meanwhile. Holds
+   * nothing once it settles.
+   */
+  private remindInBackground(sessionId: string, workerId: string, ready: () => Promise<unknown>): void {
+    const reminder = this.prepareReminder;
+    if (!reminder || this.conversionPrepare?.recipient(sessionId) !== workerId) return;
+    const worker = this.getWorker(sessionId, workerId);
+    if (!worker) return;
+    const pty = worker.type === 'agent' ? worker.pty : null;
+    const remind = async () => {
+      await ready();
+      await reminder.remindReturnedWorker(sessionId, workerId, {
+        isSame: () =>
+          this.getWorker(sessionId, workerId) === worker &&
+          (worker.type !== 'agent' || (worker.pty !== null && worker.pty === pty)),
+        isHeld: () => this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false,
+      });
+    };
+    void remind().catch((err: unknown) => {
+      logger.warn({ sessionId, workerId, err }, 'Could not remind a returned worker of the prepare request');
+    });
+  }
+
+  /**
+   * Run a change of one worker and, also when it throws, end the prepare entry
+   * of a worker that was deleted or has another type or agent afterwards.
+   */
+  private async endingPrepareIfReplaced<T>(sessionId: string, workerId: string, change: () => Promise<T>): Promise<T> {
+    const identity = () => {
+      const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+      if (!worker) return null;
+      const agent =
+        worker.type === 'agent' ? worker.agentId : worker.type === 'embedded-agent' ? worker.embeddedAgentId : null;
+      return JSON.stringify([worker.id, worker.type, agent]);
+    };
+    const before = identity();
+    try {
+      return await change();
+    } finally {
+      // A session no longer in memory was paused or deleted: not a change of the worker.
+      if (this.sessions.has(sessionId) && identity() !== before) {
+        this.conversionPrepare?.workerEnded(sessionId, workerId);
+      }
+    }
+  }
+
+  private async flushStoredNotifications(sessionId: string, pausedAt?: string | null): Promise<void> {
     const repository = this.deferredNotificationRepository;
     if (!repository) return;
     if (this.isPausing(sessionId)) return;
@@ -1876,6 +1955,11 @@ export class SessionManager {
     return this.workerManager.toPublicWorker(worker);
   }
 
+  /** See {@link EmbeddedAgentWorkerService.isServing}. */
+  isEmbeddedWorkerServing(sessionId: string, workerId: string): boolean {
+    return this.embeddedAgentWorkerService.isServing(sessionId, workerId);
+  }
+
   /** Gracefully deactivate an embedded-agent worker's loop subprocess. */
   async deactivateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void> {
     return this.embeddedAgentWorkerService.deactivate(sessionId, workerId);
@@ -2226,6 +2310,11 @@ export class SessionManager {
    */
   setConversionPrepare(prepare: ConversionPrepareSource): void {
     this.conversionPrepare = prepare;
+  }
+
+  /** Who sends the reminder when a prepared worker comes back; set once the prepare service exists. */
+  setPrepareReminder(reminder: PrepareReminder): void {
+    this.prepareReminder = reminder;
   }
 
   /** Send the session, running or paused, as it is now, to every client. */
@@ -2633,7 +2722,9 @@ export class SessionManager {
 
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
-    const deleted = await this.workerLifecycleManager.deleteWorker(sessionId, workerId);
+    const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
+      this.workerLifecycleManager.deleteWorker(sessionId, workerId),
+    );
     if (deleted) await this.conversionHolds?.forget(sessionId, workerId);
     return deleted;
   }
@@ -2741,15 +2832,24 @@ export class SessionManager {
     // Set only if this call reaches its kill: an earlier restart's mark is not this call's to end.
     let mark: RestartMark | undefined;
     try {
-      const worker = await this.workerLifecycleManager.restartAgentWorker(
-        sessionId, workerId, startupPreference, agentId, branch,
-        (session, existing) => { mark = holds?.markRestarting(session, existing); },
+      const worker = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
+        this.workerLifecycleManager.restartAgentWorker(
+          sessionId, workerId, startupPreference, agentId, branch,
+          (session, existing) => { mark = holds?.markRestarting(session, existing); },
+        ),
       );
+      let flushed: Promise<void> = Promise.resolve();
       if (worker && holds) {
         flushing = true;
         // Not awaited: the restart answers while the new CLI is still starting.
-        void holds.flushRestartedWorker(sessionId, workerId, wasHeld, mark).catch((err: unknown) => {
+        flushed = holds.flushRestartedWorker(sessionId, workerId, wasHeld, mark).catch((err: unknown) => {
           logger.error({ sessionId, workerId, err }, 'Failed to flush a restarted worker');
+        });
+      }
+      if (worker) {
+        this.remindInBackground(sessionId, workerId, async () => {
+          await flushed;
+          await this.waitForWorkerReady(sessionId, workerId);
         });
       }
       return worker;
@@ -2772,8 +2872,13 @@ export class SessionManager {
     branch?: string
   ): Promise<Worker | null> {
     this.assertNotPausingOrDeleting(sessionId);
-    const worker = await this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch);
-    if (worker) await this.conversionHolds?.forget(sessionId, workerId);
+    const worker = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
+      this.workerLifecycleManager.restartAgentWorkerAsEmbedded(sessionId, workerId, embeddedAgentId, branch),
+    );
+    if (worker) {
+      await this.conversionHolds?.forget(sessionId, workerId);
+      this.remindInBackground(sessionId, workerId, async () => {});
+    }
     return worker;
   }
 
@@ -3211,6 +3316,7 @@ export class SessionManager {
         // worker.type === 'embedded-agent'
         try {
           const outcome = await this.embeddedAgentWorkerService.restartIfActive(session.id, worker.id);
+          if (outcome === 'restarted') this.remindInBackground(session.id, worker.id, async () => {});
           results.push({ sessionId: session.id, workerId: worker.id, workerType: 'embedded-agent', outcome });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Unknown error';

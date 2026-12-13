@@ -294,7 +294,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
     it('puts the prepare state on the session, running or paused', async () => {
       const { manager, session } = await managerWithSession();
       expect(session.prepareForConversion).toBeNull();
-      manager.setConversionPrepare({ read: (id) => (id === session.id ? PREPARE : null), forget: () => {} });
+      manager.setConversionPrepare({ read: (id) => (id === session.id ? PREPARE : null), forget: () => {}, recipient: () => null, workerEnded: () => {} });
 
       expect(manager.getSession(session.id)?.prepareForConversion).toEqual(PREPARE);
       await manager.pauseSession(session.id);
@@ -320,7 +320,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
     it('forgets the entry of a deleted session only', async () => {
       const { manager, session } = await managerWithSession();
       const forgotten: string[] = [];
-      manager.setConversionPrepare({ read: () => null, forget: (id) => forgotten.push(id) });
+      manager.setConversionPrepare({ read: () => null, forget: (id) => forgotten.push(id), recipient: () => null, workerEnded: () => {} });
 
       expect(await manager.deleteSession('no-such-session')).toBe(false);
       expect(forgotten).toEqual([]);
