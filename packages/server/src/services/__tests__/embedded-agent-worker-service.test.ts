@@ -7841,8 +7841,8 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
   });
 
-  // With the production files of 66fdf1f1 this can fail only for lack of
-  // `getHeldNotificationCount`.
+  // Failed with the production files of 66fdf1f1 only because
+  // `getHeldNotificationCount` did not exist there.
   for (const [guard, refusal] of [
     ['isSessionPausing', SessionPausingError],
     ['isSessionDeleting', SessionDeletingError],
@@ -7864,8 +7864,8 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     });
   }
 
-  // With the production files of 66fdf1f1 this can fail only for lack of
-  // `getHeldNotificationCount`.
+  // Failed with the production files of 66fdf1f1 only because
+  // `getHeldNotificationCount` did not exist there.
   it('a pause starting while an activation is in flight keeps the queue, and a later one delivers it', async () => {
     const { h, fake } = await busyWorker(['queued-one']);
     await h.service.deactivate(h.sessionId, h.workerId);
