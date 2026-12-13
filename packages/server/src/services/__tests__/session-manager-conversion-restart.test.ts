@@ -43,6 +43,7 @@ const SETTLE_MS = 200;
 
 interface HoldState {
   restarting?: Map<string, unknown>;
+  isHeld(sessionId: string, workerId: string): boolean;
   mustGateAgain(sessionId: string, workerId: string): boolean;
 }
 const holdState = () => (h.manager as unknown as { conversionHolds: HoldState }).conversionHolds;
@@ -540,15 +541,34 @@ describe('SessionManager: the restart window of the conversion hold', () => {
   });
 
   describe('a second restart that is over before the first installs its worker', () => {
-    /** The first restart's worker, the live one, is held and gets what is stored once. */
+    /**
+     * The first restart's worker, the live one, is held and gets what is stored once.
+     *
+     * Reach, measured by mutating the hold and running these four tests:
+     * - `isHeld` returns false: the `isHeld` assertion fails in both
+     *   "went to a hold" tests and in "failed after its kill"; the replay test
+     *   fails one line earlier, at the listener wait.
+     * - `isHeld` is keyed by worker id, so it does not say which worker the hold
+     *   is on. With the flush standing down whenever its mark is gone, it still
+     *   passes in both "went to a hold" tests (the second restart's hold answers);
+     *   the listener wait on the live worker is what fails there.
+     * - nothing stored (deferred assertion disabled): the 'action=LATE' line
+     *   fails in all four.
+     * - nothing refused (refusal assertion disabled): the 'too early' line fails
+     *   in all four.
+     * - stored rows typed when the hold is created: the `storedEarlier` line
+     *   fails in "failed after its kill", the one test that passes it.
+     */
     async function expectLiveWorkerGated(
       sessionId: string,
       workerId: string,
       first: Awaited<ReturnType<typeof restartStopped>>,
+      storedEarlier: string[] = [],
     ) {
       first.release();
       await first.restart;
       await until(() => listeners(sessionId, workerId) >= 1);
+      expect(holdState().isHeld(sessionId, workerId)).toBe(true);
       expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('LATE'))).toEqual({
         ok: true,
         deferred: true,
@@ -556,6 +576,10 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
         CONVERSION_HOLD_REFUSAL,
       );
+      const beforeRelease = ptyOf(sessionId, workerId).writtenData.join('');
+      expect(beforeRelease).not.toContain('action=LATE');
+      expect(beforeRelease).not.toContain('too early');
+      for (const text of storedEarlier) expect(beforeRelease).not.toContain(text);
       await releaseNewHold(sessionId, workerId);
       expect(occurrences([ptyOf(sessionId, workerId)], 'action=LATE')).toBe(1);
       expect(marks()).toBe(0);
@@ -592,7 +616,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await expect(h.manager.restartAgentWorker(session.id, workerId, 'fresh')).rejects.toThrow('spawn failed');
       expect(marks()).toBe(0);
 
-      await expectLiveWorkerGated(session.id, workerId, first);
+      await expectLiveWorkerGated(session.id, workerId, first, ['action=ONE']);
       expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
     });
   });
