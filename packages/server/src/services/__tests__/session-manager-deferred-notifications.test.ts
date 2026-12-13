@@ -1102,8 +1102,9 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
  * The queue of a busy embedded worker across pause, deletion, conversion and
  * restart (#2472), over the real service and the real deferred repository.
  *
- * All seven failed with the production files of 66fdf1f1. On behavior:
+ * All eight failed with the production files of 66fdf1f1. On behavior:
  * - "a mid-turn pause stores both in order, and the resume digest carries each once"
+ * - "an entry that fails to store at a pause is delivered once by the next activation"
  * - "a kind the pause disposition drops is dropped at the hand-over too"
  * - "a restart to another embedded definition delivers the queue once to the new process"
  * Only because `getHeldNotificationCount` did not exist there:
@@ -1175,12 +1176,16 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     return { children, spawn };
   }
 
-  async function busyWorker(queued: PtyNotificationParams[]) {
+  async function busyWorker(
+    queued: PtyNotificationParams[],
+    deferredNotificationRepository?: DeferredWorkerNotificationRepository,
+  ) {
     const loops = fakeLoops();
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
+      ...(deferredNotificationRepository ? { deferredNotificationRepository } : {}),
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
@@ -1257,6 +1262,40 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect(digest.split('/messages/q1.md')).toHaveLength(2);
     expect(digest.split('/messages/q2.md')).toHaveLength(2);
     expect(await rowsOf(sessionId)).toHaveLength(0);
+  });
+
+  // With the production files of 66fdf1f1 this fails at the first assertion:
+  // nothing is stored at the pause.
+  it('an entry that fails to store at a pause is delivered once by the next activation', async () => {
+    const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+    let inserts = 0;
+    const failingOnce: DeferredWorkerNotificationRepository = {
+      insert: (...args) => (inserts++ === 0 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+      listBySession: (sessionId) => real.listBySession(sessionId),
+      countBySession: (sessionId) => real.countBySession(sessionId),
+      deleteByIds: (ids) => real.deleteByIds(ids),
+    };
+    const { manager, loops, service, sessionId, workerId } = await busyWorker(
+      [messageParams('/messages/q1.md'), messageParams('/messages/q2.md')],
+      failingOnce,
+    );
+
+    await manager.pauseSession(sessionId);
+
+    expect((await rowsOf(sessionId)).map((r) => r.sourceId)).toEqual(['source-1']);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    await manager.resumeSession(sessionId);
+    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    await settle();
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await settle();
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(2);
+    expect(loops.children[1].texts.filter((text) => text.includes('/messages/q1.md'))).toHaveLength(1);
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
   });
 
   it('a kind the pause disposition drops is dropped at the hand-over too', async () => {

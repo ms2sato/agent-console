@@ -730,9 +730,8 @@ export class SessionManager {
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
-      storeNotificationForPausingSession: async (s, w, p, opts) => {
-        await this.storeForPausingSession(s, w, p, opts);
-      },
+      storeNotificationForPausingSession: async (s, w, p, opts) =>
+        (await this.storeForPausingSession(s, w, p, opts))?.ok === false,
     });
 
     // Default to a never-resolves username lookup for the same reason as

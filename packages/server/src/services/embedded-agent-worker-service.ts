@@ -516,6 +516,8 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * Store a notification still queued for a worker whose session is pausing,
    * for the resume digest. Never delivers live, and applies the pause
    * disposition the same way a notification arriving during the pause does.
+   * Resolves true only when storing failed, so the service keeps the entry; a
+   * notification the disposition drops resolves false.
    * REQUIRED for the same reason as {@link deliverWorkerNotification}: an
    * omitted hand-over silently loses the queue.
    */
@@ -524,7 +526,7 @@ export interface EmbeddedAgentWorkerServiceDeps {
     workerId: string,
     params: PtyNotificationParams,
     opts: QueuedNotificationOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 /** What travels with a queued notification besides its params. */
@@ -536,6 +538,11 @@ export interface QueuedNotificationOptions {
 interface QueuedNotification {
   params: PtyNotificationParams;
   opts: QueuedNotificationOptions;
+}
+
+interface HeldNotifications {
+  sessionId: string;
+  entries: QueuedNotification[];
 }
 
 /**
@@ -964,7 +971,7 @@ export class EmbeddedAgentWorkerService {
    * evicted exit, keyed by workerId, until the next activation takes them.
    * In memory only: a server restart in between loses them.
    */
-  private readonly heldNotifications = new Map<string, { sessionId: string; entries: QueuedNotification[] }>();
+  private readonly heldNotifications = new Map<string, HeldNotifications>();
   private readonly idleEviction: IdleEvictionTimers;
   private readonly spawnAsUserFn: SpawnAsUserFn;
   private readonly ensureMemoryDirFn: EnsureMemoryDirFn;
@@ -3597,17 +3604,17 @@ export class EmbeddedAgentWorkerService {
     // deletion's discard must not be followed by entries reappearing.
     const pending = runtime.pendingNotifications;
     runtime.pendingNotifications = [];
-    let toStore: QueuedNotification[] = [];
+    let toStore: HeldNotifications | null = null;
     if (pending.length > 0) {
       if (reason === 'unexpected') {
         logger.warn(
           { sessionId, workerId, count: pending.length, droppedKinds: pending.map((n) => n.params.kind) },
           'Clearing pending notification queue on exit',
         );
-      } else if (reason === 'managed' && this.deps.isSessionPausing?.(sessionId)) {
-        toStore = pending;
       } else {
-        this.heldNotifications.set(workerId, { sessionId, entries: pending });
+        const held: HeldNotifications = { sessionId, entries: pending };
+        this.heldNotifications.set(workerId, held);
+        if (reason === 'managed' && this.deps.isSessionPausing?.(sessionId)) toStore = held;
       }
     }
 
@@ -3637,11 +3644,9 @@ export class EmbeddedAgentWorkerService {
     worker.activityState = 'idle';
     this.broadcastActivity(ctx, 'idle');
 
-    // One at a time, to keep queue order; done before `exitSettled` resolves,
-    // so before the pause that is waiting on this exit completes.
-    for (const { params, opts } of toStore) {
-      await this.deps.storeNotificationForPausingSession(sessionId, workerId, params, opts);
-    }
+    // Done before `exitSettled` resolves, so before the pause that is waiting
+    // on this exit completes.
+    if (toStore) await this.handOverToStore(workerId, toStore);
 
     // Persist so the (now-null) pid is durable. Re-resolve the session: it may
     // have been deleted during the async gap — skip persistence if so.
@@ -3768,6 +3773,27 @@ export class EmbeddedAgentWorkerService {
         { sessionId, workerId, parentSessionId, parentWorkerId, err },
         'Interrupted-turn notification to delegating parent threw',
       );
+    }
+  }
+
+  /**
+   * Store a pausing session's held entries, one at a time to keep queue order.
+   * Each leaves the holding place only once it is stored or dropped, so one that
+   * fails to store waits for the next activation.
+   */
+  private async handOverToStore(workerId: string, held: HeldNotifications): Promise<void> {
+    for (const entry of [...held.entries]) {
+      const failed = await this.deps.storeNotificationForPausingSession(
+        held.sessionId,
+        workerId,
+        entry.params,
+        entry.opts,
+      );
+      const index = held.entries.indexOf(entry);
+      if (!failed && index !== -1) held.entries.splice(index, 1);
+    }
+    if (held.entries.length === 0 && this.heldNotifications.get(workerId) === held) {
+      this.heldNotifications.delete(workerId);
     }
   }
 

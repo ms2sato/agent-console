@@ -566,7 +566,7 @@ function setup(opts?: {
     getGlobalActivityCallback: () => globalActivity as never,
     getGlobalWorkerExitCallback: () => globalExit as never,
     deliverWorkerNotification: deliverWorkerNotification as never,
-    storeNotificationForPausingSession: async () => {},
+    storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs,
   };
@@ -7779,6 +7779,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     h.deps.storeNotificationForPausingSession = async (_s, _w, params) => {
       await settle();
       stored.push((params.fields as { timerId: string }).timerId);
+      return false;
     };
     pausing = true;
 
@@ -7788,6 +7789,8 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
   });
 
+  // `evicting` is set by hand: eviction commits only with no turn active, and the
+  // `idle` that ends a turn flushes the queue, so no public path evicts with one.
   it('an evicted exit keeps the queue for the next activation', async () => {
     const { h } = await busyWorker(['queued-one']);
     h.deps.isSessionPausing = () => false;
