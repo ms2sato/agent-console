@@ -508,15 +508,24 @@ Every other flush behaves as before. After `waitForWorkerReady` resolves, the ru
 | `none`, a dialog open, more than one Claude process, or a record found in another directory | hold; nothing is typed |
 | the look could not run (no `/proc`, the read fails or times out, the directory cannot be told) | deliver, and log a warning |
 
-In a gated flush a row is deleted only after its text was written to the PTY.
+In a gated flush a row is deleted only after its text was written to the PTY. The held rows of a worker are typed as one digest, the conversion message first and never omitted, then the rest as they arrived.
 
-**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. After a restart of the worker the new process is gated again. **Pending decision:** what triggers that flush is under review. A deleted session removes its rows and todo. No timer or listener outlives the hold.
+**While a worker is held.** Nothing the server would type reaches its PTY. There are three branches, and a hold does not use pause's discard rule:
+
+- **Server notifications** (timers, wakeups, inter-session and inbound messages, todo resolutions, process output, review comments) are stored with the held rows, whatever their kind, and delivered on release. Conversion rows are never evicted by the per-session row cap.
+- **A message from the composer** is refused; nothing is typed or stored.
+- **The `run_process` response echo** is dropped, and a warning records the session, the worker and the byte count.
+
+Keystrokes typed in the terminal are never held.
+
+**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held, or that still has a stored conversion message, flushes that worker again, gated. A deleted session removes its rows and todo. No timer or listener outlives the hold.
 
 **Telling the user.** A hold creates one todo per worker (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". Delivery resolves it. The conversion's outcome and response are unchanged, and there is no wire or schema change.
 
 | Operation | UI | REST | MCP |
 |---|---|---|---|
 | Be told the completion message is held | do: the todo (session panel, `/todos`, badge) | not here: the todo routes carry it | not here: the agent has not received the message |
+| Send a message from the composer to a held worker | do: refused with "The agent is not ready: answer the prompt in the terminal first. Your message was not sent."; the composer keeps the message | do: `POST /sessions/:id/messages` answers the refusal | n/a |
 | Release the held message | not here: answering the prompt in the terminal releases it; no button | not here: same | not here: same |
 | Trust the folder for the shared account | not here: only the person answers, in the terminal | not here: same | not here: same |
 
@@ -524,7 +533,7 @@ In a gated flush a row is deleted only after its text was written to the PTY.
 
 - Without `/proc` nothing is held.
 - After a server restart, held rows wait for the next resume or worker restart.
-- Only the stored rows are held. Notifications that arrive while the session is running (timers, inter-session messages) are delivered as usual, including into the dialog. **Pending decision:** whether these are held too is under review.
+- A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, so once their holds are gone (a server restart, a pause or an exited PTY) a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
 
@@ -543,7 +552,7 @@ In a gated flush a row is deleted only after its text was written to the PTY.
 | Writing the carried conversation ids after a failure before the commit | 10 s | logged as an error; the session is resumed |
 | Queueing a message | 60 s | logged as an error; the message is withdrawn, so that it is not published later |
 
-Adding or removing a `safe.directory` entry writes an account's global git config, which two writers cannot do at once. Every such write the server makes (the conversion's, its rollback's, worktree creation's, and repository registration's for the server's own account) takes turns per OS account, and is tried again up to three times when git reports the config file locked (a writer outside the server). A write that timed out is not tried again. Two smokes also write an account's global git config, outside these turns: `scripts/smoke/check-asrt-docker-socket-and-git-protection.ts` adds `safe.directory` entries, and `scripts/smoke/check-conversion-conversation-carry-over.ts` removes those its run added. A write can therefore wait for the ones ahead of it. Only the conversion's addition treats a failure as fatal; worktree creation and registration log it and go on, as before.
+Adding or removing a `safe.directory` entry writes an account's global git config, which two writers cannot do at once. Every such write the server makes (the conversion's, its rollback's, worktree creation's, and repository registration's for the server's own account) takes turns per OS account, and is tried again up to three times when git reports the config file locked (a writer outside the server). A write that timed out is not tried again. Three smokes also write an account's global git config, outside these turns: `scripts/smoke/check-asrt-docker-socket-and-git-protection.ts` adds `safe.directory` entries, and `scripts/smoke/check-conversion-conversation-carry-over.ts` and `scripts/smoke/check-conversion-trust-hold.ts` remove those their runs added. A write can therefore wait for the ones ahead of it. Only the conversion's addition treats a failure as fatal; worktree creation and registration log it and go on, as before.
 
 The resume calls themselves and the artifact file copies have no bound of their own.
 

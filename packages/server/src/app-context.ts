@@ -1350,6 +1350,8 @@ export async function createTestContext(
 export async function shutdownAppContext(
   context: AppContext,
 ): Promise<void> {
+  // Held conversion messages keep their rows; end their timers and output listeners first.
+  context.sessionManager.disposeConversionHolds();
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();
   await context.conditionalWakeupManager.disposeAll();

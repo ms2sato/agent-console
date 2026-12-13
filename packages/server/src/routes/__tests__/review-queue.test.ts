@@ -6,6 +6,7 @@ import { rootLogger } from '../../lib/logger.js';
 import { asAppContext } from '../../__tests__/test-utils.js';
 import { AnnotationService } from '../../services/annotation-service.js';
 import { reviewQueue } from '../review-queue.js';
+import { writePtyNotification, type WritePtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ReviewAnnotationInput, ReviewComment, ReviewQueueGroup } from '@agent-console/shared';
 
 const mockBroadcastToApp = mock(() => {});
@@ -30,9 +31,18 @@ function validInput(): ReviewAnnotationInput {
 }
 
 function createMockSessionManager(sessions: Record<string, { title?: string; parentSessionId?: string; workers: { id: string; type: string }[] }> = {}) {
+  const writeWorkerInput = mock((_sessionId: string, _workerId: string, _data: string) => true);
   return {
     getSession: (id: string) => sessions[id],
-    writeWorkerInput: mock(() => true),
+    writeWorkerInput,
+    // The live-target path of the real delivery: typed into the PTY, or refused when it is not active.
+    deliverWorkerNotification: async (sessionId: string, workerId: string, params: object) => {
+      const { written } = writePtyNotification({
+        ...params,
+        writeInput: (data: string) => writeWorkerInput(sessionId, workerId, data),
+      } as WritePtyNotificationParams);
+      return written ? { ok: true } : { ok: false, error: 'inactive', reason: 'pty-inactive' };
+    },
   };
 }
 

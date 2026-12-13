@@ -73,6 +73,9 @@
 #     session, shared1 = account B, the repository's bound shared account; Issue #2384)
 #   - check-conversion-conversation-carry-over.ts (alice + shared1: the pinned
 #     claude CLI in /opt/claude-cli against a stub API, converted to shared1)
+#   - check-conversion-trust-hold.ts (alice + shared1, same CLI and stub: the
+#     completion message is held while shared1's CLI shows the folder-trust
+#     dialog; Issue #2447)
 #   - check-hook-command-elevated-delivery.ts
 #   - check-run-as-user-delivery.ts
 #   - check-spawn-as-user-delivery.ts
@@ -2120,6 +2123,9 @@ if [ "$SMOKES" -eq 1 ]; then
   # against a stub API (nothing billed), and an embedded claude-sdk worker.
   # Stdout is shown: it records the CLI versions and what was observed.
   RUN_SMOKE_SHOW_STDOUT=1 run_smoke "check-conversion-conversation-carry-over" "check-conversion-conversation-carry-over.ts" alice shared1
+  # A shared account that has not trusted the repository: the completion
+  # message waits for the answer to the folder-trust dialog. Stub API.
+  RUN_SMOKE_SHOW_STDOUT=1 run_smoke "check-conversion-trust-hold" "check-conversion-trust-hold.ts" alice shared1
   # Repository hook commands on the elevated path: newlines, shell variables
   # and a stdin-reading command survive the elevated login shell.
   run_smoke "check-hook-command-elevated-delivery" "check-hook-command-elevated-delivery.ts" alice

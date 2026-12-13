@@ -276,3 +276,46 @@ describe('composeDeferredReadMore', () => {
     expect(text).toContain(`- ${composePausedDigest([entries[0]!], OPTIONS)!.body.split('\n').pop()}`);
   });
 });
+
+describe('composePausedDigest: pinned entries', () => {
+  const entry = (id: string, createdAt: string, pinned?: boolean) => ({
+    id,
+    workerId: 'w',
+    kind: 'internal-message' as const,
+    params: {
+      kind: 'internal-message' as const,
+      tag: 'internal:message' as const,
+      fields: { source: 'session', from: 'f', summary: id, path: '/p' },
+      intent: 'triage' as const,
+    },
+    sourceId: null,
+    replyToSessionId: null,
+    createdAt,
+    ...(pinned ? { pinned } : {}),
+  });
+  const entries = [
+    entry('older', '2026-01-01T00:00:01.000Z'),
+    entry('notice', '2026-01-01T00:00:02.000Z', true),
+    entry('newer', '2026-01-01T00:00:03.000Z'),
+  ];
+  const options = { pausedAt: 'a', resumedAt: 'b', path: '/read-more', maxEntries: 50, maxChars: 6000 };
+  const order = (body: string) => [...body.matchAll(/summary=(\w+)/g)].map((match) => match[1]);
+
+  it('lists a pinned entry first', () => {
+    expect(order(composePausedDigest(entries, options)!.body)).toEqual(['notice', 'older', 'newer']);
+  });
+
+  it('drops the others, never the pinned entry, for the entry budget', () => {
+    const digest = composePausedDigest(entries, { ...options, maxEntries: 2 })!;
+
+    expect(order(digest.body)).toEqual(['notice', 'newer']);
+    expect(digest.fields).toMatchObject({ count: '3', omitted: '1' });
+  });
+
+  it('drops the others, never the pinned entry, for the character budget', () => {
+    const digest = composePausedDigest(entries, { ...options, maxChars: 1 })!;
+
+    expect(order(digest.body)).toEqual(['notice']);
+    expect(digest.fields).toMatchObject({ count: '3', omitted: '2' });
+  });
+});

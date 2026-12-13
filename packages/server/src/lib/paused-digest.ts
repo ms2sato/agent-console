@@ -9,7 +9,8 @@
  *
  * See docs/design/session-pause-resume.md.
  */
-import type { PtyNotificationKind } from '@agent-console/shared';
+import { PTY_NOTIFICATION_KINDS, type PtyNotificationKind } from '@agent-console/shared';
+import type { DeferredWorkerNotificationRecord } from '../repositories/deferred-worker-notification-repository.js';
 import {
   buildPtyNotificationText,
   type InternalPausedDigestPtyNotification,
@@ -27,6 +28,33 @@ export interface PausedDigestEntry {
   replyToSessionId: string | null;
   /** ISO 8601 UTC time the notification arrived (the row's `created_at`). */
   createdAt: string;
+  /** Shown before the other entries, and never omitted by the entry or character budget. */
+  pinned?: boolean;
+}
+
+function parseStoredParams(paramsJson: string): PtyNotificationParams | null {
+  try {
+    const parsed: unknown = JSON.parse(paramsJson);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as PtyNotificationParams) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The entry for a stored row, or `null` when its params or kind cannot be read. */
+export function toPausedDigestEntry(row: DeferredWorkerNotificationRecord): PausedDigestEntry | null {
+  const params = parseStoredParams(row.paramsJson);
+  const kind = (PTY_NOTIFICATION_KINDS as readonly string[]).includes(row.kind) ? (row.kind as PtyNotificationKind) : null;
+  if (!params || !kind) return null;
+  return {
+    id: row.id,
+    workerId: row.workerId,
+    kind,
+    params,
+    sourceId: row.sourceId,
+    replyToSessionId: row.replyToSessionId,
+    createdAt: row.createdAt,
+  };
 }
 
 export interface PausedDigestOptions {
@@ -87,7 +115,8 @@ function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: s
  * body would exceed `maxChars`, the OLDEST entries are dropped (the newest are
  * what the worker most needs) and the header's `omitted` and the body's first
  * line say how many; the read-more file at `path` has them all. The budget is
- * strict: if even the newest entry does not fit, none is shown.
+ * strict: if even the newest entry does not fit, none is shown. Pinned entries
+ * come first and are outside both budgets' dropping.
  *
  * The char budget is the binding limit at typical entry sizes (measured ~175 chars per rendered entry on 2026-10-24, so about 34 entries fit); the entry cap is a backstop for short entries.
  * If more inline content is wanted, raise the char budget, never the entry cap.
@@ -99,11 +128,14 @@ export function composePausedDigest(
   if (entries.length === 0) return null;
 
   const ordered = oldestFirst(entries);
-  let omitted = Math.max(0, ordered.length - options.maxEntries);
-  let body = buildBody(ordered.slice(omitted), omitted, options.path);
-  while (body.length > options.maxChars && omitted < ordered.length) {
+  const pinned = ordered.filter((entry) => entry.pinned);
+  const rest = ordered.filter((entry) => !entry.pinned);
+  const compose = (dropped: number) => buildBody([...pinned, ...rest.slice(dropped)], dropped, options.path);
+  let omitted = Math.min(rest.length, Math.max(0, ordered.length - options.maxEntries));
+  let body = compose(omitted);
+  while (body.length > options.maxChars && omitted < rest.length) {
     omitted += 1;
-    body = buildBody(ordered.slice(omitted), omitted, options.path);
+    body = compose(omitted);
   }
 
   const count = ordered.length;
