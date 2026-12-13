@@ -58,7 +58,7 @@ export class SessionSaveGate {
    * No timeout: a save that never settles already blocks the caller's own save
    * on the same connection, so a timeout would only turn a hang into a wrong row.
    */
-  async sealWhenIdle<T>(session: InternalSession, takeSnapshot: () => T, reason: SealReason = 'pause'): Promise<T> {
+  async sealWhenIdle<T>(session: InternalSession, takeSnapshot: () => T, reason: SealReason): Promise<T> {
     let saves = this.inFlight.get(session.id);
     while (saves) {
       await Promise.allSettled(saves);

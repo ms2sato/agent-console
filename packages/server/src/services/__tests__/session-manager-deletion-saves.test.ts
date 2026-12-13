@@ -3,7 +3,7 @@
  * deletion (Issue #2480). Uses the SQLite session repository, because whether
  * the row exists afterwards is the thing under test.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import type { Session } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -15,11 +15,13 @@ import { JobQueue } from '../../jobs/index.js';
 import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { EmbeddedAgentWorkerService } from '../embedded-agent-worker-service.js';
 import { InterSessionMessageService } from '../inter-session-message-service.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SessionDeletingError } from '../../lib/errors.js';
+import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
 import type { SessionManager } from '../session-manager.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
 
@@ -312,5 +314,55 @@ describe('SessionManager: saves that race with a deletion', () => {
 
     expect(await removing).toBeInstanceOf(SessionDeletingError);
     await expectNoRows(session.id);
+  });
+
+  // Fails on 982c5348: the deletion rejected, restored the session and unsealed
+  // it, so the held write put the deleted rows back.
+  it('keeps the deletion when the deleted-session callback throws', async () => {
+    const { manager, session, write, held, release } = await createManagerWithHeldPermissionWrite();
+    manager.setSessionLifecycleCallbacks({
+      onSessionDeleted: () => {
+        throw new Error('broadcast failed');
+      },
+    } as Partial<SessionLifecycleCallbacks> as SessionLifecycleCallbacks);
+    const writing = write();
+    await held;
+
+    expect(await manager.deleteSession(session.id)).toBe(true);
+    expect(manager.getSession(session.id)).toBeUndefined();
+    release();
+
+    expect(await writing).toBeInstanceOf(SessionDeletingError);
+    await expectNoRows(session.id);
+  });
+
+  // Fails on 982c5348, the same way, and the callback was never reached.
+  it('keeps the deletion, and still reports it, when discarding held notifications throws', async () => {
+    const discard = spyOn(EmbeddedAgentWorkerService.prototype, 'discardHeldNotificationsForSession')
+      .mockImplementation(() => {
+        throw new Error('discard failed');
+      });
+    try {
+      const { manager, session, write, held, release } = await createManagerWithHeldPermissionWrite();
+      const reported: string[] = [];
+      manager.setSessionLifecycleCallbacks({
+        onSessionDeleted: (id: string) => {
+          reported.push(id);
+        },
+      } as Partial<SessionLifecycleCallbacks> as SessionLifecycleCallbacks);
+      const writing = write();
+      await held;
+
+      expect(await manager.deleteSession(session.id)).toBe(true);
+      expect(discard).toHaveBeenCalledWith(session.id);
+      expect(reported).toEqual([session.id]);
+      expect(manager.getSession(session.id)).toBeUndefined();
+      release();
+
+      expect(await writing).toBeInstanceOf(SessionDeletingError);
+      await expectNoRows(session.id);
+    } finally {
+      discard.mockRestore();
+    }
   });
 });

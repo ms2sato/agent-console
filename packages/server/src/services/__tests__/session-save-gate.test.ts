@@ -55,7 +55,7 @@ describe('SessionSaveGate', () => {
     const takeSnapshot = mock(() => 'snapshot');
 
     const firstTracked = gate.track(session, () => first.promise);
-    const sealing = gate.sealWhenIdle(session, takeSnapshot);
+    const sealing = gate.sealWhenIdle(session, takeSnapshot, 'pause');
     const secondTracked = gate.track(session, () => second.promise);
 
     first.resolve();
@@ -84,7 +84,7 @@ describe('SessionSaveGate', () => {
       return 'snapshot';
     });
 
-    const sealing = gate.sealWhenIdle(session, takeSnapshot);
+    const sealing = gate.sealWhenIdle(session, takeSnapshot, 'pause');
     expect(takeSnapshot).toHaveBeenCalledTimes(1);
     expect(fromSnapshot).toBeUndefined();
     await sealing;
@@ -99,7 +99,7 @@ describe('SessionSaveGate', () => {
     const save = deferred();
     const tracked = gate.track(session, () => save.promise).catch((error: Error) => error.message);
 
-    const sealing = gate.sealWhenIdle(session, () => 'snapshot');
+    const sealing = gate.sealWhenIdle(session, () => 'snapshot', 'pause');
     save.reject(new Error('disk full'));
 
     expect(await sealing).toBe('snapshot');
@@ -109,7 +109,7 @@ describe('SessionSaveGate', () => {
   it('refuses a sealed object without calling run, and no other object of the same session', async () => {
     const gate = new SessionSaveGate();
     const session = buildInternalWorktreeSession();
-    await gate.sealWhenIdle(session, () => null);
+    await gate.sealWhenIdle(session, () => null, 'pause');
     const run = mock(async () => {});
 
     await expect(gate.track(session, run)).rejects.toBeInstanceOf(SessionPausingError);
@@ -123,7 +123,7 @@ describe('SessionSaveGate', () => {
   it('accepts saves again after unseal', async () => {
     const gate = new SessionSaveGate();
     const session = buildInternalWorktreeSession();
-    await gate.sealWhenIdle(session, () => null);
+    await gate.sealWhenIdle(session, () => null, 'pause');
     gate.unseal(session);
     const run = mock(async () => {});
 
@@ -137,7 +137,7 @@ describe('SessionSaveGate', () => {
     await expect(
       gate.sealWhenIdle(session, () => {
         throw new Error('no snapshot');
-      }),
+      }, 'pause'),
     ).rejects.toThrow('no snapshot');
 
     await gate.track(session, async () => {});

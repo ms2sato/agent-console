@@ -213,7 +213,9 @@ export class SessionDeletionService {
   /**
    * Delete a session with atomic rollback.
    * Kills all workers, cleans up related resources, removes from persistence.
-   * If the persistence delete fails, the in-memory session is restored.
+   * A failure up to and including the row delete restores the in-memory session
+   * and accepts its saves again. Once the row delete has committed the deletion
+   * stands: the steps after it are best-effort and their failures are logged.
    */
   async deleteSession(id: string): Promise<boolean> {
     const session = this.deps.getSession(id);
@@ -339,15 +341,6 @@ export class SessionDeletionService {
         logger.warn({ sessionId: id }, 'Session has no valid scope; skipping session-outputs cleanup');
       }
       await this.deleteRowWithCleanupJob(id, scopeInfo);
-      // After the row is gone: a failed delete restores the session, which keeps them.
-      this.deps.discardHeldEmbeddedNotifications(id);
-
-      logger.info({ sessionId: id }, 'Session deleted');
-
-      // 5. Only broadcast after all operations succeed
-      this.deps.getSessionLifecycleCallbacks()?.onSessionDeleted?.(id);
-
-      return true;
     } catch (err) {
       // Restore in-memory session if it was removed
       // This ensures UI and server state remain consistent
@@ -356,6 +349,25 @@ export class SessionDeletionService {
       logger.error({ sessionId: id, err }, 'Failed to delete session, restored in-memory state');
       throw err;
     }
+
+    // The row is gone: restoring the session from here on would let a save recreate it.
+    const bestEffort = (step: string, run: () => void): void => {
+      try {
+        run();
+      } catch (err) {
+        logger.error({ sessionId: id, step, err }, 'Step after a committed session delete failed');
+      }
+    };
+
+    // Only now: a failed delete restores the session, which keeps them.
+    bestEffort('discardHeldEmbeddedNotifications', () => this.deps.discardHeldEmbeddedNotifications(id));
+
+    logger.info({ sessionId: id }, 'Session deleted');
+
+    // 5. Only broadcast after the row delete has committed
+    bestEffort('onSessionDeleted', () => this.deps.getSessionLifecycleCallbacks()?.onSessionDeleted?.(id));
+
+    return true;
   }
 
   /**

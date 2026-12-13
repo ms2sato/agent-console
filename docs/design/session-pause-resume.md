@@ -374,7 +374,7 @@ The pause command makes the window between the last worker kill and the removal 
 
 - It waits until the session has no save in flight, then, in one tick, marks the object as refused and removes the session from memory. The wait is needed for the same reason as in R1: the connection mutex is not first-in, first-out, so a save issued before the row delete can commit after it.
 - From that tick a save of the object throws `SessionDeletingError` (HTTP 409 `session_deleting`). This covers a writer that took the object before the deletion, awaited something else, and saves afterwards. A request that arrives after the deletion finds no session, as before.
-- If the deletion fails, the mark is removed and the session, restored to memory, saves again.
+- If the deletion fails before the row is deleted, the mark is removed and the session, restored to memory, saves again. Once the row delete has committed nothing restores the session: the remaining steps are best-effort, and a failure in one is logged.
 
 A session that is paused has no object in memory to mark: the pause left its old object refused (R2), and a deletion of it writes through the repository only. One path is not covered: a resume that fails removes its object from memory without marking it (Issue #2486).
 

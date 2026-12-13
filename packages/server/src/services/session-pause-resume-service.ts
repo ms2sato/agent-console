@@ -272,7 +272,7 @@ export class SessionPauseResumeService {
         const snapshot = this.deps.toPersistedSessionWithServerPid(session, null);
         snapshot.pausedAt = new Date().toISOString();
         return snapshot;
-      });
+      }, 'pause');
       try {
         await this.deps.sessionRepository.save(persistedSession);
       } catch (error) {
