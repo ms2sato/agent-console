@@ -167,10 +167,13 @@ function decide(
 
   // A file with nothing left of either class is fixed, whoever looked.
   if (found.blocks === null && found.weaker === null) return open ? { kind: 'resolve' } : { kind: 'none' };
-  // `other`: compares the blocks part alone.
+  // `other`: compares the blocks part alone and never writes a weaker finding
+  // the item does not already store.
   if (found.blocks === null) {
     if (!open || stored?.blocks == null) return { kind: 'none' };
-    return { kind: 'update', body: composeBody(file, { blocks: null, weaker: found.weaker }) };
+    return stored.weaker === null
+      ? { kind: 'resolve' }
+      : { kind: 'update', body: composeBody(file, { blocks: null, weaker: stored.weaker }) };
   }
   if (stored?.blocks === found.blocks && (open || current?.status === 'dismissed')) return { kind: 'none' };
   return open
