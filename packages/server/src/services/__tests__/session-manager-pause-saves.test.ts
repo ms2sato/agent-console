@@ -290,8 +290,9 @@ describe('SessionManager: saves that race with a pause', () => {
   }
 
   // Failed on unmodified main (9c309d2b) and on bd6fa4d2: the delete cleared the annotations and message files
-  // and removed the worker from the paused row. The pause has already killed
-  // the PTY when its command runs, so the kill count holds there too.
+  // and removed the worker from the paused row. The kill-count assertion cannot
+  // fail there: the pause kills every PTY before it runs its command, so a
+  // delete issued from the command has none left to kill.
   it('refuses a worker delete issued during the pause command, destroying nothing', async () => {
     let duringCommand: () => Promise<void> = async () => {};
     const witness = await deletionWitness(async () => {
