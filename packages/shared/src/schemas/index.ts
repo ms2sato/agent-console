@@ -321,6 +321,7 @@ export {
   type EmbeddedAgentWorker,
   type Worker,
   type PrepareForConversion,
+  type PrepareForConversionResponse,
   type SessionBase,
   type WorktreeSession,
   type QuickSession,

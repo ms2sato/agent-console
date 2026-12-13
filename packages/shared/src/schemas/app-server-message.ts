@@ -179,6 +179,12 @@ export const PrepareForConversionSchema = v.strictObject({
 
 export type PrepareForConversion = v.InferOutput<typeof PrepareForConversionSchema>;
 
+/** Response of `POST` / `DELETE /api/sessions/:id/convert-to-shared/prepare` and `POST .../prepare/remind`. */
+export interface PrepareForConversionResponse {
+  /** Null after a cancel, and for a session with no agent worker. */
+  prepareForConversion: PrepareForConversion | null;
+}
+
 export const SessionBaseSchema = v.strictObject({
   id: v.string(),
   /** Working directory (always required) */
