@@ -25,8 +25,12 @@ import type {
   DeferredWorkerNotificationRepository,
   NewDeferredWorkerNotification,
 } from '../../repositories/deferred-worker-notification-repository.js';
+import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.js';
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
+import { JobQueue } from '../../jobs/index.js';
+import type { SpawnAsUserFn } from '../privilege-elevation.js';
+import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ExecuteHookCommand, SessionManager, WorkerReadinessConfig } from '../session-manager.js';
 import { WORKER_READY_CAP_MS, WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_SETTLE_MS } from '../session-manager.js';
@@ -1093,3 +1097,240 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
   });
 });
 
+
+/**
+ * The queue of a busy embedded worker across pause, deletion, conversion and
+ * restart (#2472), over the real service and the real deferred repository.
+ *
+ * All seven failed with the production files of 66fdf1f1. On behavior:
+ * - "a mid-turn pause stores both in order, and the resume digest carries each once"
+ * - "a kind the pause disposition drops is dropped at the hand-over too"
+ * - "a restart to another embedded definition delivers the queue once to the new process"
+ * Only because `getHeldNotificationCount` did not exist there:
+ * - "deleting the worker discards its held notifications"
+ * - "deleting the session discards the held notifications"
+ * - "force-deleting a paused session discards what was held before the pause"
+ * - "restarting the worker as a terminal agent discards its held notifications"
+ * Each of those four fails when its own discard call is removed.
+ * (The resume case below records its own result.)
+ */
+describe('SessionManager: a queued notification of an embedded worker across a stop (#2472)', () => {
+  beforeEach(async () => {
+    await closeDatabase();
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
+    process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    await initializeDatabase(':memory:');
+    resetProcessMock();
+    mockProcess.markAlive(process.pid);
+    ptyFactory.reset();
+    resetGitMocks();
+    agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
+  });
+
+  afterEach(async () => {
+    await closeDatabase();
+    cleanupMemfs();
+    delete process.env.AGENT_CONSOLE_HOME;
+  });
+
+  const OTHER_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
+
+  /** Loop processes that cancel their turn (`idle`) and exit when told to shut down. */
+  function fakeLoops() {
+    const children: Array<{ texts: string[]; push: (event: object) => void }> = [];
+    const spawn: SpawnAsUserFn = () => {
+      let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+      let stderrController!: ReadableStreamDefaultController<Uint8Array>;
+      const stdout = new ReadableStream<Uint8Array>({ start(c) { stdoutController = c; } });
+      const stderr = new ReadableStream<Uint8Array>({ start(c) { stderrController = c; } });
+      let resolveExited!: (code: number) => void;
+      const exited = new Promise<number>((resolve) => { resolveExited = resolve; });
+      const texts: string[] = [];
+      const push = (event: object) => stdoutController.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+      let gone = false;
+      const exit = () => {
+        if (gone) return;
+        gone = true;
+        stdoutController.close();
+        stderrController.close();
+        resolveExited(0);
+      };
+      const stdin: FakeFileSink = {
+        write: (chunk) => {
+          const command = JSON.parse(String(chunk)) as { type: string; text?: string };
+          if (command.type === 'user-message') texts.push(command.text ?? '');
+          if (command.type === 'shutdown') {
+            push({ v: 1, type: 'state', state: 'idle' });
+            exit();
+          }
+          return 0;
+        },
+        end: () => 0,
+        flush: () => 0,
+      };
+      children.push({ texts, push });
+      const subprocess: FakeSubprocess = { pid: 7000 + children.length, exited, stdin, stdout, stderr, kill: exit };
+      return toSpawnAsUserResult({ subprocess, stdin, elevated: false });
+    };
+    return { children, spawn };
+  }
+
+  async function busyWorker(queued: PtyNotificationParams[]) {
+    const loops = fakeLoops();
+    const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
+    const manager: SessionManager = await module.SessionManager.create({
+      sessionRepository: new SqliteSessionRepository(getDatabase()),
+      db: getDatabase(),
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      agentManager,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      embeddedAgentManager: {
+        getEmbeddedAgent: (id: string) => [EMBEDDED_DEF, OTHER_DEF].find((d) => d.id === id),
+      },
+      repositoryLookup: defaultRepositoryLookup,
+      repositoryEnvLookup: makeRepositoryEnvLookup({
+        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        getWorktreeIndexNumber: async () => 5,
+      }),
+      executeHookCommand: async () => ({ success: true }),
+      spawnAsUserFn: loops.spawn,
+      ensureMemoryDirFn: async () => undefined,
+      jobQueue: new JobQueue(getDatabase()),
+    });
+    const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(1000, 'testuser', '/home/testuser');
+    const session = await manager.createSession(
+      {
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'queued-branch',
+        embeddedAgentId: EMBEDDED_DEF.id,
+      },
+      { createdBy: owner.id },
+    );
+    const worker = session.workers.find((w) => w.type === 'embedded-agent')!;
+    await manager.activateEmbeddedAgentWorker(session.id, worker.id);
+    expect((await manager.sendEmbeddedAgentUserMessage(session.id, worker.id, 'busy')).ok).toBe(true);
+    for (const [index, params] of queued.entries()) {
+      expect(
+        await manager.deliverWorkerNotification(session.id, worker.id, params, { sourceId: `source-${index}` }),
+      ).toEqual({ ok: true });
+    }
+    const service = manager['embeddedAgentWorkerService'];
+    return { manager, loops, service, sessionId: session.id, workerId: worker.id };
+  }
+
+  const rowsOf = (sessionId: string) =>
+    new SqliteDeferredWorkerNotificationRepository(getDatabase()).listBySession(sessionId);
+
+  /** A stop outside a pause or a deletion, which leaves the queue held. */
+  async function heldWorker() {
+    const context = await busyWorker([messageParams('/messages/q1.md')]);
+    await context.manager.deactivateEmbeddedAgentWorker(context.sessionId, context.workerId);
+    expect(context.service.getHeldNotificationCount(context.workerId)).toBe(1);
+    return context;
+  }
+
+  it('a mid-turn pause stores both in order, and the resume digest carries each once', async () => {
+    const { manager, loops, sessionId, workerId } = await busyWorker([
+      messageParams('/messages/q1.md'),
+      messageParams('/messages/q2.md'),
+    ]);
+
+    await manager.pauseSession(sessionId);
+
+    const rows = await rowsOf(sessionId);
+    expect(rows.map((r) => [r.workerId, r.sourceId])).toEqual([[workerId, 'source-0'], [workerId, 'source-1']]);
+    expect(rows[0].paramsJson).toContain('/messages/q1.md');
+    expect(rows[1].paramsJson).toContain('/messages/q2.md');
+    expect(loops.children[0].texts).toEqual(['busy']);
+
+    await manager.resumeSession(sessionId);
+    await until(() => (loops.children[1]?.texts.length ?? 0) > 0);
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    const readMorePath = `${manager.getPathResolverForSessionId(sessionId)!.getDeferredDir()}/`;
+    const [file] = fs.readdirSync(readMorePath);
+    const digest = fs.readFileSync(`${readMorePath}${file}`, 'utf-8');
+    expect(digest.split('/messages/q1.md')).toHaveLength(2);
+    expect(digest.split('/messages/q2.md')).toHaveLength(2);
+    expect(await rowsOf(sessionId)).toHaveLength(0);
+  });
+
+  it('a kind the pause disposition drops is dropped at the hand-over too', async () => {
+    const { manager, sessionId } = await busyWorker([TIMER_PARAMS, messageParams('/messages/q1.md')]);
+
+    await manager.pauseSession(sessionId);
+
+    expect((await rowsOf(sessionId)).map((r) => r.kind)).toEqual(['internal-message']);
+  });
+
+  it('a restart to another embedded definition delivers the queue once to the new process', async () => {
+    const { manager, loops, service, sessionId, workerId } = await busyWorker([messageParams('/messages/q1.md')]);
+
+    await manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id);
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await until(() => loops.children[1].texts.length > 0);
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('/messages/q1.md');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('deleting the worker discards its held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    expect(await manager.deleteWorker(sessionId, workerId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('deleting the session discards the held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    expect(await manager.deleteSession(sessionId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('force-deleting a paused session discards what was held before the pause', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+    await manager.pauseSession(sessionId);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    expect(await manager.forceDeleteSession(sessionId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  // Failed on 66fdf1f1 only because `getHeldNotificationCount` did not exist there.
+  it('what was held before a pause is delivered once, on the worker activation after the resume', async () => {
+    const { manager, loops, service, sessionId, workerId } = await heldWorker();
+    await manager.pauseSession(sessionId);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    await manager.resumeSession(sessionId);
+    await manager.activateEmbeddedAgentWorker(sessionId, workerId);
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await until(() => loops.children[1].texts.length > 0);
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('/messages/q1.md');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('restarting the worker as a terminal agent discards its held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    const restarted = await manager.restartAgentWorker(sessionId, workerId, 'fresh', agentManager.getDefaultAgent().id);
+
+    expect(restarted?.type).toBe('agent');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+});

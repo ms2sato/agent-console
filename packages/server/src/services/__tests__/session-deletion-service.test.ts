@@ -127,6 +127,7 @@ function createMockDeps(overrides?: Partial<SessionDeletionDeps>): SessionDeleti
     getProcessCleanupCallback: () => undefined,
     stopBranchWatching: () => {},
     deactivateEmbeddedAgentWorker: mock(async () => {}),
+    discardHeldEmbeddedNotifications: mock(() => {}),
     resolveSpawnUsername: async () => 'target-user',
     sweepOrphanProcessesImpl: createSweepStub(),
     ...overrides,

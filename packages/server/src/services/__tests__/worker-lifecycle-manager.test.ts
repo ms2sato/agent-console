@@ -134,6 +134,7 @@ describe('WorkerLifecycleManager', () => {
       agentManager,
       embeddedAgentManager: embeddedAgentManagerStub,
       deactivateEmbeddedAgentWorker: mockDeactivateEmbeddedAgentWorker,
+      discardHeldEmbeddedNotifications: () => {},
       activateEmbeddedAgentWorker: mockActivateEmbeddedAgentWorker,
       getWebSocketCallbacks: () => null,
       notificationManager: null,

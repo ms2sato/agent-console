@@ -321,6 +321,7 @@ function setup(opts?: {
     getGlobalWorkerExitCallback: () => globalExit as never,
     onSessionUpdated: (() => {}) as never,
     deliverWorkerNotification: deliverWorkerNotification as never,
+    storeNotificationForPausingSession: async () => {},
     shutdownGraceMs: opts?.shutdownGraceMs ?? 50,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs ?? 50,
     idleEvictionMs: opts?.idleEvictionMs,

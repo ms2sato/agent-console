@@ -512,6 +512,30 @@ export interface EmbeddedAgentWorkerServiceDeps {
     workerId: string,
     params: PtyNotificationParams,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /**
+   * Store a notification still queued for a worker whose session is pausing,
+   * for the resume digest. Never delivers live, and applies the pause
+   * disposition the same way a notification arriving during the pause does.
+   * REQUIRED for the same reason as {@link deliverWorkerNotification}: an
+   * omitted hand-over silently loses the queue.
+   */
+  storeNotificationForPausingSession: (
+    sessionId: string,
+    workerId: string,
+    params: PtyNotificationParams,
+    opts: QueuedNotificationOptions,
+  ) => Promise<void>;
+}
+
+/** What travels with a queued notification besides its params. */
+export interface QueuedNotificationOptions {
+  replyToSessionId?: string;
+  sourceId?: string;
+}
+
+interface QueuedNotification {
+  params: PtyNotificationParams;
+  opts: QueuedNotificationOptions;
 }
 
 /**
@@ -796,12 +820,18 @@ interface Runtime {
    * `state: idle` event, as an ordinary system-notification turn -- never
    * merged into the turn that was active when they arrived. Capped at
    * {@link MAX_PENDING_NOTIFICATIONS}; overflow drops the oldest entry.
-   * Cleared (with a warning naming the dropped kinds) on exit -- see
+   * Emptied on exit -- see
    * {@link EmbeddedAgentWorkerService.handleExit}. Human `sendUserMessage`
    * never enqueues here: a busy worker still rejects a human message with
    * `TURN_IN_PROGRESS`, unchanged from before this queue existed.
    */
-  pendingNotifications: Array<{ params: PtyNotificationParams; opts: { replyToSessionId?: string } }>;
+  pendingNotifications: QueuedNotification[];
+  /**
+   * True from activation until `ready` when this incarnation inherited
+   * notifications from the previous one. While true, the queue is not flushed
+   * on `idle` and a new notification queues behind the inherited ones.
+   */
+  holdQueueUntilReady: boolean;
   /**
    * Last STDERR_TAIL_CAP characters (UTF-16 code units, not bytes and not an
    * overall wire-size bound -- JSON-escaping can inflate the serialized size
@@ -929,6 +959,12 @@ export class EmbeddedAgentWorkerService {
    * unreachable exactly when a concurrent delivery needs to await it.
    */
   private readonly evictions = new Map<string, Promise<void>>();
+  /**
+   * Notifications still queued when an incarnation ended in a managed or
+   * evicted exit, keyed by workerId, until the next activation takes them.
+   * In memory only: a server restart in between loses them.
+   */
+  private readonly heldNotifications = new Map<string, { sessionId: string; entries: QueuedNotification[] }>();
   private readonly idleEviction: IdleEvictionTimers;
   private readonly spawnAsUserFn: SpawnAsUserFn;
   private readonly ensureMemoryDirFn: EnsureMemoryDirFn;
@@ -985,6 +1021,12 @@ export class EmbeddedAgentWorkerService {
     const started = eviction
       ? this.activateAfterEviction(sessionId, workerId, eviction)
       : this.runActivation(sessionId, workerId);
+    // A failed activation keeps nothing for a later one. A refusal is not a
+    // failure: the worker can be activated again.
+    void started.catch((err) => {
+      if (err instanceof SessionPausingError || err instanceof SessionDeletingError) return;
+      this.discardHeldNotifications(workerId);
+    });
     const p = started.finally(() => {
       // Only clear the slot if it still holds THIS activation (a later
       // activation may have replaced it).
@@ -1052,6 +1094,32 @@ export class EmbeddedAgentWorkerService {
     // `sendSystemNotification` / `cancelEmbeddedAgentTurn`).
     if (!runtime || runtime.ctx.worker.subprocess === null) return null;
     return runtime.sandboxConfig;
+  }
+
+  /**
+   * Drop the notifications kept for this worker's next activation, for a
+   * worker that will not get one.
+   */
+  discardHeldNotifications(workerId: string): void {
+    const held = this.heldNotifications.get(workerId);
+    if (!held) return;
+    this.heldNotifications.delete(workerId);
+    logger.warn(
+      { sessionId: held.sessionId, workerId, count: held.entries.length },
+      'Discarding notifications kept for the next activation',
+    );
+  }
+
+  /** {@link discardHeldNotifications} for every worker of a session. */
+  discardHeldNotificationsForSession(sessionId: string): void {
+    for (const [workerId, held] of this.heldNotifications) {
+      if (held.sessionId === sessionId) this.discardHeldNotifications(workerId);
+    }
+  }
+
+  /** @internal Exported for testing. */
+  getHeldNotificationCount(workerId: string): number {
+    return this.heldNotifications.get(workerId)?.entries.length ?? 0;
   }
 
   /**
@@ -1712,6 +1780,8 @@ export class EmbeddedAgentWorkerService {
       this.writeCommand(stdin, initCommand);
 
       // Step 7: start readers, register the exit observer, and mark idle.
+      const inherited = this.heldNotifications.get(workerId)?.entries ?? [];
+      this.heldNotifications.delete(workerId);
       const runtime: Runtime = {
         ctx,
         turnActive: false,
@@ -1737,7 +1807,8 @@ export class EmbeddedAgentWorkerService {
           sessionOwner: createdByUserId,
         },
         credentialSourceLogged: false,
-        pendingNotifications: [],
+        pendingNotifications: inherited,
+        holdQueueUntilReady: inherited.length > 0,
         stderrTail: '',
         projectDiscovery: null,
         sandboxConfig,
@@ -1981,12 +2052,12 @@ export class EmbeddedAgentWorkerService {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string } = {},
+    opts: QueuedNotificationOptions = {},
   ): Promise<SendUserMessageResult> {
     const { text, notification } = this.composeSystemNotificationTurn(params, opts);
     return this.deliverUserTurn(sessionId, workerId, text, {
       notification,
-      queueOnBusy: { params, replyToSessionId: opts.replyToSessionId },
+      queueOnBusy: { params, opts: { replyToSessionId: opts.replyToSessionId, sourceId: opts.sourceId } },
     });
   }
 
@@ -2001,8 +2072,7 @@ export class EmbeddedAgentWorkerService {
   private enqueuePendingNotification(
     runtime: Runtime,
     workerId: string,
-    params: PtyNotificationParams,
-    opts: { replyToSessionId?: string },
+    entry: QueuedNotification,
   ): void {
     if (runtime.pendingNotifications.length >= MAX_PENDING_NOTIFICATIONS) {
       const dropped = runtime.pendingNotifications.shift();
@@ -2013,7 +2083,7 @@ export class EmbeddedAgentWorkerService {
         );
       }
     }
-    runtime.pendingNotifications.push({ params, opts });
+    runtime.pendingNotifications.push(entry);
   }
 
   /**
@@ -2090,7 +2160,7 @@ export class EmbeddedAgentWorkerService {
        * this, so a busy worker still rejects a human message exactly as
        * before this queue existed.
        */
-      queueOnBusy?: { params: PtyNotificationParams; replyToSessionId?: string };
+      queueOnBusy?: QueuedNotification;
     } = {},
   ): Promise<SendUserMessageResult> {
     const failure = await this.ensureDeliverable(sessionId, workerId);
@@ -2112,13 +2182,11 @@ export class EmbeddedAgentWorkerService {
       return { ok: false, code: 'NOT_ACTIVATED', error: 'not activated' };
     }
     const stdin = worker.stdin;
+    if (opts.queueOnBusy && (runtime.turnActive || runtime.holdQueueUntilReady)) {
+      this.enqueuePendingNotification(runtime, workerId, opts.queueOnBusy);
+      return { ok: true, queued: true };
+    }
     if (runtime.turnActive) {
-      if (opts.queueOnBusy) {
-        this.enqueuePendingNotification(runtime, workerId, opts.queueOnBusy.params, {
-          replyToSessionId: opts.queueOnBusy.replyToSessionId,
-        });
-        return { ok: true, queued: true };
-      }
       return { ok: false, code: 'TURN_IN_PROGRESS', error: 'turn in progress' };
     }
     runtime.turnActive = true;
@@ -2865,7 +2933,11 @@ export class EmbeddedAgentWorkerService {
         // R3, mid-turn notification queue: deliver ONE queued notification
         // (if any) as the next turn now that this one has ended. Sets
         // `turnActive` back to true when it delivers.
-        await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
+        // A stopping loop reports `idle` for the turn it cancels: nothing is
+        // written into it, and the queue is left for `handleExit`.
+        if (!runtime.shutdownRequested && !runtime.holdQueueUntilReady) {
+          await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
+        }
       }
       // Idle eviction: any state report is the worker being alive, so the
       // countdown restarts on all of them -- not only on `idle`. A long
@@ -2877,7 +2949,17 @@ export class EmbeddedAgentWorkerService {
     // (d): deliver the session's initialPrompt as this worker's first user
     // message, exactly once, right after the loop reports readiness.
     if (event.type === 'ready') {
-      await this.maybeDeliverInitialPrompt(ctx);
+      const inheritedQueue = runtime.holdQueueUntilReady;
+      try {
+        await this.maybeDeliverInitialPrompt(ctx);
+      } finally {
+        runtime.holdQueueUntilReady = false;
+      }
+      // Inherited notifications go after the initial prompt; with a turn
+      // already active, its `idle` delivers them.
+      if (inheritedQueue && !runtime.turnActive && !runtime.shutdownRequested) {
+        await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
+      }
 
       // Transcript Restore completion (#1205): a successful restore leaves
       // the epoch unchanged, so the client can't tell "still restoring" from
@@ -3510,13 +3592,23 @@ export class EmbeddedAgentWorkerService {
     // still in flight for this worker is meaningless.
     this.idleEviction.clear(workerId);
 
-    // R3, mid-turn notification queue: there is no subprocess left to
-    // deliver into, so anything still queued would otherwise be silently
-    // stranded on a runtime that's about to be dropped.
-    if (runtime.pendingNotifications.length > 0) {
-      const droppedKinds = runtime.pendingNotifications.map((n) => n.params.kind);
-      logger.warn({ workerId, droppedKinds }, 'Clearing pending notification queue on exit');
-      runtime.pendingNotifications = [];
+    // The queue leaves the runtime before any `await`: a concurrent
+    // `deactivate` returns as soon as `worker.subprocess` is null, so a
+    // deletion's discard must not be followed by entries reappearing.
+    const pending = runtime.pendingNotifications;
+    runtime.pendingNotifications = [];
+    let toStore: QueuedNotification[] = [];
+    if (pending.length > 0) {
+      if (reason === 'unexpected') {
+        logger.warn(
+          { sessionId, workerId, count: pending.length, droppedKinds: pending.map((n) => n.params.kind) },
+          'Clearing pending notification queue on exit',
+        );
+      } else if (reason === 'managed' && this.deps.isSessionPausing?.(sessionId)) {
+        toStore = pending;
+      } else {
+        this.heldNotifications.set(workerId, { sessionId, entries: pending });
+      }
     }
 
     this.endStdinSafely(worker.stdin);
@@ -3544,6 +3636,12 @@ export class EmbeddedAgentWorkerService {
     runtime.activeTurnId = null;
     worker.activityState = 'idle';
     this.broadcastActivity(ctx, 'idle');
+
+    // One at a time, to keep queue order; done before `exitSettled` resolves,
+    // so before the pause that is waiting on this exit completes.
+    for (const { params, opts } of toStore) {
+      await this.deps.storeNotificationForPausingSession(sessionId, workerId, params, opts);
+    }
 
     // Persist so the (now-null) pid is durable. Re-resolve the session: it may
     // have been deleted during the async gap — skip persistence if so.

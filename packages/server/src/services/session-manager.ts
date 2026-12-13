@@ -730,6 +730,9 @@ export class SessionManager {
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
+      storeNotificationForPausingSession: async (s, w, p, opts) => {
+        await this.storeForPausingSession(s, w, p, opts);
+      },
     });
 
     // Default to a never-resolves username lookup for the same reason as
@@ -768,6 +771,8 @@ export class SessionManager {
       workerManager: this.workerManager,
       agentManager,
       embeddedAgentManager,
+      discardHeldEmbeddedNotifications: (workerId) =>
+        this.embeddedAgentWorkerService.discardHeldNotifications(workerId),
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
@@ -847,6 +852,8 @@ export class SessionManager {
       messageService: this.messageService,
       interSessionMessageService: this.interSessionMessageService,
       memoService: this.memoService,
+      discardHeldEmbeddedNotifications: (sessionId) =>
+        this.embeddedAgentWorkerService.discardHeldNotificationsForSession(sessionId),
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
       getPathResolverForSession: (session) => this.getPathResolverForSession(session),
@@ -1236,7 +1243,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts?: { replyToSessionId?: string },
+    opts?: { replyToSessionId?: string; sourceId?: string },
   ): Promise<SendUserMessageResult> {
     return this.embeddedAgentWorkerService.sendSystemNotification(sessionId, workerId, params, opts);
   }
@@ -1283,18 +1290,8 @@ export class SessionManager {
     // going down, so a live delivery would fail. Store what the disposition
     // table says to store; anything else keeps today's failure.
     if (this.isPausing(sessionId)) {
-      const pausingWorker = this.sessions.get(sessionId)?.workers.get(workerId);
-      if (pausingWorker && canReceiveNotifications(this.workerManager.toPublicWorker(pausingWorker))) {
-        if (PAUSE_DISPOSITION[params.kind] === 'defer') {
-          const deferred = await this.deferWorkerNotification(sessionId, workerId, params, opts, undefined);
-          if (deferred) return deferred;
-        } else {
-          logger.warn(
-            { sessionId, workerId, kind: params.kind, disposition: PAUSE_DISPOSITION[params.kind] },
-            'Notification of a kind that is not deferred arrived while the session is pausing',
-          );
-        }
-      }
+      const deferred = await this.storeForPausingSession(sessionId, workerId, params, opts);
+      if (deferred) return deferred;
     }
 
     // (2) Live session: unchanged below. (3) Not in memory: a paused session
@@ -1355,6 +1352,29 @@ export class SessionManager {
       error: `Worker ${workerId} in session ${sessionId} cannot receive notifications`,
       reason: 'unsupported-worker',
     };
+  }
+
+  /**
+   * Store a notification for a worker of a session that is pausing, if the
+   * disposition table says to. `null` when nothing was stored (not a
+   * notification-capable worker, a kind that is not deferred, or no store).
+   */
+  private async storeForPausingSession(
+    sessionId: string,
+    workerId: string,
+    params: PtyNotificationParams,
+    opts: { replyToSessionId?: string; sourceId?: string },
+  ): Promise<WorkerNotificationResult | null> {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    if (!worker || !canReceiveNotifications(this.workerManager.toPublicWorker(worker))) return null;
+    if (PAUSE_DISPOSITION[params.kind] !== 'defer') {
+      logger.warn(
+        { sessionId, workerId, kind: params.kind, disposition: PAUSE_DISPOSITION[params.kind] },
+        'Notification of a kind that is not deferred arrived while the session is pausing',
+      );
+      return null;
+    }
+    return this.deferWorkerNotification(sessionId, workerId, params, opts, undefined);
   }
 
   /**

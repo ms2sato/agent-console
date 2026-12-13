@@ -566,6 +566,7 @@ function setup(opts?: {
     getGlobalActivityCallback: () => globalActivity as never,
     getGlobalWorkerExitCallback: () => globalExit as never,
     deliverWorkerNotification: deliverWorkerNotification as never,
+    storeNotificationForPausingSession: async () => {},
     shutdownGraceMs: opts?.shutdownGraceMs,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs,
   };
@@ -7603,4 +7604,283 @@ describe('EmbeddedAgentWorkerService — a queued notification and a mid-turn st
       expect(h.deliverWorkerNotification).not.toHaveBeenCalled();
     });
   }
+});
+
+/**
+ * What happens to the queue across incarnations.
+ *
+ * The eleven cases before the three refused-activation ones failed with the
+ * production files of 66fdf1f1. On behavior:
+ * - "a restart delivers one queued notification once, after ready"
+ * - "a restart delivers two queued notifications once each, in order"
+ * - "delivers the queue after a pending initial prompt"
+ * - "an idle before ready does not flush the inherited queue"
+ * - "a notification arriving before ready queues behind the inherited ones"
+ * - "hands the queue over in order, before deactivate resolves, when the session is pausing"
+ * - "an unexpected exit drops the queue and warns with the count"
+ * Only because `getHeldNotificationCount` did not exist there, so they say
+ * nothing about that build's behavior:
+ * - "a ready reported after a shutdown request writes no inherited notification"
+ * - "an evicted exit keeps the queue for the next activation"
+ * - "a next activation failing before it has a runtime keeps nothing"
+ * - "a restart whose activation fails after spawning delivers to no one and throws only the activation error"
+ */
+describe('EmbeddedAgentWorkerService — a queued notification across incarnations (#2472)', () => {
+  const READY_LINE = `${JSON.stringify({ v: 1, type: 'ready' })}\n`;
+
+  function timer(timerId: string): PtyNotificationParams {
+    return {
+      kind: 'internal-timer',
+      tag: 'internal:timer',
+      fields: {
+        timerId,
+        action: 'check the build',
+        fireCount: '1',
+        nextIntervalSeconds: '60',
+        nextFireAt: '2026-01-01T00:01:00.000Z',
+      },
+      intent: 'inform',
+    };
+  }
+
+  /** The stopping loop cancels its turn (`idle`), then exits. */
+  function exitOnShutdown(child: FakeChild, before: string[] = [IDLE_LINE]) {
+    child.setOnStdinWrite((chunk) => {
+      if (!chunk.includes('"shutdown"')) return;
+      for (const line of before) child.pushStdout(line);
+      child.simulateExit(0);
+    });
+  }
+
+  async function busyWorker(queued: string[], opts: Parameters<typeof setup>[0] = {}) {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({ spawnAsUserFnOverride: fake.fn, everActivated: true, ...opts });
+    await h.service.activate(h.sessionId, h.workerId);
+    const child = fake.children[0];
+    await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    for (const id of queued) {
+      expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, timer(id))).toEqual({
+        ok: true,
+        queued: true,
+      });
+    }
+    exitOnShutdown(child);
+    return { h, fake, child };
+  }
+
+  /** The user-message texts written to a process. */
+  function textsTo(child: FakeChild): string[] {
+    return child.stdinWrites
+      .map((w) => JSON.parse(w) as { type: string; text?: string })
+      .filter((c) => c.type === 'user-message')
+      .map((c) => c.text ?? '');
+  }
+
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  async function push(child: FakeChild, line: string) {
+    child.pushStdout(line);
+    await settle();
+  }
+
+  it('a restart delivers one queued notification once, after ready', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    await settle();
+    expect(textsTo(next)).toEqual([]);
+
+    await push(next, READY_LINE);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(1);
+    expect(textsTo(next)[0]).toContain('queued-one');
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+  });
+
+  it('a restart delivers two queued notifications once each, in order', async () => {
+    const { h, fake } = await busyWorker(['queued-one', 'queued-two']);
+
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    await push(next, READY_LINE);
+    expect(textsTo(next)).toHaveLength(1);
+    await push(next, IDLE_LINE);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(2);
+    expect(textsTo(next)[0]).toContain('queued-one');
+    expect(textsTo(next)[1]).toContain('queued-two');
+  });
+
+  it('delivers the queue after a pending initial prompt', async () => {
+    const { h, fake } = await busyWorker(['queued-one'], {
+      initialPrompt: 'the initial prompt',
+      deliverInitialPromptOnActivation: true,
+    });
+
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    await push(next, READY_LINE);
+    expect(textsTo(next)).toEqual(['the initial prompt']);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(2);
+    expect(textsTo(next)[1]).toContain('queued-one');
+  });
+
+  it('an idle before ready does not flush the inherited queue', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    await push(next, IDLE_LINE);
+    expect(textsTo(next)).toEqual([]);
+    await push(next, READY_LINE);
+
+    expect(textsTo(next)).toHaveLength(1);
+  });
+
+  it('a notification arriving before ready queues behind the inherited ones', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('queued-late'))).toEqual({
+      ok: true,
+      queued: true,
+    });
+    await push(next, READY_LINE);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(2);
+    expect(textsTo(next)[0]).toContain('queued-one');
+    expect(textsTo(next)[1]).toContain('queued-late');
+  });
+
+  it('a ready reported after a shutdown request writes no inherited notification', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    exitOnShutdown(next, [READY_LINE]);
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    expect(textsTo(next)).toEqual([]);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+  });
+
+  it('hands the queue over in order, before deactivate resolves, when the session is pausing', async () => {
+    const stored: string[] = [];
+    let pausing = false;
+    const { h } = await busyWorker(['queued-one', 'queued-two']);
+    h.deps.isSessionPausing = () => pausing;
+    h.deps.storeNotificationForPausingSession = async (_s, _w, params) => {
+      await settle();
+      stored.push((params.fields as { timerId: string }).timerId);
+    };
+    pausing = true;
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    expect(stored).toEqual(['queued-one', 'queued-two']);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+  });
+
+  it('an evicted exit keeps the queue for the next activation', async () => {
+    const { h } = await busyWorker(['queued-one']);
+    h.deps.isSessionPausing = () => false;
+    getRuntimesForTest(h.service).get(h.workerId)!.evicting = true;
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+  });
+
+  it('an unexpected exit drops the queue and warns with the count', async () => {
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      const { h, child } = await busyWorker(['queued-one', 'queued-two']);
+
+      child.simulateExit(1);
+      await waitFor(() => h.globalExit.mock.calls.length === 1);
+
+      const drops = warnSpy.mock.calls.filter((c) => String(c[1]) === 'Clearing pending notification queue on exit');
+      expect(drops).toHaveLength(1);
+      expect(drops[0][0]).toMatchObject({ count: 2 });
+      expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a next activation failing before it has a runtime keeps nothing', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+    await h.service.deactivate(h.sessionId, h.workerId);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+    h.deps.getEmbeddedAgent = () => undefined;
+
+    await expect(h.service.activate(h.sessionId, h.workerId)).rejects.toBeInstanceOf(EmbeddedAgentActivationError);
+
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+    expect(fake.children).toHaveLength(1);
+  });
+
+  it('a restart whose activation fails after spawning delivers to no one and throws only the activation error', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+    const failure = new Error('persist failed');
+    h.persistSession.mockImplementation(async () => {
+      if (fake.children.length === 2) throw failure;
+    });
+
+    await expect(h.service.restartIfActive(h.sessionId, h.workerId)).rejects.toBe(failure);
+    await settle();
+
+    expect(textsTo(fake.children[1])).toEqual([]);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+  });
+
+  // With the production files of 66fdf1f1 this can fail only for lack of
+  // `getHeldNotificationCount`.
+  for (const [guard, refusal] of [
+    ['isSessionPausing', SessionPausingError],
+    ['isSessionDeleting', SessionDeletingError],
+  ] as const) {
+    it(`an activation refused by ${guard} keeps the queue, and a later one delivers it`, async () => {
+      const { h, fake } = await busyWorker(['queued-one']);
+      await h.service.deactivate(h.sessionId, h.workerId);
+      h.deps[guard] = () => true;
+
+      await expect(h.service.activate(h.sessionId, h.workerId)).rejects.toBeInstanceOf(refusal);
+      expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+
+      h.deps[guard] = () => false;
+      await h.service.activate(h.sessionId, h.workerId);
+      const next = fake.children[1];
+      await push(next, READY_LINE);
+      expect(textsTo(next)).toHaveLength(1);
+      expect(textsTo(next)[0]).toContain('queued-one');
+    });
+  }
+
+  // With the production files of 66fdf1f1 this can fail only for lack of
+  // `getHeldNotificationCount`.
+  it('a pause starting while an activation is in flight keeps the queue, and a later one delivers it', async () => {
+    const { h, fake } = await busyWorker(['queued-one']);
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    const inFlight = h.service.activate(h.sessionId, h.workerId);
+    h.deps.isSessionPausing = () => true;
+    await expect(inFlight).rejects.toBeInstanceOf(SessionPausingError);
+    expect(fake.children).toHaveLength(1);
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+
+    h.deps.isSessionPausing = () => false;
+    await h.service.activate(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    await push(next, READY_LINE);
+    expect(textsTo(next)).toHaveLength(1);
+    expect(textsTo(next)[0]).toContain('queued-one');
+  });
 });

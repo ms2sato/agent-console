@@ -123,6 +123,8 @@ export interface WorkerLifecycleDeps {
    * A no-op for a worker that was never activated.
    */
   deactivateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
+  /** Drop the notifications kept for this worker's next activation. */
+  discardHeldEmbeddedNotifications: (workerId: string) => void;
   /**
    * Activate an embedded-agent worker's subprocess (spawn + init handshake).
    * Called from restartAgentWorkerAsEmbedded after the worker is initialized,
@@ -583,6 +585,7 @@ export class WorkerLifecycleManager {
     }
 
     await this.removeWorkerAndPersist(session, workerId, cleanupPayload);
+    this.deps.discardHeldEmbeddedNotifications(workerId);
 
     // Broadcast session update so all clients learn the worker was removed
     this.deps.getSessionLifecycleCallbacks()?.onSessionUpdated?.(this.deps.toPublicSession(session));
@@ -1289,6 +1292,8 @@ export class WorkerLifecycleManager {
     }
 
     currentSession.workers.set(workerId, newWorker);
+    // The worker has no next embedded activation any more.
+    this.deps.discardHeldEmbeddedNotifications(workerId);
     await this.deps.persistSession(currentSession);
 
     // Unlike restartAgentWorker's conditional broadcast, this ALWAYS
