@@ -8025,6 +8025,31 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(textsTo(next)).toEqual([]);
   });
 
+  // Pins a recorded limit, so it passes with the production files of d9a77845:
+  // a human message that reaches the replacement before `ready` takes the turn,
+  // the initial prompt is refused and stays owed, and the inherited entries are
+  // delivered anyway (Issue #2484).
+  it('a prompt refused by a human turn stays owed while the inherited notifications are delivered', async () => {
+    const { h, fake } = await busyWorker(['queued-one', 'queued-two'], {
+      initialPrompt: 'the initial prompt',
+      deliverInitialPromptOnActivation: true,
+    });
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    expect((await h.service.sendUserMessage(h.sessionId, h.workerId, 'a human message')).ok).toBe(true);
+
+    await push(next, READY_LINE);
+    await push(next, IDLE_LINE);
+    await push(next, IDLE_LINE);
+    await push(next, IDLE_LINE);
+
+    expect(textsTo(next)).toHaveLength(3);
+    expect(textsTo(next)[0]).toBe('a human message');
+    expect(textsTo(next)[1]).toContain('queued-one');
+    expect(textsTo(next)[2]).toContain('queued-two');
+    expect(h.session.initialPromptDelivered).toBeUndefined();
+  });
+
   // Failed with the production files of 66fdf1f1 only because
   // `getHeldNotificationCount` did not exist there.
   for (const [guard, refusal] of [
