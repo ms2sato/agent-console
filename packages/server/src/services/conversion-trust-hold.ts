@@ -281,7 +281,9 @@ export class ConversionTrustHolds {
    * The flush of one restarted worker: gated when it was held (also by a hold
    * that ended without delivery), or still has a conversion message stored. A
    * marked worker the gate does not apply to is replayed what was stored.
-   * `mark` is what the restart got from {@link markRestarting}.
+   * `mark` is what the restart got from {@link markRestarting}; it may be gone
+   * by now, also because a later restart was over first. The flush stands down
+   * only while another restart's mark is set.
    */
   async flushRestartedWorker(
     sessionId: string,
@@ -290,9 +292,14 @@ export class ConversionTrustHolds {
     mark: RestartMark | undefined,
   ): Promise<void> {
     const key = keyOf(sessionId, workerId);
-    // A later restart has marked the worker: the flush is that restart's now.
-    const superseded = () => this.restarting.get(key) !== mark;
-    if (superseded()) return;
+    // Another restart has marked the worker: the flush is that restart's now.
+    const superseded = () => {
+      const current = this.restarting.get(key);
+      return current !== undefined && current !== mark;
+    };
+    // Only a mark that is still set is replayed.
+    const markStillSet = () => (this.restarting.get(key) === mark ? mark : undefined);
+    if (this.disposed || superseded()) return;
     try {
       const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
       const previous = this.holds.get(key);
@@ -300,7 +307,8 @@ export class ConversionTrustHolds {
       if (!worker) return;
       if (!isGatedWorker(worker)) {
         // Another agent: the gate is for the Claude Code CLI's folder prompt.
-        if (mark && worker.type === 'agent') await this.replay(sessionId, worker, mark);
+        const set = markStillSet();
+        if (set && worker.type === 'agent') await this.replay(sessionId, worker, set);
         else await this.forget(sessionId, workerId);
         return;
       }
@@ -322,7 +330,8 @@ export class ConversionTrustHolds {
         return;
       }
       // Also reached when the look found no `/proc`, after an await.
-      if (mark && !superseded()) await this.replay(sessionId, worker, mark);
+      const set = markStillSet();
+      if (set) await this.replay(sessionId, worker, set);
     } finally {
       // A mark still here was neither taken over by a hold nor replayed to its end.
       if (mark) this.abortRestart(sessionId, workerId, mark);

@@ -539,6 +539,64 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     });
   });
 
+  describe('a second restart that is over before the first installs its worker', () => {
+    /** The first restart's worker, the live one, is held and gets what is stored once. */
+    async function expectLiveWorkerGated(
+      sessionId: string,
+      workerId: string,
+      first: Awaited<ReturnType<typeof restartStopped>>,
+    ) {
+      first.release();
+      await first.restart;
+      await until(() => listeners(sessionId, workerId) >= 1);
+      expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('LATE'))).toEqual({
+        ok: true,
+        deferred: true,
+      });
+      await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
+        CONVERSION_HOLD_REFUSAL,
+      );
+      await releaseNewHold(sessionId, workerId);
+      expect(occurrences([ptyOf(sessionId, workerId)], 'action=LATE')).toBe(1);
+      expect(marks()).toBe(0);
+    }
+
+    for (const [who, setup] of gated) {
+      it(`${who}: gates the live worker when the second restart's mark went to a hold`, async () => {
+        const { session, workerId } = await setup();
+        const first = await restartStopped(POINTS[0], session.id, workerId);
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await until(() => marks() === 0);
+
+        await expectLiveWorkerGated(session.id, workerId, first);
+      });
+    }
+
+    it("gates the live worker when the second restart's mark ended in a replay", async () => {
+      const { session, workerId } = await held();
+      const other = await registerOtherAgent();
+      const first = await restartStopped(POINTS[0], session.id, workerId);
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh', other);
+      await becomeReady(session.id, workerId, 1);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await until(() => marks() === 0);
+
+      await expectLiveWorkerGated(session.id, workerId, first);
+    });
+
+    it('gates the live worker when the second restart failed after its kill', async () => {
+      const { session, workerId } = await sharedWithoutConversion();
+      const first = await restartStopped(POINTS[0], session.id, workerId);
+      await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('ONE'));
+      spyOn(h.manager as unknown as Blockable, 'getRepositoryEnvVars').mockRejectedValueOnce(new Error('spawn failed'));
+      await expect(h.manager.restartAgentWorker(session.id, workerId, 'fresh')).rejects.toThrow('spawn failed');
+      expect(marks()).toBe(0);
+
+      await expectLiveWorkerGated(session.id, workerId, first);
+      expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
+    });
+  });
+
   describe('a restart the gate does not apply to, in a session it may apply to', () => {
     it('replays what was stored, in order and as sent, with a pause after each', async () => {
       const { session, workerId } = await sharedWithoutConversion();
