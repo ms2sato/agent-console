@@ -273,13 +273,14 @@ describe('SessionManager: saves that race with a pause', () => {
     const annotationService = new AnnotationService();
     const interSessionMessageService = new InterSessionMessageService();
     const clearAnnotations = spyOn(annotationService, 'clearAnnotations');
+    const realDeleteMessages = interSessionMessageService.deleteWorkerMessages.bind(interSessionMessageService);
     const deleteMessages = spyOn(interSessionMessageService, 'deleteWorkerMessages');
     const manager = await createManager(pauseCommand, { annotationService, interSessionMessageService });
     const session = await createSession(manager);
     const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Shell' }))!;
     const killSpies = ptyFactory.instances.map((pty) => spyOn(pty, 'kill'));
     const kills = () => killSpies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
-    return { manager, session, terminal, kills, clearAnnotations, deleteMessages };
+    return { manager, session, terminal, kills, clearAnnotations, deleteMessages, realDeleteMessages };
   }
 
   async function expectWorkerKeptWithoutCleanupJob(sessionId: string, workerId: string) {
@@ -326,9 +327,10 @@ describe('SessionManager: saves that race with a pause', () => {
     const { manager, session, terminal } = witness;
     const entered = gate();
     const released = gate();
-    witness.deleteMessages.mockImplementation(async () => {
+    witness.deleteMessages.mockImplementation(async (...args) => {
       entered.open();
       await released.opened;
+      await witness.realDeleteMessages(...args);
     });
     const outcome = manager.deleteWorker(session.id, terminal.id).catch((error: unknown) => error);
     await entered.opened;
