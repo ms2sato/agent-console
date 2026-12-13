@@ -1069,7 +1069,11 @@ export interface CreateTestContextOptions {
    * `createAppContext` (production) counterpart.
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
-  /** Test seam: the reader behind the background and on-demand settings checks. */
+  /**
+   * Test seam: the reader behind the background and on-demand settings checks.
+   * Defaults to a reader that reads nothing, so that the host's settings reach
+   * no test; a test of the real reader passes it here.
+   */
   inspectSandboxSettingsFn?: typeof inspectEmbeddedAgentSandboxConfig;
   /**
    * Test seam for the agent-worker readiness gate the resume digest waits on
@@ -1086,6 +1090,14 @@ export interface CreateTestContextOptions {
   /** Callback to broadcast messages to app WebSocket clients (default: no-op). */
   broadcastToApp?: (msg: AppServerMessage) => void;
 }
+
+const inspectNoSandboxSettings: typeof inspectEmbeddedAgentSandboxConfig = async () => ({
+  findings: [],
+  config: null,
+  checkedFiles: [],
+  // Holds nothing, so that no existing item is taken for a removed drop-in.
+  managedSettingsDropInDir: '/test/no-managed-settings.d',
+});
 
 /**
  * Create an application context for tests.
@@ -1200,7 +1212,10 @@ export async function createTestContext(
     sharedAccountRegistry,
     broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
   });
-  const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier, inspect: overrides?.inspectSandboxSettingsFn });
+  const sandboxSettingsCheck = new SandboxSettingsCheck({
+    notifier: sandboxSettingsNotifier,
+    inspect: overrides?.inspectSandboxSettingsFn ?? inspectNoSandboxSettings,
+  });
   worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
 
   const sessionManager = await SessionManagerClass.create({

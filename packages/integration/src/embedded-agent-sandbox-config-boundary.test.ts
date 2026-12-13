@@ -127,13 +127,6 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
       ptyProvider: createMockPtyProvider(),
       spawnAsUserFn: fake.fn,
       resolveSandboxConfigFn: resolveSandboxConfigFnOverride,
-      // The background checks of session creation: kept off the host.
-      inspectSandboxSettingsFn: async () => ({
-        findings: [],
-        config: null,
-        checkedFiles: [],
-        managedSettingsDropInDir: '/test/no-managed-settings.d',
-      }),
     });
     const owner = await ctx.userRepository.upsertByOsUid(97531, 'sandbox-config-owner', '/home/sandbox-config-owner');
     const repository = await ctx.repositoryManager.registerRepository(TEST_REPO_PATH);

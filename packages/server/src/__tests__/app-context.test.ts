@@ -13,7 +13,7 @@ import { InterSessionMessageService } from '../services/inter-session-message-se
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
@@ -459,6 +459,44 @@ describe('AppContext', () => {
           expect(broadcasts).toContainEqual({ type: 'todos-updated', sessionId: null });
         });
       }
+    });
+
+    describe('the settings reader behind sandboxSettingsCheck', () => {
+      // A recursive mkdir under os.tmpdir(), which works whether fs is real or memfs.
+      let projectDir: string;
+      let settingsFile: string;
+
+      beforeEach(async () => {
+        projectDir = path.join(os.tmpdir(), `app-context-settings-${process.pid}-${Date.now()}`);
+        settingsFile = path.join(projectDir, '.claude', 'settings.json');
+        await mkdir(path.dirname(settingsFile), { recursive: true });
+        await writeFile(settingsFile, '{ not json');
+      });
+
+      afterEach(async () => {
+        await rm(projectDir, { recursive: true, force: true });
+      });
+
+      const findingFiles = async (context: AppContext) => {
+        const findings = await context.sandboxSettingsCheck.check(
+          'other',
+          { username: os.userInfo().username, sessionId: null, sessionOwnerUserId: null, actingUserId: null },
+          projectDir,
+        );
+        return findings.map((finding) => finding.file);
+      };
+
+      it('createAppContext reads the real settings files', async () => {
+        appContext = await createAppContext({ dbPath: ':memory:' });
+
+        expect(await findingFiles(appContext)).toContain(settingsFile);
+      });
+
+      it('createTestContext reads nothing unless a reader is passed', async () => {
+        appContext = await createTestContext();
+
+        expect(await findingFiles(appContext)).toEqual([]);
+      });
     });
 
     it('should wire cross-dependencies between managers', async () => {
