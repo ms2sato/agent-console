@@ -126,6 +126,9 @@ async function main(): Promise<void> {
   const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');
   const { api } = await import('../../packages/server/src/routes/api.js');
   const { createMcpApp } = await import('../../packages/server/src/mcp/mcp-server.js');
+  const { inspectEmbeddedAgentSandboxConfig } = await import(
+    '../../packages/server/src/services/embedded-agent-sandbox-config.js'
+  );
   const { createWorktreeWithSession } = await import('../../packages/server/src/services/worktree-creation-service.js');
   const { deleteWorktree } = await import('../../packages/server/src/services/worktree-deletion-service.js');
   const { MultiUserMode } = await import('../../packages/server/src/services/user-mode.js');
@@ -238,7 +241,12 @@ async function main(): Promise<void> {
     const userMode = await MultiUserMode.create(bunPtyProvider, lateUsers);
 
     let mcpBaseUrl = '';
-    ctx = await createTestContext({ userMode, getMcpBaseUrl: () => mcpBaseUrl });
+    // The test context reads no settings unless a reader is passed.
+    ctx = await createTestContext({
+      userMode,
+      getMcpBaseUrl: () => mcpBaseUrl,
+      inspectSandboxSettingsFn: inspectEmbeddedAgentSandboxConfig,
+    });
     const context = ctx;
 
     const app = new Hono<import('../../packages/server/src/app-context.js').AppBindings>();
