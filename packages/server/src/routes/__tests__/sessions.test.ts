@@ -2138,6 +2138,7 @@ describe('Sessions API - the prepare step after the prepared worker was deleted'
           authorizeOwner: async (sessionId) => ({ id: sessionId, type: 'quick', locationPath: '/test/path' }),
         },
         isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+        holds: { storesNotifications: () => false },
         acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId, 'prepare'),
         releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
         sendAgentMessage: (_sessionId, workerId) => {

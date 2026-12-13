@@ -8,10 +8,13 @@
  * conversion or deletion overtakes them. The reminder the server sends by itself
  * when the prepared worker comes back (`remindReturnedWorker`) takes none: it
  * can fall inside a resume or a conversion that holds it.
+ *
+ * Nothing is sent to a worker that would store it instead of typing it.
  */
 
 import type { PrepareForConversionResponse } from '@agent-console/shared';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
+import type { ConversionTrustHolds } from './conversion-trust-hold.js';
 import type { QueuedConversionMessage } from './conversion-message-queue.js';
 import type { ConversionCaller, SessionOwnershipConversionService } from './session-ownership-conversion-service.js';
 import {
@@ -25,6 +28,8 @@ import { createLogger } from '../lib/logger.js';
 
 const logger = createLogger('conversion-prepare');
 
+const NOT_READY_REASON = 'the agent is not ready: answer the prompt in the terminal first';
+
 /** The same bound as the conversion's own messages. */
 const DELIVERY_TIMEOUT_MS = 60_000;
 
@@ -32,6 +37,7 @@ export interface ConversionPrepareServiceDeps {
   state: ConversionPrepareState;
   conversion: Pick<SessionOwnershipConversionService, 'checkPreparable' | 'authorizeOwner'>;
   isSessionLive: (sessionId: string) => boolean;
+  holds: Pick<ConversionTrustHolds, 'storesNotifications'>;
   acquireLifecycleLock: (sessionId: string) => boolean;
   releaseLifecycleLock: (sessionId: string) => void;
   /**
@@ -85,6 +91,8 @@ export class ConversionPrepareService {
     try {
       const workerId = this.deps.state.recipient(sessionId);
       if (workerId === null) throw new ConversionPrepareFailedError('no prepare is in progress');
+      // No await between this check and handing the text to the delivery.
+      this.refuseIfStored(sessionId, workerId);
       try {
         await this.sendReminder(sessionId, workerId);
       } catch (err) {
@@ -151,6 +159,12 @@ export class ConversionPrepareService {
     });
   }
 
+  private refuseIfStored(sessionId: string, workerId: string): void {
+    if (this.deps.holds.storesNotifications(sessionId, workerId)) {
+      throw new ConversionPrepareFailedError(NOT_READY_REASON);
+    }
+  }
+
   private lock(sessionId: string): void {
     if (!this.deps.acquireLifecycleLock(sessionId)) {
       throw new SessionConversionConflictError(
@@ -169,6 +183,8 @@ export class ConversionPrepareService {
     }
     if (workerId === null) return { prepareForConversion: null };
     if (state.has(sessionId)) return { prepareForConversion: state.read(sessionId) };
+    // No await between this check and handing the text to the delivery.
+    this.refuseIfStored(sessionId, workerId);
 
     state.begin(sessionId, workerId);
     try {

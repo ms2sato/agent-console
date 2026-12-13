@@ -434,6 +434,7 @@ function buildSessionConversion(deps: {
     state: conversionPrepareState,
     conversion: sessionOwnershipConversionService,
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+    holds: sessionManager,
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId, 'prepare'),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
     sendAgentMessage: (sessionId, workerId, content, options) =>

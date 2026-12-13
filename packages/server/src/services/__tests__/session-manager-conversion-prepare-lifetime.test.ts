@@ -22,6 +22,8 @@ import {
   ptyOf,
   createSession,
   workerOfType,
+  held,
+  beforeClose,
 } from './conversion-hold-harness.js';
 import { rm } from 'fs/promises';
 import type { Session } from '@agent-console/shared';
@@ -35,6 +37,7 @@ import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { ConversionPrepareService } from '../conversion-prepare-service.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import type { WorkerLifecycleManager } from '../worker-lifecycle-manager.js';
+import { SqliteDeferredWorkerNotificationRepository } from '../../repositories/sqlite-deferred-worker-notification-repository.js';
 
 const OTHER_EMBEDDED_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
 
@@ -254,6 +257,7 @@ describe('SessionManager: the lifetime of a conversion prepare entry', () => {
           authorizeOwner: async (sessionId) => ({ id: sessionId, type: 'worktree', locationPath: '/test/path' }),
         },
         isSessionLive: (sessionId) => h.manager.getSession(sessionId) !== undefined,
+        holds: h.manager,
         acquireLifecycleLock: (sessionId) => h.manager.acquireSessionLifecycleLock(sessionId, 'prepare'),
         releaseLifecycleLock: (sessionId) => h.manager.releaseSessionLifecycleLock(sessionId),
         sendAgentMessage: (_sessionId, workerId) => {
@@ -298,10 +302,23 @@ describe('SessionManager: the lifetime of a conversion prepare entry', () => {
  * The real prepare service and message delivery on the real manager, with a
  * published entry for the session's agent worker.
  */
-async function preparing(options: { embedded?: boolean; createdBy?: string; wireReminder?: boolean } = {}) {
-  const session = await createSession({ createdBy: options.createdBy ?? h.ownerId, embedded: options.embedded });
+async function preparing(
+  options: {
+    embedded?: boolean;
+    createdBy?: string;
+    wireReminder?: boolean;
+    /** Use this session instead of creating one. */
+    existing?: { session: Session; workerId: string };
+    /** `false`: no prepare has been started yet. */
+    entry?: boolean;
+  } = {},
+) {
+  const session =
+    options.existing?.session ??
+    (await createSession({ createdBy: options.createdBy ?? h.ownerId, embedded: options.embedded }));
   const sessionId = session.id;
-  const workerId = workerOfType(session, options.embedded ? 'embedded-agent' : 'agent').id;
+  const workerId =
+    options.existing?.workerId ?? workerOfType(session, options.embedded ? 'embedded-agent' : 'agent').id;
   const state = wirePrepareState();
   const messages = new InterSessionMessageService();
   const messageDeps = {
@@ -324,6 +341,7 @@ async function preparing(options: { embedded?: boolean; createdBy?: string; wire
     isSessionLive: (id) => h.manager.getSession(id) !== undefined,
     acquireLifecycleLock: (id) => h.manager.acquireSessionLifecycleLock(id, 'prepare'),
     releaseLifecycleLock: (id) => h.manager.releaseSessionLifecycleLock(id),
+    holds: { storesNotifications: (id, wid) => h.manager.storesNotifications(id, wid) },
     sendAgentMessage: (id, wid, content, sendOptions) => {
       sent.push(content);
       control.beforeSend(content);
@@ -331,11 +349,13 @@ async function preparing(options: { embedded?: boolean; createdBy?: string; wire
     },
   });
   if (options.wireReminder !== false) h.manager.setPrepareReminder(service);
-  state.begin(sessionId, workerId);
-  state.handOffListener(sessionId)();
-  state.publish(sessionId);
+  if (options.entry !== false) {
+    state.begin(sessionId, workerId);
+    state.handOffListener(sessionId)();
+    state.publish(sessionId);
+  }
   const reminders = () => sent.filter((content) => content === CONVERSION_REMINDER_MESSAGE).length;
-  return { session, sessionId, workerId, state, service, sent, control, reminders };
+  return { session, sessionId, workerId, state, service, sent, control, reminders, messages };
 }
 
 /** The harness's `submitSettleMs`. */
@@ -656,5 +676,124 @@ describe('SessionManager: the delayed Enter of a live notification', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+const HELD_REASON = 'the agent is not ready: answer the prompt in the terminal first';
+const CALLER = { id: 'user-1', username: 'alice' };
+
+/** A shared session whose agent worker is held by the trust hold. */
+async function heldWorker() {
+  return held();
+}
+
+/** A shared session whose agent worker is marked: a restart is stopped before its new terminal exists. */
+async function restartingWorker() {
+  const session = await createSession();
+  const workerId = workerOfType(session, 'agent').id;
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const manager = h.manager as unknown as { getRepositoryEnvVars: (...args: unknown[]) => Promise<unknown> };
+  const original = manager.getRepositoryEnvVars.bind(h.manager);
+  spyOn(manager, 'getRepositoryEnvVars').mockImplementationOnce(async (...args: unknown[]) => {
+    reached.resolve();
+    await gate.promise;
+    return original(...args);
+  });
+  const restart = h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+  beforeClose.push(() => {
+    gate.resolve();
+    return restart;
+  });
+  await reached.promise;
+  return { session, workerId };
+}
+
+/** Everything a refusal must leave as it was. */
+async function observeStores(setup: Awaited<ReturnType<typeof preparing>>) {
+  const insert = spyOn(SqliteDeferredWorkerNotificationRepository.prototype, 'insert');
+  // On the prototype, so that a failed test must not leave it to the next one.
+  beforeClose.push(async () => insert.mockRestore());
+  const write = spyOn(setup.messages, 'sendMessage');
+  const rows = (await rowsOf(setup.sessionId)).length;
+  const updates: Session[] = [];
+  h.manager.setSessionLifecycleCallbacks({ onSessionUpdated: (updated) => updates.push(updated) });
+  return async () => {
+    await settle();
+    expect({
+      sent: setup.sent,
+      rowsStored: insert.mock.calls.length,
+      messageFiles: write.mock.calls.length,
+      rows: (await rowsOf(setup.sessionId)).length,
+      broadcasts: updates.filter((update) => update.id === setup.sessionId).length,
+    }).toEqual({ sent: [], rowsStored: 0, messageFiles: 0, rows, broadcasts: 0 });
+  };
+}
+
+describe('SessionManager: preparing a worker that stores its notifications', () => {
+  installConversionHoldHarness();
+
+  const workers = { held: heldWorker, 'being restarted': restartingWorker };
+
+  for (const [name, make] of Object.entries(workers)) {
+    it(`refuses a prepare of a worker that is ${name} before anything is stored`, async () => {
+      const setup = await preparing({ existing: await make(), entry: false });
+      const assertUntouched = await observeStores(setup);
+
+      await expect(setup.service.prepare(setup.sessionId, CALLER)).rejects.toMatchObject({
+        code: 'conversion_prepare_failed',
+        statusCode: 409,
+        message: expect.stringContaining(HELD_REASON),
+      });
+
+      expect(setup.state.has(setup.sessionId)).toBe(false);
+      await assertUntouched();
+    });
+
+    it(`refuses a reminder to a worker that is ${name}, leaving the entry as it was`, async () => {
+      const setup = await preparing({ existing: await make() });
+      await settle();
+      const before = setup.state.read(setup.sessionId);
+      const assertUntouched = await observeStores(setup);
+
+      await expect(setup.service.remind(setup.sessionId, CALLER)).rejects.toMatchObject({
+        code: 'conversion_prepare_failed',
+        statusCode: 409,
+        message: expect.stringContaining(HELD_REASON),
+      });
+
+      expect(setup.state.read(setup.sessionId)).toEqual(before);
+      await assertUntouched();
+    });
+  }
+
+  it('prepares as usual once the hold has released', async () => {
+    const worker = await heldWorker();
+    const setup = await preparing({ existing: worker, entry: false });
+    answer(worker.pty);
+    const holds = (h.manager as unknown as { conversionHolds: { isHeld(s: string, w: string): boolean } }).conversionHolds;
+    await until(() => !holds.isHeld(setup.sessionId, setup.workerId));
+
+    const result = await setup.service.prepare(setup.sessionId, CALLER);
+
+    expect(result.prepareForConversion).toMatchObject({ workerId: setup.workerId });
+    expect(setup.sent).toEqual([CONVERSION_PREPARE_MESSAGE]);
+  });
+
+  it('cancels during a hold: the entry goes, and the notice is stored and typed once on release', async () => {
+    const worker = await heldWorker();
+    const setup = await preparing({ existing: worker });
+
+    expect(await setup.service.cancel(setup.sessionId, CALLER)).toEqual({ prepareForConversion: null });
+
+    expect(setup.state.has(setup.sessionId)).toBe(false);
+    const rows = await rowsOf(setup.sessionId);
+    expect(rows).toHaveLength(2);
+    const notice = rows[1]!.sourceId!;
+    expect(worker.pty.writtenData.join('')).not.toContain(notice);
+    answer(worker.pty);
+    await until(async () => (await rowsOf(setup.sessionId)).length === 0);
+    await settle();
+    expect(worker.pty.writtenData.join('').split(notice)).toHaveLength(2);
   });
 });

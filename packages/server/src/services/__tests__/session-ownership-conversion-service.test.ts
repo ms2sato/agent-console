@@ -2160,7 +2160,7 @@ describe('SessionOwnershipConversionService', () => {
           const { body } = await responseFor(makeService(rebind));
 
           const { error } = body as { error: string };
-          expect(error.split('was changed by another request while it was being converted')).toHaveLength(2);
+          expect(error.split('is busy with another request')).toHaveLength(2);
           expect(error).toContain('binding changed');
           expect(error).toContain('; the session was paused for the conversion and could not be resumed');
         });

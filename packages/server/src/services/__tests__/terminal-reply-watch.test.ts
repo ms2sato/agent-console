@@ -105,6 +105,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
         authorizeOwner: async () => ({ id: sessionId, type: 'worktree', locationPath: '/test/path' }),
       },
       isSessionLive: () => true,
+      holds: { storesNotifications: () => false },
       acquireLifecycleLock: (id) => manager.acquireSessionLifecycleLock(id, 'prepare'),
       releaseLifecycleLock: (id) => manager.releaseSessionLifecycleLock(id),
       sendAgentMessage: (sid, wid, content, { onHandOff, onSubmitted }) => {

@@ -309,7 +309,7 @@ describe('interpretGitConfigGetAll: a failed read is not an empty list', () => {
 
 describe('classifyConversionConflict', () => {
   it('tells the zero-row compare-and-set apart from the guards that share its error code', () => {
-    const wrap = (detail: string) => `Session s1 was changed by another request while it was being converted: ${detail}`;
+    const wrap = (detail: string) => `Session s1 is busy with another request: ${detail}`;
     expect(classifyConversionConflict(wrap('another conversion won'))).toBe('compare-and-set');
     expect(classifyConversionConflict(wrap('the session was resumed during the conversion'))).toBe('live-session-guard');
     expect(classifyConversionConflict(wrap('the owner changed'))).toBe('owner-changed');
