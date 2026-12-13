@@ -414,6 +414,14 @@ export type EmbeddedAgentCommand =
        * `.enabled` -- see #2371.
        */
       sandboxConfig: EmbeddedAgentSandboxConfig | null;
+      /**
+       * What the `Bash` tool answers when it refuses because the policy is
+       * unresolved: the file, the problem and the fix, built by the server
+       * from the settings findings (`buildSandboxRefusalText`). Present only
+       * when `sandboxConfig` is `null` and a finding blocks; absent, the
+       * engine answers with its fixed sentence. Fixed for the activation.
+       */
+      sandboxRefusalText?: string;
     })
   | (EmbeddedAgentInitCommandBase & {
       engine: 'claude-sdk';
@@ -523,6 +531,8 @@ export type EmbeddedAgentCommand =
        * native `Options.sandbox` (which this engine does not use at all).
        */
       sandboxConfig: EmbeddedAgentSandboxConfig | null;
+      /** See the `openai-api` arm's `sandboxRefusalText`. */
+      sandboxRefusalText?: string;
     })
   | {
       v: 1;

@@ -457,6 +457,7 @@ async function initializeLoop(
           // of whether the OS-level sandbox wrap itself is active. Absent
           // when `init.sandboxConfig` is `null` (unresolved server-side).
           bashRules: init.sandboxConfig?.bashRules,
+          sandboxRefusalText: init.sandboxRefusalText,
         },
         ruleActivator,
         onNameCollision: (name) =>
@@ -856,6 +857,7 @@ async function initializeLoop(
       // and the hook itself REFUSES the call in that case rather than this
       // call site papering over it with empty rules.
       bashRules: init.sandboxConfig?.bashRules,
+      sandboxRefusalText: init.sandboxRefusalText,
       systemPromptAppend,
       enabledTools: init.enabledTools,
       mcp: init.mcp,

@@ -409,6 +409,8 @@ const EmbeddedAgentInitCommandSchema = v.variant('engine', [
     // this arm so the openai-api engine's `Bash` tool can be wrapped
     // through `srt`. See the type's doc comment.
     sandboxConfig: v.nullable(EmbeddedAgentSandboxConfigSchema),
+    // Optional on both arms -- see the type's doc comment.
+    sandboxRefusalText: v.optional(v.pipe(v.string(), v.minLength(1))),
   }),
   v.strictObject({
     ...EmbeddedAgentInitCommandBaseFields,
@@ -446,6 +448,8 @@ const EmbeddedAgentInitCommandSchema = v.variant('engine', [
     // Layer 2 PR D2 (#2359). REQUIRED, not optional, nullable value -- see
     // the type's doc comment.
     sandboxConfig: v.nullable(EmbeddedAgentSandboxConfigSchema),
+    // Optional on both arms -- see the type's doc comment.
+    sandboxRefusalText: v.optional(v.pipe(v.string(), v.minLength(1))),
   }),
 ]);
 

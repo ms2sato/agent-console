@@ -70,6 +70,9 @@ export interface BuiltinToolContext {
    * header comment.
    */
   bashRules?: { deny: string[]; ask: string[]; allow: string[] };
+  /** `init.sandboxRefusalText`: what `bash.ts` answers, in place of its fixed
+   * sentence, when `bashRules` is absent. */
+  sandboxRefusalText?: string;
 }
 
 export interface BuiltinToolResult {

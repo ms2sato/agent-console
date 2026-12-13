@@ -1031,6 +1031,35 @@ describe('EmbeddedAgentCommandSchema', () => {
     }
   });
 
+  it.each([
+    ['openai-api', { provider: { baseUrl: 'http://localhost:11434/v1', model: 'llama3' } }],
+    [
+      'claude-sdk',
+      {
+        provider: { model: 'claude-sonnet-5' },
+        allowedProjectMcpServers: [],
+        disableClaudeAiConnectors: false,
+      },
+    ],
+  ])('keeps the optional sandboxRefusalText of a %s init command and rejects an empty one', (engine, arm) => {
+    const init = {
+      v: 1,
+      type: 'init',
+      compaction: { auto: true },
+      engine,
+      mcp: { baseUrl: 'http://localhost:3457/mcp', token: 'tok' },
+      context: { sessionId: 's1', workerId: 'w1', cwd: '/work' },
+      maxToolIterations: 25,
+      sandboxConfig: null,
+      ...arm,
+    };
+    const parsed = v.safeParse(EmbeddedAgentCommandSchema, { ...init, sandboxRefusalText: 'Refused: x.' });
+    expect(parsed.success).toBe(true);
+    expect(parsed.output).toMatchObject({ sandboxRefusalText: 'Refused: x.' });
+    expect(v.safeParse(EmbeddedAgentCommandSchema, init).success).toBe(true);
+    expect(v.safeParse(EmbeddedAgentCommandSchema, { ...init, sandboxRefusalText: '' }).success).toBe(false);
+  });
+
   it('parses an openai-api init command with provider.supportsImages: true (Issue #1571)', () => {
     const init = {
       v: 1,

@@ -983,7 +983,7 @@ ls -la ~   # Should be accessible
 
 ### Commands are refused because the permission policy could not be resolved
 
-A refusal from the server (`run_process`, a conditional wakeup, a repository hook command) names the settings file, the problem and the fix, and a Todo item `Settings file needs a fix: <path>` is kept for the file. An embedded agent's own `Bash` tool shows only the fixed message `This agent's Bash permission policy could not be resolved; refusing to run this command.` Agents list every problem with the `check_sandbox_settings` MCP tool. An operator checks before or after a deploy, as the service user:
+A refusal from the server (`run_process`, a conditional wakeup, a repository hook command) names the settings file, the problem and the fix, and a Todo item `Settings file needs a fix: <path>` is kept for the file. An embedded agent's own `Bash` tool answers with the same text, fixed at the worker's activation, so a corrected file takes effect at the next activation. Agents list every problem with the `check_sandbox_settings` MCP tool. An operator checks before or after a deploy, as the service user:
 
 ```bash
 bun scripts/check-sandbox-settings.ts [--user <name>] [--project <path>]

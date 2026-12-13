@@ -49,6 +49,7 @@ import {
   type EmbeddedAgentSandboxResolution,
   type EmbeddedAgentSandboxConfig,
   unresolvedSandboxResolution,
+  buildSandboxRefusalText,
 } from '@agent-console/shared';
 import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-agent/src/system-prompt.js';
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
@@ -1587,6 +1588,12 @@ export class EmbeddedAgentWorkerService {
       // the subprocess.
       const wireSandboxConfig: EmbeddedAgentSandboxConfig | null =
         sandboxConfig.status === 'resolved' ? sandboxConfig.config : null;
+      // What both engines' `Bash` tool answers when it refuses on an
+      // unresolved policy. `null` (no finding blocks) leaves the field out.
+      const sandboxRefusalText =
+        sandboxConfig.status === 'unresolved' && sandboxConfig.findings
+          ? buildSandboxRefusalText(sandboxConfig.findings)
+          : null;
 
       // Step 6: write the init command as the FIRST stdin line. Branched on
       // `definition.engine` (SDK Engine Phase 1) so each arm's `provider`
@@ -1598,6 +1605,7 @@ export class EmbeddedAgentWorkerService {
         type: 'init' as const,
         mcp: { baseUrl: this.deps.getMcpBaseUrl(), token },
         context: restoreContext,
+        ...(sandboxRefusalText !== null ? { sandboxRefusalText } : {}),
         ...(definition.systemPrompt !== undefined ? { systemPrompt: definition.systemPrompt } : {}),
         ...(definition.enabledTools !== undefined ? { enabledTools: definition.enabledTools } : {}),
         ...(definition.instructions !== undefined ? { instructions: definition.instructions } : {}),
