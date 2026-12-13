@@ -673,7 +673,7 @@ Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368) replaced an 
 | 1 | Built-in `Bash`, claude-sdk engine | yes (D2) | yes (F3b) | Issue #2373 |
 | 2 | Built-in `Bash`, openai-api engine | yes (E) | yes (F3a) | **this PR** |
 | 3 | `run_process`, PTY (agent or terminal worker) target | yes (C) | yes | already correct. Terminal agents in production send no token today, so row 5 is how they reach it |
-| 4 | `run_process`, embedded caller | yes (C) | yes (Issue #2370) | **this PR**; fallback gap closed by Issue #2370 |
+| 4 | `run_process`, embedded target with a live runtime (cached resolution) | yes (C) | yes (Issue #2370) | **this PR**; fallback gap closed by Issue #2370 |
 | 4a | `run_process`, embedded target with no live runtime | yes | yes | Issue [#2415](https://github.com/ms2sato/agent-console/issues/2415): both resolved per call from one resolution |
 | 5 | `run_process`, tokenless caller (the target's row applies: 3, 4 or 4a) | yes | yes | Issue [#2415](https://github.com/ms2sato/agent-console/issues/2415): resolved from the target session and worker, the same way with or without a token. The caller's claim of that target is not verified |
 | 6 | Conditional-wakeup recheck command | yes | yes | Issue #2376 (closed; was **gap**: `sandboxConfig: null` / `bashRules: null`, deferred to #2334) |
