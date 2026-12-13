@@ -48,6 +48,8 @@ export interface SessionDeletionDeps {
    * (subprocess leak). Both worker-kill loops route them here instead.
    */
   deactivateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
+  /** Drop the notifications kept for the next activation of the session's workers. */
+  discardHeldEmbeddedNotifications: (sessionId: string) => void;
   getPathResolverForSession: (session: InternalSession) => SessionDataPathResolver;
   getPathResolverForPersistedSession: (persisted: PersistedSession) => SessionDataPathResolver;
   /** Return the (scope, slug) pair for an in-memory session, or null if orphaned. */
@@ -328,6 +330,8 @@ export class SessionDeletionService {
         logger.warn({ sessionId: id }, 'Session has no valid scope; skipping session-outputs cleanup');
       }
       await this.deleteRowWithCleanupJob(id, scopeInfo);
+      // After the row is gone: a failed delete restores the session, which keeps them.
+      this.deps.discardHeldEmbeddedNotifications(id);
 
       logger.info({ sessionId: id }, 'Session deleted');
 
@@ -409,6 +413,7 @@ export class SessionDeletionService {
       // purpose: there is no in-memory copy to restore here, so a failed row
       // delete must leave the paused session whole.
       await this.deleteRowWithCleanupJob(id, scopeInfo);
+      this.deps.discardHeldEmbeddedNotifications(id);
       await this.cleanUpAfterPersistedDelete(id, persisted, resolver);
       // Clean up memo file
       if (resolver) {

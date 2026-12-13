@@ -368,6 +368,8 @@ async function main(): Promise<void> {
       mcpServerPermissionRepository: { listByScope: async () => [] },
       resolveDisableClaudeAiConnectors: async () => false,
       deliverWorkerNotification: async () => ({ ok: true as const }),
+      isSessionPausing: () => false,
+      storeNotificationForPausingSession: async () => false,
     });
 
     async function readEvents(sessionId: string, workerId: string, resolver: SessionDataPathResolver): Promise<EmbeddedAgentStreamEvent[]> {

@@ -25,11 +25,16 @@ import type {
   DeferredWorkerNotificationRepository,
   NewDeferredWorkerNotification,
 } from '../../repositories/deferred-worker-notification-repository.js';
+import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.js';
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
+import { JobQueue } from '../../jobs/index.js';
+import type { SpawnAsUserFn } from '../privilege-elevation.js';
+import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ExecuteHookCommand, SessionManager, WorkerReadinessConfig } from '../session-manager.js';
 import { WORKER_READY_CAP_MS, WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_SETTLE_MS } from '../session-manager.js';
+import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
 
@@ -1093,3 +1098,389 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
   });
 });
 
+
+/**
+ * The queue of a busy embedded worker across pause, deletion, conversion and
+ * restart (#2472), over the real service and the real deferred repository.
+ *
+ * All eight failed with the production files of 66fdf1f1. On behavior:
+ * - "a mid-turn pause stores both in order, and the resume digest carries each once"
+ * - "an entry that fails to store at a pause is delivered once by the next activation"
+ * - "a kind the pause disposition drops is dropped at the hand-over too"
+ * - "a restart to another embedded definition delivers the queue once to the new process"
+ * Only because `getHeldNotificationCount` did not exist there:
+ * - "deleting the worker discards its held notifications"
+ * - "deleting the session discards the held notifications"
+ * - "force-deleting a paused session discards what was held before the pause"
+ * - "restarting the worker as a terminal agent discards its held notifications"
+ * Each of those four fails when its own discard call is removed.
+ * (The resume case below records its own result.)
+ */
+describe('SessionManager: a queued notification of an embedded worker across a stop (#2472)', () => {
+  beforeEach(async () => {
+    await closeDatabase();
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
+    process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    await initializeDatabase(':memory:');
+    resetProcessMock();
+    mockProcess.markAlive(process.pid);
+    ptyFactory.reset();
+    resetGitMocks();
+    agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
+  });
+
+  afterEach(async () => {
+    setSystemTime();
+    await closeDatabase();
+    cleanupMemfs();
+    delete process.env.AGENT_CONSOLE_HOME;
+  });
+
+  const OTHER_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
+
+  /** Loop processes that cancel their turn (`idle`) and exit when told to shut down. */
+  function fakeLoops() {
+    /** While `holdExit` is true a shutdown is only recorded; `release` then completes it. */
+    const stop: { holdExit: boolean; release?: () => void } = { holdExit: false };
+    const children: Array<{ texts: string[]; push: (event: object) => void }> = [];
+    const spawn: SpawnAsUserFn = () => {
+      let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+      let stderrController!: ReadableStreamDefaultController<Uint8Array>;
+      const stdout = new ReadableStream<Uint8Array>({ start(c) { stdoutController = c; } });
+      const stderr = new ReadableStream<Uint8Array>({ start(c) { stderrController = c; } });
+      let resolveExited!: (code: number) => void;
+      const exited = new Promise<number>((resolve) => { resolveExited = resolve; });
+      const texts: string[] = [];
+      const push = (event: object) => stdoutController.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+      let gone = false;
+      const exit = () => {
+        if (gone) return;
+        gone = true;
+        stdoutController.close();
+        stderrController.close();
+        resolveExited(0);
+      };
+      const stdin: FakeFileSink = {
+        write: (chunk) => {
+          const command = JSON.parse(String(chunk)) as { type: string; text?: string };
+          if (command.type === 'user-message') texts.push(command.text ?? '');
+          if (command.type === 'shutdown') {
+            const finish = () => {
+              push({ v: 1, type: 'state', state: 'idle' });
+              exit();
+            };
+            if (stop.holdExit) stop.release = finish;
+            else finish();
+          }
+          return 0;
+        },
+        end: () => 0,
+        flush: () => 0,
+      };
+      children.push({ texts, push });
+      const subprocess: FakeSubprocess = { pid: 7000 + children.length, exited, stdin, stdout, stderr, kill: exit };
+      return toSpawnAsUserResult({ subprocess, stdin, elevated: false });
+    };
+    return { children, spawn, stop };
+  }
+
+  async function busyWorker(
+    queued: PtyNotificationParams[],
+    deferredNotificationRepository?: DeferredWorkerNotificationRepository,
+  ) {
+    const loops = fakeLoops();
+    const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
+    const manager: SessionManager = await module.SessionManager.create({
+      sessionRepository: new SqliteSessionRepository(getDatabase()),
+      db: getDatabase(),
+      ...(deferredNotificationRepository ? { deferredNotificationRepository } : {}),
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      agentManager,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      embeddedAgentManager: {
+        getEmbeddedAgent: (id: string) => [EMBEDDED_DEF, OTHER_DEF].find((d) => d.id === id),
+      },
+      repositoryLookup: defaultRepositoryLookup,
+      repositoryEnvLookup: makeRepositoryEnvLookup({
+        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        getWorktreeIndexNumber: async () => 5,
+      }),
+      executeHookCommand: async () => ({ success: true }),
+      spawnAsUserFn: loops.spawn,
+      ensureMemoryDirFn: async () => undefined,
+      jobQueue: new JobQueue(getDatabase()),
+    });
+    const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(1000, 'testuser', '/home/testuser');
+    const session = await manager.createSession(
+      {
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'queued-branch',
+        embeddedAgentId: EMBEDDED_DEF.id,
+      },
+      { createdBy: owner.id },
+    );
+    const worker = session.workers.find((w) => w.type === 'embedded-agent')!;
+    await manager.activateEmbeddedAgentWorker(session.id, worker.id);
+    expect((await manager.sendEmbeddedAgentUserMessage(session.id, worker.id, 'busy')).ok).toBe(true);
+    for (const [index, params] of queued.entries()) {
+      expect(
+        await manager.deliverWorkerNotification(session.id, worker.id, params, { sourceId: `source-${index}` }),
+      ).toEqual({ ok: true });
+    }
+    const service = manager['embeddedAgentWorkerService'];
+    return { manager, loops, service, sessionId: session.id, workerId: worker.id };
+  }
+
+  const rowsOf = (sessionId: string) =>
+    new SqliteDeferredWorkerNotificationRepository(getDatabase()).listBySession(sessionId);
+
+  /** A stop outside a pause or a deletion, which leaves the queue held. */
+  async function heldWorker() {
+    const context = await busyWorker([messageParams('/messages/q1.md')]);
+    await context.manager.deactivateEmbeddedAgentWorker(context.sessionId, context.workerId);
+    expect(context.service.getHeldNotificationCount(context.workerId)).toBe(1);
+    return context;
+  }
+
+  it('a mid-turn pause stores both in order, and the resume digest carries each once', async () => {
+    const { manager, loops, sessionId, workerId } = await busyWorker([
+      messageParams('/messages/q1.md'),
+      messageParams('/messages/q2.md'),
+    ]);
+
+    await manager.pauseSession(sessionId);
+
+    const rows = await rowsOf(sessionId);
+    expect(rows.map((r) => [r.workerId, r.sourceId])).toEqual([[workerId, 'source-0'], [workerId, 'source-1']]);
+    expect(rows[0].paramsJson).toContain('/messages/q1.md');
+    expect(rows[1].paramsJson).toContain('/messages/q2.md');
+    expect(loops.children[0].texts).toEqual(['busy']);
+
+    await manager.resumeSession(sessionId);
+    await until(() => (loops.children[1]?.texts.length ?? 0) > 0);
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    const readMorePath = `${manager.getPathResolverForSessionId(sessionId)!.getDeferredDir()}/`;
+    const [file] = fs.readdirSync(readMorePath);
+    const digest = fs.readFileSync(`${readMorePath}${file}`, 'utf-8');
+    expect(digest.split('/messages/q1.md')).toHaveLength(2);
+    expect(digest.split('/messages/q2.md')).toHaveLength(2);
+    expect(await rowsOf(sessionId)).toHaveLength(0);
+  });
+
+  // With the production files of 66fdf1f1 this fails at the first assertion:
+  // nothing is stored at the pause.
+  it('an entry that fails to store at a pause is delivered once by the next activation', async () => {
+    const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+    let inserts = 0;
+    const failingOnce: DeferredWorkerNotificationRepository = {
+      insert: (...args) => (inserts++ === 0 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+      listBySession: (sessionId) => real.listBySession(sessionId),
+      countBySession: (sessionId) => real.countBySession(sessionId),
+      deleteByIds: (ids) => real.deleteByIds(ids),
+    };
+    const { manager, loops, service, sessionId, workerId } = await busyWorker(
+      [messageParams('/messages/q1.md'), messageParams('/messages/q2.md')],
+      failingOnce,
+    );
+
+    await manager.pauseSession(sessionId);
+
+    expect((await rowsOf(sessionId)).map((r) => r.sourceId)).toEqual(['source-1']);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    await manager.resumeSession(sessionId);
+    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    await settle();
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await settle();
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(2);
+    expect(loops.children[1].texts.filter((text) => text.includes('/messages/q1.md'))).toHaveLength(1);
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  // The assertions on the replacement process pass with the production files of
+  // cbc1197b too; the stored-kinds assertion failed on 66fdf1f1.
+  it('a kind the pause disposition drops is dropped at the hand-over too', async () => {
+    const { manager, loops, sessionId } = await busyWorker([TIMER_PARAMS, messageParams('/messages/q1.md')]);
+
+    await manager.pauseSession(sessionId);
+
+    expect((await rowsOf(sessionId)).map((r) => r.kind)).toEqual(['internal-message']);
+
+    await manager.resumeSession(sessionId);
+    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    await settle();
+    // `ready` and a turn's end give the replacement the chance to drain its queue.
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await settle();
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('Message from session sender');
+    expect(loops.children[1].texts[0]).not.toContain('timerId=t1');
+  });
+
+  /**
+   * N1 is queued at 10:00, N2 reaches the pausing session directly at 10:01,
+   * and the stopping process exits (handing N1 over) at 10:02.
+   */
+  async function directArrivalBeforeHandOver(
+    beforeExit?: (sessionId: string, workerId: string) => Promise<void>,
+    repository?: DeferredWorkerNotificationRepository,
+  ) {
+    setSystemTime(new Date('2026-01-01T10:00:00.000Z'));
+    const context = await busyWorker([messageParams('/messages/queued.md')], repository);
+    const { manager, loops, sessionId, workerId } = context;
+    loops.stop.holdExit = true;
+    const pausing = manager.pauseSession(sessionId);
+    await until(() => loops.stop.release !== undefined);
+    setSystemTime(new Date('2026-01-01T10:01:00.000Z'));
+    await beforeExit?.(sessionId, workerId);
+    await manager.deliverWorkerNotification(sessionId, workerId, messageParams('/messages/direct.md'), {
+      sourceId: 'direct',
+    });
+    setSystemTime(new Date('2026-01-01T10:02:00.000Z'));
+    loops.stop.release!();
+    await pausing;
+    return context;
+  }
+
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: the handed-over row got the
+  // time of the hand-over (10:02) and sorted after the direct arrival.
+  it('a queued notification is listed before a direct arrival that came after it', async () => {
+    const { manager, loops, sessionId } = await directArrivalBeforeHandOver();
+
+    expect((await rowsOf(sessionId)).map((r) => [r.sourceId, r.createdAt])).toEqual([
+      ['source-0', '2026-01-01T10:00:00.000Z'],
+      ['direct', '2026-01-01T10:01:00.000Z'],
+    ]);
+
+    await manager.resumeSession(sessionId);
+    await until(() => (loops.children[1]?.texts.length ?? 0) > 0);
+    await settle();
+    const deferredDir = manager.getPathResolverForSessionId(sessionId)!.getDeferredDir();
+    const [file] = fs.readdirSync(deferredDir);
+    const digest = fs.readFileSync(`${deferredDir}/${file}`, 'utf-8');
+    expect(digest).toContain('/messages/queued.md');
+    expect(digest.indexOf('/messages/queued.md')).toBeLessThan(digest.indexOf('/messages/direct.md'));
+  });
+
+  // Fails with the production files of cbc1197b: the handed-over row was the
+  // newest, so a row queued after it (`filler-0`) was evicted in its place.
+  // Fails with the production files of 66fdf1f1 too: nothing is handed over.
+  it('with the cap reached, the row evicted is the one queued first', async () => {
+    const repository = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+    const inserted: Array<string | null> = [];
+    const recording: DeferredWorkerNotificationRepository = {
+      insert: (...args) => {
+        inserted.push(args[0].sourceId);
+        return repository.insert(...args);
+      },
+      listBySession: (id) => repository.listBySession(id),
+      countBySession: (id) => repository.countBySession(id),
+      deleteByIds: (ids) => repository.deleteByIds(ids),
+    };
+    const { sessionId } = await directArrivalBeforeHandOver(async (id, workerId) => {
+      // One below the cap, so the direct arrival fills it.
+      for (let i = 0; i < MAX_DEFERRED_NOTIFICATIONS_PER_SESSION - 1; i++) {
+        await repository.insert(
+          {
+            id: `filler-${i}`,
+            sessionId: id,
+            workerId,
+            kind: 'internal-message',
+            sourceId: `filler-${i}`,
+            paramsJson: JSON.stringify(messageParams()),
+            replyToSessionId: null,
+            createdAt: '2026-01-01T10:00:30.000Z',
+          },
+          MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
+        );
+      }
+    }, recording);
+
+    // The queued entry was stored, then evicted.
+    expect(inserted).toContain('source-0');
+    const sources = (await rowsOf(sessionId)).map((r) => r.sourceId);
+    expect(sources).toHaveLength(MAX_DEFERRED_NOTIFICATIONS_PER_SESSION);
+    expect(sources).not.toContain('source-0');
+    expect(sources).toContain('filler-0');
+    expect(sources).toContain('direct');
+  });
+
+  it('a restart to another embedded definition delivers the queue once to the new process', async () => {
+    const { manager, loops, service, sessionId, workerId } = await busyWorker([messageParams('/messages/q1.md')]);
+
+    await manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id);
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await until(() => loops.children[1].texts.length > 0);
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('/messages/q1.md');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('deleting the worker discards its held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    expect(await manager.deleteWorker(sessionId, workerId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('deleting the session discards the held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    expect(await manager.deleteSession(sessionId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('force-deleting a paused session discards what was held before the pause', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+    await manager.pauseSession(sessionId);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    expect(await manager.forceDeleteSession(sessionId)).toBe(true);
+
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  // Failed on 66fdf1f1 only because `getHeldNotificationCount` did not exist there.
+  it('what was held before a pause is delivered once, on the worker activation after the resume', async () => {
+    const { manager, loops, service, sessionId, workerId } = await heldWorker();
+    await manager.pauseSession(sessionId);
+    expect(service.getHeldNotificationCount(workerId)).toBe(1);
+
+    await manager.resumeSession(sessionId);
+    await manager.activateEmbeddedAgentWorker(sessionId, workerId);
+    loops.children[1].push({ v: 1, type: 'ready' });
+    await until(() => loops.children[1].texts.length > 0);
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+
+    expect(loops.children[1].texts).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('/messages/q1.md');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  it('restarting the worker as a terminal agent discards its held notifications', async () => {
+    const { manager, service, sessionId, workerId } = await heldWorker();
+
+    const restarted = await manager.restartAgentWorker(sessionId, workerId, 'fresh', agentManager.getDefaultAgent().id);
+
+    expect(restarted?.type).toBe('agent');
+    expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+});
