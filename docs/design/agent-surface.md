@@ -192,6 +192,7 @@ One further Worker UI cell, for an agent whose command template has no model and
 Known limit: a worker whose model can only be changed by REST shows its stored value but has no control.
 
 The writer takes the session lifecycle lock (holder `parameters`), so a resume, conversion or deletion cannot overlap it: a conversion's rollback writes its snapshot of the worker rows back and would silently undo a change made in that window. While the lock is held the PATCH answers 409 `session_conversion_conflict`, and the dialog says the session is busy and keeps the entered value. A restart does not take the lock: an edit made during a same-agent restart is accepted and kept on the replacement worker, and applies from the following start.
+Pause does not take the lock either, so the writer checks for it: a write during an in-flight pause is refused with 409 `session_pausing`.
 
 ### Non-goals
 

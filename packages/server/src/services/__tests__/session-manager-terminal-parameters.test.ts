@@ -19,7 +19,7 @@ import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { createTestSessionRepository } from '../../__tests__/utils/test-session-repository.js';
 import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { sweepOrphanProcesses } from '../orphan-process-sweeper.js';
-import { SessionConversionConflictError, ValidationError } from '../../lib/errors.js';
+import { SessionConversionConflictError, SessionPausingError, ValidationError } from '../../lib/errors.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 
@@ -170,11 +170,28 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       expect(await persistedWorker(sessionId, workerId)).toMatchObject({ name: 'Renamed', model: 'opus-x' });
     });
 
-    it('restores the previous values and broadcasts nothing when the save fails', async () => {
+    /** Make the next save hang until `fail` is called; later saves go through. */
+    function holdNextSave() {
+      const save = sessionRepository.save.bind(sessionRepository);
+      const held = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      sessionRepository.save = () => {
+        sessionRepository.save = save;
+        entered.resolve();
+        return held.promise;
+      };
+      return {
+        entered: entered.promise,
+        fail: () => held.reject(new Error('disk full')),
+        release: () => held.resolve(),
+      };
+    }
+
+    it('restores the previous values and publishes the restored session when the save fails', async () => {
       const manager = await createManager();
       const agent = await registerEffortAgent();
       const { sessionId, workerId } = await createQuickSession(manager, agent.id, 'opus-x');
-      const onSessionUpdated = mock(() => {});
+      const onSessionUpdated = mock((_session: Session) => {});
       manager.setSessionLifecycleCallbacks({ onSessionUpdated });
       const save = sessionRepository.save.bind(sessionRepository);
       sessionRepository.save = async () => {
@@ -185,14 +202,61 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
         manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-y', reasoningEffort: 'high' }),
       ).rejects.toThrow('disk full');
 
-      expect(onSessionUpdated).not.toHaveBeenCalled();
-      const inMemory = agentWorkerOf(manager.getSession(sessionId)!);
-      expect(inMemory.model).toBe('opus-x');
-      expect(inMemory).not.toHaveProperty('reasoningEffort');
+      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      const published = agentWorkerOf(onSessionUpdated.mock.calls[0]![0]);
+      for (const current of [published, agentWorkerOf(manager.getSession(sessionId)!)]) {
+        expect(current.model).toBe('opus-x');
+        expect(current).not.toHaveProperty('reasoningEffort');
+      }
 
       sessionRepository.save = save;
       await manager.renameWorker(sessionId, workerId, 'Renamed');
       expect(await persistedWorker(sessionId, workerId)).toMatchObject({ model: 'opus-x', reasoningEffort: null });
+    });
+
+    it.each([
+      { restartedAs: 'the same agent', differentAgent: false, expected: 'opus-x' },
+      { restartedAs: 'a different agent', differentAgent: true, expected: null },
+    ])('leaves no refused value on a worker restarted as $restartedAs during the failed save', async (row) => {
+      const manager = await createManager();
+      const other = await registerEffortAgent();
+      const { sessionId, workerId } = await createQuickSession(manager, CLAUDE_CODE_AGENT_ID, 'opus-x');
+      const onSessionUpdated = mock((_session: Session) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionUpdated });
+      const held = holdNextSave();
+      const write = manager.setTerminalAgentParameters(sessionId, workerId, { model: 'opus-y' });
+
+      await manager.restartAgentWorker(sessionId, workerId, 'fresh', row.differentAgent ? other.id : undefined);
+      held.fail();
+      await expect(write).rejects.toThrow('disk full');
+
+      expect(agentWorkerOf(manager.getSession(sessionId)!).model ?? null).toBe(row.expected);
+      expect((await persistedWorker(sessionId, workerId)).model).toBe(row.expected);
+      expect(agentWorkerOf(onSessionUpdated.mock.calls.at(-1)![0]).model ?? null).toBe(row.expected);
+    });
+
+    it('refuses a write while the session is pausing and leaves the stored row alone', async () => {
+      const manager = await createManager();
+      const session = await createWorktreeSession(manager);
+      const workerId = agentWorkerOf(session).id;
+      const onSessionUpdated = mock((_session: Session) => {});
+      manager.setSessionLifecycleCallbacks({ onSessionUpdated });
+      const held = holdNextSave();
+      const pause = manager.pauseSession(session.id);
+      await held.entered;
+      expect(manager.isPausing(session.id)).toBe(true);
+
+      await expect(
+        manager.setTerminalAgentParameters(session.id, workerId, { model: 'opus-x' }),
+      ).rejects.toBeInstanceOf(SessionPausingError);
+
+      expect(agentWorkerOf(manager.getSession(session.id)!)).not.toHaveProperty('model');
+      expect((await persistedWorker(session.id, workerId)).model).toBeNull();
+      expect(onSessionUpdated).not.toHaveBeenCalled();
+      expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
+      manager.releaseSessionLifecycleLock(session.id);
+      held.release();
+      await pause;
     });
 
     it('refuses a plain terminal worker, an embedded-agent worker and an unknown id', async () => {

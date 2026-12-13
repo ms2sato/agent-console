@@ -12,7 +12,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import * as v from 'valibot';
 import { Hono } from 'hono';
-import type { WSContext } from 'hono/ws';
+import { defineWebSocketHelper, WSContext, type WSEvents } from 'hono/ws';
 
 import {
   setupTestEnvironment,
@@ -40,25 +40,29 @@ describe('Client-Server Boundary: terminal agent model override (Issue #2410)', 
     await cleanupTestEnvironment();
   });
 
-  /** Connect one recording client to the real `/ws/app` handler. */
+  /** Connect one recording client to the real `/ws/app` route, guards included. */
   async function connectAppClient(): Promise<void> {
     frames = [];
-    let appHandler: ((c: unknown) => unknown) | undefined;
-    const upgrade = ((createEvents: (c: unknown) => unknown) => {
-      appHandler ??= createEvents;
-      return () => new Response();
-    }) as unknown as Parameters<typeof setupWebSocketRoutes>[1];
-    await setupWebSocketRoutes(new Hono(), upgrade, ctx);
-    const events = appHandler!({ req: { param: () => '' }, get: () => undefined }) as {
-      onOpen: (event: Event, ws: WSContext) => void;
-    };
-    const socket = {
-      send: (data: string) => frames.push(data),
-      close: () => {},
-      readyState: 1,
-      raw: {},
-    } as unknown as WSContext;
-    events.onOpen(new Event('open'), socket);
+    let events: WSEvents | undefined;
+    const upgradeWebSocket = defineWebSocketHelper((_c, routeEvents) => {
+      events = routeEvents;
+      return new Response();
+    });
+    const wsApp = new Hono();
+    await setupWebSocketRoutes(wsApp, upgradeWebSocket, ctx);
+    await wsApp.request('/ws/app');
+    if (!events?.onOpen) throw new Error('/ws/app did not reach the upgrade');
+    events.onOpen(
+      new Event('open'),
+      new WSContext({
+        send: (data) => {
+          if (typeof data === 'string') frames.push(data);
+        },
+        close: () => {},
+        readyState: 1,
+        raw: {},
+      }),
+    );
   }
 
   /** The agent worker in the newest `session-updated` frame, parsed as the client parses it. */

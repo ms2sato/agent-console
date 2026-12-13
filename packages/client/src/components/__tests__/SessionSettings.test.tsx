@@ -3,6 +3,7 @@
 // Schema-level wire validation lives in packages/integration/src/.
 // Adding a new derived field requires updating BOTH places.
 import { describe, it, expect, mock, beforeEach, afterEach } from 'bun:test';
+import { useState } from 'react';
 import { screen, fireEvent, waitFor, act, cleanup, render } from '@testing-library/react';
 import { createRootRoute, createRouter, createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -685,23 +686,23 @@ describe('SessionSettings "Model..." item', () => {
 
   /** Renders, waits for both agent registries, then opens the settings menu. */
   async function openMenuFor(workers: Session['workers']) {
-    const session = {
-      id: 'session-1',
-      type: 'worktree',
-      workers,
-      status: 'active',
-    } as Session;
-    const { queryClient } = await renderWithRouterAndContext(
-      <SessionSettings
-        sessionId="session-1"
-        repositoryId="repo-1"
-        currentBranch="b"
-        worktreePath="/p"
-        isMainWorktree={false}
-        session={session}
-      />,
-      createMockDeletionTasks(),
-    );
+    let setWorkers: (next: Session['workers']) => void = () => {};
+    function Harness() {
+      const [current, setCurrent] = useState(workers);
+      setWorkers = setCurrent;
+      const session = { id: 'session-1', type: 'worktree', workers: current, status: 'active' } as Session;
+      return (
+        <SessionSettings
+          sessionId="session-1"
+          repositoryId="repo-1"
+          currentBranch="b"
+          worktreePath="/p"
+          isMainWorktree={false}
+          session={session}
+        />
+      );
+    }
+    const { queryClient } = await renderWithRouterAndContext(<Harness />, createMockDeletionTasks());
     await waitFor(() =>
       expect(queryClient.getQueryCache().getAll().filter((q) => q.state.status === 'success').length).toBeGreaterThanOrEqual(2),
     );
@@ -709,6 +710,7 @@ describe('SessionSettings "Model..." item', () => {
     await act(async () => {
       fireEvent.click(screen.getByTitle('Session settings'));
     });
+    return { update: (next: Session['workers']) => act(() => setWorkers(next)) };
   }
 
   const modelItem = () => screen.queryByRole('button', { name: 'Model...' });
@@ -723,6 +725,24 @@ describe('SessionSettings "Model..." item', () => {
 
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain('Model: opus');
+  });
+
+  it.each([
+    ['replaced by another terminal agent worker', [createTerminalAgentWorker({ id: 'other' })]],
+    ['removed', []],
+  ])('closes the dialog for good when its worker is %s', async (_case, next) => {
+    const original = createTerminalAgentWorker();
+    const { update } = await openMenuFor([original]);
+    await act(async () => {
+      fireEvent.click(modelItem()!);
+    });
+    await screen.findByRole('dialog');
+
+    update(next);
+    await waitFor(() => expect(screen.queryByRole('dialog') === null).toBe(true));
+
+    update([original]);
+    expect(screen.queryByRole('dialog') === null).toBe(true);
   });
 
   it('is not offered when the Restart target is an embedded agent beside a terminal agent', async () => {

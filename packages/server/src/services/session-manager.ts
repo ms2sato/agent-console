@@ -29,6 +29,7 @@ import type {
 } from '../repositories/persisted-types.js';
 import type {
   InternalWorker,
+  InternalAgentWorker,
   InternalPtyWorker,
   WorkerCallbacks,
   RestoreInfo,
@@ -1720,6 +1721,10 @@ export class SessionManager {
       throw new SessionConversionConflictError(sessionId, 'a resume, conversion or deletion is in progress');
     }
     try {
+      // Pause does not take the lock above, and saves the session itself.
+      if (this.isPausing(sessionId)) {
+        throw new SessionPausingError(sessionId);
+      }
       const normalized = normalizeTerminalAgentParameterPatch(patch);
       const agent = validateTerminalAgentParameters(normalized, {
         agentId: worker.agentId,
@@ -1735,8 +1740,7 @@ export class SessionManager {
       try {
         await this.persistSession(session);
       } catch (error) {
-        // A refused write must not reach the next spawn or a later save.
-        Object.assign(worker, previous);
+        await this.rollBackTerminalAgentParameters(sessionId, worker, previous);
         throw error;
       }
       this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
@@ -1744,6 +1748,37 @@ export class SessionManager {
       return this.workerManager.toPublicWorker(worker);
     } finally {
       this.releaseSessionLifecycleLock(sessionId);
+    }
+  }
+
+  /**
+   * Undo a parameter write whose save failed, so the refused values reach
+   * neither a spawn nor the stored row, and publish what is now current.
+   */
+  private async rollBackTerminalAgentParameters(
+    sessionId: string,
+    written: InternalAgentWorker,
+    previous: Pick<InternalAgentWorker, 'model' | 'reasoningEffort'>,
+  ): Promise<void> {
+    Object.assign(written, previous);
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    // A same-agent restart during the save copied the refused values onto a
+    // new object. A restart to another agent reset them, and stays reset.
+    const occupant = session.workers.get(written.id);
+    if (occupant?.type === 'agent' && occupant.agentId === written.agentId) {
+      Object.assign(occupant, previous);
+    }
+    this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
+
+    // That restart, or any other save meanwhile, may have stored the refused
+    // values. Not during a pause, which saves the session itself.
+    if (this.isPausing(sessionId)) return;
+    try {
+      await this.persistSession(session);
+    } catch (err) {
+      logger.warn({ sessionId, workerId: written.id, err }, 'Failed to save the restored agent parameters');
     }
   }
 

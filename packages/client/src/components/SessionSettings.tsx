@@ -74,6 +74,14 @@ export function SessionSettings({
     repositoryId,
   );
   const modelWorker = useModelMenuWorker(session?.workers ?? []);
+  const [modelDialogWorkerId, setModelDialogWorkerId] = useState<string>();
+
+  // The Model dialog belongs to the worker it was opened for. Closing it during
+  // render (not only hiding it) keeps it from ever saving to another worker, or
+  // reappearing later by itself.
+  if (activeDialog === 'model' && modelWorker?.id !== modelDialogWorkerId) {
+    setActiveDialog(null);
+  }
 
   const handleMenuAction = (action: MenuAction) => {
     if (action === 'convert-to-shared') {
@@ -84,6 +92,7 @@ export function SessionSettings({
       });
       return;
     }
+    if (action === 'model') setModelDialogWorkerId(modelWorker?.id);
     setActiveDialog(action);
   };
 

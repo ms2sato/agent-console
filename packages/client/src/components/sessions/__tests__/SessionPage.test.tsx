@@ -1331,7 +1331,7 @@ describe('SessionPage status bar model line (Issue #2410)', () => {
     routeFetch([target, second], {}, PARAMETER_AGENTS);
     await renderSessionPage(sessionStopTasksValue, 'second');
 
-    await waitFor(() => expect(screen.getByText('Model: default')).toBeTruthy());
+    await waitFor(() => expect(screen.queryByText('Model: default') !== null).toBe(true));
     expect(screen.queryByText('Model: opus')).toBeNull();
 
     const appSocket = MockWebSocket.getInstances().find(ws => ws.url.includes('/ws/app'));
@@ -1343,14 +1343,14 @@ describe('SessionPage status bar model line (Issue #2410)', () => {
       })));
     });
 
-    await waitFor(() => expect(screen.getByText('Model: haiku')).toBeTruthy());
+    await waitFor(() => expect(screen.queryByText('Model: haiku') !== null).toBe(true));
   });
 
   it('shows the stored value of the worker whose tab is active', async () => {
     routeFetch([target, second], {}, PARAMETER_AGENTS);
     await renderSessionPage(sessionStopTasksValue, 'first');
 
-    await waitFor(() => expect(screen.getByText('Model: opus')).toBeTruthy());
+    await waitFor(() => expect(screen.queryByText('Model: opus') !== null).toBe(true));
     expect(screen.queryByText('Model: default')).toBeNull();
   });
 
@@ -1358,6 +1358,6 @@ describe('SessionPage status bar model line (Issue #2410)', () => {
     routeFetch([target], { type: 'quick' }, PARAMETER_AGENTS);
     await renderSessionPage(sessionStopTasksValue, 'first');
 
-    await waitFor(() => expect(screen.getByText('Model: opus')).toBeTruthy());
+    await waitFor(() => expect(screen.queryByText('Model: opus') !== null).toBe(true));
   });
 });

@@ -1699,6 +1699,16 @@ describe('Workers API', () => {
       expect((await patch(sessionId, 'unknown', { model: 'opus-x' })).status).toBe(404);
     });
 
+    it('answers 409 session_pausing while the session is pausing', async () => {
+      const { sessionId, workerId } = await createAgentWorker();
+      sessionManager.isPausing = () => true;
+
+      const res = await patch(sessionId, workerId, { model: 'opus-x' });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'session_pausing' });
+    });
+
     it('answers 409 session_conversion_conflict while the lifecycle lock is held, then 200', async () => {
       const { sessionId, workerId } = await createAgentWorker();
       expect(sessionManager.acquireSessionLifecycleLock(sessionId)).toBe(true);

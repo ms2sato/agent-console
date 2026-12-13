@@ -4,6 +4,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { AgentParameterFields, useAgentParameterCapabilities } from '../agents/AgentParameterFields';
 import { ApiError, updateTerminalAgentWorker } from '../../lib/api';
 
+/** 409 codes that mean "try again later"; their server message is not shown. */
+const SESSION_BUSY_CODES = new Set(['session_conversion_conflict', 'session_pausing']);
+
 const SESSION_BUSY_MESSAGE =
   'This session is busy (resuming, converting or being deleted). Try again in a moment.';
 
@@ -31,7 +34,10 @@ export function TerminalAgentModelDialog({
           </DialogDescription>
         </DialogHeader>
         {/* Mounted only while open, so the fields are prefilled anew each time. */}
-        {worker && <ModelForm key={worker.id} sessionId={sessionId} worker={worker} />}
+        {worker && (
+          // An agent switch keeps the worker id, and a draft typed for the old agent must not survive it.
+          <ModelForm key={`${worker.id}:${worker.agentId}`} sessionId={sessionId} worker={worker} />
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -57,7 +63,7 @@ function ModelForm({ sessionId, worker }: { sessionId: string; worker: AgentWork
         ...(showReasoningEffort ? { reasoningEffort: reasoningEffort.trim() || null } : {}),
       });
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'session_conversion_conflict') {
+      if (err instanceof ApiError && err.code !== undefined && SESSION_BUSY_CODES.has(err.code)) {
         setError(SESSION_BUSY_MESSAGE);
       } else {
         setError(err instanceof Error ? err.message : 'Failed to update worker');

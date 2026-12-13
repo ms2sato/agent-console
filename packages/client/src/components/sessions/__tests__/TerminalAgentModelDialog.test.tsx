@@ -13,7 +13,7 @@ import { completeWireBody } from '../../../test/wire-fixtures';
 
 const originalFetch = globalThis.fetch;
 let patchBodies: unknown[];
-let patchResponse: () => Response;
+let patchResponse: () => Response | Promise<Response>;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(completeWireBody(body)), { status });
@@ -115,10 +115,10 @@ describe('TerminalAgentModelDialog', () => {
     await waitFor(() => expect(patchBodies).toEqual([{ model: null, reasoningEffort: 'high' }]));
   });
 
-  it('shows the busy sentence on a conflict and keeps the entered value', async () => {
+  it.each(['session_conversion_conflict', 'session_pausing'])('shows the busy sentence on a 409 %s and keeps the entered value', async (code) => {
     const user = userEvent.setup();
     patchResponse = () =>
-      json({ error: 'server detail', code: 'session_conversion_conflict' }, 409);
+      json({ error: 'server detail', code }, 409);
     renderDialog(createTerminalAgentWorker());
 
     await user.type(await modelInput(), 'sonnet');
@@ -141,5 +141,46 @@ describe('TerminalAgentModelDialog', () => {
     expect((await screen.findByRole('alert')).textContent).toBe(
       'its continueTemplate has no model placeholder',
     );
+  });
+
+  it('locks the form while a save is pending, unlocks it on failure, and lets a retry succeed', async () => {
+    const user = userEvent.setup();
+    let fail: () => void = () => {};
+    patchResponse = () =>
+      new Promise<Response>((resolve) => {
+        fail = () => resolve(json({ error: 'refused' }, 400));
+      });
+    renderDialog(createTerminalAgentWorker({ agentId: 'with-effort' }));
+
+    const inputs = () =>
+      ['Model', 'Reasoning effort'].map((name) => screen.getByRole<HTMLInputElement>('textbox', { name }));
+    await user.type(await modelInput(), 'sonnet');
+    await user.click(save());
+
+    const pending = await screen.findByRole<HTMLButtonElement>('button', { name: 'Saving...' });
+    expect(pending.disabled).toBe(true);
+    expect(inputs().map((input) => input.disabled)).toEqual([true, true]);
+
+    fail();
+    expect((await screen.findByRole('alert')).textContent).toBe('refused');
+    expect((save() as HTMLButtonElement).disabled).toBe(false);
+    expect(inputs().map((input) => input.disabled)).toEqual([false, false]);
+
+    patchResponse = () => json({ worker: createTerminalAgentWorker() });
+    await user.click(save());
+
+    await waitFor(() => expect(patchBodies.length).toBe(2));
+    await waitFor(() => expect(screen.queryByRole('alert') === null).toBe(true));
+    expect(patchBodies[1]).toEqual({ model: 'sonnet', reasoningEffort: null });
+  });
+
+  it('drops the typed draft when the same worker switches to another agent', async () => {
+    const user = userEvent.setup();
+    const { update } = renderDialog(createTerminalAgentWorker({ model: 'opus' }));
+    await user.type(await modelInput(), '-draft');
+
+    update(createTerminalAgentWorker({ agentId: 'with-effort' }));
+
+    expect((await modelInput()).value).toBe('');
   });
 });
