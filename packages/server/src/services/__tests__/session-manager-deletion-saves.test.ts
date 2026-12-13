@@ -204,6 +204,14 @@ describe('SessionManager: saves that race with a deletion', () => {
   // connection mutex is not first-in, first-out, so a lock requested in the tick
   // the holder releases it overtakes a queued one. That order cannot be forced
   // through the manager, so the save is held by hand before it reaches the DB.
+  //
+  // Reach: removing the wait from `sealWhenIdle` while keeping the seal fails
+  // this test (on its final row check too), no other deletion test here, the
+  // gate's 'takes the snapshot only after every save...', and four tests of
+  // session-manager-pause-saves: 'also waits for a save that starts while it is
+  // waiting', 'commits the pause save last at every offset...', 'does not bring
+  // back a worker whose removal is in flight...' and 'waits for a save that is
+  // in flight when it reaches its snapshot...'.
   it('waits for a save in flight before deleting the row', async () => {
     const manager = await createManager();
     const session = await createSession(manager);
@@ -232,6 +240,7 @@ describe('SessionManager: saves that race with a deletion', () => {
 
   // Fails on f53ece98: the write issued during the deletion was accepted. The
   // rename after the rollback is what fails if the rollback does not unseal.
+  // Reach: removing the unseal on rollback fails this test only.
   it('refuses writes while the row is being deleted, and accepts them again after a rollback', async () => {
     const { manager, session, write, held, release } = await createManagerWithHeldPermissionWrite();
     const writing = write();
