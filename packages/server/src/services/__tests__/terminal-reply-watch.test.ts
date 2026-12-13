@@ -5,6 +5,11 @@
  * `SessionManager` whose PTY output handler calls the per-worker output hook,
  * its activity detector and global activity callback, and the delayed Enter of
  * `writePtyNotification`. The PTY and the clock are fakes.
+ *
+ * With terminal workers judged by state-change events instead (going active
+ * and then idle), every test here fails except the two that expect no reply,
+ * with no output and with output only before the Enter, and the one that
+ * expects no listener after a cancel.
  */
 import { describe, it, expect, beforeEach, afterEach, jest } from 'bun:test';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
@@ -268,6 +273,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
     it('when a conversion past the pause ends the prepare', async () => {
       const { state, sessionId, waiters, prepare } = await setup();
       await prepare();
+      expect(waiters.size).toBe(1);
 
       state.remove(sessionId);
 
@@ -277,6 +283,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
     it('when the session is deleted', async () => {
       const { manager, sessionId, waiters, prepare, ready } = await setup();
       await prepare();
+      expect(waiters.size).toBe(1);
       jest.useRealTimers();
 
       expect(await manager.deleteSession(sessionId)).toBe(true);
@@ -288,6 +295,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
     it('when the worker exits, and it is not ready for that', async () => {
       const { pty, waiters, prepare, ready } = await setup();
       await prepare();
+      expect(waiters.size).toBe(1);
       pty.simulateData('working');
 
       await pty.simulateExit(1);
