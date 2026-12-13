@@ -29,6 +29,14 @@ export const AgentWorkerSchema = v.strictObject({
   agentId: v.string(),
   /** Whether the PTY is running (false when hibernated) */
   activated: v.boolean(),
+  /**
+   * Stored model override, used from this worker's next spawn (resume,
+   * restart, server restart); the running process may be on another model.
+   * Absent = no override (the agent template's default applies).
+   */
+  model: v.optional(v.string()),
+  /** Stored reasoning-effort override; same next-spawn and absence semantics as `model`. */
+  reasoningEffort: v.optional(v.string()),
 });
 
 export const TerminalWorkerSchema = v.strictObject({

@@ -1,3 +1,7 @@
+// NOTE: This test injects schema-derived fields directly via the mock
+// factory and DOES NOT exercise the WebSocket/valibot parse path.
+// Schema-level wire validation lives in packages/integration/src/.
+// Adding a new derived field requires updating BOTH places.
 import { describe, it, expect, mock, beforeEach, afterEach, afterAll, spyOn } from 'bun:test';
 import { screen, cleanup, waitFor, act, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -20,6 +24,7 @@ import {
 } from '@agent-console/shared';
 import { completeWireBody } from '../../../test/wire-fixtures';
 import { recordFocusCalls } from '../../../test/recordFocusCalls';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../../test/terminal-agent-fixtures';
 import { setAuthMode, setCurrentUser, _reset as resetAuth } from '../../../lib/auth';
 
 /**
@@ -92,7 +97,11 @@ function createMockSession(overrides: Partial<Session> = {}): Session {
   } as Session;
 }
 
-function routeFetch(workers: Worker[] = [], sessionOverrides: Partial<Session> = {}): void {
+function routeFetch(
+  workers: Worker[] = [],
+  sessionOverrides: Partial<Session> = {},
+  agents: typeof PARAMETER_AGENTS = [],
+): void {
   mockFetch.mockImplementation((input: RequestInfo | URL) => {
     const url = urlToString(input);
     if (url.includes('/api/sessions/session-1/pause')) {
@@ -124,7 +133,7 @@ function routeFetch(workers: Worker[] = [], sessionOverrides: Partial<Session> =
       return Promise.resolve(jsonResponse({}));
     }
     if (url.includes('/api/agents')) {
-      return Promise.resolve(jsonResponse({ agents: [] }));
+      return Promise.resolve(jsonResponse({ agents }));
     }
     if (url.includes('/api/embedded-agents')) {
       return Promise.resolve(jsonResponse({ embeddedAgents: [] }));
@@ -1283,5 +1292,72 @@ describe('SessionPage orphaned session card (Issue #2295)', () => {
     // fail to render, catching the mutation the array-only loops cannot (Issue #2295 M7).
     expect(screen.getByText("The session's memo.")).toBeTruthy();
     expect(screen.getByText('The git branch and its commits.')).toBeTruthy();
+  });
+});
+
+describe('SessionPage status bar model line (Issue #2410)', () => {
+  let restoreWebSocket: () => void;
+  let originalLocation: Location;
+  let consoleLogSpy: ReturnType<typeof spyOn>;
+  let consoleErrorSpy: ReturnType<typeof spyOn>;
+
+  beforeEach(() => {
+    localStorage.clear();
+    mockFetch.mockReset();
+    originalLocation = window.location;
+    restoreWebSocket = installMockWebSocket();
+    Object.defineProperty(window, 'location', {
+      value: { protocol: 'http:', host: 'localhost:3000' },
+      writable: true,
+    });
+    consoleLogSpy = spyOn(console, 'log').mockImplementation(() => {});
+    consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {});
+    resetWebSocket();
+  });
+
+  afterEach(() => {
+    cleanup();
+    _resetTerminals();
+    restoreWebSocket();
+    Object.defineProperty(window, 'location', { value: originalLocation, writable: true });
+    consoleLogSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+  });
+
+  const target = createTerminalAgentWorker({ id: 'first', name: 'First', model: 'opus' });
+  const second = createTerminalAgentWorker({ id: 'second', name: 'Second' });
+
+  it('shows "default" for the tab of a terminal agent worker that is not the Restart target, then the value a session update carries', async () => {
+    routeFetch([target, second], {}, PARAMETER_AGENTS);
+    await renderSessionPage(sessionStopTasksValue, 'second');
+
+    await waitFor(() => expect(screen.getByText('Model: default')).toBeTruthy());
+    expect(screen.queryByText('Model: opus')).toBeNull();
+
+    const appSocket = MockWebSocket.getInstances().find(ws => ws.url.includes('/ws/app'));
+    act(() => {
+      appSocket!.simulateOpen();
+      appSocket!.simulateMessage(JSON.stringify(completeWireBody({
+        type: 'session-updated',
+        session: createMockSession({ workers: [target, { ...second, model: 'haiku' }] }),
+      })));
+    });
+
+    await waitFor(() => expect(screen.getByText('Model: haiku')).toBeTruthy());
+  });
+
+  it('shows the stored value of the worker whose tab is active', async () => {
+    routeFetch([target, second], {}, PARAMETER_AGENTS);
+    await renderSessionPage(sessionStopTasksValue, 'first');
+
+    await waitFor(() => expect(screen.getByText('Model: opus')).toBeTruthy());
+    expect(screen.queryByText('Model: default')).toBeNull();
+  });
+
+  it('is shown for a quick session too', async () => {
+    routeFetch([target], { type: 'quick' }, PARAMETER_AGENTS);
+    await renderSessionPage(sessionStopTasksValue, 'first');
+
+    await waitFor(() => expect(screen.getByText('Model: opus')).toBeTruthy());
   });
 });

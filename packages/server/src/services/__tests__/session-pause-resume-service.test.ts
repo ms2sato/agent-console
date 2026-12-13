@@ -2247,4 +2247,18 @@ describe('SessionPauseResumeService', () => {
       expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
     });
   });
+
+  describe('the lock held for a parameter write (Issue #2410)', () => {
+    it('excludes a conversion, a deletion and a resume of a session not in memory until released', async () => {
+      const service = new SessionPauseResumeService(createMockDeps());
+
+      expect(service.acquireLifecycleLock('session-1', 'parameters')).toBe(true);
+      expect(service.peekLifecycleLockHolder('session-1')).toBe('parameters');
+      expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
+      expect(service.acquireDeletionLock('session-1')).toBe(false);
+      expect(await service.resumeSession('session-1')).toBeNull();
+      service.releaseLifecycleLock('session-1');
+      expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
+    });
+  });
 });

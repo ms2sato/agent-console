@@ -45,6 +45,21 @@ const quickSession = {
   prepareForConversion: null,
   recoveryState: 'healthy',
 };
+const sessionWithModelOverride = {
+  ...quickSession,
+  workers: [
+    {
+      id: 'worker-1',
+      name: 'Agent',
+      createdAt: '2024-01-01',
+      type: 'agent',
+      agentId: 'agent-1',
+      activated: true,
+      model: 'opus-x',
+      reasoningEffort: 'high',
+    },
+  ],
+};
 const hibernatedSession = {
   ...quickSession,
   status: 'inactive',
@@ -107,9 +122,11 @@ const CASES: Record<AppServerMessage['type'], WireCase> = {
     frame: { type: 'session-created', session: quickSession },
     expects: { callback: 'onSessionCreated', args: [quickSession] },
   },
+  // Carries a terminal agent worker with its stored model override, so the
+  // strict envelope parse has to accept those fields for the callback to fire.
   'session-updated': {
-    frame: { type: 'session-updated', session: quickSession },
-    expects: { callback: 'onSessionUpdated', args: [quickSession] },
+    frame: { type: 'session-updated', session: sessionWithModelOverride },
+    expects: { callback: 'onSessionUpdated', args: [sessionWithModelOverride] },
   },
   'session-deleted': {
     frame: { type: 'session-deleted', sessionId: 'session-1' },

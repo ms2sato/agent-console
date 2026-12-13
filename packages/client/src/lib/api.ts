@@ -431,6 +431,25 @@ export async function updateEmbeddedAgentWorker(
 }
 
 /**
+ * Change a terminal agent worker's stored parameter override, used from its
+ * next spawn. A field left out is kept; `null` clears it.
+ */
+export async function updateTerminalAgentWorker(
+  sessionId: string,
+  workerId: string,
+  update: { model?: string | null; reasoningEffort?: string | null }
+): Promise<WorkerResponse> {
+  const res = await api.sessions[':sessionId'].workers[':workerId'].$patch({
+    param: { sessionId, workerId },
+    json: update,
+  });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to update worker');
+  }
+  return v.parse(WorkerResponseSchema, await res.json());
+}
+
+/**
  * Rename a worker (any type). The server is the source of truth -- it trims
  * and validates the name, and the rename reaches every client through the
  * session-updated broadcast, so callers do not apply the new name locally.

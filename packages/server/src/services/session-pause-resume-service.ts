@@ -141,7 +141,7 @@ export interface SessionPauseResumeDeps {
  * the manager's own in-flight deletion map, not by this lock.
  */
 type LifecycleLock =
-  | { holder: 'resume' | 'conversion' | 'prepare' }
+  | { holder: 'resume' | 'conversion' | 'prepare' | 'parameters' }
   | { holder: 'deletion'; count: number };
 
 export class SessionPauseResumeService {
@@ -160,13 +160,13 @@ export class SessionPauseResumeService {
   constructor(private readonly deps: SessionPauseResumeDeps) {}
 
   /** Acquire the shared session-lifecycle exclusion. False when another holder already has it. */
-  acquireLifecycleLock(id: string, holder: 'resume' | 'conversion' | 'prepare'): boolean {
+  acquireLifecycleLock(id: string, holder: 'resume' | 'conversion' | 'prepare' | 'parameters'): boolean {
     if (this.lifecycleLocks.has(id)) return false;
     this.lifecycleLocks.set(id, { holder });
     return true;
   }
 
-  /** Release the lock a resume, conversion or conversion prepare acquired. */
+  /** Release the lock a resume, conversion, conversion prepare or parameter write acquired. */
   releaseLifecycleLock(id: string): void {
     this.lifecycleLocks.delete(id);
   }
@@ -342,7 +342,7 @@ export class SessionPauseResumeService {
     // one that is being deleted. 'conversion' was handled above.
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
-      logger.warn({ sessionId: id, holder }, 'Resume rejected: a resume or deletion is already in progress');
+      logger.warn({ sessionId: id, holder }, 'Resume rejected: another operation holds the session lifecycle lock');
       return null;
     }
 

@@ -18,18 +18,41 @@ function formatValibotError(issues: v.BaseIssue<unknown>[]): string {
     : firstIssue?.message || 'Validation failed';
 }
 
+/** Parse `value` against `schema`, throwing `ValidationError` with the first issue's message. */
+export function parseOrThrow<TSchema extends v.GenericSchema>(
+  schema: TSchema,
+  value: unknown,
+): v.InferOutput<TSchema> {
+  const result = v.safeParse(schema, value);
+  if (!result.success) {
+    throw new ValidationError(formatValibotError(result.issues));
+  }
+  return result.output as v.InferOutput<TSchema>;
+}
+
 /**
  * Hono-compatible Valibot validation middleware for JSON body.
  * Integrates with Hono's type inference system for end-to-end type safety.
  */
 export function vValidator<TSchema extends v.GenericSchema>(schema: TSchema) {
-  return validator('json', (value) => {
-    const result = v.safeParse(schema, value);
-    if (!result.success) {
-      throw new ValidationError(formatValibotError(result.issues));
-    }
-    return result.output as v.InferOutput<TSchema>;
-  });
+  return validator('json', (value) => parseOrThrow(schema, value));
+}
+
+/**
+ * JSON body middleware for a route whose schema depends on something only the
+ * handler knows. `TInput` types the RPC client's request body; nothing is
+ * validated here, so the handler receives `unknown` and must parse it.
+ */
+export function vDeferredJsonValidator<TInput>(): MiddlewareHandler<
+  Env,
+  string,
+  { in: { json: TInput }; out: { json: unknown } }
+> {
+  return validator('json', (value): unknown => value) as MiddlewareHandler<
+    Env,
+    string,
+    { in: { json: TInput }; out: { json: unknown } }
+  >;
 }
 
 /**

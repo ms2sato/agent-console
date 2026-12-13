@@ -21,7 +21,7 @@ export const AGENT_OPERATIONS = [
   'addWorkerToSession', // add an agent worker to an existing session
   'manageDefinitions', // CRUD on agent definitions
   'restart', // bulk restart of workers with a live process (agent, embedded-agent)
-  'setWorkerParameters', // change a worker's model / reasoning effort / context window mid-run
+  'setWorkerParameters', // change a worker's model / reasoning effort / context window after creation
   'decideMcpServerPermissions', // allow / deny a discovered project-scope MCP server for an embedded-agent worker; claude-sdk only
 ] as const;
 export type AgentOperation = (typeof AGENT_OPERATIONS)[number];

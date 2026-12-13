@@ -1,8 +1,14 @@
+// NOTE: This test injects schema-derived fields directly via the mock
+// factory and DOES NOT exercise the WebSocket/valibot parse path.
+// Schema-level wire validation lives in packages/integration/src/.
+// Adding a new derived field requires updating BOTH places.
 import { describe, it, expect, mock, afterEach } from 'bun:test';
 import { render, screen, cleanup, fireEvent, act } from '@testing-library/react';
 import { QuickSessionSettings } from '../QuickSessionSettings';
 import { SessionStopTasksContext } from '../../contexts/root-contexts';
 import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks';
+import type { Session } from '@agent-console/shared';
+import { createTerminalAgentWorker } from '../../test/terminal-agent-fixtures';
 
 afterEach(() => {
   cleanup();
@@ -55,5 +61,23 @@ describe('QuickSessionSettings / stopDisabled threading (Issue #1247)', () => {
 
     const stopButton = screen.getByRole('button', { name: /Stop Session/ });
     expect((stopButton as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe('QuickSessionSettings menu', () => {
+  it('has no "Model..." item even for a session with a terminal agent worker', async () => {
+    const session = {
+      id: 'session-1',
+      type: 'quick',
+      workers: [createTerminalAgentWorker({ model: 'opus' })],
+    } as Session;
+    renderQuickSessionSettings({ session });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Session settings' }));
+    });
+
+    expect(screen.getByRole('button', { name: /Stop Session/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Model...' })).toBeNull();
   });
 });

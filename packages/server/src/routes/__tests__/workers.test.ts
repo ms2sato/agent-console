@@ -1636,6 +1636,87 @@ describe('Workers API', () => {
   });
 
   // ===========================================================================
+  describe('PATCH /api/sessions/:sessionId/workers/:workerId on a terminal agent worker (Issue #2410)', () => {
+    async function createAgentWorker() {
+      const session = await sessionManager.createSession(
+        { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      return { sessionId: session.id, workerId: session.workers.find((w) => w.type === 'agent')!.id };
+    }
+
+    function patch(sessionId: string, workerId: string, body: unknown) {
+      return app.request(`/api/sessions/${sessionId}/workers/${workerId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    }
+
+    it('sets and clears the model and returns the worker', async () => {
+      const { sessionId, workerId } = await createAgentWorker();
+
+      const set = await patch(sessionId, workerId, { model: 'opus-x' });
+      expect(set.status).toBe(200);
+      expect(await set.json()).toMatchObject({ worker: { id: workerId, type: 'agent', model: 'opus-x' } });
+
+      const cleared = await patch(sessionId, workerId, { model: null });
+      expect(cleared.status).toBe(200);
+      expect(((await cleared.json()) as { worker: object }).worker).not.toHaveProperty('model');
+    });
+
+    it('answers 400 for a value the agent cannot take', async () => {
+      const { sessionId, workerId } = await createAgentWorker();
+
+      const res = await patch(sessionId, workerId, { reasoningEffort: 'high' });
+
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain('"reasoningEffort"');
+    });
+
+    it.each([
+      [{}],
+      [{ autoCompaction: true }],
+      [{ model: 'opus-x', contextWindowTokens: 1000 }],
+      [{ model: 7 }],
+    ])('answers 400 for the body %j (strict schema)', async (body) => {
+      const { sessionId, workerId } = await createAgentWorker();
+
+      expect((await patch(sessionId, workerId, body)).status).toBe(400);
+    });
+
+    it('answers 404 for a plain terminal worker', async () => {
+      const { sessionId } = await createAgentWorker();
+      const terminal = await sessionManager.createWorker(sessionId, { type: 'terminal' });
+
+      expect((await patch(sessionId, terminal!.id, { reasoningEffort: 'high' })).status).toBe(404);
+    });
+
+    it('answers 404 for a session that is not in memory and for an unknown worker', async () => {
+      const { sessionId } = await createAgentWorker();
+
+      expect((await patch('not-in-memory', 'w', { model: 'opus-x' })).status).toBe(404);
+      expect((await patch(sessionId, 'unknown', { model: 'opus-x' })).status).toBe(404);
+    });
+
+    it('answers 409 session_conversion_conflict while the lifecycle lock is held, then 200', async () => {
+      const { sessionId, workerId } = await createAgentWorker();
+      expect(sessionManager.acquireSessionLifecycleLock(sessionId)).toBe(true);
+
+      const res = await patch(sessionId, workerId, { model: 'opus-x' });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        code: 'session_conversion_conflict',
+        error: expect.stringContaining('a resume, conversion or deletion is in progress'),
+      });
+
+      sessionManager.releaseSessionLifecycleLock(sessionId);
+      expect((await patch(sessionId, workerId, { model: 'opus-x' })).status).toBe(200);
+    });
+  });
+
+  // ===========================================================================
   // POST /api/sessions/:sessionId/workers/:workerId/restart
   // ===========================================================================
 

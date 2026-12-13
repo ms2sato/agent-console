@@ -47,6 +47,7 @@ import {
   validateEmbeddedAgentParameterOverride,
   type EmbeddedAgentParameterOverrideCreateInput,
 } from './embedded-agent-model-params.js';
+import { validateTerminalAgentParameters } from './terminal-agent-model-params.js';
 import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntentPreference } from './startup-intent.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import type { InterSessionMessageService } from './inter-session-message-service.js';
@@ -240,48 +241,11 @@ export class WorkerLifecycleManager {
       // relied on by callers upstream of this method that do not
       // pre-validate agentId existence (e.g. POST /api/sessions), and
       // fixing it is out of scope for this Issue.
-      if (request.model !== undefined || request.reasoningEffort !== undefined) {
-        const resolvedAgentId = request.agentId ?? CLAUDE_CODE_AGENT_ID;
-        const resolvedAgent = this.deps.agentManager.getAgent(resolvedAgentId);
-        if (!resolvedAgent) {
-          throw new ValidationError(`Agent not found: ${resolvedAgentId}`);
-        }
-        const getCapabilities = this.deps.getAgentParameterCapabilitiesImpl ?? getAgentParameterCapabilities;
-        const capabilities = getCapabilities(resolvedAgent);
-        // Empty-string model/reasoningEffort is intentionally NOT rejected here
-        // (unlike the embedded-agent branch): the command template's
-        // optional-argument model/effort placeholders (template.ts's POSIX
-        // ${var:+word}-style semantics) expand an empty override to nothing,
-        // same as an absent one -- no wrong behavior results. Terminal agents
-        // also always reject contextWindowTokens (kind-level, below), so
-        // there is no companion invariant here for an empty model to silently
-        // satisfy. The embedded branch rejects empty specifically to protect
-        // that invariant (agent-surface.md Ruling 4 / R4d).
-        // The placeholder's literal spelling is deliberately not quoted here
-        // -- the static sweep keeps that string in its single writer module
-        // (agent-parameter-capabilities.ts); do not "helpfully" restore it.
-        if (request.model !== undefined && !capabilities.model) {
-          throw new ValidationError(
-            `Agent "${resolvedAgent.name}" (${resolvedAgent.id}) does not support the "model" parameter -- its command template has no model template placeholder (e.g. {{ model...}}).`,
-          );
-        }
-        if (request.reasoningEffort !== undefined && !capabilities.reasoningEffort) {
-          throw new ValidationError(
-            `Agent "${resolvedAgent.name}" (${resolvedAgent.id}) does not support the "reasoningEffort" parameter -- its command template has no effort template placeholder (e.g. {{ effort...}}).`,
-          );
-        }
-      }
-
-      // contextWindowTokens is an embedded-agent-only concept
-      // (agent-surface.md Ruling 4) -- terminal agents have no repository-side
-      // context-window notion at all. This is a kind-level rejection (any
-      // presence is invalid), not a per-agent capability-table row, so it is
-      // gated independently of the model/reasoningEffort block above.
-      if (request.contextWindowTokens !== undefined) {
-        throw new ValidationError(
-          'Agent workers do not support the "contextWindowTokens" parameter -- it is embedded-agent-only (agent-surface.md Ruling 4).',
-        );
-      }
+      validateTerminalAgentParameters(request, {
+        agentId: request.agentId ?? CLAUDE_CODE_AGENT_ID,
+        getAgent: (id) => this.deps.agentManager.getAgent(id),
+        getCapabilities: this.deps.getAgentParameterCapabilitiesImpl ?? getAgentParameterCapabilities,
+      });
 
       const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
       const username = await this.deps.resolveSpawnUsername(session.createdBy);

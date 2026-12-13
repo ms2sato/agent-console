@@ -1,3 +1,7 @@
+// NOTE: This test injects schema-derived fields directly via the mock
+// factory and DOES NOT exercise the WebSocket/valibot parse path.
+// Schema-level wire validation lives in packages/integration/src/.
+// Adding a new derived field requires updating BOTH places.
 import { describe, it, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { screen, fireEvent, waitFor, act, cleanup, render } from '@testing-library/react';
 import { createRootRoute, createRouter, createMemoryHistory, RouterProvider } from '@tanstack/react-router';
@@ -9,6 +13,7 @@ import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks'
 import type { Session } from '@agent-console/shared';
 import { completeWireBody } from '../../test/wire-fixtures';
 import { setCurrentUser, _reset as resetAuth } from '../../lib/auth';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../test/terminal-agent-fixtures';
 
 // Helper to create mock Response
 function createMockResponse(body: unknown, options: { status?: number; ok?: boolean } = {}) {
@@ -651,5 +656,103 @@ describe('SessionSettings - Convert to shared session visibility', () => {
       fireEvent.click(screen.getByText('Convert to shared session...'));
     });
     expect(onRequestConvertToShared).toHaveBeenCalledWith(expect.objectContaining({ hasAgentWorker: true }));
+  });
+});
+
+describe('SessionSettings "Model..." item', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    const fetchStub = mock((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const respond = (body: unknown, status = 200) =>
+        Promise.resolve(new Response(JSON.stringify(completeWireBody(body)), { status }));
+      if (init?.method === 'PATCH') {
+        return respond({ error: 'its continueTemplate has no model placeholder' }, 400);
+      }
+      if (url.includes('/pr-link')) return Promise.resolve(prLinkResponse);
+      if (url.includes('/embedded-agents')) return respond({ embeddedAgents: [] });
+      if (url.includes('/agents')) return respond({ agents: PARAMETER_AGENTS });
+      return respond({}, 404);
+    });
+    globalThis.fetch = Object.assign(fetchStub, { preconnect: () => {} }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    cleanup();
+  });
+
+  /** Renders, waits for both agent registries, then opens the settings menu. */
+  async function openMenuFor(workers: Session['workers']) {
+    const session = {
+      id: 'session-1',
+      type: 'worktree',
+      workers,
+      status: 'active',
+    } as Session;
+    const { queryClient } = await renderWithRouterAndContext(
+      <SessionSettings
+        sessionId="session-1"
+        repositoryId="repo-1"
+        currentBranch="b"
+        worktreePath="/p"
+        isMainWorktree={false}
+        session={session}
+      />,
+      createMockDeletionTasks(),
+    );
+    await waitFor(() =>
+      expect(queryClient.getQueryCache().getAll().filter((q) => q.state.status === 'success').length).toBeGreaterThanOrEqual(2),
+    );
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    await act(async () => {
+      fireEvent.click(screen.getByTitle('Session settings'));
+    });
+  }
+
+  const modelItem = () => screen.queryByRole('button', { name: 'Model...' });
+  const embedded = { id: 'embedded', type: 'embedded-agent', embeddedAgentId: 'e1' } as Session['workers'][number];
+
+  it('is offered for a terminal agent Restart target and opens the dialog for it', async () => {
+    await openMenuFor([createTerminalAgentWorker({ model: 'opus' })]);
+
+    await act(async () => {
+      fireEvent.click(modelItem()!);
+    });
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('Model: opus');
+  });
+
+  it('is not offered when the Restart target is an embedded agent beside a terminal agent', async () => {
+    await openMenuFor([embedded, createTerminalAgentWorker()]);
+
+    expect(screen.getByRole('button', { name: /Restart Session/ })).toBeTruthy();
+    expect(modelItem()).toBeNull();
+  });
+
+  it('is not offered for an agent whose templates take no parameter', async () => {
+    await openMenuFor([createTerminalAgentWorker({ agentId: 'no-params' })]);
+
+    expect(screen.getByRole('button', { name: /Restart Session/ })).toBeTruthy();
+    expect(modelItem()).toBeNull();
+  });
+
+  it('is offered when only continueTemplate lacks the placeholder, and the save shows the refusal', async () => {
+    await openMenuFor([createTerminalAgentWorker({ agentId: 'resume-drops-model' })]);
+    await act(async () => {
+      fireEvent.click(modelItem()!);
+    });
+
+    const input = await screen.findByRole('textbox', { name: 'Model' });
+    fireEvent.change(input, { target: { value: 'sonnet' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    });
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'its continueTemplate has no model placeholder',
+    );
   });
 });

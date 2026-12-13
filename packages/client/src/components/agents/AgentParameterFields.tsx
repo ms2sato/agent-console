@@ -62,6 +62,25 @@ function findEntry(
 }
 
 /**
+ * The parameter capabilities of the selected agent: the one rule deciding which
+ * fields `AgentParameterFields` shows. `undefined` while nothing is selected or
+ * the selection does not resolve in the loaded directory.
+ */
+export function useAgentParameterCapabilities(
+  selection: AgentSelection | undefined,
+  getCapabilitiesImpl: (entry: AgentDirectoryEntry) => AgentParameterCapabilitiesByKind = getAgentParameterCapabilitiesFor
+): AgentParameterCapabilitiesByKind | undefined {
+  const { entries } = useAgentDirectory();
+  const entry = selection ? findEntry(entries, selection) : undefined;
+  return entry && getCapabilitiesImpl(entry);
+}
+
+/** Whether `AgentParameterFields` shows at least one field for these capabilities. */
+export function hasParameterField(capabilities: AgentParameterCapabilitiesByKind): boolean {
+  return capabilities.model || capabilities.reasoningEffort;
+}
+
+/**
  * Renders "Model" / "Reasoning effort" / "Context window (tokens)" inputs,
  * gated by the currently-selected agent's actual parameter capability (see
  * docs/design/agent-surface.md "Model & Reasoning-Effort Parameters" and
@@ -95,17 +114,13 @@ export function AgentParameterFields({
   onReasoningEffortChange,
   onContextWindowTokensChange,
   contextWindowTokensError,
-  getCapabilitiesImpl = getAgentParameterCapabilitiesFor,
+  getCapabilitiesImpl,
   disabled = false,
 }: AgentParameterFieldsProps) {
-  const { entries } = useAgentDirectory();
+  const capabilities = useAgentParameterCapabilities(selection, getCapabilitiesImpl);
+  if (!capabilities || !hasParameterField(capabilities)) return null;
 
-  const entry = selection ? findEntry(entries, selection) : undefined;
-  if (!entry) return null;
-
-  const capabilities = getCapabilitiesImpl(entry);
   const { model: showModel, reasoningEffort: showReasoningEffort } = capabilities;
-  if (!showModel && !showReasoningEffort) return null;
 
   const showContextWindowTokens = capabilities.contextWindowTokens && !!model?.trim();
 

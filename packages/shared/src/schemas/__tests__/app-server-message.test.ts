@@ -48,7 +48,9 @@ import type { WorkerMessage } from '../message';
 type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type WorkerBaseKeys = 'id' | 'name' | 'createdAt';
 export type _WorkerBaseKeys = Assert<Equals<keyof WorkerBase, WorkerBaseKeys>>;
-export type _AgentWorkerKeys = Assert<Equals<keyof AgentWorker, WorkerBaseKeys | 'type' | 'agentId' | 'activated'>>;
+export type _AgentWorkerKeys = Assert<
+  Equals<keyof AgentWorker, WorkerBaseKeys | 'type' | 'agentId' | 'activated' | 'model' | 'reasoningEffort'>
+>;
 export type _TerminalWorkerKeys = Assert<Equals<keyof TerminalWorker, WorkerBaseKeys | 'type' | 'activated'>>;
 export type _GitDiffWorkerKeys = Assert<Equals<keyof GitDiffWorker, WorkerBaseKeys | 'type' | 'baseCommit'>>;
 export type _FileViewerWorkerKeys = Assert<Equals<keyof FileViewerWorker, WorkerBaseKeys | 'type'>>;

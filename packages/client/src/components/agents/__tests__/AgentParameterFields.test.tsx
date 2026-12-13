@@ -2,7 +2,7 @@ import { describe, it, expect, mock, afterEach, afterAll } from 'bun:test';
 import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AgentParameterCapabilitiesByKind } from '@agent-console/shared';
-import { AgentParameterFields } from '../AgentParameterFields';
+import { AgentParameterFields, hasParameterField } from '../AgentParameterFields';
 import { agentKeys, embeddedAgentKeys } from '../../../lib/query-keys';
 import { completeWireBody } from '../../../test/wire-fixtures';
 
@@ -584,5 +584,14 @@ describe('AgentParameterFields', () => {
       });
       expect((screen.getByPlaceholderText('e.g. opus') as HTMLInputElement).disabled).toBe(false);
     });
+  });
+});
+
+describe('hasParameterField', () => {
+  it('is true when at least one of model and reasoning effort is shown', () => {
+    const none = { model: false, reasoningEffort: false, contextWindowTokens: false };
+    expect(hasParameterField(none)).toBe(false);
+    expect(hasParameterField({ ...none, model: true })).toBe(true);
+    expect(hasParameterField({ ...none, reasoningEffort: true })).toBe(true);
   });
 });

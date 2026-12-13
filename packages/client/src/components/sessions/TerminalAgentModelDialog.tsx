@@ -1,0 +1,94 @@
+import { useState, type FormEvent } from 'react';
+import type { AgentWorker } from '@agent-console/shared';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
+import { AgentParameterFields, useAgentParameterCapabilities } from '../agents/AgentParameterFields';
+import { ApiError, updateTerminalAgentWorker } from '../../lib/api';
+
+const SESSION_BUSY_MESSAGE =
+  'This session is busy (resuming, converting or being deleted). Try again in a moment.';
+
+export interface TerminalAgentModelDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  sessionId: string;
+  /** The stored values shown come from this object, so pass the live session's worker. */
+  worker: AgentWorker | undefined;
+}
+
+export function TerminalAgentModelDialog({
+  open,
+  onOpenChange,
+  sessionId,
+  worker,
+}: TerminalAgentModelDialogProps) {
+  return (
+    <Dialog open={open && worker !== undefined} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Model</DialogTitle>
+          <DialogDescription>
+            Applies the next time this worker starts (resume or restart).
+          </DialogDescription>
+        </DialogHeader>
+        {/* Mounted only while open, so the fields are prefilled anew each time. */}
+        {worker && <ModelForm key={worker.id} sessionId={sessionId} worker={worker} />}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ModelForm({ sessionId, worker }: { sessionId: string; worker: AgentWorker }) {
+  const [model, setModel] = useState(worker.model ?? '');
+  const [reasoningEffort, setReasoningEffort] = useState(worker.reasoningEffort ?? '');
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const selection = { kind: 'terminal', agentId: worker.agentId } as const;
+  const capabilities = useAgentParameterCapabilities(selection);
+  const showModel = capabilities?.model ?? false;
+  const showReasoningEffort = capabilities?.reasoningEffort ?? false;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    setIsSaving(true);
+    setError(null);
+    try {
+      await updateTerminalAgentWorker(sessionId, worker.id, {
+        ...(showModel ? { model: model.trim() || null } : {}),
+        ...(showReasoningEffort ? { reasoningEffort: reasoningEffort.trim() || null } : {}),
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'session_conversion_conflict') {
+        setError(SESSION_BUSY_MESSAGE);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to update worker');
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-3">
+      <div className="text-sm text-gray-300 break-all">
+        <p>Model: {worker.model ?? 'default'}</p>
+        {showReasoningEffort && <p>Reasoning effort: {worker.reasoningEffort ?? 'default'}</p>}
+      </div>
+      <AgentParameterFields
+        selection={selection}
+        model={model}
+        reasoningEffort={reasoningEffort}
+        contextWindowTokens={undefined}
+        onModelChange={setModel}
+        onReasoningEffortChange={setReasoningEffort}
+        onContextWindowTokensChange={() => {}}
+        disabled={isSaving}
+      />
+      {error && <p className="text-sm text-red-400 break-words" role="alert">{error}</p>}
+      <DialogFooter>
+        <button type="submit" className="btn btn-primary" disabled={isSaving}>
+          {isSaving ? 'Saving...' : 'Save'}
+        </button>
+      </DialogFooter>
+    </form>
+  );
+}

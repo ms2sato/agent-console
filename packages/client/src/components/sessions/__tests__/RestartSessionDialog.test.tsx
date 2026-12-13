@@ -786,3 +786,29 @@ describe('RestartSessionDialog', () => {
     });
   });
 });
+
+describe('RestartSessionDialog target worker', () => {
+  it('restarts the first agent-like worker, skipping a plain terminal before it', async () => {
+    const user = userEvent.setup();
+    mockFetch.mockImplementation((...args: unknown[]) => {
+      const url = resolveUrl(args[0]);
+      if (url.endsWith('/sessions/session-1')) {
+        const [agentWorker] = mockSessionResponse.session.workers;
+        const shell = { id: 'shell', type: 'terminal', name: 'Shell', createdAt: agentWorker.createdAt, activated: true };
+        return Promise.resolve(
+          createMockResponse({ session: { ...mockSessionResponse.session, workers: [shell, agentWorker] } }),
+        );
+      }
+      return Promise.resolve(routeFetchByUrl(url));
+    });
+    mockFetch.mockClear();
+    renderDialog();
+
+    await user.click(screen.getByRole('button', { name: 'New Session' }));
+
+    await waitFor(() => {
+      const urls = (mockFetch.mock.calls as unknown[][]).map((call) => resolveUrl(call[0]));
+      expect(urls.some((url) => url.includes('/workers/worker-1/restart'))).toBe(true);
+    });
+  });
+});

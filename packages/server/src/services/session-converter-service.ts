@@ -17,6 +17,7 @@ import {
   resolveEffectiveModelParams,
   hasEmbeddedAgentParameterOverride,
 } from './embedded-agent-model-params.js';
+import { toPublicTerminalAgentModelParams } from './terminal-agent-model-params.js';
 import type {
   PersistedSession,
   PersistedWorker,
@@ -239,6 +240,7 @@ export class SessionConverterService {
           agentId: w.agentId,
           createdAt: w.createdAt,
           activated: false, // Paused sessions have no active PTY
+          ...toPublicTerminalAgentModelParams(w),
         };
       } else if (w.type === 'terminal') {
         return {

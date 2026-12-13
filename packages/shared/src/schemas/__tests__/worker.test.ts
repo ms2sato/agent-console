@@ -7,6 +7,7 @@ import {
   CreateWorkerRequestSchema,
   RestartWorkerRequestSchema,
   UpdateEmbeddedAgentWorkerRequestSchema,
+  UpdateTerminalAgentWorkerRequestSchema,
   SetMcpServerPermissionsRequestSchema,
 } from '../worker';
 import type { AgentWorker, TerminalWorker, GitDiffWorker, FileViewerWorker, EmbeddedAgentWorker } from '../app-server-message';
@@ -799,5 +800,22 @@ describe('WorkerResponseSchema', () => {
     expect(v.safeParse(WorkerResponseSchema, { worker: withoutActivated }).success).toBe(false);
     expect(v.safeParse(WorkerResponseSchema, { worker: { ...terminal, extra: 1 } }).success).toBe(false);
     expect(v.safeParse(WorkerResponseSchema, { worker: terminal, extra: 1 }).success).toBe(false);
+  });
+});
+
+describe('UpdateTerminalAgentWorkerRequestSchema (Issue #2410)', () => {
+  const accepts = (body: unknown) => v.safeParse(UpdateTerminalAgentWorkerRequestSchema, body).success;
+
+  it('accepts model and reasoningEffort, each a string or null', () => {
+    expect(accepts({ model: 'm' })).toBe(true);
+    expect(accepts({ model: null, reasoningEffort: 'high' })).toBe(true);
+    // Blank is normalised to a clear by the server's writer, not refused here.
+    expect(accepts({ model: '' })).toBe(true);
+  });
+
+  it('rejects an empty body and any other key', () => {
+    expect(accepts({})).toBe(false);
+    expect(accepts({ model: 'm', contextWindowTokens: 1 })).toBe(false);
+    expect(accepts({ autoCompaction: true })).toBe(false);
   });
 });

@@ -21,6 +21,7 @@ import {
   canReceiveNotifications,
   EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES,
   EMBEDDED_AGENT_IMAGE_MIME_TYPES,
+  getAgentParameterCapabilities,
 } from '@agent-console/shared';
 import type { PausedSession } from '@agent-console/shared';
 import type {
@@ -54,7 +55,12 @@ import type { McpServerPermissionRepository } from '../repositories/mcp-server-p
 import { listAllowedProjectMcpServerPairs, resolveMcpPermissionScope } from '../lib/mcp-server-permissions.js';
 import { serverConfig } from '../lib/server-config.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
-import { SessionDeletingError, SessionLifecycleBusyError, SessionPausingError } from '../lib/errors.js';
+import {
+  SessionConversionConflictError,
+  SessionDeletingError,
+  SessionLifecycleBusyError,
+  SessionPausingError,
+} from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import { filterRepositoryEnvVars } from './env-filter.js';
@@ -123,6 +129,12 @@ import {
   type EmbeddedAgentParameterOverridePatchInput,
 } from './embedded-agent-model-params.js';
 import { resolveEffectiveContextWindow } from './embedded-agent-context-window.js';
+import {
+  assertContinueTemplateCarriesParameters,
+  normalizeTerminalAgentParameterPatch,
+  validateTerminalAgentParameters,
+  type TerminalAgentParameterPatch,
+} from './terminal-agent-model-params.js';
 
 /**
  * Callbacks for WebSocket operations.
@@ -509,6 +521,8 @@ export class SessionManager {
    * compose the effective triple it forwards.
    */
   private embeddedAgentDefinitions: Pick<EmbeddedAgentManager, 'getEmbeddedAgent'>;
+  /** Terminal agent definitions, read to validate a parameter change (`setTerminalAgentParameters`). */
+  private agentDefinitions: Pick<AgentManager, 'getAgent'>;
   private mcpTokenRegistry: McpTokenRegistry;
   private mcpServerPermissionRepository: Pick<McpServerPermissionRepository, 'listByScope' | 'upsert'>;
   /**
@@ -575,6 +589,7 @@ export class SessionManager {
     // dangling reference by WorkerLifecycleManager.createWorker.
     const embeddedAgentManager = options.embeddedAgentManager ?? { getEmbeddedAgent: () => undefined };
     this.embeddedAgentDefinitions = embeddedAgentManager;
+    this.agentDefinitions = agentManager;
     this.notificationManager = options?.notificationManager ?? null;
     this.userRepository = options?.userRepository ?? null;
     this.repositoryLookup = options.repositoryLookup;
@@ -1677,6 +1692,55 @@ export class SessionManager {
   }
 
   /**
+   * Set a terminal agent worker's model / reasoning-effort override. Stored on
+   * the worker and used from its next spawn; the running PTY is not killed,
+   * respawned or written to.
+   *
+   * PATCH semantics per field as in `setEmbeddedAgentParameters`: absent keeps,
+   * `null` (or an empty / whitespace-only string) clears.
+   *
+   * Runs under the session's lifecycle lock: a conversion's rollback writes its
+   * snapshot of the worker rows back, which would undo a change made meanwhile.
+   *
+   * Returns `null` when the session or worker does not exist, or the worker is
+   * not a terminal agent worker. Throws `SessionConversionConflictError` when
+   * the lock is held and `ValidationError` for refused values.
+   */
+  async setTerminalAgentParameters(
+    sessionId: string,
+    workerId: string,
+    patch: TerminalAgentParameterPatch,
+  ): Promise<Worker | null> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    const worker = session.workers.get(workerId);
+    if (!worker || worker.type !== 'agent') return null;
+
+    if (!this.acquireSessionLifecycleLock(sessionId, 'parameters')) {
+      throw new SessionConversionConflictError(sessionId, 'a resume, conversion or deletion is in progress');
+    }
+    try {
+      const normalized = normalizeTerminalAgentParameterPatch(patch);
+      const agent = validateTerminalAgentParameters(normalized, {
+        agentId: worker.agentId,
+        getAgent: (id) => this.agentDefinitions.getAgent(id),
+        getCapabilities: getAgentParameterCapabilities,
+      });
+      if (agent) assertContinueTemplateCarriesParameters(agent, normalized);
+
+      if (normalized.model !== undefined) worker.model = normalized.model;
+      if (normalized.reasoningEffort !== undefined) worker.reasoningEffort = normalized.reasoningEffort;
+
+      await this.persistSession(session);
+      this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
+
+      return this.workerManager.toPublicWorker(worker);
+    } finally {
+      this.releaseSessionLifecycleLock(sessionId);
+    }
+  }
+
+  /**
    * epic #1636 Phase 5 PR-2 (docs/design/embedded-agent-sdk-engine.md §4.5's
    * "the approval record"): record one or more MCP-server permission
    * decisions for a `claude-sdk` embedded-agent worker's scope (a worktree
@@ -2372,7 +2436,10 @@ export class SessionManager {
    * ownership-conversion holder (or its prepare step), so a concurrent ordinary
    * resume is rejected immediately for the whole duration.
    */
-  acquireSessionLifecycleLock(sessionId: string, holder: 'conversion' | 'prepare' = 'conversion'): boolean {
+  acquireSessionLifecycleLock(
+    sessionId: string,
+    holder: 'conversion' | 'prepare' | 'parameters' = 'conversion',
+  ): boolean {
     return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, holder);
   }
 

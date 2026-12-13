@@ -6,25 +6,24 @@ import { DeleteWorktreeDialog } from './sessions/DeleteWorktreeDialog';
 import { PauseSessionDialog } from './sessions/PauseSessionDialog';
 import { EndSessionDialog } from './sessions/EndSessionDialog';
 import { InitialPromptDialog } from './sessions/InitialPromptDialog';
+import { TerminalAgentModelDialog } from './sessions/TerminalAgentModelDialog';
+import { findRestartTargetWorker, useModelMenuWorker } from './sessions/restartTarget';
 import { hasAgentWorker, type ConvertToSharedRequest } from './sessions/convertToShared';
 import { useConvertToSharedEligibility } from './sessions/hooks/useConvertToSharedEligibility';
 import type { AgentSelection } from './AgentSelector';
 import type { Session, AgentActivityState } from '@agent-console/shared';
 
 /**
- * Derive the primary-worker selection for RestartSessionDialog: the first
- * worker of type 'agent' or 'embedded-agent' in the session. `undefined`
- * while `session` hasn't loaded yet -- RestartSessionDialog treats that the
- * same way it always has (don't disable / assume terminal-like defaults
- * while unknown).
+ * The Restart target's selection for RestartSessionDialog. `undefined` while
+ * `session` hasn't loaded yet -- RestartSessionDialog treats that the same way
+ * it always has (don't disable / assume terminal-like defaults while unknown).
  */
 function derivePrimarySelection(session: Session | undefined): AgentSelection | undefined {
-  if (!session) return undefined;
-  for (const worker of session.workers) {
-    if (worker.type === 'agent') return { kind: 'terminal', agentId: worker.agentId };
-    if (worker.type === 'embedded-agent') return { kind: 'embedded', embeddedAgentId: worker.embeddedAgentId };
-  }
-  return undefined;
+  const worker = session && findRestartTargetWorker(session.workers);
+  if (!worker) return undefined;
+  return worker.type === 'agent'
+    ? { kind: 'terminal', agentId: worker.agentId }
+    : { kind: 'embedded', embeddedAgentId: worker.embeddedAgentId };
 }
 
 interface SessionSettingsProps {
@@ -74,6 +73,7 @@ export function SessionSettings({
     session,
     repositoryId,
   );
+  const modelWorker = useModelMenuWorker(session?.workers ?? []);
 
   const handleMenuAction = (action: MenuAction) => {
     if (action === 'convert-to-shared') {
@@ -100,6 +100,7 @@ export function SessionSettings({
         isMainWorktree={isMainWorktree}
         pauseDisabled={pauseDisabled}
         showConvertToShared={showConvertToShared}
+        showModel={modelWorker !== undefined}
         onMenuAction={handleMenuAction}
       />
 
@@ -120,6 +121,13 @@ export function SessionSettings({
         isWorktreeSession={true}
         onBranchChange={onBranchChange}
         onSessionRestart={onSessionRestart}
+      />
+
+      <TerminalAgentModelDialog
+        open={activeDialog === 'model'}
+        onOpenChange={(open) => !open && closeDialog()}
+        sessionId={sessionId}
+        worker={modelWorker}
       />
 
       <DeleteWorktreeDialog

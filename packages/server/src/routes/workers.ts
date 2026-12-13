@@ -7,6 +7,7 @@ import {
   CreateWorkerRequestSchema,
   RestartWorkerRequestSchema,
   UpdateEmbeddedAgentWorkerRequestSchema,
+  UpdateTerminalAgentWorkerRequestSchema,
   SetMcpServerPermissionsRequestSchema,
   SendWorkerMessageRequestSchema,
   MAX_MESSAGE_FILES,
@@ -16,7 +17,7 @@ import {
 } from '@agent-console/shared';
 import type { AppBindings, AppContext } from '../app-context.js';
 import { ConflictError, NotFoundError, ValidationError } from '../lib/errors.js';
-import { vValidator } from '../middleware/validation.js';
+import { parseOrThrow, vDeferredJsonValidator, vValidator } from '../middleware/validation.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveUploadDir } from '../lib/message-upload-dir.js';
 import { resolveSpawnUsername } from '../services/resolve-spawn-username.js';
@@ -33,6 +34,11 @@ import {
 import { ConversionHoldRefusedError } from '../services/conversion-trust-hold.js';
 import type { Worker, WorkerMessage, EmbeddedAgentAttachment, AuthUser } from '@agent-console/shared';
 import type { StartupIntentPreference } from '../services/startup-intent.js';
+
+/** What a client may send to the worker PATCH; which member applies depends on the worker's type. */
+type UpdateWorkerRequestInput =
+  | v.InferInput<typeof UpdateEmbeddedAgentWorkerRequestSchema>
+  | v.InferInput<typeof UpdateTerminalAgentWorkerRequestSchema>;
 
 const logger = createLogger('api:workers');
 
@@ -475,7 +481,9 @@ const workers = new Hono<AppBindings>()
       return c.json({ worker });
     },
   )
-  // Compaction: update an embedded-agent worker's own settings.
+  // Update a worker's own settings: an embedded-agent worker's compaction
+  // toggle and parameter override, or a terminal agent worker's parameter
+  // override. The body's schema is picked by the worker's type.
   //
   // REST rather than a WebSocket command because this is durable per-worker
   // configuration, not a per-turn signal -- and because it must be settable
@@ -485,18 +493,37 @@ const workers = new Hono<AppBindings>()
   // the client follows rather than assuming its optimistic value stuck.
   .patch(
     '/:sessionId/workers/:workerId',
-    vValidator(UpdateEmbeddedAgentWorkerRequestSchema),
+    vDeferredJsonValidator<UpdateWorkerRequestInput>(),
     async (c) => {
       const sessionId = c.req.param('sessionId');
       const workerId = c.req.param('workerId');
+      const body = c.req.valid('json');
+
+      const { sessionManager } = c.get('appContext');
+      const session = sessionManager.getSession(sessionId);
+      const target = session?.workers.find((w) => w.id === workerId);
+
+      if (target?.type === 'agent') {
+        const patch = parseOrThrow(UpdateTerminalAgentWorkerRequestSchema, body);
+        const updated = await sessionManager.setTerminalAgentParameters(sessionId, workerId, patch);
+        if (!updated) {
+          throw new NotFoundError('Agent worker');
+        }
+        return c.json({ worker: updated });
+      }
+
+      // With nothing at this address there is no type to pick a schema by, so
+      // a body that is valid for either kind is answered with the 404 below.
+      if (!target && v.is(UpdateTerminalAgentWorkerRequestSchema, body)) {
+        throw new NotFoundError(session ? 'Embedded-agent worker' : 'Session');
+      }
+
       // Rest-destructured rather than picked field by field, so KEY PRESENCE
       // survives into `params`: the three override fields distinguish absent
       // ("leave alone") from `null` ("clear"), and rebuilding the object
       // would flatten one into the other.
-      const { autoCompaction, ...params } = c.req.valid('json');
-
-      const { sessionManager } = c.get('appContext');
-      if (!sessionManager.getSession(sessionId)) {
+      const { autoCompaction, ...params } = parseOrThrow(UpdateEmbeddedAgentWorkerRequestSchema, body);
+      if (!session) {
         throw new NotFoundError('Session');
       }
 

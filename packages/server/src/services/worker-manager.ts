@@ -73,6 +73,7 @@ import {
   resolveEffectiveModelParams,
   hasEmbeddedAgentParameterOverride,
 } from './embedded-agent-model-params.js';
+import { toPublicTerminalAgentModelParams } from './terminal-agent-model-params.js';
 import { createLogger } from '../lib/logger.js';
 import { getConfigDir } from '../lib/config.js';
 import * as path from 'node:path';
@@ -1594,7 +1595,13 @@ export class WorkerManager {
 
     switch (worker.type) {
       case 'agent': {
-        const agentWorker: AgentWorker = { ...base, type: 'agent', agentId: worker.agentId, activated: worker.pty !== null };
+        const agentWorker: AgentWorker = {
+          ...base,
+          type: 'agent',
+          agentId: worker.agentId,
+          activated: worker.pty !== null,
+          ...toPublicTerminalAgentModelParams(worker),
+        };
         return agentWorker;
       }
       case 'terminal': {

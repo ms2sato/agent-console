@@ -166,6 +166,33 @@ Session-level `templateVars` (`delegate_to_worktree` only) is superseded for mod
 
 **Route symmetry is a per-phase acceptance dimension, not a phase**: every phase ships its UI route and its tool route together, and its AC answers Q11 explicitly — deferring one route is how the #1046-shaped gap happened, and it is not available here.
 
+### Surfaces — a terminal agent worker's parameters after creation (Issue [#2410](https://github.com/ms2sato/agent-console/issues/2410))
+
+A terminal agent worker's `model` / `reasoningEffort` override can be changed after creation. The change is stored on the worker and applies from the next spawn (resume, restart, server restart); the running process is not touched. The MCP route is split out to Issue [#2443](https://github.com/ms2sato/agent-console/issues/2443) (owner decision), which is the recorded exception to the route-symmetry rule above.
+
+Owner-confirmed 2026-12-13 (UI cells).
+
+| Operation | Worker UI | REST | MCP `set_agent_parameters` | Restart request |
+|---|---|---|---|---|
+| Change model for next spawn | do: session settings menu item "Model..." directly below Restart, opening a dialog that reuses `AgentParameterFields` | do: `PATCH /api/sessions/:sessionId/workers/:workerId`, branching on worker type | not here: #2443 | not here: change, then restart, are two steps; one writer only |
+| Change reasoning effort for next spawn | do: same dialog, shown only when the agent's templates carry the placeholder | do: same route | not here: #2443 | not here: change, then restart, are two steps; one writer only |
+| See the stored value | do: read-only "Model: <value or default>" on the terminal agent worker's screen, and the dialog shows it, labelled as applying from the next start | do: session payload (`AgentWorkerSchema.model` / `reasoningEffort`) | not here: #2443 | not here: a restart request reads nothing |
+
+After a save the UI states: "Applies the next time this worker starts (resume or restart)." The save does not restart the worker.
+
+The menu item "Model..." acts on one worker, the one the Restart item targets, and is rendered only when that worker is a terminal agent worker (an embedded-agent worker has its own parameter UI). The Worker UI cells it therefore does not cover:
+
+| Operation | A terminal agent worker that is not the Restart target (a second one, or one beside an embedded primary) | Quick sessions |
+|---|---|---|
+| Change model / reasoning effort for next spawn | not here: the session menu acts on one worker, the Restart target; the REST route covers the others | not here: `QuickSessionSettingsMenu` has no Restart item to sit below; the REST route covers them |
+| See the stored value | do: the status-bar "Model: ..." line, which follows the active tab | do: the same status-bar line |
+
+One further Worker UI cell, for an agent whose command template has no model and no effort placeholder: `not here: there is nothing to set; the agent's command line takes no such parameter`. So "Model..." is rendered only when the Restart target is a terminal agent worker and the dialog would show at least one field (the capability rule `AgentParameterFields` applies), and the status-bar line is shown only for a terminal agent worker whose agent takes a model. An agent whose `commandTemplate` carries the placeholder but whose `continueTemplate` does not does show the item; the save is refused with the error that names the template.
+
+Known limit: a worker whose model can only be changed by REST shows its stored value but has no control.
+
+The writer takes the session lifecycle lock (holder `parameters`), so a resume, conversion or deletion cannot overlap it: a conversion's rollback writes its snapshot of the worker rows back and would silently undo a change made in that window. While the lock is held the PATCH answers 409 `session_conversion_conflict`, and the dialog says the session is busy and keeps the entered value.
+
 ### Non-goals
 
 A unified cross-engine effort scale; a model catalog or auto-detection of provider windows; retroactive migration of existing workers; any change to compaction behavior itself.

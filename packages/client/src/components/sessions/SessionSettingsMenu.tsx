@@ -21,7 +21,7 @@ import { hasVSCode } from '../../lib/capabilities';
 import { logger } from '../../lib/logger';
 import { copyToClipboard } from '../../lib/clipboard';
 
-export type MenuAction = 'edit' | 'restart' | 'delete-worktree' | 'pause' | 'convert-to-shared' | 'end-session' | 'view-initial-prompt';
+export type MenuAction = 'edit' | 'restart' | 'model' | 'delete-worktree' | 'pause' | 'convert-to-shared' | 'end-session' | 'view-initial-prompt';
 
 export interface SessionSettingsMenuProps {
   sessionId: string;
@@ -32,6 +32,8 @@ export interface SessionSettingsMenuProps {
   pauseDisabled?: boolean;
   /** Offers "Convert to shared session..."; the caller decides eligibility. */
   showConvertToShared?: boolean;
+  /** Offers "Model..."; the caller decides eligibility. */
+  showModel?: boolean;
   onMenuAction: (action: MenuAction) => void;
 }
 
@@ -42,6 +44,7 @@ export function SessionSettingsMenu({
   isMainWorktree,
   pauseDisabled = false,
   showConvertToShared = false,
+  showModel = false,
   onMenuAction,
 }: SessionSettingsMenuProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -172,6 +175,15 @@ export function SessionSettingsMenu({
               <RefreshIcon />
               Restart Session
             </button>
+            {showModel && (
+              <button
+                onClick={() => handleMenuAction('model')}
+                className="w-full px-4 py-2 text-left text-sm text-gray-300 hover:bg-slate-700 hover:text-white flex items-center gap-2"
+              >
+                <SettingsIcon />
+                Model...
+              </button>
+            )}
             <div className="border-t border-slate-700 my-1" />
             <button
               onClick={handleOpenInFinder}
