@@ -8218,7 +8218,7 @@ describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', ()
 
     const result = await h.service.sendUserMessage(h.sessionId, h.workerId, 'too late');
 
-    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT } as never);
+    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT });
     expect(textsTo(child)).toEqual([]);
     expect(userRows(h.bufferOutput)).toEqual([]);
     expect(getRuntimesForTest(h.service).get(h.workerId)!.turnActive).toBe(false);
@@ -8266,7 +8266,7 @@ describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', ()
 
     const result = await h.service.sendUserMessage(h.sessionId, h.workerId, 'too late');
 
-    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT } as never);
+    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT });
     expect(h.fake.stdinWrites.length).toBe(writesBefore);
     expect(userRows(h.bufferOutput)).toEqual([]);
     expect(getRuntimesForTest(h.service).get(h.workerId)!.turnActive).toBe(false);
