@@ -944,5 +944,18 @@ describe('SessionConverterService', () => {
       expect(withSource.toPublicSession(live).prepareForConversion).toEqual(PREPARE);
       expect(withSource.persistedToPublicSession(persisted).prepareForConversion).toEqual(PREPARE);
     });
+
+    it('is null on a shared session, even while an entry still exists', () => {
+      const withSource = new SessionConverterService({ ...baseDeps, getPrepareForConversion: () => PREPARE });
+      const owner = { createdBy: 'shared-account-uuid' };
+
+      const live = withSource.toPublicSession(buildInternalWorktreeSession([], owner));
+      const persisted = withSource.persistedToPublicSession(
+        buildPersistedWorktreeSession({ ...owner, serverPid: null }),
+      );
+
+      expect([live.isShared, live.prepareForConversion]).toEqual([true, null]);
+      expect([persisted.isShared, persisted.prepareForConversion]).toEqual([true, null]);
+    });
   });
 });

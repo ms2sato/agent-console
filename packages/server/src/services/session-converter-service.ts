@@ -102,6 +102,15 @@ export class SessionConverterService {
   }
 
   /**
+   * A shared session has nothing left to prepare for. Its entry still exists
+   * between the commit of a conversion and the conversion's return.
+   */
+  private derivePrepareForConversion(sessionId: string, createdBy: string | null | undefined): PrepareForConversion | null {
+    if (this.deriveIsShared(createdBy)) return null;
+    return this.deps.getPrepareForConversion?.(sessionId) ?? null;
+  }
+
+  /**
    * Derive `Session.createdByUsername` from `createdBy` via the injected
    * `UsernameLookup`. Returns `null` (not `undefined`) when:
    * - `createdBy` is undefined (legacy session predating user-id tracking)
@@ -195,7 +204,7 @@ export class SessionConverterService {
       initiatedBy: session.initiatedBy,
       isShared: this.deriveIsShared(session.createdBy),
       recoveryState: session.recoveryState ?? 'healthy',
-      prepareForConversion: this.deps.getPrepareForConversion?.(session.id) ?? null,
+      prepareForConversion: this.derivePrepareForConversion(session.id, session.createdBy),
     };
 
     if (session.type === 'worktree') {
@@ -297,7 +306,7 @@ export class SessionConverterService {
       initiatedBy: p.initiatedBy,
       isShared: this.deriveIsShared(p.createdBy),
       recoveryState: p.recoveryState ?? 'healthy',
-      prepareForConversion: this.deps.getPrepareForConversion?.(p.id) ?? null,
+      prepareForConversion: this.derivePrepareForConversion(p.id, p.createdBy),
     };
 
     if (p.type === 'worktree') {
