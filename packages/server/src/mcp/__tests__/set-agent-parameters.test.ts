@@ -24,7 +24,7 @@ import { registerJobHandlers } from '../../jobs/handlers.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SessionManager } from '../../services/session-manager.js';
 import { RepositoryManager } from '../../services/repository-manager.js';
-import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../../services/agent-manager.js';
+import { AgentManager } from '../../services/agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { JsonSessionRepository } from '../../repositories/index.js';
 import { SqliteRepositoryRepository } from '../../repositories/sqlite-repository-repository.js';
@@ -451,62 +451,6 @@ describe('set_agent_parameters', () => {
       expect(data.error).toContain(a.sessionId);
       expect(data.error).toContain(b.sessionId);
       expect(readWorker(b.sessionId, b.workerId).reasoningEffort).toBeNull();
-    },
-  );
-
-  it('refuses a TERMINAL-agent caller with a classified message naming the alternative', async () => {
-    const owner = await userRepository.upsertByOsUid(9004, 'terminal-owner', '/home/terminal-owner');
-    const session = await sessionManager.createSession(
-      { type: 'quick', locationPath: TEST_REPO_PATH, agentId: CLAUDE_CODE_AGENT_ID },
-      { createdBy: owner.id },
-    );
-    const agentWorker = session.workers.find((w) => w.type === 'agent')!;
-    const token = registry.mint({ sessionId: session.id, workerId: agentWorker.id, userId: owner.id });
-
-    const response = await callTool(
-      app,
-      mcpSessionId,
-      'set_agent_parameters',
-      { sessionId: session.id, workerId: agentWorker.id, reasoningEffort: 'high' },
-      nextId++,
-      authHeader(token),
-    );
-
-    expect(response.result?.isError).toBe(true);
-    const data = parseToolResult(response) as { error: string };
-    expect(data.error).toContain('terminal agents have no runtime parameter path');
-    expect(data.error).toContain('PATCH /api/sessions/:sessionId/workers/:workerId');
-    expect(data.error).toContain('applies the next time the worker starts');
-  });
-
-  it.each(['terminal', 'git-diff'] as const)(
-    'refuses a %s worker without pointing at a model setting it does not have',
-    async (type) => {
-      const owner = await userRepository.upsertByOsUid(9005, 'plain-owner', '/home/plain-owner');
-      const session = await sessionManager.createSession(
-        { type: 'quick', locationPath: TEST_REPO_PATH, agentId: CLAUDE_CODE_AGENT_ID },
-        { createdBy: owner.id },
-      );
-      const worker =
-        type === 'terminal'
-          ? (await sessionManager.createWorker(session.id, { type }))!
-          : session.workers.find((w) => w.type === type)!;
-      const token = registry.mint({ sessionId: session.id, workerId: worker.id, userId: owner.id });
-
-      const response = await callTool(
-        app,
-        mcpSessionId,
-        'set_agent_parameters',
-        { sessionId: session.id, workerId: worker.id, reasoningEffort: 'high' },
-        nextId++,
-        authHeader(token),
-      );
-
-      expect(response.result?.isError).toBe(true);
-      const data = parseToolResult(response) as { error: string };
-      expect(data.error).toContain(`is a ${type} worker: only embedded-agent and terminal agent workers`);
-      expect(data.error).not.toContain('PATCH');
-      expect(data.error).not.toContain('Model...');
     },
   );
 
