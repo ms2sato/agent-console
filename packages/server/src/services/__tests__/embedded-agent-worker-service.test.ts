@@ -8174,6 +8174,9 @@ describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', ()
   // Forced through a private seam: the stop has to be requested after the flush
   // took the head and before admission, a window of microtasks that no public
   // call can hit. `composeSystemNotificationTurn` runs exactly there.
+  // Fails when `flushPendingNotification` does not re-queue on STOPPING (no other
+  // test in this file does), and when the admission check or its
+  // `shutdownRequested` half is removed.
   it('R2: a stop requested between the flush taking the head and admission leaves the entry first in the queue', async () => {
     const { h, fake, child } = await idleWorker();
     await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
