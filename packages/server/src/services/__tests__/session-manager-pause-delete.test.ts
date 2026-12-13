@@ -316,9 +316,9 @@ describe('SessionManager: a pause and a deletion of one session', () => {
           return { success: true };
         }),
         removeOrphanedWorktree: mock(async () => {}),
-      };
+      } satisfies DeleteWorktreeDeps['worktreeService'];
       const deps: DeleteWorktreeDeps = {
-        worktreeService: worktreeService as unknown as DeleteWorktreeDeps['worktreeService'],
+        worktreeService,
         sessionManager: manager,
         repositoryManager: {
           getRepository: () =>
@@ -444,11 +444,9 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       const session = await createSession(manager, worktreePath());
       const { deps } = removalDeps(manager);
       const broadcasts: AppServerMessage[] = [];
-      let handler!: (payload: WorktreeDeletePayload) => Promise<void>;
-      registerWorktreeDeleteJobHandler(
-        { registerHandler: (_type: string, registered: typeof handler) => { handler = registered; } } as unknown as JobQueue,
-        { deletionDeps: deps, broadcastToApp: (msg) => broadcasts.push(msg) },
-      );
+      const register = spyOn(jobQueue, 'registerHandler');
+      registerWorktreeDeleteJobHandler(jobQueue, { deletionDeps: deps, broadcastToApp: (msg) => broadcasts.push(msg) });
+      const handler = register.mock.calls[0]![1] as (payload: WorktreeDeletePayload) => Promise<void>;
 
       const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id));
       const job = await outcomeOf(
@@ -464,7 +462,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
           taskId: 'task-1',
           sessionIds: [],
           error: new SessionPausingError(session.id).message,
-        } as AppServerMessage,
+        },
       ]);
     });
   });
