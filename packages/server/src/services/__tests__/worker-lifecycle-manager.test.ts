@@ -8,6 +8,7 @@
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, type Mock } from 'bun:test';
 import type { CreateWorkerParams, EmbeddedAgentDefinition, NotificationContext, Session, Worker } from '@agent-console/shared';
 import { ValidationError, SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import { SessionSaveGate } from '../session-save-gate.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -138,6 +139,7 @@ describe('WorkerLifecycleManager', () => {
       notificationManager: null,
       pathExists: mockPathExists,
       getSession: (id: string) => sessions.get(id),
+      saveGate: new SessionSaveGate(),
       persistSession: mockPersistSession,
       getRepositoryEnvVars: async () => ({}),
       toPublicSession: (session: InternalSession) => {
@@ -1315,6 +1317,24 @@ describe('WorkerLifecycleManager', () => {
       expect(internal.reasoningEffort).toBeNull();
       expect(internal.contextWindowTokens).toBeNull();
     });
+  });
+
+  // Failed on main (9c309d2b) with the gate module added: the removal went
+  // through.
+  it('refuses a worker removal for a sealed session, enqueuing nothing and keeping the worker', async () => {
+    const saveGate = new SessionSaveGate();
+    const manager = new WorkerLifecycleManager(createDeps({ saveGate, db: getDatabase() }));
+    const session = createTestSession();
+    sessions.set(session.id, session);
+    const worker = (await manager.createWorker(session.id, { type: 'terminal', name: 'Shell' }))!;
+    mockPersistSession.mockClear();
+    await saveGate.sealWhenIdle(session, () => null);
+
+    await expect(manager.deleteWorker(session.id, worker.id)).rejects.toBeInstanceOf(SessionPausingError);
+
+    expect(session.workers.has(worker.id)).toBe(true);
+    expect(mockPersistSession).not.toHaveBeenCalled();
+    expect(await getDatabase().selectFrom('jobs').selectAll().execute()).toHaveLength(0);
   });
 
   // ========== Worker Deletion ==========

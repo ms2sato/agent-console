@@ -12,6 +12,8 @@ import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repositor
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import { WorkerManager } from '../worker-manager.js';
+import { rootLogger } from '../../lib/logger.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ExecuteHookCommand, SessionManager } from '../session-manager.js';
 import type { JobQueue } from '../../jobs/index.js';
@@ -168,6 +170,35 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     if (!worker) throw new Error(`no ${type} worker`);
     return worker;
   }
+
+  // Failed on unmodified main (9c309d2b): the save was not refused, so nothing
+  // was logged.
+  it('logs a refused initialPromptDelivered save below error level', async () => {
+    const registerSpy = spyOn(WorkerManager.prototype, 'setOnInitialPromptInjected');
+    const { manager } = await setup(async () => ({ success: true }));
+    const injected = registerSpy.mock.calls[0][0];
+    registerSpy.mockRestore();
+    const session = await createSession(manager);
+    const agent = workerOfType(session, 'agent');
+    const repository = manager['sessionRepository'];
+    const save = repository.save.bind(repository);
+    spyOn(repository, 'save').mockImplementation(async (persisted, executor) => {
+      // The pause's own save: the snapshot is taken and the session is still in memory.
+      if (persisted.pausedAt) injected(session.id, agent.id);
+      await save(persisted, executor);
+    });
+    const errorSpy = spyOn(rootLogger, 'error');
+    const infoSpy = spyOn(rootLogger, 'info');
+    try {
+      await manager.pauseSession(session.id);
+
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(infoSpy.mock.calls.some((call) => String(call[1]).includes('initialPromptDelivered not saved'))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
 
   it('restoreWorker rejects with SessionPausingError and never spawns a PTY', async () => {
     const { manager, executeHookCommand, resolveHook } = await setup();

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, mock, spyOn } from 'bun:test';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
+import { SessionSaveGate } from '../session-save-gate.js';
 import type { InternalSession } from '../internal-types.js';
 import type { InternalWorker, InternalAgentWorker, InternalTerminalWorker } from '../worker-types.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
@@ -124,6 +125,7 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
       activateAgentWorkerPty: mock(async () => {}),
       activateTerminalWorkerPty: mock(async () => {}),
     } satisfies SessionPauseResumeDeps['workerManager'],
+    saveGate: new SessionSaveGate(),
     deactivateEmbeddedAgentWorker: mock(async () => {}),
     activateEmbeddedAgentWorker: mock(async () => {}),
     pathExists: mock(async () => true),
@@ -443,6 +445,28 @@ describe('SessionPauseResumeService', () => {
         'resume:timer:session-1',
         'resume:conditional-wakeup:session-1',
       ]);
+    });
+
+    // Passes on main (9c309d2b) once the gate module is present: nothing refused
+    // saves there. It fails when the unseal on a failed pause save is removed.
+    it('accepts saves of the session again when the pause save rejects', async () => {
+      const session = buildInternalWorktreeSession([buildInternalAgentWorker({ id: 'w1' })]);
+      const base = createMockDeps();
+      const saveGate = new SessionSaveGate();
+      const deps = createMockDeps({
+        getSession: () => session,
+        saveGate,
+        sessionRepository: {
+          ...base.sessionRepository,
+          save: mock(async () => { throw new Error('DB write failed'); }),
+        },
+      });
+
+      await expect(new SessionPauseResumeService(deps).pauseSession('session-1')).rejects.toThrow('DB write failed');
+
+      const save = mock(async () => {});
+      await saveGate.track(session, save);
+      expect(save).toHaveBeenCalledTimes(1);
     });
 
     it('still rethrows the pause failure when a participant resume throws during rollback', async () => {

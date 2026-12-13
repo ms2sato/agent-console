@@ -13,6 +13,7 @@
 import { watch, type FSWatcher } from 'node:fs';
 import * as path from 'node:path';
 import { createLogger } from '../lib/logger.js';
+import { SessionPausingError } from '../lib/errors.js';
 
 const logger = createLogger('branch-watcher');
 
@@ -92,6 +93,15 @@ export interface BranchChangeCallback {
 
 type WatchFn = typeof watch;
 
+/** A sync refused because the session is pausing is expected, not a fault. */
+function logSyncFailure(context: { sessionId: string; headFilePath?: string; err: unknown }, message: string): void {
+  if (context.err instanceof SessionPausingError) {
+    logger.info(context, `${message}: the session is pausing`);
+    return;
+  }
+  logger.error(context, message);
+}
+
 export class BranchWatcherService {
   private watchers = new Map<string, WatcherEntry>();
   private watchFn: WatchFn;
@@ -133,7 +143,7 @@ export class BranchWatcherService {
       try {
         await this.onBranchChanged(sessionId, actualBranch);
       } catch (error) {
-        logger.error({ sessionId, err: error }, 'Failed to reconcile stale branch');
+        logSyncFailure({ sessionId, err: error }, 'Failed to reconcile stale branch');
       }
     }
 
@@ -260,7 +270,7 @@ export class BranchWatcherService {
       await this.onBranchChanged(sessionId, newBranch);
       entry.currentBranch = newBranch;
     } catch (error) {
-      logger.error({ sessionId, headFilePath, err: error }, 'Failed to handle HEAD change');
+      logSyncFailure({ sessionId, headFilePath, err: error }, 'Failed to handle HEAD change');
     }
   }
 }

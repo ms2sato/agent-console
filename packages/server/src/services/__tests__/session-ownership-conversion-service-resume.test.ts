@@ -28,6 +28,7 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { WorkerManager } from '../worker-manager.js';
 import { SingleUserMode } from '../user-mode.js';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
+import { SessionSaveGate } from '../session-save-gate.js';
 import {
   SessionOwnershipConversionService,
   type SessionOwnershipConversionDeps,
@@ -202,6 +203,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       getServerPid: () => 4242,
       hasSessionHookCommand: () => false,
       runSessionHookCommand: async () => undefined,
+      saveGate: new SessionSaveGate(),
       appendRestoreBoundaryMarker: async () => {},
       ...overrides,
     };
