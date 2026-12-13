@@ -6790,6 +6790,8 @@ describe('MCP Server Tools', () => {
           expect(tokenless!.bashRules).toEqual(verified!.bashRules);
           expect(tokenless!.sandboxConfig).toEqual(verified!.sandboxConfig);
           expect(resolverInputs[0]).toEqual(resolverInputs[1]);
+          // Equality alone would hold for two calls that both resolved the wrong target.
+          expect(resolverInputs[0]).toEqual({ username: 'alice-93493', projectPath: os.tmpdir(), sessionId });
           expect(commands).toHaveLength(2);
           expect(commands[0]).toContain(' --settings ');
           expect(withoutSettingsPath(commands[0]!)).toBe(withoutSettingsPath(commands[1]!));
