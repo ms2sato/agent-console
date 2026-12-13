@@ -237,6 +237,9 @@ service user (`agentconsole`), against target user `alice`:
   line is logged; both arms in one run is the measurement that the 401 above is
   the gate's, not the environment's)
 - `check-embedded-agent-bash-env.ts`
+- `check-sandbox-settings-findings.ts` (Issue #2440: `alice` has a trailing
+  comma in `~/.claude/settings.json`; real login, one TODO item, the refusal of
+  a real `Bash` call, resolved after the fix; a stub provider, nothing billed)
 - `check-hook-command-elevated-delivery.ts` (repository hook commands keep
   newlines and shell variables on the elevated path)
 - `check-session-ownership-conversion.ts alice shared1` (Issue #2384: a personal

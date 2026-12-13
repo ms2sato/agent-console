@@ -57,6 +57,11 @@ paths:
   - "scripts/smoke/check-embedded-agent-sandbox-config-resolution.ts"
   - "packages/server/src/services/embedded-agent-sandbox-config.ts"
   - "packages/shared/src/utils/embedded-agent-sandbox-settings.ts"
+  - "scripts/smoke/check-sandbox-settings-findings.ts"
+  - "packages/server/src/services/sandbox-settings-check.ts"
+  - "packages/server/src/services/sandbox-settings-notifier.ts"
+  - "packages/server/src/routes/auth.ts"
+  - "packages/shared/src/utils/sandbox-settings-text.ts"
 ---
 
 # Smoke Verification: server, PTY and elevation smokes
@@ -200,6 +205,12 @@ It also kills only the elevation wrapper of each side of a copy and requires tha
 **It writes `~/.claude`, `~/.claude.json` and a block in `~/.profile` of both accounts**, and refuses to run (exit 2) unless `/etc/agent-console-verification-accounts` (root-written by the image) lists both, or when either account already has the first two; it removes them and restores the profile afterwards, once every write already under way has finished. Recorded proxies are listed in the script header (stub model; onboarding, API-key approval and folder trust written beforehand; the caller identity).
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run), accounts `alice` and `shared1`.
+
+## Additional Verification: Sandbox Settings Findings Real-Environment Smoke
+
+PRs touching `packages/server/src/services/embedded-agent-sandbox-config.ts`, `sandbox-settings-check.ts`, `sandbox-settings-notifier.ts`, the login trigger in `packages/server/src/routes/auth.ts`, `packages/shared/src/utils/sandbox-settings-text.ts`, or the classification in `packages/shared/src/utils/embedded-agent-sandbox-settings.ts` must run `bun scripts/smoke/check-sandbox-settings-findings.ts alice` in the verification container (Issue #2440). A test account with a trailing comma in `~/.claude/settings.json` logs in through the real login route and starts an embedded session: one TODO item assigned to that account naming the file and line, the refusal text of a real `Bash` call, and the item resolved at the next check after the fix. It restores the account's file, and refuses to run for an account the image's `/etc/agent-console-verification-accounts` does not list. A stub provider on loopback serves the model, so nothing is billed.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Tier 2 (the verification container's `--smokes` run).
 
 ## Backfilled sections (Issue #1637)
 

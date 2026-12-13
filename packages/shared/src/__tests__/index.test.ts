@@ -419,4 +419,20 @@ describe('shared index exports', () => {
     expect(hardened.filesystem.denyRead).toContain('/home/user/.ssh');
     expect(hardened.filesystem.denyRead).toContain('/home/user/.claude.json');
   });
+
+  it('should re-export the settings inspection and the text built from its findings', async () => {
+    const mod = await import('../index.js');
+    const { findings } = mod.inspectClaudeSettingsLayer(
+      '[]',
+      { slashAnchorDir: '/p', homeDir: '/h', cwd: '/p' },
+      { kind: 'user', filePath: '/h/.claude/settings.json' },
+    );
+    const error = new mod.SandboxSettingsError(findings);
+    expect(mod.unresolvedSandboxResolution(error)).toMatchObject({ status: 'unresolved', findings });
+    expect(mod.buildSandboxRefusalText(findings)).toStartWith('Refused: /h/.claude/settings.json cannot be applied');
+    expect(mod.toShownSettingsFinding(findings[0]).class).toBe('blocks');
+    expect(mod.toSettingsTextLine('a\nb')).toBe('a b');
+    expect(mod.SETTINGS_TEXT_MAX_LENGTH).toBe(300);
+    expect(mod.sandboxSettingsFinding('info', { file: '/f', layer: 'user', problem: 'p', fix: 'f' }).class).toBe('info');
+  });
 });
