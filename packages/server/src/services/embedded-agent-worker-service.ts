@@ -378,15 +378,16 @@ export interface EmbeddedAgentWorkerServiceDeps {
   /**
    * True while the session is being paused. `activate` refuses (rejects with
    * `SessionPausingError`) so no path -- WebSocket open, restart, notification
-   * delivery -- can revive a subprocess the pause just tore down. Optional:
-   * callers that never pause sessions omit it.
+   * delivery -- can revive a subprocess the pause just tore down, and a managed
+   * exit hands its queued notifications to the deferred store. REQUIRED: an
+   * omitted check would silently keep them in memory instead.
    */
-  isSessionPausing?: (sessionId: string) => boolean;
+  isSessionPausing: (sessionId: string) => boolean;
   /**
    * True while the session is being deleted. `activate` refuses (rejects with
    * `SessionDeletingError`) so a socket accepted during the deletion's awaited
-   * cleanup cannot spawn a subprocess after the kill loop ran. Optional like
-   * {@link isSessionPausing}.
+   * cleanup cannot spawn a subprocess after the kill loop ran. Optional:
+   * callers that never delete sessions omit it.
    */
   isSessionDeleting?: (sessionId: string) => boolean;
   persistSession: (session: InternalSession) => Promise<void>;
@@ -1010,7 +1011,7 @@ export class EmbeddedAgentWorkerService {
     if (this.deps.isSessionDeleting?.(sessionId)) {
       return Promise.reject(new SessionDeletingError(sessionId));
     }
-    if (this.deps.isSessionPausing?.(sessionId)) {
+    if (this.deps.isSessionPausing(sessionId)) {
       return Promise.reject(new SessionPausingError(sessionId));
     }
     const inFlight = this.activations.get(workerId);
@@ -1576,7 +1577,7 @@ export class EmbeddedAgentWorkerService {
       // map miss without it is a deletion. The object is replaced only by a pause followed by a resume. Thrown
       // inside the try, so the catch below revokes the token.
       if (this.deps.isSessionDeleting?.(sessionId)) throw new SessionDeletingError(sessionId);
-      if (this.deps.isSessionPausing?.(sessionId)) throw new SessionPausingError(sessionId);
+      if (this.deps.isSessionPausing(sessionId)) throw new SessionPausingError(sessionId);
       if (session.endedBy === 'pause') throw new SessionPausingError(sessionId);
       const currentSession = this.deps.getSession(sessionId);
       if (currentSession === undefined) throw new SessionDeletingError(sessionId);
@@ -3614,7 +3615,7 @@ export class EmbeddedAgentWorkerService {
       } else {
         const held: HeldNotifications = { sessionId, entries: pending };
         this.heldNotifications.set(workerId, held);
-        if (reason === 'managed' && this.deps.isSessionPausing?.(sessionId)) toStore = held;
+        if (reason === 'managed' && this.deps.isSessionPausing(sessionId)) toStore = held;
       }
     }
 

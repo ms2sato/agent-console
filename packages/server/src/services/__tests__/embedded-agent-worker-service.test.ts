@@ -566,6 +566,7 @@ function setup(opts?: {
     getGlobalActivityCallback: () => globalActivity as never,
     getGlobalWorkerExitCallback: () => globalExit as never,
     deliverWorkerNotification: deliverWorkerNotification as never,
+    isSessionPausing: () => false,
     storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs,
