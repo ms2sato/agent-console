@@ -1329,7 +1329,7 @@ describe('WorkerLifecycleManager', () => {
     sessions.set(session.id, session);
     const worker = (await manager.createWorker(session.id, { type: 'terminal', name: 'Shell' }))!;
     mockPersistSession.mockClear();
-    await saveGate.sealWhenIdle(session, () => null);
+    await saveGate.sealWhenIdle(session, () => null, 'pause');
 
     await expect(manager.deleteWorker(session.id, worker.id)).rejects.toBeInstanceOf(SessionPausingError);
 

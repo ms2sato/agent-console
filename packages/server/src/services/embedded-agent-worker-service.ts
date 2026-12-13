@@ -3391,6 +3391,10 @@ export class EmbeddedAgentWorkerService {
         logger.info({ sessionId, workerId }, 'Embedded-agent incarnation not replaced: the session is pausing');
         return;
       }
+      if (err instanceof SessionDeletingError) {
+        logger.info({ sessionId, workerId }, 'Embedded-agent incarnation not replaced: the session is being deleted');
+        return;
+      }
       logger.error(
         { sessionId, workerId, err },
         'Failed to replace embedded-agent incarnation after an engine fatal; it stays deactivated and the next access re-activates it',
@@ -3564,6 +3568,10 @@ export class EmbeddedAgentWorkerService {
         logger.info({ sessionId, workerId }, 'Embedded-agent worker not re-activated: the session is pausing');
         return;
       }
+      if (err instanceof SessionDeletingError) {
+        logger.info({ sessionId, workerId }, 'Embedded-agent worker not re-activated: the session is being deleted');
+        return;
+      }
       logger.error(
         { sessionId, workerId, err },
         'Failed to re-activate embedded-agent worker after a refused resume; it stays deactivated and the next access re-activates it',
@@ -3725,14 +3733,20 @@ export class EmbeddedAgentWorkerService {
     // have been deleted during the async gap — skip persistence if so.
     const session = this.deps.getSession(sessionId);
     if (session) {
-      // A pause that already took its snapshot refuses this save. The rest of
-      // the exit handling below still has to run.
+      // A pause that already took its snapshot, or a deletion that already
+      // removed the session from memory, refuses this save. The rest of the
+      // exit handling below still has to run.
       try {
         await this.deps.persistSession(session);
         this.deps.onSessionUpdated(session);
       } catch (err) {
-        if (!(err instanceof SessionPausingError)) throw err;
-        logger.info({ sessionId, workerId }, 'Embedded-agent exit not saved: the session is pausing');
+        if (err instanceof SessionPausingError) {
+          logger.info({ sessionId, workerId }, 'Embedded-agent exit not saved: the session is pausing');
+        } else if (err instanceof SessionDeletingError) {
+          logger.info({ sessionId, workerId }, 'Embedded-agent exit not saved: the session is being deleted');
+        } else {
+          throw err;
+        }
       }
     }
 

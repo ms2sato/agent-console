@@ -667,6 +667,10 @@ export class SessionManager {
           logger.info({ sessionId, workerId }, 'initialPromptDelivered not saved: the session is pausing');
           return;
         }
+        if (err instanceof SessionDeletingError) {
+          logger.info({ sessionId, workerId }, 'initialPromptDelivered not saved: the session is being deleted');
+          return;
+        }
         logger.error({ sessionId, workerId, err }, 'Failed to persist initialPromptDelivered after prompt injection');
       });
     });
@@ -842,6 +846,7 @@ export class SessionManager {
       getSession: (id) => this.sessions.get(id),
       setSession: (id, session) => this.sessions.set(id, session),
       deleteSessionFromMemory: (id) => this.sessions.delete(id),
+      saveGate: this.sessionSaveGate,
       sessionRepository: this.sessionRepository,
       workerManager: this.workerManager,
       jobQueue: this.jobQueue,
@@ -2440,7 +2445,6 @@ export class SessionManager {
         if (deleted) {
           this.conversionPrepare?.forget(id);
           this.conversionHolds?.forgetSession(id);
-          this.sessionSaveGate.forget(id);
         }
         return deleted;
       } finally {
@@ -3146,7 +3150,9 @@ export class SessionManager {
 
   /**
    * The one save of a live session. Rejects with `SessionPausingError` from the
-   * moment a pause has taken its snapshot (see {@link SessionSaveGate}).
+   * moment a pause has taken its snapshot, and with `SessionDeletingError` from
+   * the moment a deletion has removed the session from memory (see
+   * {@link SessionSaveGate}).
    */
   private persistSession(session: InternalSession, executor?: Kysely<Database>): Promise<void> {
     return this.sessionSaveGate.track(session, async () => {

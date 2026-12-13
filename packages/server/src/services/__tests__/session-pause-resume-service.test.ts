@@ -9,7 +9,7 @@ import type { NotificationManager } from '../notifications/notification-manager.
 import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
-import { SessionOrphanedError } from '../../lib/errors.js';
+import { SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
   buildInternalAgentWorker,
@@ -467,6 +467,18 @@ describe('SessionPauseResumeService', () => {
       const save = mock(async () => {});
       await saveGate.track(session, save);
       expect(save).toHaveBeenCalledTimes(1);
+    });
+
+    // Holds with and without the seal reason: it fails if the pause seals with
+    // the deletion's reason.
+    it('refuses a later save of the paused session object as pausing', async () => {
+      const session = buildInternalWorktreeSession([buildInternalAgentWorker({ id: 'w1' })]);
+      const saveGate = new SessionSaveGate();
+      const deps = createMockDeps({ getSession: () => session, saveGate });
+
+      expect(await new SessionPauseResumeService(deps).pauseSession('session-1')).toEqual({ paused: true });
+
+      await expect(saveGate.track(session, async () => {})).rejects.toBeInstanceOf(SessionPausingError);
     });
 
     it('still rethrows the pause failure when a participant resume throws during rollback', async () => {

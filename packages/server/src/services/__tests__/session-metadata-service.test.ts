@@ -7,7 +7,7 @@ import {
   buildPersistedGitDiffWorker,
 } from '../../__tests__/utils/build-test-data.js';
 import { SessionMetadataService, type SessionMetadataDeps } from '../session-metadata-service.js';
-import { SessionPausingError } from '../../lib/errors.js';
+import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import type { InternalSession } from '../internal-types.js';
 import type { Session } from '@agent-console/shared';
 import type { SessionRepository } from '../../repositories/session-repository.js';
@@ -144,6 +144,17 @@ describe('SessionMetadataService', () => {
 
       it(`answers success when the live save of a ${path.name} is refused by a pause`, async () => {
         const persistSession = mock(() => Promise.reject(new SessionPausingError('session-3')));
+        deps = depsWithResumeDuringWrite(persistSession);
+
+        const result = await path.write(new SessionMetadataService(deps));
+
+        expect(persistSession).toHaveBeenCalledTimes(1);
+        expect(result.success).toBe(true);
+      });
+
+      // Fails on f53ece98: the refusal was rethrown.
+      it(`answers success when the live save of a ${path.name} is refused by a deletion`, async () => {
+        const persistSession = mock(() => Promise.reject(new SessionDeletingError('session-3')));
         deps = depsWithResumeDuringWrite(persistSession);
 
         const result = await path.write(new SessionMetadataService(deps));
