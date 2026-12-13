@@ -78,6 +78,16 @@ import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-a
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { PtyProvider } from '../../packages/server/src/lib/pty-provider.js';
 
+/**
+ * Whether the output of the current PTY ends at the folder-trust dialog. Unlike
+ * `startupScreen`, it does not anchor on the echo of the typed command, which
+ * the shell may redraw in pieces.
+ */
+function atTrustDialog(output: string): boolean {
+  const text = squash(output);
+  return text.lastIndexOf('Yes,Itrustthisfolder') > text.lastIndexOf('ClaudeCodev');
+}
+
 const USAGE = 'usage: bun scripts/smoke/check-conversion-trust-hold.ts <account-A-username> <account-B-username>';
 
 const CLI_DIR = '/opt/claude-cli';
@@ -596,8 +606,9 @@ async function main(): Promise<number> {
         return found;
       };
       const waitForDialog = async (label: string) => {
-        const shown = await waitFor(() => (startupScreen(output()) === 'dialog' ? true : undefined), 90_000);
+        const shown = await waitFor(() => (atTrustDialog(output()) ? true : undefined), 90_000);
         check(shown === true, `${label}: the folder-trust dialog is shown to ${accountB}`, shown ? undefined : screen());
+        observe(`${label} reading anchored on the echoed command`, startupScreen(output()));
         await delay(INPUT_SETTLE_MS);
       };
       const close = async () => {
@@ -727,7 +738,7 @@ async function main(): Promise<number> {
       check(typed === '', '(1) nothing was typed into the terminal after the resume command', typed.slice(0, 200));
       const still = cliProcesses(converted.ptyPid);
       check(
-        still.length === 1 && still[0] === cli[0] && startupScreen(opened.output()) === 'dialog',
+        still.length === 1 && still[0] === cli[0] && atTrustDialog(opened.output()),
         '(1) the same CLI is still running, at the dialog',
         { before: cli, now: still, screen: opened.screen().slice(-200) },
       );
