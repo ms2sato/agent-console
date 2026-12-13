@@ -16,6 +16,7 @@ import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
 import { EmbeddedAgentWorkerService } from '../embedded-agent-worker-service.js';
+import { WorkerLifecycleManager } from '../worker-lifecycle-manager.js';
 import { InterSessionMessageService } from '../inter-session-message-service.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SingleUserMode } from '../user-mode.js';
@@ -186,18 +187,21 @@ describe('SessionManager: saves that race with a deletion', () => {
   it('refuses a live branch sync that resumes after the deletion completed', async () => {
     const manager = await createManager();
     const session = await createSession(manager);
-    const lifecycle = (manager as unknown as {
-      workerLifecycleManager: { updateGitDiffWorkersAfterBranchRename: (sessionId: string) => Promise<void> };
-    }).workerLifecycleManager;
     const released = gate();
-    lifecycle.updateGitDiffWorkersAfterBranchRename = () => released.opened;
-    const syncing = manager.syncBranchFromGit(session.id, 'other').catch((error: unknown) => error);
+    const updateDiffs = spyOn(WorkerLifecycleManager.prototype, 'updateGitDiffWorkersAfterBranchRename')
+      .mockImplementation(() => released.opened);
+    try {
+      const syncing = manager.syncBranchFromGit(session.id, 'other').catch((error: unknown) => error);
 
-    expect(await manager.deleteSession(session.id)).toBe(true);
-    released.open();
+      expect(await manager.deleteSession(session.id)).toBe(true);
+      released.open();
 
-    expect(await syncing).toBeInstanceOf(SessionDeletingError);
-    await expectNoRows(session.id);
+      expect(await syncing).toBeInstanceOf(SessionDeletingError);
+      expect(updateDiffs).toHaveBeenCalledWith(session.id);
+      await expectNoRows(session.id);
+    } finally {
+      updateDiffs.mockRestore();
+    }
   });
 
   // Fails on f53ece98: the deletion finished while the save was held, and the
