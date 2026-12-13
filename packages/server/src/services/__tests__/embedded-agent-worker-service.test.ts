@@ -8093,3 +8093,176 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(textsTo(next)[0]).toContain('queued-one');
   });
 });
+
+/**
+ * Once a stop was requested for a process, admission writes nothing to it,
+ * including while no turn is active.
+ */
+describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', () => {
+  const READY_LINE = `${JSON.stringify({ v: 1, type: 'ready' })}\n`;
+  const STOPPING_TEXT = 'The agent is stopping. Send the message again in a moment.';
+
+  function timer(timerId: string): PtyNotificationParams {
+    return {
+      kind: 'internal-timer',
+      tag: 'internal:timer',
+      fields: {
+        timerId,
+        action: 'check the build',
+        fireCount: '1',
+        nextIntervalSeconds: '60',
+        nextFireAt: '2026-01-01T00:01:00.000Z',
+      },
+      intent: 'inform',
+    };
+  }
+
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  function textsTo(child: FakeChild): string[] {
+    return child.stdinWrites
+      .map((w) => JSON.parse(w) as { type: string; text?: string })
+      .filter((c) => c.type === 'user-message')
+      .map((c) => c.text ?? '');
+  }
+
+  const userRows = (bufferOutput: ReturnType<typeof mock>) =>
+    appendedLines(bufferOutput)
+      .map((line) => JSON.parse(line) as { type: string; text?: string })
+      .filter((event) => event.type === 'user-message');
+
+  /** An activated worker with no active turn. */
+  async function idleWorker(opts: Parameters<typeof setup>[0] = {}) {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({ spawnAsUserFnOverride: fake.fn, everActivated: true, ...opts });
+    await h.service.activate(h.sessionId, h.workerId);
+    return { h, fake, child: fake.children[0] };
+  }
+
+  /** Request a stop and leave the process running until `exit` is called. */
+  function requestStop(h: ReturnType<typeof setup>, child: FakeChild) {
+    const stopped = h.service.deactivate(h.sessionId, h.workerId);
+    return async () => {
+      child.simulateExit(0);
+      await stopped;
+    };
+  }
+
+  it('R1: a notification after a stop request is queued, not written, and delivered once by the next activation', async () => {
+    const { h, fake, child } = await idleWorker();
+    const exit = requestStop(h, child);
+
+    const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('after-stop'));
+
+    expect(result).toEqual({ ok: true, queued: true });
+    expect(textsTo(child)).toEqual([]);
+    expect(userRows(h.bufferOutput)).toEqual([]);
+
+    await exit();
+    expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
+    await h.service.activate(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    next.pushStdout(READY_LINE);
+    await settle();
+    next.pushStdout(IDLE_LINE);
+    await settle();
+
+    expect(textsTo(next)).toHaveLength(1);
+    expect(textsTo(next)[0]).toContain('after-stop');
+  });
+
+  // Forced through a private seam: the stop has to be requested after the flush
+  // took the head and before admission, a window of microtasks that no public
+  // call can hit. `composeSystemNotificationTurn` runs exactly there.
+  it('R2: a stop requested between the flush taking the head and admission leaves the entry first in the queue', async () => {
+    const { h, fake, child } = await idleWorker();
+    await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    for (const id of ['queued-one', 'queued-two']) {
+      await h.service.sendSystemNotification(h.sessionId, h.workerId, timer(id));
+    }
+    let exit: (() => Promise<void>) | undefined;
+    const compose = h.service['composeSystemNotificationTurn'].bind(h.service);
+    h.service['composeSystemNotificationTurn'] = (...args) => {
+      exit ??= requestStop(h, child);
+      return compose(...args);
+    };
+
+    child.pushStdout(IDLE_LINE);
+    await waitFor(() => exit !== undefined);
+    await settle();
+
+    expect(textsTo(child)).toEqual(['busy']);
+    expect(userRows(h.bufferOutput).map((row) => row.text)).toEqual(['busy']);
+    expect(
+      getRuntimesForTest(h.service)
+        .get(h.workerId)!
+        .pendingNotifications.map((n) => (n.params.fields as { timerId: string }).timerId),
+    ).toEqual(['queued-one', 'queued-two']);
+
+    h.service['composeSystemNotificationTurn'] = compose;
+    await exit!();
+    await h.service.activate(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    next.pushStdout(READY_LINE);
+    await settle();
+    expect(textsTo(next)).toHaveLength(1);
+    expect(textsTo(next)[0]).toContain('queued-one');
+  });
+
+  it('R3: a human message after a stop request is refused, not written and not persisted', async () => {
+    const { h, child } = await idleWorker();
+    const exit = requestStop(h, child);
+
+    const result = await h.service.sendUserMessage(h.sessionId, h.workerId, 'too late');
+
+    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT } as never);
+    expect(textsTo(child)).toEqual([]);
+    expect(userRows(h.bufferOutput)).toEqual([]);
+    expect(getRuntimesForTest(h.service).get(h.workerId)!.turnActive).toBe(false);
+    await exit();
+  });
+
+  it('R4: a ready reported after a stop request leaves the initial prompt for the next activation, once', async () => {
+    const { h, fake, child } = await idleWorker({
+      initialPrompt: 'the initial prompt',
+      deliverInitialPromptOnActivation: true,
+    });
+    const exit = requestStop(h, child);
+
+    child.pushStdout(READY_LINE);
+    await settle();
+
+    expect(textsTo(child)).toEqual([]);
+    expect(userRows(h.bufferOutput)).toEqual([]);
+    expect(h.session.initialPromptDelivered).toBeUndefined();
+
+    await exit();
+    await h.service.activate(h.sessionId, h.workerId);
+    const next = fake.children[1];
+    next.pushStdout(READY_LINE);
+    await settle();
+    next.pushStdout(IDLE_LINE);
+    await settle();
+
+    expect(textsTo(next)).toEqual(['the initial prompt']);
+    expect(h.session.initialPromptDelivered as boolean | undefined).toBe(true);
+  });
+
+  // Unchanged behavior: a turn still active decides before the stop does.
+  it('boundary: with a turn active, a human message is still TURN_IN_PROGRESS and a notification still queues', async () => {
+    const { h, child } = await idleWorker();
+    await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    const exit = requestStop(h, child);
+
+    expect(await h.service.sendUserMessage(h.sessionId, h.workerId, 'again')).toMatchObject({
+      ok: false,
+      code: 'TURN_IN_PROGRESS',
+    });
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('queued-one'))).toEqual({
+      ok: true,
+      queued: true,
+    });
+    expect(textsTo(child)).toEqual(['busy']);
+    await exit();
+  });
+});
