@@ -12,6 +12,8 @@ import { onApiError } from '../../lib/error-handler.js';
 import { AUTH_COOKIE_NAME } from '../../lib/auth-constants.js';
 import { serverConfig } from '../../lib/server-config.js';
 import type { AppBindings, AppContext } from '../../app-context.js';
+import { asAppContext } from '../../__tests__/test-utils.js';
+import { SandboxSettingsCheck } from '../../services/sandbox-settings-check.js';
 import type { UserMode, LoginResult } from '../../services/user-mode.js';
 import type { AuthUser, UserPreferences } from '@agent-console/shared';
 import type { PtyInstance } from '../../lib/pty-provider.js';
@@ -236,7 +238,9 @@ describe('Auth Routes', () => {
         const app = new Hono<AppBindings>();
         app.use('*', async (c, next) => {
           const userMode = createMockUserMode({ loginResult: { user: TEST_USER, token: 't' } });
-          c.set('appContext', { userMode, sandboxSettingsCheck: { checkInBackground } } as unknown as AppContext);
+          const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: { report: async () => {} } });
+          sandboxSettingsCheck.checkInBackground = checkInBackground;
+          c.set('appContext', asAppContext({ userMode, sandboxSettingsCheck }));
           await next();
         });
         app.route('/api/auth', auth);

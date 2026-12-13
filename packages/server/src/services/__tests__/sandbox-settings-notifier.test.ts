@@ -227,7 +227,8 @@ describe('SandboxSettingsNotifier', () => {
 
       const item = await only();
       expect(item).toMatchObject({ id: first.id, status: 'open', title: first.title });
-      expect(item.body).not.toContain('Every command is refused');
+      expect(item.body).not.toContain('## Every command is refused');
+      expect(item.body).not.toContain('problem of a');
       expect(item.body).toContain('problem of w');
     });
 
