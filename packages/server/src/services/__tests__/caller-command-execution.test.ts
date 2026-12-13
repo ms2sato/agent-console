@@ -1325,6 +1325,7 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
     expect(context.sandboxConfig).toEqual({
       status: 'unresolved',
       reason: expect.any(String),
+      findings: [expect.objectContaining({ class: 'blocks' })],
     });
   });
 
@@ -1355,6 +1356,7 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
       expect(context.sandboxConfig).toEqual({
         status: 'unresolved',
         reason: expect.any(String),
+        findings: [expect.objectContaining({ class: 'blocks' })],
       });
     },
     10_000,
@@ -2049,3 +2051,53 @@ describe('runCallerHookCommand (Issue #2333)', () => {
 // list). It asserts a Bun-binding-level real-process fact (the backgrounded
 // sleep's own pid going ESRCH) that this memfs-process file cannot host
 // without a hidden `Bun.write`-bypasses-the-mock coupling.
+
+describe('the settings refusal text on the gateway and hook surfaces (Issue #2440)', () => {
+  const WORKTREE_PATH = '/test/refusal-worktree';
+  const SETTINGS = `${WORKTREE_PATH}/.claude/settings.json`;
+  const TEXT =
+    `Refused: ${SETTINGS} cannot be applied (Every command of this user is refused: WebFetch(*)). ` +
+    'Fix: Write it in an enforced form, for example "WebFetch(domain:example.com)".';
+  const FIXED = "This agent's Bash permission policy could not be resolved; refusing to run this command.";
+
+  beforeEach(() => {
+    setupMemfs({
+      [`${getConfigDir()}/.keep`]: '',
+      [SETTINGS]: JSON.stringify({ permissions: { deny: ['WebFetch(*)'] } }),
+    });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  const context = () => hookCallerContextFromOriginSession(null, undefined, WORKTREE_PATH);
+  const noSpawn = () => {
+    throw new Error('spawnAsUserImpl must not be called');
+  };
+
+  it('spawnCallerCommand (run_process, wakeup checks) refuses with the built text', async () => {
+    await expect(spawnCallerCommand({ username: null, command: 'echo hi' }, await context(), noSpawn)).rejects.toThrow(
+      new BashPolicyUnresolvedError(TEXT).message,
+    );
+  });
+
+  it('a hook command is refused with the built text', async () => {
+    const result = await runCallerHookCommand({
+      command: 'echo hi',
+      worktreePath: WORKTREE_PATH,
+      env: {},
+      context: await context(),
+    });
+    expect(result).toEqual({ success: false, error: TEXT });
+  });
+
+  it('an unresolved policy without findings keeps the fixed sentence', () => {
+    expect(() =>
+      assertBashPermissionAllowed('echo hi', {
+        bashRules: 'unresolved',
+        sandboxConfig: { status: 'unresolved', reason: 'Session could not be resolved' },
+      }),
+    ).toThrow(FIXED);
+  });
+});

@@ -105,6 +105,7 @@ import {
   UpdateEmbeddedAgentWorkerRequestSchema,
   SetMcpServerPermissionsRequestSchema,
   RepositoryDisplayNameSchema,
+  unresolvedSandboxResolution,
 } from '@agent-console/shared';
 import { resolvePermissionDecisions } from '../lib/mcp-server-permissions.js';
 import { canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
@@ -2791,10 +2792,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               'Failed to resolve Bash permission rules for run_process; refusing the call',
             );
             bashRules = 'unresolved';
-            terminalSandboxConfig = {
-              status: 'unresolved',
-              reason: error instanceof Error ? error.message : String(error),
-            };
+            terminalSandboxConfig = unresolvedSandboxResolution(error);
           }
         }
 
@@ -2846,10 +2844,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
                 'Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call',
               );
               embeddedBashRules = 'unresolved';
-              embeddedSandboxConfig = {
-                status: 'unresolved',
-                reason: error instanceof Error ? error.message : String(error),
-              };
+              embeddedSandboxConfig = unresolvedSandboxResolution(error);
             }
           }
         }
@@ -2938,9 +2933,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // all (an unreadable settings file, an elevation failure, etc.) --
         // fail-closed, same convention as the rejection above. A settings
         // file that cannot be parsed or translated reaches this branch too.
-        // `err.message` is the fixed, category-only text
-        // `BashPolicyUnresolvedError` carries; the raw resolver failure
-        // reason is logged here but never returned to the caller.
+        // `err.message` is the text `BashPolicyUnresolvedError` carries (see
+        // its doc comment); the resolver error itself is only logged.
         if (err instanceof BashPolicyUnresolvedError) {
           logger.info(
             {

@@ -111,6 +111,7 @@ import { SqliteTodoRepository } from './repositories/sqlite-todo-repository.js';
 import { SqliteMcpServerPermissionRepository } from './repositories/sqlite-mcp-server-permission-repository.js';
 import { SqliteNotificationCursorRepository } from './repositories/sqlite-notification-cursor-repository.js';
 import { recordSessionsNeedingAttention } from './services/session-attention-recorder.js';
+import { SandboxSettingsNotifier } from './services/sandbox-settings-notifier.js';
 import { NotificationService as NotificationServiceClass } from './services/notification-service.js';
 
 const logger = createLogger('app-context');
@@ -282,6 +283,9 @@ export interface AppContext {
 
   /** Human TODO list repository (see docs/design/human-todo-list.md) */
   todoRepository: TodoRepository;
+
+  /** Writes the TODO item of a settings file that needs a fix. */
+  sandboxSettingsNotifier: SandboxSettingsNotifier;
 
   /**
    * MCP server permission repository (epic #1636 Phase 5 PR-2,
@@ -630,6 +634,13 @@ export async function createAppContext(
     getRepositoryName: (id) => repositoryManager.getRepository(id)?.name,
   });
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: options?.broadcastToApp ?? (() => {}),
+  });
+
   // 6.4. Register the worktree:delete job handler now that worktreeService,
   // repositoryManager, and sessionManager all exist. Registered separately
   // from registerJobHandlers (called early in step 2) -- see
@@ -900,6 +911,7 @@ export async function createAppContext(
     artifactRepository,
     bookmarkRepository,
     todoRepository,
+    sandboxSettingsNotifier,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,
@@ -1193,6 +1205,13 @@ export async function createTestContext(
     getRepositoryName: (id) => repositoryManager.getRepository(id)?.name,
   });
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
+  });
+
   // Register the worktree:delete job handler now that worktreeService,
   // repositoryManager, and sessionManager all exist (see the analogous
   // comment in createAppContext for why this is a separate registration).
@@ -1319,6 +1338,7 @@ export async function createTestContext(
     artifactRepository,
     bookmarkRepository,
     todoRepository,
+    sandboxSettingsNotifier,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,

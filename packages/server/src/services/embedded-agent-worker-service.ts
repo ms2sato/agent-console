@@ -48,6 +48,7 @@ import {
   type SdkResumeFailureReason,
   type EmbeddedAgentSandboxResolution,
   type EmbeddedAgentSandboxConfig,
+  unresolvedSandboxResolution,
 } from '@agent-console/shared';
 import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-agent/src/system-prompt.js';
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
@@ -1429,9 +1430,8 @@ export class EmbeddedAgentWorkerService {
         const config = await this.resolveSandboxConfigFn({ username, projectPath: session.locationPath });
         sandboxConfig = { status: 'resolved', config };
       } catch (error) {
-        const reason = error instanceof Error ? error.message : 'Unknown error';
         logger.warn({ sessionId, workerId, err: error }, 'Failed to resolve embedded agent sandbox config');
-        sandboxConfig = { status: 'unresolved', reason };
+        sandboxConfig = unresolvedSandboxResolution(error);
       }
 
       // Layer 2 PR E (#2365): when the sandbox is resolved and enabled for

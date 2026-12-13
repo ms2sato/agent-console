@@ -755,6 +755,8 @@ A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, 
 
 Order: layers by precedence (managed base, drop-ins, project-local, project, user), and file order inside one file.
 
+Timing: the layers are read concurrently, so a collection is bounded by one read timeout. A timed-out or failed layer gives one `blocks` finding and the other layers' findings are still returned in the same order.
+
 ### Branch table
 
 | Branch | Class |
@@ -785,10 +787,11 @@ Order: layers by precedence (managed base, drop-ins, project-local, project, use
 | Deny `Edit(...)` / `Write(...)` with a glob other than a trailing `/**` | blocks |
 | Unrecognised deny entry for a modeled tool, or ask entry for `Bash` | blocks |
 | Unrecognised or unused allow entry (a modeled or another tool) | info |
-| Deny or ask entry for a tool that is not modeled, which an embedded agent can call (a builtin of the embedded tool registry, or any `mcp__*` name). Effect: "not enforced for embedded agents; the Claude Code terminal CLI applies it itself" | weaker |
-| Deny or ask entry for any other tool that is not modeled | info |
+| Deny or ask entry that names a tool the resolver does not model, whatever the name. Effect: "not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not." (claude-sdk enforcement: unmeasured) | weaker |
 
 Keys the resolver never reads are not branches and produce no finding.
+
+`sandbox.failIfUnavailable: false` changes nothing for agent-console: the value is not read after parsing, and every enforcement point decides on `enabled` alone and fails closed. Known limit, unmeasured (recorded on #2418): the `claude` CLI reads the managed settings files itself, so whether a `false` there overrides the `true` agent-console passes has not been tested (measuring it needs a write under `/etc/claude-code`).
 
 ### Refusal text
 
@@ -805,7 +808,7 @@ One open todo per file path: kind `action`, scope `global`, title `Settings file
 - Identity: the id is `sandbox-settings:<hash of path>:<uuid>`; the newest item with that prefix is the current one. No new column, no migration.
 - Same findings (same body): nothing is written. Different: the open item's body is replaced. None left: the open item is resolved as done with "the file no longer has this problem". Dismissed with unchanged findings: not recreated; changed findings create a new one. Done while the findings remain: a new one is created.
 - Only files that this check actually looked at are touched. A managed drop-in that is gone from a listed directory, and the placeholder path of an unresolvable home that resolves again, count as looked at with no finding.
-- The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When it finds no `blocks` finding and the open item had one: the item is updated to the remaining `weaker` findings if it already listed some, else resolved.
+- The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When the `blocks` findings disappear and `weaker` findings remain, the open item stays open with its title and its body drops the `blocks` section.
 - Assignee: user file, that user. Project and project-local file, the owner of the session whose check found it, or nobody when that owner is a shared account; `sessionId` is provenance. Managed file, nobody.
 - `createdBy` must be a user id (table constraint): it is the user whose action ran the check. Known limit: a managed-file item (and a shared account's project item) has no assignee, so it has no navigation badge and shows by default only to that creator; the refusal text is what reaches everyone. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
 - A failed write is logged at error and changes nothing else.

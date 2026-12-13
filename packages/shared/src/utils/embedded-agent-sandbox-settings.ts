@@ -49,7 +49,7 @@ export interface EmbeddedAgentSandboxConfig {
  */
 export type EmbeddedAgentSandboxResolution =
   | { status: 'resolved'; config: EmbeddedAgentSandboxConfig }
-  | { status: 'unresolved'; reason: string };
+  | { status: 'unresolved'; reason: string; findings?: readonly SandboxSettingsFinding[] };
 
 /**
  * One settings layer's contribution, after translating BOTH the raw
@@ -119,35 +119,18 @@ const EFFECT_BY_CLASS: Record<SandboxSettingsFindingClass, string> = {
   info: 'This is ignored and nothing gets looser.',
 };
 
+/** Effect of a `deny` / `ask` entry for a tool that is not modeled, whatever its name. */
 const UNMODELED_TOOL_EFFECT =
-  'This entry is not enforced for embedded agents; the Claude Code terminal CLI applies it itself.';
+  'not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not.';
 
 /** Class of a file of zero bytes or only whitespace. */
 const EMPTY_FILE_CLASS: SandboxSettingsFindingClass = 'info';
 
-/** Class of a `deny` / `ask` entry for a tool that is not modeled but that an embedded agent can call. */
-const CALLABLE_UNMODELED_TOOL_CLASS: SandboxSettingsFindingClass = 'weaker';
-
-/** Class of a `deny` / `ask` entry for a tool that is not modeled and that no embedded agent can call. */
-const UNCALLABLE_UNMODELED_TOOL_CLASS: SandboxSettingsFindingClass = 'info';
+/** Class of a `deny` / `ask` entry for a tool that is not modeled. */
+const UNMODELED_TOOL_CLASS: SandboxSettingsFindingClass = 'weaker';
 
 /** Class of an `ask` entry for a modeled file or web tool. */
 const UNTRANSLATED_ASK_CLASS: SandboxSettingsFindingClass = 'weaker';
-
-/**
- * The builtin tools of the embedded tool registry
- * (`packages/embedded-agent/src/tools/index.ts`), which this package cannot
- * import; a test there pins this list to the registry.
- */
-export const EMBEDDED_AGENT_BUILTIN_TOOL_NAMES = [
-  'Read',
-  'Glob',
-  'Grep',
-  'Bash',
-  'Write',
-  'Edit',
-  'TodoWrite',
-] as const;
 
 /** A finding with its effect sentence filled in from the class. */
 export function sandboxSettingsFinding(
@@ -170,6 +153,20 @@ export class SandboxSettingsError extends Error {
     this.filePath = first?.file ?? '';
     this.findings = findings;
   }
+}
+
+/**
+ * The `unresolved` resolution for a resolver failure. Keeps the findings, so
+ * that a later refusal can name the file and the fix.
+ */
+export function unresolvedSandboxResolution(
+  error: unknown,
+): Extract<EmbeddedAgentSandboxResolution, { status: 'unresolved' }> {
+  return {
+    status: 'unresolved',
+    reason: error instanceof Error ? error.message : String(error),
+    ...(error instanceof SandboxSettingsError ? { findings: error.findings } : {}),
+  };
 }
 
 /**
@@ -521,9 +518,6 @@ const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
 const ASK_UNTRANSLATED_TOOLS = new Set(['Read', 'Edit', 'Write', 'WebFetch']);
 const toolNameOf = (rule: string): string => rule.split('(')[0].trim();
 
-const BUILTIN_TOOLS: ReadonlySet<string> = new Set(EMBEDDED_AGENT_BUILTIN_TOOL_NAMES);
-const canEmbeddedAgentCall = (tool: string): boolean => BUILTIN_TOOLS.has(tool) || tool.startsWith('mcp__');
-
 /** An enforced form of a rule for each modeled tool, shown in fixes. */
 const RULE_EXAMPLES: Record<string, string> = {
   Bash: 'Bash(rm:*)',
@@ -673,7 +667,7 @@ function applyPermissionRule(
     );
   } else {
     report(
-      canEmbeddedAgentCall(tool) ? CALLABLE_UNMODELED_TOOL_CLASS : UNCALLABLE_UNMODELED_TOOL_CLASS,
+      UNMODELED_TOOL_CLASS,
       `the ${kind} rule "${rule}" is for a tool agent-console does not restrict`,
       'Keep it for the terminal CLI; to restrict the commands of an embedded agent use a Bash deny, for example "Bash(curl:*)".',
       UNMODELED_TOOL_EFFECT,

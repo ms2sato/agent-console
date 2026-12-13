@@ -6,7 +6,13 @@ import { lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as shared from '@agent-console/shared';
-import { EMBEDDED_AGENT_SLASH_COMMANDS, type EmbeddedAgentDefinition, type SdkResumeFailureReason } from '@agent-console/shared';
+import {
+  EMBEDDED_AGENT_SLASH_COMMANDS,
+  sandboxSettingsFinding,
+  SandboxSettingsError,
+  type EmbeddedAgentDefinition,
+  type SdkResumeFailureReason,
+} from '@agent-console/shared';
 import type { SpawnAsUserFn, SpawnAsUserOpts, SpawnAsUserResult } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
@@ -1660,6 +1666,22 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
     expect(resolution).toEqual({
       status: 'unresolved',
       reason: 'managed settings file: permission denied',
+    });
+  });
+
+  it('a settings error keeps its findings in the cached resolution (Issue #2440)', async () => {
+    const finding = sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' });
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new SandboxSettingsError([finding]);
+      },
+    });
+
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toMatchObject({
+      status: 'unresolved',
+      findings: [finding],
     });
   });
 

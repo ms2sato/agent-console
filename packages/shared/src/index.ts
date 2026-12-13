@@ -27,6 +27,7 @@ export * from './utils/agent-capabilities.js';
 export * from './utils/worker-predicates.js';
 export * from './utils/prism-language-for-path.js';
 export * from './utils/embedded-agent-sandbox-settings.js';
+export * from './utils/sandbox-settings-text.js';
 export * from './utils/embedded-agent-sandbox-hardening.js';
 export * from './utils/bash-permission-matcher.js';
 export * from './schemas/index.js';

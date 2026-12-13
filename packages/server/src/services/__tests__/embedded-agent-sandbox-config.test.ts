@@ -15,6 +15,7 @@ import {
   inspectEmbeddedAgentSandboxConfig,
   DEFAULT_MANAGED_SETTINGS_PATH,
   DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
+  type StartDeadlineFn,
 } from '../embedded-agent-sandbox-config.js';
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
@@ -796,5 +797,120 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
     } else {
       expect(outcome.error).toBeNull();
     }
+  });
+});
+
+describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collection', () => {
+  const PROJECT_ROOT = '/repo';
+  const PROJECT_LOCAL = `${PROJECT_ROOT}/.claude/settings.local.json`;
+  const PROJECT = `${PROJECT_ROOT}/.claude/settings.json`;
+  const USER = `${HOME}/.claude/settings.json`;
+  const never = () => new Promise<never>(() => {});
+  let originalAuthMode: string | undefined;
+
+  beforeEach(() => {
+    originalAuthMode = process.env.AUTH_MODE;
+    process.env.AUTH_MODE = 'multi-user';
+    setupMemfs({});
+  });
+  afterEach(() => {
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
+    cleanupMemfs();
+  });
+
+  /** A deadline that expires only when the test says so. */
+  function fakeDeadline() {
+    const started: number[] = [];
+    let cancelled = 0;
+    let expire!: () => void;
+    const startDeadlineFn: StartDeadlineFn = (ms) => {
+      started.push(ms);
+      const expired = new Promise<void>((resolve) => {
+        expire = resolve;
+      });
+      return { expired, cancel: () => cancelled++ };
+    };
+    return { startDeadlineFn, started, expire: () => expire(), cancelledCount: () => cancelled };
+  }
+
+  /** Lets every read that can settle do so. */
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  const pathOf = (command: string) => [PROJECT_LOCAL, PROJECT, USER].find((p) => command === `cat -- '${p}'`)!;
+  const broken = { stdout: '[]', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+
+  it('a layer that never answers is one blocks finding; the other layers are still reported, within one deadline', async () => {
+    const deadline = fakeDeadline();
+    const inspection = inspectEmbeddedAgentSandboxConfig({
+      username: 'other-user',
+      projectPath: PROJECT_ROOT,
+      lookupOsUserFn: fakeLookupOsUser(HOME),
+      runAsUserImpl: ({ command }: RunAsUserOpts) =>
+        pathOf(command) === PROJECT ? never() : Promise.resolve(broken),
+      startDeadlineFn: deadline.startDeadlineFn,
+    });
+    await settle();
+    deadline.expire();
+    const { findings, config, checkedFiles } = await inspection;
+
+    expect(deadline.started).toEqual([10_000]);
+    expect(deadline.cancelledCount()).toBe(1);
+    expect(config).toBeNull();
+    expect(checkedFiles).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, PROJECT_LOCAL, PROJECT, USER]);
+    expect(findings.map((f) => [f.layer, f.class])).toEqual([
+      ['project-local', 'blocks'],
+      ['project', 'blocks'],
+      ['user', 'blocks'],
+    ]);
+    expect(findings[1].problem).toBe(`read ${PROJECT} timed out after 10000ms`);
+    expect(findings[0].problem).toContain('the top level is an array');
+    expect(findings[2].problem).toContain('the top level is an array');
+  });
+
+  it('reads that resolve in reverse order keep the layer order', async () => {
+    const deadline = fakeDeadline();
+    const waiting = new Map<string, () => void>();
+    const resolved: string[] = [];
+    const inspection = inspectEmbeddedAgentSandboxConfig({
+      username: 'other-user',
+      projectPath: PROJECT_ROOT,
+      lookupOsUserFn: fakeLookupOsUser(HOME),
+      runAsUserImpl: ({ command }: RunAsUserOpts) =>
+        new Promise((resolve) => {
+          waiting.set(pathOf(command), () => {
+            resolved.push(pathOf(command));
+            resolve(broken);
+          });
+        }),
+      startDeadlineFn: deadline.startDeadlineFn,
+    });
+    await settle();
+    // All three reads are pending at once.
+    for (const file of [USER, PROJECT, PROJECT_LOCAL]) {
+      waiting.get(file)!();
+      await settle();
+    }
+    const { findings } = await inspection;
+
+    expect(resolved).toEqual([USER, PROJECT, PROJECT_LOCAL]);
+    expect(findings.map((f) => f.file)).toEqual([PROJECT_LOCAL, PROJECT, USER]);
+  });
+
+  it('a home directory lookup that never answers is inside the same deadline', async () => {
+    const deadline = fakeDeadline();
+    const inspection = inspectEmbeddedAgentSandboxConfig({
+      username: 'other-user',
+      projectPath: PROJECT_ROOT,
+      lookupOsUserFn: never,
+      runAsUserImpl: () => Promise.resolve(broken),
+      startDeadlineFn: deadline.startDeadlineFn,
+    });
+    await settle();
+    deadline.expire();
+    const { findings } = await inspection;
+
+    expect(findings.map((f) => f.file)).toEqual([PROJECT_LOCAL, PROJECT, '~other-user/.claude/settings.json']);
+    expect(findings[2].problem).toBe("home directory lookup for OS user 'other-user' timed out after 10000ms");
   });
 });

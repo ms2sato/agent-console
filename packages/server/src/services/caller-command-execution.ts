@@ -39,6 +39,8 @@ import {
   type BashRuleMatch,
   type EmbeddedAgentSandboxResolution,
   type HookCommandResult,
+  buildSandboxRefusalText,
+  unresolvedSandboxResolution,
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
 import { listDescendantPids, signalPids } from '../lib/process-tree.js';
@@ -144,15 +146,17 @@ export class BashPermissionDeniedError extends Error {
 
 /**
  * Thrown by `spawnCallerCommand` when `context.bashRules === 'unresolved'`,
- * BEFORE the underlying `spawnAsUserImpl` primitive is invoked. The
- * message names only the reason CATEGORY -- never the raw
- * resolver failure string (an elevation error, a filesystem path, etc.)
- * that produced `'unresolved'` -- so it is safe to return verbatim as a
- * tool result.
+ * BEFORE the underlying `spawnAsUserImpl` primitive is invoked. The message
+ * is safe to return verbatim as a tool result or a notification: it is either
+ * the fixed sentence, which names only the reason category, or the text
+ * `buildSandboxRefusalText` builds from the settings findings: file, effect,
+ * the entry or else the finding's problem, and the fix, one line each and
+ * without control characters. The problem of an unreadable file includes what
+ * the failed read reported.
  */
 export class BashPolicyUnresolvedError extends Error {
-  constructor() {
-    super("This agent's Bash permission policy could not be resolved; refusing to run this command.");
+  constructor(refusalText?: string | null) {
+    super(refusalText ?? "This agent's Bash permission policy could not be resolved; refusing to run this command.");
     this.name = 'BashPolicyUnresolvedError';
   }
 }
@@ -192,10 +196,11 @@ export class SandboxPreparationError extends Error {
  */
 export function assertBashPermissionAllowed(
   command: string,
-  context: Pick<CallerCommandContext, 'bashRules'>,
+  context: Pick<CallerCommandContext, 'bashRules'> & Partial<Pick<CallerCommandContext, 'sandboxConfig'>>,
 ): void {
   if (context.bashRules === 'unresolved') {
-    throw new BashPolicyUnresolvedError();
+    const findings = context.sandboxConfig?.status === 'unresolved' ? context.sandboxConfig.findings : undefined;
+    throw new BashPolicyUnresolvedError(findings ? buildSandboxRefusalText(findings) : null);
   }
   if (context.bashRules !== null) {
     const result = checkBashPermission(command, context.bashRules);
@@ -270,12 +275,11 @@ export async function hookCallerContextFromOriginSession(
     sandboxConfig = { status: 'resolved', config };
     bashRules = config.bashRules;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
     logger.warn(
       { originSessionId, requestUsername, worktreePath, err: error },
       'Failed to resolve Bash permission rules / sandbox policy for a hook command; refusing the call',
     );
-    sandboxConfig = { status: 'unresolved', reason };
+    sandboxConfig = unresolvedSandboxResolution(error);
     bashRules = 'unresolved';
   }
 

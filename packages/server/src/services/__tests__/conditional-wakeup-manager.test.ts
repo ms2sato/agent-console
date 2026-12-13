@@ -22,7 +22,7 @@ import type {
 } from '../../mcp/mcp-tool-policy.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
 import type { AuthUser, ConditionalWakeupInfo } from '@agent-console/shared';
-import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { sandboxSettingsFinding, SandboxSettingsError, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 import { getConfigDir } from '../../lib/config.js';
 
 function fakePolicyManagers(opts: {
@@ -2771,6 +2771,46 @@ describe('ConditionalWakeupManager', () => {
       } finally {
         clearIntervalSpy.mockRestore();
       }
+    });
+
+    it('the blocked notification carries the built refusal text when the settings have a blocking finding (Issue #2440)', async () => {
+      const { sessionManager, repositoryManager } = fakePolicyManagers({
+        sessions: {
+          'session-1': {
+            type: 'quick',
+            workers: [{ id: 'worker-1', type: 'terminal' }],
+            locationPath: '/fake/session-1/cwd',
+          },
+        },
+      });
+      const finding = sandboxSettingsFinding('blocks', {
+        file: '/fake/session-1/cwd/.claude/settings.json',
+        layer: 'project',
+        problem: 'p',
+        entry: 'WebFetch(*)',
+        fix: 'Write it right.',
+      });
+      const resolveEmbeddedAgentSandboxConfigFn = async () => {
+        throw new SandboxSettingsError([finding]);
+      };
+      const fn: SpawnAsUserFn = () => {
+        throw new Error('must not spawn');
+      };
+      elevatedManager = new ConditionalWakeupManager(
+        onWakeup,
+        fn,
+        sessionManager,
+        repositoryManager,
+        null,
+        resolveEmbeddedAgentSandboxConfigFn,
+      );
+
+      await runOneCheck(elevatedManager, 'session-1', 'worker-1');
+
+      expect(onWakeup.mock.calls[0]?.[0].notificationMessage).toContain(
+        'Conditional wakeup cancelled: Refused: /fake/session-1/cwd/.claude/settings.json cannot be applied ' +
+          '(Every command of this user is refused: WebFetch(*)). Fix: Write it right. ',
+      );
     });
 
     it('completes as completed_blocked with the matched deny pattern in the message when a planted deny rule matches conditionScript', async () => {

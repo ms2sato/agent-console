@@ -1,4 +1,4 @@
-import type { ConditionalWakeupInfo } from '@agent-console/shared';
+import { unresolvedSandboxResolution, type ConditionalWakeupInfo } from '@agent-console/shared';
 import type { FileSink, Subprocess } from 'bun';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -423,12 +423,11 @@ export class ConditionalWakeupManager {
         sandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
         bashRules = resolvedSandboxConfig.bashRules;
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
         logger.warn(
           { sessionId, workerId, err: error },
           'Failed to resolve Bash permission rules for a conditional wakeup; refusing the check',
         );
-        sandboxConfig = { status: 'unresolved', reason };
+        sandboxConfig = unresolvedSandboxResolution(error);
         bashRules = 'unresolved';
       }
     }

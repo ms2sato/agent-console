@@ -39,9 +39,11 @@ export const DEFAULT_MANAGED_SETTINGS_PATH = '/etc/claude-code/managed-settings.
 export const DEFAULT_MANAGED_SETTINGS_DROPIN_DIR = '/etc/claude-code/managed-settings.d';
 
 /**
- * Time box for a single settings-file read (direct or elevated). Settings
- * files are tiny; this only bounds a hung elevation/shell call, not normal
- * read latency.
+ * Time box for one whole collection: every layer, the drop-in listing and the
+ * home-directory lookup run concurrently inside it. Also handed to each
+ * elevated read, so that its process is killed. Settings files are tiny; this
+ * only bounds a hung elevation/shell call or file system, not normal read
+ * latency.
  */
 const SETTINGS_READ_TIMEOUT_MS = 10_000;
 
@@ -55,7 +57,20 @@ export interface ResolveEmbeddedAgentSandboxConfigOpts {
   runAsUserImpl?: RunAsUserFn;
   /** Test seam: injected OS-user lookup (home directory resolution). Defaults to the real implementation. */
   lookupOsUserFn?: LookupOsUserFn;
+  /** Test seam: the collection's deadline timer. Defaults to `setTimeout`. */
+  startDeadlineFn?: StartDeadlineFn;
 }
+
+/** A timer for one collection: `expired` resolves once `ms` has passed; `cancel` releases it. */
+export type StartDeadlineFn = (ms: number) => { expired: Promise<void>; cancel: () => void };
+
+const startTimerDeadline: StartDeadlineFn = (ms) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return { expired, cancel: () => clearTimeout(timer) };
+};
 
 export interface EmbeddedAgentSandboxInspection {
   /** Every finding of every layer: layers by precedence, file order inside one file. */
@@ -68,6 +83,24 @@ export interface EmbeddedAgentSandboxInspection {
 }
 
 class SettingsReadTimeoutError extends Error {}
+
+type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+type Bounded = <T>(what: string, operation: () => Promise<T>) => Promise<Outcome<T>>;
+
+/** Runs each operation against the one deadline. Never rejects, and returns even if the operation never settles. */
+function boundedBy(expired: Promise<void>): Bounded {
+  return <T>(what: string, operation: () => Promise<T>): Promise<Outcome<T>> =>
+    Promise.race([
+      operation().then(
+        (value): Outcome<T> => ({ ok: true, value }),
+        (error: unknown): Outcome<T> => ({ ok: false, error }),
+      ),
+      expired.then((): Outcome<T> => ({
+        ok: false,
+        error: new SettingsReadTimeoutError(`${what} timed out after ${SETTINGS_READ_TIMEOUT_MS}ms`),
+      })),
+    ]);
+}
 
 /** Reads `absPath` directly via `fs`. ENOENT -> `null` (genuinely absent); any other error (EACCES, etc.) -> throws. */
 async function readFileDirectOrNull(absPath: string): Promise<string | null> {
@@ -232,6 +265,11 @@ function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unkn
  * finding and the other layers are still looked at. Never throws for anything
  * about the settings.
  *
+ * The layers are read concurrently (each read is its own process or `fs`
+ * call) inside ONE {@link SETTINGS_READ_TIMEOUT_MS}; a read still pending then
+ * is a `blocks` finding for its file. The findings are ordered by layer
+ * precedence and file position, whichever read finishes first.
+ *
  * Reads four layers (highest precedence first): managed (+ its `.d/*.json`
  * drop-ins), project-local (`.claude/settings.local.json`, resolved from
  * `projectPath` directly -- see below), shared project (`.claude/settings.json`,
@@ -301,19 +339,45 @@ export async function inspectEmbeddedAgentSandboxConfig(
     managedSettingsDropInDir = DEFAULT_MANAGED_SETTINGS_DROPIN_DIR,
     runAsUserImpl = runAsUser,
     lookupOsUserFn = lookupOsUser,
+    startDeadlineFn = startTimerDeadline,
   } = opts;
+
+  const deadline = startDeadlineFn(SETTINGS_READ_TIMEOUT_MS);
+  const bounded = boundedBy(deadline.expired);
+
+  const readBounded = (filePath: string, read: (filePath: string) => Promise<string | null>) =>
+    bounded(`read ${filePath}`, () => read(filePath));
+  const readAsUser = (filePath: string) => readAbsoluteFileAsUser(filePath, username, runAsUserImpl);
+
+  const projectLocalPath = path.join(projectPath, '.claude', 'settings.local.json');
+  const projectSharedPath = path.join(projectPath, '.claude', 'settings.json');
+
+  // Every read starts here; nothing is parsed until all have settled.
+  const [managedBase, dropIns, projectLocal, projectShared, user] = await Promise.all([
+    readBounded(managedSettingsPath, readFileDirectOrNull),
+    (async () => {
+      const listing = await bounded(`listing ${managedSettingsDropInDir}`, () =>
+        listManagedDropIns(managedSettingsDropInDir),
+      );
+      const paths = listing.ok ? listing.value.map((name) => path.join(managedSettingsDropInDir, name)) : [];
+      const reads = await Promise.all(paths.map((filePath) => readBounded(filePath, readFileDirectOrNull)));
+      return { listing, paths, reads };
+    })(),
+    readBounded(projectLocalPath, readAsUser),
+    readBounded(projectSharedPath, readAsUser),
+    (async () => {
+      const home = await bounded(`home directory lookup for OS user '${username}'`, () =>
+        resolveHomeDir(username, lookupOsUserFn),
+      );
+      if (!home.ok) return { homeDir: null, homeFailure: messageOf(home.error) };
+      const filePath = path.join(home.value, '.claude', 'settings.json');
+      return { homeDir: home.value, filePath, read: await readBounded(filePath, readAsUser) };
+    })(),
+  ]).finally(() => deadline.cancel());
 
   const findings: SandboxSettingsFinding[] = [];
   const layers: ParsedSettingsLayer[] = [];
   const checkedFiles: string[] = [];
-
-  let homeDir: string | null = null;
-  let homeFailure = '';
-  try {
-    homeDir = await resolveHomeDir(username, lookupOsUserFn);
-  } catch (error) {
-    homeFailure = messageOf(error);
-  }
 
   // `homeDir` (the `~/path` anchor) and `cwd` (the bare-`path` anchor) are
   // the SAME value for every layer below -- only `slashAnchorDir` (the
@@ -323,25 +387,22 @@ export async function inspectEmbeddedAgentSandboxConfig(
   // returned, and no finding depends on its value.
   const anchorsFor = (slashAnchorDir: string): RulePathAnchors => ({
     slashAnchorDir,
-    homeDir: homeDir ?? '',
+    homeDir: user.homeDir ?? '',
     cwd: projectPath,
   });
 
   /** Returns the file's parsed content, or `null`. */
-  const inspectFile = async (
+  const inspectFile = (
     source: SettingsLayerSource,
     anchors: RulePathAnchors,
-    read: (filePath: string) => Promise<string | null>,
-  ): Promise<Record<string, unknown> | null> => {
+    read: Outcome<string | null>,
+  ): Record<string, unknown> | null => {
     checkedFiles.push(source.filePath);
-    let raw: string | null;
-    try {
-      raw = await read(source.filePath);
-    } catch (error) {
-      findings.push(readFailureFinding(source, error));
+    if (!read.ok) {
+      findings.push(readFailureFinding(source, read.error));
       return null;
     }
-    const inspection = inspectClaudeSettingsLayer(raw, anchors, source);
+    const inspection = inspectClaudeSettingsLayer(read.value, anchors, source);
     findings.push(...inspection.findings);
     layers.push(inspection.layer);
     return inspection.document;
@@ -355,37 +416,26 @@ export async function inspectEmbeddedAgentSandboxConfig(
   // base file's own directory, and the parent of `managed-settings.d` for
   // every drop-in. Both resolve to the same directory in practice.
   const relativeManagedRuleHits: RelativeManagedRuleHit[] = [];
-  const inspectManagedFile = async (filePath: string, anchors: RulePathAnchors): Promise<void> => {
-    const document = await inspectFile({ kind: 'managed', filePath }, anchors, readFileDirectOrNull);
+  const inspectManagedFile = (filePath: string, anchors: RulePathAnchors, read: Outcome<string | null>): void => {
+    const document = inspectFile({ kind: 'managed', filePath }, anchors, read);
     relativeManagedRuleHits.push(...collectRelativeManagedRules(document, filePath));
   };
 
-  await inspectManagedFile(managedSettingsPath, anchorsFor(path.dirname(managedSettingsPath)));
+  inspectManagedFile(managedSettingsPath, anchorsFor(path.dirname(managedSettingsPath)), managedBase);
 
-  let dropInPaths: string[] = [];
-  try {
-    dropInPaths = (await listManagedDropIns(managedSettingsDropInDir)).map((name) =>
-      path.join(managedSettingsDropInDir, name),
-    );
-  } catch (error) {
+  if (!dropIns.listing.ok) {
     findings.push(
       sandboxSettingsFinding('blocks', {
         file: managedSettingsDropInDir,
         layer: 'managed',
-        problem: `the drop-in directory cannot be listed: ${messageOf(error)}`,
+        problem: `the drop-in directory cannot be listed: ${messageOf(dropIns.listing.error)}`,
         fix: `Make ${managedSettingsDropInDir} a directory the server can list, for example: chmod 755 ${managedSettingsDropInDir}`,
       }),
     );
   }
+  const dropInPaths = dropIns.paths;
   const dropInAnchors = anchorsFor(path.dirname(managedSettingsDropInDir));
-  for (const dropInPath of dropInPaths) {
-    await inspectManagedFile(dropInPath, dropInAnchors);
-  }
-
-  const projectLocalPath = path.join(projectPath, '.claude', 'settings.local.json');
-  const projectSharedPath = path.join(projectPath, '.claude', 'settings.json');
-  const userSettingsPath = homeDir === null ? null : path.join(homeDir, '.claude', 'settings.json');
-  const readAsUser = (filePath: string) => readAbsoluteFileAsUser(filePath, username, runAsUserImpl);
+  dropInPaths.forEach((dropInPath, i) => inspectManagedFile(dropInPath, dropInAnchors, dropIns.reads[i]));
 
   // Measured: a project-shaped layer's `/path` anchor is the PARENT of its
   // `.claude/` folder (`projectPath`), not the `.claude/` folder itself --
@@ -394,23 +444,20 @@ export async function inspectEmbeddedAgentSandboxConfig(
   // `projectPath`. The user layer's anchor IS the folder the settings file
   // itself sits in (`path.dirname(userSettingsPath)`, i.e.
   // `homeDir + '/.claude'`) -- that layer is NOT symmetric with the other two.
-  await inspectFile({ kind: 'project-local', filePath: projectLocalPath }, anchorsFor(projectPath), readAsUser);
-  await inspectFile({ kind: 'project', filePath: projectSharedPath }, anchorsFor(projectPath), readAsUser);
-  if (userSettingsPath === null) {
+  inspectFile({ kind: 'project-local', filePath: projectLocalPath }, anchorsFor(projectPath), projectLocal);
+  inspectFile({ kind: 'project', filePath: projectSharedPath }, anchorsFor(projectPath), projectShared);
+  const userSettingsPath = user.homeDir === null ? null : user.filePath;
+  if (user.homeDir === null) {
     findings.push(
       sandboxSettingsFinding('blocks', {
         file: `~${username}/.claude/settings.json`,
         layer: 'user',
-        problem: homeFailure,
+        problem: user.homeFailure,
         fix: `Make sure the OS account "${username}" exists and has a home directory (check with: getent passwd ${username}).`,
       }),
     );
   } else {
-    await inspectFile(
-      { kind: 'user', filePath: userSettingsPath },
-      anchorsFor(path.dirname(userSettingsPath)),
-      readAsUser,
-    );
+    inspectFile({ kind: 'user', filePath: user.filePath }, anchorsFor(path.dirname(user.filePath)), user.read);
   }
 
   warnOnRelativeManagedRules(relativeManagedRuleHits);

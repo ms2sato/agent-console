@@ -10,6 +10,7 @@ import {
   type SettingsLayerSource,
   SandboxSettingsError,
   inspectClaudeSettingsLayer,
+  unresolvedSandboxResolution,
   type SandboxSettingsFindingClass,
 } from '../embedded-agent-sandbox-settings.js';
 import { checkBashPermission } from '../bash-permission-matcher.js';
@@ -756,7 +757,8 @@ describe('a `..` after a glob segment', () => {
 const BLOCKS = 'Every command of this user is refused.';
 const WEAKER = 'This restriction is not enforced for embedded agents.';
 const INFO = 'This is ignored and nothing gets looser.';
-const UNMODELED = 'This entry is not enforced for embedded agents; the Claude Code terminal CLI applies it itself.';
+const UNMODELED =
+  'not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not.';
 
 interface Row {
   name: string;
@@ -995,23 +997,15 @@ const FINDING_ROWS: Row[] = [
     effect: INFO,
     fix: 'Remove it; to allow writes use Edit(<path>), for example Edit(~/work/**).',
   },
-  ...(
-    [
-      ['deny', 'Grep', 'weaker'],
-      ['deny', 'Glob(//x)', 'weaker'],
-      ['ask', 'TodoWrite', 'weaker'],
-      ['deny', 'mcp__server__tool', 'weaker'],
-      ['ask', 'mcp__server', 'weaker'],
-      ['deny', 'Task(agent)', 'info'],
-      ['ask', 'NotATool', 'info'],
-    ] as const
-  ).map(([kind, rule, findingClass]): Row => ({
-    name: `${kind} for the unmodeled tool ${rule}`,
-    ...onRule(kind, rule),
-    class: findingClass,
-    effect: UNMODELED,
-    fix: 'Keep it for the terminal CLI; to restrict the commands of an embedded agent use a Bash deny, for example "Bash(curl:*)".',
-  })),
+  ...(['deny', 'ask'] as const).flatMap((kind) =>
+    ['Task', 'mcp__x__y', 'Grep', 'NoSuchTool', 'Glob(//x)', 'TodoWrite', 'Task(agent)'].map((rule): Row => ({
+      name: `${kind} for the unmodeled tool ${rule}`,
+      ...onRule(kind, rule),
+      class: 'weaker',
+      effect: UNMODELED,
+      fix: 'Keep it for the terminal CLI; to restrict the commands of an embedded agent use a Bash deny, for example "Bash(curl:*)".',
+    })),
+  ),
 ];
 
 const inspect = (raw: string | null) => inspectClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
@@ -1137,5 +1131,18 @@ describe('inspectClaudeSettingsLayer: broken files', () => {
     expect(inspect(raw).findings[0].problem).toBe(
       `the file does not contain a JSON object: the top level is ${what}`,
     );
+  });
+});
+
+describe('unresolvedSandboxResolution', () => {
+  test('keeps the findings of a settings error', () => {
+    const { findings } = inspectClaudeSettingsLayer('[]', PROJECT_ANCHORS, SOURCE);
+    const error = new SandboxSettingsError(findings);
+    expect(unresolvedSandboxResolution(error)).toEqual({ status: 'unresolved', reason: error.message, findings });
+  });
+
+  test('any other failure carries only its reason', () => {
+    expect(unresolvedSandboxResolution(new Error('boom'))).toEqual({ status: 'unresolved', reason: 'boom' });
+    expect(unresolvedSandboxResolution('text')).toEqual({ status: 'unresolved', reason: 'text' });
   });
 });
