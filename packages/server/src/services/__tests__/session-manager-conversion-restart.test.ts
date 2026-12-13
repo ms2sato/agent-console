@@ -347,6 +347,69 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(occurrences([ptyOf(session.id, workerId)], 'action=SLOW')).toBe(1);
       expect(await rowsOf(session.id)).toHaveLength(0);
     });
+
+    it('is still waited for after a second restart replaces the mark', async () => {
+      const { session, workerId } = await sharedWithoutConversion();
+      const { restart, release } = await restartStopped(POINTS[1], session.id, workerId);
+      const finishInsert = stopNextInsert();
+      const delivered = h.manager.deliverWorkerNotification(session.id, workerId, timerParams('SLOW'));
+      release();
+      await restart;
+
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+      await becomeReady(session.id, workerId, 1);
+      await settle();
+      expect(marks()).toBe(1);
+
+      finishInsert();
+      await delivered;
+      await until(() => marks() === 0);
+      expect(occurrences([ptyOf(session.id, workerId)], 'action=SLOW')).toBe(1);
+      expect(await rowsOf(session.id)).toHaveLength(0);
+    });
+  });
+
+  describe('a second restart that stops before its kill, while the first is still replaying', () => {
+    const secondRestarts = [
+      [
+        'names an unknown agent',
+        async (sessionId: string, workerId: string) => {
+          expect(await h.manager.restartAgentWorker(sessionId, workerId, 'fresh', 'no-such-agent')).toBeNull();
+        },
+      ],
+      [
+        'fails to rename the branch',
+        async (sessionId: string, workerId: string) => {
+          const lifecycle = (h.manager as unknown as { workerLifecycleManager: object }).workerLifecycleManager;
+          spyOn(
+            lifecycle as { renameSessionBranchIfRequested: () => Promise<boolean> },
+            'renameSessionBranchIfRequested',
+          ).mockRejectedValueOnce(new Error('rename failed'));
+          await expect(
+            h.manager.restartAgentWorker(sessionId, workerId, 'fresh', undefined, 'other-branch'),
+          ).rejects.toThrow('rename failed');
+        },
+      ],
+    ] as const;
+
+    for (const [how, secondRestart] of secondRestarts) {
+      it(`leaves the first restart's replay alone when it ${how}`, async () => {
+        const { session, workerId } = await sharedWithoutConversion();
+        const { restart, release } = await restartStopped(POINTS[1], session.id, workerId);
+        await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('ONE'));
+        release();
+        await restart;
+        await until(() => listeners(session.id, workerId) === 1);
+
+        await secondRestart(session.id, workerId);
+        expect(marks()).toBe(1);
+
+        ready(ptyOf(session.id, workerId));
+        await until(() => marks() === 0);
+        expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
+        expect(await rowsOf(session.id)).toHaveLength(0);
+      });
+    }
   });
 
   describe('a restart the gate does not apply to, in a session it may apply to', () => {

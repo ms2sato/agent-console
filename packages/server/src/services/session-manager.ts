@@ -64,7 +64,7 @@ import { getConfigDir, getServerPid } from '../lib/config.js';
 import { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
-import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams } from './conversion-trust-hold.js';
+import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
 import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
@@ -756,7 +756,6 @@ export class SessionManager {
       getSessionLifecycleCallbacks: () => this.sessionLifecycleCallbacks,
       resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
       getPathResolver: (session) => this.getPathResolverForSession(session),
-      beforeAgentWorkerKill: (session, worker) => this.conversionHolds?.markRestarting(session, worker),
       getSessionScope: (session) => this.getSessionScopeForCleanup(session),
       getPathResolverByPersistedSessionId: async (id) => {
         const persisted = await this.sessionRepository.findById(id);
@@ -2630,8 +2629,13 @@ export class SessionManager {
     const holds = this.conversionHolds;
     const wasHeld = holds?.isHeld(sessionId, workerId) ?? false;
     let flushing = false;
+    // Set only if this call reaches its kill: an earlier restart's mark is not this call's to end.
+    let mark: RestartMark | undefined;
     try {
-      const worker = await this.workerLifecycleManager.restartAgentWorker(sessionId, workerId, startupPreference, agentId, branch);
+      const worker = await this.workerLifecycleManager.restartAgentWorker(
+        sessionId, workerId, startupPreference, agentId, branch,
+        (session, existing) => { mark = holds?.markRestarting(session, existing); },
+      );
       if (worker && holds) {
         flushing = true;
         // Not awaited: the restart answers while the new CLI is still starting.
@@ -2642,7 +2646,7 @@ export class SessionManager {
       return worker;
     } finally {
       // The flush ends the mark itself; a restart that never reached it must not leave one.
-      if (!flushing) holds?.abortRestart(sessionId, workerId);
+      if (!flushing && mark) holds?.abortRestart(sessionId, workerId, mark);
     }
   }
 

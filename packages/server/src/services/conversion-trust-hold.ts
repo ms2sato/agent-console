@@ -114,9 +114,9 @@ interface StoreTracker {
 /**
  * A worker being restarted. While the entry exists, what arrives for it is
  * stored; while `deciding`, what a person or a process response sends is
- * refused too.
+ * refused too. To the restart that set it, it is the token that ends it.
  */
-interface RestartMark extends StoreTracker {
+export interface RestartMark extends StoreTracker {
   /** True until the restart path has decided whether the new CLI is held. */
   deciding: boolean;
   /** Ends the current pause between two replayed rows early. */
@@ -163,6 +163,18 @@ function isConversionEntry(entry: PausedDigestEntry): boolean {
 
 const keyOf = (sessionId: string, workerId: string) => `${sessionId}:${workerId}`;
 
+/** Make `to` wait for the stores `from` still has in flight; each counts as stored when it lands. */
+function carryStores(from: StoreTracker, to: StoreTracker): void {
+  for (const store of from.pending) {
+    to.pending.add(store);
+    const settled = () => {
+      to.pending.delete(store);
+      to.stored += 1;
+    };
+    void store.then(settled, settled);
+  }
+}
+
 export class ConversionTrustHolds {
   private readonly holds = new Map<string, ConversionHold>();
   /** Todo writes per worker run one after another, so that two are never open. */
@@ -193,27 +205,36 @@ export class ConversionTrustHolds {
   /**
    * Called right before a restart kills the worker's PTY, with nothing awaited
    * between this and the kill. Followed by {@link flushRestartedWorker}, or by
-   * {@link abortRestart} when the restart did not complete.
+   * {@link abortRestart} with the returned mark when the restart did not
+   * complete. Undefined when the restart is not marked.
    */
-  markRestarting(session: InternalSession, worker: InternalAgentWorker): void {
-    if (this.disposed || !isGatedWorker(worker) || !this.mightGate(session)) return;
+  markRestarting(session: InternalSession, worker: InternalAgentWorker): RestartMark | undefined {
+    if (this.disposed || !isGatedWorker(worker) || !this.mightGate(session)) return undefined;
     const key = keyOf(session.id, worker.id);
+    const previous = this.restarting.get(key);
     this.dropMark(key);
-    this.restarting.set(key, { deciding: true, pending: new Set(), stored: 0, wake: null });
+    const mark: RestartMark = { deciding: true, pending: new Set(), stored: 0, wake: null };
+    if (previous) carryStores(previous, mark);
+    this.restarting.set(key, mark);
+    return mark;
   }
 
-  /** A marked restart did not complete: the rows stay, and the next resume or restart gates again. */
-  abortRestart(sessionId: string, workerId: string): void {
+  /**
+   * The restart that set `mark` did not complete: the rows stay, and the next
+   * resume or restart gates again. Does nothing once another mark replaced it.
+   */
+  abortRestart(sessionId: string, workerId: string, mark: RestartMark): void {
     const key = keyOf(sessionId, workerId);
-    if (!this.dropMark(key)) return;
+    if (this.restarting.get(key) !== mark) return;
+    this.dropMark(key);
     const hold = this.holds.get(key);
     if (hold) this.end(hold);
     if (this.deps.getSession(sessionId)) this.undelivered.add(key);
   }
 
-  private dropMark(key: string): boolean {
+  private dropMark(key: string): void {
     this.restarting.get(key)?.wake?.();
-    return this.restarting.delete(key);
+    this.restarting.delete(key);
   }
 
   /** A worker whose hold is open, or ended without delivery. */
@@ -291,17 +312,13 @@ export class ConversionTrustHolds {
       if (mark) await this.replay(sessionId, worker, mark);
     } finally {
       // A mark still here was neither taken over by a hold nor replayed to its end.
-      if (mark && this.restarting.get(key) === mark) this.abortRestart(sessionId, workerId);
+      if (mark) this.abortRestart(sessionId, workerId, mark);
     }
   }
 
   /** The new hold takes over from the mark in one tick, with the stores still on their way. */
   private handOver(key: string, mark: RestartMark, hold: ConversionHold): void {
-    for (const store of mark.pending) {
-      hold.pending.add(store);
-      const settled = () => void hold.pending.delete(store);
-      void store.then(settled, settled);
-    }
+    carryStores(mark, hold);
     this.restarting.delete(key);
   }
 

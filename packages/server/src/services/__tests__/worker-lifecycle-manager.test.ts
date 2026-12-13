@@ -19,7 +19,7 @@ import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repositor
 import { WorkerManager } from '../worker-manager.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode } from '../user-mode.js';
-import { WorkerLifecycleManager, type WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
+import { WorkerLifecycleManager, type BeforeAgentWorkerKill, type WorkerLifecycleDeps } from '../worker-lifecycle-manager.js';
 import type { InternalAgentWorker, InternalTerminalWorker, InternalGitDiffWorker } from '../worker-types.js';
 import type { InternalSession } from '../internal-types.js';
 import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
@@ -2116,7 +2116,7 @@ describe('WorkerLifecycleManager', () => {
       expect(order).toEqual(['resolver', 'kill']);
     });
 
-    it('calls beforeAgentWorkerKill with the running worker, right before the kill', async () => {
+    it('calls the before-kill callback with the running worker, right before the kill', async () => {
       const session = createTestSession();
       sessions.set(session.id, session);
       const worker = await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
@@ -2130,15 +2130,13 @@ describe('WorkerLifecycleManager', () => {
           return originalKill(...args);
         }
       );
-      const beforeKill = mock<NonNullable<WorkerLifecycleDeps['beforeAgentWorkerKill']>>(() => {
+      const beforeKill = mock<BeforeAgentWorkerKill>(() => {
         order.push('before');
         // Anything awaited between the hook and the kill would let this run first.
         queueMicrotask(() => order.push('yielded'));
       });
-      const manager = new WorkerLifecycleManager(createDeps({ beforeAgentWorkerKill: beforeKill }));
-
       try {
-        await manager.restartAgentWorker(session.id, worker!.id, 'fresh');
+        await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'fresh', undefined, undefined, beforeKill);
       } finally {
         killSpy.mockRestore();
       }

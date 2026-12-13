@@ -575,7 +575,17 @@ Keystrokes typed in the terminal are never held.
 
 When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held and no conversion message is stored, the host has no `/proc`, or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send and a response echo are typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
 
-A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark.
+A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone; one that reaches its kill replaces it, and the new mark waits for the stores still in flight.
+
+Ruling log. `open()` gates every builtin Claude Code terminal worker of the
+session on any conversion row, because the folder prompt appears on each
+of them at the first resume after a conversion. A sibling gated there has
+a hold, or an ended-without-delivery key, and the restart path gates on
+those. The restart path's own "conversion row for THIS worker" test is
+therefore only the entry for a worker that was never opened by a flush.
+Known gap, not changed here: a builtin Claude Code worker that has no hold
+and no key (for example one added to the shared session after the flush)
+is restarted ungated while a sibling's conversion row is still stored.
 
 **Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued; this and a worker restart are also when a failed read is tried again. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an embedded agent, ends its hold and withdraws its open todo; restarting it as another terminal agent delivers what is stored instead (above). A deleted session removes its rows and todo, and the record of its holds that ended without delivery. No timer or listener outlives the hold.
 
