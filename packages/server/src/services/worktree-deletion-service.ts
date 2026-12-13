@@ -2,6 +2,7 @@ import { resolve as resolvePath, sep as pathSep } from 'node:path';
 import { $ } from 'bun';
 import type { HookCommandResult, Session } from '@agent-console/shared';
 import { getRepositoriesDir } from '../lib/config.js';
+import { SessionPausingError } from '../lib/errors.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
 import type { WorktreeService } from './worktree-service.js';
@@ -67,30 +68,39 @@ const SESSION_BUSY_ERROR =
 
 /**
  * Take the deletion lock of every session, all or none. Returns the release
- * function, or null (holding nothing) when any session is busy. Taken before
- * the worktree is touched, so a refusal always leaves it in place.
+ * function, or the refusal message (holding nothing) when any session is busy
+ * or pausing. Taken before the worktree is touched, so a refusal always leaves
+ * it in place.
  */
-function lockSessionsForDeletion(sessionManager: SessionManager, sessionIds: string[]): (() => void) | null {
+function lockSessionsForDeletion(
+  sessionManager: SessionManager,
+  sessionIds: string[],
+): { release: () => void } | { refusal: string } {
   const held: string[] = [];
   const release = () => {
     for (const sid of held) sessionManager.releaseSessionDeletionLock(sid);
   };
-  for (const sid of sessionIds) {
-    if (!sessionManager.acquireSessionDeletionLock(sid)) {
-      release();
-      return null;
+  try {
+    for (const sid of sessionIds) {
+      if (!sessionManager.acquireSessionDeletionLock(sid)) {
+        release();
+        return { refusal: SESSION_BUSY_ERROR };
+      }
+      held.push(sid);
     }
-    held.push(sid);
+  } catch (error) {
+    release();
+    if (error instanceof SessionPausingError) return { refusal: error.message };
+    throw error;
   }
-  return release;
+  return { release };
 }
 
 /**
  * Delete the sessions of a removed worktree while their deletion locks are
  * held. Every session goes through the force deletion, which tries memory and
- * then the persisted row: a pause does not take the lock, so which of the two
- * holds a session is not settled by an earlier read. Returns the joined
- * failures, if any.
+ * then the persisted row, so it covers live and paused sessions alike. Returns
+ * the joined failures, if any.
  */
 async function deleteLockedSessions(
   sessionManager: SessionManager,
@@ -300,10 +310,11 @@ async function cleanupOrphanedWorktree(
 
   let releaseLocks: (() => void) | null = null;
   try {
-    releaseLocks = lockSessionsForDeletion(sessionManager, allSessionIds);
-    if (!releaseLocks) {
-      return { success: false, error: SESSION_BUSY_ERROR, errorType: 'conflict' };
+    const locks = lockSessionsForDeletion(sessionManager, allSessionIds);
+    if ('refusal' in locks) {
+      return { success: false, error: locks.refusal, errorType: 'conflict' };
     }
+    releaseLocks = locks.release;
     // Which of them are live is read again under the lock: the lists above may be stale.
     const sessionIds = allSessionIds.filter((sid) => sessionManager.getSession(sid));
 
@@ -487,11 +498,12 @@ export async function deleteWorktree(
   let releaseLocks: (() => void) | null = null;
   try {
     // 5a. Refuse, with the worktree untouched, while any of its sessions is
-    //     being resumed or converted; hold the locks until they are deleted.
-    releaseLocks = lockSessionsForDeletion(sessionManager, allSessionIds);
-    if (!releaseLocks) {
-      return { success: false, error: SESSION_BUSY_ERROR, errorType: 'conflict' };
+    //     being paused, resumed or converted; hold the locks until they are deleted.
+    const locks = lockSessionsForDeletion(sessionManager, allSessionIds);
+    if ('refusal' in locks) {
+      return { success: false, error: locks.refusal, errorType: 'conflict' };
     }
+    releaseLocks = locks.release;
     // Which of them are live is read again under the lock: the lists above may be stale.
     const sessionIds = allSessionIds.filter((sid) => sessionManager.getSession(sid));
 
