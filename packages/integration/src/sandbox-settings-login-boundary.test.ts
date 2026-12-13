@@ -65,7 +65,9 @@ describe.skipIf(os.platform() !== 'linux')('Client-Server Boundary: settings fin
       getent: `${username}:x:${uid}:${uid}::${HOME_DIR}:/bin/bash\n`,
     };
     const spy = spyOn(Bun, 'spawn').mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
-      const [command] = args[0] as unknown as string[];
+      // The three faked commands are started in the array form.
+      const first = args[0];
+      const command = Array.isArray(first) ? String(first[0]) : '';
       spawned.push(command);
       return command in outputs ? exited(outputs[command]) : realSpawn(...args);
     }) as typeof Bun.spawn);
