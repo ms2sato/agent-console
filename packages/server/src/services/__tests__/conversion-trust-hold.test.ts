@@ -66,29 +66,98 @@ describe('holding the completion message of a converted session', () => {
       });
     }
 
-    const cannotLook: Array<[string, () => void]> = [
-      ['the host has no /proc', () => canLook.mockImplementation(async () => false)],
-      ['the read is unreadable', () => (h.record = { kind: 'none', unreadable: 'timed out' })],
-      ['the config directory cannot be told', () => readConfigDir.mockImplementation(async () => ({ ok: false, reason: 'timed out' }))],
-      ['the read throws', () => readLive.mockImplementation(async () => { throw new Error('boom'); })],
+    const UNREAD = 'The server could not check the terminal';
+    const bodyOf = async (sessionId: string) => (await openTodos(sessionId))[0].body;
+    const lastLine = (kind: string) => `\n${UNREAD} (${kind}). It checks again when the terminal shows new output.`;
+
+    const failures: Array<[string, string, () => void]> = [
+      ['the config directory read times out', 'timeout', () => readConfigDir.mockImplementation(async () => ({ ok: false, reason: 'timed out' }))],
+      ['the config directory read errors', 'error', () => readConfigDir.mockImplementation(async () => ({ ok: false, reason: 'no such /secret/dir' }))],
+      ['the record read times out', 'timeout', () => (h.record = { kind: 'none', unreadable: 'timed out' })],
+      ['the record is unreadable', 'unreadable', () => (h.record = { kind: 'none', unreadable: 'exit code 3: cannot read /secret/dir' })],
+      ['the record read throws', 'error', () => readLive.mockImplementation(async () => { throw new Error('/secret/dir'); })],
     ];
-    for (const [what, arrange] of cannotLook) {
-      it(`delivers and warns when ${what}`, async () => {
+    for (const [what, kind, arrange] of failures) {
+      it(`holds and says so when ${what}`, async () => {
         arrange();
         const warn = spyOn(rootLogger, 'warn');
         warn.mockClear();
         try {
-          const { session, pty, from } = await resumed();
+          const { session, workerId, pty, from } = await held();
 
-          await until(async () => (await rowsOf(session.id)).length === 0);
-          expect(typed(pty, from)).toHaveLength(1);
-          expect(await allTodos(session.id)).toHaveLength(0);
-          expect(warn.mock.calls.some((call) => String(call[1]).startsWith('Cannot read'))).toBe(true);
+          expect(await bodyOf(session.id)).toEndWith(lastLine(kind));
+          expect(typed(pty, from)).toEqual([]);
+          expect(await rowsOf(session.id)).toHaveLength(1);
+          expect(listeners(session.id, workerId)).toBe(1);
+          const logged = warn.mock.calls.filter((call) => String(call[1]).startsWith('Could not read'));
+          expect(logged[0][0]).toMatchObject({ sessionId: session.id, workerId, kind });
+          expect(JSON.stringify(logged)).not.toContain('secret');
         } finally {
           warn.mockRestore();
         }
       });
     }
+
+    it('delivers once, and resolves the todo, when a read after a failed one finds the record live', async () => {
+      h.record = { kind: 'none', unreadable: 'timed out' };
+      const { session, pty, from } = await held();
+
+      answer(pty);
+
+      await until(async () => (await openTodos(session.id)).length === 0);
+      await settle();
+      expect(typed(pty, from)).toHaveLength(1);
+      expect((await allTodos(session.id)).map((todo) => todo.status)).toEqual(['done']);
+    });
+
+    it('removes the line from the todo when a later read succeeds and the hold goes on', async () => {
+      h.record = { kind: 'none', unreadable: 'timed out' };
+      const { session, pty, from } = await held();
+      expect(await bodyOf(session.id)).toContain(UNREAD);
+
+      h.record = NONE;
+      pty.simulateData('still the dialog');
+
+      await until(async () => !(await bodyOf(session.id)).includes(UNREAD));
+      expect(await openTodos(session.id)).toHaveLength(1);
+      expect(typed(pty, from)).toEqual([]);
+    });
+
+    it('does not keep a failed config directory read, and keeps a successful one', async () => {
+      readConfigDir.mockImplementation(async () => ({ ok: false, reason: 'timed out' }));
+      const { pty } = await held();
+
+      pty.simulateData('a');
+      await until(() => readConfigDir.mock.calls.length === 2);
+      await settle();
+      readConfigDir.mockImplementation(async () => ({ ok: true, dir: '/cfg' }));
+      pty.simulateData('b');
+      await until(() => readLive.mock.calls.length === 1);
+      await settle();
+      pty.simulateData('c');
+      await until(() => readLive.mock.calls.length === 2);
+
+      expect(readConfigDir).toHaveBeenCalledTimes(3);
+    });
+
+    it('delivers with a warn on a host with no /proc: no hold, no todo, no read', async () => {
+      canLook.mockImplementation(async () => false);
+      const warn = spyOn(rootLogger, 'warn');
+      warn.mockClear();
+      try {
+        const { session, workerId, pty, from } = await resumed();
+
+        await until(() => typed(pty, from).length === 1);
+        expect(await rowsOf(session.id)).toHaveLength(0);
+        expect(await allTodos(session.id)).toHaveLength(0);
+        expect(listeners(session.id, workerId)).toBe(0);
+        expect(readConfigDir).not.toHaveBeenCalled();
+        expect(readLive).not.toHaveBeenCalled();
+        expect(warn.mock.calls.filter((call) => String(call[1]).startsWith('This host has no /proc'))).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
 
     it('reads as the session account, in its worktree, with the config directory resolved once per hold', async () => {
       const { pty } = await held();

@@ -506,7 +506,10 @@ Every other flush behaves as before. After `waitForWorkerReady` resolves, the ru
 |---|---|
 | `live`, no dialog open | deliver |
 | `none`, a dialog open, more than one Claude process, or a record found in another directory | hold; nothing is typed |
-| the look could not run (no `/proc`, the read fails or times out, the directory cannot be told) | deliver, and log a warning |
+| a read failed on a host that supports the check: the config-directory read times out or errors, or the record read errors or returns something unreadable | hold; nothing is typed; the read is tried again |
+| the host has no `/proc`, so it cannot support the check at all (decided once, before any read) | deliver, and log a warning; no hold and no todo |
+
+A failed read is never cached and logs a warning with the session, the worker and the kind (`timeout`, `error` or `unreadable`), never a path or a record's contents. A successful config-directory read may be kept for the life of the hold; the record is read every time.
 
 In a gated flush a row is deleted only after its text was written to the PTY. The held rows of a worker are typed as one digest, the conversion message first and never omitted, then the rest as they arrived. Its text and read-more file say the entries arrived while the agent was waiting for an answer in the terminal, and carry no `pausedAt` / `resumedAt`; the notification kind and the `internal:paused-digest` tag are those of a pause's digest.
 
@@ -518,9 +521,9 @@ In a gated flush a row is deleted only after its text was written to the PTY. Th
 
 Keystrokes typed in the terminal are never held.
 
-**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an agent that is never held, ends its hold and withdraws its open todo. A deleted session removes its rows and todo. No timer or listener outlives the hold.
+**Release.** While a hold exists, the server listens on the worker's post-injection output hook (the set `waitForWorkerReady` counts bytes on). After output followed by 1 s of silence it reads the record again, with at most one read in flight and one queued; this and a worker restart are also when a failed read is tried again. `live` with no dialog delivers the held rows in order and ends the hold. The hold ends without delivery, rows kept, when the PTY goes away (pause, restart, exit) or the server stops. A restart of a worker that was held (including by a hold that ended without delivery), or that still has a stored conversion message, flushes that worker again, gated. Deleting a held worker, or restarting it as an agent that is never held, ends its hold and withdraws its open todo. A deleted session removes its rows and todo. No timer or listener outlives the hold.
 
-**Telling the user.** A held worker with something stored for it has one todo (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". A held worker with nothing stored has none; a later look creates it if something arrived meanwhile. Delivery resolves it. The conversion's outcome and response are unchanged, and there is no wire or schema change.
+**Telling the user.** A held worker with something stored for it has one todo (kind `action`, scope `session`, unassigned), written by the server: "Answer the prompt in the terminal". A held worker with nothing stored has none; a later look creates it if something arrived meanwhile. While the hold's latest read failed, the body ends with one more line: "The server could not check the terminal (<kind>). It checks again when the terminal shows new output." (the wording awaits owner confirmation). The line is removed when a later read succeeds and the hold goes on. Delivery resolves the todo. The conversion's outcome and response are unchanged, and there is no wire or schema change.
 
 | Operation | UI | REST | MCP |
 |---|---|---|---|
@@ -532,6 +535,7 @@ Keystrokes typed in the terminal are never held.
 **Limits.**
 
 - Without `/proc` nothing is held.
+- If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
 - A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, so once their holds are gone (a server restart, a pause or an exited PTY) a later flush or restart does not gate them.
 
