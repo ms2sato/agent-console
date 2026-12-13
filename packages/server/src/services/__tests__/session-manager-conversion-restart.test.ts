@@ -3,7 +3,7 @@
  * killed until the restart path has decided whether the new CLI is held. Each
  * test stops the restart on a promise it controls and acts inside the window.
  */
-import { describe, it, expect, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, spyOn } from 'bun:test';
 import {
   h,
   EMBEDDED_DEF,
@@ -111,6 +111,16 @@ async function restartStopped(point: Point, sessionId: string, workerId: string,
     release: () => gate.resolve(),
     fail: (error: Error) => gate.reject(error),
   };
+}
+
+/**
+ * Let two restarts of one worker overlap. The lifecycle manager refuses the
+ * second one, so the hold's own handling of such an overlap is only reachable
+ * with that gate taken out.
+ */
+function allowOverlappingRestarts() {
+  const lifecycle = (h.manager as unknown as { workerLifecycleManager: WorkerLifecycleManager }).workerLifecycleManager;
+  spyOn(lifecycle, 'runExclusiveRestart').mockImplementation((_sessionId, _workerId, restart) => restart());
 }
 
 /** Keep every settle pause open until the test ends it. */
@@ -503,6 +513,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
 
     for (const [when, setup] of lateFlushes) {
       it(`leaves the second restart's mark alone when the first flush starts after it, and ${when}`, async () => {
+        allowOverlappingRestarts();
         const { session, workerId } = await setup();
         const first = await restartStopped(POINTS[1], session.id, workerId);
         const second = await restartStopped(POINTS[0], session.id, workerId);
@@ -541,6 +552,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
   });
 
   describe('a second restart that is over before the first installs its worker', () => {
+    beforeEach(allowOverlappingRestarts);
+
     /**
      * The first restart's worker, the live one, is held and gets what is stored once.
      *

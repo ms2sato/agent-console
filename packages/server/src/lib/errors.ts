@@ -191,3 +191,14 @@ export class SessionLifecycleBusyError extends ApiError {
     this.name = 'SessionLifecycleBusyError';
   }
 }
+
+/**
+ * 409 Conflict - A restart of this worker is already in progress; this request
+ * changed nothing.
+ */
+export class WorkerRestartInProgressError extends ApiError {
+  constructor() {
+    super('This agent is already restarting. Try again in a moment.', 409, 'worker_restart_in_progress');
+    this.name = 'WorkerRestartInProgressError';
+  }
+}

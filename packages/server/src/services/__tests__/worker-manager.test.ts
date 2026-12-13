@@ -26,6 +26,7 @@ import { initializeDatabase, closeDatabase, getDatabase } from '../../database/c
 import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { WorkerManager } from '../worker-manager.js';
+import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode, SpawnCwdMissingError } from '../user-mode.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
@@ -1672,10 +1673,129 @@ describe('WorkerManager', () => {
         return { fn, release, untilReached };
       }
 
+      // With the production files as they were before the restart gate, the first two
+      // failed (the superseded activation spawned); the last passed, by nature.
+      describe('an attach activation a restart overtakes', () => {
+        /** A real token registry, a recorded runAsUser, and a cwd check that parks its first caller only. */
+        function build() {
+          const registry = new McpTokenRegistry();
+          const minted: string[] = [];
+          const mint = registry.mint.bind(registry);
+          registry.mint = (identity) => {
+            const token = mint(identity);
+            minted.push(token);
+            return token;
+          };
+          const commands: string[] = [];
+          const gated = gatedCwdCheck();
+          let calls = 0;
+          const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
+          const wm = new WorkerManager(
+            userMode,
+            agentManager,
+            new WorkerOutputFileManager(),
+            registry,
+            async () => ({ uid: 1000, homeDir: '/home/testuser' }),
+            (async (opts: RunAsUserOpts) => {
+              commands.push(opts.command);
+              return fakeSuccessRunAsUser(opts);
+            }) as typeof runAsUser,
+            undefined,
+            undefined,
+            undefined,
+            async (...args) => {
+              if (++calls === 1) await gated.fn(...args);
+            },
+          );
+          const agent = () =>
+            wm.initializeAgentWorker({
+              id: 'superseded-agent',
+              name: 'Agent',
+              createdAt: new Date().toISOString(),
+              agentId: CLAUDE_CODE_AGENT_ID,
+            });
+          const params = {
+            ...defaultAgentActivationParams,
+            sessionId: 'superseded-session',
+            createdByUserId: 'creator-id',
+            initialPrompt: 'hello world',
+          };
+          return { wm, registry, minted, commands, gated, agent, params };
+        }
+
+        it("revokes only its own token, deletes no file and warns once, leaving the restart's", async () => {
+          process.env.AUTH_MODE = 'multi-user';
+          const { wm, registry, minted, commands, gated, agent, params } = build();
+          const attached = agent();
+          const restarted = agent();
+          let superseded = false;
+          const warn = spyOn(rootLogger, 'warn');
+          try {
+            const attach = wm.activateAgentWorkerPty(attached, { ...params, isSuperseded: () => superseded });
+            const outcome = attach.then(
+              () => 'spawned',
+              (err: Error) => err.name,
+            );
+            await gated.untilReached();
+            await wm.activateAgentWorkerPty(restarted, params);
+            superseded = true;
+            const spawns = ptyFactory.spawn.mock.calls.length;
+            const commandsBefore = commands.length;
+
+            gated.release();
+            expect(await outcome).toBe('ActivationSupersededError');
+
+            expect(ptyFactory.spawn.mock.calls.length).toBe(spawns);
+            expect(attached.pty).toBeNull();
+            expect(minted).toHaveLength(2);
+            expect(registry.verify(minted[0]!)).toBeNull();
+            expect(registry.verify(minted[1]!)).not.toBeNull();
+            expect(commands.slice(commandsBefore)).toEqual([]);
+            const warned = warn.mock.calls.filter((call) =>
+              String(call[1]).includes('the token file may hold a revoked token; restart the worker to renew it'),
+            );
+            expect(warned.map((call) => call[0] as unknown)).toEqual([
+              { sessionId: 'superseded-session', workerId: 'superseded-agent' },
+            ]);
+          } finally {
+            warn.mockRestore();
+          }
+        });
+
+        it('spawns no terminal worker either', async () => {
+          const { wm, gated } = build();
+          const worker = wm.initializeTerminalWorker({ id: 'superseded-terminal', name: 'T', createdAt: new Date().toISOString() });
+          const spawns = ptyFactory.spawn.mock.calls.length;
+
+          const attach = wm.activateTerminalWorkerPty(worker, { ...defaultTerminalActivationParams, isSuperseded: () => true });
+          const outcome = attach.then(
+              () => 'spawned',
+              (err: Error) => err.name,
+            );
+          await gated.untilReached();
+
+          gated.release();
+          expect(await outcome).toBe('ActivationSupersededError');
+          expect(ptyFactory.spawn.mock.calls.length).toBe(spawns);
+        });
+
+        it('spawns as usual when nothing overtook it', async () => {
+          const { wm, gated, agent, params } = build();
+          const worker = agent();
+          const activation = wm.activateAgentWorkerPty(worker, { ...params, isSuperseded: () => false });
+          await gated.untilReached();
+
+          gated.release();
+          await activation;
+
+          expect(worker.pty).not.toBeNull();
+        });
+      });
+
       function buildManager(
         assertSpawnCwdFn: typeof assertSpawnCwdExists,
         getSpawnRefusal: (sessionId: string, session: unknown) => Error | null,
-        mcpTokenRegistry?: { mint: () => string; revokeByWorker: (id: string) => void },
+        mcpTokenRegistry?: { mint: () => string; revokeByWorker: (id: string) => void; revoke: (token: string) => void },
       ) {
         const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
         return new WorkerManager(
@@ -1702,7 +1822,7 @@ describe('WorkerManager', () => {
         const wm = buildManager(gated.fn, (id, captured) => {
           refusalCalls.push([id, captured]);
           return terminating;
-        }, { mint: () => 'token-value', revokeByWorker });
+        }, { mint: () => 'token-value', revokeByWorker, revoke: () => {} });
         const worker = wm.initializeAgentWorker({
           id: 'recheck-agent-1',
           name: 'Agent',
@@ -3380,6 +3500,7 @@ describe('WorkerManager', () => {
     interface FakeMcpTokenRegistry {
       mint: ReturnType<typeof mock>;
       revokeByWorker: ReturnType<typeof mock>;
+      revoke: ReturnType<typeof mock>;
       mintedIdentities: Array<{ sessionId: string; workerId: string; userId: string }>;
       revokedWorkerIds: string[];
     }
@@ -3395,6 +3516,7 @@ describe('WorkerManager', () => {
         revokeByWorker: mock((workerId: string) => {
           revokedWorkerIds.push(workerId);
         }),
+        revoke: mock(() => {}),
         mintedIdentities,
         revokedWorkerIds,
       };
@@ -3891,7 +4013,7 @@ describe('WorkerManager', () => {
     function buildManagerWithSeams(seams: {
       lookupOsUserFn?: LookupOsUserFn;
       runAsUserImpl?: typeof runAsUser;
-      mcpTokenRegistry?: { mint: (identity: { sessionId: string; workerId: string; userId: string }) => string; revokeByWorker: (workerId: string) => void };
+      mcpTokenRegistry?: { mint: (identity: { sessionId: string; workerId: string; userId: string }) => string; revokeByWorker: (workerId: string) => void; revoke: (token: string) => void };
       assertSpawnCwdFn?: typeof assertSpawnCwdExists;
     }): WorkerManager {
       const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
@@ -4128,6 +4250,7 @@ describe('WorkerManager', () => {
       const fakeMcpTokenRegistry = {
         mint: () => 'fake-mcp-token-value',
         revokeByWorker: (workerId: string) => { revokedWorkerIds.push(workerId); },
+        revoke: () => {},
       };
       const wm = buildManagerWithSeams({
         lookupOsUserFn: defaultLookupOsUserFn,

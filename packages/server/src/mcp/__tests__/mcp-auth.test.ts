@@ -84,6 +84,18 @@ describe('McpTokenRegistry', () => {
     expect(registry.verify(b1)).not.toBeNull();
   });
 
+  // Failed with the production files as they were before the restart gate: there was no revoke.
+  it('revoke revokes that token and leaves another of the same worker', () => {
+    const registry = new McpTokenRegistry();
+    const first = registry.mint(identityA);
+    const second = registry.mint(identityA);
+
+    registry.revoke(first);
+
+    expect(registry.verify(first)).toBeNull();
+    expect(registry.verify(second)).toEqual(identityA);
+  });
+
   it('revokeByWorker on an unknown worker is a no-op', () => {
     const registry = new McpTokenRegistry();
     const token = registry.mint(identityA);

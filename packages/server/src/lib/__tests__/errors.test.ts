@@ -13,6 +13,7 @@ import {
   ConversionNotCompletedError,
   ConversionPrepareFailedError,
 } from '../errors.js';
+import * as errors from '../errors.js';
 
 describe('Error Classes', () => {
   describe('ApiError', () => {
@@ -209,6 +210,20 @@ describe('Error Classes', () => {
       expect(error.code).toBe('conversion_prepare_failed');
       expect(error.message).toBe('PTY write rejected');
       expect(error.cause).toBe(cause);
+    });
+  });
+
+  // Failed with the production files as they were before the gate: the class did not exist.
+  describe('WorkerRestartInProgressError', () => {
+    it('is a 409 with its own code and the message shown to the user', () => {
+      // Read off the namespace, so a missing export fails this test alone.
+      const error = new errors.WorkerRestartInProgressError();
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('worker_restart_in_progress');
+      expect(error.name).toBe('WorkerRestartInProgressError');
+      expect(error.message).toBe('This agent is already restarting. Try again in a moment.');
     });
   });
 });

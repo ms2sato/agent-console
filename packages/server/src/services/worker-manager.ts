@@ -127,6 +127,21 @@ export interface WorkerContext {
   username: string;
   /** Path resolver for session data directories (messages, memos, outputs). */
   resolver: SessionDataPathResolver;
+  /**
+   * For an activation that revives an existing worker on attach: whether a
+   * restart has taken the worker over. Read right before the spawn, with
+   * nothing awaited in between; true rejects with `ActivationSupersededError`.
+   * A restart's own activation never passes it.
+   */
+  isSuperseded?: () => boolean;
+}
+
+/** An activation gave way to a restart of its worker and spawned nothing. */
+export class ActivationSupersededError extends Error {
+  constructor() {
+    super('A restart of this worker took over the activation');
+    this.name = 'ActivationSupersededError';
+  }
 }
 
 /**
@@ -327,7 +342,7 @@ export class WorkerManager {
     userMode: UserMode,
     agentManager: AgentManager,
     private workerOutputFileManager: WorkerOutputFileManager,
-    private mcpTokenRegistry?: Pick<McpTokenRegistry, 'mint' | 'revokeByWorker'>,
+    private mcpTokenRegistry?: Pick<McpTokenRegistry, 'mint' | 'revokeByWorker' | 'revoke'>,
     /** Test seam for OS user lookup (MCP token file destination). Defaults to the real implementation. */
     private lookupOsUserFn: LookupOsUserFn = lookupOsUser,
     /**
@@ -627,6 +642,8 @@ export class WorkerManager {
     // assignment a few lines below the `spawnPty` call), so reading
     // `worker.pendingCommand` there would always be undefined.
     let capturedCommand: string | undefined;
+    let mintedToken: string | undefined;
+    let tokenFileWritten = false;
     try {
       // Persist initialPrompt to a file and inject a short `"$(cat '<path>')"`
       // substitution instead of embedding the raw prompt on the sentinel-
@@ -815,6 +832,7 @@ export class WorkerManager {
               workerId: worker.id,
               userId: params.createdByUserId,
             });
+            mintedToken = token;
             const tokenFilePath = path.join(
               osUser.homeDir,
               '.agent-console',
@@ -862,6 +880,7 @@ export class WorkerManager {
               );
               throw new Error(`Failed to write MCP token file for worker ${worker.id}`);
             }
+            tokenFileWritten = true;
             additionalEnvVars[MCP_TOKEN_FILE_ENV_VAR] = tokenFilePath;
           }
         }
@@ -876,6 +895,7 @@ export class WorkerManager {
       // the try, so the catch below revokes the token and deletes the prompt file.
       const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
       if (spawnRefusal) throw spawnRefusal;
+      if (params.isSuperseded?.()) throw new ActivationSupersededError();
 
       const ptyProcess = this.userMode.spawnPty({
         type: 'agent',
@@ -926,6 +946,19 @@ export class WorkerManager {
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
     } catch (err) {
+      if (err instanceof ActivationSupersededError) {
+        // The restart owns the token and prompt file paths now, and its token
+        // is registered under the same worker id: take back only what this
+        // activation minted, and delete nothing.
+        if (mintedToken !== undefined) this.mcpTokenRegistry?.revoke(mintedToken);
+        if (tokenFileWritten) {
+          logger.warn(
+            { sessionId, workerId: worker.id },
+            'An attach gave way to a restart after writing its MCP token file: the token file may hold a revoked token; restart the worker to renew it',
+          );
+        }
+        throw err;
+      }
       if (err instanceof SpawnCwdMissingError) {
         try {
           await this.appendCwdMissingNotification(worker, sessionId, params.resolver, capturedCommand, err);
@@ -990,6 +1023,7 @@ export class WorkerManager {
     // No await between this check and the spawn (see activateAgentWorkerPty).
     const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
     if (spawnRefusal) throw spawnRefusal;
+    if (params.isSuperseded?.()) throw new ActivationSupersededError();
 
     const ptyProcess = this.userMode.spawnPty({
       type: 'terminal',

@@ -62,6 +62,7 @@ import {
   SessionDeletingError,
   SessionLifecycleBusyError,
   SessionPausingError,
+  WorkerRestartInProgressError,
 } from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
@@ -203,6 +204,15 @@ export interface RestartAllAgentWorkersResultEntry {
   workerType: 'agent' | 'terminal' | 'embedded-agent';
   outcome: 'restarted' | 'failed' | 'skipped';
   error?: string;
+}
+
+/** The entry of a worker a bulk restart found already restarting. */
+function skippedAsRestarting(
+  sessionId: string,
+  workerId: string,
+  workerType: 'agent' | 'embedded-agent',
+): RestartAllAgentWorkersResultEntry {
+  return { sessionId, workerId, workerType, outcome: 'skipped', error: 'Restart already in progress' };
 }
 
 /** Aggregate result of {@link SessionManager.restartAllAgentWorkers}. */
@@ -3348,6 +3358,10 @@ export class SessionManager {
               });
             }
           } catch (err) {
+            if (err instanceof WorkerRestartInProgressError) {
+              results.push(skippedAsRestarting(session.id, worker.id, 'agent'));
+              continue;
+            }
             const message = err instanceof Error ? err.message : 'Unknown error';
             logger.error({ sessionId: session.id, workerId: worker.id, err }, 'Failed to restart agent worker in bulk operation');
             results.push({ sessionId: session.id, workerId: worker.id, workerType: 'agent', outcome: 'failed', error: message });
@@ -3367,10 +3381,18 @@ export class SessionManager {
 
         // worker.type === 'embedded-agent'
         try {
-          const outcome = await this.embeddedAgentWorkerService.restartIfActive(session.id, worker.id);
+          // The gate is checked before restartIfActive classifies the worker:
+          // mid-restart it would read as dormant.
+          const outcome = await this.workerLifecycleManager.runExclusiveRestart(session.id, worker.id, () =>
+            this.embeddedAgentWorkerService.restartIfActive(session.id, worker.id),
+          );
           if (outcome === 'restarted') this.remindInBackground(session.id, worker.id, async () => {});
           results.push({ sessionId: session.id, workerId: worker.id, workerType: 'embedded-agent', outcome });
         } catch (err) {
+          if (err instanceof WorkerRestartInProgressError) {
+            results.push(skippedAsRestarting(session.id, worker.id, 'embedded-agent'));
+            continue;
+          }
           const message = err instanceof Error ? err.message : 'Unknown error';
           logger.error({ sessionId: session.id, workerId: worker.id, err }, 'Failed to restart embedded-agent worker in bulk operation');
           results.push({ sessionId: session.id, workerId: worker.id, workerType: 'embedded-agent', outcome: 'failed', error: message });
