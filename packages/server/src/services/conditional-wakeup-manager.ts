@@ -1269,7 +1269,7 @@ export class ConditionalWakeupManager {
       stored.info.status = status;
       await this.cleanupWakeupResources(wakeupId);
       this.wakeups.delete(wakeupId);
-    this.countChanged(stored.info.sessionId);
+      this.countChanged(stored.info.sessionId);
     }
   }
 

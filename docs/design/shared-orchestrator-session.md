@@ -417,6 +417,7 @@ The server never reads the agent's reply: `ready` is decided only as above.
 - A server restart loses the entry and the banner; preparing again sends the request again, and no not-completed message is sent for the lost one.
 - A terminal agent that is silent for the quiet time while still working (a long tool run that prints nothing, or a wait that the detector does not classify as `asking`) is marked ready early. The wakeup and process counts still gate `ready`, and the conversion refuses while either exists.
 - Text the user types in the terminal counts as output; harmless as long as the agent starts printing at once.
+- A pause or a restart of a terminal agent worker ends the reply watch but keeps the entry, so a session whose worker had not replied is not ready until "Ask the agent again" (follow-up #2457). That does not help after a restart that turns the worker into an embedded agent: cancel and prepare again.
 - An embedded worker whose process exits after an `active` event is marked ready: it reports `idle` as it ends.
 - When the cancel message cannot be delivered, the agent is not told that the conversion was cancelled.
 - A delivery that ran out of time cannot be withdrawn from the worker: the agent may still receive the message.
