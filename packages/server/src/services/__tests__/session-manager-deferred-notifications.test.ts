@@ -1333,9 +1333,12 @@ describe('SessionManager: a queued notification of an embedded worker across a s
    * N1 is queued at 10:00, N2 reaches the pausing session directly at 10:01,
    * and the stopping process exits (handing N1 over) at 10:02.
    */
-  async function directArrivalBeforeHandOver(beforeExit?: (sessionId: string, workerId: string) => Promise<void>) {
+  async function directArrivalBeforeHandOver(
+    beforeExit?: (sessionId: string, workerId: string) => Promise<void>,
+    repository?: DeferredWorkerNotificationRepository,
+  ) {
     setSystemTime(new Date('2026-01-01T10:00:00.000Z'));
-    const context = await busyWorker([messageParams('/messages/queued.md')]);
+    const context = await busyWorker([messageParams('/messages/queued.md')], repository);
     const { manager, loops, sessionId, workerId } = context;
     loops.stop.holdExit = true;
     const pausing = manager.pauseSession(sessionId);
@@ -1351,7 +1354,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     return context;
   }
 
-  // Fails with the production files of cbc1197b: the handed-over row got the
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: the handed-over row got the
   // time of the hand-over (10:02) and sorted after the direct arrival.
   it('a queued notification is listed before a direct arrival that came after it', async () => {
     const { manager, loops, sessionId } = await directArrivalBeforeHandOver();
@@ -1373,8 +1376,19 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
   // Fails with the production files of cbc1197b: the handed-over row was the
   // newest, so a row queued after it (`filler-0`) was evicted in its place.
+  // Fails with the production files of 66fdf1f1 too: nothing is handed over.
   it('with the cap reached, the row evicted is the one queued first', async () => {
     const repository = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+    const inserted: Array<string | null> = [];
+    const recording: DeferredWorkerNotificationRepository = {
+      insert: (...args) => {
+        inserted.push(args[0].sourceId);
+        return repository.insert(...args);
+      },
+      listBySession: (id) => repository.listBySession(id),
+      countBySession: (id) => repository.countBySession(id),
+      deleteByIds: (ids) => repository.deleteByIds(ids),
+    };
     const { sessionId } = await directArrivalBeforeHandOver(async (id, workerId) => {
       // One below the cap, so the direct arrival fills it.
       for (let i = 0; i < MAX_DEFERRED_NOTIFICATIONS_PER_SESSION - 1; i++) {
@@ -1392,8 +1406,10 @@ describe('SessionManager: a queued notification of an embedded worker across a s
           MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
         );
       }
-    });
+    }, recording);
 
+    // The queued entry was stored, then evicted.
+    expect(inserted).toContain('source-0');
     const sources = (await rowsOf(sessionId)).map((r) => r.sourceId);
     expect(sources).toHaveLength(MAX_DEFERRED_NOTIFICATIONS_PER_SESSION);
     expect(sources).not.toContain('source-0');

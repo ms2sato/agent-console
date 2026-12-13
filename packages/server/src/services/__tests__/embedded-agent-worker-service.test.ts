@@ -7868,7 +7868,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     return { ...context, save, restarted, next: context.fake.children[1] };
   }
 
-  // Fails with the production files of cbc1197b: `ready` wrote `queued-one` to
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: `ready` wrote `queued-one` to
   // the process that is then rolled back.
   it('a restart whose save fails after ready writes nothing inherited and throws only the activation error', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
@@ -7884,7 +7884,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
   });
 
-  // Fails with the production files of cbc1197b: the `idle` of the initial
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: the `idle` of the initial
   // prompt's turn delivered `queued-one` while the save was pending.
   it('delivers inherited notifications once, in order, after the initial prompt and the completed activation', async () => {
     const { save, restarted, next } = await pendingRestart(['queued-one', 'queued-two'], {
@@ -7906,7 +7906,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(textsTo(next)[2]).toContain('queued-two');
   });
 
-  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: `queued-one` was written on
   // `ready`, before the activation completed.
   it('a notification arriving between ready and completion is delivered after the inherited ones', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
@@ -7927,7 +7927,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(textsTo(next)[1]).toContain('queued-late');
   });
 
-  // Fails with the production files of cbc1197b: the entry was in the runtime
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: the entry was in the runtime
   // that the rollback removed, after being written on `ready`.
   it('a save refused for a pause after ready keeps the inherited notifications', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
@@ -7940,7 +7940,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
   });
 
-  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: `queued-one` was written on
   // `ready`, so one entry was left instead of two.
   it('a shutdown between ready and completion keeps inherited and later notifications once each', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
@@ -7957,7 +7957,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(2);
   });
 
-  // Fails with the production files of cbc1197b (`queued-one` was written on
+  // Fails with the production files of 66fdf1f1, and of cbc1197b (`queued-one` was written on
   // `ready`), and when `releaseInheritedQueue` stops checking
   // `shutdownRequested`.
   it('an activation completing while a shutdown is pending writes no inherited notification', async () => {
@@ -7975,7 +7975,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(1);
   });
 
-  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: `queued-one` was written on
   // `ready`.
   it('an unexpected exit between ready and completion drops the inherited notifications', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
@@ -7991,7 +7991,7 @@ describe('EmbeddedAgentWorkerService — a queued notification across incarnatio
     expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
   });
 
-  // Fails with the production files of cbc1197b: `queued-one` was written on
+  // Fails with the production files of 66fdf1f1, and of cbc1197b: `queued-one` was written on
   // `ready`.
   it('a discard between ready and completion leaves nothing to deliver', async () => {
     const { h, save, restarted, next } = await pendingRestart(['queued-one']);
