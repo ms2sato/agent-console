@@ -405,9 +405,9 @@ async function main(): Promise<void> {
     check(!existsSync(refusedMarker), 'the command did not run', refusedMarker);
     const afterSession = await settingsItems();
     check(
-      afterSession.length === 1 && afterSession[0].id === item.id,
-      'the session and the activation added no second item',
-      afterSession.map((t) => t.id),
+      afterSession.length === 1 && afterSession[0].id === item.id && afterSession[0].status === 'open',
+      'the session and the activation added no second item, and it is still open',
+      afterSession.map((t) => [t.id, t.status]),
     );
 
     console.log('==> fix the file, then the next check');
