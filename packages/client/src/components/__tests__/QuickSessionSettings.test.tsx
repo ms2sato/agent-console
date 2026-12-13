@@ -8,7 +8,7 @@ import { QuickSessionSettings } from '../QuickSessionSettings';
 import { SessionStopTasksContext } from '../../contexts/root-contexts';
 import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks';
 import type { Session } from '@agent-console/shared';
-import { createTerminalAgentWorker } from '../../test/terminal-agent-fixtures';
+import { createTerminalAgentWorker } from '../sessions/__tests__/terminal-agent-fixtures';
 
 afterEach(() => {
   cleanup();

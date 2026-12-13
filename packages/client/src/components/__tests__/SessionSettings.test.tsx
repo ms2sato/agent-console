@@ -13,7 +13,7 @@ import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks'
 import type { Session } from '@agent-console/shared';
 import { completeWireBody } from '../../test/wire-fixtures';
 import { setCurrentUser, _reset as resetAuth } from '../../lib/auth';
-import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../test/terminal-agent-fixtures';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../sessions/__tests__/terminal-agent-fixtures';
 
 // Helper to create mock Response
 function createMockResponse(body: unknown, options: { status?: number; ok?: boolean } = {}) {

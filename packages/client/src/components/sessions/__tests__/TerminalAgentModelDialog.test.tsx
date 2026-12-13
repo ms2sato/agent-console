@@ -8,7 +8,7 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AgentWorker } from '@agent-console/shared';
 import { TerminalAgentModelDialog } from '../TerminalAgentModelDialog';
-import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../../test/terminal-agent-fixtures';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from './terminal-agent-fixtures';
 import { completeWireBody } from '../../../test/wire-fixtures';
 
 const originalFetch = globalThis.fetch;

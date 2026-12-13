@@ -7,7 +7,7 @@ import { render, screen, cleanup, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AgentWorker } from '@agent-console/shared';
 import { TerminalAgentModelLine } from '../TerminalAgentModelLine';
-import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../../test/terminal-agent-fixtures';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from './terminal-agent-fixtures';
 import { completeWireBody } from '../../../test/wire-fixtures';
 
 const originalFetch = globalThis.fetch;

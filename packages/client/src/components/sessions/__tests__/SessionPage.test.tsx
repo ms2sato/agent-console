@@ -24,7 +24,7 @@ import {
 } from '@agent-console/shared';
 import { completeWireBody } from '../../../test/wire-fixtures';
 import { recordFocusCalls } from '../../../test/recordFocusCalls';
-import { PARAMETER_AGENTS, createTerminalAgentWorker } from '../../../test/terminal-agent-fixtures';
+import { PARAMETER_AGENTS, createTerminalAgentWorker } from './terminal-agent-fixtures';
 import { setAuthMode, setCurrentUser, _reset as resetAuth } from '../../../lib/auth';
 
 /**
