@@ -49,22 +49,14 @@ describe('InteractiveProcessManager', () => {
   let onOutput: Mock<ProcessOutputCallback>;
   let onExit: ReturnType<typeof mock>;
   let onResponse: Mock<ProcessResponseCallback>;
-  let mockInjectPtyMessage: ReturnType<typeof mock>;
-  let mockWritePtyData: ReturnType<typeof mock>;
 
   beforeEach(() => {
     onOutput = mock<ProcessOutputCallback>(() => {});
     onExit = mock(() => {});
     onResponse = mock<ProcessResponseCallback>(() => {});
-    mockInjectPtyMessage = mock(() => true);
-    mockWritePtyData = mock(() => true);
     manager = new InteractiveProcessManager(
       onOutput,
       onExit,
-      {
-        injectPtyMessage: mockInjectPtyMessage,
-        writePtyData: mockWritePtyData,
-      },
       onResponse,
     );
   });
@@ -411,7 +403,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -436,7 +427,6 @@ describe('InteractiveProcessManager', () => {
       const multiLineManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -463,7 +453,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -488,7 +477,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -520,7 +508,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -547,7 +534,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -581,7 +567,6 @@ describe('InteractiveProcessManager', () => {
         const elevatedManager = new InteractiveProcessManager(
           onOutput,
           onExit,
-          { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
           onResponse,
           fake.fn,
         );
@@ -604,7 +589,6 @@ describe('InteractiveProcessManager', () => {
         const elevatedManager = new InteractiveProcessManager(
           onOutput,
           onExit,
-          { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
           onResponse,
           fake.fn,
         );
@@ -628,7 +612,6 @@ describe('InteractiveProcessManager', () => {
         const elevatedManager = new InteractiveProcessManager(
           onOutput,
           onExit,
-          { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
           onResponse,
           fake.fn,
         );
@@ -651,7 +634,6 @@ describe('InteractiveProcessManager', () => {
         const elevatedManager = new InteractiveProcessManager(
           onOutput,
           onExit,
-          { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
           onResponse,
           fake.fn,
         );
@@ -683,7 +665,6 @@ describe('InteractiveProcessManager', () => {
         const elevatedManager = new InteractiveProcessManager(
           onOutput,
           onExit,
-          { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
           onResponse,
           fake.fn,
         );
@@ -766,7 +747,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         slowSpawnAsUserFn,
       );
@@ -848,7 +828,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         slowSpawnAsUserFn,
       );
@@ -933,7 +912,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -978,7 +956,6 @@ describe('InteractiveProcessManager', () => {
       const elevatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         onResponse,
         fake.fn,
       );
@@ -1214,7 +1191,7 @@ describe('InteractiveProcessManager', () => {
         calls.push(opts);
         return real({ ...opts, username: null, command: 'exit 0' });
       };
-      const m = new InteractiveProcessManager(() => {}, () => {}, undefined, undefined, spy, () => 'http://localhost:4321');
+      const m = new InteractiveProcessManager(() => {}, () => {}, undefined, spy, () => 'http://localhost:4321');
       await m.runProcess({ ...NO_INLINE,
         sessionId: 'sess-id',
         workerId: 'work-id',
@@ -1283,7 +1260,6 @@ describe('InteractiveProcessManager', () => {
       const m = new InteractiveProcessManager(
         () => {},
         () => {},
-        undefined,
         undefined,
         spawnFn,
         () => 'http://localhost:1',
@@ -1425,7 +1401,7 @@ describe('InteractiveProcessManager', () => {
 
     it('a non-elevated spawn never touches runAsUser', async () => {
       const runCalls: RunAsUserOpts[] = [];
-      const m = new InteractiveProcessManager(() => {}, () => {}, undefined, undefined, undefined, () => 'http://localhost:1', async (o) => {
+      const m = new InteractiveProcessManager(() => {}, () => {}, undefined, undefined, () => 'http://localhost:1', async (o) => {
         runCalls.push(o);
         return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
       });
@@ -1618,124 +1594,19 @@ describe('InteractiveProcessManager', () => {
       expect(result).toBe(true);
     });
 
-    it('should call writePtyData with content echoed to PTY on successful write', async () => {
+    it('delivers a response to stdin and onResponse, in pty mode', async () => {
       const process = await manager.runProcess({ ...NO_INLINE,
         sessionId: 'session-1',
         workerId: 'worker-1',
-        command: 'cat > /dev/null',
+        command: 'cat',
       });
+      await waitFor(() => manager.getProcess(process.id)?.status === 'running');
 
-      const deadline = Date.now() + 5000;
-      let result = false;
-      while (Date.now() < deadline) {
-        const info = manager.getProcess(process.id);
-        if (info?.status === 'running') {
-          result = await manager.writeResponse(process.id, 'hello');
-          if (result) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+      expect(await manager.writeResponse(process.id, 'response-text')).toBe(true);
 
-      expect(result).toBe(true);
-      expect(mockWritePtyData).toHaveBeenCalledWith('session-1', 'worker-1', 'hello');
-      // injectPtyMessage should NOT be called for writeResponse path
-      expect(mockInjectPtyMessage).not.toHaveBeenCalled();
-    });
-
-    it('should preserve LF newlines as soft newlines when echoing multi-line response (Issue #660)', async () => {
-      const process = await manager.runProcess({ ...NO_INLINE,
-        sessionId: 'session-1',
-        workerId: 'worker-1',
-        command: 'cat > /dev/null',
-      });
-
-      const deadline = Date.now() + 5000;
-      let result = false;
-      while (Date.now() < deadline) {
-        const info = manager.getProcess(process.id);
-        if (info?.status === 'running') {
-          result = await manager.writeResponse(process.id, 'first\n\n\nsecond');
-          if (result) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-
-      expect(result).toBe(true);
-      // Newlines must be preserved as \n (soft newlines), not converted to \r
-      // (submit). Converting would split a single response into multiple
-      // submissions echoed to the agent PTY.
-      expect(mockWritePtyData).toHaveBeenCalledWith('session-1', 'worker-1', 'first\n\n\nsecond');
-    });
-
-    it('should normalize CRLF newlines to LF when echoing response', async () => {
-      const process = await manager.runProcess({ ...NO_INLINE,
-        sessionId: 'session-1',
-        workerId: 'worker-1',
-        command: 'cat > /dev/null',
-      });
-
-      const deadline = Date.now() + 5000;
-      let result = false;
-      while (Date.now() < deadline) {
-        const info = manager.getProcess(process.id);
-        if (info?.status === 'running') {
-          result = await manager.writeResponse(process.id, 'first\r\nsecond');
-          if (result) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-
-      expect(result).toBe(true);
-      expect(mockWritePtyData).toHaveBeenCalledWith('session-1', 'worker-1', 'first\nsecond');
-    });
-
-    it('should not call writePtyData when ptyMessageInjector is not provided', async () => {
-      const managerNoPty = new InteractiveProcessManager(onOutput, onExit);
-      const process = await managerNoPty.runProcess({ ...NO_INLINE,
-        sessionId: 'session-1',
-        workerId: 'worker-1',
-        command: 'cat > /dev/null',
-      });
-
-      const deadline = Date.now() + 5000;
-      let result = false;
-      while (Date.now() < deadline) {
-        const info = managerNoPty.getProcess(process.id);
-        if (info?.status === 'running') {
-          result = await managerNoPty.writeResponse(process.id, 'hello');
-          if (result) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-
-      expect(result).toBe(true);
-      expect(mockWritePtyData).not.toHaveBeenCalled();
-      managerNoPty.disposeAll();
-    });
-
-    it('should skip PTY echo via writePtyData when outputMode is "message"', async () => {
-      const process = await manager.runProcess({ ...NO_INLINE,
-        sessionId: 'session-1',
-        workerId: 'worker-1',
-        command: 'cat > /dev/null',
-        outputMode: 'message',
-      });
-
-      const deadline = Date.now() + 5000;
-      let result = false;
-      while (Date.now() < deadline) {
-        const info = manager.getProcess(process.id);
-        if (info?.status === 'running') {
-          result = await manager.writeResponse(process.id, 'hello');
-          if (result) break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-
-      expect(result).toBe(true);
-      // PTY echo must be skipped in message mode — the brief notification is
-      // the consumer's responsibility via onResponse.
-      expect(mockWritePtyData).not.toHaveBeenCalled();
+      // `cat` prints what reached its stdin.
+      await waitFor(() => onOutput.mock.calls.some(([, output]) => output.includes('response-text')));
+      expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ id: process.id }), 'response-text');
     });
 
     it('should call onResponse with content after stdin write succeeds (pty mode)', async () => {
@@ -1818,7 +1689,6 @@ describe('InteractiveProcessManager', () => {
       const isolatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         throwingOnResponse,
       );
 
@@ -1857,7 +1727,6 @@ describe('InteractiveProcessManager', () => {
       const isolatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         rejectingOnResponse,
       );
 
@@ -1899,7 +1768,6 @@ describe('InteractiveProcessManager', () => {
       const isolatedManager = new InteractiveProcessManager(
         onOutput,
         onExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
         slowOnResponse,
       );
 
@@ -1997,7 +1865,6 @@ describe('InteractiveProcessManager', () => {
       const orderManager = new InteractiveProcessManager(
         orderTrackingOnOutput,
         orderTrackingOnExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
       );
 
       await orderManager.runProcess({ ...NO_INLINE,
@@ -2037,7 +1904,6 @@ describe('InteractiveProcessManager', () => {
       const orderManager = new InteractiveProcessManager(
         orderTrackingOnOutput,
         orderTrackingOnExit,
-        { injectPtyMessage: mockInjectPtyMessage, writePtyData: mockWritePtyData },
       );
 
       const script = `
@@ -2150,14 +2016,11 @@ describe('InteractiveProcessManager', () => {
       // Wait for process to start
       await new Promise((resolve) => setTimeout(resolve, 300));
 
-      // Send response — this writes content to PTY + STDIN
+      // Send response to STDIN
       await manager.writeResponse(processInfo.id, 'test-input');
 
       // Wait for output to be buffered and flushed
       await new Promise((resolve) => setTimeout(resolve, InteractiveProcessManager.DEBOUNCE_OUTPUT_MS + 500));
-
-      // Content echo should have been written to PTY
-      expect(mockWritePtyData).toHaveBeenCalledWith('session-1', 'worker-1', 'test-input');
 
       // The three console.log outputs should be combined into a single onOutput call
       const allOutput = onOutput.mock.calls.map((c) => c[1]).join('');

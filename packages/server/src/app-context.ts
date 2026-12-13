@@ -842,13 +842,8 @@ export async function createAppContext(
       // `void`-forwarded promise.
       void routeProcessExit(processRouterDeps, process);
     },
-    // PTY message injector: echo process response to the worker's PTY (same
-    // path as MessagePanel) when outputMode === 'pty'. The manager itself
-    // skips the echo for outputMode === 'message'.
-    sessionManager,
-    // onResponse: in `pty` mode there is nothing to do (writeResponse
-    // already echoed content; the subsequent stdout flush carries the
-    // [internal:process] notif). In `message` mode, return the router's
+    // onResponse: in `pty` mode there is nothing to do (the subsequent stdout
+    // flush carries the [internal:process] notif). In `message` mode, return the router's
     // promise so writeResponse awaits message-file delivery and can report
     // failure via a `false` result instead of silently lying about success.
     (process, content) => {
@@ -1347,8 +1342,8 @@ export async function createTestContext(
     resume: (sessionId) => conditionalWakeupManager.resumeWakeupsBySession(sessionId),
   });
 
-  // Create interactive process manager (no-op callbacks for tests, sessionManager for PTY message injection)
-  const interactiveProcessManager = new InteractiveProcessManagerClass(() => {}, () => {}, sessionManager);
+  // Create interactive process manager (no-op callbacks for tests)
+  const interactiveProcessManager = new InteractiveProcessManagerClass(() => {}, () => {});
 
   // Wire process cleanup into session lifecycle
   sessionManager.setProcessCleanupCallback((sessionId) => {

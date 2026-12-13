@@ -134,7 +134,6 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       INLINE_WINDOW_MS,
     );
     // Wired with `sessionManager`/`repositoryManager`/`userRepository`, same

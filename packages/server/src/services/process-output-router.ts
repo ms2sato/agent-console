@@ -1,5 +1,5 @@
 /**
- * Routes interactive-process content (stdout chunks and response echoes) to
+ * Routes interactive-process content (stdout chunks and responses) to
  * either the worker PTY (full content) or to inter-session message files
  * (chunked) with a brief PTY notification, based on the process's
  * `outputMode`.

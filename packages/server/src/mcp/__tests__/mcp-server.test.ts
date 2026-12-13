@@ -658,7 +658,6 @@ describe('MCP Server Tools', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       RUN_PROCESS_INLINE_WINDOW_MS,
     );
 
@@ -6705,7 +6704,6 @@ describe('MCP Server Tools', () => {
           interactiveProcessManager = new InteractiveProcessManager(
             () => {},
             () => {},
-            undefined,
             undefined,
             (opts) => {
               commands.push(opts.command);

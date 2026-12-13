@@ -179,7 +179,6 @@ async function main(): Promise<void> {
     },
     () => {},
     undefined,
-    undefined,
     spawnSeam,
   );
 

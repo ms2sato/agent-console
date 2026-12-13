@@ -381,7 +381,8 @@ describe('holding the completion message of a converted session', () => {
       // At once, not after a quiet window.
       expect(worker.postInjectionOutputWaiters.size).toBe(0);
 
-      expect(h.manager.writePtyData(session.id, workerId, 'x')).toBe(false);
+      // No PTY is left to take anything.
+      expect(await h.manager.sendMessage(session.id, null, workerId, 'x')).toBeNull();
       expect(await rowsOf(session.id)).toHaveLength(1);
       expect(await openTodos(session.id)).toHaveLength(1);
     });
