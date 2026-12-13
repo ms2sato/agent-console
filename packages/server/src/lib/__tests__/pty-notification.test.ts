@@ -45,20 +45,8 @@ describe('formatFieldValue', () => {
     expect(formatFieldValue('hello')).toBe('hello');
   });
 
-  it('quotes values containing spaces', () => {
-    expect(formatFieldValue('hello world')).toBe('"hello world"');
-  });
-
-  it('quotes values containing equals sign', () => {
-    expect(formatFieldValue('key=value')).toBe('"key=value"');
-  });
-
-  it('escapes double quotes and wraps in quotes', () => {
-    expect(formatFieldValue('say "hello"')).toBe('"say \\"hello\\""');
-  });
-
   it('collapses whitespace into single spaces', () => {
-    expect(formatFieldValue('hello\n  world\ttab')).toBe('"hello world tab"');
+    expect(formatFieldValue('hello\n  world\ttab')).toBe("'hello world tab'");
   });
 
   it('trims leading and trailing whitespace', () => {
@@ -71,8 +59,8 @@ describe('formatFieldValue', () => {
   });
 
   it('strips ESC sequences', () => {
-    // After stripping \x1b, result is 'hello[31mred[0m' (no spaces/equals, so unquoted)
-    expect(formatFieldValue('hello\x1b[31mred\x1b[0m')).toBe('hello[31mred[0m');
+    // After stripping \x1b, result is 'hello[31mred[0m' (brackets are outside the bare allowlist)
+    expect(formatFieldValue('hello\x1b[31mred\x1b[0m')).toBe("'hello[31mred[0m'");
   });
 
   it('strips bell character', () => {
@@ -89,18 +77,18 @@ describe('formatFieldValue', () => {
 
   it('strips mixed control characters from realistic input', () => {
     // Simulates a malicious PR title with terminal escape injection
-    // After stripping \x1b, \x07, \x00: '[2J[HCI passed' (has space, so quoted)
+    // After stripping \x1b, \x07, \x00: '[2J[HCI passed'
     const malicious = '\x1b[2J\x1b[HCI passed\x07\x00';
-    expect(formatFieldValue(malicious)).toBe('"[2J[HCI passed"');
+    expect(formatFieldValue(malicious)).toBe("'[2J[HCI passed'");
   });
 
   it('preserves whitespace characters for normalization (tab, newline, CR)', () => {
     // Tab, newline, CR should be collapsed to spaces (not stripped)
-    expect(formatFieldValue('line1\nline2\ttab\rreturn')).toBe('"line1 line2 tab return"');
+    expect(formatFieldValue('line1\nline2\ttab\rreturn')).toBe("'line1 line2 tab return'");
   });
 
   it('handles string with only control characters', () => {
-    expect(formatFieldValue('\x00\x01\x07\x1b')).toBe('');
+    expect(formatFieldValue('\x00\x01\x07\x1b')).toBe("''");
   });
 
   it('strips Unicode C1 control characters (U+0080-U+009F)', () => {
@@ -111,9 +99,39 @@ describe('formatFieldValue', () => {
   it('strips mixed C0 and C1 control characters', () => {
     expect(formatFieldValue('\x1b\u0080\u009f\u009Btest')).toBe('test');
   });
+});
 
-  it('handles empty string', () => {
-    expect(formatFieldValue('')).toBe('');
+describe('formatFieldValue: typed-value encoding', () => {
+  it('emits a value bare when every character is in the bare allowlist', () => {
+    const bare = 'AZaz09_.:/@+-';
+    expect(formatFieldValue(bare)).toBe(bare);
+  });
+
+  it('single-quotes a value with any other character', () => {
+    expect(formatFieldValue('a b')).toBe("'a b'");
+    expect(formatFieldValue('key=value')).toBe("'key=value'");
+    expect(formatFieldValue('say "hello"')).toBe(`'say "hello"'`);
+  });
+
+  it('writes an embedded single quote as close, escaped quote, reopen', () => {
+    expect(formatFieldValue("it's")).toBe("'it'\\''s'");
+  });
+
+  it('emits the empty string as an empty pair of single quotes', () => {
+    expect(formatFieldValue('')).toBe("''");
+  });
+
+  it('doubles a backslash at the end of a value', () => {
+    expect(formatFieldValue('ends\\')).toBe("'ends\\\\'");
+  });
+
+  it('doubles backslashes before writing a single quote', () => {
+    expect(formatFieldValue("a\\'b")).toBe("'a\\\\'\\''b'");
+    expect(formatFieldValue("a\\\\'b")).toBe("'a\\\\\\\\'\\''b'");
+  });
+
+  it('single-quotes a value with no space made only of shell punctuation', () => {
+    expect(formatFieldValue(';|&$()`')).toBe("';|&$()`'");
   });
 });
 
@@ -137,7 +155,7 @@ describe('writePtyNotification', () => {
     expect(result.notification).toContain('repo=owner/repo');
     expect(result.notification).toContain('branch=main');
     expect(result.notification).toContain('url=https://example.com');
-    expect(result.notification).toContain('summary="Build failed"');
+    expect(result.notification).toContain("summary='Build failed'");
     expect(result.notification).toContain('intent=triage');
     expect(written[0]).toBe(result.notification);
   });
@@ -196,7 +214,7 @@ describe('writePtyNotification', () => {
     });
 
     // 'hello world' has a space, so it should be quoted
-    expect(written[0]).toContain('summary="hello world"');
+    expect(written[0]).toContain("summary='hello world'");
     // '/tmp/simple' has no special chars requiring quoting (slash and alphanumeric)
     expect(written[0]).toContain('path=/tmp/simple');
   });
@@ -511,10 +529,10 @@ describe('buildPtyNotificationText', () => {
     expect(result).toContain('exitReason=unexpected');
     expect(result).toContain('exitCode=1');
     expect(result).toContain(
-      'summary="Embedded worker child-worker (session child-session): turn turn-1 was interrupted (exit, unexpected) and will not complete"',
+      "summary='Embedded worker child-worker (session child-session): turn turn-1 was interrupted (exit, unexpected) and will not complete'",
     );
     expect(result).toContain(
-      'hint="Re-send your instruction with send_session_message, or restart the worker; do not wait for a reply to the interrupted turn"',
+      "hint='Re-send your instruction with send_session_message, or restart the worker; do not wait for a reply to the interrupted turn'",
     );
     expect(result).toContain('intent=triage');
     expect(result).toMatch(/^\n\[internal:worker-interrupted\] timestamp=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /);
@@ -538,8 +556,8 @@ describe('buildPtyNotificationText -- internal-todo-resolved', () => {
     expect(result).toContain('[internal:todo-resolved]');
     expect(result).toContain('todoId=todo-1');
     expect(result).toContain('todoKind=question');
-    expect(result).toContain('title="Which port?"');
-    expect(result).toContain('resolution="use 3457"');
+    expect(result).toContain("title='Which port?'");
+    expect(result).toContain("resolution='use 3457'");
     expect(result).toContain('intent=triage');
   });
 });
@@ -562,9 +580,9 @@ describe('buildPtyNotificationText -- internal-todo-comment', () => {
     expect(result).toContain('[internal:todo-comment]');
     expect(result).toContain('todoId=todo-1');
     expect(result).toContain('todoKind=question');
-    expect(result).toContain('title="Which port?"');
+    expect(result).toContain("title='Which port?'");
     expect(result).toContain('author=alice');
-    expect(result).toContain('text="not 3457, the other one"');
+    expect(result).toContain("text='not 3457, the other one'");
     expect(result).toContain('intent=triage');
   });
 });
@@ -614,7 +632,7 @@ describe('buildReplyInstructions', () => {
   // stated in your system prompt") fails here.
   it('tells an embedded agent to OMIT fromSessionId (the bearer token identifies it) and a terminal agent to pass the env var', () => {
     const text = buildReplyInstructions('sender-123');
-    expect(text).toContain('toSessionId: "sender-123"');
+    expect(text).toContain('toSessionId: sender-123');
     expect(text).toContain(
       '- fromSessionId: omit it if you are an embedded agent (your bearer token identifies you); terminal agents pass AGENT_CONSOLE_SESSION_ID',
     );
@@ -637,7 +655,7 @@ describe('buildPtyNotificationText -- body and timestamp override', () => {
   it('is byte-identical to the pre-change output when neither body nor timestamp is present', () => {
     // Recorded from the implementation BEFORE `body` / `timestamp` existed (clock frozen).
     const RECORDED =
-      '\n[internal:message] timestamp=2026-01-01T00:00:00.000Z source=session from=sender-1 summary="hello world" path=/tmp/msg intent=triage';
+      "\n[internal:message] timestamp=2026-01-01T00:00:00.000Z source=session from=sender-1 summary='hello world' path=/tmp/msg intent=triage";
     setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
     try {
       expect(buildPtyNotificationText(messageParams)).toBe(RECORDED);
@@ -649,7 +667,7 @@ describe('buildPtyNotificationText -- body and timestamp override', () => {
   it('replaces the auto timestamp field with the override, keeping it first', () => {
     const result = buildPtyNotificationText({ ...messageParams, timestamp: '2026-10-01T09:00:00.000Z' });
     expect(result).toBe(
-      '\n[internal:message] timestamp=2026-10-01T09:00:00.000Z source=session from=sender-1 summary="hello world" path=/tmp/msg intent=triage',
+      "\n[internal:message] timestamp=2026-10-01T09:00:00.000Z source=session from=sender-1 summary='hello world' path=/tmp/msg intent=triage",
     );
   });
 
@@ -658,7 +676,7 @@ describe('buildPtyNotificationText -- body and timestamp override', () => {
     try {
       const result = buildPtyNotificationText({ ...messageParams, body: 'line one\nline two' });
       expect(result).toBe(
-        '\n[internal:message] timestamp=2026-01-01T00:00:00.000Z source=session from=sender-1 summary="hello world" path=/tmp/msg intent=triage\nline one\nline two',
+        "\n[internal:message] timestamp=2026-01-01T00:00:00.000Z source=session from=sender-1 summary='hello world' path=/tmp/msg intent=triage\nline one\nline two",
       );
     } finally {
       setSystemTime();
@@ -691,7 +709,7 @@ describe('buildPtyNotificationText -- body and timestamp override', () => {
       intent: 'triage',
     });
     expect(result).toContain('[internal:paused-digest] ');
-    expect(result).toContain('count=3 omitted=0 path=/data/deferred/x.md summary="3 notifications arrived while paused" intent=triage');
+    expect(result).toContain("count=3 omitted=0 path=/data/deferred/x.md summary='3 notifications arrived while paused' intent=triage");
   });
 
   it('names no pause times on an internal-paused-digest header that carries none', () => {
@@ -734,7 +752,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
 
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" instruction_excerpt="Triage this message" ' +
+        "branch=N/A url=N/A summary='A message' instruction_excerpt='Triage this message' " +
         'instruction_path=/data/instruction.md body_path=/data/body.md intent=triage',
     );
     expect(text.split('\n')).toHaveLength(2);
@@ -757,7 +775,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
 
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" next_step="Read the file first: it decides." instruction_excerpt="Triage this message" ' +
+        "branch=N/A url=N/A summary='A message' next_step='Read the file first: it decides.' instruction_excerpt='Triage this message' " +
         'instruction_path=/data/instruction.md body_path=/data/body.md intent=triage',
     );
     expect(text.split('\n')).toHaveLength(2);
@@ -779,7 +797,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
 
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" instruction_path=/data/instruction.md body_path=/data/body.md ' +
+        "branch=N/A url=N/A summary='A message' instruction_path=/data/instruction.md body_path=/data/body.md " +
         'delivery_id=del-123 intent=triage',
     );
     expect(text.split('\n')).toHaveLength(2);
@@ -797,7 +815,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
     expect(text).not.toContain('delivery_id');
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" body_path=/data/body.md intent=triage',
+        "branch=N/A url=N/A summary='A message' body_path=/data/body.md intent=triage",
     );
   });
 
@@ -811,7 +829,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
     });
 
     expect(text).toBe(
-      '\n[inbound:ci:failed] timestamp=2026-01-01T00:00:00.000Z type=ci:failed source=github repo=owner/repo branch=main url=https://x/y summary="CI failed" intent=triage',
+      "\n[inbound:ci:failed] timestamp=2026-01-01T00:00:00.000Z type=ci:failed source=github repo=owner/repo branch=main url=https://x/y summary='CI failed' intent=triage",
     );
     expect(text).not.toContain('instruction_');
     expect(text).not.toContain('body_path');
@@ -835,7 +853,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
 
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" instruction_excerpt="Triage this message" ' +
+        "branch=N/A url=N/A summary='A message' instruction_excerpt='Triage this message' " +
         'instruction_path=/data/instruction.md body_path=/data/body.md attachments_fetched=2 attachments_skipped=1 intent=triage',
     );
     expect(text.split('\n')).toHaveLength(2);
@@ -859,7 +877,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
       timestamp: '2026-01-01T00:00:00.000Z',
     });
     expect(hostile.split('\n')).toHaveLength(2);
-    expect(hostile).toContain('attachments_fetched="1 intent=evil" attachments_skipped=2 intent=triage');
+    expect(hostile).toContain("attachments_fetched='1 intent=evil' attachments_skipped=2 intent=triage");
   });
 
   it('omits both count fields when they are absent: the no-attachment text is byte-identical', () => {
@@ -872,7 +890,7 @@ describe('buildPtyNotificationText: external:message fields', () => {
     });
     expect(text).toBe(
       '\n[inbound:external:message] timestamp=2026-01-01T00:00:00.000Z type=external:message source=webhook repo=owner/repo ' +
-        'branch=N/A url=N/A summary="A message" instruction_excerpt="Triage this message" ' +
+        "branch=N/A url=N/A summary='A message' instruction_excerpt='Triage this message' " +
         'instruction_path=/data/instruction.md body_path=/data/body.md intent=triage',
     );
     expect(text).not.toContain('attachments_');

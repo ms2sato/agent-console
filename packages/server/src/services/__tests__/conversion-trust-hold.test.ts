@@ -284,7 +284,7 @@ describe('holding the completion message of a converted session', () => {
       await until(async () => (await rowsOf(session.id)).length === 0);
 
       const [digest] = typed(pty, from);
-      expect(digest).toContain('summary="1 notifications arrived while the agent was waiting for an answer in the terminal"');
+      expect(digest).toContain("summary='1 notifications arrived while the agent was waiting for an answer in the terminal'");
       expect(digest.replace('[internal:paused-digest]', '')).not.toMatch(/paused|resumed/i);
     });
 

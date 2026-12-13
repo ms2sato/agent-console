@@ -70,7 +70,7 @@ describe('composePausedDigest', () => {
       [message('c', at(3)), message('a', at(1)), message('b', at(2))],
       OPTIONS,
     )!;
-    expect(entryLines(digest.body).map((l) => /summary="msg (\w)"/.exec(l)![1])).toEqual(['a', 'b', 'c']);
+    expect(entryLines(digest.body).map((l) => /summary='msg (\w)'/.exec(l)![1])).toEqual(['a', 'b', 'c']);
   });
 
   it('keeps the input (arrival) order for equal timestamps; the id never breaks a tie', () => {
@@ -78,7 +78,7 @@ describe('composePausedDigest', () => {
       [message('b', at(1)), message('a', at(1)), message('c', at(0))],
       OPTIONS,
     )!;
-    expect(entryLines(digest.body).map((l) => /summary="msg (\w)"/.exec(l)![1])).toEqual(['c', 'b', 'a']);
+    expect(entryLines(digest.body).map((l) => /summary='msg (\w)'/.exec(l)![1])).toEqual(['c', 'b', 'a']);
   });
 
   it('renders each entry with its ORIGINAL timestamp, not the digest time', () => {
@@ -102,7 +102,7 @@ describe('composePausedDigest', () => {
       OPTIONS,
     )!;
     const [msgLine, procLine] = entryLines(digest.body);
-    expect(msgLine).toContain('reply: send_session_message toSessionId="sender-1"');
+    expect(msgLine).toContain('reply: send_session_message toSessionId=sender-1');
     expect(procLine).not.toContain('reply:');
   });
 
@@ -222,8 +222,8 @@ describe('composePausedDigest', () => {
       const probe = composePausedDigest([message('e00', at(0), {}, summary)], { ...OPTIONS, maxChars: Number.MAX_SAFE_INTEGER })!;
       return entryLines(probe.body)[0]!.length;
     };
-    // Size the content field from a measured empty-summary rendering, then re-measure the result.
-    const summary = 'y'.repeat(TARGET - renderedLength(''));
+    // Size the content field from a measured one-character (bare) rendering, then re-measure the result.
+    const summary = 'y'.repeat(TARGET - renderedLength('y') + 1);
     const perEntry = renderedLength(summary);
     expect(perEntry).toBe(TARGET);
 

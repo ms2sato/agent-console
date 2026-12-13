@@ -27,8 +27,8 @@ describe('EXTERNAL_MESSAGE_NEXT_STEP', () => {
     );
   });
 
-  it('has no line break and no double quote, so formatFieldValue emits it verbatim inside one pair of quotes', () => {
+  it('has no line break and no double quote, and formatFieldValue emits it inside one pair of single quotes', () => {
     expect(EXTERNAL_MESSAGE_NEXT_STEP).not.toMatch(/[\n\r"]/);
-    expect(formatFieldValue(EXTERNAL_MESSAGE_NEXT_STEP)).toBe(`"${EXTERNAL_MESSAGE_NEXT_STEP}"`);
+    expect(formatFieldValue(EXTERNAL_MESSAGE_NEXT_STEP)).toBe(`'${EXTERNAL_MESSAGE_NEXT_STEP.replace(/'/g, "'\\''")}'`);
   });
 });

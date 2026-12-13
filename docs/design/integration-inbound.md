@@ -199,7 +199,7 @@ class AgentWorkerHandler implements InboundEventHandler {
 
     // Format: structured tag + key/value fields for reliable parsing. The PTY
     // branch renders `\n[inbound:<type>] timestamp=... type=... source=... repo=...
-    // branch=... url=... summary="..." intent=...`; the embedded branch delivers
+    // branch=... url=... summary='...' intent=...`; the embedded branch delivers
     // the same text as a system-notification turn (notification.kind = 'inbound-event').
 
     // The PTY branch of the seam never throws, but the embedded-agent branch
@@ -612,8 +612,12 @@ Targets are collected into a `Set` keyed by session id, so a session designated 
 
 **Delivery shape by worker kind.** `AgentWorkerHandler` (`services/inbound/handlers.ts`) resolves the target worker as the first worker in `session.workers` order that satisfies `canReceiveSessionMessages` (PTY `agent` or `embedded-agent`) and hands one structured params object — `kind: 'inbound-event'`, tag `inbound:<type>`, fields `type, source, repo, branch, url, summary`, `intent` — to `SessionManager.deliverWorkerNotification`, the same kind-aware seam timers, conditional wakeups, `send_session_message` and `run_process` output already use (Issue [#1739](https://github.com/ms2sato/agent-console/issues/1739)). The seam routes by kind:
 
-- **PTY `agent`**: the `[inbound:<type>] timestamp=… type=… source=… repo=… branch=… url=… summary=… intent=…` PTY notification, rendered through the identical `writePtyNotification` — byte-for-byte what the handler wrote before the seam (pinned in `handlers.test.ts` against a fixture captured from the pre-seam code).
+- **PTY `agent`**: the `[inbound:<type>] timestamp=… type=… source=… repo=… branch=… url=… summary=… intent=…` PTY notification, rendered through the identical `writePtyNotification` (the exact bytes are pinned in `handlers.test.ts`).
 - **`embedded-agent`**: the SAME text (`buildPtyNotificationText` over the same params) delivered as a system-notification user turn persisted with `notification.kind = 'inbound-event'` (the client renders it as "Inbound Event"). If a turn is already active it is parked on the R3 mid-turn queue (one delivery per `idle`, cap 32, oldest dropped with a warning; see [embedded-agent-worker.md](./embedded-agent-worker.md)). A dormant or evicted worker is activated first: `sendSystemNotification` → `deliverUserTurn`, whose first statement is `ensureDeliverable`, which awaits any in-flight eviction and calls `activate` when `worker.subprocess === null` (`embedded-agent-worker-service.ts`, `sendSystemNotification` L1464 → `deliverUserTurn` L1580 → `ensureDeliverable` L1692–1726 at `a3ffc100`) — an inbound event wakes a dormant embedded Orchestrator exactly as a timer tick does.
+
+#### Encoding of supplied values
+
+Every supplied value in a typed notification line (every kind, the paused digest and its reply hints, and the reply-instructions block) is encoded so that it is read as literal text. It goes through `formatFieldValue` (`packages/server/src/lib/pty-notification.ts`), the single writer of this rule. Terminal control characters are stripped and whitespace runs become one space. A value matching `^[A-Za-z0-9_.:/@+-]+$` is typed bare. Every other value, the empty string included, is typed in single quotes, with every backslash written twice and then every single quote written as `'\''`. A reader of the line therefore sees backslashes doubled; they are not stripped. The embedded-agent delivery carries the same text. Not covered: csh-family shells, which expand `!` inside single quotes.
 
 **Known boundary (not changed by #1739):** a session holding BOTH a hibernated PTY `agent` worker and an `embedded-agent` worker computes `activationState: 'hibernated'` — `computeActivationState` (`session-converter-service.ts`) reads PTY workers only — and is skipped with the "not running" reason even though its embedded worker could receive; `activationState`'s definition belongs to hibernation (Issue [#1264](https://github.com/ms2sato/agent-console/issues/1264)), and the boundary is pinned in `resolve-targets.test.ts`.
 
