@@ -10,8 +10,8 @@
  *   through the async job's failure broadcast";
  * - `pauseSession` not reading the lock holder: "refuses a pause issued while
  *   the worktree is being removed";
- * - `pauseSession` not reading `isDeleting`: none. Every deletion holds the lock
- *   while `deleting` has its entry, so no public call separates the two;
+ * - `pauseSession` not reading `isDeleting`: "refuses a pause while a deletion
+ *   runs without the lock". Every production caller takes the lock first;
  * - the worktree removal not releasing on a pausing session: "releases the lock
  *   it took ...";
  * - the worktree removal not turning `SessionPausingError` into a refusal: both
@@ -271,6 +271,30 @@ describe('SessionManager: a pause and a deletion of one session', () => {
     expect(manager.acquireSessionLifecycleLock(session.id, 'conversion')).toBe(true);
     expect((await manager.pauseSession(session.id)).paused).toBe(true);
     manager.releaseSessionLifecycleLock(session.id);
+    expectNothingHeld(manager, session.id);
+  });
+
+  // `forceDeleteSessionAsDeletionLockHolder` relies on its caller to hold the
+  // lock and nothing enforces that, so `pauseSession` also reads `isDeleting`.
+  // Failed on unmodified main (580daaa7): the pause was not refused.
+  it('refuses a pause while a deletion runs without the lock', async () => {
+    const entered = gate();
+    const released = gate();
+    const manager = await createManager({
+      sweepOrphanProcessesImpl: (async () => {
+        entered.open();
+        await released.opened;
+      }) as never,
+    });
+    const session = await createSession(manager);
+
+    const deleting = manager.forceDeleteSessionAsDeletionLockHolder(session.id);
+    await entered.opened;
+    const refused = await outcomeOf(manager.pauseSession(session.id));
+    released.open();
+
+    expect(await deleting).toBe(true);
+    expect(refused.error).toBeInstanceOf(SessionDeletingError);
     expectNothingHeld(manager, session.id);
   });
 
