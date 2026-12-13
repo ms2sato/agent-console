@@ -529,6 +529,8 @@ Keystrokes typed in the terminal are never held.
 |---|---|---|---|
 | Be told the completion message is held | do: the todo (session panel, `/todos`, badge) | not here: the todo routes carry it | not here: the agent has not received the message |
 | Send a message from the composer to a held worker | do: refused with "The agent is not ready: answer the prompt in the terminal first. Your message was not sent."; the composer keeps the message | do: `POST /sessions/:id/messages` answers the refusal | n/a |
+| A server notification reaches a held worker | not here: it has no control of its own; the todo tells the user the terminal is waiting | do: a review comment is stored and delivered on release | do: `send_session_message` and the other server senders are stored and delivered on release |
+| The `run_process` response echo reaches a held worker | not here: server-originated, no UI action | not here: no route writes the echo | do: dropped, and a warning is logged |
 | Release the held message | not here: answering the prompt in the terminal releases it; no button | not here: same | not here: same |
 | Trust the folder for the shared account | not here: only the person answers, in the terminal | not here: same | not here: same |
 
@@ -537,6 +539,8 @@ Keystrokes typed in the terminal are never held.
 - Without `/proc` nothing is held.
 - If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
+- A held worker with nothing stored has no todo, but a composer send to it is still refused; the refusal text is the only notice.
+- If deleting the typed rows fails, no retry is scheduled: the hold, its todo and the composer refusal stay until the next PTY output or a worker restart. Typed rows are not typed again by the same hold (follow-up [#2456](https://github.com/ms2sato/agent-console/issues/2456)).
 - A conversion message addressed to an embedded agent is consumed by that agent, and its row is deleted. The terminal workers' gate is told by that row, and the record of holds that ended without delivery is in memory, so after a server restart a later flush or restart does not gate them.
 
 **Time bounds.** The conversion holds the session's lifecycle lock, so a hang would block every resume until a server restart. Every wait it adds is bounded, and exceeding a bound is a failed step.
