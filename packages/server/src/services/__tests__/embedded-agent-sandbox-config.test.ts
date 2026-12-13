@@ -10,6 +10,7 @@
  */
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { promises as fsPromises } from 'node:fs';
 import {
   resolveEmbeddedAgentSandboxConfig,
   inspectEmbeddedAgentSandboxConfig,
@@ -797,16 +798,26 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
   });
 
   it('resolution hands its inspection to the caller, whether it succeeds or fails', async () => {
-    for (const files of [{ [USER]: '{}' }, { [USER]: '[]' }]) {
-      setupMemfs(files);
+    const resolveWith = async (content: string) => {
+      setupMemfs({ [USER]: content });
       const seen: string[][] = [];
-      await resolveEmbeddedAgentSandboxConfig({
-        ...opts,
-        onInspection: (inspection) => void seen.push(inspection.findings.map((f) => f.file)),
-      }).catch((error: unknown) => expect(error).toBeInstanceOf(SandboxSettingsError));
-      expect(seen).toEqual([files[USER] === '{}' ? [] : [USER]]);
+      const [outcome] = await Promise.allSettled([
+        resolveEmbeddedAgentSandboxConfig({
+          ...opts,
+          onInspection: (inspection) => void seen.push(inspection.findings.map((f) => f.file)),
+        }),
+      ]);
       cleanupMemfs();
-    }
+      return { outcome, seen };
+    };
+
+    const succeeded = await resolveWith('{}');
+    expect(succeeded.outcome).toMatchObject({ status: 'fulfilled', value: { bashRules: expect.any(Object) } });
+    expect(succeeded.seen).toEqual([[]]);
+
+    const failed = await resolveWith('[]');
+    expect(failed.outcome).toMatchObject({ status: 'rejected', reason: expect.any(SandboxSettingsError) });
+    expect(failed.seen).toEqual([[USER]]);
   });
 
   it('without a project path, reads the managed and user layers only and returns no config', async () => {
@@ -826,8 +837,45 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
       layer: 'managed',
       class: 'blocks',
       effect: BLOCKS,
-      fix: `See the server log for why listing ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} failed, then try again.`,
+      fix: `Replace ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} with a directory: move or delete what is there now.`,
     });
+  });
+
+  it.each([
+    [
+      'EACCES',
+      `Make ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} a directory the server can list, for example: chmod 755 ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR}`,
+    ],
+    ['EIO', `See the server log for why listing ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} failed, then try again.`],
+  ])('a drop-in listing that fails with %s gets the matching fix', async (code, fix) => {
+    setupMemfs({});
+    const readdir = spyOn(fsPromises, 'readdir').mockRejectedValue(Object.assign(new Error(code), { code }));
+    try {
+      const { findings } = await inspectEmbeddedAgentSandboxConfig(opts);
+      expect(findings.map((f) => f.fix)).toEqual([fix]);
+    } finally {
+      readdir.mockRestore();
+    }
+  });
+
+  it('a drop-in listing that never answers is fixed by finding why it hangs, not by changing permissions', async () => {
+    setupMemfs({});
+    const readdir = spyOn(fsPromises, 'readdir').mockReturnValue(new Promise(() => {}));
+    let expire!: () => void;
+    try {
+      const inspection = inspectEmbeddedAgentSandboxConfig({
+        ...opts,
+        startDeadlineFn: () => ({ expired: new Promise<void>((resolve) => (expire = resolve)), cancel: () => {} }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expire();
+      const { findings } = await inspection;
+      expect(findings.map((f) => f.fix)).toEqual([
+        `Find out why listing ${DEFAULT_MANAGED_SETTINGS_DROPIN_DIR} hangs, then try again.`,
+      ]);
+    } finally {
+      readdir.mockRestore();
+    }
   });
 
   it.each([

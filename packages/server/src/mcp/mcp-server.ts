@@ -556,7 +556,7 @@ export interface McpDependencies {
    * findings behind a refused `run_process`. Optional so the many MCP tests
    * that never check keep their deps; the tool returns an error without it.
    */
-  sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'check' | 'reportRefusal'>;
+  sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'check' | 'reportRefusal' | 'reinspectInBackground'>;
   broadcastToApp: (msg: AppServerMessage) => void;
   /**
    * Fetch PR URL for a branch. 3rd arg is `requestUsername`, threaded by
@@ -2872,13 +2872,24 @@ export function createMcpApp(deps: McpDependencies): Hono {
                 ? terminalSandboxConfig
                 : null,
           bashRules: worker.type === 'embedded-agent' ? embeddedBashRules : bashRules,
-          onSandboxRefusal: (findings) =>
+          onSandboxRefusal: (findings) => {
+            const subject = async () =>
+              sessionSettingsSubject(session, await resolveSpawnUsername(session.createdBy, userRepository));
+            // A stored resolution is as old as the worker's activation: its
+            // findings are not reported.
+            if (embeddedSandboxResolution?.status === 'unresolved') {
+              sandboxSettingsCheck?.reinspectInBackground(async () => ({
+                subject: await subject(),
+                projectPath: session.locationPath,
+              }));
+              return;
+            }
             sandboxSettingsCheck?.reportRefusal(
               callerKind === 'embedded-agent' ? 'embedded' : 'other',
-              async () =>
-                sessionSettingsSubject(session, await resolveSpawnUsername(session.createdBy, userRepository)),
+              subject,
               findings,
-            ),
+            );
+          },
         };
 
         const process = await interactiveProcessManager.runProcess({

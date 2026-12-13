@@ -11,6 +11,7 @@
 import type { SandboxSettingsFinding } from '@agent-console/shared';
 import {
   inspectEmbeddedAgentSandboxConfig,
+  SETTINGS_READ_TIMEOUT_MS,
   type EmbeddedAgentSandboxInspection,
 } from './embedded-agent-sandbox-config.js';
 import type { SandboxSettingsCheckTrigger, SandboxSettingsNotifier } from './sandbox-settings-notifier.js';
@@ -46,18 +47,30 @@ type Deferred<T> = T | (() => Promise<T>);
 const resolveDeferred = async <T extends object>(value: Deferred<T>): Promise<T> =>
   typeof value === 'function' ? (value as () => Promise<T>)() : value;
 
+/**
+ * How long after a re-inspection another request for the same user and project
+ * starts nothing. Not shorter than the reader's deadline.
+ */
+export const REINSPECTION_QUIET_MS = SETTINGS_READ_TIMEOUT_MS;
+
 export interface SandboxSettingsCheckDeps {
   notifier: Pick<SandboxSettingsNotifier, 'report'>;
   /** Test seam: the settings reader. */
   inspect?: typeof inspectEmbeddedAgentSandboxConfig;
+  /** Test seam: runs `expire` once `ms` has passed. */
+  scheduleExpiry?: (expire: () => void, ms: number) => void;
 }
 
 export class SandboxSettingsCheck {
   private readonly pending = new Set<Promise<void>>();
+  /** The users and projects whose re-inspection is running or has just finished. */
+  private readonly reinspected = new Set<string>();
+  private readonly scheduleExpiry: (expire: () => void, ms: number) => void;
   private readonly inspect: typeof inspectEmbeddedAgentSandboxConfig;
 
   constructor(private readonly deps: SandboxSettingsCheckDeps) {
     this.inspect = deps.inspect ?? inspectEmbeddedAgentSandboxConfig;
+    this.scheduleExpiry = deps.scheduleExpiry ?? ((expire, ms) => void setTimeout(expire, ms).unref());
   }
 
   /**
@@ -75,6 +88,26 @@ export class SandboxSettingsCheck {
     });
   }
 
+  /**
+   * For a refusal that replays a resolution stored earlier: its findings may be
+   * out of date, so the settings are read again, in the background. A request
+   * for a user and project that is being read, or was within
+   * {@link REINSPECTION_QUIET_MS}, starts nothing.
+   */
+  reinspectInBackground(target: Deferred<{ subject: SandboxSettingsSubject; projectPath: string }>): void {
+    this.detach(async () => {
+      const { subject, projectPath } = await resolveDeferred(target);
+      const key = JSON.stringify([subject.username, projectPath]);
+      if (this.reinspected.has(key)) return;
+      this.reinspected.add(key);
+      try {
+        await this.check('embedded', subject, projectPath);
+      } finally {
+        this.scheduleExpiry(() => this.reinspected.delete(key), REINSPECTION_QUIET_MS);
+      }
+    });
+  }
+
   /** Records an inspection the caller already made; nothing is read again. */
   reportInspection(
     trigger: SandboxSettingsCheckTrigger,
@@ -87,6 +120,7 @@ export class SandboxSettingsCheck {
         trigger,
         findings: inspection.findings,
         checkedFiles: inspection.checkedFiles,
+        homeLookedUp: true,
         managedSettingsDropInDir: inspection.managedSettingsDropInDir,
       }),
     );
@@ -104,6 +138,7 @@ export class SandboxSettingsCheck {
         trigger,
         findings,
         checkedFiles: [...new Set(findings.map((finding) => finding.file))],
+        homeLookedUp: false,
       });
     });
   }
@@ -124,6 +159,7 @@ export class SandboxSettingsCheck {
       trigger,
       findings: inspection.findings,
       checkedFiles: inspection.checkedFiles,
+      homeLookedUp: true,
       managedSettingsDropInDir: inspection.managedSettingsDropInDir,
     });
     return inspection.findings;

@@ -1044,13 +1044,15 @@ describe('inspectClaudeSettingsLayer: branch table', () => {
       const { findings } = inspect(raw);
       const blocked = findings.some((finding) => finding.class === 'blocks');
       let thrown: unknown;
+      let parsed: unknown;
       try {
-        parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+        parsed = parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
       } catch (error) {
         thrown = error;
       }
       expect(thrown instanceof SandboxSettingsError).toBe(blocked);
       if (thrown instanceof SandboxSettingsError) expect(thrown.findings).toEqual(findings);
+      if (!blocked) expect(parsed).toMatchObject({ filesystem: expect.any(Object), network: expect.any(Object) });
     },
   );
 });
@@ -1095,6 +1097,9 @@ describe('inspectClaudeSettingsLayer: broken files', () => {
     ['a trailing comma in an object', '{\n  "a": 1,\n}', 'a trailing comma at 2:9', 2, 9],
     ['a trailing comma in an array', '{"a": [1, ]}', 'a trailing comma at 1:9', 1, 9],
     ['a trailing comma before a comment', '{"a": 1, // x\n}', 'a trailing comma at 1:8', 1, 8],
+    ['a comment in a CR-ended file', '{\r  // note\r  "a": 1\r}', 'a // comment at 2:3', 2, 3],
+    ['a trailing comma after a comment in a CR-ended file', '{\r"a": 1, // x\r}', 'a trailing comma at 2:7', 2, 7],
+    ['a trailing comma in a CRLF-ended file', '{\r\n  "a": 1,\r\n}', 'a trailing comma at 2:9', 2, 9],
   ])('%s is named with its line and column', (_name, raw, named, line, column) => {
     const [finding, ...rest] = inspect(raw).findings;
     expect(rest).toEqual([]);

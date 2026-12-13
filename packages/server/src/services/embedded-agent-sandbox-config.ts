@@ -45,7 +45,7 @@ export const DEFAULT_MANAGED_SETTINGS_DROPIN_DIR = '/etc/claude-code/managed-set
  * only bounds a hung elevation/shell call or file system, not normal read
  * latency.
  */
-const SETTINGS_READ_TIMEOUT_MS = 10_000;
+export const SETTINGS_READ_TIMEOUT_MS = 10_000;
 
 export interface ResolveEmbeddedAgentSandboxConfigOpts {
   username: string;
@@ -109,6 +109,7 @@ type ReadFailureKind =
   | 'timed out'
   | 'permission denied'
   | 'not found'
+  | 'not a directory'
   | 'the account could not be used'
   | 'other';
 
@@ -118,6 +119,7 @@ function readFailureKind(error: unknown): ReadFailureKind {
   if (!isErrnoException(error)) return 'other';
   if (error.code === 'EACCES' || error.code === 'EPERM') return 'permission denied';
   if (error.code === 'ENOENT') return 'not found';
+  if (error.code === 'ENOTDIR') return 'not a directory';
   return 'other';
 }
 
@@ -280,6 +282,15 @@ async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn):
   return info.homeDir;
 }
 
+function listingFailureFix(dir: string, failure: ReadFailureKind): string {
+  if (failure === 'not a directory') return `Replace ${dir} with a directory: move or delete what is there now.`;
+  if (failure === 'permission denied') {
+    return `Make ${dir} a directory the server can list, for example: chmod 755 ${dir}`;
+  }
+  if (failure === 'timed out') return `Find out why listing ${dir} hangs, then try again.`;
+  return `See the server log for why listing ${dir} failed, then try again.`;
+}
+
 function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unknown): SandboxSettingsFinding {
   const where = { file: filePath, layer: kind };
   const failure = readFailureKind(error);
@@ -296,7 +307,7 @@ function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unkn
     ...where,
     problem,
     fix:
-      failure === 'other'
+      failure === 'other' || failure === 'not a directory'
         ? `See the server log for why reading ${filePath} failed, then try again.`
         : `Make ${filePath} a readable file, for example: chmod ${mode} ${filePath}`,
   });
@@ -486,10 +497,7 @@ export async function inspectEmbeddedAgentSandboxConfig(
         file: managedSettingsDropInDir,
         layer: 'managed',
         problem: `the drop-in directory cannot be listed: ${failure}`,
-        fix:
-          failure === 'other'
-            ? `See the server log for why listing ${managedSettingsDropInDir} failed, then try again.`
-            : `Make ${managedSettingsDropInDir} a directory the server can list, for example: chmod 755 ${managedSettingsDropInDir}`,
+        fix: listingFailureFix(managedSettingsDropInDir, failure),
       }),
     );
   }

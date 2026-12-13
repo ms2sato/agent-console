@@ -190,7 +190,7 @@ interface TextPosition {
 }
 
 /** Strings first, so that comment markers and commas inside them are not seen. */
-const JSON_TOKEN = /"(?:\\.|[^"\\\n])*"?|\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\S/g;
+const JSON_TOKEN = /"(?:\\.|[^"\\\r\n])*"?|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|\S/g;
 
 /**
  * Names the things people put in a settings file that JSON does not allow:
@@ -221,7 +221,7 @@ function detectJsonDefects(text: string): Array<TextPosition & { name: string; f
   }
 
   const positionOf = (offset: number): TextPosition => {
-    const before = body.slice(0, offset).split('\n');
+    const before = body.slice(0, offset).split(/\r\n|\r|\n/);
     return { line: before.length, column: before[before.length - 1].length + 1 };
   };
   return found

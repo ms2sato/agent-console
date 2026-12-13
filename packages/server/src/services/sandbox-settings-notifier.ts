@@ -47,6 +47,8 @@ export interface SandboxSettingsReport {
   findings: readonly SandboxSettingsFinding[];
   /** Every settings file the check looked at, present or not. */
   checkedFiles: readonly string[];
+  /** Whether the check looked the account's home directory up. A refusal did not. */
+  homeLookedUp: boolean;
   /** The managed drop-in directory, when the check listed it. */
   managedSettingsDropInDir?: string;
   /** The OS account whose settings were checked. */
@@ -212,14 +214,14 @@ export class SandboxSettingsNotifier {
 
   /**
    * The files this check can speak about: those it read or found something in,
-   * the home-less placeholder once the home resolves, and a managed drop-in
+   * the home-less placeholder once a lookup of the home resolves it, and a managed drop-in
    * that has an item but is no longer listed.
    */
   private async lookedAtFiles(report: SandboxSettingsReport): Promise<string[]> {
     const files = new Set([...report.checkedFiles, ...report.findings.map((finding) => finding.file)]);
     // Without a home directory the user file has this placeholder path as a
-    // finding; a check that read files and has no such finding resolved it.
-    if (report.checkedFiles.length > 0) files.add(`~${report.username}/.claude/settings.json`);
+    // finding; a check that looked the home up and has no such finding resolved it.
+    if (report.homeLookedUp) files.add(`~${report.username}/.claude/settings.json`);
 
     const dir = report.managedSettingsDropInDir;
     if (dir !== undefined && !report.findings.some((finding) => finding.file === dir)) {

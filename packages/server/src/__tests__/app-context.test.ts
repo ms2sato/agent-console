@@ -448,6 +448,7 @@ describe('AppContext', () => {
           await appContext.sandboxSettingsNotifier.report({
             findings: [sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' })],
             checkedFiles: ['/f'],
+            homeLookedUp: true,
             username: 'alice',
             trigger: 'embedded',
             actingUserId: user.id,

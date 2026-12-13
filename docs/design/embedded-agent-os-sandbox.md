@@ -809,7 +809,7 @@ One open todo per file path: kind `action`, scope `global`, title `Settings file
 
 - Identity: the id is `sandbox-settings:<hash of path>:<uuid>`; the newest item with that prefix is the current one. No new column, no migration.
 - Same findings (same body): nothing is written. Different: the open item's body is replaced. None left: the open item is resolved as done with "the file no longer has this problem". Dismissed with unchanged findings: not recreated; changed findings create a new one. Done while the findings remain: a new one is created.
-- Only files that this check actually looked at are touched. A managed drop-in that is gone from a listed directory, and the placeholder path of an unresolvable home that resolves again, count as looked at with no finding.
+- Only files that this check actually looked at are touched. A managed drop-in that is gone from a listed directory, and the placeholder path of an unresolvable home that resolves again, count as looked at with no finding. Only a full inspection looks the home up; a refusal's report never retires the placeholder.
 - The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When the `blocks` findings disappear and `weaker` findings remain, the open item stays open with its title and its body drops the `blocks` section.
 - Assignee: user file, that user. Project and project-local file, the owner of the session whose check found it, or nobody when that owner is a shared account; `sessionId` is provenance. Managed file, nobody.
 - `createdBy` must be a user id (table constraint): it is the user whose action ran the check. Known limit: a managed-file item (and a shared account's project item) has no assignee, so it has no navigation badge and shows by default only to that creator; the refusal text is what reaches everyone. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
@@ -819,6 +819,10 @@ One open todo per file path: kind `action`, scope `global`, title `Settings file
 ### When the check runs
 
 Embedded worker activation (the findings it already has), session create and resume, every refusal in the server, login in multi-user mode (user and managed layers, `blocks` only, after `userMode.login` succeeds in `routes/auth.ts`, not awaited), and on demand. An automatic run is bounded by the read timeout and never fails or delays what triggered it. An embedded `Bash` refusal happens in the subprocess; activation has already recorded its findings.
+
+An embedded refusal re-inspects, it does not report the worker's stored result: `run_process` on an embedded worker whose stored resolution is unresolved starts a background inspection of the same user and project (trigger class embedded), at most one at a time per user and project and none within 10 s of the last one's finish.
+
+Known limit: the worker's refusal text can name a file since fixed, until the worker is restarted; the todo is the current state.
 
 ### On demand
 

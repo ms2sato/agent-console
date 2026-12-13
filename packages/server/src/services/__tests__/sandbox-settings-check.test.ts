@@ -24,7 +24,7 @@ import { deleteWorktree } from '../worktree-deletion-service.js';
 import { createWorktreeWithSession } from '../worktree-creation-service.js';
 import { assertBashPermissionAllowed, BashPolicyUnresolvedError } from '../caller-command-execution.js';
 import type { inspectEmbeddedAgentSandboxConfig } from '../embedded-agent-sandbox-config.js';
-import { SandboxSettingsCheck, sessionSettingsSubject } from '../sandbox-settings-check.js';
+import { REINSPECTION_QUIET_MS, SandboxSettingsCheck, sessionSettingsSubject } from '../sandbox-settings-check.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const PROJECT_DIR = '/repo';
@@ -69,6 +69,8 @@ const inspectionOf = (findings: SandboxSettingsFinding[]): Inspection => ({
 describe('settings checks', () => {
   let ctx: AppContext;
   let findings: SandboxSettingsFinding[];
+  /** What activation's read of the settings finds, when it differs from `findings`. */
+  let atActivation: SandboxSettingsFinding[] | null;
   /** When set, every read waits for it. */
   let held: Promise<void> | null;
   let inspected: Parameters<Inspect>[0][];
@@ -100,6 +102,7 @@ describe('settings checks', () => {
     resetGitMocks();
     mockGit.getCurrentBranch.mockImplementation(() => Promise.resolve('main'));
     findings = [];
+    atActivation = null;
     held = null;
     inspected = [];
     ctx = await createTestContext({
@@ -107,8 +110,8 @@ describe('settings checks', () => {
       inspectSandboxSettingsFn: inspect,
       // Activation's one read of the settings, as the real resolver reports it.
       resolveSandboxConfigFn: async (opts) => {
-        opts.onInspection?.(inspectionOf(findings));
-        throw new SandboxSettingsError(findings);
+        opts.onInspection?.(inspectionOf(atActivation ?? findings));
+        throw new SandboxSettingsError(atActivation ?? findings);
       },
       spawnAsUserFn: idleSpawn,
     });
@@ -418,6 +421,148 @@ describe('settings checks', () => {
     });
   });
 
+  describe("a refusal that replays an embedded worker's stored resolution", () => {
+    const PROJECT_FILE = `${PROJECT_DIR}/.claude/settings.json`;
+    const placeholder = sandboxSettingsFinding('blocks', {
+      file: '~alice/.claude/settings.json',
+      layer: 'user',
+      problem: 'no home',
+      fix: 'make one',
+    });
+    const inProject = sandboxSettingsFinding('blocks', {
+      file: PROJECT_FILE,
+      layer: 'project',
+      problem: 'broken at activation',
+      fix: 'mend the project',
+    });
+
+    /** An activated embedded worker that stored an unresolved policy, and a tokenless `run_process` on it. */
+    async function replaying(stored: SandboxSettingsFinding[]) {
+      atActivation = stored;
+      findings = [];
+      const definition = await ctx.embeddedAgentManager.createEmbeddedAgent(
+        { engine: 'claude-sdk', name: 'Stub', provider: { model: 'stub' } },
+        alice,
+      );
+      const session = await createSession();
+      const workerId = (await ctx.sessionManager.createWorker(session.id, {
+        type: 'embedded-agent',
+        embeddedAgentId: definition.id,
+      }))!.id;
+      await ctx.sessionManager.activateEmbeddedAgentWorker(session.id, workerId);
+      await ctx.sandboxSettingsCheck.settled();
+
+      const app = new Hono().route(
+        '',
+        createMcpApp({ ...ctx, createWorktreeWithSession, deleteWorktree }),
+      );
+      let mcpSessionId = '';
+      let id = 0;
+      const send = async (method: string, params: unknown) => {
+        const response = await app.request('/mcp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', method, params, id: ++id }),
+        });
+        mcpSessionId ||= response.headers.get('mcp-session-id') ?? '';
+        return (await response.json()) as { result: { content: Array<{ text: string }> } };
+      };
+      await send('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'test', version: '1.0.0' },
+      });
+      inspected = [];
+      return async () =>
+        JSON.parse(
+          (
+            await send('tools/call', {
+              name: 'run_process',
+              arguments: { command: 'echo hi', sessionId: session.id, workerId },
+            })
+          ).result.content[0].text,
+        ) as { success: boolean; error: string };
+    }
+
+    const statuses = async () => (await items()).map((item) => [item.title.split(': ')[1], item.status]);
+
+    it('does not retire the home-less placeholder', async () => {
+      const refuse = await replaying([inProject]);
+      await ctx.sandboxSettingsCheck.check('other', sessionSettingsSubject({ id: 's', createdBy: alice }, 'alice'), undefined);
+      findings = [placeholder];
+      await ctx.sandboxSettingsCheck.check('other', sessionSettingsSubject({ id: 's', createdBy: alice }, 'alice'), undefined);
+
+      expect((await refuse()).success).toBe(false);
+      await ctx.sandboxSettingsCheck.settled();
+
+      expect(await statuses()).toContainEqual([placeholder.file, 'open']);
+    });
+
+    it('creates no item for a file that was fixed and whose item was resolved', async () => {
+      const refuse = await replaying([inProject]);
+      const [open] = await items();
+      await ctx.todoRepository.resolve(open.id, { resolvedByUserId: alice });
+
+      const refused = await refuse();
+      await ctx.sandboxSettingsCheck.settled();
+
+      // The worker's own refusal text still names what activation found.
+      expect(refused.error).toStartWith(`Refused: ${PROJECT_FILE} cannot be applied`);
+      expect(inspected.map((opts) => [opts.username, opts.projectPath])).toEqual([['alice', PROJECT_DIR]]);
+      expect(await statuses()).toEqual([[PROJECT_FILE, 'done']]);
+    });
+
+    it('creates the item of a file that broke after activation, from a fresh read', async () => {
+      const refuse = await replaying([inProject]);
+      findings = [blocking];
+
+      await refuse();
+      await ctx.sandboxSettingsCheck.settled();
+
+      const written = (await items()).find((item) => item.title.endsWith(USER_FILE));
+      expect(written?.body).toContain('mend it');
+    });
+
+    it('reads once for a burst of refusals', async () => {
+      const refuse = await replaying([inProject]);
+
+      for (let attempt = 0; attempt < 20; attempt++) expect((await refuse()).success).toBe(false);
+      await ctx.sandboxSettingsCheck.settled();
+
+      expect(inspected).toHaveLength(1);
+    });
+
+    it('refuses the same way while the fresh read hangs', async () => {
+      const refuse = await replaying([inProject]);
+      let release!: () => void;
+      held = new Promise((resolve) => (release = resolve));
+
+      const refused = await refuse();
+
+      expect(refused.success).toBe(false);
+      expect(refused.error).toStartWith(`Refused: ${PROJECT_FILE} cannot be applied`);
+      release();
+      await ctx.sandboxSettingsCheck.settled();
+    });
+
+    it('refuses the same way when the fresh read throws', async () => {
+      const refuse = await replaying([inProject]);
+      held = Promise.reject(new Error('reader exploded'));
+      held.catch(() => {});
+
+      const refused = await refuse();
+      await ctx.sandboxSettingsCheck.settled();
+
+      expect(inspected).toHaveLength(1);
+      expect(refused.success).toBe(false);
+      expect(refused.error).toStartWith(`Refused: ${PROJECT_FILE} cannot be applied`);
+    });
+  });
+
   describe('SandboxSettingsCheck', () => {
     const subject = () => sessionSettingsSubject({ id: 's1', createdBy: alice }, 'alice');
 
@@ -450,6 +595,64 @@ describe('settings checks', () => {
       check.checkInBackground('other', { subject: subject() });
       await check.settled();
       expect(reports).toBe(0);
+    });
+
+    it('re-inspects a user and project once until the quiet time after it has passed', async () => {
+      const expiries: Array<{ expire: () => void; ms: number }> = [];
+      let reads = 0;
+      let release!: () => void;
+      const reading = new Promise<void>((resolve) => (release = resolve));
+      const check = new SandboxSettingsCheck({
+        notifier: { report: async () => {} },
+        inspect: async () => {
+          reads++;
+          await reading;
+          return inspectionOf([]);
+        },
+        scheduleExpiry: (expire, ms) => void expiries.push({ expire, ms }),
+      });
+      const request = (username = 'alice', projectPath = PROJECT_DIR) =>
+        check.reinspectInBackground({ subject: { ...subject(), username }, projectPath });
+
+      for (let attempt = 0; attempt < 20; attempt++) request();
+      await until(() => reads === 1);
+      // In flight: nothing is scheduled to expire yet.
+      expect(expiries).toEqual([]);
+      release();
+      await check.settled();
+      request();
+      await check.settled();
+      expect(reads).toBe(1);
+      expect(expiries.map((expiry) => expiry.ms)).toEqual([REINSPECTION_QUIET_MS]);
+      expect(REINSPECTION_QUIET_MS).toBeGreaterThanOrEqual(10_000);
+
+      request('bob');
+      request('alice', '/other');
+      await check.settled();
+      expect(reads).toBe(3);
+
+      expiries[0].expire();
+      request();
+      await check.settled();
+      expect(reads).toBe(4);
+    });
+
+    it('holds the quiet time after a re-inspection that failed too', async () => {
+      let reads = 0;
+      const check = new SandboxSettingsCheck({
+        notifier: { report: async () => {} },
+        inspect: async () => {
+          reads++;
+          throw new Error('reader exploded');
+        },
+        scheduleExpiry: () => {},
+      });
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        check.reinspectInBackground({ subject: subject(), projectPath: PROJECT_DIR });
+        await check.settled();
+      }
+      expect(reads).toBe(1);
     });
 
     it('takes a session owner and the initiator as the acting user', () => {

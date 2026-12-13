@@ -83,6 +83,7 @@ describe('SandboxSettingsNotifier', () => {
     return ctx.sandboxSettingsNotifier.report({
       findings,
       checkedFiles: [PROJECT_FILE, USER_FILE],
+      homeLookedUp: true,
       username: 'alice',
       trigger: 'embedded',
       actingUserId: bob,
@@ -246,9 +247,16 @@ describe('SandboxSettingsNotifier', () => {
       await report([placeholder], { checkedFiles: [PROJECT_FILE] });
       expect((await only()).status).toBe('open');
 
+      // A refusal for another file did not look the home up.
+      await later();
+      await report([finding('blocks', 'a', PROJECT_FILE)], { checkedFiles: [PROJECT_FILE], homeLookedUp: false });
+      expect((await items()).map((item) => item.status)).toEqual(['open', 'open']);
+      await report([], { checkedFiles: [PROJECT_FILE], homeLookedUp: false });
+      expect((await items()).map((item) => item.status)).toEqual(['open', 'done']);
+
       await report([]);
 
-      expect((await only()).status).toBe('done');
+      expect((await items()).map((item) => item.status)).toEqual(['done', 'done']);
     });
 
     it('resolves the item of a managed drop-in that is gone, only when the directory was listed', async () => {
