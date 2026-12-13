@@ -317,15 +317,61 @@ describe('SandboxSettingsNotifier', () => {
       expect((await only()).status).toBe('done');
     });
 
-    it('drops the blocks part when only weaker findings remain, whether or not they were listed', async () => {
-      await report([finding('blocks', 'a')], other);
+    /** The stored body without its `blocks` section. */
+    const withoutBlocks = (body: string): string => {
+      const [header, rest] = body.split('\n\n## Every command is refused\n\n');
+      return `${header}\n\n${rest.slice(rest.indexOf('## Restrictions that agent-console does not enforce'))}`;
+    };
+
+    it('keeps the stored weaker section byte for byte when the blocks findings are gone', async () => {
+      await report([finding('blocks', 'a'), finding('weaker', 'w')]);
+      const first = await only();
 
       await report([finding('weaker', 'w')], other);
 
       const item = await only();
-      expect(item.status).toBe('open');
-      expect(item.body).not.toContain('problem of a');
+      expect(item).toMatchObject({ id: first.id, status: 'open' });
+      expect(item.body).toBe(withoutBlocks(first.body));
+    });
+
+    it('resolves a blocks-only item when only weaker findings it never stored remain', async () => {
+      await report([finding('blocks', 'a')], other);
+      const first = await only();
+
+      await report([finding('weaker', 'w')], other);
+
+      const item = await only();
+      expect(item).toMatchObject({
+        id: first.id,
+        status: 'done',
+        resolutionText: SANDBOX_SETTINGS_RESOLVED_TEXT,
+        body: first.body,
+      });
+    });
+
+    it('lets an embedded trigger rewrite a blocks-only item with the weaker findings it found', async () => {
+      await report([finding('blocks', 'a')], other);
+      const first = await only();
+
+      await report([finding('weaker', 'w')]);
+
+      const item = await only();
+      expect(item).toMatchObject({ id: first.id, status: 'open' });
+      expect(item.body).not.toContain('## Every command is refused');
+      expect(item.body).toContain('## Restrictions that agent-console does not enforce');
       expect(item.body).toContain('problem of w');
+    });
+
+    it('keeps the stored weaker section when the file now has different weaker findings', async () => {
+      await report([finding('blocks', 'a'), finding('weaker', 'w')]);
+      const first = await only();
+
+      await report([finding('weaker', 'other-w')], other);
+
+      const item = await only();
+      expect(item).toMatchObject({ id: first.id, status: 'open' });
+      expect(item.body).toBe(withoutBlocks(first.body));
+      expect(item.body).not.toContain('other-w');
     });
 
     it('resolves an item that had blocks findings when nothing is left', async () => {
