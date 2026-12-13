@@ -153,14 +153,14 @@ describe('Error Classes', () => {
       expect(error.statusCode).toBe(409);
       expect(error.code).toBe('session_conversion_conflict');
       expect(error.name).toBe('SessionConversionConflictError');
-      expect(error.message).toBe('Session s-1 was changed by another request while it was being converted');
+      expect(error.message).toBe('Session s-1 is busy with another request');
     });
 
     it('appends the detail when one is given', () => {
       const error = new SessionConversionConflictError('s-1', 'owner changed');
 
       expect(error.message).toBe(
-        'Session s-1 was changed by another request while it was being converted: owner changed',
+        'Session s-1 is busy with another request: owner changed',
       );
     });
 

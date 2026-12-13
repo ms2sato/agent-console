@@ -258,11 +258,18 @@ export class ConversionTrustHolds {
     return this.lookSupported;
   }
 
+  /**
+   * A shared account owns the session and a conversion message is stored for any
+   * of its workers: the folder prompt can be waiting in each of its terminals.
+   */
+  private isConvertedWithMessage(session: InternalSession, rows: DeferredWorkerNotificationRecord[]): boolean {
+    return session.createdBy !== undefined && this.deps.isSharedUserId(session.createdBy) && rows.some(isConversionRow);
+  }
+
   /** Open the holds of a flush of the whole session, before the workers are waited for. */
   async open(session: InternalSession, times: FlushTimes): Promise<ConversionHold[]> {
     const rows = await this.deps.repository.listBySession(session.id);
-    const converted =
-      session.createdBy !== undefined && this.deps.isSharedUserId(session.createdBy) && rows.some(isConversionRow);
+    const converted = this.isConvertedWithMessage(session, rows);
     const gated = [...session.workers.values()].filter(
       (worker): worker is InternalAgentWorker =>
         isGatedWorker(worker) && (converted || this.mustGateAgain(session.id, worker.id)),
@@ -279,8 +286,9 @@ export class ConversionTrustHolds {
 
   /**
    * The flush of one restarted worker: gated when it was held (also by a hold
-   * that ended without delivery), or still has a conversion message stored. A
-   * marked worker the gate does not apply to is replayed what was stored.
+   * that ended without delivery), or, as in {@link open}, when a shared account
+   * owns the session and a conversion message is stored for it. A marked worker
+   * the gate does not apply to is replayed what was stored.
    * `mark` is what the restart got from {@link markRestarting}; it may be gone
    * by now, also because a later restart was over first. The flush stands down
    * only while another restart's mark is set.
@@ -301,10 +309,11 @@ export class ConversionTrustHolds {
     const markStillSet = () => (this.restarting.get(key) === mark ? mark : undefined);
     if (this.disposed || superseded()) return;
     try {
-      const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
+      const session = this.deps.getSession(sessionId);
+      const worker = session?.workers.get(workerId);
       const previous = this.holds.get(key);
       if (previous && previous.worker !== worker) this.end(previous);
-      if (!worker) return;
+      if (!session || !worker) return;
       if (!isGatedWorker(worker)) {
         // Another agent: the gate is for the Claude Code CLI's folder prompt.
         const set = markStillSet();
@@ -316,7 +325,7 @@ export class ConversionTrustHolds {
       if (!gated) {
         const rows = await this.deps.repository.listBySession(sessionId);
         if (superseded()) return;
-        gated = rows.some((row) => row.workerId === workerId && isConversionRow(row));
+        gated = this.isConvertedWithMessage(session, rows);
       }
       // Not awaited once known, so that a held worker's new CLI is gated without a gap.
       if (gated && (this.lookSupported === true || (await this.canLook(sessionId)))) {

@@ -40,6 +40,8 @@ function setup(overrides: Partial<ConversionPrepareServiceDeps> = {}) {
     discarded: 0,
     /** When set, a delivery settles only once it resolves. */
     gate: undefined as Promise<void> | undefined,
+    /** The worker stores its notifications (held, or being restarted). */
+    held: false,
     /** Entries visible at the moment a message was handed to delivery. */
     visibleAtHandOff: [] as boolean[],
   };
@@ -50,6 +52,7 @@ function setup(overrides: Partial<ConversionPrepareServiceDeps> = {}) {
       authorizeOwner: async () => ({ id: SID, type: 'worktree', locationPath: '/wt' }),
     },
     isSessionLive: () => control.live,
+    holds: { storesNotifications: () => control.held },
     acquireLifecycleLock: (id) => {
       if (locks.has(id)) return false;
       locks.add(id);
@@ -147,6 +150,15 @@ describe('prepare', () => {
     expect(await service.prepare(SID, CALLER)).toEqual(first);
     expect(sent).toHaveLength(1);
     expect(broadcast.calls).toBe(1);
+  });
+
+  it('a second call still answers the entry when the worker has come to be held', async () => {
+    const { service, sent, control } = setup();
+    const first = await service.prepare(SID, CALLER);
+    control.held = true;
+
+    expect(await service.prepare(SID, CALLER)).toEqual(first);
+    expect(sent).toHaveLength(1);
   });
 
   it('concurrent calls share one run', async () => {

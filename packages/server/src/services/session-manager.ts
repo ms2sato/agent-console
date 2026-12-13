@@ -2808,6 +2808,11 @@ export class SessionManager {
     return true;
   }
 
+  /** Whether a server notification for the worker is stored instead of typed. */
+  storesNotifications(sessionId: string, workerId: string): boolean {
+    return this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false;
+  }
+
   /** Server shutdown: end every held message, keeping its rows. */
   disposeConversionHolds(): void {
     this.conversionHolds?.dispose();

@@ -113,7 +113,7 @@ export class SessionConversionConflictError extends ApiError {
 
   constructor(sessionId: string, detail?: string) {
     super(
-      `Session ${sessionId} was changed by another request while it was being converted${detail ? `: ${detail}` : ''}`,
+      `Session ${sessionId} is busy with another request${detail ? `: ${detail}` : ''}`,
       409,
       'session_conversion_conflict',
     );
