@@ -342,6 +342,21 @@ describe('a reminder that could not be delivered', () => {
       expect(state.read(SID)?.ready).toBe(true);
     });
   }
+
+  it('which follows a delivered one of the user, keeps what that one handed over', async () => {
+    const { service, state, control, running } = setup();
+    await service.prepare(SID, CALLER);
+    running.value = false;
+    state.onActivity(SID, 'worker-1', 'idle');
+    running.value = true;
+    await service.remind(SID, CALLER);
+    control.delivery = 'throw';
+
+    await service.remindReturnedWorker(SID, 'worker-1', same);
+    turn(state);
+
+    expect(state.read(SID)?.ready).toBe(true);
+  });
 });
 
 describe('cancel', () => {

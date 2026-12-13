@@ -428,6 +428,7 @@ The server never reads the agent's reply: `ready` is decided only as above.
 - An embedded worker that has not replied and whose process is stopped or ends (idle eviction included) is not ready until a message about the prepare is handed to it again: after idle eviction, press "Ask the agent again".
 - When the cancel message cannot be delivered, the agent is not told that the conversion was cancelled.
 - A delivery that ran out of time cannot be withdrawn from the worker: the agent may still receive the message.
+- A reminder that ran out of time counts as not handed over: an embedded agent that still receives it and replies is not ready until "Ask the agent again" is pressed, when no earlier hand-off stood.
 - An embedded agent with other messages queued ahead of the request is marked ready by the turn on one of them, before the request is handled.
 - The completion message of a successful conversion goes to the recipient chosen at conversion time. An embedded agent worker added between preparing and converting receives it, not the worker that was asked to prepare.
 - In every case the wakeup and process counts still gate `ready`, and the conversion still refuses while either exists.
