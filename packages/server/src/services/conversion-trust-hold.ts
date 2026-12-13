@@ -69,7 +69,7 @@ const todoIdPrefix = (sessionId: string, workerId: string) => `conversion-hold:$
 /** Output followed by this much silence triggers one look at the CLI's record. */
 const QUIET_MS = 1_000;
 /** A digest's delayed Enter must have been sent before the next digest is typed, or the two merge. */
-const SUBMIT_SETTLE_MS = 500;
+export const SUBMIT_SETTLE_MS = 500;
 const CONFIG_DIR_TIMEOUT_MS = 20_000;
 const RECORD_READ_TIMEOUT_MS = 30_000;
 

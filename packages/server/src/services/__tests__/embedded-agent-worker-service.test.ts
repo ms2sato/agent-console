@@ -2343,6 +2343,20 @@ describe('hasUndeliveredInitialPrompt (Issue #1264)', () => {
 });
 
 describe('EmbeddedAgentWorkerService exit handling', () => {
+  it('reports the idle of an exit with the subprocess already gone, so it can be told from the end of a turn', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    const seen: Array<{ state: unknown; running: boolean }> = [];
+    h.globalActivity.mockImplementation((...args: unknown[]) => {
+      seen.push({ state: args[2], running: h.worker.subprocess !== null });
+    });
+
+    h.fake.simulateExit(1);
+    await waitFor(() => seen.length === 1);
+
+    expect(seen).toEqual([{ state: 'idle', running: false }]);
+  });
+
   it('appends an exited event, revokes the token, clears the handle, and reports unexpected on crash', async () => {
     const h = setup();
     await h.service.activate(h.sessionId, h.workerId);

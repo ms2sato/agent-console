@@ -9,6 +9,7 @@ import {
 } from '../app-context.js';
 import type { InternalProcessPtyNotification, PtyNotificationParams } from '../lib/pty-notification.js';
 import { rootLogger } from '../lib/logger.js';
+import { SessionManager } from '../services/session-manager.js';
 import { InterSessionMessageService } from '../services/inter-session-message-service.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
@@ -100,6 +101,81 @@ describe('AppContext', () => {
       expect(appContext.repositoryManager).toBeDefined();
       expect(appContext.notificationManager).toBeDefined();
       expect(appContext.sharedAccountRepository).toBeDefined();
+    });
+
+    it('gives the session manager the prepare service that reminds a worker that came back', async () => {
+      const wired = spyOn(SessionManager.prototype, 'setPrepareReminder');
+      try {
+        appContext = await createTestContext();
+
+        expect(wired.mock.calls).toEqual([[appContext.conversionPrepareService]]);
+      } finally {
+        wired.mockRestore();
+      }
+    });
+
+    it('does not count the idle of an embedded worker without a process as a reply', async () => {
+      const originalHome = process.env.AGENT_CONSOLE_HOME;
+      const home = path.join(os.tmpdir(), `app-context-prepare-idle-${process.pid}-${Date.now()}`);
+      await mkdir(home, { recursive: true });
+      process.env.AGENT_CONSOLE_HOME = home;
+      try {
+        const context = await createTestContext({ ptyProvider: createMockPtyProvider() });
+        appContext = context;
+        const definition = await context.embeddedAgentManager.createEmbeddedAgent(
+          { name: 'Prepared', engine: 'openai-api', provider: { baseUrl: 'http://localhost:11434/v1', model: 'm' } },
+          'test-user-id',
+        );
+        const session = await context.sessionManager.createSession({
+          type: 'quick',
+          locationPath: home,
+          embeddedAgentId: definition.id,
+        });
+        const workerId = session.workers.find((w) => w.type === 'embedded-agent')!.id;
+        const worker = context.sessionManager.getWorker(session.id, workerId)!;
+        if (worker.type !== 'embedded-agent') throw new Error('expected an embedded worker');
+        const state = context.conversionPrepareState;
+        const turn = () => {
+          state.markHandedOff(session.id);
+          state.onActivity(session.id, workerId, 'active');
+          state.onActivity(session.id, workerId, 'idle');
+        };
+        state.begin(session.id, workerId);
+        state.publish(session.id);
+
+        expect(worker.subprocess).toBeNull();
+        turn();
+        expect(state.read(session.id)?.ready).toBe(false);
+
+        // Only its presence is read.
+        worker.subprocess = {} as NonNullable<typeof worker.subprocess>;
+        try {
+          turn();
+          expect(state.read(session.id)?.ready).toBe(true);
+        } finally {
+          worker.subprocess = null;
+        }
+      } finally {
+        if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+        else process.env.AGENT_CONSOLE_HOME = originalHome;
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it('has a conversion hide the prepare entry it is about to end', async () => {
+      appContext = await createTestContext();
+      const state = appContext.conversionPrepareState;
+      state.begin('session-1', 'worker-1');
+      state.publish('session-1');
+      // The wiring itself: a whole conversion needs a shared account and a second OS user.
+      const { deps } = appContext.sessionOwnershipConversionService as unknown as {
+        deps: { markPrepareEnding: (sessionId: string) => void };
+      };
+
+      deps.markPrepareEnding('session-1');
+
+      expect(state.read('session-1')).toBeNull();
+      expect(state.recipient('session-1')).toBe('worker-1');
     });
 
     it('should use in-memory database for isolation', async () => {

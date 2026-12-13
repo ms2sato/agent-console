@@ -5,7 +5,9 @@
  * docs/design/shared-orchestrator-session.md, "Preparing".
  *
  * Each holds the session's lifecycle lock for its run, so that no resume,
- * conversion or deletion overtakes them.
+ * conversion or deletion overtakes them. The reminder the server sends by itself
+ * when the prepared worker comes back (`remindReturnedWorker`) takes none: it
+ * can fall inside a resume or a conversion that holds it.
  */
 
 import type { PrepareForConversionResponse } from '@agent-console/shared';
@@ -47,6 +49,14 @@ export interface ConversionPrepareServiceDeps {
   timeouts?: { deliveryMs?: number };
 }
 
+/** A worker that came back, as it was when it did. */
+export interface ReturnedWorker {
+  /** Still the same worker with the same terminal. */
+  isSame: () => boolean;
+  /** A notification for it would be stored instead of typed. */
+  isHeld: () => boolean;
+}
+
 export class ConversionPrepareService {
   private readonly preparing = new Map<string, Promise<PrepareForConversionResponse>>();
 
@@ -76,10 +86,7 @@ export class ConversionPrepareService {
       const workerId = this.deps.state.recipient(sessionId);
       if (workerId === null) throw new ConversionPrepareFailedError('no prepare is in progress');
       try {
-        await this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, {
-          requireRunning: true,
-          onSubmitted: this.deps.state.submitListener(sessionId),
-        });
+        await this.sendReminder(sessionId, workerId);
       } catch (err) {
         logger.error({ sessionId, workerId, err }, 'Could not remind the agent to reply to the prepare request');
         throw new ConversionPrepareFailedError(err instanceof Error ? err.message : 'unknown error', { cause: err });
@@ -87,6 +94,29 @@ export class ConversionPrepareService {
       return { prepareForConversion: this.deps.state.read(sessionId) };
     } finally {
       this.deps.releaseLifecycleLock(sessionId);
+    }
+  }
+
+  /**
+   * The server's own reminder to a worker that came back (resume or restart of
+   * the same agent). Sent only while the entry still waits for that worker's
+   * reply; a send that fails changes nothing. Never rejects.
+   */
+  async remindReturnedWorker(sessionId: string, workerId: string, worker: ReturnedWorker): Promise<void> {
+    // No await between these checks and handing the text to the delivery.
+    if (!this.deps.state.awaitsReply(sessionId, workerId) || !worker.isSame()) {
+      logger.debug({ sessionId, workerId }, 'No reminder for a returned worker');
+      return;
+    }
+    if (worker.isHeld()) {
+      logger.warn({ sessionId, workerId, reason: 'held' }, 'Did not remind the returned agent to reply');
+      return;
+    }
+    try {
+      await this.sendReminder(sessionId, workerId);
+    } catch (err) {
+      const reason = worker.isHeld() ? 'held' : 'not delivered';
+      logger.warn({ sessionId, workerId, reason, err }, 'Did not remind the returned agent to reply');
     }
   }
 
@@ -109,6 +139,14 @@ export class ConversionPrepareService {
     } finally {
       this.deps.releaseLifecycleLock(sessionId);
     }
+  }
+
+  private sendReminder(sessionId: string, workerId: string): Promise<void> {
+    return this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, {
+      requireRunning: true,
+      onHandOff: () => this.deps.state.markHandedOff(sessionId),
+      onSubmitted: this.deps.state.submitListener(sessionId),
+    });
   }
 
   private lock(sessionId: string): void {

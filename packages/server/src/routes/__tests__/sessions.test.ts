@@ -1,4 +1,5 @@
-import type { ConversionPrepareService } from '../../services/conversion-prepare-service.js';
+import { ConversionPrepareService } from '../../services/conversion-prepare-service.js';
+import { ConversionPrepareState } from '../../services/conversion-prepare-state.js';
 import { ConversionPrepareFailedError } from '../../lib/errors.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { Hono } from 'hono';
@@ -10,7 +11,7 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
-import { AgentManager } from '../../services/agent-manager.js';
+import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../../services/agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { JobQueue } from '../../jobs/job-queue.js';
 import { registerJobHandlers } from '../../jobs/handlers.js';
@@ -2084,5 +2085,101 @@ describe('Sessions API - the conversion prepare step routes', () => {
 
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: 'PTY write rejected', code: 'conversion_prepare_failed' });
+  });
+});
+
+describe('Sessions API - the prepare step after the prepared worker was deleted', () => {
+  beforeEach(async () => {
+    await closeDatabase();
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
+    process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    await initializeDatabase(':memory:');
+    resetProcessMock();
+    mockProcess.markAlive(process.pid);
+    ptyFactory.reset();
+  });
+
+  afterEach(async () => {
+    await closeDatabase();
+    cleanupMemfs();
+    resetProcessMock();
+  });
+
+  it('answers a reminder with "no prepare is in progress" and shows no entry on the session', async () => {
+    const jobQueue = new JobQueue(getDatabase(), { concurrency: 1 });
+    registerJobHandlers(jobQueue, new WorkerOutputFileManager());
+    const sessionManager = await SessionManager.create({
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      sessionRepository: new JsonSessionRepository(`${TEST_CONFIG_DIR}/sessions.json`),
+      jobQueue,
+      agentManager: await AgentManager.create(new SqliteAgentRepository(getDatabase())),
+      mcpTokenRegistry: new McpTokenRegistry(),
+      repositoryLookup: repositoryLookupFromSlug(async () => 'test-repo'),
+      repositoryEnvLookup: {
+        getRepositoryInfo: () => ({ name: 'test-repo', path: '/test/repo' }),
+        getWorktreeIndexNumber: async () => 0,
+      },
+    });
+    try {
+      const state: ConversionPrepareState = new ConversionPrepareState({
+        countWakeups: () => 0,
+        countProcesses: () => 0,
+        broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
+        findTerminalWorker: () => null,
+        isEmbeddedWorkerRunning: () => false,
+      });
+      sessionManager.setConversionPrepare(state);
+      const sent: string[] = [];
+      const conversionPrepareService = new ConversionPrepareService({
+        state,
+        conversion: {
+          checkPreparable: async () => ({ recipientWorkerId: null }),
+          authorizeOwner: async (sessionId) => ({ id: sessionId, type: 'quick', locationPath: '/test/path' }),
+        },
+        isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+        acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId, 'prepare'),
+        releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
+        sendAgentMessage: (_sessionId, workerId) => {
+          sent.push(workerId);
+          return { stored: Promise.resolve(), discard: async () => {} };
+        },
+      });
+      const app = new Hono<AppBindings>();
+      app.use('*', async (c, next) => {
+        c.set('appContext', asAppContext({ sessionManager, conversionPrepareService }));
+        await next();
+      });
+      app.onError(onApiError);
+      app.route('/api', api);
+
+      const session = await sessionManager.createSession({ type: 'quick', locationPath: '/test/path', agentId: CLAUDE_CODE_AGENT_ID });
+      const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+      state.begin(session.id, workerId);
+      state.publish(session.id);
+
+      const deleted = await app.request(`/api/sessions/${session.id}/workers/${workerId}`, { method: 'DELETE' });
+      expect(deleted.status).toBe(200);
+
+      const reminded = await app.request(`/api/sessions/${session.id}/convert-to-shared/prepare/remind`, {
+        method: 'POST',
+      });
+      const fetched = await app.request(`/api/sessions/${session.id}`);
+      const shown = v.parse(SessionResponseSchema, await fetched.json());
+
+      expect({
+        status: reminded.status,
+        body: await reminded.json(),
+        sent,
+        prepareForConversion: shown.session.prepareForConversion,
+      }).toEqual({
+        status: 409,
+        body: { error: 'no prepare is in progress', code: 'conversion_prepare_failed' },
+        sent: [],
+        prepareForConversion: null,
+      });
+    } finally {
+      await jobQueue.stop();
+    }
   });
 });

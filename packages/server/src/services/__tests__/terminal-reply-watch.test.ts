@@ -90,6 +90,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
       countWakeups: () => 0,
       countProcesses: () => 0,
       broadcastSession: async () => {},
+      isEmbeddedWorkerRunning: () => true,
       findTerminalWorker: (sid, wid) => {
         const found = manager.getWorker(sid, wid);
         return found?.type === 'agent' ? found : null;
