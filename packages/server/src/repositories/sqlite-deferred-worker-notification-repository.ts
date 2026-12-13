@@ -25,7 +25,7 @@ function toRecord(row: DeferredWorkerNotificationRow): DeferredWorkerNotificatio
 export class SqliteDeferredWorkerNotificationRepository implements DeferredWorkerNotificationRepository {
   constructor(private db: Kysely<Database>) {}
 
-  async insert(row: NewDeferredWorkerNotification, cap: number): Promise<void> {
+  async insert(row: NewDeferredWorkerNotification, cap: number, neverEvictFrom?: string): Promise<void> {
     const dropped = await this.db.transaction().execute(async (trx) => {
       await trx
         .insertInto('deferred_worker_notifications')
@@ -49,10 +49,17 @@ export class SqliteDeferredWorkerNotificationRepository implements DeferredWorke
       const excess = Number(count) - cap;
       if (excess <= 0) return [];
 
-      const oldest = await trx
+      let evictable = trx
         .selectFrom('deferred_worker_notifications')
         .select(['id', 'kind'])
-        .where('session_id', '=', row.sessionId)
+        .where('session_id', '=', row.sessionId);
+      if (neverEvictFrom !== undefined) {
+        // `json_valid` first: a corrupt row would otherwise fail the statement.
+        evictable = evictable.where(
+          sql<boolean>`CASE WHEN json_valid(params_json) THEN json_extract(params_json, '$.fields.from') END IS NOT ${neverEvictFrom}`,
+        );
+      }
+      const oldest = await evictable
         .orderBy('created_at', 'asc')
         .orderBy(sql`rowid`, 'asc')
         .limit(excess)

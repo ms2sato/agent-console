@@ -52,6 +52,7 @@ import { SharedAccountRegistry } from '@agent-console/server/src/services/shared
 import { serverConfig } from '@agent-console/server/src/lib/server-config';
 import { CLAUDE_CODE_AGENT_ID } from '@agent-console/server/src/services/agent-manager';
 import { ConversationCarryOverError } from '@agent-console/server/src/services/conversation-carry-over';
+import type { LiveConversation } from '@agent-console/server/src/services/claude-live-session';
 import { ConversionFailedError, convertSessionToShared } from '@agent-console/client/src/lib/api';
 
 const REPO_PATH = '/test/repo-convert';
@@ -81,6 +82,9 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
   let resumeFails: boolean;
   /** Contents of the messages the conversion stored for an agent. */
   let sentMessages: string[];
+  /** What the resumed CLI has recorded about its conversation, and how often that was read. */
+  let cliRecord: LiveConversation;
+  let cliLooks: number;
 
   async function createWorktreeSession(createdBy: string): Promise<string> {
     const session = await ctx.sessionManager.createSession(
@@ -125,7 +129,20 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
     sentMessages = [];
     carryOverFailure = null;
     resumeFails = false;
+    cliRecord = { kind: 'live', sessionId: 'conversation', process: '1:1' };
+    cliLooks = 0;
     ctx = await createTestContext({
+      // No real CLI here: the look at its record is answered by the test.
+      conversionTrustHold: {
+        canLook: async () => true,
+        readConfigDir: async () => ({ ok: true, dir: '/cfg' }),
+        readLive: async () => {
+          cliLooks += 1;
+          return cliRecord;
+        },
+        // Below the pause between the outputs `until` produces.
+        quietMs: 5,
+      },
       ptyProvider: ptyFactory.provider,
       // Production constants wait seconds for a real CLI's output.
       readiness: { minOutputBytes: 1, settleMs: 10, capMs: 2_000 },
@@ -260,15 +277,21 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       .executeTakeFirstOrThrow();
     expect(conversationId).not.toBeNull();
     const spawnedBefore = ptyFactory.instances.length;
+    // The CLI is up but has not started the conversation, as at its folder-trust prompt.
+    cliRecord = { kind: 'none' };
 
     const res = await convert(sessionId);
     expect(((await res.json()) as ConvertBody).outcome).toBe('converted');
 
     const resumed = () => ptyFactory.instances[spawnedBefore];
     const typed = (pty: ReturnType<typeof resumed>) => pty?.writtenData.join('') ?? '';
+    await until(resumed, () => cliLooks >= 2);
+    expect(typed(resumed())).toContain(`--resume '${conversationId}'`);
+    expect(typed(resumed())).not.toContain('About the conversion');
+
+    cliRecord = { kind: 'live', sessionId: 'conversation', process: '1:1' };
     await until(resumed, () => typed(resumed()).includes('About the conversion of this session'));
     expect(sentMessages).toEqual([composeConversionCompleteMessage(SHARED.username)]);
-    expect(typed(resumed())).toContain(`--resume '${conversationId}'`);
 
     const spawnedBeforeRestart = ptyFactory.instances.length;
     await ctx.sessionManager.restartAllAgentWorkers({ kind: 'all' });

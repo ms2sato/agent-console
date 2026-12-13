@@ -4,8 +4,11 @@
  * `packages/integration/src/session-convert-to-shared-boundary.test.ts`.
  */
 import { describe, it, expect } from 'bun:test';
+// Before any production module: the harness installs the fs mocks.
+import { h, installConversionHoldHarness, createSession, workerOfType, ptyOf, ready, readLive, until, rowsOf } from './conversion-hold-harness.js';
 import type { Session } from '@agent-console/shared';
 import { queueConversionMessage, type ConversionMessageQueueDeps } from '../conversion-message-queue.js';
+import { InterSessionMessageService } from '../inter-session-message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 
@@ -175,5 +178,35 @@ describe('queueConversionMessage', () => {
     await expect(queueConversionMessage(deps, 'session-1', 'w-1', 'c').stored).rejects.toThrow('disk full');
 
     expect(removedFiles).toEqual([PATH]);
+  });
+});
+
+describe('queueConversionMessage and the hold of the completion message', () => {
+  installConversionHoldHarness();
+
+  it('stores a row that the resume recognises as the conversion message and holds', async () => {
+    const session = await createSession();
+    const workerId = workerOfType(session, 'agent').id;
+    await h.manager.pauseSession(session.id);
+    const messages = new InterSessionMessageService();
+
+    await queueConversionMessage(
+      {
+        resolvePausedMessageTarget: (id) => h.manager.resolvePausedMessageTarget(id),
+        sendMessage: (params) => messages.sendMessage(params),
+        deliverWorkerNotification: (s, w, params, options) => h.manager.deliverWorkerNotification(s, w, params, options),
+        discardDeferredNotifications: (id, sourceId) => h.manager.discardDeferredNotifications(id, sourceId),
+        removeMessageFile: async () => {},
+      },
+      session.id,
+      workerId,
+      'the content',
+    ).stored;
+    await h.manager.resumeSession(session.id);
+    ready(ptyOf(session.id, workerId));
+
+    await until(() => readLive.mock.calls.length > 0);
+    expect(h.manager.writePtyData(session.id, workerId, 'echo')).toBe(false);
+    expect(await rowsOf(session.id)).toHaveLength(1);
   });
 });

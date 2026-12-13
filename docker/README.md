@@ -250,6 +250,9 @@ service user (`agentconsole`), against target user `alice`:
   pinned `claude` CLI in `/opt/claude-cli`, against a stub API on loopback: a
   turn, `/clear`, one turn, conversion to `shared1`, and the resumed CLI sends
   only the turn after `/clear`; nothing is billed and no login is used)
+- `check-conversion-trust-hold.ts alice shared1` (same CLI and stub: `shared1`
+  has not trusted the repository, and the completion message is held until the
+  folder-trust dialog is answered; Issue #2447)
 
 `--elevation-turn` (requires `--smokes`) additionally runs
 `check-embedded-agent-elevation.ts --turn`: **billable, one real provider turn as

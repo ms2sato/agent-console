@@ -225,8 +225,9 @@ export interface InternalPausedDigestPtyNotification extends BasePtyNotification
   kind: Extract<PtyNotificationKind, 'internal-paused-digest'>;
   tag: 'internal:paused-digest';
   fields: {
-    pausedAt: string;
-    resumedAt: string;
+    /** Absent from the digest of a held worker, which did not arrive during a pause. */
+    pausedAt?: string;
+    resumedAt?: string;
     count: string;
     omitted: string;
     /** Absolute path of the read-more file listing every deferred entry. */

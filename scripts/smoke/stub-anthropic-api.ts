@@ -53,8 +53,13 @@ function reply(model: string, stream: boolean): Response {
   });
 }
 
+export interface StubAnthropicApiOptions {
+  /** How long to hold the reply to a Messages request, by its body. */
+  replyDelayMs?: (body: string) => number;
+}
+
 /** Listens on loopback on a free port. */
-export function startStubAnthropicApi(): StubAnthropicApi {
+export function startStubAnthropicApi(options: StubAnthropicApiOptions = {}): StubAnthropicApi {
   const requests: StubRequest[] = [];
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -66,6 +71,8 @@ export function startStubAnthropicApi(): StubAnthropicApi {
       if (path.endsWith('/count_tokens')) return Response.json({ input_tokens: 1 });
       if (!path.endsWith('/v1/messages')) return Response.json({}, { status: 404 });
       const parsed = JSON.parse(body) as { model: string; stream?: boolean };
+      const delayMs = options.replyDelayMs?.(body) ?? 0;
+      if (delayMs > 0) await Bun.sleep(delayMs);
       return reply(parsed.model, parsed.stream === true);
     },
   });

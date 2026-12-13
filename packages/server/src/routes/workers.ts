@@ -30,6 +30,7 @@ import {
   EmbeddedMessageDeliveryError,
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
+import { ConversionHoldRefusedError } from '../services/conversion-trust-hold.js';
 import type { Worker, WorkerMessage, EmbeddedAgentAttachment, AuthUser } from '@agent-console/shared';
 import type { StartupIntentPreference } from '../services/startup-intent.js';
 
@@ -357,6 +358,8 @@ const workers = new Hono<AppBindings>()
     } catch (err) {
       // Clean up saved files since the message was not delivered
       await Promise.allSettled(savedPaths.map((p) => unlink(p)));
+
+      if (err instanceof ConversionHoldRefusedError) throw err;
 
       // The two marker types are always safe to forward verbatim, regardless
       // of target worker type -- sendMessage only throws them from its

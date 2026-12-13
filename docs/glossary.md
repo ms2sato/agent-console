@@ -263,6 +263,11 @@ The file `conversion-manifests/<sessionId>.stop-unconfirmed`, created when a cop
 - **Key code:** `ConversionManifestStore.markStopUnconfirmed` ([conversion-manifest.ts](../packages/server/src/services/conversion-manifest.ts))
 - **See:** [Leftover copies in shared-orchestrator-session.md](design/shared-orchestrator-session.md#leftover-copies)
 
+### Completion Message Hold
+The state of a builtin Claude Code terminal [AgentWorker](#agentworker) after a [Session Ownership Conversion](#session-ownership-conversion) while the CLI has not started the conversation, for example because it waits at its folder-trust prompt. Text the server would type into that terminal is stored instead, a session-scoped todo asks the user to answer the prompt, and the stored messages are typed, completion message first, once the CLI is running. Nothing is trusted on the account's behalf. It is not a session pause and does not use pause's discard rule.
+- **Key code:** `ConversionTrustHolds` ([conversion-trust-hold.ts](../packages/server/src/services/conversion-trust-hold.ts))
+- **See:** [Holding the completion message in shared-orchestrator-session.md](design/shared-orchestrator-session.md#holding-the-completion-message)
+
 ### WorktreeSession
 A session tied to a repository and worktree, with branch management features.
 - **Contrast:** [QuickSession](#quicksession)
