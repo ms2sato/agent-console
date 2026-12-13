@@ -1,0 +1,300 @@
+/**
+ * Topic-split test for `SessionManager`: the title edit and the branch sync of a
+ * session that is not in memory, racing a resume or a deletion of it. Uses the
+ * SQLite session repository, because what is left in the row is the thing under
+ * test. The same two writes on a paused session with no race
+ * are pinned in `session-manager-pause-saves.test.ts`.
+ *
+ * On unmodified main (66fdf1f1) these failed:
+ * - "leaves a session resumed between the read and the write of a title edit intact";
+ * - "leaves a session resumed between the read and the write of a branch sync intact";
+ * - "does not bring back a session deleted between the read and the write of a title edit";
+ * - "does not bring back a session deleted between the read and the write of a branch sync";
+ * - "keeps a title edit made across a resume through the next save from memory";
+ * - "keeps a branch sync made across a resume through the next save from memory";
+ * - "answers success for a title edit that finds the resumed session pausing again";
+ * - "answers success for a branch sync that finds the resumed session pausing again";
+ * - "updates the git-diff worker once for a branch sync made across a resume".
+ *
+ * With the one-column write but without applying the edit to a session found in
+ * memory afterwards, these failed: both "keeps a ... through the next save from
+ * memory", both "answers success for a ... pausing again", and "updates the
+ * git-diff worker once ...".
+ *
+ * Reach of the later assertions, measured on their own:
+ * - applying the edit to memory twice fails both "keeps a ..." tests on the
+ *   broadcast count;
+ * - on main with the in-memory assertions removed, both "... pausing again"
+ *   tests fail on `paused_at`: the whole-row write restores the earlier pause's.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import type { Session } from '@agent-console/shared';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
+import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
+import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
+import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
+import { JobQueue } from '../../jobs/index.js';
+import { AgentManager } from '../agent-manager.js';
+import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
+import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { SingleUserMode } from '../user-mode.js';
+import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
+import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
+
+const TEST_CONFIG_DIR = '/test/config';
+const ptyFactory = createMockPtyFactory(30000);
+let agentManager: AgentManager;
+let sessionRepository: SqliteSessionRepository;
+let jobQueue: JobQueue;
+let importCounter = 0;
+
+describe('SessionManager: metadata writes of a session that is not in memory', () => {
+  beforeEach(async () => {
+    await closeDatabase();
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
+    process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    await initializeDatabase(':memory:');
+    resetProcessMock();
+    mockProcess.markAlive(process.pid);
+    ptyFactory.reset();
+    resetGitMocks();
+    agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
+    sessionRepository = new SqliteSessionRepository(getDatabase());
+    jobQueue = new JobQueue(getDatabase());
+  });
+
+  afterEach(async () => {
+    await jobQueue.stop();
+    await closeDatabase();
+    cleanupMemfs();
+    delete process.env.AGENT_CONSOLE_HOME;
+  });
+
+  async function createPausedSession() {
+    const module = (await import(`../session-manager.js?v=inactive-metadata-${++importCounter}`)) as typeof import('../session-manager.js');
+    const manager = await module.SessionManager.create({
+      sessionRepository,
+      db: getDatabase(),
+      jobQueue,
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      agentManager,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      repositoryLookup: defaultRepositoryLookup,
+      repositoryEnvLookup: makeRepositoryEnvLookup({
+        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        getWorktreeIndexNumber: async () => 5,
+      }),
+    });
+    const session = await manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'feature',
+      agentId: 'claude-code',
+    });
+    expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
+    return { manager, sessionId: session.id };
+  }
+
+  /** Lets the next row read return only once released, so the write after it lands late. */
+  function holdNextRead() {
+    const findById = sessionRepository.findById.bind(sessionRepository);
+    let open!: () => void;
+    const released = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let reached!: () => void;
+    const held = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let used = false;
+    sessionRepository.findById = async (id) => {
+      const row = await findById(id);
+      if (!used) {
+        used = true;
+        reached();
+        await released;
+      }
+      return row;
+    };
+    return { held, release: open };
+  }
+
+  function sessionRow(sessionId: string) {
+    return getDatabase().selectFrom('sessions').selectAll().where('id', '=', sessionId).executeTakeFirst();
+  }
+
+  function workerRows(sessionId: string) {
+    return getDatabase()
+      .selectFrom('workers')
+      .select(['id', 'type', 'pid'])
+      .where('session_id', '=', sessionId)
+      .orderBy('id')
+      .execute();
+  }
+
+  type Manager = Awaited<ReturnType<typeof createPausedSession>>['manager'];
+
+  const paths = [
+    {
+      name: 'title edit',
+      column: 'title' as const,
+      field: 'title' as const,
+      value: 'new title',
+      write: (manager: Manager, id: string) => manager.updateSessionMetadata(id, { title: 'new title' }),
+    },
+    {
+      name: 'branch sync',
+      column: 'worktree_id' as const,
+      field: 'worktreeId' as const,
+      value: 'other-branch',
+      write: (manager: Manager, id: string) => manager.syncBranchFromGit(id, 'other-branch'),
+    },
+  ];
+
+  /** The edited value as clients see it. */
+  function publicValue(session: Session | undefined, field: 'title' | 'worktreeId') {
+    if (!session) return undefined;
+    if (field === 'title') return session.title;
+    return session.type === 'worktree' ? session.worktreeId : undefined;
+  }
+
+  function recordCallbacks(manager: Manager) {
+    const updated: Session[] = [];
+    const diffUpdates: string[] = [];
+    const callbacks: SessionLifecycleCallbacks = {
+      onSessionUpdated: (session) => updated.push(session),
+      onDiffBaseCommitChanged: (_sessionId, workerId) => diffUpdates.push(workerId),
+    };
+    manager.setSessionLifecycleCallbacks(callbacks);
+    return { updated, diffUpdates };
+  }
+
+  /** Lets the next save of a paused row commit, then holds its return. */
+  function holdReturnOfPauseSave() {
+    const save = sessionRepository.save.bind(sessionRepository);
+    let open!: () => void;
+    const released = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let reached!: () => void;
+    const committed = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let used = false;
+    sessionRepository.save = async (persisted, executor) => {
+      await save(persisted, executor);
+      if (!used && persisted.pausedAt) {
+        used = true;
+        reached();
+        await released;
+      }
+    };
+    return { committed, release: open };
+  }
+
+  for (const path of paths) {
+    it(`keeps a ${path.name} made across a resume through the next save from memory`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const read = holdNextRead();
+      const writing = path.write(manager, sessionId);
+      await read.held;
+
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const recorded = recordCallbacks(manager);
+      read.release();
+      expect((await writing).success).toBe(true);
+      const broadcastsForEdit = recorded.updated.filter((s) => publicValue(s, path.field) === path.value);
+
+      const agent = (await workerRows(sessionId)).find((w) => w.type === 'agent')!;
+      expect(await manager.renameWorker(sessionId, agent.id, 'renamed')).not.toBeNull();
+
+      expect((await sessionRow(sessionId))?.[path.column]).toBe(path.value);
+      expect(publicValue(manager.getSession(sessionId), path.field)).toBe(path.value);
+      expect(broadcastsForEdit).toHaveLength(1);
+    });
+
+    it(`answers success for a ${path.name} that finds the resumed session pausing again`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const read = holdNextRead();
+      const writing = path.write(manager, sessionId);
+      await read.held;
+
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const save = holdReturnOfPauseSave();
+      const pausing = manager.pauseSession(sessionId);
+      await save.committed;
+      const pausedAt = (await sessionRow(sessionId))?.paused_at;
+      expect(pausedAt).toBeString();
+      const recorded = recordCallbacks(manager);
+
+      read.release();
+      expect((await writing).success).toBe(true);
+      // The live path ran (memory holds the value) and its save was refused (no broadcast).
+      expect(manager.isPausing(sessionId)).toBe(true);
+      expect(publicValue(manager.getSession(sessionId), path.field)).toBe(path.value);
+      expect(recorded.updated).toEqual([]);
+
+      save.release();
+      expect(await pausing).toEqual({ paused: true });
+      const row = await sessionRow(sessionId);
+      expect(row?.server_pid).toBeNull();
+      expect(row?.paused_at).toBe(pausedAt!);
+      expect(row?.[path.column]).toBe(path.value);
+    });
+
+    it(`leaves a session resumed between the read and the write of a ${path.name} intact`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const read = holdNextRead();
+      const writing = path.write(manager, sessionId);
+      await read.held;
+
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const resumedWorkers = await workerRows(sessionId);
+      expect(resumedWorkers.find((w) => w.type === 'agent')?.pid).toBeNumber();
+      read.release();
+      expect((await writing).success).toBe(true);
+
+      const row = await sessionRow(sessionId);
+      expect(row?.server_pid).toBe(process.pid);
+      expect(row?.paused_at).toBeNull();
+      expect(await workerRows(sessionId)).toEqual(resumedWorkers);
+      expect(row?.[path.column]).toBe(path.value);
+    });
+
+    it(`does not bring back a session deleted between the read and the write of a ${path.name}`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const read = holdNextRead();
+      const writing = path.write(manager, sessionId);
+      await read.held;
+
+      expect(await manager.forceDeleteSession(sessionId)).toBe(true);
+      expect(await sessionRow(sessionId)).toBeUndefined();
+      read.release();
+      const result = await writing;
+
+      expect(await sessionRow(sessionId)).toBeUndefined();
+      expect(await workerRows(sessionId)).toEqual([]);
+      expect(result).toEqual({ success: false, error: 'session_not_found' });
+    });
+  }
+
+  it('updates the git-diff worker once for a branch sync made across a resume', async () => {
+    const { manager, sessionId } = await createPausedSession();
+    const read = holdNextRead();
+    const writing = manager.syncBranchFromGit(sessionId, 'other-branch');
+    await read.held;
+
+    expect(await manager.resumeSession(sessionId)).not.toBeNull();
+    const diffWorkers = (await workerRows(sessionId)).filter((w) => w.type === 'git-diff');
+    expect(diffWorkers).toHaveLength(1);
+    const recorded = recordCallbacks(manager);
+    read.release();
+    expect((await writing).success).toBe(true);
+
+    expect(recorded.diffUpdates).toEqual([diffWorkers[0].id]);
+  });
+});
