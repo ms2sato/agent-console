@@ -13,7 +13,7 @@ import { InterSessionMessageService } from '../services/inter-session-message-se
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
@@ -239,6 +239,32 @@ describe('AppContext', () => {
       expect(newContext.db).toBeDefined();
       // Clean up the new context
       await shutdownAppContext(newContext);
+    });
+
+    it('removes the output listener of a running prepare-for-conversion watch', async () => {
+      const originalHome = process.env.AGENT_CONSOLE_HOME;
+      const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'app-context-shutdown-')));
+      process.env.AGENT_CONSOLE_HOME = home;
+      try {
+        const context = await createTestContext({ ptyProvider: createMockPtyProvider() });
+        appContext = context;
+        const session = await context.sessionManager.createSession({ type: 'quick', locationPath: home });
+        const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+        const worker = context.sessionManager.getWorker(session.id, workerId)!;
+        if (worker.type !== 'agent') throw new Error('expected an agent worker');
+        context.conversionPrepareState.begin(session.id, workerId);
+        context.conversionPrepareState.submitListener(session.id)();
+        expect(worker.postInjectionOutputWaiters.size).toBe(1);
+
+        await shutdownAppContext(context);
+        appContext = null;
+
+        expect(worker.postInjectionOutputWaiters.size).toBe(0);
+      } finally {
+        if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+        else process.env.AGENT_CONSOLE_HOME = originalHome;
+        await rm(home, { recursive: true, force: true });
+      }
     });
 
     it('should reset global database when using createAppContext', async () => {

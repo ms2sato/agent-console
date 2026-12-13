@@ -2,7 +2,7 @@
  * Sibling test for `ConversionPrepareState`. Every test drives `onActivity`, the
  * callback the server's activity events reach; none sets a flag.
  */
-import { describe, it, expect } from 'bun:test';
+import { describe, it, expect, jest } from 'bun:test';
 import type { AgentActivityState } from '@agent-console/shared';
 import { ConversionPrepareState } from '../conversion-prepare-state.js';
 
@@ -195,5 +195,50 @@ describe('the entry and its broadcasts', () => {
     state.forget(SID);
     expect(state.has(SID)).toBe(false);
     expect(broadcasts).toHaveLength(1);
+  });
+});
+
+describe('dispose', () => {
+  it('stops a running watch, drops the entry and broadcasts nothing', () => {
+    jest.useFakeTimers();
+    try {
+      let timerReads = 0;
+      let broadcasts = 0;
+      const waiters = new Set<() => void>();
+      const worker = {
+        pty: {},
+        /** Read only when the quiet timer fires. */
+        get activityState(): AgentActivityState {
+          timerReads += 1;
+          return 'idle';
+        },
+        postInjectionOutputWaiters: waiters,
+      };
+      const state = new ConversionPrepareState({
+        findTerminalWorker: () => worker,
+        countWakeups: () => 0,
+        countProcesses: () => 0,
+        broadcastSession: async () => {
+          broadcasts += 1;
+        },
+        terminalQuietMs: 1_000,
+      });
+      state.begin(SID, WORKER);
+      state.publish(SID);
+      state.submitListener(SID)();
+      for (const onOutput of waiters) onOutput();
+      expect(waiters.size).toBe(1);
+      const sent = broadcasts;
+
+      state.dispose();
+      jest.advanceTimersByTime(10_000);
+
+      expect(waiters.size).toBe(0);
+      expect(timerReads).toBe(0);
+      expect(state.has(SID)).toBe(false);
+      expect(broadcasts).toBe(sent);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

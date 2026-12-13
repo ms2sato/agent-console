@@ -135,6 +135,11 @@ export class ConversionPrepareState {
     if (entry) this.discard(sessionId, entry);
   }
 
+  /** Stop every watch and drop every entry, telling no client: the server is shutting down. */
+  dispose(): void {
+    for (const [sessionId, entry] of this.entries) this.discard(sessionId, entry);
+  }
+
   /**
    * A state-change event of a worker, counted for an embedded agent only. Only
    * events count: the worker is taken to have worked on the prepare message

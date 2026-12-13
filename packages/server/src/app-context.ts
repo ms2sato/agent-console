@@ -1378,6 +1378,9 @@ export async function createTestContext(
 export async function shutdownAppContext(
   context: AppContext,
 ): Promise<void> {
+  // Stops the reply watches. First, so the disposals below broadcast no count change.
+  context.conversionPrepareState.dispose();
+
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();
   await context.conditionalWakeupManager.disposeAll();
