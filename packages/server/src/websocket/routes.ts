@@ -1445,6 +1445,7 @@ export async function setupWebSocketRoutes(
                       return;
                     case 'NOT_ACTIVATED':
                     case 'WRITE_FAILED':
+                    case 'STOPPING':
                       sendWorkerError(ws, result.error, 'ACTIVATION_FAILED');
                       return;
                     default: {

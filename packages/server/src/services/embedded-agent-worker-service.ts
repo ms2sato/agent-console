@@ -327,7 +327,7 @@ export const GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE =
 export class EmbeddedMessageDeliveryError extends Error {
   constructor(
     message: string,
-    public readonly code: 'TURN_IN_PROGRESS' | 'NOT_ACTIVATED' | 'WRITE_FAILED',
+    public readonly code: 'TURN_IN_PROGRESS' | 'NOT_ACTIVATED' | 'WRITE_FAILED' | 'STOPPING',
   ) {
     super(message);
     this.name = 'EmbeddedMessageDeliveryError';
@@ -354,7 +354,7 @@ export class EmbeddedMessageDeliveryError extends Error {
 export type SendUserMessageResult =
   | { ok: true; id: string }
   | { ok: true; queued: true }
-  | { ok: false; code: 'NOT_ACTIVATED' | 'TURN_IN_PROGRESS' | 'WRITE_FAILED'; error: string };
+  | { ok: false; code: 'NOT_ACTIVATED' | 'TURN_IN_PROGRESS' | 'WRITE_FAILED' | 'STOPPING'; error: string };
 
 /**
  * {@link EmbeddedAgentWorkerService.applyMcpServerPermissions}'s return
@@ -826,7 +826,8 @@ interface Runtime {
   /**
    * R3, mid-turn notification queue: system notifications (timers,
    * conditional wakeups, inter-session messages) that arrived while
-   * `turnActive` was true, in FIFO arrival order. Delivered ONE per
+   * `turnActive` was true or the process took no more input (see
+   * {@link takesNoInput}), in FIFO arrival order. Delivered ONE per
    * `state: idle` event, as an ordinary system-notification turn -- never
    * merged into the turn that was active when they arrived. Capped at
    * {@link MAX_PENDING_NOTIFICATIONS}; overflow drops the oldest entry.
@@ -881,6 +882,14 @@ interface Runtime {
    * `CallerCommandContext.sandboxConfig`'s doc comment.
    */
   sandboxConfig: EmbeddedAgentSandboxResolution;
+}
+
+/**
+ * A stop was requested for this incarnation's process, or its exit was
+ * observed. Nothing more is written to it.
+ */
+function takesNoInput(runtime: Runtime): boolean {
+  return runtime.shutdownRequested || runtime.exitObserved;
 }
 
 // `RestoreInfo` moved to worker-types.ts (#1449 CI fix): defining it here and
@@ -2064,7 +2073,9 @@ export class EmbeddedAgentWorkerService {
    * told (via `queueOnBusy`) to park it on the worker's pending-notification
    * queue instead, and this resolves `{ ok: true, queued: true }`. The
    * queued entry is delivered as the next turn on the worker's next
-   * `state: 'idle'` event (see {@link handleLoopLine}).
+   * `state: 'idle'` event (see {@link handleLoopLine}). A process that takes
+   * no more input (see {@link takesNoInput}) queues it too, and the exit
+   * handling settles the queue.
    */
   async sendSystemNotification(
     sessionId: string,
@@ -2110,10 +2121,10 @@ export class EmbeddedAgentWorkerService {
    * see {@link handleLoopLine}. Delivers at most ONE entry per call; the
    * next queued entry (if any) waits for the NEXT idle event.
    *
-   * Defensive re-queue: `deliverUserTurn` should always admit this call
-   * (turnActive was just cleared, synchronously, with nothing awaited in
-   * between), but if it somehow still finds the worker busy, the entry is
-   * put back at the head rather than lost.
+   * Re-queue: `deliverUserTurn` awaits before its admission, so by then the
+   * worker can be busy again, or its process can have stopped taking input
+   * (see {@link takesNoInput}). In both cases the entry is put back at the
+   * head rather than lost.
    *
    * No self-deadlock: the `await this.deliverUserTurn(...)` below only
    * writes the composed notification to the subprocess's stdin and appends
@@ -2137,6 +2148,15 @@ export class EmbeddedAgentWorkerService {
       logger.warn(
         { sessionId, workerId, kind: next.params.kind },
         'Queued notification re-delivery found the worker busy; re-queuing at head',
+      );
+      runtime.pendingNotifications.unshift(next);
+      return;
+    }
+    if (result.code === 'STOPPING') {
+      // Expected during a stop, hence not a warning.
+      logger.info(
+        { sessionId, workerId, kind: next.params.kind },
+        'Queued notification not delivered to a stopping process; re-queuing at head',
       );
       runtime.pendingNotifications.unshift(next);
       return;
@@ -2176,7 +2196,7 @@ export class EmbeddedAgentWorkerService {
     if (!runtime.holdsInheritedQueue || !runtime.readyHandled || !runtime.activationCompleted) return;
     const { sessionId, workerId } = runtime.ctx;
     // A stopping or exited process takes nothing: `handleExit` settles the entries.
-    if (runtime.shutdownRequested || runtime.exitObserved) return;
+    if (takesNoInput(runtime)) return;
     runtime.pendingNotifications = this.takeQueue(runtime);
     // With a turn already active, its `idle` delivers them.
     if (runtime.turnActive) return;
@@ -2213,10 +2233,10 @@ export class EmbeddedAgentWorkerService {
       commandOverride?: EmbeddedAgentCommand;
       /**
        * R3: set ONLY by `sendSystemNotification`. When admission finds
-       * `runtime.turnActive` true, park these on the queue instead of
-       * returning TURN_IN_PROGRESS. Human `sendUserMessage` never sets
-       * this, so a busy worker still rejects a human message exactly as
-       * before this queue existed.
+       * `runtime.turnActive` true, or a process that takes no more input,
+       * park these on the queue instead of returning TURN_IN_PROGRESS or
+       * STOPPING. Human `sendUserMessage` never sets this, so it is refused
+       * in both cases.
        */
       queueOnBusy?: Omit<QueuedNotification, 'queuedAt'>;
     } = {},
@@ -2240,7 +2260,8 @@ export class EmbeddedAgentWorkerService {
       return { ok: false, code: 'NOT_ACTIVATED', error: 'not activated' };
     }
     const stdin = worker.stdin;
-    if (opts.queueOnBusy && (runtime.turnActive || runtime.holdsInheritedQueue)) {
+    const noInput = takesNoInput(runtime);
+    if (opts.queueOnBusy && (runtime.turnActive || runtime.holdsInheritedQueue || noInput)) {
       this.enqueuePendingNotification(runtime, workerId, {
         ...opts.queueOnBusy,
         queuedAt: new Date().toISOString(),
@@ -2249,6 +2270,9 @@ export class EmbeddedAgentWorkerService {
     }
     if (runtime.turnActive) {
       return { ok: false, code: 'TURN_IN_PROGRESS', error: 'turn in progress' };
+    }
+    if (noInput) {
+      return { ok: false, code: 'STOPPING', error: 'The agent is stopping. Send the message again in a moment.' };
     }
     runtime.turnActive = true;
     // --- end synchronous admission ---

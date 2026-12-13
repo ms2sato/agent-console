@@ -1417,6 +1417,27 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect(sources).toContain('direct');
   });
 
+  // The notification is sent past the seam's pausing check, standing for a
+  // caller that was already past it when the pause began.
+  it('R1: a notification reaching an idle worker after the pause asked it to stop is stored (#2478)', async () => {
+    const { manager, loops, sessionId, workerId } = await busyWorker([]);
+    loops.children[0].push({ v: 1, type: 'state', state: 'idle' });
+    await settle();
+    loops.stop.holdExit = true;
+    const pausing = manager.pauseSession(sessionId);
+    await until(() => loops.stop.release !== undefined);
+
+    const result = await manager.sendEmbeddedAgentSystemNotification(sessionId, workerId, messageParams('/messages/late.md'), {
+      sourceId: 'late',
+    });
+    loops.stop.release!();
+    await pausing;
+
+    expect(result).toEqual({ ok: true, queued: true });
+    expect(loops.children[0].texts).toEqual(['busy']);
+    expect((await rowsOf(sessionId)).map((r) => [r.workerId, r.sourceId])).toEqual([[workerId, 'late']]);
+  });
+
   it('a restart to another embedded definition delivers the queue once to the new process', async () => {
     const { manager, loops, service, sessionId, workerId } = await busyWorker([messageParams('/messages/q1.md')]);
 

@@ -719,6 +719,34 @@ describe('Worker WebSocket: embedded-agent branch', () => {
     expect(fake.stdinWrites.length).toBe(2); // init + first user-message
   });
 
+  it('rejects embedded-user-message with ACTIVATION_FAILED and the stopping text after a stop request', async () => {
+    const { sessionId, workerId } = await createEmbeddedAgentSession();
+    const { handlers, mockWs } = openConnection(sessionId, workerId);
+    await waitFor(() => fake.captured.length === 1);
+    mockWs.sentMessages.length = 0;
+
+    // The process is asked to stop and has not exited yet.
+    const stopped = sessionManager.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    handlers.onMessage({ data: JSON.stringify({ type: 'embedded-user-message', text: 'too late' }) }, mockWs);
+
+    const errors = () => mockWs.sentMessages.map((m) => JSON.parse(m)).filter((m) => m.type === 'error');
+    try {
+      await waitFor(() => errors().length > 0);
+      expect(errors()).toEqual([
+        {
+          type: 'error',
+          code: 'ACTIVATION_FAILED',
+          message: 'The agent is stopping. Send the message again in a moment.',
+        },
+      ]);
+      expect(fake.stdinWrites.filter((w) => w.includes('too late'))).toEqual([]);
+      expect(mockWs.closeCalls.length).toBe(0);
+    } finally {
+      fake.simulateExit(0);
+      await stopped;
+    }
+  });
+
   it('detaches callbacks on close WITHOUT killing the subprocess (isStreamWorker widening; parity with PTY workers)', async () => {
     // Spec error-table row: "WS client disconnects -> callbacks detached;
     // subprocess keeps running" (parity with PTY workers, where closing a
