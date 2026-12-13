@@ -2731,6 +2731,7 @@ export class SessionManager {
 
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
+    this.assertNotPausingOrDeleting(sessionId);
     const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
       this.workerLifecycleManager.deleteWorker(sessionId, workerId),
     );

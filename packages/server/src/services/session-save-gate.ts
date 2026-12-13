@@ -16,7 +16,9 @@ export class SessionSaveGate {
   /**
    * Keyed by the session OBJECT: a resume builds a new one, so the old object
    * (and whoever captured it) stays refused without any per-session state left
-   * to clear.
+   * to clear. A copy passed straight to `persistSession` is therefore not
+   * sealed; today's only copy save is covered because `removeWorkerAndPersist`
+   * tracks the original first.
    */
   private readonly sealed = new WeakSet<InternalSession>();
 

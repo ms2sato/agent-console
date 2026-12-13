@@ -3,7 +3,7 @@
  * pause (Issue #2460). Uses the SQLite session repository, because the order in
  * which saves commit is the thing under test.
  */
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import type { Session } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -16,6 +16,8 @@ import { AgentManager } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
 import { SingleUserMode } from '../user-mode.js';
+import { AnnotationService } from '../annotation-service.js';
+import { InterSessionMessageService } from '../inter-session-message-service.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SessionPausingError } from '../../lib/errors.js';
 import type { ExecuteHookCommand, SessionManager } from '../session-manager.js';
@@ -266,21 +268,76 @@ describe('SessionManager: saves that race with a pause', () => {
     expect((await workerRow(session.id, worker.id)).model).toBeNull();
   });
 
-  // Failed on unmodified main (9c309d2b): the removal enqueued its cleanup
-  // job and saved the session without the worker over the paused row.
-  it('refuses a worker removal started after the pause took its snapshot, leaving no cleanup job', async () => {
-    const manager = await createManager();
+  /** A manager whose worker deletion can be seen to destroy, or not, what it destroys. */
+  async function deletionWitness(pauseCommand: ExecuteHookCommand) {
+    const annotationService = new AnnotationService();
+    const interSessionMessageService = new InterSessionMessageService();
+    const clearAnnotations = spyOn(annotationService, 'clearAnnotations');
+    const deleteMessages = spyOn(interSessionMessageService, 'deleteWorkerMessages');
+    const manager = await createManager(pauseCommand, { annotationService, interSessionMessageService });
     const session = await createSession(manager);
     const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Shell' }))!;
-    const outcome = writeAfterSnapshot(() => manager.deleteWorker(session.id, terminal.id));
+    const killSpies = ptyFactory.instances.map((pty) => spyOn(pty, 'kill'));
+    const kills = () => killSpies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+    return { manager, session, terminal, kills, clearAnnotations, deleteMessages };
+  }
+
+  async function expectWorkerKeptWithoutCleanupJob(sessionId: string, workerId: string) {
+    await expectPausedRow(sessionId);
+    expect((await workerRows(sessionId)).map((w) => w.id)).toContain(workerId);
+    const jobs = await getDatabase().selectFrom('jobs').selectAll().execute();
+    expect(jobs.filter((job) => job.payload.includes(workerId))).toEqual([]);
+  }
+
+  // Failed on unmodified main (9c309d2b) and on bd6fa4d2: the delete cleared the annotations and message files
+  // and removed the worker from the paused row. The pause has already killed
+  // the PTY when its command runs, so the kill count holds there too.
+  it('refuses a worker delete issued during the pause command, destroying nothing', async () => {
+    let duringCommand: () => Promise<void> = async () => {};
+    const witness = await deletionWitness(async () => {
+      await duringCommand();
+      return { success: true };
+    });
+    const { manager, session, terminal } = witness;
+    let outcome: unknown;
+    let killsByDelete = -1;
+    duringCommand = async () => {
+      const before = witness.kills();
+      outcome = await manager.deleteWorker(session.id, terminal.id).catch((error: unknown) => error);
+      killsByDelete = witness.kills() - before;
+    };
 
     await manager.pauseSession(session.id);
 
-    expect(await outcome()).toBeInstanceOf(SessionPausingError);
-    await expectPausedRow(session.id);
-    expect((await workerRows(session.id)).map((w) => w.id)).toContain(terminal.id);
-    const jobs = await getDatabase().selectFrom('jobs').selectAll().execute();
-    expect(jobs.filter((job) => job.payload.includes(terminal.id))).toEqual([]);
+    expect(outcome).toBeInstanceOf(SessionPausingError);
+    expect(killsByDelete).toBe(0);
+    expect(witness.clearAnnotations).not.toHaveBeenCalled();
+    expect(witness.deleteMessages).not.toHaveBeenCalled();
+    await expectWorkerKeptWithoutCleanupJob(session.id, terminal.id);
+  });
+
+  // The recorded limit: a delete that passed its entry check before the pause
+  // has destroyed the annotations and message files when it is refused. The
+  // removal itself must still be refused. Failed on unmodified main (9c309d2b):
+  // the removal went through over the paused row.
+  it('refuses the removal of a delete that reaches it after the pause took its snapshot, leaving no cleanup job', async () => {
+    const witness = await deletionWitness(async () => ({ success: true }));
+    const { manager, session, terminal } = witness;
+    const entered = gate();
+    const released = gate();
+    witness.deleteMessages.mockImplementation(async () => {
+      entered.open();
+      await released.opened;
+    });
+    const outcome = manager.deleteWorker(session.id, terminal.id).catch((error: unknown) => error);
+    await entered.opened;
+
+    await manager.pauseSession(session.id);
+    released.open();
+
+    expect(await outcome).toBeInstanceOf(SessionPausingError);
+    expect(witness.clearAnnotations).toHaveBeenCalledWith(terminal.id);
+    await expectWorkerKeptWithoutCleanupJob(session.id, terminal.id);
   });
 
   /** A writer that takes hold of its session object, then waits before it saves. */
