@@ -50,6 +50,16 @@ interface Entry {
   published: string | null;
 }
 
+/** Called when a delivery hands its message over, from which the worker's state-change events count. */
+export interface HandOffListener {
+  (): void;
+  /**
+   * The delivery failed: take the hand-off back, unless one already stood when
+   * this delivery handed over.
+   */
+  withdraw: () => void;
+}
+
 export class ConversionPrepareState {
   private readonly entries = new Map<string, Entry>();
 
@@ -71,15 +81,25 @@ export class ConversionPrepareState {
   }
 
   /**
-   * For one delivery to the entry's worker: the function to call when that
-   * delivery hands the message over, from which the worker's state-change
-   * events count. It does nothing once the entry it was made for is gone.
+   * For one delivery to the entry's worker. It does nothing once the entry it
+   * was made for is gone.
    */
-  handOffListener(sessionId: string): () => void {
+  handOffListener(sessionId: string): HandOffListener {
     const entry = this.entries.get(sessionId);
-    return () => {
-      if (entry && this.entries.get(sessionId) === entry) entry.handedOff = true;
+    const isLive = () => !!entry && this.entries.get(sessionId) === entry;
+    let began = false;
+    const listener = () => {
+      if (!entry || !isLive() || entry.handedOff) return;
+      entry.handedOff = true;
+      began = true;
     };
+    return Object.assign(listener, {
+      withdraw: () => {
+        if (!entry || !isLive() || !began) return;
+        entry.handedOff = false;
+        entry.sawActiveSincePrompt = false;
+      },
+    });
   }
 
   /**

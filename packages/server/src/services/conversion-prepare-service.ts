@@ -142,10 +142,12 @@ export class ConversionPrepareService {
   }
 
   private sendReminder(sessionId: string, workerId: string): Promise<void> {
+    const handOff = this.deps.state.handOffListener(sessionId);
     return this.send(sessionId, workerId, CONVERSION_REMINDER_MESSAGE, {
       requireRunning: true,
-      onHandOff: this.deps.state.handOffListener(sessionId),
+      onHandOff: handOff,
       onSubmitted: this.deps.state.submitListener(sessionId),
+      onFailed: handOff.withdraw,
     });
   }
 
@@ -189,13 +191,16 @@ export class ConversionPrepareService {
     sessionId: string,
     workerId: string,
     content: string,
-    options: { requireRunning: boolean; onHandOff?: () => void; onSubmitted?: () => void },
+    options: { requireRunning: boolean; onHandOff?: () => void; onSubmitted?: () => void; onFailed?: () => void },
   ): Promise<void> {
+    const { onFailed, ...delivery } = options;
     const deliveryMs = this.deps.timeouts?.deliveryMs ?? DELIVERY_TIMEOUT_MS;
-    const message = this.deps.sendAgentMessage(sessionId, workerId, content, options);
+    const message = this.deps.sendAgentMessage(sessionId, workerId, content, delivery);
     try {
       await withinBound(message.stored, deliveryMs);
     } catch (err) {
+      // Before the discard, so that nothing reported meanwhile counts.
+      onFailed?.();
       await withinBound(message.discard(), deliveryMs).catch((discardErr: unknown) => {
         logger.warn({ sessionId, err: discardErr }, 'Failed to discard an undelivered conversion message');
       });

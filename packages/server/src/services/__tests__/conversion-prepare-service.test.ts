@@ -302,6 +302,48 @@ describe('remind', () => {
   });
 });
 
+describe('a reminder that could not be delivered', () => {
+  const same = { isSame: () => true, isHeld: () => false };
+  const senders = [
+    ['the user asks for', (service: ConversionPrepareService) => service.remind(SID, CALLER).catch(() => {})],
+    ['the server sends itself', (service: ConversionPrepareService) => service.remindReturnedWorker(SID, 'worker-1', same)],
+  ] as const;
+
+  /** A turn of the embedded worker. */
+  function turn(state: ConversionPrepareState) {
+    state.onActivity(SID, 'worker-1', 'active');
+    state.onActivity(SID, 'worker-1', 'idle');
+  }
+
+  for (const [who, send] of senders) {
+    it(`which ${who}, leaves a dropped hand-off dropped, so a later turn is not a reply`, async () => {
+      const { service, state, control, running } = setup();
+      await service.prepare(SID, CALLER);
+      // The process goes away: what was handed to it no longer counts.
+      running.value = false;
+      state.onActivity(SID, 'worker-1', 'idle');
+      running.value = true;
+      control.delivery = 'throw';
+
+      await send(service);
+      turn(state);
+
+      expect(state.read(SID)?.ready).toBe(false);
+    });
+
+    it(`which ${who}, keeps the hand-off of the request, so a later turn is still a reply`, async () => {
+      const { service, state, control } = setup();
+      await service.prepare(SID, CALLER);
+      control.delivery = 'throw';
+
+      await send(service);
+      turn(state);
+
+      expect(state.read(SID)?.ready).toBe(true);
+    });
+  }
+});
+
 describe('cancel', () => {
   it('removes the entry and tells the agent', async () => {
     const { service, state, sent, broadcast, locks } = setup();
