@@ -100,7 +100,7 @@ This PR does not re-measure it (still no safe way to write to `/etc/claude-code`
 
 ## Resolution never drops a restriction silently
 
-A restriction is translated, or the resolution fails and every enforcement point refuses. The one documented exception is an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, which is not translated (below). Callers see the existing fixed "could not be resolved" message; the file path and the rule are in the server log. An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
+A restriction is translated, or the resolution fails and every enforcement point refuses. The one documented exception is an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, which is not translated (below). The refusal names the file, what is wrong and the fix (see "Settings findings"). An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
@@ -203,7 +203,7 @@ The pattern reading still applies too, so the deny can also cover a sibling that
 
 ### User-visible behaviour changes
 
-Check every host user's settings for these before deploying. Each one makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse.
+Check every host user's settings for these before deploying, with `bun scripts/check-sandbox-settings.ts`. Each one makes `run_process`, wakeup rechecks, hooks and embedded `Bash` refuse.
 
 1. **A settings file that cannot be parsed.**
    - Broken JSON, comments, a trailing comma, or a top level that is not an object. An absent, empty or whitespace-only file is still fine.
@@ -692,7 +692,7 @@ The Final-state table's row 4 "fallback" above, and the identical fallback on ro
 
 **`undefined` (or a wire `null`) means the resolver genuinely failed (`'unresolved'`), never "no settings exist".** `resolveEmbeddedAgentSandboxConfig` (`packages/server/src/services/embedded-agent-sandbox-config.ts`) reads four layers (managed, project-local, project-shared, user) and returns a real, non-null `EmbeddedAgentSandboxConfig` -- with empty `bashRules` -- whenever every layer is simply ABSENT (ENOENT at each read). It throws when a file cannot be read (a non-ENOENT fs error, or `resolveHomeDir`'s throw when the target OS user cannot be resolved) or its content cannot be parsed or enforced (see "Resolution never drops a restriction silently"). So "absent settings" and "a resolution that failed" are never the same value anywhere in this chain; a caller that sees `undefined` / `null` / `'unresolved'` is observing the second case exclusively, and an unresolved policy may be hiding a `deny` rule it never got to apply -- refusing is the only safe default. This is stated once here, in `bash.ts`'s inline comment, in `types.ts`'s `BuiltinToolContext.bashRules` doc comment, and in `caller-command-execution.ts`'s `BashPolicyUnresolvedError`.
 
-**Refusal messages are category-only, never the raw resolver failure string.** `BashPolicyUnresolvedError` (`caller-command-execution.ts`) and the embedded-agent builtin `Bash` tool's own refusal both use a fixed message ("This agent's Bash permission policy could not be resolved; refusing to run this command.") -- the underlying `resolveEmbeddedAgentSandboxConfig` throw reason never reaches the caller, matching how `BashPermissionDeniedError` already surfaces only the matched rule, never arbitrary internal state.
+**Refusal messages name the file, the entry and the fix** (owner decision, 2026-12-13: path and entry text are shown; team members are trusted). Every surface that refuses on an unresolved policy uses one text builder over the findings of the resolution (see "Settings findings"). This replaces the earlier category-only rule, under which one defect in any layer refused every command with a sentence that named nothing.
 
 **Four sites changed, one of them (the embedded `run_process` caller, row 4) requiring a three-way split rather than a flat refuse:**
 
@@ -738,3 +738,105 @@ This section (the "In scope" paragraph, the "Host without a redeployed systemd u
 ### Docs updated in this PR (Issue #2356)
 
 This section (the "In scope" paragraph, the "Terminal-agent and attributed hook callers' `sandboxConfig`" section, Final-state table row 7, the "Rows 6 and 7" paragraph, and the Deployment sequencing item 5 above); `README.md`'s Bash Permission Gate / OS-level sandbox bullet; `docs/glossary.md`'s "Bash Permission Gate" entry.
+
+## Settings findings (Issue #2440)
+
+A user's settings never block or weaken anything without that user being told which file, which entry, what happens instead and how to fix it. What is enforced does not change.
+
+### One collector
+
+`packages/shared/src/utils/embedded-agent-sandbox-settings.ts` collects every finding of every layer instead of throwing at the first, and the resolver is built on it: resolution is `unresolved` exactly when a finding of class `blocks` exists. There is no second classification of the same input.
+
+A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, line?, column? }`. `problem` says what is wrong, in words the collector wrote itself. For a file that is not valid JSON it names a byte-order mark, a comment or a trailing comma with its line and column, or else says `syntax error` with no position. The JSON parser's message is dropped, neither shown nor logged: it can quote the file, and settings can hold secrets. It reports no position either. Classes:
+
+- `blocks`: every command of the user is refused.
+- `weaker`: a restriction is written and not enforced.
+- `info`: an entry is ignored and nothing gets looser.
+
+Order: layers by precedence (managed base, drop-ins, project-local, project, user), and file order inside one file.
+
+A layer that cannot be read names only the kind of error: timed out, permission denied, not found, the account could not be used, or other. The raw error goes to the server log at `warn` with the session and the path, never into a finding; for `other`, the fix says to see that log.
+
+Timing: the layers are read concurrently, so a collection is bounded by one read timeout. A timed-out or failed layer gives one `blocks` finding and the other layers' findings are still returned in the same order.
+
+### Branch table
+
+| Branch | Class |
+|---|---|
+| Home directory of the OS user cannot be resolved | blocks |
+| A file cannot be read (permission, other fs error, elevation failure) | blocks |
+| An elevated read timed out | blocks |
+| The managed drop-in directory cannot be listed | blocks |
+| A file or the drop-in directory does not exist | no finding |
+| A non-`.json` entry in the drop-in directory | no finding (not a settings file) |
+| Managed rule with a relative path | no finding (the existing WARN log) |
+| File of zero bytes or only whitespace ("the file is empty; write {} or delete it") | info |
+| Not valid JSON; the first byte-order mark, comment and trailing comma are each named with line and column, any other syntax error is named without a position | blocks |
+| Top level not an object | blocks |
+| `permissions`, `sandbox`, `sandbox.filesystem` or `sandbox.network` not an object | blocks |
+| `sandbox.enabled` not a boolean | blocks |
+| `sandbox.failIfUnavailable: true` | no finding (every enforcement point already fails closed) |
+| `sandbox.failIfUnavailable` `false` or not a boolean | info |
+| `permissions.deny`, `permissions.ask`, `denyRead`, `denyWrite` or `deniedDomains` not an array of strings | blocks |
+| `permissions.allow`, `allowRead`, `allowWrite` or `allowedDomains` not an array, or a non-string element | info |
+| `denyRead` / `denyWrite` entry with `..` after a glob, or with no resolvable path | blocks |
+| `denyWrite` entry with a glob other than a trailing `/**` | blocks |
+| `allowRead` / `allowWrite` entry with `..` after a glob, or with no resolvable path | info |
+| `permissions.ask` for `Read`, `Edit`, `Write`, `WebFetch` | weaker |
+| Deny `Read(...)` with `..` after a glob | blocks |
+| Deny `Read(//)`, `Edit(//)`, `Write(//)` | weaker |
+| Allow `Read(//)`, `Edit(//)` | info |
+| Deny `Edit(...)` / `Write(...)` with a glob other than a trailing `/**` | blocks |
+| Unrecognised deny entry for a modeled tool, or ask entry for `Bash` | blocks |
+| Unrecognised or unused allow entry (a modeled or another tool) | info |
+| Deny or ask entry that names a tool the resolver does not model, whatever the name. Effect: "not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not." (claude-sdk enforcement: unmeasured) | weaker |
+
+Keys the resolver never reads are not branches and produce no finding.
+
+`sandbox.failIfUnavailable: false` changes nothing for agent-console: the value is not read after parsing, and every enforcement point decides on `enabled` alone and fails closed. Known limit, unmeasured (recorded on #2418): the `claude` CLI reads the managed settings files itself, so whether a `false` there overrides the `true` agent-console passes has not been tested (measuring it needs a write under `/etc/claude-code`).
+
+### Refusal text
+
+`Refused: <file> cannot be applied (<effect of the first blocking finding>: <entry, else problem>). Fix: <fix>. <N> more problem(s); run check_sandbox_settings for the full list.` The last sentence is left out when N is 0. N counts the other `blocks` and `weaker` findings. Settings text in it (entry, problem) is reduced to one line without control characters and cut to a fixed length, because the text also reaches terminals. One builder serves embedded `Bash` in both engines, `run_process`, conditional-wakeup checks and repository hook commands.
+
+The embedded engines refuse inside the subprocess. The server builds the text and passes it in one optional field of the `init` command next to `sandboxConfig`, present only when the configuration is unresolved; both engines return it in place of the fixed sentence, and an absent field gives the fixed sentence. The text is fixed for the activation. It never travels through the spawn environment. The field is `sandboxRefusalText`; the owner approved it, together with the `API_SCHEMA_VERSION` move it causes.
+
+Where a refused hook command's reason is read today: cleanup (task page, `remove_worktree` result), pause and resume (dialog, `pause_session` / `resume_session` result). A refused setup command reaches no person: the client ignores `setupCommandResult` and `delegate_to_worktree` does not return it. There the todo is the notice.
+
+### Todo
+
+One open todo per file path: kind `action`, scope `global`, title `Settings file needs a fix: <path>`, body = every `blocks` and `weaker` finding with effect and fix. `info` findings never create one. `weaker` findings create or update a todo only when the check was triggered by an embedded worker's activation, a refusal on an embedded surface, or `check_sandbox_settings`; every other trigger reports `blocks` findings only.
+
+- Identity: the id is `sandbox-settings:<hash of path>:<uuid>`; the newest item with that prefix is the current one. No new column, no migration.
+- Same findings (same body): nothing is written. Different: the open item's body is replaced. None left: the open item is resolved as done with "the file no longer has this problem". Dismissed with unchanged findings: not recreated; changed findings create a new one. Done while the findings remain: a new one is created.
+- Only files that this check actually looked at are touched. A managed drop-in that is gone from a listed directory, and the placeholder path of an unresolvable home that resolves again, count as looked at with no finding. Only a full inspection looks the home up; a refusal's report never retires the placeholder.
+- The body keeps `blocks` and `weaker` findings in two sections. A trigger that reports `blocks` only compares that section alone, so it never drops or recreates an item because of `weaker` findings. When the `blocks` findings disappear and `weaker` findings remain, the open item stays open with its title and its body drops the `blocks` section.
+- Assignee: user file, that user. Project and project-local file, the owner of the session whose check found it, or nobody when that owner is a shared account; `sessionId` is provenance. Managed file, nobody.
+- `createdBy` must be a user id (table constraint): it is the user whose action ran the check. Known limit: a managed-file item (and a shared account's project item) has no assignee, so it has no navigation badge and shows by default only to that creator; the refusal text is what reaches everyone. With no such user, the sole user of a single-user team; otherwise nothing is written and it is logged.
+- Known limit: a defect in the shared account's own user settings is assigned to the shared account's user, so no human gets a badge.
+- A failed write is logged at error and changes nothing else.
+
+### When the check runs
+
+Embedded worker activation (the findings it already has), session create and resume, every refusal in the server, login in multi-user mode (user and managed layers, `blocks` only, after `userMode.login` succeeds in `routes/auth.ts`, not awaited), and on demand. An automatic run is bounded by the read timeout and never fails or delays what triggered it. An embedded `Bash` refusal happens in the subprocess; activation has already recorded its findings.
+
+An embedded refusal re-inspects, it does not report the worker's stored result: `run_process` on an embedded worker whose stored resolution is unresolved starts a background inspection of the same user and project (trigger class embedded), at most one at a time per user and project and none within 10 s of the last one's finish.
+
+Known limit: the worker's refusal text can name a file since fixed, until the worker is restarted; the todo is the current state.
+
+### On demand
+
+- MCP `check_sandbox_settings`: the caller's session (its OS user and project), all findings including `info`, and the todo rules. It works while commands are refused. A tokenless terminal agent passes its `sessionId`.
+- `bun scripts/check-sandbox-settings.ts [--user <name>] [--project <path>]`: prints findings; exit 0 with no `blocks`, 1 otherwise. Writes no todo. Without `--user`, every account with a login shell and a uid of 1000 or more.
+
+### Surfaces (decision table, owner-confirmed 2026-12-13)
+
+| Operation | UI | REST | MCP | Operator script |
+|---|---|---|---|---|
+| See the findings of my settings | do: the todo (list, detail) | not here: the todo routes carry it | do: `check_sandbox_settings` | do: the script |
+| Run a check now | not here: asking the agent runs the MCP tool, which works while commands are refused | not here: same | do: `check_sandbox_settings` | do: the script |
+| Be told without asking | do: todo and navigation badge (existing) | not here: no push surface | not here: no push surface | not here: run by hand |
+| See why a command was refused | not here: the refusal is the tool result (hook failures show in their existing dialogs) | not here: same | do: the refusal text | not here: prints findings, not refusals |
+| Change what is enforced | not here: out of scope | not here | not here | not here |
+
+Known limit: a todo a person dismissed, whose file is then fixed and later broken the same way, is not created again, because nothing records the fix in between. The refusal text still reports the problem.

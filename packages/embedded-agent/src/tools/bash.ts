@@ -259,7 +259,9 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
   if (ctx.bashRules === undefined) {
     return {
       ok: false,
-      result: "This agent's Bash permission policy could not be resolved; refusing to run this command.",
+      result:
+        ctx.sandboxRefusalText ??
+        "This agent's Bash permission policy could not be resolved; refusing to run this command.",
     };
   }
   const permission = checkBashPermission(command, ctx.bashRules);

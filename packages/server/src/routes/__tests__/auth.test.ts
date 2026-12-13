@@ -12,6 +12,8 @@ import { onApiError } from '../../lib/error-handler.js';
 import { AUTH_COOKIE_NAME } from '../../lib/auth-constants.js';
 import { serverConfig } from '../../lib/server-config.js';
 import type { AppBindings, AppContext } from '../../app-context.js';
+import { asAppContext } from '../../__tests__/test-utils.js';
+import { SandboxSettingsCheck } from '../../services/sandbox-settings-check.js';
 import type { UserMode, LoginResult } from '../../services/user-mode.js';
 import type { AuthUser, UserPreferences } from '@agent-console/shared';
 import type { PtyInstance } from '../../lib/pty-provider.js';
@@ -226,6 +228,41 @@ describe('Auth Routes', () => {
   // =========================================================================
   // POST /api/auth/logout
   // =========================================================================
+
+  describe('settings check at login (Issue #2440)', () => {
+    async function loginWith(authMode: string) {
+      const original = process.env.AUTH_MODE;
+      process.env.AUTH_MODE = authMode;
+      try {
+        const checkInBackground = mock((..._args: unknown[]) => {});
+        const app = new Hono<AppBindings>();
+        app.use('*', async (c, next) => {
+          const userMode = createMockUserMode({ loginResult: { user: TEST_USER, token: 't' } });
+          const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: { report: async () => {} } });
+          sandboxSettingsCheck.checkInBackground = checkInBackground;
+          c.set('appContext', asAppContext({ userMode, sandboxSettingsCheck }));
+          await next();
+        });
+        app.route('/api/auth', auth);
+        await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'secret' }),
+        });
+        return checkInBackground.mock.calls;
+      } finally {
+        if (original === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = original;
+      }
+    }
+
+    it('has the account that logged in checked in multi-user mode only', async () => {
+      expect(await loginWith('none')).toEqual([]);
+      expect(await loginWith('multi-user')).toEqual([
+        ['other', { subject: { username: 'alice', sessionId: null, sessionOwnerUserId: null, actingUserId: TEST_USER.id } }],
+      ]);
+    });
+  });
 
   describe('POST /api/auth/logout', () => {
     it('should return 200 with success true', async () => {

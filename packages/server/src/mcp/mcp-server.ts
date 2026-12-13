@@ -58,6 +58,7 @@ import {
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
 import { resolveEmbeddedAgentSandboxConfig } from '../services/embedded-agent-sandbox-config.js';
+import { sessionSettingsSubject, type SandboxSettingsCheck } from '../services/sandbox-settings-check.js';
 import {
   McpTokenRegistry,
   resolveMcpAuthMode,
@@ -105,6 +106,8 @@ import {
   UpdateEmbeddedAgentWorkerRequestSchema,
   SetMcpServerPermissionsRequestSchema,
   RepositoryDisplayNameSchema,
+  unresolvedSandboxResolution,
+  toShownSettingsFinding,
 } from '@agent-console/shared';
 import { resolvePermissionDecisions } from '../lib/mcp-server-permissions.js';
 import { canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
@@ -548,6 +551,12 @@ export interface McpDependencies {
    * returns an error result without it.
    */
   replyToInboundWebhook?: (input: ReplyInput) => Promise<ReplyOutcome>;
+  /**
+   * Settings checks, backing `check_sandbox_settings` and recording the
+   * findings behind a refused `run_process`. Optional so the many MCP tests
+   * that never check keep their deps; the tool returns an error without it.
+   */
+  sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'check' | 'reportRefusal' | 'reinspectInBackground'>;
   broadcastToApp: (msg: AppServerMessage) => void;
   /**
    * Fetch PR URL for a branch. 3rd arg is `requestUsername`, threaded by
@@ -594,7 +603,7 @@ export interface McpDependencies {
  * All MCP tool handlers use the provided dependencies instead of singleton getters.
  */
 export function createMcpApp(deps: McpDependencies): Hono {
-  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook } = deps;
+  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook, sandboxSettingsCheck } = deps;
 
   /**
    * Message when no scheduler entry may be created for the session now: the
@@ -2782,6 +2791,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
               username: spawnUsername,
               projectPath: session.locationPath,
+              sessionId,
             });
             bashRules = resolvedSandboxConfig.bashRules;
             terminalSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
@@ -2791,10 +2801,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               'Failed to resolve Bash permission rules for run_process; refusing the call',
             );
             bashRules = 'unresolved';
-            terminalSandboxConfig = {
-              status: 'unresolved',
-              reason: error instanceof Error ? error.message : String(error),
-            };
+            terminalSandboxConfig = unresolvedSandboxResolution(error);
           }
         }
 
@@ -2837,6 +2844,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
               const resolvedSandboxConfig = await resolveEmbeddedAgentSandboxConfigFn({
                 username: spawnUsername,
                 projectPath: session.locationPath,
+                sessionId,
               });
               embeddedBashRules = resolvedSandboxConfig.bashRules;
               embeddedSandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
@@ -2846,10 +2854,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
                 'Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call',
               );
               embeddedBashRules = 'unresolved';
-              embeddedSandboxConfig = {
-                status: 'unresolved',
-                reason: error instanceof Error ? error.message : String(error),
-              };
+              embeddedSandboxConfig = unresolvedSandboxResolution(error);
             }
           }
         }
@@ -2867,6 +2872,24 @@ export function createMcpApp(deps: McpDependencies): Hono {
                 ? terminalSandboxConfig
                 : null,
           bashRules: worker.type === 'embedded-agent' ? embeddedBashRules : bashRules,
+          onSandboxRefusal: (findings) => {
+            const subject = async () =>
+              sessionSettingsSubject(session, await resolveSpawnUsername(session.createdBy, userRepository));
+            // A stored resolution is as old as the worker's activation: its
+            // findings are not reported.
+            if (embeddedSandboxResolution?.status === 'unresolved') {
+              sandboxSettingsCheck?.reinspectInBackground(async () => ({
+                subject: await subject(),
+                projectPath: session.locationPath,
+              }));
+              return;
+            }
+            sandboxSettingsCheck?.reportRefusal(
+              callerKind === 'embedded-agent' ? 'embedded' : 'other',
+              subject,
+              findings,
+            );
+          },
         };
 
         const process = await interactiveProcessManager.runProcess({
@@ -2938,9 +2961,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // all (an unreadable settings file, an elevation failure, etc.) --
         // fail-closed, same convention as the rejection above. A settings
         // file that cannot be parsed or translated reaches this branch too.
-        // `err.message` is the fixed, category-only text
-        // `BashPolicyUnresolvedError` carries; the raw resolver failure
-        // reason is logged here but never returned to the caller.
+        // `err.message` is the text `BashPolicyUnresolvedError` carries (see
+        // its doc comment); the resolver error itself is only logged.
         if (err instanceof BashPolicyUnresolvedError) {
           logger.info(
             {
@@ -3675,6 +3697,61 @@ export function createMcpApp(deps: McpDependencies): Hono {
         const message = err instanceof Error ? err.message : 'Unknown error';
         logger.error({ err, bookmarkId, sessionId }, 'delete_bookmark failed');
         return errorResult(message);
+      }
+    },
+  );
+
+  // ---------- Tool: check_sandbox_settings ----------
+
+  // Session-claiming tool: membership is recorded in `session-claiming-tools.ts` and enforced by its test.
+  mcpServer.tool(
+    'check_sandbox_settings',
+    'Check the Claude Code settings.json files that apply to this session (its OS user and project) and list every ' +
+      'entry that is refused, not enforced or ignored, with what to write instead. Run it when a command is refused ' +
+      'because of the settings, and again after a fix. It works while commands are refused. An empty list means nothing was found.',
+    {
+      sessionId: z.string().optional().describe(
+        'The session to check. Optional for embedded agents (defaults to your own session, proven by your ' +
+          'bearer token; a different value is refused). Required for terminal agents: your session id ' +
+          '(AGENT_CONSOLE_SESSION_ID in your environment).',
+      ),
+    },
+    async ({ sessionId: requestedSessionId }) => {
+      const self = resolveSelfIdentity(
+        getMcpCallerIdentity(),
+        { sessionId: requestedSessionId },
+        'check_sandbox_settings',
+      );
+      if (!self.ok) return errorResult(self.error);
+      const sessionId = self.sessionId;
+
+      try {
+        if (!sandboxSettingsCheck) {
+          return errorResult('The settings check is not available on this server');
+        }
+        const session = sessionManager.getSession(sessionId);
+        if (!session) {
+          return errorResult(`Session not found: ${sessionId}`);
+        }
+        const authError = checkCallerOwnsSession(
+          getMcpCallerIdentity(),
+          { sessionId, createdBy: session.createdBy },
+          mcpAuthMode,
+          { toolName: 'check_sandbox_settings' },
+        );
+        if (authError) return errorResult(authError.error);
+
+        const username = await resolveSpawnUsername(session.createdBy, userRepository);
+        const findings = await sandboxSettingsCheck.check(
+          'embedded',
+          sessionSettingsSubject(session, username),
+          session.locationPath,
+        );
+        return textResult({ username, findings: findings.map(toShownSettingsFinding) });
+      } catch (err) {
+        // A fixed sentence: what failed may quote a settings file.
+        logger.error({ err, sessionId }, 'check_sandbox_settings failed');
+        return errorResult('The settings check failed; see the server log.');
       }
     },
   );

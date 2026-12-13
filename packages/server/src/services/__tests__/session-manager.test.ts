@@ -624,6 +624,16 @@ describe('SessionManager', () => {
   });
 
   describe('createSession', () => {
+    it('has the settings of the new session checked, without waiting for it (Issue #2440)', async () => {
+      const checkInBackground = mock((_trigger: string, _target: unknown) => {});
+      const manager = await getSessionManager({ sandboxSettingsCheck: { checkInBackground, reportInspection: () => {} } });
+
+      await manager.createSession({ type: 'quick', locationPath: '/test/path' });
+
+      expect(checkInBackground).toHaveBeenCalledTimes(1);
+      expect(checkInBackground.mock.calls[0]![0]).toBe('other');
+    });
+
     it('should create a new worktree session with correct properties', async () => {
       const manager = await getSessionManager();
 

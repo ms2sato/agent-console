@@ -690,6 +690,26 @@ describe('runLoop — bashRules forwarding into the builtin tool ctx (Layer 2 PR
     }
     await expect(access(markerFile)).rejects.toThrow();
   });
+
+  // Issue #2440: the field goes through the real NDJSON command parse, so a
+  // schema that lacks it exits the loop on the init line.
+  it.each([
+    ['present', { sandboxRefusalText: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.' }, 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.'],
+    ['absent', {}, "This agent's Bash permission policy could not be resolved; refusing to run this command."],
+  ])('openai-api Bash refusal with init.sandboxRefusalText %s', async (_label, fields, expected) => {
+    const cwd = await makeTempDir();
+    const markerFile = join(cwd, 'refusal-marker.txt');
+    const adapter = new BashThenDoneAdapter(`touch ${markerFile}`);
+    const { io, events } = makeIoWithToolDrainGap([
+      initCommand({ enabledTools: ['Bash'], context: { sessionId: 's', workerId: 'w', cwd }, ...fields }),
+      JSON.stringify({ v: 1, type: 'user-message', id: 'u1', text: 'run the bash command' }),
+    ]);
+
+    expect(await runLoop(io, makeFactories({ createAdapter: () => adapter }))).toBe(0);
+
+    expect(events.find((e) => e.type === 'tool-result')).toMatchObject({ ok: false, result: expected });
+    await expect(access(markerFile)).rejects.toThrow();
+  });
 });
 
 describe('runLoop — instructions threading into the system prompt (Wave 5-4)', () => {
@@ -1086,6 +1106,25 @@ describe('runLoop — reasoningEffort/effort threading (agent-surface.md Ruling 
       maxToolIterations: 5,
       ...overrides,
     });
+
+  it.each([
+    ['present', { sandboxRefusalText: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.' }, 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.'],
+    ['absent', {}, undefined],
+  ])('passes init.sandboxRefusalText %s to the SDK engine deps (claude-sdk engine)', async (_label, fields, expected) => {
+    let capturedDeps: SdkEngineDeps | undefined;
+    const { io, errors } = makeIo([claudeSdkInitCommand(fields)]);
+    const factories = makeFactories({
+      createSdkEngine: (deps) => {
+        capturedDeps = deps;
+        return new NoopEngine();
+      },
+    });
+
+    expect(await runLoop(io, factories)).toBe(0);
+    expect(errors).toEqual([]);
+    expect(capturedDeps).toBeDefined();
+    expect(capturedDeps?.sandboxRefusalText).toBe(expected);
+  });
 
   it('threads init.provider.reasoningEffort into the constructed AgentLoop, reaching the provider request (openai-api engine)', async () => {
     const adapter = new CapturingReqAdapter();

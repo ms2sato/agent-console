@@ -18,6 +18,7 @@
  * NOTE: packages/integration uses a FLAT sibling test layout (no __tests__/).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { promises as fs } from 'node:fs';
 import * as v from 'valibot';
 
 import {
@@ -30,6 +31,7 @@ import { createTestContext, shutdownAppContext } from '@agent-console/server/src
 import type { AppContext } from '@agent-console/server/src/app-context';
 import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
 import { CLAUDE_SDK_AGENT_ID } from '@agent-console/server/src/services/embedded-agent-manager';
+import { resolveEmbeddedAgentSandboxConfig } from '@agent-console/server/src/services/embedded-agent-sandbox-config';
 import type { SpawnAsUserFn, SpawnAsUserResult } from '@agent-console/server/src/services/privilege-elevation';
 
 import { EmbeddedAgentCommandSchema, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
@@ -110,17 +112,13 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
   });
 
   afterEach(async () => {
+    await ctx.sandboxSettingsCheck.settled();
     await shutdownAppContext(ctx);
     await cleanupTestEnvironment();
   });
 
   async function activateAndGetFirstInit(
-    resolveSandboxConfigFnOverride: () => Promise<{
-      enabled: boolean;
-      filesystem: { denyRead: string[]; allowRead: string[]; allowWrite: string[]; denyWrite: string[] };
-      network: { allowedDomains: string[]; deniedDomains: string[] };
-      bashRules: { deny: string[]; allow: string[]; ask: string[] };
-    }>,
+    resolveSandboxConfigFnOverride: typeof resolveEmbeddedAgentSandboxConfig,
     opts: { engine?: 'claude-sdk' | 'openai-api' } = {},
   ) {
     const engine = opts.engine ?? 'claude-sdk';
@@ -231,6 +229,42 @@ describe('Client-Server Boundary: init.sandboxConfig wire field (Layer 2 PR D2, 
         { engine: 'openai-api' },
       );
       expect(init.sandboxConfig).toBeNull();
+    });
+  });
+
+  // Issue #2440: the server's own text, not a hand-built one. The real
+  // resolver reads and classifies the file (the test server does not elevate,
+  // so the read is its own `fs` call); only the home lookup is substituted.
+  describe.each(['claude-sdk', 'openai-api'] as const)('init.sandboxRefusalText (%s, #2440)', (engine) => {
+    const HOME = '/home/sandbox-config-owner';
+
+    async function activateWithUserSettings(content: string) {
+      await fs.mkdir(`${HOME}/.claude`, { recursive: true });
+      await fs.writeFile(`${HOME}/.claude/settings.json`, content);
+      return activateAndGetFirstInit(
+        (opts) =>
+          resolveEmbeddedAgentSandboxConfig({
+            ...opts,
+            managedSettingsPath: '/test/no-managed-settings.json',
+            managedSettingsDropInDir: '/test/no-managed-settings.d',
+            lookupOsUserFn: async () => ({ uid: 97531, homeDir: HOME }),
+          }),
+        { engine },
+      );
+    }
+
+    it('carries the file, the defect and the fix when the settings block', async () => {
+      const init = await activateWithUserSettings('{"permissions": {},}');
+      expect(init.sandboxConfig).toBeNull();
+      expect(init.sandboxRefusalText).toStartWith(`Refused: ${HOME}/.claude/settings.json cannot be applied`);
+      expect(init.sandboxRefusalText).toContain('a trailing comma at 1:19');
+      expect(init.sandboxRefusalText).toContain('Fix: Make the file plain JSON: remove the trailing commas.');
+    });
+
+    it('is absent when the settings resolve', async () => {
+      const init = await activateWithUserSettings('{"permissions": {}}');
+      expect(init.sandboxConfig).not.toBeNull();
+      expect(init).not.toHaveProperty('sandboxRefusalText');
     });
   });
 });

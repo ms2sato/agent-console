@@ -983,7 +983,13 @@ ls -la ~   # Should be accessible
 
 ### Commands are refused because the permission policy could not be resolved
 
-The user sees only a fixed message, such as `This agent's Bash permission policy could not be resolved; refusing to run this command.` The server log carries the settings file path and, for a rule that cannot be applied, the rule. Grep the server log for one of these messages and read the `err` field of the entry:
+A refusal from the server (`run_process`, a conditional wakeup, a repository hook command) names the settings file, the problem and the fix, and a Todo item `Settings file needs a fix: <path>` is kept for the file. An embedded agent's own `Bash` tool answers with the same text, fixed at the worker's activation, so a corrected file takes effect at the next activation. Agents list every problem with the `check_sandbox_settings` MCP tool. An operator checks before or after a deploy, as the service user:
+
+```bash
+bun scripts/check-sandbox-settings.ts [--user <name>] [--project <path>]
+```
+
+It prints every finding, for one account or every account with a login shell and a uid of 1000 or more, and exits 0 when nothing refuses commands, 1 otherwise. A file that cannot be read names only the kind of error; the raw error is in the server log (`Failed to read sandbox settings`). The refusals are also logged; grep the server log for one of these messages and read the `err` field of the entry:
 
 - `Failed to resolve Bash permission rules for run_process; refusing the call`
 - `Failed to resolve Bash permission rules for an embedded run_process target with no live incarnation; refusing the call`

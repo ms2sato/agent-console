@@ -35,7 +35,7 @@
  * the same harness).
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
+import { sandboxSettingsFinding, SandboxSettingsError, type EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 import { Hono } from 'hono';
 import * as os from 'os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
@@ -628,6 +628,59 @@ describe('embedded tool policy final state (Issue #2368)', () => {
         sandboxConfig: { status: 'unresolved', reason: 'simulated resolver failure' },
       });
       expect(interactiveProcessManager.listProcesses(caller.sessionId)).toEqual([]);
+    });
+  });
+
+  describe('the settings refusal text (Issue #2440)', () => {
+    const finding = sandboxSettingsFinding('blocks', {
+      file: '/repo/.claude/settings.json',
+      layer: 'project',
+      problem: 'p',
+      entry: 'WebFetch(*)',
+      fix: 'Write it right.',
+    });
+    const TEXT =
+      'Refused: /repo/.claude/settings.json cannot be applied (Every command of this user is refused: WebFetch(*)). Fix: Write it right.';
+    const failingResolver = async () => {
+      throw new SandboxSettingsError([finding]);
+    };
+    const runProcessData = async (token: string) =>
+      parseToolResult(
+        await callTool(app, mcpSessionId, 'run_process', { command: 'echo hello' }, nextId++, authHeader(token)),
+      ) as { success: boolean; error: string };
+
+    it('run_process, embedded target with no cached resolution', async () => {
+      await mountMcpApp(failingResolver);
+      const caller = await createWorktreeCaller('refusal-text-fresh');
+      expect(await runProcessData(mintToken(caller))).toMatchObject({ success: false, error: TEXT });
+    });
+
+    it('run_process, embedded target with a cached unresolved resolution', async () => {
+      const caller = await createWorktreeCaller('refusal-text-cached');
+      const resolutionSpy = spyOn(sessionManager, 'getEmbeddedAgentSandboxResolution').mockImplementation(() => ({
+        status: 'unresolved',
+        reason: 'r',
+        findings: [finding],
+      }));
+      try {
+        expect(await runProcessData(mintToken(caller))).toMatchObject({ success: false, error: TEXT });
+      } finally {
+        resolutionSpy.mockRestore();
+      }
+    });
+
+    it('create_conditional_wakeup refuses at creation with the same text', async () => {
+      await mountMcpApp(failingResolver);
+      const caller = await createWorktreeCaller('refusal-text-wakeup');
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'create_conditional_wakeup',
+        { intervalSeconds: 30, conditionScript: 'true', onTrueMessage: 'noop' },
+        nextId++,
+        authHeader(mintToken(caller)),
+      );
+      expect(parseToolResult(response)).toMatchObject({ success: false, error: TEXT });
     });
   });
 

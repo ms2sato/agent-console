@@ -6,7 +6,14 @@ import { lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as shared from '@agent-console/shared';
-import { EMBEDDED_AGENT_SLASH_COMMANDS, type EmbeddedAgentDefinition, type SdkResumeFailureReason } from '@agent-console/shared';
+import * as v from 'valibot';
+import {
+  EMBEDDED_AGENT_SLASH_COMMANDS,
+  sandboxSettingsFinding,
+  SandboxSettingsError,
+  type EmbeddedAgentDefinition,
+  type SdkResumeFailureReason,
+} from '@agent-console/shared';
 import type { SpawnAsUserFn, SpawnAsUserOpts, SpawnAsUserResult } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
@@ -1660,6 +1667,74 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
     expect(resolution).toEqual({
       status: 'unresolved',
       reason: 'managed settings file: permission denied',
+    });
+  });
+
+  it('a settings error keeps its findings in the cached resolution (Issue #2440)', async () => {
+    const finding = sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' });
+    const h = setup({
+      resolveSandboxConfigFnOverride: async () => {
+        throw new SandboxSettingsError([finding]);
+      },
+    });
+
+    await h.service.activate(h.sessionId, h.workerId);
+
+    expect(h.service.getEmbeddedAgentSandboxResolution(h.workerId)).toMatchObject({
+      status: 'unresolved',
+      findings: [finding],
+    });
+  });
+
+  describe('init.sandboxRefusalText (Issue #2440)', () => {
+    const finding = sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' });
+    const resolvedConfig = {
+      enabled: false,
+      filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+      network: { allowedDomains: [], deniedDomains: [] },
+      bashRules: { deny: [], allow: [], ask: [] },
+    };
+
+    /** The init line as the subprocess reads it: parsed by the command schema. */
+    async function initFor(
+      definition: EmbeddedAgentDefinition,
+      resolve: EmbeddedAgentWorkerServiceDeps['resolveSandboxConfigFn'],
+    ) {
+      const h = setup({ definition, resolveSandboxConfigFnOverride: resolve });
+      await h.service.activate(h.sessionId, h.workerId);
+      const init = v.parse(shared.EmbeddedAgentCommandSchema, JSON.parse(h.fake.stdinWrites[0]));
+      if (init.type !== 'init') throw new Error('first stdin line is not init');
+      return { init, spawnOpts: h.fake.captured[0] };
+    }
+
+    it.each([
+      ['openai-api', buildDefinition],
+      ['claude-sdk', buildSdkDefinition],
+    ])('a blocking finding puts the refusal text in the %s init command only', async (_engine, build) => {
+      const { init, spawnOpts } = await initFor(build(), async () => {
+        throw new SandboxSettingsError([finding]);
+      });
+      const text = shared.buildSandboxRefusalText([finding])!;
+
+      expect(init.sandboxConfig).toBeNull();
+      expect(init.sandboxRefusalText).toBe(text);
+      // Never through the spawn options (their environment included).
+      expect(JSON.stringify(spawnOpts)).not.toContain('Refused:');
+    });
+
+    it('a resolved policy sends no refusal text', async () => {
+      const { init } = await initFor(buildDefinition(), async () => resolvedConfig);
+
+      expect('sandboxRefusalText' in init).toBe(false);
+    });
+
+    it('an unresolved policy without findings sends no refusal text', async () => {
+      const { init } = await initFor(buildDefinition(), async () => {
+        throw new Error('boom');
+      });
+
+      expect(init.sandboxConfig).toBeNull();
+      expect('sandboxRefusalText' in init).toBe(false);
     });
   });
 

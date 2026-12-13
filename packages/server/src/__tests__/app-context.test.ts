@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, jest, spyOn } from 'bun:test';
-import { JOB_TYPES, type AppServerMessage, type WorktreeDeletePayload } from '@agent-console/shared';
+import { JOB_TYPES, sandboxSettingsFinding, type AppServerMessage, type WorktreeDeletePayload } from '@agent-console/shared';
 import {
   createAppContext,
   createTestContext,
@@ -13,7 +13,7 @@ import { InterSessionMessageService } from '../services/inter-session-message-se
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
@@ -23,7 +23,7 @@ import { serverConfig } from '../lib/server-config.js';
 import type { TerminalPtySpawnRequest } from '../services/user-mode.js';
 import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mock-pty.js';
 import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
-import { BashPolicyUnresolvedError, type CallerCommandContext } from '../services/caller-command-execution.js';
+import type { CallerCommandContext } from '../services/caller-command-execution.js';
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -429,6 +429,77 @@ describe('AppContext', () => {
       }
     });
 
+    describe('sandboxSettingsNotifier writes into the context TODO repository and announces it', () => {
+      const cases = [
+        { name: 'createTestContext', create: createTestContext },
+        {
+          name: 'createAppContext',
+          create: (opts: { broadcastToApp: (msg: AppServerMessage) => void }) =>
+            createAppContext({ dbPath: ':memory:', ...opts }),
+        },
+      ];
+
+      for (const { name, create } of cases) {
+        it(name, async () => {
+          const broadcasts: AppServerMessage[] = [];
+          appContext = await create({ broadcastToApp: (msg) => void broadcasts.push(msg) });
+          const user = await appContext.userRepository.upsertByOsUid(4242, 'alice', '/home/alice');
+
+          await appContext.sandboxSettingsNotifier.report({
+            findings: [sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' })],
+            checkedFiles: ['/f'],
+            homeLookedUp: true,
+            username: 'alice',
+            trigger: 'embedded',
+            actingUserId: user.id,
+            sessionId: null,
+            sessionOwnerUserId: null,
+          });
+
+          expect(await appContext.todoRepository.list({ scope: 'global' })).toHaveLength(1);
+          expect(broadcasts).toContainEqual({ type: 'todos-updated', sessionId: null });
+        });
+      }
+    });
+
+    describe('the settings reader behind sandboxSettingsCheck', () => {
+      // A recursive mkdir under os.tmpdir(), which works whether fs is real or memfs.
+      let projectDir: string;
+      let settingsFile: string;
+
+      beforeEach(async () => {
+        projectDir = path.join(os.tmpdir(), `app-context-settings-${process.pid}-${Date.now()}`);
+        settingsFile = path.join(projectDir, '.claude', 'settings.json');
+        await mkdir(path.dirname(settingsFile), { recursive: true });
+        await writeFile(settingsFile, '{ not json');
+      });
+
+      afterEach(async () => {
+        await rm(projectDir, { recursive: true, force: true });
+      });
+
+      const findingFiles = async (context: AppContext) => {
+        const findings = await context.sandboxSettingsCheck.check(
+          'other',
+          { username: os.userInfo().username, sessionId: null, sessionOwnerUserId: null, actingUserId: null },
+          projectDir,
+        );
+        return findings.map((finding) => finding.file);
+      };
+
+      it('createAppContext reads the real settings files', async () => {
+        appContext = await createAppContext({ dbPath: ':memory:' });
+
+        expect(await findingFiles(appContext)).toContain(settingsFile);
+      });
+
+      it('createTestContext reads nothing unless a reader is passed', async () => {
+        appContext = await createTestContext();
+
+        expect(await findingFiles(appContext)).toEqual([]);
+      });
+    });
+
     it('should wire cross-dependencies between managers', async () => {
       appContext = await createTestContext();
 
@@ -597,12 +668,20 @@ describe('AppContext', () => {
       const fields = params.fields as { wakeupId: string; status: string; checkCount: string; message: string };
       expect(fields.status).toBe('completed_blocked');
 
-      const expectedMessage =
-        `Conditional wakeup cancelled: ${new BashPolicyUnresolvedError().message} ` +
-        'Create a new conditional wakeup once your Bash permission policy allows this command.';
-      expect(fields.message).toBe(expectedMessage);
+      // The first blocking finding is the project-local read, which fails for an
+      // unknown account; the text of that failure depends on the host.
+      expect(fields.message).toStartWith(
+        `Conditional wakeup cancelled: Refused: ${path.join(os.tmpdir(), '.claude', 'settings.local.json')} ` +
+          'cannot be applied (Every command of this user is refused: the file cannot be read: ',
+      );
+      expect(fields.message).toEndWith(
+        'run check_sandbox_settings for the full list. ' +
+          'Create a new conditional wakeup once your Bash permission policy allows this command.',
+      );
       expect(fields.message).not.toContain('SHOULD_NEVER_BE_DELIVERED');
-      expect(fields.message).not.toContain(unresolvableUsername);
+      // The finding's problem (here the failed read, naming the account) is part
+      // of the text, reduced to one line.
+      expect(fields.message).not.toContain('\n');
       expect(fields.message).not.toContain('Could not resolve home directory');
     });
 

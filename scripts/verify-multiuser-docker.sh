@@ -2094,6 +2094,10 @@ if [ "$SMOKES" -eq 1 ]; then
     compose exec -T --user agentconsole agent-console rm -f "${TURN_KEY_IN_CONTAINER}" >/dev/null 2>&1 || true
   fi
   run_smoke "check-embedded-agent-bash-env" "check-embedded-agent-bash-env.ts" alice
+  # A broken settings.json is reported to its user (Issue #2440): real login,
+  # one TODO item, the refused Bash call, resolved after the fix. Stub
+  # provider; alice's settings file is restored.
+  run_smoke "check-sandbox-settings-findings" "check-sandbox-settings-findings.ts" alice
   # run_process elevated group kill (Issue #1953): killProcess takes a
   # backgrounded grandchild down with the shell. The polarity arm builds the
   # pre-fix spawn shape and asserts the grandchild SURVIVES, so the default

@@ -1,4 +1,4 @@
-import type { ConditionalWakeupInfo } from '@agent-console/shared';
+import { unresolvedSandboxResolution, type ConditionalWakeupInfo } from '@agent-console/shared';
 import type { FileSink, Subprocess } from 'bun';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -9,6 +9,7 @@ import {
   isProcessGroupAliveAsUser,
   type SpawnAsUserFn,
 } from './privilege-elevation.js';
+import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
 import {
   spawnCallerCommand,
   BashPermissionDeniedError,
@@ -276,6 +277,7 @@ export class ConditionalWakeupManager {
    * read / real elevation.
    */
   private resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig;
+  private sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'reportRefusal'>;
   /**
    * DI seam for `spawnCallerCommand`'s own trailing `SpawnCallerCommandDeps`
    * (the ASRT-wrap preparation resolvers -- `resolveAsrtCliPathImpl` /
@@ -420,16 +422,16 @@ export class ConditionalWakeupManager {
         const resolvedSandboxConfig = await this.resolveEmbeddedAgentSandboxConfigFn({
           username: spawnUsername,
           projectPath: session.locationPath,
+          sessionId,
         });
         sandboxConfig = { status: 'resolved', config: resolvedSandboxConfig };
         bashRules = resolvedSandboxConfig.bashRules;
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
         logger.warn(
           { sessionId, workerId, err: error },
           'Failed to resolve Bash permission rules for a conditional wakeup; refusing the check',
         );
-        sandboxConfig = { status: 'unresolved', reason };
+        sandboxConfig = unresolvedSandboxResolution(error);
         bashRules = 'unresolved';
       }
     }
@@ -440,7 +442,21 @@ export class ConditionalWakeupManager {
       isDesignatedOrchestrator,
       sandboxConfig,
       bashRules,
+      onSandboxRefusal: (findings) =>
+        this.sandboxSettingsCheck?.reportRefusal(
+          callerKind === 'embedded-agent' ? 'embedded' : 'other',
+          sessionSettingsSubject(
+            { ...session, id: sessionId },
+            resolveEffectiveSpawnUsername(requestUsername),
+          ),
+          findings,
+        ),
     };
+  }
+
+  /** Where the findings behind a refused check are recorded. */
+  setSandboxSettingsCheck(check: Pick<SandboxSettingsCheck, 'reportRefusal'>): void {
+    this.sandboxSettingsCheck = check;
   }
 
   createWakeup(params: {

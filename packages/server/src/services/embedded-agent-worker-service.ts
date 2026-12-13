@@ -48,6 +48,8 @@ import {
   type SdkResumeFailureReason,
   type EmbeddedAgentSandboxResolution,
   type EmbeddedAgentSandboxConfig,
+  unresolvedSandboxResolution,
+  buildSandboxRefusalText,
 } from '@agent-console/shared';
 import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-agent/src/system-prompt.js';
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
@@ -67,6 +69,7 @@ import { resolveEffectiveContextWindow } from './embedded-agent-context-window.j
 import { resolveEffectiveModelParams } from './embedded-agent-model-params.js';
 import { loadProviderKey, ProviderKeyStoreError, PROVIDER_KEY_STORE_UI_MESSAGES } from './provider-key-store.js';
 import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
+import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
 import {
   buildPtyNotificationText,
   buildReplyInstructions,
@@ -481,6 +484,8 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * `{status: 'unresolved', reason}` -- never allowed to fail activation.
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /** Records the findings of the activation's own settings read as TODO items. */
+  sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'reportInspection'>;
   /**
    * Layer 2 PR E (#2365): test seam for the ASRT CLI path resolver, used
    * ONLY to compose the `openai-api` arm's `ASRT_CLI_PATH`/`ASRT_BUN_PATH`
@@ -1426,12 +1431,21 @@ export class EmbeddedAgentWorkerService {
       // the reason instead.
       let sandboxConfig: EmbeddedAgentSandboxResolution;
       try {
-        const config = await this.resolveSandboxConfigFn({ username, projectPath: session.locationPath });
+        const config = await this.resolveSandboxConfigFn({
+          username,
+          projectPath: session.locationPath,
+          sessionId,
+          onInspection: (inspection) =>
+            this.deps.sandboxSettingsCheck?.reportInspection(
+              'embedded',
+              sessionSettingsSubject(session, username),
+              inspection,
+            ),
+        });
         sandboxConfig = { status: 'resolved', config };
       } catch (error) {
-        const reason = error instanceof Error ? error.message : 'Unknown error';
         logger.warn({ sessionId, workerId, err: error }, 'Failed to resolve embedded agent sandbox config');
-        sandboxConfig = { status: 'unresolved', reason };
+        sandboxConfig = unresolvedSandboxResolution(error);
       }
 
       // Layer 2 PR E (#2365): when the sandbox is resolved and enabled for
@@ -1574,6 +1588,12 @@ export class EmbeddedAgentWorkerService {
       // the subprocess.
       const wireSandboxConfig: EmbeddedAgentSandboxConfig | null =
         sandboxConfig.status === 'resolved' ? sandboxConfig.config : null;
+      // What both engines' `Bash` tool answers when it refuses on an
+      // unresolved policy. `null` (no finding blocks) leaves the field out.
+      const sandboxRefusalText =
+        sandboxConfig.status === 'unresolved' && sandboxConfig.findings
+          ? buildSandboxRefusalText(sandboxConfig.findings)
+          : null;
 
       // Step 6: write the init command as the FIRST stdin line. Branched on
       // `definition.engine` (SDK Engine Phase 1) so each arm's `provider`
@@ -1585,6 +1605,7 @@ export class EmbeddedAgentWorkerService {
         type: 'init' as const,
         mcp: { baseUrl: this.deps.getMcpBaseUrl(), token },
         context: restoreContext,
+        ...(sandboxRefusalText !== null ? { sandboxRefusalText } : {}),
         ...(definition.systemPrompt !== undefined ? { systemPrompt: definition.systemPrompt } : {}),
         ...(definition.enabledTools !== undefined ? { enabledTools: definition.enabledTools } : {}),
         ...(definition.instructions !== undefined ? { instructions: definition.instructions } : {}),

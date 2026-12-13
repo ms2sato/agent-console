@@ -9,6 +9,9 @@ import {
   type SettingsLayerKind,
   type SettingsLayerSource,
   SandboxSettingsError,
+  inspectClaudeSettingsLayer,
+  unresolvedSandboxResolution,
+  type SandboxSettingsFindingClass,
 } from '../embedded-agent-sandbox-settings.js';
 import { checkBashPermission } from '../bash-permission-matcher.js';
 
@@ -46,8 +49,8 @@ describe('parseClaudeSettingsLayer', () => {
   });
 
   // Measured reach, mutation "a JSON parse error yields an empty layer":
-  // - this describe: 'content that is not a JSON object ({ not json) throws', 'the parse error names the
-  //   file and never carries its content'
+  // - this describe: 'content that is not a JSON object ({ not json) throws', "the parse error names the
+  //   file and nothing of its content"
   // - embedded-agent-sandbox-config.test.ts, "unusable settings content": 'invalid JSON in the <layer>
   //   file fails the resolution, naming the file and not its content' for managed base, managed drop-in,
   //   project-local, project and user
@@ -57,15 +60,11 @@ describe('parseClaudeSettingsLayer', () => {
     expect(() => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toThrow(SandboxSettingsError);
   });
 
-  test('the parse error names the file and never carries its content', () => {
-    let message = '';
-    try {
-      parseClaudeSettingsLayer('{"env": {"TOKEN": "very-secret-value"}', PROJECT_ANCHORS, SOURCE);
-    } catch (error) {
-      message = error instanceof Error ? error.message : '';
-    }
-    expect(message).toContain(SOURCE.filePath);
-    expect(message).not.toContain('very-secret-value');
+  // Settings can hold secrets, and the JSON parser's message quotes the file.
+  test('the parse error names the file and nothing of its content', () => {
+    const run = () => parseClaudeSettingsLayer('quotedword', PROJECT_ANCHORS, SOURCE);
+    expect(run).toThrow(SOURCE.filePath);
+    expect(run).not.toThrow('quotedword');
   });
 
   test('parses sandbox.enabled and sandbox.failIfUnavailable', () => {
@@ -750,5 +749,415 @@ describe('a `..` after a glob segment', () => {
     expect(parse({ permissions: { deny: ['Read(../x)'] } }, 'project', anchors).filesystem.denyRead).toEqual([
       '/home/dev/app[1]/../x',
     ]);
+  });
+});
+
+// ---- Findings (Issue #2440): one case per row of the design doc's branch table.
+
+const BLOCKS = 'Every command of this user is refused.';
+const WEAKER = 'This restriction is not enforced for embedded agents.';
+const INFO = 'This is ignored and nothing gets looser.';
+const UNMODELED =
+  'not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not.';
+
+interface Row {
+  name: string;
+  raw: string;
+  class: SandboxSettingsFindingClass;
+  effect: string;
+  fix: string;
+  key?: string;
+  entry?: string;
+  index?: number;
+}
+
+const json = JSON.stringify;
+const fsEntry = (key: string, entry: string) => json({ sandbox: { filesystem: { [key]: [entry] } } });
+const perm = (kind: 'allow' | 'deny' | 'ask', rule: string) => json({ permissions: { [kind]: [rule] } });
+const onRule = (kind: 'allow' | 'deny' | 'ask', rule: string) => ({
+  raw: perm(kind, rule),
+  key: `permissions.${kind}`,
+  index: 0,
+  entry: rule,
+});
+const onPath = (key: string, entry: string) => ({
+  raw: fsEntry(key, entry),
+  key: `sandbox.filesystem.${key}`,
+  index: 0,
+  entry,
+});
+
+const CONTAINER_ROWS: Row[] = (
+  [
+    ['permissions', { permissions: 1 }, 'permissions'],
+    ['sandbox', { sandbox: 1 }, 'sandbox'],
+    ['sandbox.filesystem', { sandbox: { filesystem: 1 } }, 'filesystem'],
+    ['sandbox.network', { sandbox: { network: 1 } }, 'network'],
+  ] as const
+).map(([key, settings, name]) => ({
+  name: `${key} not an object`,
+  raw: json(settings),
+  class: 'blocks',
+  effect: BLOCKS,
+  fix: `Write "${name}" as an object, for example "${name}": {}, or remove it.`,
+  key,
+}));
+
+const listRows = (
+  findingClass: SandboxSettingsFindingClass,
+  keys: Array<[key: string, settings: (value: unknown) => unknown, example: string]>,
+): Row[] =>
+  keys.flatMap(([key, settings, example]) => {
+    const name = key.slice(key.lastIndexOf('.') + 1);
+    const shared = {
+      class: findingClass,
+      effect: findingClass === 'blocks' ? BLOCKS : INFO,
+      fix: `Write "${name}" as an array of strings, for example "${name}": ["${example}"].`,
+      key,
+    };
+    return [
+      { ...shared, name: `${key} not an array`, raw: json(settings('x')) },
+      { ...shared, name: `${key} with a non-string element`, raw: json(settings([1])), index: 0 },
+    ];
+  });
+
+const FINDING_ROWS: Row[] = [
+  {
+    name: 'file of zero bytes',
+    raw: '',
+    class: 'info',
+    effect: INFO,
+    fix: 'the file is empty; write {} or delete it',
+  },
+  {
+    name: 'file of only whitespace',
+    raw: ' \n\t ',
+    class: 'info',
+    effect: INFO,
+    fix: 'the file is empty; write {} or delete it',
+  },
+  {
+    name: 'not valid JSON with no named defect',
+    raw: '{',
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Correct the JSON syntax, for example {"permissions": {"deny": ["Read(~/private/**)"]}}',
+  },
+  {
+    name: 'top level not an object',
+    raw: '[]',
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Write a JSON object, for example {} or {"permissions": {"deny": ["Read(~/private/**)"]}}',
+  },
+  ...CONTAINER_ROWS,
+  {
+    name: 'sandbox.enabled not a boolean',
+    raw: json({ sandbox: { enabled: 'yes' } }),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Write "enabled": true or "enabled": false.',
+    key: 'sandbox.enabled',
+  },
+  {
+    name: 'failIfUnavailable false',
+    raw: json({ sandbox: { failIfUnavailable: false } }),
+    class: 'info',
+    effect: INFO,
+    fix: 'Remove "failIfUnavailable", or write "failIfUnavailable": true.',
+    key: 'sandbox.failIfUnavailable',
+  },
+  {
+    name: 'failIfUnavailable not a boolean',
+    raw: json({ sandbox: { failIfUnavailable: 'no' } }),
+    class: 'info',
+    effect: INFO,
+    fix: 'Remove "failIfUnavailable", or write "failIfUnavailable": true.',
+    key: 'sandbox.failIfUnavailable',
+  },
+  ...listRows('blocks', [
+    ['permissions.deny', (v) => ({ permissions: { deny: v } }), 'Read(~/private/**)'],
+    ['permissions.ask', (v) => ({ permissions: { ask: v } }), 'Read(~/private/**)'],
+    ['sandbox.filesystem.denyRead', (v) => ({ sandbox: { filesystem: { denyRead: v } } }), '~/private'],
+    ['sandbox.filesystem.denyWrite', (v) => ({ sandbox: { filesystem: { denyWrite: v } } }), '~/private'],
+    ['sandbox.network.deniedDomains', (v) => ({ sandbox: { network: { deniedDomains: v } } }), 'example.com'],
+  ]),
+  ...listRows('info', [
+    ['permissions.allow', (v) => ({ permissions: { allow: v } }), 'Read(~/private/**)'],
+    ['sandbox.filesystem.allowRead', (v) => ({ sandbox: { filesystem: { allowRead: v } } }), '~/private'],
+    ['sandbox.filesystem.allowWrite', (v) => ({ sandbox: { filesystem: { allowWrite: v } } }), '~/private'],
+    ['sandbox.network.allowedDomains', (v) => ({ sandbox: { network: { allowedDomains: v } } }), 'example.com'],
+  ]),
+  ...['denyRead', 'denyWrite'].flatMap((key): Row[] => [
+    {
+      name: `${key} with ".." after a glob`,
+      ...onPath(key, '/a/*/..'),
+      class: 'blocks',
+      effect: BLOCKS,
+      fix: 'Write the path without ".." after the glob, for example /srv/private/**.',
+    },
+    {
+      name: `${key} with no resolvable path`,
+      ...onPath(key, '~other/x'),
+      class: 'blocks',
+      effect: BLOCKS,
+      fix: 'Write an absolute path or one starting with ~/, for example /srv/private or ~/private.',
+    },
+  ]),
+  {
+    name: 'denyWrite with a glob',
+    ...onPath('denyWrite', '/a/*.key'),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Use an exact path or a trailing /**, for example ~/private/**.',
+  },
+  ...['allowRead', 'allowWrite'].flatMap((key): Row[] => [
+    {
+      name: `${key} with ".." after a glob`,
+      ...onPath(key, '/a/*/..'),
+      class: 'info',
+      effect: INFO,
+      fix: 'Write the path without ".." after the glob, for example /srv/private/**.',
+    },
+    {
+      name: `${key} with no resolvable path`,
+      ...onPath(key, '~other/x'),
+      class: 'info',
+      effect: INFO,
+      fix: 'Write an absolute path or one starting with ~/, for example /srv/private or ~/private.',
+    },
+  ]),
+  ...(
+    [
+      ['Read', 'Read(~/private/**)'],
+      ['Edit', 'Edit(~/private/**)'],
+      ['Write', 'Write(~/private/**)'],
+      ['WebFetch', 'WebFetch(domain:example.com)'],
+    ] as const
+  ).map(([tool, example]): Row => ({
+    name: `ask for ${tool}`,
+    ...onRule('ask', tool),
+    class: 'weaker',
+    effect: WEAKER,
+    fix: `Use a deny entry instead, for example "deny": ["${example}"].`,
+  })),
+  {
+    name: 'deny Read with ".." after a glob',
+    ...onRule('deny', 'Read(//a/*/..)'),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Write the path without ".." after the glob, for example Read(//srv/private/**).',
+  },
+  ...['Read', 'Edit', 'Write'].map((tool): Row => ({
+    name: `deny ${tool}(//)`,
+    ...onRule('deny', `${tool}(//)`),
+    class: 'weaker',
+    effect: WEAKER,
+    fix: `Write the path after the two slashes, for example ${tool}(//srv/private/**).`,
+  })),
+  ...['Read', 'Edit'].map((tool): Row => ({
+    name: `allow ${tool}(//)`,
+    ...onRule('allow', `${tool}(//)`),
+    class: 'info',
+    effect: INFO,
+    fix: `Write the path after the two slashes, for example ${tool}(//srv/private/**).`,
+  })),
+  ...['Edit', 'Write'].map((tool): Row => ({
+    name: `deny ${tool} with a glob`,
+    ...onRule('deny', `${tool}(//a/*.key)`),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: `Use an exact path or a trailing /**, for example ${tool}(~/private/**).`,
+  })),
+  {
+    name: 'unrecognised deny for a modeled tool',
+    ...onRule('deny', 'WebFetch(*)'),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Write it in an enforced form, for example "WebFetch(domain:example.com)".',
+  },
+  {
+    name: 'unrecognised ask for Bash',
+    ...onRule('ask', 'Bash()'),
+    class: 'blocks',
+    effect: BLOCKS,
+    fix: 'Write it in an enforced form, for example "Bash(rm:*)".',
+  },
+  ...['Bash', 'Read', 'mcp__s__t', 'Task'].map((rule): Row => ({
+    name: `unused allow ${rule}`,
+    ...onRule('allow', rule),
+    class: 'info',
+    effect: INFO,
+    fix: 'Remove it, or write an enforced form, for example "Bash(ls:*)".',
+  })),
+  {
+    name: 'unused allow Write(path)',
+    ...onRule('allow', 'Write(//x)'),
+    class: 'info',
+    effect: INFO,
+    fix: 'Remove it; to allow writes use Edit(<path>), for example Edit(~/work/**).',
+  },
+  ...(['deny', 'ask'] as const).flatMap((kind) =>
+    ['Task', 'mcp__x__y', 'Grep', 'NoSuchTool', 'Glob(//x)', 'TodoWrite', 'Task(agent)'].map((rule): Row => ({
+      name: `${kind} for the unmodeled tool ${rule}`,
+      ...onRule(kind, rule),
+      class: 'weaker',
+      effect: UNMODELED,
+      fix: 'Keep it for the terminal CLI; to restrict the commands of an embedded agent use a Bash deny, for example "Bash(curl:*)".',
+    })),
+  ),
+];
+
+const inspect = (raw: string | null) => inspectClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+
+describe('inspectClaudeSettingsLayer: branch table', () => {
+  test.each(FINDING_ROWS)('$name', (row) => {
+    const { findings } = inspect(row.raw);
+    expect(findings).toHaveLength(1);
+    const [finding] = findings;
+    expect(finding).toMatchObject({
+      file: SOURCE.filePath,
+      layer: SOURCE.kind,
+      class: row.class,
+      effect: row.effect,
+      fix: row.fix,
+    });
+    expect(finding.problem).not.toBe('');
+    expect(finding.key).toBe(row.key);
+    expect(finding.entry).toBe(row.entry);
+    expect(finding.index).toBe(row.index);
+  });
+
+  test.each([
+    ['an absent file', null],
+    ['an empty object', '{}'],
+    ['failIfUnavailable true', json({ sandbox: { failIfUnavailable: true } })],
+    ['keys that are never read', json({ env: 1, permissions: { defaultMode: 5 }, sandbox: { other: [1] } })],
+    ['only enforced entries', json({ permissions: { deny: ['Bash', 'Read(//a)'], allow: ['Edit(//b)'] } })],
+  ])('%s gives no finding', (_name, raw) => {
+    expect(inspect(raw).findings).toEqual([]);
+  });
+
+  test.each([...FINDING_ROWS.map((row) => [row.name, row.raw]), ['an empty object', '{}']])(
+    'parsing refuses exactly when a blocks finding exists: %s',
+    (_name, raw) => {
+      const { findings } = inspect(raw);
+      const blocked = findings.some((finding) => finding.class === 'blocks');
+      let thrown: unknown;
+      let parsed: unknown;
+      try {
+        parsed = parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown instanceof SandboxSettingsError).toBe(blocked);
+      if (thrown instanceof SandboxSettingsError) expect(thrown.findings).toEqual(findings);
+      if (!blocked) expect(parsed).toMatchObject({ filesystem: expect.any(Object), network: expect.any(Object) });
+    },
+  );
+});
+
+describe('inspectClaudeSettingsLayer: several findings', () => {
+  // `permissions` is written before `sandbox` and `ask` before `deny`, which is
+  // not the order the entries are translated in.
+  const raw = json({
+    permissions: { ask: ['Read'], deny: ['Grep', 'Bash(rm:*)', 'WebFetch(*)'] },
+    sandbox: { enabled: 'yes' },
+  });
+
+  test('every finding is returned, in file order, and the valid entries are still translated', () => {
+    const { findings, layer } = inspect(raw);
+    expect(findings.map((finding) => [finding.key, finding.index])).toEqual([
+      ['permissions.ask', 0],
+      ['permissions.deny', 0],
+      ['permissions.deny', 2],
+      ['sandbox.enabled', undefined],
+    ]);
+    expect(layer.bashRules.deny).toEqual(['rm:*']);
+  });
+
+  test('a list with a non-string element still reports its other entries', () => {
+    const { findings } = inspect(json({ permissions: { deny: ['WebFetch(*)', 1, 'Read()'] } }));
+    expect(findings.map((finding) => finding.index)).toEqual([0, 1, 2]);
+  });
+
+  test('the error carries all findings and names the first blocking one', () => {
+    const run = () => parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+    expect(run).toThrow('the deny rule "WebFetch(*)"');
+    expect(run).toThrow(SOURCE.filePath);
+  });
+});
+
+describe('inspectClaudeSettingsLayer: broken files', () => {
+  test.each([
+    ['a byte order mark', '﻿{}', 'a byte-order mark at 1:1', 1, 1],
+    ['a line comment', '{\n  // note\n  "a": 1\n}', 'a // comment at 2:3', 2, 3],
+    ['a block comment', '{ /* note\n */ }', 'a /* */ comment at 1:3', 1, 3],
+    ['an unterminated block comment', '{}\n/* note', 'a /* */ comment at 2:1', 2, 1],
+    ['a trailing comma in an object', '{\n  "a": 1,\n}', 'a trailing comma at 2:9', 2, 9],
+    ['a trailing comma in an array', '{"a": [1, ]}', 'a trailing comma at 1:9', 1, 9],
+    ['a trailing comma before a comment', '{"a": 1, // x\n}', 'a trailing comma at 1:8', 1, 8],
+    ['a comment in a CR-ended file', '{\r  // note\r  "a": 1\r}', 'a // comment at 2:3', 2, 3],
+    ['a trailing comma after a comment in a CR-ended file', '{\r"a": 1, // x\r}', 'a trailing comma at 2:7', 2, 7],
+    ['a trailing comma in a CRLF-ended file', '{\r\n  "a": 1,\r\n}', 'a trailing comma at 2:9', 2, 9],
+  ])('%s is named with its line and column', (_name, raw, named, line, column) => {
+    const [finding, ...rest] = inspect(raw).findings;
+    expect(rest).toEqual([]);
+    expect(finding).toMatchObject({ class: 'blocks', effect: BLOCKS, line, column });
+    expect(finding.problem).toStartWith('the file is not valid JSON; it has ');
+    expect(finding.problem).toContain(named);
+  });
+
+  test.each([
+    ['an unquoted value', '{"env": SECRETMARKER}'],
+    ['an unquoted value next to a trailing comma', '{\n  "env": SECRETMARKER,\n}'],
+  ])('%s: nothing of the file is in any finding field or in the error', (_name, raw) => {
+    const { findings } = inspect(raw);
+    expect(findings).toHaveLength(1);
+    expect(JSON.stringify(findings)).not.toContain('SECRETMARKER');
+    expect(new SandboxSettingsError(findings).message).not.toContain('SECRETMARKER');
+  });
+
+  test('every defect is named once, and the position is that of the earliest', () => {
+    const [finding] = inspect('﻿{\n"a": [1,],\n// one\n// two\n"b": 2,\n}').findings;
+    expect(finding.problem).toEndWith(
+      '; it has a byte-order mark at 1:1, a trailing comma at 2:8, a // comment at 3:1',
+    );
+    expect(finding).toMatchObject({ line: 1, column: 1 });
+    expect(finding.fix).toBe(
+      'Make the file plain JSON: save the file without a byte-order mark, remove the trailing commas, remove the comments.',
+    );
+  });
+
+  test('comment markers and commas inside strings are not defects', () => {
+    const [finding] = inspect('{"a": "// /* ,}", "b": "\\" ,]" x}').findings;
+    expect(finding.problem).toBe('the file is not valid JSON: syntax error');
+    expect(finding.line).toBeUndefined();
+    expect(finding.column).toBeUndefined();
+  });
+
+  test.each([
+    ['[]', 'an array'],
+    ['1', 'a number'],
+    ['"x"', 'a string'],
+    ['true', 'a boolean'],
+    ['null', 'null'],
+  ])('a top level of %s says what it is', (raw, what) => {
+    expect(inspect(raw).findings[0].problem).toBe(
+      `the file does not contain a JSON object: the top level is ${what}`,
+    );
+  });
+});
+
+describe('unresolvedSandboxResolution', () => {
+  test('keeps the findings of a settings error', () => {
+    const { findings } = inspectClaudeSettingsLayer('[]', PROJECT_ANCHORS, SOURCE);
+    const error = new SandboxSettingsError(findings);
+    expect(unresolvedSandboxResolution(error)).toEqual({ status: 'unresolved', reason: error.message, findings });
+  });
+
+  test('any other failure carries only its reason', () => {
+    expect(unresolvedSandboxResolution(new Error('boom'))).toEqual({ status: 'unresolved', reason: 'boom' });
+    expect(unresolvedSandboxResolution('text')).toEqual({ status: 'unresolved', reason: 'text' });
   });
 });

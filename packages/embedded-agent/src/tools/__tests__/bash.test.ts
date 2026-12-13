@@ -581,6 +581,16 @@ describe('bashTool', () => {
       await expectNoProcessSpawned(markerFile);
     });
 
+    it('ctx.bashRules absent -- answers with ctx.sandboxRefusalText when the server sent one', async () => {
+      const markerFile = path.join(locationPath, 'refusal-text-marker.txt');
+      const result = await bashTool.execute(
+        { command: `touch ${markerFile}` },
+        { locationPath, sandboxRefusalText: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.' },
+      );
+      expect(result).toEqual({ ok: false, result: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.' });
+      await expectNoProcessSpawned(markerFile);
+    });
+
     // --- Sandboxed branch (ctx.sandboxWrap.status === 'enabled') ---
     // The permission check runs BEFORE the sandbox-wrap branches, so a
     // blocked command must never reach `prepareSrtInvocation` / spawn the

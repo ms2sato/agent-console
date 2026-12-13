@@ -19,7 +19,12 @@ import type { UserRepository } from './repositories/user-repository.js';
 import type { SessionManager, WorkerReadinessConfig } from './services/session-manager.js';
 import type { runAsUser, SpawnAsUserFn } from './services/privilege-elevation.js';
 import type { EnsureMemoryDirFn } from './lib/memory-dir.js';
-import type { resolveEmbeddedAgentSandboxConfig } from './services/embedded-agent-sandbox-config.js';
+import type {
+  inspectEmbeddedAgentSandboxConfig,
+  resolveEmbeddedAgentSandboxConfig,
+} from './services/embedded-agent-sandbox-config.js';
+import { SandboxSettingsCheck } from './services/sandbox-settings-check.js';
+import { hookRefusalReporter } from './services/hook-refusal-reporter.js';
 import type { RepositoryManager } from './services/repository-manager.js';
 import type { NotificationManager } from './services/notifications/notification-manager.js';
 import type { AgentManager } from './services/agent-manager.js';
@@ -118,6 +123,7 @@ import { SqliteTodoRepository } from './repositories/sqlite-todo-repository.js';
 import { SqliteMcpServerPermissionRepository } from './repositories/sqlite-mcp-server-permission-repository.js';
 import { SqliteNotificationCursorRepository } from './repositories/sqlite-notification-cursor-repository.js';
 import { recordSessionsNeedingAttention } from './services/session-attention-recorder.js';
+import { SandboxSettingsNotifier } from './services/sandbox-settings-notifier.js';
 import { NotificationService as NotificationServiceClass } from './services/notification-service.js';
 
 const logger = createLogger('app-context');
@@ -289,6 +295,11 @@ export interface AppContext {
 
   /** Human TODO list repository (see docs/design/human-todo-list.md) */
   todoRepository: TodoRepository;
+
+  /** Writes the TODO item of a settings file that needs a fix. */
+  sandboxSettingsNotifier: SandboxSettingsNotifier;
+  /** Runs the settings checks whose findings {@link sandboxSettingsNotifier} records. */
+  sandboxSettingsCheck: SandboxSettingsCheck;
 
   /**
    * MCP server permission repository (epic #1636 Phase 5 PR-2,
@@ -609,7 +620,17 @@ export async function createAppContext(
   // Primed by SessionManager at lifecycle boundaries.
   const usernameLookup = new UsernameLookupService(userRepository);
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: options?.broadcastToApp ?? (() => {}),
+  });
+  const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier });
+  worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
+
   const sessionManager = await SessionManagerClass.create({
+    sandboxSettingsCheck,
     userMode,
     userRepository,
     sessionRepository,
@@ -762,6 +783,7 @@ export async function createAppContext(
   }, undefined, sessionManager, repositoryManager, userRepository);
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
+  conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
   sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
     await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
   });
@@ -929,6 +951,8 @@ export async function createAppContext(
     artifactRepository,
     bookmarkRepository,
     todoRepository,
+    sandboxSettingsNotifier,
+    sandboxSettingsCheck,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,
@@ -1046,6 +1070,12 @@ export interface CreateTestContextOptions {
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
   /**
+   * Test seam: the reader behind the background and on-demand settings checks.
+   * Defaults to a reader that reads nothing, so that the host's settings reach
+   * no test; a test of the real reader passes it here.
+   */
+  inspectSandboxSettingsFn?: typeof inspectEmbeddedAgentSandboxConfig;
+  /**
    * Test seam for the agent-worker readiness gate the resume digest waits on
    * (`SessionManager`'s `readiness` option); `undefined` keeps the production
    * constants. Test-context override only.
@@ -1060,6 +1090,14 @@ export interface CreateTestContextOptions {
   /** Callback to broadcast messages to app WebSocket clients (default: no-op). */
   broadcastToApp?: (msg: AppServerMessage) => void;
 }
+
+const inspectNoSandboxSettings: typeof inspectEmbeddedAgentSandboxConfig = async () => ({
+  findings: [],
+  config: null,
+  checkedFiles: [],
+  // Holds nothing, so that no existing item is taken for a removed drop-in.
+  managedSettingsDropInDir: '/test/no-managed-settings.d',
+});
 
 /**
  * Create an application context for tests.
@@ -1168,7 +1206,20 @@ export async function createTestContext(
   // Test contexts get a real cache backed by the in-memory UserRepository.
   const usernameLookup = new UsernameLookupService(userRepository);
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
+  });
+  const sandboxSettingsCheck = new SandboxSettingsCheck({
+    notifier: sandboxSettingsNotifier,
+    inspect: overrides?.inspectSandboxSettingsFn ?? inspectNoSandboxSettings,
+  });
+  worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
+
   const sessionManager = await SessionManagerClass.create({
+    sandboxSettingsCheck,
     userMode,
     userRepository,
     sessionRepository,
@@ -1278,6 +1329,7 @@ export async function createTestContext(
     userRepository,
     overrides?.resolveSandboxConfigFn,
   );
+  conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
   sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
     await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
   });
@@ -1355,6 +1407,8 @@ export async function createTestContext(
     artifactRepository,
     bookmarkRepository,
     todoRepository,
+    sandboxSettingsNotifier,
+    sandboxSettingsCheck,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,

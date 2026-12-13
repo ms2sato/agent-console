@@ -949,6 +949,22 @@ describe('SdkEngine — buildOptions: PreToolUse Bash permission gate (Layer 2 P
     });
   });
 
+  it('denies with deps.sandboxRefusalText when bashRules is undefined and the server sent a text', async () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, bashRules: undefined, sandboxRefusalText: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.' }));
+
+    const result = await firePreToolUseHook(captured.options, 'echo hello');
+
+    expect(result).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Refused: /w/.claude/settings.json cannot be applied (x: y). Fix: z.',
+      },
+    });
+  });
+
   it('defensively returns { continue: true } for a non-Bash tool_name reaching the callback directly', async () => {
     const { queryFn, captured } = makeFakeQuery([]);
     new SdkEngine(baseDeps({ queryFn, bashRules: { deny: ['*'], ask: [], allow: [] } }));

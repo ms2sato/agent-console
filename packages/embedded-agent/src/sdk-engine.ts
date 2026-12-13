@@ -580,6 +580,9 @@ export interface SdkEngineDeps {
    * defaults to empty rules.
    */
   bashRules?: { deny: string[]; ask: string[]; allow: string[] };
+  /** `init.sandboxRefusalText`: the hook's deny reason, in place of its fixed
+   * sentence, when {@link bashRules} is absent. */
+  sandboxRefusalText?: string;
 }
 
 /**
@@ -1041,6 +1044,7 @@ export class SdkEngine implements ClaudeSdkEngine {
                       hookEventName: 'PreToolUse',
                       permissionDecision: 'deny',
                       permissionDecisionReason:
+                        this.deps.sandboxRefusalText ??
                         "This agent's Bash permission policy could not be resolved; refusing to run this command.",
                     },
                   };
