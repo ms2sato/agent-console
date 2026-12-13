@@ -606,6 +606,7 @@ is restarted ungated while a sibling's conversion row is still stored.
 - A restart that switches another agent's worker to the builtin Claude Code agent is not marked while it restarts; when a conversion message is stored, the flush after the restart is still gated.
 - A restart of a terminal worker as an embedded agent is not marked. Rows stored for the worker stay stored until the session's next resume delivers them.
 - A restart in a session the gate cannot apply to is not marked.
+- In a shared session every builtin Claude Code restart is marked: notifications wait for the CLI to be ready, and a composer send is refused until the gate decision.
 - If the read fails every time (for example, a broken elevation setup), the hold does not end by itself: the rows stay stored, the todo stays open with the line above, and composer sends stay refused. The user can still type in the terminal. Nothing is delivered automatically after a number of failures, which would type into a dialog the server could not see.
 - After a server restart, held rows wait for the next resume or worker restart.
 - A held worker with nothing stored has no todo, but a composer send to it is still refused; the refusal text is the only notice.
