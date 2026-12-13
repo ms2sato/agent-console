@@ -24,7 +24,7 @@ import { registerJobHandlers } from '../../jobs/handlers.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import { SessionManager } from '../../services/session-manager.js';
 import { RepositoryManager } from '../../services/repository-manager.js';
-import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../../services/agent-manager.js';
+import { AgentManager } from '../../services/agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
 import { JsonSessionRepository } from '../../repositories/index.js';
 import { SqliteRepositoryRepository } from '../../repositories/sqlite-repository-repository.js';
@@ -453,30 +453,6 @@ describe('set_agent_parameters', () => {
       expect(readWorker(b.sessionId, b.workerId).reasoningEffort).toBeNull();
     },
   );
-
-  it('refuses a TERMINAL-agent caller with a classified message naming the alternative', async () => {
-    const owner = await userRepository.upsertByOsUid(9004, 'terminal-owner', '/home/terminal-owner');
-    const session = await sessionManager.createSession(
-      { type: 'quick', locationPath: TEST_REPO_PATH, agentId: CLAUDE_CODE_AGENT_ID },
-      { createdBy: owner.id },
-    );
-    const agentWorker = session.workers.find((w) => w.type === 'agent')!;
-    const token = registry.mint({ sessionId: session.id, workerId: agentWorker.id, userId: owner.id });
-
-    const response = await callTool(
-      app,
-      mcpSessionId,
-      'set_agent_parameters',
-      { sessionId: session.id, workerId: agentWorker.id, reasoningEffort: 'high' },
-      nextId++,
-      authHeader(token),
-    );
-
-    expect(response.result?.isError).toBe(true);
-    const data = parseToolResult(response) as { error: string };
-    expect(data.error).toContain('terminal agents have no runtime parameter path');
-    expect(data.error).toContain('restart with a model instead');
-  });
 
   it('reports a session that does not exist rather than silently succeeding', async () => {
     const { sessionId, workerId, userId } = await createEmbeddedWorker();

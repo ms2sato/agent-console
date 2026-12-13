@@ -204,6 +204,18 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('toPublicWorker: terminal agent model override (Issue #2410)', () => {
+    it('carries the override when set and omits the field when there is none', () => {
+      const worker = createTestAgentWorker();
+      expect(workerManager.toPublicWorker(worker)).not.toHaveProperty('model');
+
+      worker.model = 'opus-x';
+      worker.reasoningEffort = 'high';
+
+      expect(workerManager.toPublicWorker(worker)).toMatchObject({ model: 'opus-x', reasoningEffort: 'high' });
+    });
+  });
+
   describe('initializeTerminalWorker', () => {
     it('should create a terminal worker with pty: null', () => {
       const worker = createTestTerminalWorker();

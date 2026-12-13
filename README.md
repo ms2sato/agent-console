@@ -14,6 +14,7 @@ A web application for managing multiple AI coding agent instances running in dif
 - **Browser-based Terminal**: Full terminal access via [xterm.js](https://xtermjs.org) - no need for separate terminal windows
 - **Session Persistence**: Sessions continue running even when you close the browser tab (tmux-like behavior)
 - **Multiple Workers per Session**: Run agent, terminal, git-diff, file-viewer and (experimental) embedded-agent workers side-by-side within a single session
+- **Change a Terminal Agent's Model**: For an agent whose command template takes a model, the session settings menu's "Model..." item (below Restart) stores a model for the worker, applied the next time it starts (resume or restart) without touching the running process; the status bar shows the stored value of such an agent's worker
 - **Inter-worker Messaging**: Send messages between workers in the same session via an embedded message panel
 - **Git Worktree Integration**: Create and delete git worktrees directly from the UI; add a repository by cloning from a URL (optionally as a bare repository) or by registering an existing path; a repository's display name can be edited later (repository edit screen or the `update_repository` MCP tool) without moving its directory or changing what `{{REPO}}` resolves to
 - **Diff Review with Annotations**: A git-diff worker shows a worktree's changes; agents can push review annotations that appear in the diff in real time, and the Review page lists pending reviews

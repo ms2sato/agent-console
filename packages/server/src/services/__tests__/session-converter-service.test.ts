@@ -457,6 +457,23 @@ describe('SessionConverterService', () => {
       }
     });
 
+    it('carries a terminal agent worker\'s stored model override, and omits it when there is none (Issue #2410)', () => {
+      const persisted = buildPersistedQuickSession({
+        id: 'ps-model',
+        serverPid: null,
+        workers: [
+          buildPersistedAgentWorker({ id: 'pw-set', model: 'opus-x', reasoningEffort: 'high' }),
+          buildPersistedAgentWorker({ id: 'pw-unset', model: null, reasoningEffort: null }),
+        ],
+      });
+
+      const [set, unset] = service.persistedToPublicSession(persisted).workers;
+
+      expect(set).toMatchObject({ model: 'opus-x', reasoningEffort: 'high' });
+      expect(unset).not.toHaveProperty('model');
+      expect(unset).not.toHaveProperty('reasoningEffort');
+    });
+
     it('converts a persisted quick session with terminal worker', () => {
       const persisted = buildPersistedQuickSession({
         id: 'ps-2',

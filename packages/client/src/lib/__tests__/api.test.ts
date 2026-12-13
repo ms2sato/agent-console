@@ -12,6 +12,7 @@ import {
   restartWorkerAsEmbeddedAgent,
   restartAllAgentWorkers,
   updateEmbeddedAgentWorker,
+  updateTerminalAgentWorker,
   renameWorker,
   setMcpServerPermissions,
   fetchRepositories,
@@ -216,6 +217,22 @@ function expectAcceptedByWireSchema(body: unknown): void {
 describe('API Client', () => {
   beforeEach(() => {
     mockFetch.mockReset();
+  });
+
+  describe('updateTerminalAgentWorker', () => {
+    it('PATCHes the worker with the given fields, keeping null', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ error: 'busy', code: 'session_conversion_conflict' }, { status: 409, ok: false }),
+      );
+
+      // The thrown error keeps the code, which the dialog branches on.
+      await bunExpect(updateTerminalAgentWorker('s1', 'w1', { model: null })).rejects.toMatchObject({
+        status: 409,
+        code: 'session_conversion_conflict',
+      });
+      expect(getLastFetchUrl()).toBe('/api/sessions/s1/workers/w1');
+      expect(getLastFetchMethod()).toBe('PATCH');
+    });
   });
 
   describe('file viewer fetchers', () => {

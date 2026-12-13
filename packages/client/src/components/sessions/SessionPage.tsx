@@ -24,6 +24,7 @@ import { useSessionPageState, type PageState } from './hooks/useSessionPageState
 import { getActivityStateLabel, getConnectionStatusColor, getConnectionStatusText } from './sessionStatus';
 import { getTabDotColor, isCloseableTabType, getWorkerTypeLabel, showsActivityBadge } from './tabAppearance';
 import { TabLabel } from './TabLabel';
+import { TerminalAgentModelLine } from './TerminalAgentModelLine';
 import { getNextTabIndex } from './tabKeyboardNavigation';
 import { extractRestartableSession, executeWorkerRestart } from './workerRestart';
 import { sendPtyWorkerMessage, escapePtyWorker } from './messagePanelHandlers';
@@ -723,6 +724,7 @@ function SessionPageBody({
   const repositoryId = getRepositoryId(session);
 
   const activeTab = tabs.find(t => t.id === activeTabId);
+  const activeWorker = session.workers.find(w => w.id === activeTabId);
 
   const shouldStripScrollback = resolveShouldStripScrollback(session.workers, activeTabId, agents);
   // Compaction: resolved so EmbeddedAgentWorkerView can look up the
@@ -1034,6 +1036,7 @@ function SessionPageBody({
         >
           {formatPath(session.locationPath)}
         </span>
+        {activeWorker?.type === 'agent' && <TerminalAgentModelLine worker={activeWorker} />}
         {/* Activity state indicator (agent and embedded-agent tabs) */}
         {activeTab && showsActivityBadge(activeTab.workerType) && activityState !== 'unknown' && (
           <span className={`text-xs px-2 py-0.5 rounded font-medium ${

@@ -29,7 +29,7 @@ export const UI_AGENT_OPERATIONS = {
   },
   setWorkerParameters: {
     exposed: true,
-    via: 'EmbeddedAgentWorkerView "Model and effort" disclosure',
+    via: 'EmbeddedAgentWorkerView "Model and effort" disclosure; TerminalAgentModelDialog (session settings "Model..." item)',
   },
   decideMcpServerPermissions: {
     exposed: true,

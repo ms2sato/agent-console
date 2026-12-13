@@ -221,6 +221,23 @@ export const UpdateEmbeddedAgentWorkerRequestSchema = v.pipe(
 );
 
 /**
+ * Schema for updating a terminal agent worker's parameter override, served by
+ * the same PATCH route as the embedded schema above (the route picks by worker
+ * type). Absent = keep, `null` = clear. Values are trimmed and validated by the
+ * server's writer, not here.
+ */
+export const UpdateTerminalAgentWorkerRequestSchema = v.pipe(
+  v.strictObject({
+    model: v.optional(v.nullable(v.string())),
+    reasoningEffort: v.optional(v.nullable(v.string())),
+  }),
+  v.check(
+    (body) => Object.keys(body).length > 0,
+    'at least one of model, reasoningEffort is required',
+  ),
+);
+
+/**
  * Schema for restarting a PTY agent worker as another PTY agent worker
  * (today's only restart shape, unchanged). `agentId` absent keeps the
  * worker's current agent; `continueConversation` controls whether the

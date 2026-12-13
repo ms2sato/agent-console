@@ -12,6 +12,7 @@ import {
 import { restartAgentWorker, restartWorkerAsEmbeddedAgent, getSession } from '../../lib/api';
 import { UnifiedAgentSelector, useResolvedEmbeddedAgentId, type AgentSelection } from '../AgentSelector';
 import { useResolvedAgentId } from '../../hooks/useAgents';
+import { findRestartTargetWorker } from './restart-target';
 
 export interface RestartSessionDialogProps {
   open: boolean;
@@ -127,7 +128,7 @@ export function RestartSessionDialog({
       if (!session) {
         throw new Error('Session not found');
       }
-      const worker = session.workers.find((w) => w.type === 'agent' || w.type === 'embedded-agent');
+      const worker = findRestartTargetWorker(session.workers);
       if (!worker) {
         throw new Error('No agent worker found');
       }

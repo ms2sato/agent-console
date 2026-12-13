@@ -7517,10 +7517,11 @@ describe('MCP Server Tools', () => {
   // set_agent_parameters: registration in this createMcpApp wiring
   // (agent-surface.md Phase 3)
   //
-  // Full behavior coverage (the own-worker guard, the tokenless refusal, the
-  // terminal-caller classification, Ruling 4 at the wire) lives in the
-  // dedicated __tests__/set-agent-parameters.test.ts, mirroring the artifact
-  // and bookmark tools' own splits. This is only a wiring check.
+  // Full behavior coverage (the own-worker guard, the tokenless refusal,
+  // Ruling 4 at the wire) lives in the dedicated
+  // __tests__/set-agent-parameters.test.ts, mirroring the artifact and
+  // bookmark tools' own splits. Here: a wiring check, and the refusal for a
+  // worker that is not an embedded agent.
   // ===========================================================================
 
   describe('set_agent_parameters: registration (mcp-server.ts wiring)', () => {
@@ -7552,6 +7553,55 @@ describe('MCP Server Tools', () => {
         'workerId',
       ]);
     });
+  });
+
+  describe('set_agent_parameters: refusal for a non-embedded worker', () => {
+    /** Call the tool as `type`'s own worker, with a verified identity for it. */
+    async function refusalFor(type: 'agent' | 'terminal' | 'git-diff'): Promise<string> {
+      const owner = await userRepository.upsertByOsUid(9005, 'plain-owner', '/home/plain-owner');
+      const session = await sessionManager.createSession(
+        { type: 'quick', locationPath: TEST_REPO_PATH, agentId: 'claude-code-builtin' },
+        { createdBy: owner.id },
+      );
+      const worker =
+        type === 'terminal'
+          ? (await sessionManager.createWorker(session.id, { type }))!
+          : session.workers.find((w) => w.type === type)!;
+      const registry = new McpTokenRegistry();
+      const token = registry.mint({ sessionId: session.id, workerId: worker.id, userId: owner.id });
+      await remountMcpApp({ mcpTokenRegistry: registry });
+
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'set_agent_parameters',
+        { sessionId: session.id, workerId: worker.id, reasoningEffort: 'high' },
+        nextId++,
+        { Authorization: `Bearer ${token}` },
+      );
+
+      expect(response.result?.isError).toBe(true);
+      return (parseToolResult(response) as { error: string }).error;
+    }
+
+    it('points a terminal agent worker at its stored model setting', async () => {
+      const error = await refusalFor('agent');
+
+      expect(error).toContain('terminal agents have no runtime parameter path');
+      expect(error).toContain('PATCH /api/sessions/:sessionId/workers/:workerId');
+      expect(error).toContain('applies the next time the worker starts');
+    });
+
+    it.each(['terminal', 'git-diff'] as const)(
+      'refuses a %s worker without pointing at a model setting it does not have',
+      async (type) => {
+        const error = await refusalFor(type);
+
+        expect(error).toContain(`is a ${type} worker: only embedded-agent and terminal agent workers`);
+        expect(error).not.toContain('PATCH');
+        expect(error).not.toContain('Model...');
+      },
+    );
   });
 
   // ===========================================================================

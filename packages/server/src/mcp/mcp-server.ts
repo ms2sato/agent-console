@@ -4426,12 +4426,16 @@ export function createMcpApp(deps: McpDependencies): Hono {
           return errorResult(`Worker ${workerId} not found in session ${sessionId}`);
         }
         if (worker.type !== 'embedded-agent') {
-          // Classified rather than a generic "wrong worker type": the caller
-          // is a real agent that simply has no runtime parameter path, and
-          // the actionable alternative is a restart.
+          // Classified rather than a generic "wrong worker type". A terminal
+          // agent has no runtime parameter path but does store a model for its
+          // next start, so only it is pointed there.
           return errorResult(
-            `Worker ${workerId} is a ${worker.type} worker: terminal agents have no runtime parameter path; ` +
-              'restart with a model instead.',
+            worker.type === 'agent'
+              ? `Worker ${workerId} is a ${worker.type} worker: terminal agents have no runtime parameter path. ` +
+                  `Set the model in the worker's UI (session settings menu, "Model...") or with ` +
+                  'PATCH /api/sessions/:sessionId/workers/:workerId; it applies the next time the worker starts.'
+              : `Worker ${workerId} is a ${worker.type} worker: only embedded-agent and terminal agent workers ` +
+                  'have model parameters.',
           );
         }
 

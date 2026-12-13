@@ -968,6 +968,18 @@ describe('WorkerLifecycleManager', () => {
       }
     });
 
+    it('keeps the creation-time rule: an empty model on an agent without the placeholder is refused (Issue #2410 shares this validator)', async () => {
+      const session = createTestSession();
+      sessions.set(session.id, session);
+      const lifecycleWithStub = new WorkerLifecycleManager(
+        createDeps({ getAgentParameterCapabilitiesImpl: () => ({ model: false, reasoningEffort: false }) }),
+      );
+
+      await expect(
+        lifecycleWithStub.createWorker(session.id, { type: 'agent', agentId: capableAgentId, model: '' }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    });
+
     it(
       'single-writer pin: validation follows the (possibly DI-overridden) capability accessor, not an ' +
         'independent re-scan of agent.commandTemplate -- reach measured: this test fails (does not reject) ' +

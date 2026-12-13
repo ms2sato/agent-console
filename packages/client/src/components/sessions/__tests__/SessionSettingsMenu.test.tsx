@@ -160,6 +160,34 @@ describe('SessionSettingsMenu', () => {
     });
   });
 
+  describe('Model...', () => {
+    async function openMenu() {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Session settings' }));
+      });
+    }
+
+    it('hides the item unless the caller offers it', async () => {
+      renderMenu();
+      await openMenu();
+      expect(screen.queryByRole('button', { name: 'Model...' })).toBeNull();
+    });
+
+    it('sits directly below Restart Session and reports "model"', async () => {
+      const onMenuAction = mock(() => {});
+      renderMenu({ showModel: true, onMenuAction });
+      await openMenu();
+
+      const labels = screen.getAllByRole('button').map((b) => b.textContent ?? '');
+      const restart = labels.findIndex((l) => l.includes('Restart Session'));
+      expect(restart).toBeGreaterThan(-1);
+      expect(labels[restart + 1]).toContain('Model...');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Model...' }));
+      expect(onMenuAction).toHaveBeenCalledWith('model');
+    });
+  });
+
   describe('pauseDisabled (Issue #1247)', () => {
     it('disables the Pause menu entry and does not fire onMenuAction when clicked', async () => {
       const onMenuAction = mock(() => {});

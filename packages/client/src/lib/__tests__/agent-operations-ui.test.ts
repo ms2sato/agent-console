@@ -42,6 +42,11 @@ describe('UI_AGENT_OPERATIONS', () => {
     }
   });
 
+  test('setWorkerParameters names the terminal agent control too', () => {
+    expect(UI_AGENT_OPERATIONS.setWorkerParameters.via).toContain('TerminalAgentModelDialog');
+    expect(componentFileExists('TerminalAgentModelDialog.tsx')).toBe(true);
+  });
+
   test('exposed entries referencing a specific component file point at a file that actually exists', () => {
     // Cross-check for `via` claims that name a specific component file, so
     // a future rename doesn't silently leave a stale claim. Only checks

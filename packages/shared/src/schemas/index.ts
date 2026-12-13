@@ -104,6 +104,7 @@ export {
   CreateWorkerRequestSchema,
   RestartWorkerRequestSchema,
   UpdateEmbeddedAgentWorkerRequestSchema,
+  UpdateTerminalAgentWorkerRequestSchema,
   SetMcpServerPermissionsRequestSchema,
   // Internal types for server-side worker creation
   type CreateAgentWorkerParams,
