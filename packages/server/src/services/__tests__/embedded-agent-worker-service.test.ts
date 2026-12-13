@@ -8248,6 +8248,50 @@ describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', ()
     expect(h.session.initialPromptDelivered as boolean | undefined).toBe(true);
   });
 
+  /** The exit is observed while stdout is still open, so the exit is not handled yet. */
+  async function exitObservedWorker() {
+    const h = setup({ everActivated: true });
+    await h.service.activate(h.sessionId, h.workerId);
+    h.fake.resolveExitCode(1);
+    await waitFor(() => getRuntimesForTest(h.service).get(h.workerId)!.exitObserved);
+    const writesBefore = h.fake.stdinWrites.length;
+    return { h, writesBefore };
+  }
+
+  it('a human message after an observed exit is refused, not written, not persisted and claims no turn', async () => {
+    const { h, writesBefore } = await exitObservedWorker();
+
+    const result = await h.service.sendUserMessage(h.sessionId, h.workerId, 'too late');
+
+    expect(result).toEqual({ ok: false, code: 'STOPPING', error: STOPPING_TEXT } as never);
+    expect(h.fake.stdinWrites.length).toBe(writesBefore);
+    expect(userRows(h.bufferOutput)).toEqual([]);
+    expect(getRuntimesForTest(h.service).get(h.workerId)!.turnActive).toBe(false);
+    h.fake.simulateExit(1);
+    await waitFor(() => h.globalExit.mock.calls.length === 1);
+  });
+
+  it('a notification after an observed exit is queued, not written, and dropped with the warn at the exit', async () => {
+    const { h, writesBefore } = await exitObservedWorker();
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('after-exit'));
+
+      expect(result).toEqual({ ok: true, queued: true });
+      expect(h.fake.stdinWrites.length).toBe(writesBefore);
+      expect(userRows(h.bufferOutput)).toEqual([]);
+
+      h.fake.simulateExit(1);
+      await waitFor(() => h.globalExit.mock.calls.length === 1);
+      const drops = warnSpy.mock.calls.filter((c) => String(c[1]) === 'Clearing pending notification queue on exit');
+      expect(drops).toHaveLength(1);
+      expect(drops[0][0]).toMatchObject({ count: 1 });
+      expect(h.service.getHeldNotificationCount(h.workerId)).toBe(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   // Unchanged behavior: a turn still active decides before the stop does.
   it('boundary: with a turn active, a human message is still TURN_IN_PROGRESS and a notification still queues', async () => {
     const { h, child } = await idleWorker();
