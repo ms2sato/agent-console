@@ -69,6 +69,7 @@ import { JsonSessionRepository } from '@agent-console/server/src/repositories/in
 import { McpTokenRegistry } from '@agent-console/server/src/mcp/mcp-auth';
 import { defaultRepositoryLookup, defaultRepositoryEnvLookup } from '@agent-console/server/src/__tests__/utils/repository-lookup-mock';
 import { setupWebSocketRoutes } from '@agent-console/server/src/websocket/routes';
+import { createIdlePrepareState } from '@agent-console/server/src/websocket/__tests__/ws-test-helpers';
 import type { AppContext } from '@agent-console/server/src/app-context';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '@agent-console/server/src/services/privilege-elevation';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '@agent-console/server/src/__tests__/utils/fake-spawn-as-user';
@@ -237,7 +238,7 @@ describe('Client-Server Boundary: /compact console-slash-command interception (#
     const repositoryManager = await RepositoryManager.create({ repository: new SqliteRepositoryRepository(db), jobQueue });
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
 
-    const appContext = { sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode } as unknown as AppContext;
+    const appContext = { sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, conversionPrepareState: createIdlePrepareState() } as unknown as AppContext;
 
     const app = new Hono();
     const upgradeWebSocket = (handlerFactory: WebSocketHandlerFactory) => {

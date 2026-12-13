@@ -349,6 +349,7 @@ describe('SessionSettings', () => {
           },
         ],
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy',
       };
     }
@@ -372,6 +373,7 @@ describe('SessionSettings', () => {
           },
         ],
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy',
       };
     }
@@ -501,6 +503,7 @@ describe('SessionSettings - Convert to shared session visibility', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
       repositoryId: 'test-repo-id',
@@ -582,6 +585,7 @@ describe('SessionSettings - Convert to shared session visibility', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
     };
@@ -624,6 +628,28 @@ describe('SessionSettings - Convert to shared session visibility', () => {
     expect(onRequestConvertToShared).toHaveBeenCalledWith({
       sharedAccountUsername: 'team-shared',
       sessionTitle: 'My session',
+      hasAgentWorker: false,
     });
+  });
+
+  it('tells the page that the session has an agent worker to prepare', async () => {
+    const onRequestConvertToShared = mock(() => {});
+    const session = worktreeSession({
+      workers: [
+        { id: 'w1', name: 'Claude', type: 'agent', agentId: 'claude-code-builtin', activated: true, createdAt: '2026-01-01T00:00:00Z' },
+      ],
+    });
+    await renderWithRouterAndContext(
+      <SessionSettings {...baseProps} session={session} onRequestConvertToShared={onRequestConvertToShared} />,
+      createMockDeletionTasks(),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByText('Convert to shared session...'));
+    });
+    expect(onRequestConvertToShared).toHaveBeenCalledWith(expect.objectContaining({ hasAgentWorker: true }));
   });
 });

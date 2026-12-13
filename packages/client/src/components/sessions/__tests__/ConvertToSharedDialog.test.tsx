@@ -13,7 +13,7 @@ interface PendingRequest {
 }
 let pending: PendingRequest[] = [];
 const mockFetch = mock(
-  () =>
+  (_input: string | URL | Request) =>
     new Promise<Response>((resolve, reject) => {
       pending.push({
         respond: (status, body) =>
@@ -41,6 +41,7 @@ const session = completeWireBody({
     type: 'worktree',
     id: 'session-1',
     isShared: true,
+    prepareForConversion: null,
     repositoryId: 'repo-1',
     repositoryName: 'repo',
     worktreeId: 'feat/x',
@@ -91,6 +92,7 @@ function renderDialog(props: Partial<ConvertToSharedDialogProps> = {}) {
         sessionId="session-1"
         sessionTitle="My session"
         sharedAccountUsername="team-shared"
+        hasAgentWorker={false}
         {...props}
       />
     </QueryClientProvider>,
@@ -610,6 +612,108 @@ describe('ConvertToSharedDialog', () => {
         pending = [];
       }
       expect(headlines.size).toBe(cases.length);
+    });
+  });
+
+  describe('with an agent worker (prepare)', () => {
+    const HEADING = 'The agent could not be asked to prepare';
+    const entry = {
+      startedAt: '2026-01-02T00:00:00Z',
+      workerId: 'w1',
+      wakeupCount: 0,
+      runProcessCount: 0,
+      ready: false,
+    };
+
+    it('confirming asks the agent to prepare, not to convert, and closes the dialog', async () => {
+      const { onOpenChange } = renderDialog({ hasAgentWorker: true });
+      await clickConvert();
+      const [input] = mockFetch.mock.calls[0];
+      const url = input instanceof Request ? input.url : String(input);
+      expect(url).toContain('/api/sessions/session-1/convert-to-shared/prepare');
+      expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+      expect(onOpenChange).not.toHaveBeenCalled();
+
+      await answer(200, { prepareForConversion: entry });
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    const AGENT_SENTENCE =
+      'The agent is first asked to stop background processes and delete conditional wakeups. You can cancel before converting.';
+
+    const WAKEUP_BULLET = 'Conditional wakeups are cancelled and must be created again.';
+
+    it('says that the agent is asked first, in place of the wakeup bullet, only with an agent worker', () => {
+      renderDialog({ hasAgentWorker: true });
+      expect(screen.getByText(AGENT_SENTENCE)).toBeTruthy();
+      expect(screen.queryByText(WAKEUP_BULLET)).toBeNull();
+      cleanup();
+      renderDialog();
+      expect(screen.queryByText(AGENT_SENTENCE)).toBeNull();
+      expect(screen.getByText(WAKEUP_BULLET)).toBeTruthy();
+    });
+
+    it('a null answer keeps the dialog open in its no-agent form, and the second confirm converts', async () => {
+      const { onOpenChange } = renderDialog({ hasAgentWorker: true });
+      const urls = () =>
+        mockFetch.mock.calls.map(([input]) =>
+          input instanceof Request ? input.url : String(input),
+        );
+
+      await clickConvert();
+      await answer(200, { prepareForConversion: null });
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(screen.queryByText(AGENT_SENTENCE)).toBeNull();
+      expect(screen.getByText('Conditional wakeups are cancelled and must be created again.')).toBeTruthy();
+      expect(urls()).toHaveLength(1);
+      expect(urls()[0].endsWith('/convert-to-shared/prepare')).toBe(true);
+
+      await clickConvert();
+      expect(urls()).toHaveLength(2);
+      expect(urls()[1].endsWith('/convert-to-shared')).toBe(true);
+      await answer(200, { outcome: 'converted', ...session, ...report });
+      expect(await screen.findByText('Converted. This session now runs as team-shared.')).toBeTruthy();
+    });
+
+    it('sends prepare once for a double click', async () => {
+      renderDialog({ hasAgentWorker: true });
+      const confirm = screen.getByRole('button', { name: 'Convert to shared session' });
+      await act(async () => {
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await answer(200, { prepareForConversion: entry });
+    });
+
+    it('conversion_prepare_failed: its own heading and the server reason, with no conversion text', async () => {
+      const { onOpenChange } = renderDialog({ hasAgentWorker: true });
+      await clickConvert();
+      await answer(409, { error: 'the worker is not running', code: 'conversion_prepare_failed' });
+
+      const region = await screen.findByRole('status');
+      expect(region.textContent).toBe(`${HEADING}the worker is not running`);
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+    });
+
+    it('a static refusal reads as the conversion\u2019s refusal', async () => {
+      renderDialog({ hasAgentWorker: true });
+      await clickConvert();
+      await answer(400, { error: 'resume the session first' });
+
+      expect(await screen.findByText('The session was not converted.')).toBeTruthy();
+      expect(screen.getByText('resume the session first')).toBeTruthy();
+      expect(screen.queryByText(HEADING)).toBeNull();
+    });
+
+    it('a 409 conflict keeps the existing conflict text', async () => {
+      renderDialog({ hasAgentWorker: true });
+      await clickConvert();
+      await answer(409, { error: 'busy', code: 'session_conversion_conflict' });
+
+      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
     });
   });
 });

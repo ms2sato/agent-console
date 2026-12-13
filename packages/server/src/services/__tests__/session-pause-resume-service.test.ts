@@ -2224,4 +2224,17 @@ describe('SessionPauseResumeService', () => {
       });
     });
   });
+
+  describe("the lock held for a conversion 'prepare'", () => {
+    it('excludes a conversion and a deletion until released', () => {
+      const service = new SessionPauseResumeService(createMockDeps());
+
+      expect(service.acquireLifecycleLock('session-1', 'prepare')).toBe(true);
+      expect(service.peekLifecycleLockHolder('session-1')).toBe('prepare');
+      expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
+      expect(service.acquireDeletionLock('session-1')).toBe(false);
+      service.releaseLifecycleLock('session-1');
+      expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
+    });
+  });
 });

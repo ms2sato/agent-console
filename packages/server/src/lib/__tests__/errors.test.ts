@@ -11,6 +11,7 @@ import {
   SessionAlreadySharedError,
   SessionConversionConflictError,
   ConversionNotCompletedError,
+  ConversionPrepareFailedError,
 } from '../errors.js';
 
 describe('Error Classes', () => {
@@ -194,6 +195,19 @@ describe('Error Classes', () => {
       expect(error.code).toBe('conversion_not_completed');
       expect(error.name).toBe('ConversionNotCompletedError');
       expect(error.message).toBe('The conversation could not be copied');
+      expect(error.cause).toBe(cause);
+    });
+  });
+
+  describe('ConversionPrepareFailedError', () => {
+    it('is a 409 with its own code, says why and keeps the cause', () => {
+      const cause = new Error('pty');
+      const error = new ConversionPrepareFailedError('PTY write rejected', { cause });
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('conversion_prepare_failed');
+      expect(error.message).toBe('PTY write rejected');
       expect(error.cause).toBe(cause);
     });
   });

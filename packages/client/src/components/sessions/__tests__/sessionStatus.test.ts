@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { getConnectionStatusColor, getConnectionStatusText } from '../sessionStatus';
+import { getActivityStateLabel, getConnectionStatusColor, getConnectionStatusText } from '../sessionStatus';
 
 const exitInfo = { code: 1, signal: null };
 
@@ -28,5 +28,13 @@ describe('Session status helpers', () => {
 
   it('renders exit details regardless of worker type', () => {
     expect(getConnectionStatusText('exited', 'idle', exitInfo, 'terminal')).toBe('Exited (code: 1)');
+  });
+});
+
+describe('getActivityStateLabel', () => {
+  it('labels each known activity state', () => {
+    expect(getActivityStateLabel('asking')).toBe('Waiting for input');
+    expect(getActivityStateLabel('active')).toBe('Working...');
+    expect(getActivityStateLabel('idle')).toBe('Idle');
   });
 });

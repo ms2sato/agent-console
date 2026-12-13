@@ -8,6 +8,8 @@ import { EmbeddedAgentWorkerView } from '../workers/EmbeddedAgentWorkerView';
 import { AddAgentWorkerMenu } from './AddAgentWorkerMenu';
 import { SessionSettings } from '../SessionSettings';
 import { ConvertToSharedDialog } from './ConvertToSharedDialog';
+import { ConversionPrepareBanner } from './ConversionPrepareBanner';
+import { useBannerConversion, type BannerConversion } from './hooks/useBannerConversion';
 import type { ConvertToSharedRequest } from './convertToShared';
 import { QuickSessionSettings } from '../QuickSessionSettings';
 import { ErrorDialog, useErrorDialog } from '../ui/error-dialog';
@@ -19,7 +21,7 @@ import { formatPath } from '../../lib/path';
 import { useWorkerRouting } from './hooks/useWorkerRouting';
 import { useTabManagement } from './hooks/useTabManagement';
 import { useSessionPageState, type PageState } from './hooks/useSessionPageState';
-import { getConnectionStatusColor, getConnectionStatusText } from './sessionStatus';
+import { getActivityStateLabel, getConnectionStatusColor, getConnectionStatusText } from './sessionStatus';
 import { getTabDotColor, isCloseableTabType, getWorkerTypeLabel, showsActivityBadge } from './tabAppearance';
 import { TabLabel } from './TabLabel';
 import { getNextTabIndex } from './tabKeyboardNavigation';
@@ -226,16 +228,25 @@ export function resolveShouldStripScrollback(
 }
 
 /**
- * Owns the convert-to-shared dialog. The page body below is replaced by the
- * paused state while a conversion pauses and resumes the session, which
- * unmounts everything in it; the dialog (and the result it is showing) has to
- * live above that to survive.
+ * Owns the convert-to-shared dialog and the conversion started from the prepare
+ * banner. The page body below is replaced by the paused state while a conversion
+ * pauses and resumes the session, which unmounts everything in it; the dialog and
+ * the banner's request (and the result each is showing) have to live above that
+ * to survive.
  */
 export function SessionPage(props: SessionPageProps) {
   const [convertRequest, setConvertRequest] = useState<ConvertToSharedRequest | null>(null);
+  const bannerConversion = useBannerConversion(props.sessionId);
   return (
     <>
-      <SessionPageBody {...props} onRequestConvertToShared={setConvertRequest} />
+      <SessionPageBody
+        {...props}
+        bannerConversion={bannerConversion}
+        onRequestConvertToShared={(request) => {
+          bannerConversion.dismiss();
+          setConvertRequest(request);
+        }}
+      />
       <ConvertToSharedDialog
         key={props.sessionId}
         open={convertRequest !== null}
@@ -245,6 +256,7 @@ export function SessionPage(props: SessionPageProps) {
         sessionId={props.sessionId}
         sessionTitle={convertRequest?.sessionTitle}
         sharedAccountUsername={convertRequest?.sharedAccountUsername ?? null}
+        hasAgentWorker={convertRequest?.hasAgentWorker ?? false}
       />
     </>
   );
@@ -253,8 +265,12 @@ export function SessionPage(props: SessionPageProps) {
 function SessionPageBody({
   sessionId,
   workerId: urlWorkerId,
+  bannerConversion,
   onRequestConvertToShared,
-}: SessionPageProps & { onRequestConvertToShared: (request: ConvertToSharedRequest) => void }) {
+}: SessionPageProps & {
+  bannerConversion: BannerConversion;
+  onRequestConvertToShared: (request: ConvertToSharedRequest) => void;
+}) {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [exitInfo, setExitInfo] = useState<{ code: number; signal: string | null } | undefined>();
   const { errorDialogProps, showError } = useErrorDialog();
@@ -477,6 +493,14 @@ function SessionPageBody({
     }
   }, [sessionId, state, updateTabsFromSession, showError]);
 
+  const prepareBanner = 'session' in state ? (
+    <ConversionPrepareBanner
+      session={state.session}
+      workerActivityStates={workerActivityStates}
+      conversion={bannerConversion}
+    />
+  ) : null;
+
   // Loading state
   if (state.type === 'loading' || state.type === 'restarting') {
     return (
@@ -550,53 +574,56 @@ function SessionPageBody({
     };
 
     return (
-      <div className="flex-1 min-h-0 overflow-y-auto flex justify-center">
-        <div className="card text-center max-w-md my-auto">
-          <h2 className="text-xl font-semibold mb-4 text-red-400 flex items-center justify-center gap-2">
-            <AlertCircleIcon className="w-5 h-5" />
-            Session Unrecoverable
-          </h2>
-          <p className="text-gray-400 mb-2">
-            This session&apos;s data path metadata is invalid and it cannot be used.
-            Please delete it and create a new session.
-          </p>
-          <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
-            {formatPath(state.session.locationPath)}
-          </p>
-          <div className="text-left mb-6">
-            <p className="text-sm font-semibold text-gray-300 mb-1">{SESSION_DELETE_REMOVES_HEADING}</p>
-            <ul className="text-sm text-gray-400 list-disc list-inside mb-3">
-              {SESSION_DELETE_REMOVES.map((sentence) => (
-                <li key={sentence}>{sentence}</li>
-              ))}
-            </ul>
-            <p className="text-sm font-semibold text-gray-300 mb-1">{SESSION_DELETE_KEEPS_HEADING}</p>
-            <ul className="text-sm text-gray-400 list-disc list-inside mb-3">
-              {SESSION_DELETE_KEEPS.map((sentence) => (
-                <li key={sentence}>{sentence}</li>
-              ))}
-            </ul>
-            <p className="text-xs text-gray-500">{SESSION_DELETE_UNRESOLVED_NOTE}</p>
-          </div>
-          {orphanDeleteError && (
-            <p className="text-xs text-red-400 bg-red-950/50 p-2 rounded mb-4">
-              {orphanDeleteError}
+      <>
+        {prepareBanner}
+        <div className="flex-1 min-h-0 overflow-y-auto flex justify-center">
+          <div className="card text-center max-w-md my-auto">
+            <h2 className="text-xl font-semibold mb-4 text-red-400 flex items-center justify-center gap-2">
+              <AlertCircleIcon className="w-5 h-5" />
+              Session Unrecoverable
+            </h2>
+            <p className="text-gray-400 mb-2">
+              This session&apos;s data path metadata is invalid and it cannot be used.
+              Please delete it and create a new session.
             </p>
-          )}
-          <div className="flex gap-3 justify-center">
-            <button
-              onClick={handleDeleteOrphan}
-              disabled={isDeletingOrphan}
-              className="btn btn-danger"
-            >
-              {isDeletingOrphan ? 'Deleting...' : 'Delete Session'}
-            </button>
-            <Link to="/" className="btn bg-slate-600 hover:bg-slate-500 no-underline">
-              Dashboard
-            </Link>
+            <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
+              {formatPath(state.session.locationPath)}
+            </p>
+            <div className="text-left mb-6">
+              <p className="text-sm font-semibold text-gray-300 mb-1">{SESSION_DELETE_REMOVES_HEADING}</p>
+              <ul className="text-sm text-gray-400 list-disc list-inside mb-3">
+                {SESSION_DELETE_REMOVES.map((sentence) => (
+                  <li key={sentence}>{sentence}</li>
+                ))}
+              </ul>
+              <p className="text-sm font-semibold text-gray-300 mb-1">{SESSION_DELETE_KEEPS_HEADING}</p>
+              <ul className="text-sm text-gray-400 list-disc list-inside mb-3">
+                {SESSION_DELETE_KEEPS.map((sentence) => (
+                  <li key={sentence}>{sentence}</li>
+                ))}
+              </ul>
+              <p className="text-xs text-gray-500">{SESSION_DELETE_UNRESOLVED_NOTE}</p>
+            </div>
+            {orphanDeleteError && (
+              <p className="text-xs text-red-400 bg-red-950/50 p-2 rounded mb-4">
+                {orphanDeleteError}
+              </p>
+            )}
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={handleDeleteOrphan}
+                disabled={isDeletingOrphan}
+                className="btn btn-danger"
+              >
+                {isDeletingOrphan ? 'Deleting...' : 'Delete Session'}
+              </button>
+              <Link to="/" className="btn bg-slate-600 hover:bg-slate-500 no-underline">
+                Dashboard
+              </Link>
+            </div>
           </div>
         </div>
-      </div>
+      </>
     );
   }
 
@@ -620,68 +647,74 @@ function SessionPageBody({
     };
 
     return (
-      <div className="flex-1 flex items-center justify-center">
-        <div className="card text-center max-w-md">
-          <h2 className="text-xl font-semibold mb-4 text-yellow-400">Session Paused</h2>
-          <p className="text-gray-400 mb-2">
-            This session has been paused. Session data is preserved.
-          </p>
-          <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
-            {formatPath(state.session.locationPath)}
-          </p>
-          {resumeError && (
-            <p className="text-xs text-red-400 bg-red-950/50 p-2 rounded mb-4">
-              {resumeError}
+      <>
+        {prepareBanner}
+        <div className="flex-1 flex items-center justify-center">
+          <div className="card text-center max-w-md">
+            <h2 className="text-xl font-semibold mb-4 text-yellow-400">Session Paused</h2>
+            <p className="text-gray-400 mb-2">
+              This session has been paused. Session data is preserved.
             </p>
-          )}
-          <div className="flex gap-3 justify-center">
-            <button
-              onClick={handleResume}
-              disabled={isResuming}
-              className="btn btn-primary"
-            >
-              {isResuming ? 'Resuming...' : 'Resume Session'}
-            </button>
-            <Link to="/" className="btn bg-slate-600 hover:bg-slate-500 no-underline">
-              Dashboard
-            </Link>
+            <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
+              {formatPath(state.session.locationPath)}
+            </p>
+            {resumeError && (
+              <p className="text-xs text-red-400 bg-red-950/50 p-2 rounded mb-4">
+                {resumeError}
+              </p>
+            )}
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={handleResume}
+                disabled={isResuming}
+                className="btn btn-primary"
+              >
+                {isResuming ? 'Resuming...' : 'Resume Session'}
+              </button>
+              <Link to="/" className="btn bg-slate-600 hover:bg-slate-500 no-underline">
+                Dashboard
+              </Link>
+            </div>
           </div>
         </div>
-      </div>
+      </>
     );
   }
 
   // Disconnected state - show reconnection UI
   if (state.type === 'disconnected') {
     return (
-      <div className="flex-1 flex items-center justify-center">
-        <div className="card text-center max-w-lg">
-          <h2 className="text-xl font-semibold mb-4">Session Disconnected</h2>
-          <p className="text-gray-400 mb-2">
-            The session has been disconnected (server may have restarted).
-          </p>
-          <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
-            {formatPath(state.session.locationPath)}
-          </p>
-          <div className="flex gap-3 justify-center">
-            <button
-              onClick={() => handleWorkerRestart(true)}
-              className="btn btn-primary"
-            >
-              Continue (-c)
-            </button>
-            <button
-              onClick={() => handleWorkerRestart(false)}
-              className="btn bg-slate-600 hover:bg-slate-500"
-            >
-              New Session
-            </button>
-            <Link to="/" className="btn btn-danger no-underline">
-              Dashboard
-            </Link>
+      <>
+        {prepareBanner}
+        <div className="flex-1 flex items-center justify-center">
+          <div className="card text-center max-w-lg">
+            <h2 className="text-xl font-semibold mb-4">Session Disconnected</h2>
+            <p className="text-gray-400 mb-2">
+              The session has been disconnected (server may have restarted).
+            </p>
+            <p className="text-sm text-gray-500 mb-6 font-mono bg-slate-800 p-2 rounded">
+              {formatPath(state.session.locationPath)}
+            </p>
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={() => handleWorkerRestart(true)}
+                className="btn btn-primary"
+              >
+                Continue (-c)
+              </button>
+              <button
+                onClick={() => handleWorkerRestart(false)}
+                className="btn bg-slate-600 hover:bg-slate-500"
+              >
+                New Session
+              </button>
+              <Link to="/" className="btn btn-danger no-underline">
+                Dashboard
+              </Link>
+            </div>
           </div>
         </div>
-      </div>
+      </>
     );
   }
 
@@ -856,6 +889,7 @@ function SessionPageBody({
   return (
     <SessionTerminalRunContext.Provider value={terminalRun}>
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+      {prepareBanner}
       {/* Non-modal Stop/Pause task banner (scoped to this session) */}
       {stopTask && stopTask.status === 'failed' && (
         <div role="alert" className="bg-red-950/50 border-b border-red-900 px-3 py-1.5 flex items-center justify-between gap-2 shrink-0 text-xs text-red-400">
@@ -1007,9 +1041,7 @@ function SessionPageBody({
             activityState === 'active' ? 'bg-blue-500/20 text-blue-400' :
             'bg-gray-500/20 text-gray-400'
           }`}>
-            {activityState === 'asking' ? 'Waiting for input' :
-             activityState === 'active' ? 'Working...' :
-             'Idle'}
+            {getActivityStateLabel(activityState)}
           </span>
         )}
         <span className="flex items-center gap-2 text-gray-400 text-xs shrink-0">

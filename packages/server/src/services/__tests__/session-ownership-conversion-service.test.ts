@@ -36,7 +36,7 @@ import {
 } from '../conversation-carry-over.js';
 import { ConversionManifestStore } from '../conversion-manifest.js';
 import { rootLogger } from '../../lib/logger.js';
-import { composeConversionCompleteMessage, composeConversionRolledBackMessage } from '../conversion-prompts.js';
+import { composeConversionCompleteMessage, composeConversionNotCompletedMessage } from '../conversion-prompts.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import {
   createClaudeHomes,
@@ -98,6 +98,10 @@ describe('SessionOwnershipConversionService', () => {
   let queued: Array<{ workerId: string; content: string; owner: string | null; paused: boolean }>;
   let processCount: number;
   let prepareSent: boolean;
+  /** The worker the prepare message went to, while `prepareSent`. */
+  let preparedWorker: string;
+  /** Sessions whose prepare entry the service ended, with what had been queued by then. */
+  let ended: string[];
   let resumeResults: Array<'ok' | 'null' | 'throw'>;
   let ownerSeenByResume: Array<string | null>;
   let authMode: 'none' | 'multi-user';
@@ -117,6 +121,8 @@ describe('SessionOwnershipConversionService', () => {
     queued = [];
     processCount = 0;
     prepareSent = false;
+    preparedWorker = 'w-agent-1';
+    ended = [];
     resumeResults = [];
     ownerSeenByResume = [];
     authMode = 'multi-user';
@@ -358,7 +364,10 @@ describe('SessionOwnershipConversionService', () => {
           },
         };
       },
-      wasPreparePromptSent: () => prepareSent,
+      preparedWorkerId: () => (prepareSent ? preparedWorker : null),
+      endPrepare: (id) => {
+        ended.push(id);
+      },
       conditionalWakeups: {
         listWakeups: () => [...wakeups],
         deleteWakeupsBySession: async () => {
@@ -1111,10 +1120,12 @@ describe('SessionOwnershipConversionService', () => {
     it('tells a prepared agent about the rollback, with the rollback wording', async () => {
       await seedForRollback();
       prepareSent = true;
+      // As the prepare would have chosen: the embedded agent is preferred.
+      preparedWorker = 'w-embedded';
       resumeResults = ['null', 'ok'];
       await makeRollbackService().convert(SID, CALLER);
       // The completion message is withdrawn before the notice is queued, both before the resume.
-      expect(queued[1]).toEqual({ workerId: 'w-embedded', content: composeConversionRolledBackMessage(`os-${PREV}`), owner: PREV, paused: true });
+      expect(queued[1]).toEqual({ workerId: 'w-embedded', content: composeConversionNotCompletedMessage(`os-${PREV}`), owner: PREV, paused: true });
       const order = ['queue:completion', 'resume', 'discard:completion', 'queue:rolled-back-notice', 'resume'];
       expect(calls.filter((c) => order.includes(c))).toEqual(order);
     });
@@ -1992,7 +2003,7 @@ describe('SessionOwnershipConversionService', () => {
 
       await expectNotConverted(makeService(failingCarry), before);
 
-      expect(queued).toEqual([{ workerId: 'w-agent-1', content: composeConversionRolledBackMessage(`os-${PREV}`), owner: PREV, paused: true }]);
+      expect(queued).toEqual([{ workerId: 'w-agent-1', content: composeConversionNotCompletedMessage(`os-${PREV}`), owner: PREV, paused: true }]);
       expect(calls.indexOf('queue:rolled-back-notice')).toBeLessThan(calls.indexOf('resume'));
     });
 
@@ -2044,8 +2055,8 @@ describe('SessionOwnershipConversionService', () => {
 
       const notices = queued.filter((message) => message.content.startsWith('The move of this session'));
       expect(notices.map((message) => message.content)).toEqual([
-        composeConversionRolledBackMessage(`os-${PREV}`),
-        composeConversionRolledBackMessage(`os-${PREV}`),
+        composeConversionNotCompletedMessage(`os-${PREV}`),
+        composeConversionNotCompletedMessage(`os-${PREV}`),
       ]);
     });
 
@@ -2370,6 +2381,249 @@ describe('SessionOwnershipConversionService', () => {
   });
 
   // ---------- refuses outright while wakeups exist (Issue #2393) ----------
+
+  describe('the prepare step', () => {
+    const NOTICE = composeConversionNotCompletedMessage(`os-${PREV}`);
+    const notices = () => queued.filter((message) => message.content === NOTICE);
+    const failingCarry: Partial<SessionOwnershipConversionDeps> = {
+      carryOverConversations: async () => {
+        throw new ConversationCarryOverError('nope');
+      },
+    };
+
+    beforeEach(async () => {
+      prepareSent = true;
+      await seedWorktreeSession();
+    });
+
+    async function convertIgnoringFailure(overrides: Partial<SessionOwnershipConversionDeps> = {}) {
+      return makeService(overrides)
+        .convert(SID, CALLER)
+        .catch((err: unknown) => err);
+    }
+
+    it('tells the agent after a failure between the pause and the commit, then ends the prepare', async () => {
+      await convertIgnoringFailure(failingCarry);
+
+      expect(notices()).toEqual([{ workerId: 'w-agent-1', content: NOTICE, owner: PREV, paused: true }]);
+      expect(ended).toEqual([SID]);
+    });
+
+    it('tells the agent even when the failure comes before the recipient was read again', async () => {
+      await convertIgnoringFailure({
+        pauseSession: async (id) => {
+          live.delete(id);
+          await db.schema.alterTable('artifacts').renameTo('artifacts_elsewhere').execute();
+          return { paused: true };
+        },
+      });
+
+      expect(notices()).toHaveLength(1);
+    });
+
+    /** An embedded worker, which the recipient rule prefers, appears while the session is being paused. */
+    const addWorkerDuringPause: Partial<SessionOwnershipConversionDeps> = {
+      pauseSession: async (id) => {
+        live.delete(id);
+        const session = (await repo.findById(id))!;
+        await repo.save({
+          ...session,
+          workers: [
+            ...session.workers,
+            buildPersistedEmbeddedAgentWorker({
+              id: 'w-late',
+              createdAt: '2026-01-01T00:00:09.000Z',
+              sdkSessionId: null,
+              deliverInitialPromptOnActivation: false,
+            }),
+          ],
+        });
+        return { paused: true };
+      },
+    };
+
+    /** An embedded worker, which the recipient rule prefers, appears between the prepare and the conversion. */
+    async function addWorkerAfterPrepare(): Promise<void> {
+      await addWorkerDuringPause.pauseSession!(SID);
+      live.add(SID);
+    }
+
+    it('tells the prepared worker, not one added before the conversion, after a failure before the commit', async () => {
+      await addWorkerAfterPrepare();
+
+      await convertIgnoringFailure(failingCarry);
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
+    it('tells the prepared worker, not one added before the conversion, after a rollback', async () => {
+      await addWorkerAfterPrepare();
+      resumeResults = ['null', 'ok'];
+
+      expect(await convertIgnoringFailure()).toMatchObject({ outcome: 'rolled-back' });
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
+    it('tells nobody when the prepared worker, the only agent, was removed before the conversion', async () => {
+      await repo.save({ ...(await repo.findById(SID))!, workers: [] });
+
+      await convertIgnoringFailure({
+        pauseSession: async (id) => {
+          live.delete(id);
+          await db.schema.alterTable('artifacts').renameTo('artifacts_elsewhere').execute();
+          return { paused: true };
+        },
+      });
+
+      expect(notices()).toEqual([]);
+    });
+
+    it('tells the worker named before the pause, not one added since, after a failure before the commit', async () => {
+      await convertIgnoringFailure({ ...addWorkerDuringPause, ...failingCarry });
+
+      expect(notices().map((message) => message.workerId)).toEqual(['w-agent-1']);
+    });
+
+    for (const [outcome, results] of [
+      ['rolled-back', ['null', 'ok']],
+      ['rolled-back-paused', ['null', 'null']],
+    ] as const) {
+      it(`tells the agent once after ${outcome}`, async () => {
+        resumeResults = [...results];
+
+        const result = await convertIgnoringFailure();
+
+        expect(result).toMatchObject({ outcome });
+        expect(notices()).toHaveLength(1);
+        expect(ended).toEqual([SID]);
+      });
+    }
+
+    it('tells nothing for a refusal before the pause, and keeps the prepare', async () => {
+      wakeups = [wakeup('wk-1')];
+
+      const err = await convertIgnoringFailure();
+
+      expect(err).toBeInstanceOf(ValidationError);
+      expect(queued).toEqual([]);
+      expect(ended).toEqual([]);
+    });
+
+    it('tells nothing when the session could not be paused, and keeps the prepare', async () => {
+      const err = await convertIgnoringFailure({ pauseSession: async () => ({ paused: false }) });
+
+      expect(err).toBeInstanceOf(SessionConversionConflictError);
+      expect(queued).toEqual([]);
+      expect(ended).toEqual([]);
+    });
+
+    it('tells nothing after rollback-failed', async () => {
+      resumeResults = ['null'];
+
+      const result = await convertIgnoringFailure({
+        resumeSession: async () => {
+          await db.updateTable('sessions').set({ created_by: OTHER }).where('id', '=', SID).execute();
+          return null;
+        },
+      });
+
+      expect(result).toMatchObject({ outcome: 'rollback-failed' });
+      expect(notices()).toEqual([]);
+      expect(ended).toEqual([SID]);
+    });
+
+    it('tells nothing when it is not known who owns the session', async () => {
+      const err = await convertIgnoringFailure({
+        carryOverConversations: async () => {
+          await db.schema.alterTable('sessions').renameTo('sessions_elsewhere').execute();
+          throw new ConversationCarryOverError('nope');
+        },
+      });
+
+      expect(err).toBeInstanceOf(ConversionNotCompletedError);
+      expect(queued).toEqual([]);
+      expect(ended).toEqual([SID]);
+    });
+
+    it('tells nothing when the agent was never asked to prepare', async () => {
+      prepareSent = false;
+
+      await convertIgnoringFailure(failingCarry);
+
+      expect(queued).toEqual([]);
+    });
+
+    it('ends the prepare after a successful conversion, and answers a session without it', async () => {
+      const result = await makeService({
+        resumeSession: async (id) => {
+          live.add(id);
+          const prepareForConversion = { startedAt: 'x', workerId: 'w-agent-1', wakeupCount: 0, runProcessCount: 0, ready: true };
+          return { session: { ...(buildWorktreeSession({ id }) as Session), prepareForConversion } };
+        },
+      }).convert(SID, CALLER);
+
+      expect(result).toMatchObject({ outcome: 'converted', session: { prepareForConversion: null } });
+      expect(ended).toEqual([SID]);
+      expect(notices()).toEqual([]);
+    });
+  });
+
+  describe('what a prepare refuses', () => {
+    it('answers the recipient, and does not refuse for wakeups or run_process', async () => {
+      await seedWorktreeSession();
+      wakeups = [wakeup('wk-1')];
+      processCount = 3;
+
+      expect(await makeService().checkPreparable(SID, CALLER)).toEqual({ recipientWorkerId: 'w-agent-1' });
+    });
+
+    it('answers no recipient for a session with no agent worker', async () => {
+      await seedWorktreeSession({ workers: [buildPersistedGitDiffWorker({ id: 'w-diff' })] });
+
+      expect(await makeService().checkPreparable(SID, CALLER)).toEqual({ recipientWorkerId: null });
+    });
+
+    const refusals: Array<[string, () => Promise<unknown>, number, string]> = [
+      ['not multi-user', async () => { authMode = 'none'; await seedWorktreeSession(); }, 400, 'multi-user'],
+      ['not the owner', () => seedWorktreeSession({ createdBy: OTHER }), 403, 'owner'],
+      ['already shared', () => seedWorktreeSession({ createdBy: SHARED }), 409, 'shared'],
+      ['a quick session', () => repo.save(buildPersistedQuickSession({ id: SID, createdBy: PREV })), 400, 'Quick'],
+      ['no bound account', async () => { boundAccount = null; await seedWorktreeSession(); }, 400, 'no shared account'],
+    ];
+    for (const [name, arrange, status, text] of refusals) {
+      it(`refuses when ${name}, as the conversion does`, async () => {
+        await arrange();
+        const caller = name === 'already shared' ? { id: SHARED, username: 'bot' } : CALLER;
+
+        const prepared = await makeService().checkPreparable(SID, caller).catch((e) => e);
+        const converted = await makeService().convert(SID, caller).catch((e) => e);
+
+        expect(prepared).toMatchObject({ statusCode: status, message: converted.message });
+        expect(prepared.message).toContain(text);
+      });
+    }
+
+    it('refuses a conversation that cannot be carried over, as the conversion does', async () => {
+      await seedWorktreeSession();
+      const service = makeService({ findUncarriableReason: () => 'no conversation id to resume' });
+
+      const prepared = await service.checkPreparable(SID, CALLER).catch((e) => e);
+      const converted = await service.convert(SID, CALLER).catch((e) => e);
+
+      expect(prepared).toBeInstanceOf(ConversationRefusedError);
+      expect(prepared).toMatchObject({ statusCode: 400, message: converted.message });
+    });
+
+    it('authorizeOwner: 404 for no session, 403 for anyone but the owner, whatever else is wrong', async () => {
+      authMode = 'none';
+      await seedWorktreeSession();
+
+      await expect(makeService().authorizeOwner('nope', CALLER)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(makeService().authorizeOwner(SID, { id: OTHER, username: 'o' })).rejects.toBeInstanceOf(ForbiddenError);
+      expect((await makeService().authorizeOwner(SID, CALLER)).id).toBe(SID);
+    });
+  });
 
   describe('refuses outright while the session has any conditional wakeup', () => {
     it('throws a ValidationError naming the count and never pauses the session', async () => {

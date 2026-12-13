@@ -38,6 +38,7 @@ function buildTestDefinition(contextWindowTokens?: number): EmbeddedAgentDefinit
 
 describe('SessionConverterService', () => {
   let service: SessionConverterService;
+  let baseDeps: SessionConverterDeps;
   let mockLookup: RepositoryDisplayLookup;
   let mockSharedLookup: SharedAccountLookup;
   let mockUsernameLookup: UsernameLookup;
@@ -133,6 +134,7 @@ describe('SessionConverterService', () => {
       getServerPid: () => 12345,
     };
 
+    baseDeps = deps;
     service = new SessionConverterService(deps);
   });
 
@@ -923,6 +925,37 @@ describe('SessionConverterService', () => {
       expect(result.serverPid).toBe(999);
       const types = result.workers.map(w => w.type).sort();
       expect(types).toEqual(['agent', 'git-diff', 'terminal']);
+    });
+  });
+
+  describe('prepareForConversion', () => {
+    const PREPARE = { startedAt: 'x', workerId: 'w', wakeupCount: 1, runProcessCount: 0, ready: false };
+
+    it('is null without a source and filled from it on both projections', () => {
+      const live = buildInternalWorktreeSession([], { id: 'session-p' });
+      const persisted = buildPersistedWorktreeSession({ id: 'session-p', serverPid: null });
+      expect(service.toPublicSession(live).prepareForConversion).toBeNull();
+      expect(service.persistedToPublicSession(persisted).prepareForConversion).toBeNull();
+
+      const withSource = new SessionConverterService({
+        ...baseDeps,
+        getPrepareForConversion: (id) => (id === 'session-p' ? PREPARE : null),
+      });
+      expect(withSource.toPublicSession(live).prepareForConversion).toEqual(PREPARE);
+      expect(withSource.persistedToPublicSession(persisted).prepareForConversion).toEqual(PREPARE);
+    });
+
+    it('is null on a shared session, even while an entry still exists', () => {
+      const withSource = new SessionConverterService({ ...baseDeps, getPrepareForConversion: () => PREPARE });
+      const owner = { createdBy: 'shared-account-uuid' };
+
+      const live = withSource.toPublicSession(buildInternalWorktreeSession([], owner));
+      const persisted = withSource.persistedToPublicSession(
+        buildPersistedWorktreeSession({ ...owner, serverPid: null }),
+      );
+
+      expect([live.isShared, live.prepareForConversion]).toEqual([true, null]);
+      expect([persisted.isShared, persisted.prepareForConversion]).toEqual([true, null]);
     });
   });
 });

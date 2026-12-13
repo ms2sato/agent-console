@@ -40,6 +40,7 @@ function createMockSession(workers: Worker[]): Session {
     createdAt: '2026-01-01T00:00:00Z',
     workers,
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
   };
 }

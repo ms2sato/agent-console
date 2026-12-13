@@ -26,6 +26,7 @@ function createMockSession(overrides: Partial<Session> = {}): Session {
     status: 'active',
     createdAt: new Date().toISOString(),
     workers: [],
+    prepareForConversion: null,
     ...overrides,
   } as Session;
 }
@@ -418,6 +419,7 @@ describe('useSessionSideEffects - worktree query invalidation on session-created
       worktreeId: 'feature-branch',
       isMainWorktree: false,
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       activationState: 'running',
       ...overrides,
@@ -514,6 +516,7 @@ describe('worktreeInvalidationKeyFor (Issue #1266)', () => {
       worktreeId: 'feature-branch',
       isMainWorktree: false,
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       activationState: 'running',
     } as Partial<Session>);
@@ -539,6 +542,7 @@ describe('worktreeInvalidationKeyFor (Issue #1266)', () => {
       worktreeId: 'feature-branch',
       isMainWorktree: false,
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       activationState: 'running',
     } as Partial<Session>);
@@ -555,6 +559,7 @@ describe('worktreeInvalidationKeyFor (Issue #1266)', () => {
       worktreeId: 'feature-branch',
       isMainWorktree: false,
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       activationState: 'running',
     } as Partial<Session>);
@@ -900,6 +905,7 @@ describe('useSessionSideEffects - artifact and bookmark refresh on conversion to
       worktreeId: 'feature-branch',
       isMainWorktree: false,
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       activationState: 'running',
       ...overrides,

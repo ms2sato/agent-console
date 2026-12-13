@@ -30,7 +30,7 @@ import { SingleUserMode } from '../../services/user-mode.js';
 import { setupWebSocketRoutes, broadcastToApp } from '../routes.js';
 import { WebSocketConnectionRegistry } from '../connection-registry.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
-import { asWSContext, asUpgradeWebSocket } from './ws-test-helpers.js';
+import { asWSContext, asUpgradeWebSocket, createIdlePrepareState } from './ws-test-helpers.js';
 import { asAppContext } from '../../__tests__/test-utils.js';
 
 const TEST_CONFIG_DIR = '/test/config';
@@ -113,7 +113,7 @@ describe('App WebSocket sync-queue handling', () => {
     const repositoryManager = await RepositoryManager.create({ repository: repositoryRepository, jobQueue: testJobQueue });
     const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
 
-    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode });
+    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, conversionPrepareState: createIdlePrepareState() });
 
     const app = new Hono();
     // Capture the app handler factory (first call to upgradeWebSocket)

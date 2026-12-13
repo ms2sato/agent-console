@@ -321,6 +321,7 @@ export function buildWorktreeSession(
     createdAt: '2026-01-01T00:00:00.000Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };
@@ -338,6 +339,7 @@ export function buildQuickSession(
     createdAt: '2026-01-01T00:00:00.000Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };

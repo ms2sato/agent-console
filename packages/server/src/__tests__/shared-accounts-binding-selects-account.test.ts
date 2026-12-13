@@ -75,6 +75,7 @@ function buildSessionFixture(overrides: Pick<Session, 'id'>): Session {
     createdAt: '2024-01-01T00:00:00.000Z',
     workers: [],
     isShared: true,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };

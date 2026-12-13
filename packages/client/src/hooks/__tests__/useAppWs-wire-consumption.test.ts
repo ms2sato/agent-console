@@ -42,6 +42,7 @@ const quickSession = {
   createdAt: '2024-01-01',
   workers: [],
   isShared: false,
+  prepareForConversion: null,
   recoveryState: 'healthy',
 };
 const hibernatedSession = {
@@ -417,6 +418,7 @@ describe('useAppWsEvent wire consumption (fully populated derived entities)', ()
     createdByUsername: null,
     initiatedBy: 'user-2',
     isShared: true,
+    prepareForConversion: { startedAt: '2026-01-01T00:00:00.000Z', workerId: 'worker-1', wakeupCount: 1, runProcessCount: 2, ready: false },
     recoveryState: 'orphaned',
     repositoryId: 'repo-1',
     repositoryName: 'repo',

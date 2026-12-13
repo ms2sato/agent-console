@@ -84,7 +84,8 @@ type SessionBaseKeys =
   | 'createdByUsername'
   | 'initiatedBy'
   | 'isShared'
-  | 'recoveryState';
+  | 'recoveryState'
+  | 'prepareForConversion';
 export type _SessionBaseKeys = Assert<Equals<keyof SessionBase, SessionBaseKeys>>;
 export type _WorktreeSessionKeys = Assert<
   Equals<keyof WorktreeSession, SessionBaseKeys | 'type' | 'repositoryId' | 'repositoryName' | 'worktreeId' | 'isMainWorktree'>
@@ -161,6 +162,7 @@ const worktreeSession = {
   worktreeId: 'feature-branch',
   isMainWorktree: false,
   isShared: false,
+  prepareForConversion: null,
   recoveryState: 'healthy' as const,
 };
 
@@ -173,6 +175,7 @@ const quickSession = {
   createdAt: '2026-01-01T00:00:00Z',
   workers: [],
   isShared: false,
+  prepareForConversion: null,
   recoveryState: 'healthy' as const,
 };
 
@@ -1418,5 +1421,34 @@ describe('exported entity schemas (shared with the REST response schemas)', () =
 
   it('the exported SessionSchema is the one AppServerMessageSchema embeds (session-created accepts the same fixture)', () => {
     expect(v.safeParse(AppServerMessageSchema, { type: 'session-created', session: quickSession }).success).toBe(true);
+  });
+});
+
+describe('prepareForConversion on a session', () => {
+  const base = {
+    id: 's1',
+    type: 'quick',
+    locationPath: '/p',
+    status: 'active',
+    activationState: 'running',
+    createdAt: '2026-01-01T00:00:00Z',
+    workers: [],
+    isShared: false,
+    recoveryState: 'healthy',
+  };
+  const prepare = { startedAt: '2026-01-01T00:00:00Z', workerId: 'w1', wakeupCount: 0, runProcessCount: 1, ready: false };
+  const accepts = (session: unknown) =>
+    v.safeParse(AppServerMessageSchema, { type: 'session-updated', session }).success;
+
+  it('accepts null and the full object', () => {
+    expect(accepts({ ...base, prepareForConversion: null })).toBe(true);
+    expect(accepts({ ...base, prepareForConversion: prepare })).toBe(true);
+  });
+
+  it('rejects a session without the field, a missing member and an unknown one', () => {
+    expect(accepts(base)).toBe(false);
+    const { ready: _ready, ...withoutReady } = prepare;
+    expect(accepts({ ...base, prepareForConversion: withoutReady })).toBe(false);
+    expect(accepts({ ...base, prepareForConversion: { ...prepare, sawActive: true } })).toBe(false);
   });
 });

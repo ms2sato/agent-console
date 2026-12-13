@@ -33,6 +33,7 @@ function makeSession(id: string, workers: Session['workers']): Session {
     createdAt: '2026-01-01T00:00:00.000Z',
     workers,
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
   };
 }

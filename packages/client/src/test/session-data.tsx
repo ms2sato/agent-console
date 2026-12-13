@@ -13,6 +13,7 @@ export function makeSession(overrides: Partial<Session> = {}): Session {
     createdAt: '2026-10-15T00:00:00.000Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   } as Session;

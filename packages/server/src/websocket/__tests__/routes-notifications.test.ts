@@ -24,7 +24,7 @@ import { setupWebSocketRoutes } from '../routes.js';
 import type { AppContext } from '../../app-context.js';
 import { SingleUserMode } from '../../services/user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
-import { asUpgradeWebSocket } from './ws-test-helpers.js';
+import { asUpgradeWebSocket, createIdlePrepareState } from './ws-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
 const TEST_CONFIG_DIR = '/test/config';
@@ -78,7 +78,7 @@ describe('WebSocket routes notifications', () => {
     const repositoryRepository = new SqliteRepositoryRepository(getDatabase());
     const repositoryManager = await RepositoryManager.create({ repository: repositoryRepository, jobQueue: testJobQueue });
 
-    appContext = { sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager } as AppContext;
+    appContext = { sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, conversionPrepareState: createIdlePrepareState() } as AppContext;
   });
 
   afterEach(async () => {

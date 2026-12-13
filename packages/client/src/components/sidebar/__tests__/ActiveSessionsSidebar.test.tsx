@@ -81,6 +81,7 @@ function createMockWorktreeSession(
     createdAt: new Date().toISOString(),
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };
@@ -99,6 +100,7 @@ function createMockQuickSession(
     createdAt: new Date().toISOString(),
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };
@@ -886,6 +888,7 @@ describe('ActiveSessionsSidebar', () => {
             repositoryName: 'shared-repo',
             title: 'shared-branch',
             isShared: true,
+            prepareForConversion: null,
           }),
           'idle'
         ),
@@ -1080,6 +1083,7 @@ describe('ActiveSessionsSidebar', () => {
           createMockWorktreeSession({
             repositoryName: 'shared-repo',
             isShared: true,
+            prepareForConversion: null,
             createdByUsername: 'shared-acct',
           }),
           'idle'

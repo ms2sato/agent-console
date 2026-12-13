@@ -266,7 +266,8 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         messages.push({ workerId, content });
         return { stored: Promise.resolve(), discard: async () => {} };
       },
-      wasPreparePromptSent: () => false,
+      preparedWorkerId: () => null,
+      endPrepare: () => {},
       conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
       bootstrapSafeDirectory: async () => ({ added: false }),
       removeSafeDirectory: async () => {},
