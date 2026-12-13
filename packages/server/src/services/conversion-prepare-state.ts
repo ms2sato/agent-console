@@ -26,8 +26,8 @@ export interface ConversionPrepareStateDeps {
   broadcastSession: (sessionId: string) => Promise<void>;
   /** The worker when it is a terminal agent worker of the session, else null. */
   findTerminalWorker: (sessionId: string, workerId: string) => TerminalReplySource | null;
-  /** Whether the worker is an embedded agent whose process is running. */
-  isEmbeddedWorkerRunning: (sessionId: string, workerId: string) => boolean;
+  /** Whether the worker is an embedded agent with a process that is not being stopped. */
+  isEmbeddedWorkerServing: (sessionId: string, workerId: string) => boolean;
   now?: () => Date;
   terminalQuietMs?: number;
 }
@@ -179,13 +179,14 @@ export class ConversionPrepareState {
    * A state-change event of a worker, counted for an embedded agent only. Only
    * events count: the worker is taken to have worked on the prepare message
    * when, after the hand-off, it reports a state other than `idle` and only
-   * then `idle`. The `idle` a process reports as it goes away is not a reply:
-   * what was counted is dropped, and counting starts again at the next hand-off.
+   * then `idle`. The `idle` reported while a process is being stopped, or as it
+   * goes away, is not a reply: what was counted is dropped, and counting starts
+   * again at the next hand-off.
    */
   onActivity(sessionId: string, workerId: string, state: AgentActivityState): void {
     const entry = this.entries.get(sessionId);
     if (!entry || entry.terminal || entry.workerId !== workerId || !entry.handedOff) return;
-    if (state === 'idle' && !this.deps.isEmbeddedWorkerRunning(sessionId, workerId)) {
+    if (state === 'idle' && !this.deps.isEmbeddedWorkerServing(sessionId, workerId)) {
       entry.handedOff = false;
       entry.sawActiveSincePrompt = false;
       return;

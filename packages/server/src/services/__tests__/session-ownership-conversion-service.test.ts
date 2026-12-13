@@ -2512,7 +2512,7 @@ describe('SessionOwnershipConversionService', () => {
           countProcesses: () => 0,
           broadcastSession: async () => {},
           findTerminalWorker: () => null,
-          isEmbeddedWorkerRunning: () => true,
+          isEmbeddedWorkerServing: () => true,
         });
         state.begin(SID, 'w-agent-1');
         state.publish(SID);

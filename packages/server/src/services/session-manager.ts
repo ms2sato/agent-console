@@ -1955,6 +1955,11 @@ export class SessionManager {
     return this.workerManager.toPublicWorker(worker);
   }
 
+  /** See {@link EmbeddedAgentWorkerService.isServing}. */
+  isEmbeddedWorkerServing(sessionId: string, workerId: string): boolean {
+    return this.embeddedAgentWorkerService.isServing(sessionId, workerId);
+  }
+
   /** Gracefully deactivate an embedded-agent worker's loop subprocess. */
   async deactivateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void> {
     return this.embeddedAgentWorkerService.deactivate(sessionId, workerId);

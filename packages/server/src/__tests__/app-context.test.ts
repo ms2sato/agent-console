@@ -80,6 +80,51 @@ describe('resolveSharedAccountEnvVarWarnings (shared-accounts Release 2 boot war
   });
 });
 
+/**
+ * Exitable fake streams/exited-promise (mirrors `makeFakeSpawn` in
+ * `session-manager.test.ts`'s "threads the spawnAsUserFn option through"
+ * test): lets `activateAndCaptureInit` deactivate the worker afterward
+ * instead of leaving a background stdout/stderr reader and the
+ * exit-observer's `subprocess.exited` await pending forever; before
+ * `shutdownAppContext` flushed and closed the output manager, such a
+ * dangling worker was also the source of the stray-write race this
+ * describe used to work around.
+ */
+function makeFakeSpawn(): {
+  fn: SpawnAsUserFn;
+  stdinWrites: string[];
+  simulateExit: (code: number) => void;
+} {
+  const stdinWrites: string[] = [];
+  let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  let stderrCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  const stdout = new ReadableStream<Uint8Array>({ start(c) { stdoutCtrl = c; } });
+  const stderr = new ReadableStream<Uint8Array>({ start(c) { stderrCtrl = c; } });
+  let resolveExited!: (code: number) => void;
+  const exited = new Promise<number>((resolve) => { resolveExited = resolve; });
+  let exitSimulated = false;
+  const simulateExit = (code: number) => {
+    if (exitSimulated) return;
+    exitSimulated = true;
+    resolveExited(code);
+    stdoutCtrl.close();
+    stderrCtrl.close();
+  };
+  const stdin: FakeFileSink = {
+    write: (chunk: string | Uint8Array) => {
+      stdinWrites.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk));
+      return 0;
+    },
+    end: () => {
+      return 0;
+    },
+    flush: () => 0,
+  };
+  const subprocess: FakeSubprocess = { pid: 9997, exited, stdin, stdout, stderr, kill: () => {} };
+  const fn: SpawnAsUserFn = (_opts: SpawnAsUserOpts) => toSpawnAsUserResult({ subprocess, stdin, elevated: false });
+  return { fn, stdinWrites, simulateExit };
+}
+
 describe('AppContext', () => {
   let appContext: AppContext | null = null;
 
@@ -114,23 +159,26 @@ describe('AppContext', () => {
       }
     });
 
-    it('does not count the idle of an embedded worker without a process as a reply', async () => {
+    it('counts the idle of an embedded worker only while it has a process that is not being stopped', async () => {
       const originalHome = process.env.AGENT_CONSOLE_HOME;
       const home = path.join(os.tmpdir(), `app-context-prepare-idle-${process.pid}-${Date.now()}`);
       await mkdir(home, { recursive: true });
       process.env.AGENT_CONSOLE_HOME = home;
       try {
-        const context = await createTestContext({ ptyProvider: createMockPtyProvider() });
+        const fake = makeFakeSpawn();
+        const context = await createTestContext({ ptyProvider: createMockPtyProvider(), spawnAsUserFn: fake.fn });
         appContext = context;
         const definition = await context.embeddedAgentManager.createEmbeddedAgent(
           { name: 'Prepared', engine: 'openai-api', provider: { baseUrl: 'http://localhost:11434/v1', model: 'm' } },
           'test-user-id',
         );
+        // The activation mints an identity for the session's owner.
+        const owner = await context.userRepository.upsertByOsUid(88002, 'prepare-idle-owner', home);
         const session = await context.sessionManager.createSession({
           type: 'quick',
           locationPath: home,
           embeddedAgentId: definition.id,
-        });
+        }, { createdBy: owner.id });
         const workerId = session.workers.find((w) => w.type === 'embedded-agent')!.id;
         const worker = context.sessionManager.getWorker(session.id, workerId)!;
         if (worker.type !== 'embedded-agent') throw new Error('expected an embedded worker');
@@ -140,21 +188,26 @@ describe('AppContext', () => {
           state.onActivity(session.id, workerId, 'active');
           state.onActivity(session.id, workerId, 'idle');
         };
-        state.begin(session.id, workerId);
-        state.publish(session.id);
+        const freshEntry = () => {
+          state.begin(session.id, workerId);
+          state.publish(session.id);
+        };
 
-        expect(worker.subprocess).toBeNull();
+        freshEntry();
         turn();
         expect(state.read(session.id)?.ready).toBe(false);
 
-        // Only its presence is read.
-        worker.subprocess = {} as NonNullable<typeof worker.subprocess>;
-        try {
-          turn();
-          expect(state.read(session.id)?.ready).toBe(true);
-        } finally {
-          worker.subprocess = null;
-        }
+        await context.sessionManager.activateEmbeddedAgentWorker(session.id, workerId);
+        turn();
+        expect(state.read(session.id)?.ready).toBe(true);
+
+        freshEntry();
+        const stopping = context.sessionManager.deactivateEmbeddedAgentWorker(session.id, workerId);
+        expect(worker.subprocess).not.toBeNull();
+        turn();
+        expect(state.read(session.id)?.ready).toBe(false);
+        fake.simulateExit(0);
+        await stopping;
       } finally {
         if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
         else process.env.AGENT_CONSOLE_HOME = originalHome;
@@ -1072,51 +1125,6 @@ describe('AppContext', () => {
       }
       await rm(memoryHomeDir, { recursive: true, force: true });
     });
-
-    /**
-     * Exitable fake streams/exited-promise (mirrors `makeFakeSpawn` in
-     * `session-manager.test.ts`'s "threads the spawnAsUserFn option through"
-     * test): lets `activateAndCaptureInit` deactivate the worker afterward
-     * instead of leaving a background stdout/stderr reader and the
-     * exit-observer's `subprocess.exited` await pending forever; before
-     * `shutdownAppContext` flushed and closed the output manager, such a
-     * dangling worker was also the source of the stray-write race this
-     * describe used to work around.
-     */
-    function makeFakeSpawn(): {
-      fn: SpawnAsUserFn;
-      stdinWrites: string[];
-      simulateExit: (code: number) => void;
-    } {
-      const stdinWrites: string[] = [];
-      let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
-      let stderrCtrl!: ReadableStreamDefaultController<Uint8Array>;
-      const stdout = new ReadableStream<Uint8Array>({ start(c) { stdoutCtrl = c; } });
-      const stderr = new ReadableStream<Uint8Array>({ start(c) { stderrCtrl = c; } });
-      let resolveExited!: (code: number) => void;
-      const exited = new Promise<number>((resolve) => { resolveExited = resolve; });
-      let exitSimulated = false;
-      const simulateExit = (code: number) => {
-        if (exitSimulated) return;
-        exitSimulated = true;
-        resolveExited(code);
-        stdoutCtrl.close();
-        stderrCtrl.close();
-      };
-      const stdin: FakeFileSink = {
-        write: (chunk: string | Uint8Array) => {
-          stdinWrites.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk));
-          return 0;
-        },
-        end: () => {
-          return 0;
-        },
-        flush: () => 0,
-      };
-      const subprocess: FakeSubprocess = { pid: 9997, exited, stdin, stdout, stderr, kill: () => {} };
-      const fn: SpawnAsUserFn = (_opts: SpawnAsUserOpts) => toSpawnAsUserResult({ subprocess, stdin, elevated: false });
-      return { fn, stdinWrites, simulateExit };
-    }
 
     /**
      * Drives a real quick-session embedded-agent worker through activation

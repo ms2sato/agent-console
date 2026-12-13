@@ -358,10 +358,7 @@ function buildSessionConversion(deps: {
       const worker = sessionManager.getWorker(sessionId, workerId);
       return worker?.type === 'agent' ? worker : null;
     },
-    isEmbeddedWorkerRunning: (sessionId, workerId) => {
-      const worker = sessionManager.getWorker(sessionId, workerId);
-      return worker?.type === 'embedded-agent' && worker.subprocess !== null;
-    },
+    isEmbeddedWorkerServing: (sessionId, workerId) => sessionManager.isEmbeddedWorkerServing(sessionId, workerId),
   });
   sessionManager.setConversionPrepare(conversionPrepareState);
   conditionalWakeupManager.setCountChangeListener((sessionId) => conversionPrepareState.onCountsChanged(sessionId));

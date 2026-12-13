@@ -65,7 +65,7 @@ function wirePrepareState() {
     countProcesses: () => 0,
     broadcastSession: (sessionId) => h.manager.broadcastSession(sessionId),
     terminalQuietMs: 40,
-    isEmbeddedWorkerRunning: () => true,
+    isEmbeddedWorkerServing: () => true,
     findTerminalWorker: (sessionId, workerId) => {
       const worker = h.manager.getWorker(sessionId, workerId);
       return worker?.type === 'agent' ? worker : null;

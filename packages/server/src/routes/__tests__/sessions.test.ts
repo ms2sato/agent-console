@@ -2127,7 +2127,7 @@ describe('Sessions API - the prepare step after the prepared worker was deleted'
         countProcesses: () => 0,
         broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
         findTerminalWorker: () => null,
-        isEmbeddedWorkerRunning: () => false,
+        isEmbeddedWorkerServing: () => false,
       });
       sessionManager.setConversionPrepare(state);
       const sent: string[] = [];

@@ -15,7 +15,7 @@ function setup() {
   const broadcasts: Array<ReturnType<ConversionPrepareState['read']>> = [];
   const running = { value: true };
   const state: ConversionPrepareState = new ConversionPrepareState({
-    isEmbeddedWorkerRunning: () => running.value,
+    isEmbeddedWorkerServing: () => running.value,
     findTerminalWorker: () => null,
     countWakeups: () => counts.wakeups,
     countProcesses: () => counts.processes,
@@ -320,7 +320,7 @@ describe('workerEnded', () => {
         postInjectionOutputWaiters: waiters,
       };
       const state: ConversionPrepareState = new ConversionPrepareState({
-        isEmbeddedWorkerRunning: () => true,
+        isEmbeddedWorkerServing: () => true,
         findTerminalWorker: () => worker,
         countWakeups: () => 0,
         countProcesses: () => 0,
@@ -364,7 +364,7 @@ describe('dispose', () => {
         postInjectionOutputWaiters: waiters,
       };
       const state = new ConversionPrepareState({
-        isEmbeddedWorkerRunning: () => true,
+        isEmbeddedWorkerServing: () => true,
         findTerminalWorker: () => worker,
         countWakeups: () => 0,
         countProcesses: () => 0,
