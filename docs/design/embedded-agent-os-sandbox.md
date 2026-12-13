@@ -755,6 +755,8 @@ A finding is `{ file, layer, class, problem, effect, fix, key?, index?, entry?, 
 
 Order: layers by precedence (managed base, drop-ins, project-local, project, user), and file order inside one file.
 
+A layer that cannot be read names only the kind of error: timed out, permission denied, not found, the account could not be used, or other. The raw error goes to the server log at `warn` with the session and the path, never into a finding.
+
 Timing: the layers are read concurrently, so a collection is bounded by one read timeout. A timed-out or failed layer gives one `blocks` finding and the other layers' findings are still returned in the same order.
 
 ### Branch table
@@ -831,3 +833,5 @@ Embedded worker activation (the findings it already has), session create and res
 | Be told without asking | do: todo and navigation badge (existing) | not here: no push surface | not here: no push surface | not here: run by hand |
 | See why a command was refused | not here: the refusal is the tool result (hook failures show in their existing dialogs) | not here: same | do: the refusal text | not here: prints findings, not refusals |
 | Change what is enforced | not here: out of scope | not here | not here | not here |
+
+Known limit: a todo a person dismissed, whose file is then fixed and later broken the same way, is not created again, because nothing records the fix in between. The refusal text still reports the problem.

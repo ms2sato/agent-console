@@ -31,6 +31,18 @@ export function toSettingsTextLine(value: string): string {
 
 const withoutFinalPeriods = (text: string): string => text.replace(/\.+$/, '');
 
+/** A finding whose settings-derived text and paths are safe to print. */
+export function toShownSettingsFinding(finding: SandboxSettingsFinding): SandboxSettingsFinding {
+  return {
+    ...finding,
+    file: toSettingsTextLine(finding.file),
+    problem: toSettingsTextLine(finding.problem),
+    fix: toSettingsTextLine(finding.fix),
+    ...(finding.key === undefined ? {} : { key: toSettingsTextLine(finding.key) }),
+    ...(finding.entry === undefined ? {} : { entry: toSettingsTextLine(finding.entry) }),
+  };
+}
+
 /**
  * The text of a refusal caused by settings, or `null` when no finding blocks
  * (the caller then keeps its fixed sentence).

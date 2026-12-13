@@ -634,6 +634,16 @@ describe('SessionPauseResumeService', () => {
       expect('pauseCommandResult' in result).toBe(false);
     });
 
+    it('tells the caller the session is back, so its settings can be checked (Issue #2440)', async () => {
+      const onSessionResumed = mock((_session: unknown) => {});
+      const service = new SessionPauseResumeService({ ...buildResumeDeps(), onSessionResumed });
+
+      await service.resumeSession('session-1');
+
+      expect(onSessionResumed).toHaveBeenCalledTimes(1);
+      expect(onSessionResumed.mock.calls[0]![0]).toMatchObject({ id: 'session-1' });
+    });
+
     it('runs the resume command before any worker is activated, with the persisted owner', async () => {
       const log: string[] = [];
       const base = buildResumeDeps();

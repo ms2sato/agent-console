@@ -191,6 +191,7 @@ const mcpApp = createMcpApp({
   findOpenPullRequest: appContext.findOpenPullRequest,
   mcpTokenRegistry: appContext.mcpTokenRegistry,
   replyToInboundWebhook: (input) => replyToInboundWebhook(input, replyDeps),
+  sandboxSettingsCheck: appContext.sandboxSettingsCheck,
 });
 app.route('', mcpApp);
 

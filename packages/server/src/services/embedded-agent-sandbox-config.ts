@@ -59,7 +59,21 @@ export interface ResolveEmbeddedAgentSandboxConfigOpts {
   lookupOsUserFn?: LookupOsUserFn;
   /** Test seam: the collection's deadline timer. Defaults to `setTimeout`. */
   startDeadlineFn?: StartDeadlineFn;
+  /** The session the check is for; only used to label log records. */
+  sessionId?: string | null;
+  /** Hears the whole inspection, before a config is returned or a refusal thrown. */
+  onInspection?: (inspection: EmbeddedAgentSandboxInspection) => void;
 }
+
+/**
+ * {@link inspectEmbeddedAgentSandboxConfig}'s options. Without a `projectPath`
+ * only the managed and user layers are read, and no config is returned: a
+ * config without the project layers would be a wrong one.
+ */
+export type InspectEmbeddedAgentSandboxConfigOpts = Omit<
+  ResolveEmbeddedAgentSandboxConfigOpts,
+  'projectPath' | 'onInspection'
+> & { projectPath?: string };
 
 /** A timer for one collection: `expired` resolves once `ms` has passed; `cancel` releases it. */
 export type StartDeadlineFn = (ms: number) => { expired: Promise<void>; cancel: () => void };
@@ -75,7 +89,7 @@ const startTimerDeadline: StartDeadlineFn = (ms) => {
 export interface EmbeddedAgentSandboxInspection {
   /** Every finding of every layer: layers by precedence, file order inside one file. */
   findings: SandboxSettingsFinding[];
-  /** `null` exactly when a `blocks` finding exists. */
+  /** `null` when a `blocks` finding exists, and when no project was looked at. */
   config: EmbeddedAgentSandboxConfig | null;
   /** Every settings file path that was looked at, present or not. */
   checkedFiles: string[];
@@ -83,6 +97,29 @@ export interface EmbeddedAgentSandboxInspection {
 }
 
 class SettingsReadTimeoutError extends Error {}
+
+/** The OS account did not resolve to a home directory. */
+class AccountUnusableError extends Error {}
+
+/**
+ * What a finding may say about a failed read. What the failure itself reported
+ * (stderr of an elevated read included) goes to the log only.
+ */
+type ReadFailureKind =
+  | 'timed out'
+  | 'permission denied'
+  | 'not found'
+  | 'the account could not be used'
+  | 'other';
+
+function readFailureKind(error: unknown): ReadFailureKind {
+  if (error instanceof SettingsReadTimeoutError) return 'timed out';
+  if (error instanceof AccountUnusableError) return 'the account could not be used';
+  if (!isErrnoException(error)) return 'other';
+  if (error.code === 'EACCES' || error.code === 'EPERM') return 'permission denied';
+  if (error.code === 'ENOENT') return 'not found';
+  return 'other';
+}
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
 type Bounded = <T>(what: string, operation: () => Promise<T>) => Promise<Outcome<T>>;
@@ -155,7 +192,10 @@ async function readAbsoluteFileAsUser(
     // whose own pathname happens to contain "No such file" would otherwise
     // make a genuine permission error on that path misclassify as absent.
     if (/: No such file or directory\s*$/.test(result.stderr)) return null;
-    throw new Error(`read ${absPath} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
+    const failure = new Error(`read ${absPath} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
+    // The same end-anchored shape of GNU cat's message.
+    if (/: Permission denied\s*$/.test(result.stderr)) Object.assign(failure, { code: 'EACCES' });
+    throw failure;
   }
   return result.stdout;
 }
@@ -235,26 +275,26 @@ async function listManagedDropIns(dir: string): Promise<string[]> {
 async function resolveHomeDir(username: string, lookupOsUserFn: LookupOsUserFn): Promise<string> {
   const info = await lookupOsUserFn(username);
   if (info === null) {
-    throw new Error(`Could not resolve home directory for OS user '${username}'`);
+    throw new AccountUnusableError(`Could not resolve home directory for OS user '${username}'`);
   }
   return info.homeDir;
 }
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unknown): SandboxSettingsFinding {
   const where = { file: filePath, layer: kind };
-  if (error instanceof SettingsReadTimeoutError) {
+  const failure = readFailureKind(error);
+  const problem = `the file cannot be read: ${failure}`;
+  if (failure === 'timed out') {
     return sandboxSettingsFinding('blocks', {
       ...where,
-      problem: error.message,
+      problem,
       fix: `Find out why reading ${filePath} hangs (for example an unavailable network home directory), then try again.`,
     });
   }
   const mode = kind === 'managed' ? '644' : 'u+r';
   return sandboxSettingsFinding('blocks', {
     ...where,
-    problem: `the file cannot be read: ${messageOf(error)}`,
+    problem,
     fix: `Make ${filePath} a readable file, for example: chmod ${mode} ${filePath}`,
   });
 }
@@ -330,7 +370,7 @@ function readFailureFinding({ kind, filePath }: SettingsLayerSource, error: unkn
  * regardless of agent behavior belong in the `managed` layer).
  */
 export async function inspectEmbeddedAgentSandboxConfig(
-  opts: ResolveEmbeddedAgentSandboxConfigOpts,
+  opts: InspectEmbeddedAgentSandboxConfigOpts,
 ): Promise<EmbeddedAgentSandboxInspection> {
   const {
     username,
@@ -340,7 +380,12 @@ export async function inspectEmbeddedAgentSandboxConfig(
     runAsUserImpl = runAsUser,
     lookupOsUserFn = lookupOsUser,
     startDeadlineFn = startTimerDeadline,
+    sessionId,
   } = opts;
+
+  const logFailure = (filePath: string, error: unknown): void => {
+    logger.warn({ path: filePath, sessionId, err: error }, 'Failed to read sandbox settings');
+  };
 
   const deadline = startDeadlineFn(SETTINGS_READ_TIMEOUT_MS);
   const bounded = boundedBy(deadline.expired);
@@ -349,8 +394,14 @@ export async function inspectEmbeddedAgentSandboxConfig(
     bounded(`read ${filePath}`, () => read(filePath));
   const readAsUser = (filePath: string) => readAbsoluteFileAsUser(filePath, username, runAsUserImpl);
 
-  const projectLocalPath = path.join(projectPath, '.claude', 'settings.local.json');
-  const projectSharedPath = path.join(projectPath, '.claude', 'settings.json');
+  const project =
+    projectPath === undefined
+      ? null
+      : {
+          root: projectPath,
+          localPath: path.join(projectPath, '.claude', 'settings.local.json'),
+          sharedPath: path.join(projectPath, '.claude', 'settings.json'),
+        };
 
   // Every read starts here; nothing is parsed until all have settled.
   const [managedBase, dropIns, projectLocal, projectShared, user] = await Promise.all([
@@ -363,13 +414,13 @@ export async function inspectEmbeddedAgentSandboxConfig(
       const reads = await Promise.all(paths.map((filePath) => readBounded(filePath, readFileDirectOrNull)));
       return { listing, paths, reads };
     })(),
-    readBounded(projectLocalPath, readAsUser),
-    readBounded(projectSharedPath, readAsUser),
+    project && readBounded(project.localPath, readAsUser),
+    project && readBounded(project.sharedPath, readAsUser),
     (async () => {
       const home = await bounded(`home directory lookup for OS user '${username}'`, () =>
         resolveHomeDir(username, lookupOsUserFn),
       );
-      if (!home.ok) return { homeDir: null, homeFailure: messageOf(home.error) };
+      if (!home.ok) return { homeDir: null, homeError: home.error };
       const filePath = path.join(home.value, '.claude', 'settings.json');
       return { homeDir: home.value, filePath, read: await readBounded(filePath, readAsUser) };
     })(),
@@ -388,7 +439,7 @@ export async function inspectEmbeddedAgentSandboxConfig(
   const anchorsFor = (slashAnchorDir: string): RulePathAnchors => ({
     slashAnchorDir,
     homeDir: user.homeDir ?? '',
-    cwd: projectPath,
+    cwd: project?.root ?? user.homeDir ?? '',
   });
 
   /** Returns the file's parsed content, or `null`. */
@@ -399,6 +450,7 @@ export async function inspectEmbeddedAgentSandboxConfig(
   ): Record<string, unknown> | null => {
     checkedFiles.push(source.filePath);
     if (!read.ok) {
+      logFailure(source.filePath, read.error);
       findings.push(readFailureFinding(source, read.error));
       return null;
     }
@@ -424,11 +476,12 @@ export async function inspectEmbeddedAgentSandboxConfig(
   inspectManagedFile(managedSettingsPath, anchorsFor(path.dirname(managedSettingsPath)), managedBase);
 
   if (!dropIns.listing.ok) {
+    logFailure(managedSettingsDropInDir, dropIns.listing.error);
     findings.push(
       sandboxSettingsFinding('blocks', {
         file: managedSettingsDropInDir,
         layer: 'managed',
-        problem: `the drop-in directory cannot be listed: ${messageOf(dropIns.listing.error)}`,
+        problem: `the drop-in directory cannot be listed: ${readFailureKind(dropIns.listing.error)}`,
         fix: `Make ${managedSettingsDropInDir} a directory the server can list, for example: chmod 755 ${managedSettingsDropInDir}`,
       }),
     );
@@ -444,15 +497,18 @@ export async function inspectEmbeddedAgentSandboxConfig(
   // `projectPath`. The user layer's anchor IS the folder the settings file
   // itself sits in (`path.dirname(userSettingsPath)`, i.e.
   // `homeDir + '/.claude'`) -- that layer is NOT symmetric with the other two.
-  inspectFile({ kind: 'project-local', filePath: projectLocalPath }, anchorsFor(projectPath), projectLocal);
-  inspectFile({ kind: 'project', filePath: projectSharedPath }, anchorsFor(projectPath), projectShared);
+  if (project && projectLocal && projectShared) {
+    inspectFile({ kind: 'project-local', filePath: project.localPath }, anchorsFor(project.root), projectLocal);
+    inspectFile({ kind: 'project', filePath: project.sharedPath }, anchorsFor(project.root), projectShared);
+  }
   const userSettingsPath = user.homeDir === null ? null : user.filePath;
   if (user.homeDir === null) {
+    logFailure(`~${username}/.claude/settings.json`, user.homeError);
     findings.push(
       sandboxSettingsFinding('blocks', {
         file: `~${username}/.claude/settings.json`,
         layer: 'user',
-        problem: user.homeFailure,
+        problem: `the home directory cannot be resolved: ${readFailureKind(user.homeError)}`,
         fix: `Make sure the OS account "${username}" exists and has a home directory (check with: getent passwd ${username}).`,
       }),
     );
@@ -462,21 +518,22 @@ export async function inspectEmbeddedAgentSandboxConfig(
 
   warnOnRelativeManagedRules(relativeManagedRuleHits);
 
-  const blocked = userSettingsPath === null || findings.some((finding) => finding.class === 'blocks');
+  const blocked = findings.some((finding) => finding.class === 'blocks');
   return {
     findings,
     // `layers` is already highest-precedence first: managed tier (base, then
     // drop-ins), project-local, project-shared, user.
-    config: blocked
-      ? null
-      : mergeClaudeSettingsLayers(layers, [
-          managedSettingsPath,
-          managedSettingsDropInDir,
-          ...dropInPaths,
-          projectLocalPath,
-          projectSharedPath,
-          userSettingsPath,
-        ]),
+    config:
+      blocked || project === null || userSettingsPath === null
+        ? null
+        : mergeClaudeSettingsLayers(layers, [
+            managedSettingsPath,
+            managedSettingsDropInDir,
+            ...dropInPaths,
+            project.localPath,
+            project.sharedPath,
+            userSettingsPath,
+          ]),
     checkedFiles,
     managedSettingsDropInDir,
   };
@@ -492,7 +549,9 @@ export async function inspectEmbeddedAgentSandboxConfig(
 export async function resolveEmbeddedAgentSandboxConfig(
   opts: ResolveEmbeddedAgentSandboxConfigOpts,
 ): Promise<EmbeddedAgentSandboxConfig> {
-  const { config, findings } = await inspectEmbeddedAgentSandboxConfig(opts);
-  if (config === null) throw new SandboxSettingsError(findings);
-  return config;
+  const { onInspection, ...inspectOpts } = opts;
+  const inspection = await inspectEmbeddedAgentSandboxConfig(inspectOpts);
+  onInspection?.(inspection);
+  if (inspection.config === null) throw new SandboxSettingsError(inspection.findings);
+  return inspection.config;
 }

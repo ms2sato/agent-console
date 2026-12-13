@@ -19,7 +19,12 @@ import type { UserRepository } from './repositories/user-repository.js';
 import type { SessionManager, WorkerReadinessConfig } from './services/session-manager.js';
 import type { runAsUser, SpawnAsUserFn } from './services/privilege-elevation.js';
 import type { EnsureMemoryDirFn } from './lib/memory-dir.js';
-import type { resolveEmbeddedAgentSandboxConfig } from './services/embedded-agent-sandbox-config.js';
+import type {
+  inspectEmbeddedAgentSandboxConfig,
+  resolveEmbeddedAgentSandboxConfig,
+} from './services/embedded-agent-sandbox-config.js';
+import { SandboxSettingsCheck } from './services/sandbox-settings-check.js';
+import { hookRefusalReporter } from './services/hook-refusal-reporter.js';
 import type { RepositoryManager } from './services/repository-manager.js';
 import type { NotificationManager } from './services/notifications/notification-manager.js';
 import type { AgentManager } from './services/agent-manager.js';
@@ -286,6 +291,8 @@ export interface AppContext {
 
   /** Writes the TODO item of a settings file that needs a fix. */
   sandboxSettingsNotifier: SandboxSettingsNotifier;
+  /** Runs the settings checks whose findings {@link sandboxSettingsNotifier} records. */
+  sandboxSettingsCheck: SandboxSettingsCheck;
 
   /**
    * MCP server permission repository (epic #1636 Phase 5 PR-2,
@@ -584,7 +591,17 @@ export async function createAppContext(
   // Primed by SessionManager at lifecycle boundaries.
   const usernameLookup = new UsernameLookupService(userRepository);
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: options?.broadcastToApp ?? (() => {}),
+  });
+  const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier });
+  worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
+
   const sessionManager = await SessionManagerClass.create({
+    sandboxSettingsCheck,
     userMode,
     userRepository,
     sessionRepository,
@@ -632,13 +649,6 @@ export async function createAppContext(
     todoRepository,
     userRepository,
     getRepositoryName: (id) => repositoryManager.getRepository(id)?.name,
-  });
-
-  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
-    todoRepository,
-    userRepository,
-    sharedAccountRegistry,
-    broadcastToApp: options?.broadcastToApp ?? (() => {}),
   });
 
   // 6.4. Register the worktree:delete job handler now that worktreeService,
@@ -744,6 +754,7 @@ export async function createAppContext(
   }, undefined, sessionManager, repositoryManager, userRepository);
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
+  conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
   sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
     await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
   });
@@ -912,6 +923,7 @@ export async function createAppContext(
     bookmarkRepository,
     todoRepository,
     sandboxSettingsNotifier,
+    sandboxSettingsCheck,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,
@@ -1028,6 +1040,8 @@ export interface CreateTestContextOptions {
    * `createAppContext` (production) counterpart.
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /** Test seam: the reader behind the background and on-demand settings checks. */
+  inspectSandboxSettingsFn?: typeof inspectEmbeddedAgentSandboxConfig;
   /**
    * Test seam for the agent-worker readiness gate the resume digest waits on
    * (`SessionManager`'s `readiness` option); `undefined` keeps the production
@@ -1145,7 +1159,17 @@ export async function createTestContext(
   // Test contexts get a real cache backed by the in-memory UserRepository.
   const usernameLookup = new UsernameLookupService(userRepository);
 
+  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
+    todoRepository,
+    userRepository,
+    sharedAccountRegistry,
+    broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
+  });
+  const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier, inspect: overrides?.inspectSandboxSettingsFn });
+  worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
+
   const sessionManager = await SessionManagerClass.create({
+    sandboxSettingsCheck,
     userMode,
     userRepository,
     sessionRepository,
@@ -1205,13 +1229,6 @@ export async function createTestContext(
     getRepositoryName: (id) => repositoryManager.getRepository(id)?.name,
   });
 
-  const sandboxSettingsNotifier = new SandboxSettingsNotifier({
-    todoRepository,
-    userRepository,
-    sharedAccountRegistry,
-    broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
-  });
-
   // Register the worktree:delete job handler now that worktreeService,
   // repositoryManager, and sessionManager all exist (see the analogous
   // comment in createAppContext for why this is a separate registration).
@@ -1261,6 +1278,7 @@ export async function createTestContext(
     userRepository,
     overrides?.resolveSandboxConfigFn,
   );
+  conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
   sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {
     await conditionalWakeupManager.deleteWakeupsBySession(sessionId);
   });
@@ -1339,6 +1357,7 @@ export async function createTestContext(
     bookmarkRepository,
     todoRepository,
     sandboxSettingsNotifier,
+    sandboxSettingsCheck,
     mcpServerPermissionRepository,
     notificationCursorRepository,
     notificationService,

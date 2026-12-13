@@ -110,6 +110,7 @@ import {
 } from './session-pause-resume-service.js';
 import type { WorktreeService } from './worktree-service.js';
 import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
+import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
 import { SessionConverterService, type SharedAccountLookup } from './session-converter-service.js';
 import { NULL_USERNAME_LOOKUP, type UsernameLookup, UsernameLookupService } from './username-lookup.js';
 import type { RepositoryLookup, RepositoryEnvLookup } from './repository-lookup-types.js';
@@ -325,6 +326,12 @@ interface SessionManagerOptions {
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
   /**
+   * Checks the settings of a created or resumed session's OS user and project,
+   * and records the embedded workers' activation findings. Nothing is checked
+   * when omitted.
+   */
+  sandboxSettingsCheck?: SandboxSettingsCheck;
+  /**
    * Test seam for WorkerManager's OS user lookup (used to resolve the
    * destination directory for a multi-user-mode MCP token file or prompt
    * file). Threaded straight through to the `WorkerManager`
@@ -481,6 +488,7 @@ export class SessionManager {
   private readonly repositoryLookup: RepositoryLookup;
   private readonly repositoryEnvLookup: RepositoryEnvLookup;
   private readonly executeHookCommand?: ExecuteHookCommand;
+  private readonly sandboxSettingsCheck?: SandboxSettingsCheck;
   /**
    * Sessions with a pause in flight. The entry exists from before the first
    * worker is killed until the pause settles (success or failure), so every
@@ -649,6 +657,7 @@ export class SessionManager {
       capMs: options.readiness?.capMs ?? WORKER_READY_CAP_MS,
     };
     this.todoRepository = options.todoRepository ?? null;
+    this.sandboxSettingsCheck = options.sandboxSettingsCheck;
 
     // Embedded-agent subprocess lifecycle. Constructed before the
     // WorkerLifecycleManager / deletion / pause services so their
@@ -673,6 +682,7 @@ export class SessionManager {
       spawnAsUserFn: options.spawnAsUserFn,
       ensureMemoryDirFn: options.ensureMemoryDirFn,
       resolveSandboxConfigFn: options.resolveSandboxConfigFn,
+      sandboxSettingsCheck: options.sandboxSettingsCheck,
       getGlobalActivityCallback: () => this.globalActivityCallback,
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
@@ -837,6 +847,7 @@ export class SessionManager {
       getPauseParticipants: () => [...this.pauseParticipants],
       isPausing: (id) => this.isPausing(id),
       flushDeferredNotifications: (id, pausedAt) => this.flushDeferredNotifications(id, pausedAt),
+      onSessionResumed: (session) => this.checkSandboxSettingsInBackground(session),
       getServerPid,
       hasSessionHookCommand: (kind, session) => this.configuredHookCommand(kind, session) !== undefined,
       runSessionHookCommand: (kind, session, username, callerSessionId) =>
@@ -1820,6 +1831,14 @@ export class SessionManager {
 
   // ========== Session Lifecycle ==========
 
+  /** Not awaited: a settings check never fails or delays a create or a resume. */
+  private checkSandboxSettingsInBackground(session: InternalSession): void {
+    this.sandboxSettingsCheck?.checkInBackground('other', async () => ({
+      subject: sessionSettingsSubject(session, await resolveSpawnUsername(session.createdBy, this.userRepository)),
+      projectPath: session.locationPath,
+    }));
+  }
+
   async createSession(request: CreateSessionRequest, context?: SessionCreationContext): Promise<Session> {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
@@ -1988,6 +2007,7 @@ export class SessionManager {
     }
 
     logger.info({ sessionId: id, type: internalSession.type }, 'Session created');
+    this.checkSandboxSettingsInBackground(internalSession);
 
     // Start branch watcher for worktree sessions
     if (internalSession.type === 'worktree') {

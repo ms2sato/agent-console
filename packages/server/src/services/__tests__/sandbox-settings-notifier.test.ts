@@ -296,9 +296,16 @@ describe('SandboxSettingsNotifier', () => {
       const first = await only();
 
       await report([finding('weaker', 'w2')], other);
-      await report([], other);
 
       expect(await only()).toEqual(first);
+    });
+
+    it('resolves an open weaker-only item when the file has no finding at all', async () => {
+      await report([finding('weaker', 'w')]);
+
+      await report([], other);
+
+      expect((await only()).status).toBe('done');
     });
 
     it('drops the blocks part when only weaker findings remain, whether or not they were listed', async () => {

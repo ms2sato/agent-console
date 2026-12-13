@@ -2218,12 +2218,12 @@ describe('ConditionalWakeupManager', () => {
         'to Issue #2356: resolveEffectiveSpawnUsername only honors requestUsername on the elevating branch)',
       async () => {
         await withMultiUser(async () => {
-          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolveCalls: Array<{ username: string; projectPath: string; sessionId?: string | null }> = [];
           const resolvedConfig = fakeSandboxConfig({
             enabled: false,
             bashRules: { deny: [], allow: [], ask: ['echo ask-marker:*'] },
           });
-          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string; sessionId?: string | null }) => {
             resolveCalls.push(params);
             return resolvedConfig;
           };
@@ -2280,7 +2280,7 @@ describe('ConditionalWakeupManager', () => {
           // identically-shaped call -- every call must agree on the same params.
           expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
           for (const call of resolveCalls) {
-            expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree' });
+            expect(call).toEqual({ username: 'alice', projectPath: '/fake/session-1/worktree', sessionId: 'session-1' });
           }
         });
       },
@@ -2293,9 +2293,9 @@ describe('ConditionalWakeupManager', () => {
         'engages (CodeRabbit MAJOR follow-up to Issue #2356)',
       async () => {
         await withMultiUser(async () => {
-          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolveCalls: Array<{ username: string; projectPath: string; sessionId?: string | null }> = [];
           const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string; sessionId?: string | null }) => {
             resolveCalls.push(params);
             return resolvedConfig;
           };
@@ -2336,15 +2336,15 @@ describe('ConditionalWakeupManager', () => {
           const session = sessionManager.getSession('session-1');
           const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'bob');
           expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
-          expect(resolveCalls).toEqual([{ username: 'bob', projectPath: '/fake/session-1/worktree' }]);
+          expect(resolveCalls).toEqual([{ username: 'bob', projectPath: '/fake/session-1/worktree', sessionId: 'session-1' }]);
         });
       },
     );
 
     it('falls back to the server process\'s own username when requestUsername is absent/null, matching resolveSpawnUsername\'s own fallback exactly', async () => {
-      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolveCalls: Array<{ username: string; projectPath: string; sessionId?: string | null }> = [];
       const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string; sessionId?: string | null }) => {
         resolveCalls.push(params);
         return resolvedConfig;
       };
@@ -2376,8 +2376,8 @@ describe('ConditionalWakeupManager', () => {
       const contextUndefined = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, undefined);
       const contextNull = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, null);
       expect(resolveCalls).toEqual([
-        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
-        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree', sessionId: 'session-1' },
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree', sessionId: 'session-1' },
       ]);
       expect(contextUndefined.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
       expect(contextNull.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
@@ -2390,9 +2390,9 @@ describe('ConditionalWakeupManager', () => {
         'requestUsername) is true, which it never is outside multi-user mode)',
       async () =>
         withSingleUser(async () => {
-          const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+          const resolveCalls: Array<{ username: string; projectPath: string; sessionId?: string | null }> = [];
           const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+          const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string; sessionId?: string | null }) => {
             resolveCalls.push(params);
             return resolvedConfig;
           };
@@ -2424,15 +2424,15 @@ describe('ConditionalWakeupManager', () => {
           await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, 'some-nonexistent-other-user');
 
           expect(resolveCalls).toEqual([
-            { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+            { username: os.userInfo().username, projectPath: '/fake/session-1/worktree', sessionId: 'session-1' },
           ]);
         }),
     );
 
     it('resolves the server process\'s own username when requestUsername is null even though session.createdBy resolves to a different DB user, proving policy identity no longer re-derives from createdBy', async () => {
-      const resolveCalls: Array<{ username: string; projectPath: string }> = [];
+      const resolveCalls: Array<{ username: string; projectPath: string; sessionId?: string | null }> = [];
       const resolvedConfig = fakeSandboxConfig({ enabled: false, bashRules: { deny: [], allow: [], ask: [] } });
-      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string }) => {
+      const resolveEmbeddedAgentSandboxConfigFn = async (params: { username: string; projectPath: string; sessionId?: string | null }) => {
         resolveCalls.push(params);
         return resolvedConfig;
       };
@@ -2478,7 +2478,7 @@ describe('ConditionalWakeupManager', () => {
       const context = await resolveContextForTest(elevatedManager, 'session-1', 'worker-1', session, null);
 
       expect(resolveCalls).toEqual([
-        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree' },
+        { username: os.userInfo().username, projectPath: '/fake/session-1/worktree', sessionId: 'session-1' },
       ]);
       expect(context.sandboxConfig).toEqual({ status: 'resolved', config: resolvedConfig });
     });

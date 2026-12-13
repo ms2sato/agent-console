@@ -1,7 +1,7 @@
 import { constants as fsConstants, promises as fsPromises } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import type { Worktree, HookCommandResult } from '@agent-console/shared';
+import type { Worktree, HookCommandResult, SandboxSettingsFinding } from '@agent-console/shared';
 import { getConfigDir, getRepositoryDir } from '../lib/config.js';
 import { ensureTrustedDirChain, resolveAncestorContract } from '../lib/trusted-dir.js';
 import {
@@ -40,7 +40,11 @@ import {
   type RunAsUserResult,
 } from './privilege-elevation.js';
 import { writeAccountGitConfig } from './account-git-config.js';
-import { runCallerHookCommand, type CallerCommandContext } from './caller-command-execution.js';
+import {
+  runCallerHookCommand,
+  resolveEffectiveSpawnUsername,
+  type CallerCommandContext,
+} from './caller-command-execution.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { WorktreeRepository, WorktreeRecord } from '../repositories/worktree-repository.js';
@@ -349,9 +353,16 @@ export type WorktreeServiceDeps =
   | { db: Kysely<Database>; worktreeRepository?: never; runAsUserImpl?: RunAsUserFn }
   | { db?: never; worktreeRepository: WorktreeRepository; runAsUserImpl?: RunAsUserFn };
 
+/** Hears the settings findings behind a refused hook command. Must not throw. */
+export type HookRefusalReporter = (
+  findings: readonly SandboxSettingsFinding[],
+  command: { originSessionId: string | null; username: string },
+) => void;
+
 export class WorktreeService {
   private readonly _worktreeRepository: WorktreeRepository;
   private readonly _runAsUser: RunAsUserFn;
+  private _reportHookRefusal?: HookRefusalReporter;
 
   constructor(deps: WorktreeServiceDeps) {
     this._worktreeRepository = deps.worktreeRepository ?? new SqliteWorktreeRepository(deps.db);
@@ -360,6 +371,11 @@ export class WorktreeService {
 
   private get worktreeRepository(): WorktreeRepository {
     return this._worktreeRepository;
+  }
+
+  /** Set after construction: the settings check is built later than this service. */
+  setHookRefusalReporter(reporter: HookRefusalReporter): void {
+    this._reportHookRefusal = reporter;
   }
 
   /**
@@ -1344,13 +1360,23 @@ export class WorktreeService {
 
     logger.info({ worktreePath, command: substitutedCommand }, 'Executing hook command');
 
+    const reportRefusal = this._reportHookRefusal;
     return runCallerHookCommand({
       command: substitutedCommand,
       worktreePath,
       env: hookEnv,
       requestUsername,
       timeoutMs,
-      context,
+      context: reportRefusal
+        ? {
+            ...context,
+            onSandboxRefusal: (findings) =>
+              reportRefusal(findings, {
+                originSessionId: context.originSessionId,
+                username: resolveEffectiveSpawnUsername(requestUsername),
+              }),
+          }
+        : context,
       runAsUserImpl: this._runAsUser,
     });
   }

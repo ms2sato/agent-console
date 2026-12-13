@@ -157,19 +157,18 @@ function decide(
   const open = current?.status === 'open';
   const stored = current ? sectionsOf(current.body) : null;
 
-  if (trigger === 'embedded') {
-    if (found.blocks === null && found.weaker === null) return open ? { kind: 'resolve' } : { kind: 'none' };
+  if (trigger === 'embedded' && (found.blocks !== null || found.weaker !== null)) {
     const body = composeBody(file, found);
     if (open) return body === current.body ? { kind: 'none' } : { kind: 'update', body };
     return current?.status === 'dismissed' && current.body === body ? { kind: 'none' } : { kind: 'create', body };
   }
 
+  // A file with nothing left of either class is fixed, whoever looked.
+  if (found.blocks === null && found.weaker === null) return open ? { kind: 'resolve' } : { kind: 'none' };
   // `other`: compares the blocks part alone.
   if (found.blocks === null) {
     if (!open || stored?.blocks == null) return { kind: 'none' };
-    return found.weaker === null
-      ? { kind: 'resolve' }
-      : { kind: 'update', body: composeBody(file, { blocks: null, weaker: found.weaker }) };
+    return { kind: 'update', body: composeBody(file, { blocks: null, weaker: found.weaker }) };
   }
   if (stored?.blocks === found.blocks && (open || current?.status === 'dismissed')) return { kind: 'none' };
   return open

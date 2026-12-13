@@ -40,6 +40,7 @@ import {
   type EmbeddedAgentSandboxResolution,
   type HookCommandResult,
   buildSandboxRefusalText,
+  type SandboxSettingsFinding,
   unresolvedSandboxResolution,
 } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
@@ -122,6 +123,8 @@ export interface CallerCommandContext {
    * actually cleared.
    */
   bashRules: { deny: string[]; ask: string[]; allow: string[] } | 'unresolved' | null;
+  /** Hears the findings of a settings refusal, just before it is thrown. Must not throw. */
+  onSandboxRefusal?: (findings: readonly SandboxSettingsFinding[]) => void;
 }
 
 /**
@@ -151,8 +154,8 @@ export class BashPermissionDeniedError extends Error {
  * the fixed sentence, which names only the reason category, or the text
  * `buildSandboxRefusalText` builds from the settings findings: file, effect,
  * the entry or else the finding's problem, and the fix, one line each and
- * without control characters. The problem of an unreadable file includes what
- * the failed read reported.
+ * without control characters. The problem of an unreadable file names only the
+ * kind of failure.
  */
 export class BashPolicyUnresolvedError extends Error {
   constructor(refusalText?: string | null) {
@@ -196,10 +199,12 @@ export class SandboxPreparationError extends Error {
  */
 export function assertBashPermissionAllowed(
   command: string,
-  context: Pick<CallerCommandContext, 'bashRules'> & Partial<Pick<CallerCommandContext, 'sandboxConfig'>>,
+  context: Pick<CallerCommandContext, 'bashRules'> &
+    Partial<Pick<CallerCommandContext, 'sandboxConfig' | 'onSandboxRefusal'>>,
 ): void {
   if (context.bashRules === 'unresolved') {
     const findings = context.sandboxConfig?.status === 'unresolved' ? context.sandboxConfig.findings : undefined;
+    if (findings) context.onSandboxRefusal?.(findings);
     throw new BashPolicyUnresolvedError(findings ? buildSandboxRefusalText(findings) : null);
   }
   if (context.bashRules !== null) {

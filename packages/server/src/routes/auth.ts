@@ -14,6 +14,7 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { LoginRequestSchema, MePreferencesSchema } from '@agent-console/shared';
 import { vValidator } from '../middleware/validation.js';
 import type { AppBindings } from '../app-context.js';
+import { isMultiUserAuthMode } from '../services/privilege-elevation.js';
 import { serverConfig, resolveAuthCookieSecure } from '../lib/server-config.js';
 import { AUTH_COOKIE_NAME } from '../lib/auth-constants.js';
 
@@ -84,6 +85,16 @@ const auth = new Hono<AppBindings>()
 
     // Clear rate limit state on successful login
     loginRateLimiter.recordSuccess(username);
+
+    // Not awaited: the check of the user's and the managed settings never
+    // fails or delays a login.
+    if (isMultiUserAuthMode()) {
+      const { sandboxSettingsCheck } = c.get('appContext');
+      const { id, username: osUsername } = result.user;
+      sandboxSettingsCheck?.checkInBackground('other', {
+        subject: { username: osUsername, sessionId: null, sessionOwnerUserId: null, actingUserId: id },
+      });
+    }
 
     // Set httpOnly cookie with the token
     setCookie(c, AUTH_COOKIE_NAME, result.token, {

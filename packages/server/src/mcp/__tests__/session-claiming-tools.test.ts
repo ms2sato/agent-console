@@ -235,4 +235,8 @@ describe('sessionId-taking tools: the converse of the registry', () => {
     const blank = SESSION_ID_TAKING_UNGATED_TOOLS.filter((e) => e.reason.trim().length === 0).map((e) => e.tool);
     expect(blank).toEqual([]);
   });
+
+  it('check_sandbox_settings is session-claiming: it reads the settings of the named session', () => {
+    expect(SESSION_CLAIMING_TOOLS).toContain('check_sandbox_settings');
+  });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { sandboxSettingsFinding, type SandboxSettingsFinding } from '../embedded-agent-sandbox-settings.js';
-import { buildSandboxRefusalText, SETTINGS_TEXT_MAX_LENGTH, toSettingsTextLine } from '../sandbox-settings-text.js';
+import { buildSandboxRefusalText, SETTINGS_TEXT_MAX_LENGTH, toSettingsTextLine, toShownSettingsFinding } from '../sandbox-settings-text.js';
 
 const where = { file: '/home/dev/.claude/settings.json', layer: 'user' as const };
 const blocks = (fields: Partial<SandboxSettingsFinding> = {}) =>
@@ -58,5 +58,15 @@ describe('toSettingsTextLine', () => {
     const astral = toSettingsTextLine(`${'a'.repeat(SETTINGS_TEXT_MAX_LENGTH - 4)}${'\u{1F600}'.repeat(5)}`);
     // In a `u` regex a paired surrogate is one code point, so only a lone one matches.
     expect(astral).not.toMatch(/\p{Cs}/u);
+  });
+});
+
+describe('toShownSettingsFinding', () => {
+  test('puts every settings-derived field on one line and keeps the class', () => {
+    const shown = toShownSettingsFinding(blocks({ problem: 'a\nb', fix: 'c\nd', key: 'k\ny', entry: 'e\u001b[31m' }));
+    for (const value of [shown.file, shown.problem, shown.fix, shown.key, shown.entry]) {
+      expect(value).not.toMatch(/[\n\u001b]/);
+    }
+    expect(shown.class).toBe('blocks');
   });
 });

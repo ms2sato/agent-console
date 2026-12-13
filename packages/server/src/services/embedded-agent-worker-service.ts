@@ -68,6 +68,7 @@ import { resolveEffectiveContextWindow } from './embedded-agent-context-window.j
 import { resolveEffectiveModelParams } from './embedded-agent-model-params.js';
 import { loadProviderKey, ProviderKeyStoreError, PROVIDER_KEY_STORE_UI_MESSAGES } from './provider-key-store.js';
 import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
+import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
 import {
   buildPtyNotificationText,
   buildReplyInstructions,
@@ -482,6 +483,8 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * `{status: 'unresolved', reason}` -- never allowed to fail activation.
    */
   resolveSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
+  /** Records the findings of the activation's own settings read as TODO items. */
+  sandboxSettingsCheck?: Pick<SandboxSettingsCheck, 'reportInspection'>;
   /**
    * Layer 2 PR E (#2365): test seam for the ASRT CLI path resolver, used
    * ONLY to compose the `openai-api` arm's `ASRT_CLI_PATH`/`ASRT_BUN_PATH`
@@ -1427,7 +1430,17 @@ export class EmbeddedAgentWorkerService {
       // the reason instead.
       let sandboxConfig: EmbeddedAgentSandboxResolution;
       try {
-        const config = await this.resolveSandboxConfigFn({ username, projectPath: session.locationPath });
+        const config = await this.resolveSandboxConfigFn({
+          username,
+          projectPath: session.locationPath,
+          sessionId,
+          onInspection: (inspection) =>
+            this.deps.sandboxSettingsCheck?.reportInspection(
+              'embedded',
+              sessionSettingsSubject(session, username),
+              inspection,
+            ),
+        });
         sandboxConfig = { status: 'resolved', config };
       } catch (error) {
         logger.warn({ sessionId, workerId, err: error }, 'Failed to resolve embedded agent sandbox config');

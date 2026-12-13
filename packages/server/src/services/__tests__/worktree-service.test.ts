@@ -1,11 +1,12 @@
 import { InternalError } from '../../lib/errors.js';
-import { describe, it, expect, beforeEach, afterEach, afterAll, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, afterAll, spyOn, mock } from 'bun:test';
 import * as fs from 'fs';
 import * as os from 'os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockGit, GitError } from '../../__tests__/utils/mock-git-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import type { Worktree } from '@agent-console/shared';
+import { sandboxSettingsFinding } from '@agent-console/shared';
 import type { WorktreeRepository, WorktreeRecord } from '../../repositories/worktree-repository.js';
 import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import { WORKTREE_ADD_PERMISSION_HINT_HEADER } from '../../lib/git-error-hints.js';
@@ -2816,6 +2817,30 @@ detached
   });
 
   describe('executeHookCommand', () => {
+    it('hands the findings behind a refused hook command to the reporter (Issue #2440)', async () => {
+      const finding = sandboxSettingsFinding('blocks', { file: '/f', layer: 'user', problem: 'p', fix: 'x' });
+      const WorktreeService = await getWorktreeService();
+      const service = new WorktreeService({ worktreeRepository: createMockWorktreeRepository() });
+      const reporter = mock((..._args: unknown[]) => {});
+      service.setHookRefusalReporter(reporter);
+
+      const result = await service.executeHookCommand(
+        'echo hi',
+        '/test/worktree',
+        { worktreeNum: 1, branch: 'main', repo: 'repo' },
+        {
+          ...TEST_CALLER_CONTEXT,
+          bashRules: 'unresolved',
+          sandboxConfig: { status: 'unresolved', reason: 'r', findings: [finding] },
+        },
+        'alice',
+      );
+
+      expect(result.success).toBe(false);
+      expect(reporter).toHaveBeenCalledTimes(1);
+      expect(reporter.mock.calls[0]![0]).toEqual([finding]);
+    });
+
     beforeEach(() => {
       // Reset spawn tracking
       spawnCalls = [];

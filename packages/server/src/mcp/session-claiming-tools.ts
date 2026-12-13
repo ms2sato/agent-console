@@ -35,6 +35,7 @@ export const SESSION_CLAIMING_TOOLS = [
   'reply_to_inbound_webhook',
   'pause_session',
   'resume_session',
+  'check_sandbox_settings',
 ] as const;
 
 export type SessionClaimingTool = (typeof SESSION_CLAIMING_TOOLS)[number];

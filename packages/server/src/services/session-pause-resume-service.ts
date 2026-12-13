@@ -91,6 +91,8 @@ export interface SessionPauseResumeDeps {
   messageService: MessageService;
   userRepository: UserRepository | null;
   resolveSpawnUsername: (createdBy: string | undefined, userRepo: UserRepository | null) => Promise<string>;
+  /** Called once a paused session is running again. Must not throw. */
+  onSessionResumed?: (session: InternalSession) => void;
   startBranchWatching: (sessionId: string, locationPath: string, currentBranch: string) => Promise<void>;
   stopBranchWatching: (sessionId: string) => void;
   /** Registered pause participants as [name, participant], in registration order. */
@@ -598,6 +600,7 @@ export class SessionPauseResumeService {
     }
 
     logger.info({ sessionId: id }, 'Session resumed');
+    this.deps.onSessionResumed?.(internalSession);
 
     // Start branch watcher for worktree sessions
     if (internalSession.type === 'worktree') {

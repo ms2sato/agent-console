@@ -685,14 +685,14 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
       file: '~alice/.claude/settings.json',
       class: 'blocks',
       effect: BLOCKS,
-      problem: "Could not resolve home directory for OS user 'alice'",
+      problem: 'the home directory cannot be resolved: the account could not be used',
       fix: 'Make sure the OS account "alice" exists and has a home directory (check with: getent passwd alice).',
     });
     expect(inspection.checkedFiles).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, PROJECT_LOCAL, PROJECT]);
     expect(inspection.config).toBeNull();
   });
 
-  it('a lookup that rejects is the same finding with its message', async () => {
+  it('a lookup that rejects is the same finding, without its message', async () => {
     setupMemfs({});
     const { findings, config } = await inspectEmbeddedAgentSandboxConfig({
       ...opts,
@@ -700,7 +700,9 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
         throw new Error('lookup exploded');
       },
     });
-    expect(findings).toMatchObject([{ layer: 'user', class: 'blocks', problem: 'lookup exploded' }]);
+    expect(findings).toMatchObject([
+      { layer: 'user', class: 'blocks', problem: 'the home directory cannot be resolved: other' },
+    ]);
     expect(config).toBeNull();
   });
 
@@ -713,7 +715,7 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
       effect: BLOCKS,
       fix: `Make ${DEFAULT_MANAGED_SETTINGS_PATH} a readable file, for example: chmod 644 ${DEFAULT_MANAGED_SETTINGS_PATH}`,
     });
-    expect(findings[0].problem).toStartWith('the file cannot be read: ');
+    expect(findings[0].problem).toBe('the file cannot be read: other');
   });
 
   it('an elevated read failure is one blocks finding per file', async () => {
@@ -725,7 +727,7 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
     expect(findings[2]).toMatchObject({
       class: 'blocks',
       effect: BLOCKS,
-      problem: `the file cannot be read: read ${USER} failed: cat: x: Permission denied`,
+      problem: 'the file cannot be read: permission denied',
       fix: `Make ${USER} a readable file, for example: chmod u+r ${USER}`,
     });
   });
@@ -737,10 +739,82 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
     expect(findings[2]).toMatchObject({
       class: 'blocks',
       effect: BLOCKS,
-      problem: `read ${USER} timed out after 10000ms`,
+      problem: 'the file cannot be read: timed out',
       fix: `Find out why reading ${USER} hangs (for example an unavailable network home directory), then try again.`,
     });
     expect(config).toBeNull();
+  });
+
+  const fsError = (code: string) => Object.assign(new Error(`${code}: SECRET detail`), { code });
+  const thrownByElevation: Array<[kind: string, error: Error]> = [
+    ['permission denied', fsError('EACCES')],
+    ['permission denied', fsError('EPERM')],
+    ['not found', fsError('ENOENT')],
+    ['other', fsError('EIO')],
+    ['other', new Error('SECRET detail')],
+  ];
+
+  it.each(thrownByElevation)('a read failure names only its kind: %s', async (kind, error) => {
+    setupMemfs({});
+    process.env.AUTH_MODE = 'multi-user';
+    const { findings } = await inspectEmbeddedAgentSandboxConfig({
+      ...opts,
+      username: 'other-user',
+      runAsUserImpl: async () => {
+        throw error;
+      },
+    });
+    expect(findings.map((f) => f.problem)).toEqual(Array(3).fill(`the file cannot be read: ${kind}`));
+    expect(JSON.stringify(findings)).not.toContain('SECRET');
+  });
+
+  it('what an elevated read wrote to stderr appears in no field of any finding, only in the log', async () => {
+    setupMemfs({});
+    process.env.AUTH_MODE = 'multi-user';
+    const log = captureServiceLogs('embedded-agent-sandbox-config');
+    try {
+      const fresh = await freshResolver();
+      const { findings } = await fresh.inspectEmbeddedAgentSandboxConfig({
+        ...opts,
+        username: 'other-user',
+        sessionId: 'session-1',
+        runAsUserImpl: async () => runAsUserResult({ exitCode: 1, stderr: 'sudo: unknown user other-user' }),
+      });
+      expect(findings.map((f) => f.problem)).toEqual(Array(3).fill('the file cannot be read: other'));
+      expect(JSON.stringify(findings)).not.toContain('sudo');
+      expect(log.calls).toContainEqual([
+        expect.objectContaining({
+          path: USER,
+          sessionId: 'session-1',
+          err: expect.objectContaining({ message: expect.stringContaining('unknown user') }),
+        }),
+        'Failed to read sandbox settings',
+      ]);
+    } finally {
+      log.restore();
+    }
+  });
+
+  it('resolution hands its inspection to the caller, whether it succeeds or fails', async () => {
+    for (const files of [{ [USER]: '{}' }, { [USER]: '[]' }]) {
+      setupMemfs(files);
+      const seen: string[][] = [];
+      await resolveEmbeddedAgentSandboxConfig({
+        ...opts,
+        onInspection: (inspection) => void seen.push(inspection.findings.map((f) => f.file)),
+      }).catch((error: unknown) => expect(error).toBeInstanceOf(SandboxSettingsError));
+      expect(seen).toEqual([files[USER] === '{}' ? [] : [USER]]);
+      cleanupMemfs();
+    }
+  });
+
+  it('without a project path, reads the managed and user layers only and returns no config', async () => {
+    setupMemfs({ [PROJECT]: '[]', [USER]: '[]' });
+    const { projectPath: _unused, ...userOnly } = opts;
+    const inspection = await inspectEmbeddedAgentSandboxConfig(userOnly);
+    expect(inspection.findings.map((f) => f.file)).toEqual([USER]);
+    expect(inspection.checkedFiles).toEqual([DEFAULT_MANAGED_SETTINGS_PATH, USER]);
+    expect(inspection.config).toBeNull();
   });
 
   it('a drop-in directory that cannot be listed is a blocks finding', async () => {
@@ -863,7 +937,7 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
       ['project', 'blocks'],
       ['user', 'blocks'],
     ]);
-    expect(findings[1].problem).toBe(`read ${PROJECT} timed out after 10000ms`);
+    expect(findings[1].problem).toBe('the file cannot be read: timed out');
     expect(findings[0].problem).toContain('the top level is an array');
     expect(findings[2].problem).toContain('the top level is an array');
   });
@@ -911,6 +985,6 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
     const { findings } = await inspection;
 
     expect(findings.map((f) => f.file)).toEqual([PROJECT_LOCAL, PROJECT, '~other-user/.claude/settings.json']);
-    expect(findings[2].problem).toBe("home directory lookup for OS user 'other-user' timed out after 10000ms");
+    expect(findings[2].problem).toBe('the home directory cannot be resolved: timed out');
   });
 });

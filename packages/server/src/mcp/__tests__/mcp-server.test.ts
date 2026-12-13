@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, mock, jest } from 'bun:test';
+import { inspectClaudeSettingsLayer, buildSandboxRefusalText } from '@agent-console/shared';
 import { vol } from 'memfs';
 import { Hono } from 'hono';
 import * as path from 'path';
@@ -6526,6 +6527,7 @@ describe('MCP Server Tools', () => {
           isDesignatedOrchestrator: false,
           sandboxConfig: null,
           bashRules: null,
+          onSandboxRefusal: expect.any(Function),
         });
         runProcessSpy.mockRestore();
       });
@@ -6800,7 +6802,7 @@ describe('MCP Server Tools', () => {
             lookupOsUserFn: async () => ({ uid: 1234, homeDir: '/home/settings-user' }),
           });
 
-        it('an unparseable settings.local.json refuses the command with the fixed unresolved reason', async () => {
+        it('an unparseable settings.local.json refuses the command, naming the file and the fix', async () => {
           // The command is really spawned, so the project path must also exist
           // outside memfs.
           const projectPath = os.tmpdir();
@@ -6827,8 +6829,14 @@ describe('MCP Server Tools', () => {
           vol.writeFileSync(settingsPath, '{ "permissions": ');
           const refused = await run();
           expect(refused.success).toBe(false);
-          expect(refused.error).toContain('Bash permission policy could not be resolved');
-          expect(refused.error).not.toContain(settingsPath);
+          const { findings } = inspectClaudeSettingsLayer(
+            '{ "permissions": ',
+            { slashAnchorDir: projectPath, homeDir: '/home/settings-user', cwd: projectPath },
+            { kind: 'project-local', filePath: settingsPath },
+          );
+          expect(refused.error).toBe(buildSandboxRefusalText(findings) ?? 'no blocking finding');
+          expect(refused.error).toStartWith(`Refused: ${settingsPath} cannot be applied (`);
+          expect(refused.error).toContain('Fix: ');
         });
 
         it('relative settings paths do not move with an overridden cwd', async () => {
