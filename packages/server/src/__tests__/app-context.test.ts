@@ -250,6 +250,35 @@ describe('AppContext', () => {
       expect(dispose).toHaveBeenCalledTimes(1);
     });
 
+    it('removes the output listener of a running prepare-for-conversion watch', async () => {
+      const originalHome = process.env.AGENT_CONSOLE_HOME;
+      // A recursive mkdir, not mkdtemp: another file in this process may have
+      // switched fs to memfs, which has no temp directory yet.
+      const home = path.join(os.tmpdir(), `app-context-shutdown-${process.pid}-${Date.now()}`);
+      await mkdir(home, { recursive: true });
+      process.env.AGENT_CONSOLE_HOME = home;
+      try {
+        const context = await createTestContext({ ptyProvider: createMockPtyProvider() });
+        appContext = context;
+        const session = await context.sessionManager.createSession({ type: 'quick', locationPath: home });
+        const workerId = session.workers.find((w) => w.type === 'agent')!.id;
+        const worker = context.sessionManager.getWorker(session.id, workerId)!;
+        if (worker.type !== 'agent') throw new Error('expected an agent worker');
+        context.conversionPrepareState.begin(session.id, workerId);
+        context.conversionPrepareState.submitListener(session.id)();
+        expect(worker.postInjectionOutputWaiters.size).toBe(1);
+
+        await shutdownAppContext(context);
+        appContext = null;
+
+        expect(worker.postInjectionOutputWaiters.size).toBe(0);
+      } finally {
+        if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+        else process.env.AGENT_CONSOLE_HOME = originalHome;
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+
     it('should reset global database when using createAppContext', async () => {
       // This test verifies that the global db variable is reset after shutdown,
       // which is important for dev server restart and test re-execution.

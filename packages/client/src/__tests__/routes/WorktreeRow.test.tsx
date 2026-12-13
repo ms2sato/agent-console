@@ -71,6 +71,7 @@ function createTestSession(overrides?: Partial<WorktreeSession>): SessionWithAct
     createdAt: new Date().toISOString(),
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };
@@ -91,6 +92,7 @@ function createPausedSession(overrides?: Partial<WorktreeSession>): Session {
     workers: [],
     pausedAt: new Date().toISOString(),
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };

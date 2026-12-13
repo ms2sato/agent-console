@@ -43,6 +43,7 @@ function makeReference(
     workers: [worker],
     title: sessionTitle,
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
   };
   return { session, worker };

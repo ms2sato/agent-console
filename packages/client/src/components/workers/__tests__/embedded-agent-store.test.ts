@@ -32,6 +32,7 @@ function resumedSession(sessionId: string): Session {
     createdAt: '2026-01-01T00:00:00Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
   };
 }
@@ -2247,6 +2248,7 @@ describe('embedded-agent-store', () => {
         createdAt: '2026-01-01T00:00:00Z',
         workers: [worker],
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy' as const,
       };
     }

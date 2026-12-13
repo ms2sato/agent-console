@@ -30,7 +30,7 @@ import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { serverConfig } from '../../lib/server-config.js';
 import { SharedAccountRegistry } from '../../services/shared-account-registry.js';
 import { triggerRefresh, isWatching } from '../../services/git-diff-service.js';
-import { asWSContext, asUpgradeWebSocket } from './ws-test-helpers.js';
+import { asWSContext, asUpgradeWebSocket, createIdlePrepareState } from './ws-test-helpers.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import { asAppContext } from '../../__tests__/test-utils.js';
 import type { AppContext } from '../../app-context.js';
@@ -141,7 +141,7 @@ describe('Worker WebSocket connection error codes', () => {
         return null;
       },
     } as unknown as AppContext['userRepository'];
-    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, userRepository });
+    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, conversionPrepareState: createIdlePrepareState(), userRepository });
 
     // Set up routes with a custom upgradeWebSocket that captures the worker handler factory
     const app = new Hono();
@@ -1052,7 +1052,7 @@ describe('WebSocket authentication rejection (C4)', () => {
     // Use a UserMode that always rejects authentication
     const userMode = new RejectingUserMode();
 
-    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode });
+    const appContext = asAppContext({ sessionManager, notificationManager, agentManager, embeddedAgentManager, repositoryManager, userMode, conversionPrepareState: createIdlePrepareState() });
 
     // Set up routes with a mock upgradeWebSocket
     app = new Hono();
@@ -1188,6 +1188,7 @@ describe('File-viewer worker WebSocket access guard', () => {
       jobQueue: testJobQueue,
     });
     const appContext = asAppContext({
+      conversionPrepareState: createIdlePrepareState(),
       sessionManager,
       notificationManager,
       agentManager,

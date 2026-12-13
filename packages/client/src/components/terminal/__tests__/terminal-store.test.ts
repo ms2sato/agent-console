@@ -69,6 +69,7 @@ function resumedSession(sessionId: string): Session {
     createdAt: '2026-01-01T00:00:00Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
   };
 }
@@ -973,6 +974,7 @@ describe('terminal-store', () => {
         createdAt: '2026-01-01T00:00:00Z',
         workers,
         isShared: false,
+        prepareForConversion: null,
         recoveryState: 'healthy',
       };
     }

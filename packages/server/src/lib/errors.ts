@@ -122,6 +122,18 @@ export class SessionConversionConflictError extends ApiError {
 }
 
 /**
+ * 409 Conflict - The agent could not be asked to prepare for a conversion, so no
+ * prepare was started; the message says why.
+ */
+export class ConversionPrepareFailedError extends ApiError {
+  constructor(reason: string, options: { cause?: unknown } = {}) {
+    super(reason, 409, 'conversion_prepare_failed');
+    this.name = 'ConversionPrepareFailedError';
+    this.cause = options.cause;
+  }
+}
+
+/**
  * 409 Conflict - A conversion failed and the server knows the ownership did not
  * change; the message says why. A 5xx is left for when it does not know.
  */

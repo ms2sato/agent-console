@@ -250,6 +250,7 @@ interface StoredWakeup {
 
 export class ConditionalWakeupManager {
   private wakeups = new Map<string, StoredWakeup>();
+  private countChangeListener?: (sessionId: string) => void;
   private onWakeup: (wakeup: ConditionalWakeupInfo) => void;
   /**
    * Long-lived elevated-spawn helper. Routes the underlying `Bun.spawn`
@@ -541,6 +542,7 @@ export class ConditionalWakeupManager {
     }
 
     this.wakeups.set(id, stored);
+    this.countChanged(sessionId);
 
     logger.info(
       { wakeupId: id, sessionId, workerId, intervalSeconds, timeoutSeconds },
@@ -548,6 +550,19 @@ export class ConditionalWakeupManager {
     );
 
     return { ...info };
+  }
+
+  /** Told after a wakeup is added or removed. */
+  setCountChangeListener(listener: (sessionId: string) => void): void {
+    this.countChangeListener = listener;
+  }
+
+  private countChanged(sessionId: string): void {
+    try {
+      this.countChangeListener?.(sessionId);
+    } catch (err) {
+      logger.warn({ sessionId, err }, 'Wakeup count listener failed');
+    }
   }
 
   async deleteWakeup(wakeupId: string): Promise<boolean> {
@@ -1210,6 +1225,7 @@ export class ConditionalWakeupManager {
     // Clean up resources and remove the record
     await this.cleanupWakeupResources(wakeupId);
     this.wakeups.delete(wakeupId);
+    this.countChanged(stored.info.sessionId);
   }
 
   /**
@@ -1255,6 +1271,7 @@ export class ConditionalWakeupManager {
 
     await this.cleanupWakeupResources(wakeupId);
     this.wakeups.delete(wakeupId);
+    this.countChanged(stored.info.sessionId);
 
     logger.info({ wakeupId, errorName: error.name }, 'Conditional wakeup blocked by Bash permission gate');
   }
@@ -1268,6 +1285,7 @@ export class ConditionalWakeupManager {
       stored.info.status = status;
       await this.cleanupWakeupResources(wakeupId);
       this.wakeups.delete(wakeupId);
+      this.countChanged(stored.info.sessionId);
     }
   }
 

@@ -238,6 +238,29 @@ const sessions = new Hono<AppBindings>()
     });
     return c.json(result, result.outcome === 'converted' || result.outcome === 'converted-handoff-pending' ? 200 : 500);
   })
+  // The prepare step before a conversion: ask the agent to stop, reversibly, what the
+  // conversion cannot take over (docs/design/shared-orchestrator-session.md, "Preparing").
+  .post('/:id/convert-to-shared/prepare', async (c) => {
+    const { conversionPrepareService } = c.get('appContext');
+    const authUser = c.get('authUser');
+    return c.json(
+      await conversionPrepareService.prepare(c.req.param('id'), { id: authUser.id, username: authUser.username }),
+    );
+  })
+  .post('/:id/convert-to-shared/prepare/remind', async (c) => {
+    const { conversionPrepareService } = c.get('appContext');
+    const authUser = c.get('authUser');
+    return c.json(
+      await conversionPrepareService.remind(c.req.param('id'), { id: authUser.id, username: authUser.username }),
+    );
+  })
+  .delete('/:id/convert-to-shared/prepare', async (c) => {
+    const { conversionPrepareService } = c.get('appContext');
+    const authUser = c.get('authUser');
+    return c.json(
+      await conversionPrepareService.cancel(c.req.param('id'), { id: authUser.id, username: authUser.username }),
+    );
+  })
   // Update session metadata (title)
   .patch('/:id', vValidator(UpdateSessionRequestSchema), async (c) => {
     const sessionId = c.req.param('id');

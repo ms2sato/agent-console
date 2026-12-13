@@ -17,6 +17,7 @@
  * variables BEFORE building the literal, and read them back from that
  * captured variable -- never through this helper's return type.
  */
+import { ConversionPrepareState } from '../../services/conversion-prepare-state.js';
 import type { WSContext } from 'hono/ws';
 import type pino from 'pino';
 import type { setupWebSocketRoutes } from '../routes.js';
@@ -61,4 +62,14 @@ type UpgradeWebSocketParam = Parameters<typeof setupWebSocketRoutes>[1];
  */
 export function asUpgradeWebSocket(fn: (...args: never[]) => unknown): UpgradeWebSocketParam {
   return fn as UpgradeWebSocketParam;
+}
+
+/** The prepare state the activity callback of `setupWebSocketRoutes` feeds; no entry, so it does nothing. */
+export function createIdlePrepareState(): ConversionPrepareState {
+  return new ConversionPrepareState({
+    countWakeups: () => 0,
+    countProcesses: () => 0,
+    broadcastSession: async () => {},
+    findTerminalWorker: () => null,
+  });
 }

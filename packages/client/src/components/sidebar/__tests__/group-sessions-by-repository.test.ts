@@ -23,6 +23,7 @@ function worktreeSession(overrides: Partial<Omit<WorktreeSession, 'type'>> = {})
     createdAt: new Date().toISOString(),
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };
@@ -38,6 +39,7 @@ function quickSession(overrides: Partial<Omit<QuickSession, 'type'>> = {}): Quic
     createdAt: new Date().toISOString(),
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     ...overrides,
   };

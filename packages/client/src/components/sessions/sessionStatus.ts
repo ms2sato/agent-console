@@ -64,3 +64,19 @@ export function getConnectionStatusText(
     }
   }
 }
+
+/** Label of a worker's activity state. */
+export function getActivityStateLabel(state: Exclude<AgentActivityState, 'unknown'>): string {
+  switch (state) {
+    case 'asking':
+      return 'Waiting for input';
+    case 'active':
+      return 'Working...';
+    case 'idle':
+      return 'Idle';
+    default: {
+      const _exhaustive: never = state;
+      return _exhaustive;
+    }
+  }
+}

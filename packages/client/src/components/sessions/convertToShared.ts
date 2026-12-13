@@ -27,8 +27,14 @@ export function becameShared(previous: Session | undefined, next: Session): bool
   return previous !== undefined && !previous.isShared && next.isShared;
 }
 
+/** Whether the session has a worker that is asked to prepare before a conversion. */
+export function hasAgentWorker(session: Session): boolean {
+  return session.workers.some((w) => w.type === 'agent' || w.type === 'embedded-agent');
+}
+
 /** What the dialog needs to be shown; captured when the menu item is chosen. */
 export interface ConvertToSharedRequest {
   sharedAccountUsername: string | null;
   sessionTitle?: string;
+  hasAgentWorker: boolean;
 }

@@ -333,6 +333,7 @@ export async function setupWebSocketRoutes(
 
   // Set up global activity callback to broadcast to all app clients
   sessionManager.setGlobalActivityCallback((sessionId, workerId, state) => {
+    appContext.conversionPrepareState.onActivity(sessionId, workerId, state);
     broadcastToApp({
       type: 'worker-activity',
       sessionId,

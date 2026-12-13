@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test';
-import type { Session } from '@agent-console/shared';
-import { canConvertToShared, becameShared } from '../convertToShared';
+import type { Session, Worker } from '@agent-console/shared';
+import { canConvertToShared, becameShared, hasAgentWorker } from '../convertToShared';
 
 function worktreeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -12,6 +12,7 @@ function worktreeSession(overrides: Partial<Session> = {}): Session {
     createdAt: '2026-01-01T00:00:00Z',
     workers: [],
     isShared: false,
+    prepareForConversion: null,
     recoveryState: 'healthy',
     createdBy: 'user-1',
     repositoryId: 'repo-1',
@@ -47,6 +48,7 @@ describe('canConvertToShared', () => {
       createdAt: '2026-01-01T00:00:00Z',
       workers: [],
       isShared: false,
+      prepareForConversion: null,
       recoveryState: 'healthy',
       createdBy: 'user-1',
     };
@@ -84,5 +86,48 @@ describe('becameShared', () => {
     expect(becameShared(worktreeSession({ isShared: true }), worktreeSession({ isShared: true }))).toBe(false);
     expect(becameShared(worktreeSession({ isShared: false }), worktreeSession({ isShared: false }))).toBe(false);
     expect(becameShared(undefined, worktreeSession({ isShared: true }))).toBe(false);
+  });
+});
+
+describe('hasAgentWorker', () => {
+  function worker(type: Worker['type'], id: string): Worker {
+    const base = { id, name: id, createdAt: '2026-01-01T00:00:00Z' };
+    switch (type) {
+      case 'agent':
+        return { ...base, type, agentId: 'claude-code-builtin', activated: true };
+      case 'embedded-agent':
+        return {
+          ...base,
+          type,
+          embeddedAgentId: 'e1',
+          activated: true,
+          autoCompaction: true,
+          reasoningEffort: null,
+          hasParameterOverride: false,
+        };
+      case 'terminal':
+        return { ...base, type, activated: true };
+      case 'git-diff':
+        return { ...base, type, baseCommit: 'abc123' };
+      case 'file-viewer':
+        return { ...base, type };
+      default: {
+        const _exhaustive: never = type;
+        return _exhaustive;
+      }
+    }
+  }
+
+  const withWorkers = (...types: Worker['type'][]) =>
+    worktreeSession({ workers: types.map((type, i) => worker(type, `w${i}`)) });
+
+  it('is true for a terminal agent and for an embedded agent worker', () => {
+    expect(hasAgentWorker(withWorkers('agent'))).toBe(true);
+    expect(hasAgentWorker(withWorkers('git-diff', 'embedded-agent'))).toBe(true);
+  });
+
+  it('is false with no workers or only non-agent workers', () => {
+    expect(hasAgentWorker(withWorkers())).toBe(false);
+    expect(hasAgentWorker(withWorkers('terminal', 'git-diff', 'file-viewer'))).toBe(false);
   });
 });

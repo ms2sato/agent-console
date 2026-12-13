@@ -10,6 +10,7 @@ import type {
   Worker,
   SessionActivationState,
   EmbeddedAgentDefinition,
+  PrepareForConversion,
 } from '@agent-console/shared';
 import { resolveEffectiveContextWindow } from './embedded-agent-context-window.js';
 import {
@@ -61,6 +62,8 @@ export interface SessionConverterDeps {
   toPublicWorker: (worker: InternalWorker) => Worker;
   toPersistedWorker: (worker: InternalWorker) => PersistedWorker;
   getServerPid: () => number | null;
+  /** The session's `prepareForConversion`; absent in unit tests, meaning none. */
+  getPrepareForConversion?: (sessionId: string) => PrepareForConversion | null;
   /**
    * Definition lookup for embedded-agent wire conversions (#1556).
    * Optional, matching `WorkerManager`'s `getEmbeddedAgentFn` test-seam
@@ -96,6 +99,15 @@ export class SessionConverterService {
   private deriveIsShared(createdBy: string | null | undefined): boolean {
     if (createdBy == null) return false;
     return this.deps.sharedAccountLookup.isSharedUserId(createdBy);
+  }
+
+  /**
+   * A shared session has nothing left to prepare for. Its entry still exists
+   * between the commit of a conversion and the conversion's return.
+   */
+  private derivePrepareForConversion(sessionId: string, createdBy: string | null | undefined): PrepareForConversion | null {
+    if (this.deriveIsShared(createdBy)) return null;
+    return this.deps.getPrepareForConversion?.(sessionId) ?? null;
   }
 
   /**
@@ -192,6 +204,7 @@ export class SessionConverterService {
       initiatedBy: session.initiatedBy,
       isShared: this.deriveIsShared(session.createdBy),
       recoveryState: session.recoveryState ?? 'healthy',
+      prepareForConversion: this.derivePrepareForConversion(session.id, session.createdBy),
     };
 
     if (session.type === 'worktree') {
@@ -293,6 +306,7 @@ export class SessionConverterService {
       initiatedBy: p.initiatedBy,
       isShared: this.deriveIsShared(p.createdBy),
       recoveryState: p.recoveryState ?? 'healthy',
+      prepareForConversion: this.derivePrepareForConversion(p.id, p.createdBy),
     };
 
     if (p.type === 'worktree') {

@@ -1,3 +1,5 @@
+import type { ConversionPrepareService } from '../../services/conversion-prepare-service.js';
+import { ConversionPrepareFailedError } from '../../lib/errors.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { onApiError } from '../../lib/error-handler.js';
@@ -2038,5 +2040,49 @@ describe('Sessions API - POST /api/sessions/:id/convert-to-shared (Issue #2384)'
     expect(res.status).toBe(400);
     const body = (await res.json()) as Record<string, unknown> & { error: string };
     expect(body.error).toBe('This session has 2 conditional wakeup(s). Delete them before converting.');
+  });
+});
+
+describe('Sessions API - the conversion prepare step routes', () => {
+  function buildApp(service: Pick<ConversionPrepareService, 'prepare' | 'remind' | 'cancel'>): Hono<AppBindings> {
+    const app = new Hono<AppBindings>();
+    app.use('*', async (c, next) => {
+      // The service is a class with private state; `Pick` keeps the stub checked against its signatures.
+      c.set('appContext', asAppContext({ conversionPrepareService: service as ConversionPrepareService }));
+      await next();
+    });
+    app.onError(onApiError);
+    app.route('/api', api);
+    return app;
+  }
+
+  it('passes the session id and the authenticated user to prepare, remind and cancel', async () => {
+    const prepare = mock<ConversionPrepareService['prepare']>(async () => ({ prepareForConversion: null }));
+    const cancel = mock<ConversionPrepareService['cancel']>(async () => ({ prepareForConversion: null }));
+    const remind = mock<ConversionPrepareService['remind']>(async () => ({ prepareForConversion: null }));
+    const app = buildApp({ prepare, remind, cancel });
+    const user = { id: TEST_AUTH_USER.id, username: TEST_AUTH_USER.username };
+
+    for (const [method, suffix, called] of [['POST', '', prepare], ['POST', '/remind', remind], ['DELETE', '', cancel]] as const) {
+      const res = await app.request(`/api/sessions/session-9/convert-to-shared/prepare${suffix}`, { method });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ prepareForConversion: null });
+      expect(called).toHaveBeenCalledWith('session-9', user);
+    }
+  });
+
+  it('answers a failed prepare with 409, its code and the reason', async () => {
+    const app = buildApp({
+      prepare: async () => {
+        throw new ConversionPrepareFailedError('PTY write rejected');
+      },
+      remind: async () => ({ prepareForConversion: null }),
+      cancel: async () => ({ prepareForConversion: null }),
+    });
+
+    const res = await app.request('/api/sessions/session-9/convert-to-shared/prepare', { method: 'POST' });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'PTY write rejected', code: 'conversion_prepare_failed' });
   });
 });

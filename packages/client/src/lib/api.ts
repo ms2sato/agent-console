@@ -36,6 +36,7 @@ import type {
   ListSharedAccountsResponse,
   FileTreeResponse,
   FileContentResponse,
+  PrepareForConversionResponse,
 } from '@agent-console/shared';
 import {
   ArtifactsListResponseSchema,
@@ -587,6 +588,35 @@ export async function convertSessionToShared(sessionId: string): Promise<Convert
     throw new ConversionFailedError(message, res.status, error.code, typeof running === 'boolean' ? running : undefined);
   }
   throw new ApiError(message, res.status, error?.code);
+}
+
+/**
+ * Ask the session's agent to prepare for a conversion to a shared session. The
+ * prepare state reaches the client on the session (`prepareForConversion`); the
+ * response is null when the session has no agent worker to ask.
+ */
+export async function prepareConversion(sessionId: string): Promise<PrepareForConversionResponse> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.$post({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to prepare the conversion');
+  }
+  return await res.json();
+}
+
+/** Ask the agent of a prepare in progress to reply again. */
+export async function remindConversionPrepare(sessionId: string): Promise<void> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.remind.$post({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to ask the agent again');
+  }
+}
+
+/** Cancel the prepare step of a conversion. */
+export async function cancelConversionPrepare(sessionId: string): Promise<void> {
+  const res = await api.sessions[':id']['convert-to-shared'].prepare.$delete({ param: { id: sessionId } });
+  if (!res.ok) {
+    await handleApiError(res, 'Failed to cancel the prepare');
+  }
 }
 
 /**

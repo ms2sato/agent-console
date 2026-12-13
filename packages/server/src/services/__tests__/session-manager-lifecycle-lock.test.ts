@@ -264,6 +264,70 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect(result?.session.createdByUsername).toBe('alice');
     },
   );
+
+  describe('the conversion prepare step', () => {
+    const PREPARE = { startedAt: 'x', workerId: 'w', wakeupCount: 0, runProcessCount: 0, ready: false };
+
+    async function managerWithSession() {
+      const manager = await getSessionManager();
+      const session = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      return { manager, session };
+    }
+
+    it('a lock held for a prepare answers a live session and refuses to resume a paused one', async () => {
+      const { manager, session } = await managerWithSession();
+
+      expect(manager.acquireSessionLifecycleLock(session.id, 'prepare')).toBe(true);
+      expect((await manager.resumeSession(session.id))?.session.id).toBe(session.id);
+      expect(manager.acquireSessionLifecycleLock(session.id)).toBe(false);
+      await expect(manager.deleteSession(session.id)).rejects.toBeInstanceOf(SessionLifecycleBusyError);
+      await manager.pauseSession(session.id);
+      expect(await manager.resumeSession(session.id)).toBeNull();
+    });
+
+    it('puts the prepare state on the session, running or paused', async () => {
+      const { manager, session } = await managerWithSession();
+      expect(session.prepareForConversion).toBeNull();
+      manager.setConversionPrepare({ read: (id) => (id === session.id ? PREPARE : null), forget: () => {} });
+
+      expect(manager.getSession(session.id)?.prepareForConversion).toEqual(PREPARE);
+      await manager.pauseSession(session.id);
+      expect((await manager.getPersistedSession(session.id))?.prepareForConversion).toEqual(PREPARE);
+    });
+
+    it('broadcasts a running session as updated and a paused one as paused', async () => {
+      const { manager, session } = await managerWithSession();
+      const broadcasts: string[] = [];
+      manager.setSessionLifecycleCallbacks({
+        onSessionUpdated: (s) => broadcasts.push(`updated:${s.id}`),
+        onSessionPaused: (s) => broadcasts.push(`paused:${s.id}`),
+      });
+
+      await manager.broadcastSession(session.id);
+      expect(broadcasts).toEqual([`updated:${session.id}`]);
+      await manager.pauseSession(session.id);
+      broadcasts.length = 0;
+      await manager.broadcastSession(session.id);
+      expect(broadcasts).toEqual([`paused:${session.id}`]);
+    });
+
+    it('forgets the entry of a deleted session only', async () => {
+      const { manager, session } = await managerWithSession();
+      const forgotten: string[] = [];
+      manager.setConversionPrepare({ read: () => null, forget: (id) => forgotten.push(id) });
+
+      expect(await manager.deleteSession('no-such-session')).toBe(false);
+      expect(forgotten).toEqual([]);
+      expect(await manager.deleteSession(session.id)).toBe(true);
+      expect(forgotten).toEqual([session.id]);
+    });
+  });
 });
 
 describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {

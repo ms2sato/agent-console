@@ -35,6 +35,7 @@ import type {
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
 import { WorkerManager } from './worker-manager.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
+import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import {
   EmbeddedAgentWorkerService,
   EmbeddedMessageDeliveryError,
@@ -165,6 +166,8 @@ const BARE_SOURCE_REPOSITORY_MESSAGE =
 export type { InternalWorker, InternalPtyWorker } from './worker-types.js';
 
 export type { SessionLifecycleCallbacks, PauseParticipant } from './session-lifecycle-types.js';
+
+type ConversionPrepareSource = Pick<ConversionPrepareState, 'read' | 'forget'>;
 
 export type { RestoreWorkerResult } from './worker-lifecycle-manager.js';
 
@@ -514,6 +517,7 @@ export class SessionManager {
    * through WorkerManager — observes the same callbacks the PTY path uses.
    */
   private globalActivityCallback?: (sessionId: string, workerId: string, state: AgentActivityState) => void;
+  private conversionPrepare?: ConversionPrepareSource;
   private globalWorkerExitCallback?: (sessionId: string, workerId: string, exitCode: number, reason: ExitReason) => void;
   private messageService = new MessageService();
   private pathExists: (path: string) => Promise<boolean>;
@@ -729,6 +733,7 @@ export class SessionManager {
       toPersistedWorker: (w) => this.workerManager.toPersistedWorker(w),
       getServerPid: () => getServerPid(),
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
+      getPrepareForConversion: (id) => this.conversionPrepare?.read(id) ?? null,
     });
 
     this.workerLifecycleManager = new WorkerLifecycleManager({
@@ -1232,7 +1237,8 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string } = {},
+    /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
+    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
   ): Promise<WorkerNotificationResult> {
     // (0) A held worker takes nothing typed: every kind is stored, whatever its pause disposition.
     const holds = this.conversionHolds;
@@ -1284,7 +1290,7 @@ export class SessionManager {
         const { written } = writePtyNotification({
           ...params,
           writeInput: (data) => this.writeWorkerInput(sessionId, workerId, data),
-        } as WritePtyNotificationParams);
+        } as WritePtyNotificationParams, opts.onSubmitted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
@@ -2109,6 +2115,24 @@ export class SessionManager {
   }
 
   /**
+   * Wire the in-memory prepare step before a conversion: `read` fills each
+   * session's `prepareForConversion`, `forget` drops it once the session is deleted.
+   */
+  setConversionPrepare(prepare: ConversionPrepareSource): void {
+    this.conversionPrepare = prepare;
+  }
+
+  /** Send the session, running or paused, as it is now, to every client. */
+  async broadcastSession(sessionId: string): Promise<void> {
+    const live = this.sessions.get(sessionId);
+    if (live) {
+      this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(live));
+      return;
+    }
+    await this.publishPersistedSessionAsPaused(sessionId);
+  }
+
+  /**
    * Kill all workers in a session without deleting the session itself.
    * Used to release directory handles (e.g., cwd) before worktree deletion
    * while keeping the session recoverable if deletion fails.
@@ -2185,7 +2209,9 @@ export class SessionManager {
             logger.debug({ sessionId: id, err }, 'Delete run replaced by a force failed; running the force');
           }
         }
-        return await run();
+        const deleted = await run();
+        if (deleted) this.conversionPrepare?.forget(id);
+        return deleted;
       } finally {
         // Only the call that installed the entry may remove it: an earlier call's settle must not drop a replacement.
         if (this.deleting.get(id) === entry) this.deleting.delete(id);
@@ -2343,14 +2369,14 @@ export class SessionManager {
 
   /**
    * Acquire the shared session-lifecycle exclusion as the
-   * ownership-conversion holder, so a concurrent ordinary resume is rejected
-   * immediately for the whole duration of a conversion.
+   * ownership-conversion holder (or its prepare step), so a concurrent ordinary
+   * resume is rejected immediately for the whole duration.
    */
-  acquireSessionLifecycleLock(sessionId: string): boolean {
-    return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, 'conversion');
+  acquireSessionLifecycleLock(sessionId: string, holder: 'conversion' | 'prepare' = 'conversion'): boolean {
+    return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, holder);
   }
 
-  /** Release the lock a conversion acquired via {@link acquireSessionLifecycleLock}. */
+  /** Release the lock acquired via {@link acquireSessionLifecycleLock}. */
   releaseSessionLifecycleLock(sessionId: string): void {
     this.sessionPauseResumeService.releaseLifecycleLock(sessionId);
   }
