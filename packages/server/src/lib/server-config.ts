@@ -251,6 +251,18 @@ export const serverConfig = {
     return mode as 'none' | 'multi-user';
   })(),
   /**
+   * Operator switch for the OS sandbox, `off` unless set to `on`. With `off`,
+   * the settings inspection reads Bash permission rules only, so no resolved
+   * config is ever `enabled`. `on` is for development and experiments.
+   */
+  AGENT_CONSOLE_OS_SANDBOX: (() => {
+    const mode = process.env.AGENT_CONSOLE_OS_SANDBOX ?? 'off';
+    if (mode !== 'on' && mode !== 'off') {
+      throw new Error(`Invalid AGENT_CONSOLE_OS_SANDBOX: '${mode}'. Must be 'on' or 'off'.`);
+    }
+    return mode as 'on' | 'off';
+  })(),
+  /**
    * OS username of the shared account for shared-session creation.
    * When set in AUTH_MODE=multi-user, enables shared-session creation.
    * Ignored in AUTH_MODE=none.

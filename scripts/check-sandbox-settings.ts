@@ -11,6 +11,7 @@
 // Must stay the first import: see the module's comment.
 import './lib/check-sandbox-settings-env.js';
 import { inspectEmbeddedAgentSandboxConfig } from '../packages/server/src/services/embedded-agent-sandbox-config.js';
+import { serverConfig } from '../packages/server/src/lib/server-config.js';
 import { EXIT_UNUSABLE, USAGE, loginAccounts, parseArgs, runCheck } from './lib/sandbox-settings-report.js';
 
 async function listAccounts(): Promise<string[]> {
@@ -29,6 +30,7 @@ async function main(): Promise<number> {
   return runCheck(args, {
     listAccounts,
     inspect: inspectEmbeddedAgentSandboxConfig,
+    osSandbox: serverConfig.AGENT_CONSOLE_OS_SANDBOX,
     print: (line) => console.log(line),
   });
 }

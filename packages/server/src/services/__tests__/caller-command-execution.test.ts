@@ -2061,8 +2061,11 @@ describe('the settings refusal text on the gateway and hook surfaces (Issue #244
     `Refused: ${SETTINGS} cannot be applied (Every command of this user is refused: WebFetch(*)). ` +
     'Fix: Write it in an enforced form, for example "WebFetch(domain:example.com)".';
   const FIXED = "This agent's Bash permission policy could not be resolved; refusing to run this command.";
+  const originalOsSandbox = serverConfig.AGENT_CONSOLE_OS_SANDBOX;
 
   beforeEach(() => {
+    // A WebFetch rule is only read with the OS sandbox on.
+    Object.assign(serverConfig, { AGENT_CONSOLE_OS_SANDBOX: 'on' });
     setupMemfs({
       [`${getConfigDir()}/.keep`]: '',
       [SETTINGS]: JSON.stringify({ permissions: { deny: ['WebFetch(*)'] } }),
@@ -2070,6 +2073,7 @@ describe('the settings refusal text on the gateway and hook surfaces (Issue #244
   });
 
   afterEach(() => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_OS_SANDBOX: originalOsSandbox });
     cleanupMemfs();
   });
 

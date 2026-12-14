@@ -68,6 +68,7 @@ const inspectionOf = (findings: SandboxSettingsFinding[]): Inspection => ({
   config: null,
   checkedFiles: [USER_FILE],
   managedSettingsDropInDir: '/etc/claude-code/managed-settings.d',
+  sandboxEnabledBySettings: false,
 });
 
 describe('settings checks', () => {
@@ -428,6 +429,7 @@ describe('settings checks', () => {
         resolveEmbeddedAgentSandboxConfig({
           ...opts,
           lookupOsUserFn: async () => ({ uid: 1234, homeDir: '/home/alice' }),
+          osSandbox: true,
         });
       activationResolver = resolve;
       vol.mkdirSync('/home/alice/.claude', { recursive: true });

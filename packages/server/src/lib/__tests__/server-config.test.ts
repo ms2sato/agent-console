@@ -98,6 +98,31 @@ describe('server-config', () => {
       expect(serverConfig.EMBEDDED_AGENT_IDLE_EVICTION_MS).toBe(30 * 60 * 1000);
     });
 
+    it('should default AGENT_CONSOLE_OS_SANDBOX to off when not set', async () => {
+      delete process.env.AGENT_CONSOLE_OS_SANDBOX;
+
+      const { serverConfig } = await importServerConfig();
+
+      expect(serverConfig.AGENT_CONSOLE_OS_SANDBOX).toBe('off');
+    });
+
+    it('should accept AGENT_CONSOLE_OS_SANDBOX=on and keep it from child processes', async () => {
+      process.env.AGENT_CONSOLE_OS_SANDBOX = 'on';
+
+      const { serverConfig, SERVER_ONLY_ENV_VARS } = await importServerConfig();
+
+      expect(serverConfig.AGENT_CONSOLE_OS_SANDBOX).toBe('on');
+      expect(SERVER_ONLY_ENV_VARS).toContain('AGENT_CONSOLE_OS_SANDBOX');
+    });
+
+    it.each(['', 'ON', 'true'])('should throw for AGENT_CONSOLE_OS_SANDBOX=%p', async (value) => {
+      process.env.AGENT_CONSOLE_OS_SANDBOX = value;
+
+      await expect(importServerConfig()).rejects.toThrow(
+        `Invalid AGENT_CONSOLE_OS_SANDBOX: '${value}'. Must be 'on' or 'off'.`
+      );
+    });
+
     it('should default AUTH_MODE to none when not set', async () => {
       delete process.env.AUTH_MODE;
 

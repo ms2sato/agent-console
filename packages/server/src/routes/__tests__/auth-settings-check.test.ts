@@ -37,6 +37,7 @@ describe('settings check at multi-user login', () => {
       config: null,
       checkedFiles: [USER_FILE],
       managedSettingsDropInDir: '/etc/claude-code/managed-settings.d',
+      sandboxEnabledBySettings: false,
     };
   };
 

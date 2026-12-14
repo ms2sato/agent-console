@@ -682,6 +682,9 @@ async function main(): Promise<void> {
   // Ad-hoc invocation inherits cwd from the caller; neutralize before any
   // elevated spawn (same convention as every sibling elevation smoke).
   process.chdir('/');
+  // The server's default is `off`; it reads this at module load, so set it before
+  // the dynamic server imports below.
+  process.env.AGENT_CONSOLE_OS_SANDBOX = 'on';
 
   const rawArgs = process.argv.slice(2);
   const consentGiven = rawArgs.includes(CONSENT_FLAG);

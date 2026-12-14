@@ -226,6 +226,9 @@ function startStubServer(scenariosByModel: Map<string, Scenario>): ReturnType<ty
 
 async function main(): Promise<void> {
   process.chdir('/');
+  // The server's default is `off`; it reads this at module load, so set it before
+  // the dynamic server imports below.
+  process.env.AGENT_CONSOLE_OS_SANDBOX = 'on';
 
   const rawArgs = process.argv.slice(2).filter((a) => a !== '--');
   const expectUnblocked = rawArgs.includes('--expect-unblocked');

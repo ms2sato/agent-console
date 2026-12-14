@@ -22,7 +22,8 @@ import type { RunAsUserOpts, RunAsUserResult } from '../privilege-elevation.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import { rootLogger } from '../../lib/logger.js';
 import * as fs from 'node:fs';
-import { SandboxSettingsError } from '@agent-console/shared';
+import { SandboxSettingsError, checkBashPermission } from '@agent-console/shared';
+import { serverConfig } from '../../lib/server-config.js';
 
 const HOME = '/home/other-user';
 
@@ -96,6 +97,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -113,6 +115,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         }),
       ).rejects.toThrow();
@@ -129,6 +132,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(true);
@@ -144,6 +148,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -157,6 +162,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.enabled).toBe(false);
@@ -169,6 +175,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         }),
       ).rejects.toThrow();
@@ -185,6 +192,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.bashRules.allow).toEqual(['from-project-path:*']);
@@ -210,6 +218,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.bashRules.allow).toEqual(['from-project-path:*']);
@@ -225,6 +234,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: async (opts) => {
           calls.push(opts);
           return runAsUserResult({ exitCode: 1, stderr: 'cat: file: No such file or directory' });
@@ -241,6 +251,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: async () =>
           runAsUserResult({ exitCode: 1, stderr: 'cat: /x: No such file or directory' }),
       });
@@ -259,6 +270,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: async () =>
             runAsUserResult({
               exitCode: 1,
@@ -275,6 +287,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'other-user',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: async () =>
           runAsUserResult({ exitCode: 0, stdout: JSON.stringify({ sandbox: { enabled: true } }) }),
       });
@@ -289,6 +302,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: async () => runAsUserResult({ exitCode: 1, stderr: 'cat: Permission denied' }),
         }),
       ).rejects.toThrow();
@@ -302,6 +316,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'other-user',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: async () => runAsUserResult({ timedOut: true, exitCode: 137 }),
         }),
       ).rejects.toThrow();
@@ -328,6 +343,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
 
@@ -359,6 +375,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(new Set(result.filesystem.denyWrite)).toEqual(
@@ -387,6 +404,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
 
@@ -419,6 +437,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         }),
       ).rejects.toThrow('/project/.claude/settings.json');
@@ -454,6 +473,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
@@ -468,6 +488,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/etc/claude-code/anchor-x']);
@@ -481,6 +502,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual([`${HOME}/.claude/anchor-x`]);
@@ -494,6 +516,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/project',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/project/anchor-x']);
@@ -509,6 +532,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
         username: 'alice',
         projectPath: '/repo-root/sub/dir',
         lookupOsUserFn: fakeLookupOsUser(HOME),
+        osSandbox: true,
         runAsUserImpl: failingRunAsUser,
       });
       expect(result.filesystem.denyRead).toEqual(['/repo-root/sub/dir/anchor-x']);
@@ -527,6 +551,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>
@@ -552,6 +577,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         });
         expect(
@@ -575,6 +601,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>
@@ -600,6 +627,7 @@ describe('resolveEmbeddedAgentSandboxConfig', () => {
           username: 'alice',
           projectPath: '/project',
           lookupOsUserFn: fakeLookupOsUser(HOME),
+          osSandbox: true,
           runAsUserImpl: failingRunAsUser,
         });
         const warns = logs.calls.filter((args) =>
@@ -631,6 +659,7 @@ describe('inspectEmbeddedAgentSandboxConfig', () => {
     username: 'alice',
     projectPath: '/project',
     lookupOsUserFn: fakeLookupOsUser(HOME),
+    osSandbox: true,
     runAsUserImpl: failingRunAsUser,
   };
   const elevated = (result: Partial<RunAsUserResult>) => {
@@ -980,6 +1009,7 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
       username: 'other-user',
       projectPath: PROJECT_ROOT,
       lookupOsUserFn: fakeLookupOsUser(HOME),
+      osSandbox: true,
       runAsUserImpl: ({ command }: RunAsUserOpts) =>
         pathOf(command) === PROJECT ? never() : Promise.resolve(broken),
       startDeadlineFn: deadline.startDeadlineFn,
@@ -1010,6 +1040,7 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
       username: 'other-user',
       projectPath: PROJECT_ROOT,
       lookupOsUserFn: fakeLookupOsUser(HOME),
+      osSandbox: true,
       runAsUserImpl: ({ command }: RunAsUserOpts) =>
         new Promise((resolve) => {
           waiting.set(pathOf(command), () => {
@@ -1037,6 +1068,7 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
       username: 'other-user',
       projectPath: PROJECT_ROOT,
       lookupOsUserFn: never,
+      osSandbox: true,
       runAsUserImpl: () => Promise.resolve(broken),
       startDeadlineFn: deadline.startDeadlineFn,
     });
@@ -1046,5 +1078,118 @@ describe('inspectEmbeddedAgentSandboxConfig: one deadline for the whole collecti
 
     expect(findings.map((f) => f.file)).toEqual([PROJECT_LOCAL, PROJECT, '~other-user/.claude/settings.json']);
     expect(findings[2].problem).toBe('the home directory cannot be resolved: timed out');
+  });
+});
+
+describe('the OS sandbox switch', () => {
+  const originalAuthMode = process.env.AUTH_MODE;
+  const USER = `${HOME}/.claude/settings.json`;
+  const opts = {
+    username: 'alice',
+    projectPath: '/project',
+    lookupOsUserFn: fakeLookupOsUser(HOME),
+    runAsUserImpl: failingRunAsUser,
+  };
+  const off = { ...opts, osSandbox: false };
+  const on = { ...opts, osSandbox: true };
+
+  beforeEach(() => {
+    delete process.env.AUTH_MODE;
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
+  });
+
+  const sandboxLayerCauses: Array<[string, object]> = [
+    ['sandbox that is not an object', { sandbox: 'yes' }],
+    ['a non-boolean sandbox.enabled', { sandbox: { enabled: 'yes' } }],
+    ['failIfUnavailable false', { sandbox: { failIfUnavailable: false } }],
+    ['filesystem that is not an object', { sandbox: { filesystem: [] } }],
+    ['network that is not an object', { sandbox: { network: 1 } }],
+    ['a deny list that is not an array', { sandbox: { filesystem: { denyRead: '/a' } } }],
+    ['a non-string filesystem entry', { sandbox: { filesystem: { denyWrite: [1] } } }],
+    ['a ".." after a glob in filesystem', { sandbox: { filesystem: { denyRead: ['/srv/*/../x'] } } }],
+    ['an unenforceable filesystem write glob', { sandbox: { filesystem: { denyWrite: ['/srv/*.txt'] } } }],
+    ['a bad deniedDomains', { sandbox: { network: { deniedDomains: 'example.com' } } }],
+    ...['Read', 'Edit', 'Write', 'MultiEdit', 'WebFetch'].flatMap((tool): Array<[string, object]> => [
+      [`an unrecognisable ${tool} deny`, { permissions: { deny: [tool] } }],
+      [`a ${tool} ask`, { permissions: { ask: [`${tool}(x)`] } }],
+      [`a ${tool} allow`, { permissions: { allow: [tool] } }],
+    ]),
+    ['a Read deny with ".." after a glob', { permissions: { deny: ['Read(//srv/*/../x)'] } }],
+    ['an Edit deny with an unenforceable glob', { permissions: { deny: ['Edit(//srv/*.txt)'] } }],
+    ['a Write deny with an unenforceable glob', { permissions: { deny: ['Write(//srv/*.txt)'] } }],
+  ];
+
+  it.each(sandboxLayerCauses)('off: %s gives no finding and a config that is not enabled', async (_name, settings) => {
+    setupMemfs({ [USER]: JSON.stringify(settings) });
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig(off);
+    expect(findings).toEqual([]);
+    expect(config?.enabled).toBe(false);
+  });
+
+  it('off: sandbox.enabled true is reported as declared and not applied, and Read rules add no path', async () => {
+    setupMemfs({
+      [USER]: JSON.stringify({ sandbox: { enabled: true }, permissions: { deny: ['Read(//srv/private/**)'] } }),
+    });
+    const inspection = await inspectEmbeddedAgentSandboxConfig(off);
+    expect(inspection.sandboxEnabledBySettings).toBe(true);
+    expect(inspection.config?.enabled).toBe(false);
+    expect(inspection.config?.filesystem.denyRead).toEqual([]);
+  });
+
+  it('the declared sandbox.enabled is the highest-precedence boolean, even in a file that blocks', async () => {
+    setupMemfs({
+      '/project/.claude/settings.local.json': JSON.stringify({ sandbox: { enabled: false }, permissions: 1 }),
+      [USER]: JSON.stringify({ sandbox: { enabled: true } }),
+    });
+    expect((await inspectEmbeddedAgentSandboxConfig(off)).sandboxEnabledBySettings).toBe(false);
+  });
+
+  it('off: a Bash deny in the same file still refuses the matching command', async () => {
+    setupMemfs({
+      [USER]: JSON.stringify({ sandbox: { enabled: 'bad' }, permissions: { deny: ['Read', 'Bash(curl:*)'] } }),
+    });
+    const config = await resolveEmbeddedAgentSandboxConfig(off);
+    expect(checkBashPermission('curl example.com', config.bashRules).decision).toBe('blocked');
+    expect(checkBashPermission('ls', config.bashRules).decision).toBe('pass');
+  });
+
+  it('off: a Bash-shaped entry that cannot be recognised still blocks', async () => {
+    setupMemfs({
+      [USER]: JSON.stringify({ sandbox: { enabled: 'bad' }, permissions: { deny: ['Read', 'Bash()'] } }),
+    });
+    const { findings, config } = await inspectEmbeddedAgentSandboxConfig(off);
+    expect(findings).toMatchObject([{ class: 'blocks', entry: 'Bash()' }]);
+    expect(config).toBeNull();
+  });
+
+  it('on: sandbox causes and unrecognisable file rules are findings, and enabled is applied', async () => {
+    setupMemfs({ [USER]: JSON.stringify({ sandbox: { enabled: 'bad' }, permissions: { deny: ['Read'] } }) });
+    const refused = await inspectEmbeddedAgentSandboxConfig(on);
+    expect(refused.findings.map((f) => [f.class, f.key])).toEqual([
+      ['blocks', 'sandbox.enabled'],
+      ['blocks', 'permissions.deny'],
+    ]);
+    expect(refused.config).toBeNull();
+
+    setupMemfs({ [USER]: JSON.stringify({ sandbox: { enabled: true } }) });
+    expect((await inspectEmbeddedAgentSandboxConfig(on)).config?.enabled).toBe(true);
+  });
+
+  it('without the option, AGENT_CONSOLE_OS_SANDBOX of the server decides', async () => {
+    setupMemfs({ [USER]: JSON.stringify({ sandbox: { enabled: true } }) });
+    const original = serverConfig.AGENT_CONSOLE_OS_SANDBOX;
+    try {
+      Object.assign(serverConfig, { AGENT_CONSOLE_OS_SANDBOX: 'off' });
+      expect((await resolveEmbeddedAgentSandboxConfig(opts)).enabled).toBe(false);
+      Object.assign(serverConfig, { AGENT_CONSOLE_OS_SANDBOX: 'on' });
+      expect((await resolveEmbeddedAgentSandboxConfig(opts)).enabled).toBe(true);
+    } finally {
+      Object.assign(serverConfig, { AGENT_CONSOLE_OS_SANDBOX: original });
+    }
   });
 });
