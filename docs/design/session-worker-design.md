@@ -211,6 +211,26 @@ Ending another user's session is allowed (team operation). Owner decision 2026-1
 | DELETE | `/api/sessions/:sessionId/workers/:workerId` | Delete specific worker |
 | PATCH | `/api/sessions/:sessionId/workers/:workerId/name` | Rename a worker (any type); body `{ name }`, trimmed, 1 to 64 characters; response `{ worker }` |
 
+#### One restart of a worker at a time
+
+A restart is `POST /api/sessions/:sessionId/workers/:workerId/restart` (same agent, another agent, or an embedded agent) or `restart_all_agents`. At most one restart of a given (session, worker) is in progress.
+
+- A second restart is refused, not queued and not answered with the first one's result: 409, code `worker_restart_in_progress`, "This agent is already restarting. Try again in a moment." A refused restart changes nothing.
+- "Same agent" and "switch agent" requests are treated alike.
+- The in-flight record belongs to `WorkerLifecycleManager`, is claimed before the first await of the restart, and is released only when the restart ends, however it ends. Nothing is keyed by session alone.
+- Restarts of two different workers of one session may overlap; the gate does not take the session lifecycle lock.
+- `restart_all_agents` reports such a worker as `skipped` with "Restart already in progress".
+
+An attach (`restoreWorker`) during a restart spawns nothing. It waits for the restart to end, without a time limit, then reads the session and worker again and answers by the usual rules. An attach already past that check when a restart begins is stopped by a second check at the spawn itself, and then does the same. An attach that fails for another reason after a restart took its worker over (writing its MCP token file, for one) is not reported as a failed activation: it is logged, and the attach starts over too. The exception is a session being deleted or paused: that refusal goes to the caller and the attach is not retried.
+
+A terminal agent's new conversation id is installed on the worker only once the process has been spawned. An activation that is refused, or fails before the process is spawned, leaves the worker's previous id (or none, or the fresh-start mark of a converted session) in place.
+
+Limits:
+
+- A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it can put the deleted worker back. Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
+- In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
+- Two concurrent attaches of one worker can still spawn twice ([#2491](https://github.com/ms2sato/agent-console/issues/2491)).
+
 #### Surfaces: worker name
 
 Renaming changes `worker.name`, which is persisted and broadcast as a session update. The client follows the broadcast; there is no dedicated WebSocket frame.

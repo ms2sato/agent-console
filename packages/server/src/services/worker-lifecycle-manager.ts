@@ -35,7 +35,7 @@ import type {
 } from './worker-types.js';
 import { isInternalPtyWorker, isStreamWorker } from './worker-types.js';
 import type { InternalSession } from './internal-types.js';
-import type { WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, type WorkerManager } from './worker-manager.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { JobQueue } from '../jobs/index.js';
@@ -43,7 +43,7 @@ import { JOB_TYPES } from '../jobs/index.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
-import { ValidationError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { ValidationError, SessionDeletingError, SessionPausingError, WorkerRestartInProgressError } from '../lib/errors.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import {
   validateEmbeddedAgentParameterOverride,
@@ -196,8 +196,53 @@ export type RestoreWorkerResult =
   | { success: true; worker: { type: 'agent' | 'terminal' }; wasRestored: boolean }
   | { success: false; errorCode: WorkerErrorCode; message: string };
 
+/** Above this age a restart still in flight is logged as a warning when it refuses another. */
+const STUCK_RESTART_AGE_SECONDS = 60;
+
+/** A restart in progress. `settled` resolves when it ends, however it ends. */
+interface RestartInFlight {
+  settled: Promise<void>;
+  startedAt: number;
+}
+
+function restartKey(sessionId: string, workerId: string): string {
+  return JSON.stringify([sessionId, workerId]);
+}
+
 export class WorkerLifecycleManager {
+  /** The workers being restarted; an entry lives only as long as its restart. */
+  private readonly restartsInFlight = new Map<string, RestartInFlight>();
+
   constructor(private deps: WorkerLifecycleDeps) {}
+
+  /**
+   * Run a restart of one worker, or throw `WorkerRestartInProgressError` while
+   * another restart of it is running. The check and the claim are made before
+   * `restart` is called, with nothing awaited in between.
+   *
+   * The restart methods of this class already go through it; a caller of it
+   * must not call one of them for the same worker from inside `restart`.
+   */
+  async runExclusiveRestart<T>(sessionId: string, workerId: string, restart: () => Promise<T>): Promise<T> {
+    const key = restartKey(sessionId, workerId);
+    const running = this.restartsInFlight.get(key);
+    if (running) {
+      const ageSeconds = Math.floor((Date.now() - running.startedAt) / 1000);
+      logger[ageSeconds > STUCK_RESTART_AGE_SECONDS ? 'warn' : 'info'](
+        { sessionId, workerId, ageSeconds },
+        'Refused a restart: one is already in progress for this worker',
+      );
+      throw new WorkerRestartInProgressError();
+    }
+    const settled = Promise.withResolvers<void>();
+    this.restartsInFlight.set(key, { settled: settled.promise, startedAt: Date.now() });
+    try {
+      return await restart();
+    } finally {
+      this.restartsInFlight.delete(key);
+      settled.resolve();
+    }
+  }
 
   // ========== Worker Lifecycle ==========
 
@@ -676,7 +721,22 @@ export class WorkerLifecycleManager {
     return branch !== undefined && session.type === 'worktree';
   }
 
+  /** Restart a worker as a terminal agent worker, one restart of the worker at a time. */
   async restartAgentWorker(
+    sessionId: string,
+    workerId: string,
+    startupPreference: StartupIntentPreference,
+    agentId?: string,
+    branch?: string,
+    beforeKill?: BeforeAgentWorkerKill
+  ): Promise<Worker | null> {
+    return this.runExclusiveRestart(sessionId, workerId, () =>
+      this.restartAsTerminalAgent(sessionId, workerId, startupPreference, agentId, branch, beforeKill),
+    );
+  }
+
+  /** The body of {@link restartAgentWorker}. */
+  private async restartAsTerminalAgent(
     sessionId: string,
     workerId: string,
     startupPreference: StartupIntentPreference,
@@ -883,7 +943,21 @@ export class WorkerLifecycleManager {
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
 
+  /** Restart a worker as an embedded-agent worker, one restart of the worker at a time. */
+  async restartAgentWorkerAsEmbedded(
+    sessionId: string,
+    workerId: string,
+    embeddedAgentId: string,
+    branch?: string,
+  ): Promise<Worker | null> {
+    return this.runExclusiveRestart(sessionId, workerId, () =>
+      this.restartAsEmbeddedAgent(sessionId, workerId, embeddedAgentId, branch),
+    );
+  }
+
   /**
+   * The body of {@link restartAgentWorkerAsEmbedded}.
+   *
    * Restart a PTY `agent` worker AS an embedded-agent worker: same worker
    * slot/tab, same `workerId`, but the underlying mechanism flips from PTY
    * subprocess to embedded-agent subprocess. This is a conversion, not a
@@ -978,7 +1052,7 @@ export class WorkerLifecycleManager {
    * already 'embedded-agent' -- reverse/repeat conversion is out of scope),
    * or the session was deleted during the async gap.
    */
-  async restartAgentWorkerAsEmbedded(
+  private async restartAsEmbeddedAgent(
     sessionId: string,
     workerId: string,
     embeddedAgentId: string,
@@ -1669,8 +1743,26 @@ export class WorkerLifecycleManager {
    * - If worker exists without PTY (loaded from persistence), activate its PTY
    * - Returns error for git-diff workers (they don't need PTY restoration)
    * - Returns error with specific code if worker cannot be restored
+   *
+   * While a restart of the worker is in progress this waits for it, without a
+   * time limit, and then answers from the worker in the session by then. An
+   * activation a restart overtakes spawns nothing and starts over.
    */
   async restoreWorker(sessionId: string, workerId: string): Promise<RestoreWorkerResult> {
+    const key = restartKey(sessionId, workerId);
+    for (;;) {
+      let running: RestartInFlight | undefined;
+      while ((running = this.restartsInFlight.get(key))) await running.settled;
+      try {
+        return await this.restoreSettledWorker(sessionId, workerId);
+      } catch (err) {
+        if (!(err instanceof ActivationSupersededError)) throw err;
+      }
+    }
+  }
+
+  /** One attempt of {@link restoreWorker}, begun with no restart in progress. */
+  private async restoreSettledWorker(sessionId: string, workerId: string): Promise<RestoreWorkerResult> {
     const session = this.deps.getSession(sessionId);
     if (!session) {
       return {
@@ -1716,6 +1808,14 @@ export class WorkerLifecycleManager {
       };
     }
 
+    // A restart may begin, and even finish, during any await from here to the spawn.
+    // A replaced session object is the spawn refusal's business, not this one's.
+    const isSuperseded = () => {
+      if (this.restartsInFlight.has(restartKey(sessionId, workerId))) return true;
+      const current = this.deps.getSession(sessionId);
+      return current === session && current.workers.get(workerId) !== existingWorker;
+    };
+
     // Activate PTY for the worker
     const resolver = this.deps.getPathResolver(session);
     try {
@@ -1751,6 +1851,7 @@ export class WorkerLifecycleManager {
           },
           revived: true,
           createdByUserId: session.createdBy,
+          isSuperseded,
         });
       } else {
         await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
@@ -1761,9 +1862,12 @@ export class WorkerLifecycleManager {
           username,
           resolver,
           revived: true,
+          isSuperseded,
         });
       }
     } catch (err) {
+      // A restart took the worker over: not a failure, restoreWorker starts over.
+      if (err instanceof ActivationSupersededError) throw err;
       // The session is ending: surface the typed error so the caller can answer the socket accordingly.
       if (err instanceof SessionDeletingError || err instanceof SessionPausingError) {
         throw err;

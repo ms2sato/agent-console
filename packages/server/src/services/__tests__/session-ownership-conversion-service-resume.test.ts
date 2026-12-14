@@ -145,6 +145,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
         return `token-${args.workerId}`;
       },
       revokeByWorker: () => {},
+      revoke: () => {},
     };
     workerManager = new WorkerManager(
       userMode,

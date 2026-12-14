@@ -3,7 +3,7 @@
  * killed until the restart path has decided whether the new CLI is held. Each
  * test stops the restart on a promise it controls and acts inside the window.
  */
-import { describe, it, expect, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, spyOn } from 'bun:test';
 import {
   h,
   EMBEDDED_DEF,
@@ -111,6 +111,16 @@ async function restartStopped(point: Point, sessionId: string, workerId: string,
     release: () => gate.resolve(),
     fail: (error: Error) => gate.reject(error),
   };
+}
+
+/**
+ * Let two restarts of one worker overlap. The lifecycle manager refuses the
+ * second one, so the hold's own handling of such an overlap is only reachable
+ * with that gate taken out.
+ */
+function allowOverlappingRestarts() {
+  const lifecycle = h.manager['workerLifecycleManager'];
+  spyOn(lifecycle, 'runExclusiveRestart').mockImplementation((_sessionId, _workerId, restart) => restart());
 }
 
 /** Keep every settle pause open until the test ends it. */
@@ -502,7 +512,9 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     ] as const;
 
     for (const [when, setup] of lateFlushes) {
+      // #2494: the path this test drives is not reachable through the public entry.
       it(`leaves the second restart's mark alone when the first flush starts after it, and ${when}`, async () => {
+        allowOverlappingRestarts();
         const { session, workerId } = await setup();
         const first = await restartStopped(POINTS[1], session.id, workerId);
         const second = await restartStopped(POINTS[0], session.id, workerId);
@@ -541,6 +553,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
   });
 
   describe('a second restart that is over before the first installs its worker', () => {
+    beforeEach(allowOverlappingRestarts);
+
     /**
      * The first restart's worker, the live one, is held and gets what is stored once.
      *
@@ -586,6 +600,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     }
 
     for (const [who, setup] of gated) {
+      // #2494: the path this test drives is not reachable through the public entry.
       it(`${who}: gates the live worker when the second restart's mark went to a hold`, async () => {
         const { session, workerId } = await setup();
         const first = await restartStopped(POINTS[0], session.id, workerId);
@@ -596,6 +611,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       });
     }
 
+    // #2494: the path this test drives is not reachable through the public entry.
     it("gates the live worker when the second restart's mark ended in a replay", async () => {
       const { session, workerId } = await held();
       const other = await registerOtherAgent();
@@ -608,6 +624,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await expectLiveWorkerGated(session.id, workerId, first);
     });
 
+    // #2494: the path this test drives is not reachable through the public entry.
     it('gates the live worker when the second restart failed after its kill', async () => {
       const { session, workerId } = await sharedWithoutConversion();
       const first = await restartStopped(POINTS[0], session.id, workerId);

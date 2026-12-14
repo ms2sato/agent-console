@@ -58,6 +58,8 @@ export const timerParams = (action: string): PtyNotificationParams => ({
 });
 
 const ptyFactory = createMockPtyFactory(20000);
+/** How many terminals the current test has spawned. */
+export const spawnCount = () => ptyFactory.spawn.mock.calls.length;
 let importCounter = 0;
 let agentManager: AgentManager;
 

@@ -1753,6 +1753,49 @@ describe('Workers API', () => {
       expect(body.error).toContain('Worker');
     });
 
+    // Failed with the production files as they were before the gate (both requests were accepted).
+    it('answers 409 with its code and message while a restart of that worker is in progress', async () => {
+      const session = await sessionManager.createSession(
+        { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const worker = await sessionManager.createWorker(session.id, { type: 'agent', agentId: 'claude-code' });
+      const workerManager = sessionManager['workerManager'];
+      const activate = workerManager.activateAgentWorkerPty.bind(workerManager);
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementationOnce(async (target, params) => {
+        reached.resolve();
+        await gate.promise;
+        await activate(target, params);
+      });
+      const restart = async (body: object) =>
+        app.request(`/api/sessions/${session.id}/workers/${worker!.id}/restart`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      const first = restart({});
+      try {
+        await reached.promise;
+
+        for (const body of [{}, { embeddedAgentId: 'agent-def-1' }]) {
+          const res = await restart(body);
+
+          expect(res.status).toBe(409);
+          expect(await res.json()).toEqual({
+            error: 'This agent is already restarting. Try again in a moment.',
+            code: 'worker_restart_in_progress',
+          });
+        }
+      } finally {
+        gate.resolve();
+        await first;
+        spy.mockRestore();
+      }
+      expect((await first).status).toBe(200);
+    });
+
     it('routes a request body carrying embeddedAgentId to the cross-type conversion path', async () => {
       const session = await sessionManager.createSession(
         { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },

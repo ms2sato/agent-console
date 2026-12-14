@@ -67,6 +67,11 @@ export class McpTokenRegistry {
     return this.tokens.get(token) ?? null;
   }
 
+  /** Revoke one token, leaving any other token of the same worker valid. */
+  revoke(token: string): void {
+    this.tokens.delete(token);
+  }
+
   /**
    * Revoke every token whose identity targets the given worker.
    *

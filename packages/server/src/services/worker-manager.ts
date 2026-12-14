@@ -52,6 +52,7 @@ import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntent } fr
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
+import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
@@ -127,6 +128,21 @@ export interface WorkerContext {
   username: string;
   /** Path resolver for session data directories (messages, memos, outputs). */
   resolver: SessionDataPathResolver;
+  /**
+   * For an activation that revives an existing worker on attach: whether a
+   * restart has taken the worker over. Read right before the spawn, with
+   * nothing awaited in between; true rejects with `ActivationSupersededError`.
+   * A restart's own activation never passes it.
+   */
+  isSuperseded?: () => boolean;
+}
+
+/** An activation gave way to a restart of its worker and spawned nothing. */
+export class ActivationSupersededError extends Error {
+  constructor() {
+    super('A restart of this worker took over the activation');
+    this.name = 'ActivationSupersededError';
+  }
 }
 
 /**
@@ -327,7 +343,7 @@ export class WorkerManager {
     userMode: UserMode,
     agentManager: AgentManager,
     private workerOutputFileManager: WorkerOutputFileManager,
-    private mcpTokenRegistry?: Pick<McpTokenRegistry, 'mint' | 'revokeByWorker'>,
+    private mcpTokenRegistry?: Pick<McpTokenRegistry, 'mint' | 'revokeByWorker' | 'revoke'>,
     /** Test seam for OS user lookup (MCP token file destination). Defaults to the real implementation. */
     private lookupOsUserFn: LookupOsUserFn = lookupOsUser,
     /**
@@ -547,8 +563,8 @@ export class WorkerManager {
     // from the session's own prompt state. Only `resolveStartupIntent` decides
     // whether anything is delivered; this branch merely corrects the intent
     // and the prompt it was handed. `undefined`/`null` means "not handed"; an
-    // empty string is a specified value and is kept. The sentinel is replaced
-    // by a real id in the mint step below (the effective intent is never
+    // empty string is a specified value and is kept. The mint step below
+    // renders a new id instead of the sentinel (the effective intent is never
     // 'continue' here), so it never reaches a rendered command.
     if (isFreshStartSdkSessionId(worker.sdkSessionId)) {
       const promptNotHanded = params.initialPrompt === undefined || params.initialPrompt === null;
@@ -627,6 +643,8 @@ export class WorkerManager {
     // assignment a few lines below the `spawnPty` call), so reading
     // `worker.pendingCommand` there would always be undefined.
     let capturedCommand: string | undefined;
+    let mintedToken: string | undefined;
+    let tokenFileWritten = false;
     try {
       // Persist initialPrompt to a file and inject a short `"$(cat '<path>')"`
       // substitution instead of embedding the raw prompt on the sentinel-
@@ -694,11 +712,14 @@ export class WorkerManager {
       // 'system'-preference restart/boot-resume with no prompt owed) keeps
       // whatever id the worker already has -- or stays null for a legacy
       // worker that has never had a fresh activation since this field
-      // existed. The caller's persistSession() call after this method returns
-      // is what durably writes the mint -- there is no separate persist call
-      // inside this method.
-      if (startupIntent !== 'continue') {
-        worker.sdkSessionId = crypto.randomUUID();
+      // existed. The id stays in this local until the spawn has succeeded, so a
+      // refused or failed activation leaves the worker's id as it was. The
+      // caller's persistSession() call after this method returns is what
+      // durably writes the mint -- there is no separate persist call inside
+      // this method.
+      const sdkSessionId = startupIntent !== 'continue' ? crypto.randomUUID() : worker.sdkSessionId;
+      if (isFreshStartSdkSessionId(sdkSessionId)) {
+        throw new Error(`Refusing to render the fresh-start sentinel as a conversation id (worker ${worker.id})`);
       }
 
       // Merge the worker's own persisted model/reasoning-effort override
@@ -740,8 +761,8 @@ export class WorkerManager {
         // mutually exclusive by construction: continueFallback only ever
         // has a value when sdkSessionId is null, which is also exactly when
         // conversationId is omitted.
-        ...(worker.sdkSessionId !== null ? { conversationId: worker.sdkSessionId } : {}),
-        ...(startupIntent === 'continue' && worker.sdkSessionId === null ? { continueFallback: '-c' } : {}),
+        ...(sdkSessionId !== null ? { conversationId: sdkSessionId } : {}),
+        ...(startupIntent === 'continue' && sdkSessionId === null ? { continueFallback: '-c' } : {}),
       };
 
       const { command, env: templateEnv } = expandTemplate({
@@ -815,6 +836,7 @@ export class WorkerManager {
               workerId: worker.id,
               userId: params.createdByUserId,
             });
+            mintedToken = token;
             const tokenFilePath = path.join(
               osUser.homeDir,
               '.agent-console',
@@ -839,6 +861,12 @@ export class WorkerManager {
               runAsUserImpl: this.runAsUserImpl,
             });
             if (writeResult.exitCode !== 0 || writeResult.timedOut) {
+              const failure = new Error(`Failed to write MCP token file for worker ${worker.id}`);
+              // A restart has taken the worker over: the catch below handles it.
+              if (params.isSuperseded?.()) {
+                const { exitCode, timedOut, stderr } = writeResult;
+                throw Object.assign(failure, { exitCode, timedOut, stderr });
+              }
               // Unlike the missing-createdBy case above (a deliberate skip),
               // a write FAILURE after a successful mint is an unexpected error
               // state -- fail loud, mirroring EmbeddedAgentWorkerService's "no
@@ -860,8 +888,9 @@ export class WorkerManager {
                 },
                 'Failed to write MCP token file; aborting agent worker PTY activation',
               );
-              throw new Error(`Failed to write MCP token file for worker ${worker.id}`);
+              throw failure;
             }
+            tokenFileWritten = true;
             additionalEnvVars[MCP_TOKEN_FILE_ENV_VAR] = tokenFilePath;
           }
         }
@@ -876,6 +905,7 @@ export class WorkerManager {
       // the try, so the catch below revokes the token and deletes the prompt file.
       const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
       if (spawnRefusal) throw spawnRefusal;
+      if (params.isSuperseded?.()) throw new ActivationSupersededError();
 
       const ptyProcess = this.userMode.spawnPty({
         type: 'agent',
@@ -906,6 +936,7 @@ export class WorkerManager {
       });
 
       worker.pty = ptyProcess;
+      worker.sdkSessionId = sdkSessionId;
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
@@ -926,6 +957,29 @@ export class WorkerManager {
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
     } catch (err) {
+      if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
+        // The restart owns the token and prompt file paths now, and its token
+        // is registered under the same worker id: take back only what this
+        // activation minted, and delete nothing.
+        if (mintedToken !== undefined) this.mcpTokenRegistry?.revoke(mintedToken);
+        if (tokenFileWritten) {
+          logger.warn(
+            { sessionId, workerId: worker.id },
+            'An attach gave way to a restart after writing its MCP token file: the token file may hold a revoked token; restart the worker to renew it',
+          );
+        }
+        // The session ending keeps its own answer; any other failure of an
+        // overtaken attach is not the worker's, so the attach starts over.
+        if (
+          err instanceof ActivationSupersededError ||
+          err instanceof SessionDeletingError ||
+          err instanceof SessionPausingError
+        ) {
+          throw err;
+        }
+        logger.warn({ sessionId, workerId: worker.id, err }, 'An attach failed after a restart took its worker over');
+        throw new ActivationSupersededError();
+      }
       if (err instanceof SpawnCwdMissingError) {
         try {
           await this.appendCwdMissingNotification(worker, sessionId, params.resolver, capturedCommand, err);
@@ -990,6 +1044,7 @@ export class WorkerManager {
     // No await between this check and the spawn (see activateAgentWorkerPty).
     const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
     if (spawnRefusal) throw spawnRefusal;
+    if (params.isSuperseded?.()) throw new ActivationSupersededError();
 
     const ptyProcess = this.userMode.spawnPty({
       type: 'terminal',
