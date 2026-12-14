@@ -119,7 +119,7 @@ async function restartStopped(point: Point, sessionId: string, workerId: string,
  * with that gate taken out.
  */
 function allowOverlappingRestarts() {
-  const lifecycle = (h.manager as unknown as { workerLifecycleManager: WorkerLifecycleManager }).workerLifecycleManager;
+  const lifecycle = h.manager['workerLifecycleManager'];
   spyOn(lifecycle, 'runExclusiveRestart').mockImplementation((_sessionId, _workerId, restart) => restart());
 }
 

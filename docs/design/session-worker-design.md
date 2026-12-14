@@ -221,9 +221,9 @@ A restart is `POST /api/sessions/:sessionId/workers/:workerId/restart` (same age
 - Restarts of two different workers of one session may overlap; the gate does not take the session lifecycle lock.
 - `restart_all_agents` reports such a worker as `skipped` with "Restart already in progress".
 
-An attach (`restoreWorker`) during a restart spawns nothing. It waits for the restart to end, without a time limit, then reads the session and worker again and answers by the usual rules. An attach already past that check when a restart begins is stopped by a second check at the spawn itself, and then does the same. An attach that fails for another reason after a restart took its worker over (writing its MCP token file, for one) is not reported as a failed activation: it is logged, and the attach starts over too.
+An attach (`restoreWorker`) during a restart spawns nothing. It waits for the restart to end, without a time limit, then reads the session and worker again and answers by the usual rules. An attach already past that check when a restart begins is stopped by a second check at the spawn itself, and then does the same. An attach that fails for another reason after a restart took its worker over (writing its MCP token file, for one) is not reported as a failed activation: it is logged, and the attach starts over too. The exception is a session being deleted or paused: that refusal goes to the caller and the attach is not retried.
 
-A terminal agent's new conversation id is installed on the worker only once the process has been spawned. A refused or failed activation leaves the worker's previous id (or none, or the fresh-start mark of a converted session) in place.
+A terminal agent's new conversation id is installed on the worker only once the process has been spawned. An activation that is refused, or fails before the process is spawned, leaves the worker's previous id (or none, or the fresh-start mark of a converted session) in place.
 
 Limits:
 

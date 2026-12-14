@@ -1822,6 +1822,7 @@ describe('WorkerManager', () => {
         // "keeps the sentinel when the spawn check refuses because a restart overtook the attach",
         // "keeps the sentinel when the spawn check refuses because a deletion began",
         // "keeps the previous id when a fresh activation fails",
+        // "keeps the previous id when the spawn itself throws",
         // "holds the id the command carries once the spawn returned, and not before",
         // "refuses to render the sentinel as an id".
         describe('the minted conversation id is installed only by a spawn', () => {
@@ -1895,6 +1896,20 @@ describe('WorkerManager', () => {
             await expect(built.wm.activateAgentWorkerPty(worker, built.params)).rejects.toThrow(
               'Failed to write MCP token file',
             );
+
+            expect(worker.sdkSessionId).toBe('previous-id');
+          });
+
+          it('keeps the previous id when the spawn itself throws', async () => {
+            const { wm, gated, agent, params } = build();
+            gated.release();
+            const worker = agent();
+            worker.sdkSessionId = 'previous-id';
+            ptyFactory.spawn.mockImplementationOnce(() => {
+              throw new Error('spawn failed');
+            });
+
+            await expect(wm.activateAgentWorkerPty(worker, params)).rejects.toThrow('spawn failed');
 
             expect(worker.sdkSessionId).toBe('previous-id');
           });

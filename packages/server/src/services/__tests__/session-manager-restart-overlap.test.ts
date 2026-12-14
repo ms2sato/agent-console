@@ -208,14 +208,7 @@ describe('SessionManager: a restart of a worker already restarting', () => {
   });
 
   describe('of a held kind of worker', () => {
-    interface Holds {
-      restarting: Map<string, unknown>;
-      markRestarting: (...args: never[]) => unknown;
-      flushRestartedWorker: (...args: never[]) => Promise<void>;
-      abortRestart: (...args: never[]) => void;
-      forget: (...args: never[]) => Promise<void>;
-    }
-    const holds = () => h.manager['conversionHolds'] as unknown as Holds;
+    const holds = () => h.manager['conversionHolds']!;
 
     const seconds = {
       'a terminal restart': (sessionId: string, workerId: string) =>
@@ -229,7 +222,7 @@ describe('SessionManager: a restart of a worker already restarting', () => {
         const { sessionId, workerId } = await sessionWithWorker({ createdBy: h.sharedId });
         spyOn(lifecycleDeps(), 'activateEmbeddedAgentWorker').mockResolvedValue(undefined);
         const first = await restartStopped(sessionId, workerId);
-        const marks = [...holds().restarting.values()];
+        const marks = [...holds()['restarting'].values()];
         expect(marks).toHaveLength(1);
         const spies = [
           spyOn(holds(), 'markRestarting'),
@@ -241,7 +234,7 @@ describe('SessionManager: a restart of a worker already restarting', () => {
         await expect(second(sessionId, workerId)).rejects.toMatchObject(REFUSAL);
 
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
-        expect([...holds().restarting.values()][0]).toBe(marks[0]);
+        expect([...holds()['restarting'].values()][0]).toBe(marks[0]);
         first.release();
         await first.restart;
       });
