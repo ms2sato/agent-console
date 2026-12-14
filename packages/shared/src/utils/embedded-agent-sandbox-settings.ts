@@ -452,16 +452,23 @@ function climbsOutOfGlob(written: string): boolean {
 
 /**
  * Whether the runtime cannot enforce this write deny: it does not enforce a
- * glob there, so only a trailing `/**` is accepted.
+ * glob there, apart from a trailing `/**`. Such a deny is reported as `weaker`
+ * and nothing is passed to the runtime for it.
  *
  * The check applies to the entry AS WRITTEN (after stripping a trailing
  * `/**`), not to the resolved path: a bracketed home or project directory must
- * not refuse an otherwise plain entry, and an exact-path deny under such a
+ * not drop an otherwise plain entry, and an exact-path deny under such a
  * directory is enforced.
  */
 function hasUnenforceableWriteGlob(written: string): boolean {
   return containsGlobChars(written.replace(TRAILING_GLOBSTAR, ''));
 }
+
+const UNENFORCED_WRITE_GLOB =
+  'is not enforced by the OS sandbox: it uses a glob (only an exact path or a trailing /** is enforced)';
+
+const writeGlobFix = (example: string): string =>
+  `To have the sandbox enforce it, add an exact path or a trailing /** entry, for example ${example}.`;
 
 /** The path to hand the runtime for a write-side deny: a trailing `/**` becomes the directory itself. */
 function toWriteDenyPath(resolved: string): string {
@@ -563,7 +570,7 @@ type ReportRule = (
  * |---|---|
  * | `deny: ["Read(<path>)"]` | `filesystem.denyRead += <path>` |
  * | `allow: ["Read(<path>)"]` | `filesystem.allowRead += <path>` |
- * | `deny: ["Edit(<path>)"]`, `deny: ["Write(<path>)"]` | `filesystem.denyRead += <path>` AND `filesystem.denyWrite += <path>` (safe-side: docs say Edit deny "blocks access" without specifying read vs write; see {@link toWriteDenyPath} for the write side) |
+ * | `deny: ["Edit(<path>)"]`, `deny: ["Write(<path>)"]` | `filesystem.denyRead += <path>` AND `filesystem.denyWrite += <path>` (safe-side: docs say Edit deny "blocks access" without specifying read vs write; see {@link toWriteDenyPath} for the write side). Neither when {@link hasUnenforceableWriteGlob} |
  * | `deny: ["Bash"]`, `ask: ["Bash"]` | `bashRules.<kind> += *` (matches every command) |
  * | `allow: ["Edit(<path>)"]` | `filesystem.allowWrite += <path>` |
  * | `deny: ["WebFetch(domain:<d>)"]` | `network.deniedDomains += <d>` (our own policy choice, not a confirmed native behavior) |
@@ -634,11 +641,7 @@ function applyPermissionRule(
     } else if (kind !== 'deny') {
       layer.filesystem.allowWrite.push(path);
     } else if (hasUnenforceableWriteGlob(editMatch[1])) {
-      report(
-        'blocks',
-        `the write deny "${rule}" uses a glob the sandbox cannot enforce (use an exact path or a trailing /**)`,
-        `Use an exact path or a trailing /**, for example ${RULE_EXAMPLES[tool]}.`,
-      );
+      report('weaker', `the write deny "${rule}" ${UNENFORCED_WRITE_GLOB}`, writeGlobFix(RULE_EXAMPLES[tool]));
     } else {
       layer.filesystem.denyWrite.push(toWriteDenyPath(path));
       layer.filesystem.denyRead.push(path);
@@ -800,10 +803,13 @@ function applySandboxBlock(
         } else if (key !== 'denyWrite') {
           layer.filesystem[key].push(resolved);
         } else if (hasUnenforceableWriteGlob(entry)) {
-          reportEntry(
-            `the write deny "${entry}" uses a glob the sandbox cannot enforce (use an exact path or a trailing /**)`,
-            'Use an exact path or a trailing /**, for example ~/private/**.',
-          );
+          report('weaker', item.position, {
+            key: dottedKey,
+            index,
+            entry,
+            problem: `the "${dottedKey}" entry "${entry}" ${UNENFORCED_WRITE_GLOB}`,
+            fix: writeGlobFix('~/private/**'),
+          });
         } else {
           layer.filesystem.denyWrite.push(toWriteDenyPath(resolved));
         }

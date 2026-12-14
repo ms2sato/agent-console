@@ -100,7 +100,7 @@ This PR does not re-measure it (still no safe way to write to `/etc/claude-code`
 
 ## Resolution never drops a restriction silently
 
-A restriction is translated, or the resolution fails and every enforcement point refuses. The one documented exception is an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, which is not translated (below). The refusal names the file, what is wrong and the fix (see "Settings findings"). An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
+A restriction is translated, or the resolution fails and every enforcement point refuses. The documented exceptions are reported as `weaker` instead: an `ask` entry for `Read`, `Edit`, `Write` or `WebFetch`, and a write-side deny whose glob the runtime does not enforce, which are not translated (below). The refusal names the file, what is wrong and the fix (see "Settings findings"). An embedded worker caches its resolution at activation, so a corrected file takes effect at the next activation.
 
 **Protected paths.** All five candidate settings paths are write-denied whether or not they exist: the managed base file, the managed drop-in directory, project-local, project and user. The runtime blocks creating a listed path that does not exist. Every listed drop-in file is write-denied too: measured with the runtime at 0.0.83, denying only the directory leaves a symlinked drop-in's target writable, while also listing the link path blocks it (the gateway smoke pins this). This does not cover the in-process Write/Edit tools, or the claude-sdk engine's own native protection.
 
@@ -124,9 +124,9 @@ A restriction is translated, or the resolution fails and every enforcement point
 - A write deny with the same glob is silently not enforced: all writes succeed, with no error and no warning.
 - An exact-path write deny is enforced, also for a path that does not exist.
 
-Hence a trailing `/**` in a write-side deny becomes the directory itself, any other glob fails, read-side globs pass through, and allow-side globs are left alone (an unenforced allow only narrows). "Glob character" is the runtime's own definition, copied into `packages/shared` and compared with the original by a server test.
+Hence a trailing `/**` in a write-side deny becomes the directory itself, a write-side deny with any other glob is reported as `weaker` and not passed to the runtime, read-side globs pass through, and allow-side globs are left alone (an unenforced allow only narrows). "Glob character" is the runtime's own definition, copied into `packages/shared` and compared with the original by a server test.
 
-A `..` after a glob is a separate case. Measured: a read deny of that shape is **not** enforced, while a plain `..`, a `..` before a glob, and a `..` after a directory whose own name has glob characters are. Resolving it lexically would be worse: `/srv/builds/*/..` would become a grant or deny on `/srv/builds`. So, judged on the entry as written, such a read deny fails, such a `sandbox.filesystem` allow entry is ignored (an allow rule of that shape grants nothing), and the write side already fails through the glob rule.
+A `..` after a glob is a separate case. Measured: a read deny of that shape is **not** enforced, while a plain `..`, a `..` before a glob, and a `..` after a directory whose own name has glob characters are. Resolving it lexically would be worse: `/srv/builds/*/..` would become a grant or deny on `/srv/builds`. So, judged on the entry as written, such a read deny fails, such a `sandbox.filesystem` allow entry is ignored (an allow rule of that shape grants nothing), and on the write side a `sandbox.filesystem.denyWrite` entry of that shape fails, while an `Edit(...)` / `Write(...)` deny rule of that shape is reported as `weaker` through the glob rule.
 
 ```
 --- read, no deny (control): out='S'
@@ -217,8 +217,9 @@ Check every host user's settings for these before deploying, with `bun scripts/c
    - A `permissions.ask` entry for `Bash` in an unrecognised form: `Bash()` or `" Bash(rm:*)"`.
    - A `sandbox.filesystem.denyRead` or `denyWrite` entry with no resolvable path: an empty string, `~user/...`, or a relative path in managed settings.
    - A read deny (`Read(...)` or `sandbox.filesystem.denyRead`) with a `..` after a glob, such as `/srv/a/*/../b`.
-4. **A glob in a write-side deny** (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name. Rewrite it as an exact path or a trailing `/**`.
-5. **A bare `Bash` in deny or ask** now refuses every command.
+4. **A bare `Bash` in deny or ask** now refuses every command.
+
+A glob in a write-side deny (`Edit`, `Write`, `sandbox.filesystem.denyWrite`) other than a trailing `/**`, for example a `**/<name>` rule protecting files by name, does **not** refuse commands (the one exception is a `sandbox.filesystem.denyWrite` entry with a `..` after a glob, which still refuses, see above). It is reported as `weaker`: nothing is passed to the runtime for it (neither a write deny nor a read deny), and the rest of the file applies. The OS sandbox is experimental, and a restriction its layer cannot express never refuses a command by itself. To have the sandbox enforce it, add an exact path or a trailing `/**` entry. An embedded agent's own `Edit` and `Write` tools do not apply these denies either: the `openai-api` tools only confine a path to the session directory, and the `claude-sdk` engine does not load the shared project settings file (whether it applies a deny from the user or local file is not measured).
 
 ## The per-command config file's lifetime
 
@@ -780,13 +781,13 @@ Timing: the layers are read concurrently, so a collection is bounded by one read
 | `permissions.deny`, `permissions.ask`, `denyRead`, `denyWrite` or `deniedDomains` not an array of strings | blocks |
 | `permissions.allow`, `allowRead`, `allowWrite` or `allowedDomains` not an array, or a non-string element | info |
 | `denyRead` / `denyWrite` entry with `..` after a glob, or with no resolvable path | blocks |
-| `denyWrite` entry with a glob other than a trailing `/**` | blocks |
+| `denyWrite` entry with a glob other than a trailing `/**` (nothing is passed to the runtime) | weaker |
 | `allowRead` / `allowWrite` entry with `..` after a glob, or with no resolvable path | info |
 | `permissions.ask` for `Read`, `Edit`, `Write`, `WebFetch` | weaker |
 | Deny `Read(...)` with `..` after a glob | blocks |
 | Deny `Read(//)`, `Edit(//)`, `Write(//)` | weaker |
 | Allow `Read(//)`, `Edit(//)` | info |
-| Deny `Edit(...)` / `Write(...)` with a glob other than a trailing `/**` | blocks |
+| Deny `Edit(...)` / `Write(...)` with a glob other than a trailing `/**` (neither a write deny nor a read deny is passed to the runtime) | weaker |
 | Unrecognised deny entry for a modeled tool, or ask entry for `Bash` | blocks |
 | Unrecognised or unused allow entry (a modeled or another tool) | info |
 | Deny or ask entry that names a tool the resolver does not model, whatever the name. Effect: "not enforced by agent-console for embedded agents. Whether the claude-sdk engine enforces it itself is not measured; the openai-api engine does not." (claude-sdk enforcement: unmeasured) | weaker |
