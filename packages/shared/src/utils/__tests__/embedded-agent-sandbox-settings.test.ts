@@ -1225,3 +1225,26 @@ describe('unresolvedSandboxResolution', () => {
     expect(unresolvedSandboxResolution('text')).toEqual({ status: 'unresolved', reason: 'text' });
   });
 });
+
+describe('inspectClaudeSettingsLayer: OS sandbox switched off', () => {
+  const raw = JSON.stringify({
+    sandbox: { enabled: 'yes' },
+    permissions: { deny: ['Read', 'MultiEdit(x)', 'Bash(curl:*)'], ask: ['WebFetch(x)'] },
+  });
+
+  test('reads the Bash rules only', () => {
+    const { findings, layer } = inspectClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE, { osSandbox: false });
+    expect(findings).toEqual([]);
+    expect(layer.sandboxEnabled).toBeUndefined();
+    expect(layer.bashRules.deny).toEqual(['curl:*']);
+  });
+
+  test('inspects everything by default', () => {
+    expect(inspect(raw).findings.map((finding) => finding.key)).toEqual([
+      'sandbox.enabled',
+      'permissions.deny',
+      'permissions.deny',
+      'permissions.ask',
+    ]);
+  });
+});

@@ -162,6 +162,7 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
 
   const config = await resolveEmbeddedAgentSandboxConfig({
     username: user,
+    osSandbox: true,
     projectPath,
     managedSettingsPath,
     managedSettingsDropInDir,
@@ -275,6 +276,7 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
   const emptyProjectPath = path.join(root, 'empty-project');
   const noOverrideConfig = await resolveEmbeddedAgentSandboxConfig({
     username: user,
+    osSandbox: true,
     projectPath: emptyProjectPath,
   });
   // This asserts ONLY that the call doesn't throw -- NOT a specific value.
@@ -293,6 +295,7 @@ async function runAssertions(opts: { root: string; managedRoot: string; user: st
   console.log('==> enabled:false boundary value, from a fully controlled (every layer genuinely absent) fixture');
   const allAbsentConfig = await resolveEmbeddedAgentSandboxConfig({
     username: user,
+    osSandbox: true,
     // Every path below is deliberately never created by this script, so
     // every one of the four layers is genuinely absent (not merely
     // defaulted or skipped) -- the boundary value this asserts is a

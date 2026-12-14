@@ -314,6 +314,8 @@ Re-running:
 
 ## Additional Verification: `openai-api` `Bash`-Tool `srt` Wrap Shipping-Path Smoke
 
+Runs with `AGENT_CONSOLE_OS_SANDBOX=on` (the smoke sets the variable itself; the server default is `off`).
+
 PRs touching `packages/embedded-agent/src/sandbox-context-resolver.ts`, `packages/embedded-agent/src/sandbox-srt-config.ts`, `packages/embedded-agent/src/sandbox-srt-wrap.ts`, the sandbox-wrap branch of `packages/embedded-agent/src/tools/bash.ts`, the `buildSrtSandboxWrapContext` wiring in `packages/embedded-agent/src/main.ts`, or the `asrtEnv` / `wireSandboxConfig` composition for the `openai-api` arm in `packages/server/src/services/embedded-agent-worker-service.ts`, must run `bun scripts/smoke/check-embedded-agent-openai-api-srt-wrap.ts` locally before pushing. This is the shipping-path smoke for Layer 2 PR E (Issue #2365): the `openai-api` engine's own OS-level sandbox, enforced per `Bash` call via `srt` (`@anthropic-ai/sandbox-runtime`) rather than the SDK's native `Options.sandbox` (Layer 2 PR D2, the `claude-sdk` arm) or the ASRT gateway wrap (Layer 2 PR C, `run_process`).
 
 **FREE: the model is a local scripted stub OpenAI-compatible provider (`Bun.serve`, port 0), never a real LLM.** It boots a disposable server instance with a real `AppContext` and a real `/mcp` on a real port, activates one real `openai-api` embedded-agent worker through the real `EmbeddedAgentWorkerService.activate` (the real `ASRT_CLI_PATH`/`ASRT_BUN_PATH` env composition, the real `sh -> bun -> srt` process tree, real `bwrap`), and drives the whole test matrix as ONE turn: the stub answers each HTTP request with exactly one scripted `Bash` tool call, keyed by how many tool results the request already carries (the same "one tool_calls response per turn, read the result, return the next" technique `probe-sdk-sandbox-settings-interaction.ts`'s Anthropic-shaped stub uses, adapted to the OpenAI chat-completions wire shape), and answers with a final plain-text message once every scripted step has a result.
@@ -345,6 +347,8 @@ Re-running:
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and a bwrap able to create an unprivileged user namespace; also needs git).
 
 ## Additional Verification: `claude-sdk` `Bash`-Tool `PreToolUse` Permission-Gate Shipping-Path Smoke
+
+Runs with `AGENT_CONSOLE_OS_SANDBOX=on` (the smoke sets the variable itself; the server default is `off`).
 
 PRs touching the `PreToolUse` hook registration in `packages/embedded-agent/src/sdk-engine.ts`'s `buildOptions()`, `SdkEngineDeps.bashRules` / `SdkEngineDeps.sandboxOptions`, the `sandboxOptions` / `bashRules` composition for the `claude-sdk` arm in `packages/embedded-agent/src/main.ts`, or the `credential-source` report (`SdkEngine.reportCredentialSource`, `EmbeddedAgentServerOnlyEventSchema`, or the server-only arm of `handleLoopLine` in `packages/server/src/services/embedded-agent-worker-service.ts`), must run `bun scripts/smoke/check-embedded-agent-claude-sdk-bash-permission-gate.ts` locally before pushing. This is the shipping-path smoke for Layer 2 PR F3b (Issue #2373): `bashRules` enforcement on the `claude-sdk` engine's own native `Bash` tool, via a `PreToolUse` hook (`checkBashPermission`) rather than `openai-api`'s own tool-level check (Layer 2 PR F3a, `check-embedded-agent-openai-api-srt-wrap.ts`'s sibling section above).
 

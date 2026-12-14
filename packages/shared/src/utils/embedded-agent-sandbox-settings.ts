@@ -525,6 +525,8 @@ const MODELED_TOOLS = new Set(['Bash', 'Read', 'Edit', 'Write', 'WebFetch']);
 /** Modeled tools whose `ask` entries have no sandbox counterpart. */
 const ASK_UNTRANSLATED_TOOLS = new Set(['Read', 'Edit', 'Write', 'WebFetch']);
 const toolNameOf = (rule: string): string => rule.split('(')[0].trim();
+/** Tools whose permission rules only the OS sandbox applies: not read while it is switched off. */
+const SANDBOX_ONLY_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'WebFetch']);
 
 /** An enforced form of a rule for each modeled tool, shown in fixes. */
 const RULE_EXAMPLES: Record<string, string> = {
@@ -847,11 +849,16 @@ export interface SettingsLayerInspection {
  * absolute path at parse time. The caller picks `slashAnchorDir` per layer
  * and `homeDir` / `cwd` (the project root) once per resolution call.
  * `source` names the layer and its file.
+ *
+ * `osSandbox: false` reads the Bash rules only: the `sandbox` key is not looked
+ * at, and string entries naming a {@link SANDBOX_ONLY_TOOLS} tool are skipped
+ * without a finding.
  */
 export function inspectClaudeSettingsLayer(
   rawJson: string | null,
   anchors: RulePathAnchors,
   source: SettingsLayerSource,
+  { osSandbox = true }: { osSandbox?: boolean } = {},
 ): SettingsLayerInspection {
   const layer = emptyLayer();
   const { kind, filePath } = source;
@@ -867,7 +874,7 @@ export function inspectClaudeSettingsLayer(
   // The order of the calls below is the order of the entries in `layer`; the
   // findings are put into file order afterwards.
   const root: Container = { value: document, position: [] };
-  const sandbox = readContainer(root, 'sandbox', report);
+  const sandbox = osSandbox ? readContainer(root, 'sandbox', report) : undefined;
   if (sandbox !== undefined) applySandboxBlock(layer, sandbox, kind, anchors, report);
 
   const permissions = readContainer(root, 'permissions', report);
@@ -883,6 +890,7 @@ export function inspectClaudeSettingsLayer(
         report,
       );
       for (const { entry, index, position } of rules) {
+        if (!osSandbox && SANDBOX_ONLY_TOOLS.has(toolNameOf(entry))) continue;
         applyPermissionRule(layer, ruleKind, entry, anchors, (findingClass, problem, fix, effect) =>
           report(findingClass, position, { key: dottedKey, index, entry, problem, fix, effect }),
         );

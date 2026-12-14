@@ -62,12 +62,18 @@ function findingLines(finding: SandboxSettingsFinding): string[] {
 
 export interface CheckDeps {
   listAccounts: () => Promise<string[]>;
-  inspect: (target: { username: string; projectPath?: string }) => Promise<{ findings: readonly SandboxSettingsFinding[] }>;
+  inspect: (target: { username: string; projectPath?: string }) => Promise<{
+    findings: readonly SandboxSettingsFinding[];
+    sandboxEnabledBySettings: boolean;
+  }>;
+  /** The mode `inspect` runs in, from `AGENT_CONSOLE_OS_SANDBOX`. */
+  osSandbox: 'on' | 'off';
   print: (line: string) => void;
 }
 
 /** Prints the findings of one or every account; returns the exit code. Writes nothing else. */
 export async function runCheck(args: CheckArgs, deps: CheckDeps): Promise<number> {
+  deps.print(`OS sandbox mode: ${deps.osSandbox} (AGENT_CONSOLE_OS_SANDBOX)`);
   const accounts = args.user === undefined ? await deps.listAccounts() : [args.user];
   if (accounts.length === 0) {
     deps.print('No account to check.');
@@ -75,11 +81,18 @@ export async function runCheck(args: CheckArgs, deps: CheckDeps): Promise<number
   }
 
   let blocked = false;
+  const wouldEnable: string[] = [];
   for (const username of accounts) {
-    const { findings } = await deps.inspect({ username, projectPath: args.projectPath });
+    const { findings, sandboxEnabledBySettings } = await deps.inspect({ username, projectPath: args.projectPath });
+    if (sandboxEnabledBySettings) wouldEnable.push(toSettingsTextLine(username));
     blocked ||= findings.some((finding) => finding.class === 'blocks');
     deps.print(`${toSettingsTextLine(username)}: ${findings.length === 0 ? 'no findings' : `${findings.length} finding(s)`}`);
     for (const line of findings.flatMap(findingLines)) deps.print(line);
+  }
+  if (deps.osSandbox === 'off') {
+    deps.print('=== THE OS SANDBOX IS OFF (AGENT_CONSOLE_OS_SANDBOX=off) ===');
+    const names = wouldEnable.length === 0 ? '' : `: ${wouldEnable.join(', ')}`;
+    deps.print(`Inspected users whose settings would have enabled it: ${wouldEnable.length}${names}`);
   }
   return blocked ? EXIT_BLOCKED : EXIT_OK;
 }

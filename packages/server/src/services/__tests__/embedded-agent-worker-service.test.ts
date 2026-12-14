@@ -1846,6 +1846,7 @@ describe('EmbeddedAgentWorkerService — sandbox config resolution (#2347 Layer 
             // ENOENTs into "absent" like any other missing settings file --
             // nothing special to bypass here anymore.
             lookupOsUserFn: async () => ({ uid: 1000, homeDir }),
+            osSandbox: true,
           }),
       });
 

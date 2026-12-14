@@ -232,6 +232,13 @@ if (shouldWarnInsecureAuthCookie()) {
   );
 }
 
+if (serverConfig.AGENT_CONSOLE_OS_SANDBOX === 'off') {
+  logger.warn(
+    "OS sandbox is off (default); settings' sandbox.enabled is not applied. " +
+    'Bash permission rules still are. AGENT_CONSOLE_OS_SANDBOX=on turns it on (experimental).'
+  );
+}
+
 if (shouldCheckEmbeddedAgentBunPath()) {
   try {
     const assessment = await assessEmbeddedAgentBunPath({

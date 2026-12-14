@@ -27,6 +27,7 @@ import {
 } from '@agent-console/shared';
 import { isErrnoException } from '../lib/type-guards.js';
 import { createLogger } from '../lib/logger.js';
+import { serverConfig } from '../lib/server-config.js';
 import { lookupOsUser, type LookupOsUserFn } from './os-user-lookup.js';
 import { runAsUser, shellEscape, shouldElevateForUser } from './privilege-elevation.js';
 
@@ -59,6 +60,8 @@ export interface ResolveEmbeddedAgentSandboxConfigOpts {
   lookupOsUserFn?: LookupOsUserFn;
   /** Test seam: the collection's deadline timer. Defaults to `setTimeout`. */
   startDeadlineFn?: StartDeadlineFn;
+  /** `false` reads the Bash rules only. Defaults to `AGENT_CONSOLE_OS_SANDBOX`. */
+  osSandbox?: boolean;
   /** The session the check is for; only used to label log records. */
   sessionId?: string | null;
   /** Hears the whole inspection, before a config is returned or a refusal thrown. */
@@ -94,6 +97,11 @@ export interface EmbeddedAgentSandboxInspection {
   /** Every settings file path that was looked at, present or not. */
   checkedFiles: string[];
   managedSettingsDropInDir: string;
+  /**
+   * What the files say about `sandbox.enabled` (the highest-precedence boolean;
+   * `false` without one), whether or not the OS sandbox is switched on.
+   */
+  sandboxEnabledBySettings: boolean;
 }
 
 class SettingsReadTimeoutError extends Error {}
@@ -395,6 +403,7 @@ export async function inspectEmbeddedAgentSandboxConfig(
     lookupOsUserFn = lookupOsUser,
     startDeadlineFn = startTimerDeadline,
     sessionId,
+    osSandbox = serverConfig.AGENT_CONSOLE_OS_SANDBOX === 'on',
   } = opts;
 
   const logFailure = (filePath: string, error: unknown): void => {
@@ -443,6 +452,7 @@ export async function inspectEmbeddedAgentSandboxConfig(
   const findings: SandboxSettingsFinding[] = [];
   const layers: ParsedSettingsLayer[] = [];
   const checkedFiles: string[] = [];
+  let declaredEnabled: boolean | undefined;
 
   // `homeDir` (the `~/path` anchor) and `cwd` (the bare-`path` anchor) are
   // the SAME value for every layer below -- only `slashAnchorDir` (the
@@ -468,7 +478,8 @@ export async function inspectEmbeddedAgentSandboxConfig(
       findings.push(readFailureFinding(source, read.error));
       return null;
     }
-    const inspection = inspectClaudeSettingsLayer(read.value, anchors, source);
+    const inspection = inspectClaudeSettingsLayer(read.value, anchors, source, { osSandbox });
+    declaredEnabled ??= declaredSandboxEnabled(inspection.document);
     findings.push(...inspection.findings);
     layers.push(inspection.layer);
     return inspection.document;
@@ -551,7 +562,16 @@ export async function inspectEmbeddedAgentSandboxConfig(
           ]),
     checkedFiles,
     managedSettingsDropInDir,
+    sandboxEnabledBySettings: declaredEnabled ?? false,
   };
+}
+
+/** A parsed file's boolean `sandbox.enabled`, if it has one. */
+function declaredSandboxEnabled(document: Record<string, unknown> | null): boolean | undefined {
+  const sandbox = document?.sandbox;
+  if (typeof sandbox !== 'object' || sandbox === null) return undefined;
+  const enabled = (sandbox as Record<string, unknown>).enabled;
+  return typeof enabled === 'boolean' ? enabled : undefined;
 }
 
 /**

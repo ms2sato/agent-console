@@ -6989,6 +6989,7 @@ describe('MCP Server Tools', () => {
           resolveEmbeddedAgentSandboxConfig({
             ...opts,
             lookupOsUserFn: async () => ({ uid: 1234, homeDir: '/home/settings-user' }),
+            osSandbox: true,
           });
 
         it('an unparseable settings.local.json refuses the command, naming the file and the fix', async () => {

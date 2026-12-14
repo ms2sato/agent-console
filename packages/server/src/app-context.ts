@@ -1101,6 +1101,7 @@ const inspectNoSandboxSettings: typeof inspectEmbeddedAgentSandboxConfig = async
   checkedFiles: [],
   // Holds nothing, so that no existing item is taken for a removed drop-in.
   managedSettingsDropInDir: '/test/no-managed-settings.d',
+  sandboxEnabledBySettings: false,
 });
 
 /**

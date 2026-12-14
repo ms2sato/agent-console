@@ -19,13 +19,21 @@ const finding = (overrides: Partial<SandboxSettingsFinding> = {}): SandboxSettin
   ...overrides,
 });
 
-async function run(findings: Record<string, SandboxSettingsFinding[]>, user?: string) {
+async function run(
+  findings: Record<string, SandboxSettingsFinding[]>,
+  user?: string,
+  { osSandbox = 'on', enabledFor = [] }: { osSandbox?: 'on' | 'off'; enabledFor?: string[] } = {},
+) {
   const lines: string[] = [];
   const code = await runCheck(
     { user },
     {
       listAccounts: async () => Object.keys(findings),
-      inspect: async ({ username }) => ({ findings: findings[username] ?? [] }),
+      inspect: async ({ username }) => ({
+        findings: findings[username] ?? [],
+        sandboxEnabledBySettings: enabledFor.includes(username),
+      }),
+      osSandbox,
       print: (line) => lines.push(line),
     },
   );
@@ -66,6 +74,30 @@ describe('output', () => {
     const { output } = await run({ alice: [finding({ entry: 'Bash(\u001b[31m a\nb)' })] });
     expect(output).toContain('    entry: Bash( a b)');
     expect(output).not.toContain('\u001b');
+  });
+});
+
+describe('the OS sandbox mode', () => {
+  it('is printed when on, without a banner', async () => {
+    const { output } = await run({ alice: [] }, undefined, { enabledFor: ['alice'] });
+    expect(output).toContain('OS sandbox mode: on');
+    expect(output).not.toContain('OS SANDBOX IS OFF');
+  });
+
+  it('off: a banner counts and names the users whose settings would have enabled it', async () => {
+    const { code, output } = await run({ alice: [], bob: [], carol: [] }, undefined, {
+      osSandbox: 'off',
+      enabledFor: ['alice', 'carol'],
+    });
+    expect(code).toBe(EXIT_OK);
+    expect(output).toContain('OS sandbox mode: off');
+    expect(output).toContain('THE OS SANDBOX IS OFF (AGENT_CONSOLE_OS_SANDBOX=off)');
+    expect(output).toContain('Inspected users whose settings would have enabled it: 2: alice, carol');
+  });
+
+  it('off: the banner says 0 when no settings enable it', async () => {
+    const { output } = await run({ alice: [] }, undefined, { osSandbox: 'off' });
+    expect(output).toContain('Inspected users whose settings would have enabled it: 0');
   });
 });
 
