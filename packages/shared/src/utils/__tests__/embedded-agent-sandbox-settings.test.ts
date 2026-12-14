@@ -478,9 +478,12 @@ describe('sandbox.filesystem path prefixes', () => {
   });
 });
 
-// Measured reach, mutation "no glob rejection": under each of "Edit deny", "Write deny" and
-// "filesystem.denyWrite": '**/name throws', '~/dir/*.key throws', '~/dir/* throws', '~/a? throws',
-// '~/a[1] throws', '~/**/x/** throws'. No server test fails.
+// Measured reach, mutation "no write-side glob rule" (the path is passed on as written):
+// - this describe: every "is reported as weaker" case, the list that holds only such globs,
+//   and the three finding-text cases. "a denied Bash command is refused" passes under it: it
+//   guards against the file being refused as a whole.
+// - "inspectClaudeSettingsLayer: branch table": "denyWrite with a glob", "deny Edit with a
+//   glob", "deny Write with a glob"
 describe('write-side deny globs', () => {
   const WRITE_DENIES: Array<[name: string, settings: (path: string) => unknown]> = [
     ['Edit deny', (p) => ({ permissions: { deny: [`Edit(${p})`] } })],
@@ -493,16 +496,77 @@ describe('write-side deny globs', () => {
       expect(parse(settings('~/dir/**')).filesystem.denyWrite).toEqual(['/home/dev/dir']);
     });
 
-    test.each(['**/name', '~/dir/*.key', '~/dir/*', '~/a?', '~/a[1]', '~/**/x/**'])('%s throws', (entry) => {
-      const run = () => parse(settings(entry));
-      expect(run).toThrow(SandboxSettingsError);
-      expect(run).toThrow(entry);
-    });
+    test.each(['**/name', '~/dir/*.key', '~/dir/*', '~/a?', '~/a[1]', '~/**/x/**'])(
+      '%s is reported as weaker and nothing is passed on for it',
+      (entry) => {
+        const raw = JSON.stringify(settings(entry));
+        const { findings, layer } = inspectClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+        expect(findings.map((finding) => finding.class)).toEqual(['weaker']);
+        expect(findings[0].problem).toContain(entry);
+        expect(layer).toEqual(emptyLayer());
+        expect(parseClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE)).toEqual(emptyLayer());
+      },
+    );
 
     test('a glob character in the project path alone does not refuse a plain entry', () => {
       const anchors = { ...PROJECT_ANCHORS, cwd: '/home/dev/app[1]', slashAnchorDir: '/home/dev/app[1]' };
       expect(parse(settings('./secret'), 'project', anchors).filesystem.denyWrite).toEqual(['/home/dev/app[1]/secret']);
     });
+  });
+
+  test('a list that holds only such globs resolves with empty write denies and empty denyRead', () => {
+    const layer = parse({
+      permissions: { deny: ['Edit(**/name)', 'Write(*.key)'] },
+      sandbox: { filesystem: { denyWrite: ['~/dir/*', '/a/?'] } },
+    });
+    const config = mergeClaudeSettingsLayers([layer], []);
+    expect(config.filesystem.denyWrite).toEqual([]);
+    expect(config.filesystem.denyRead).toEqual([]);
+  });
+
+  // The glob shapes projects write: dotfile prefix, extension and substring.
+  test.each(
+    ['.env*', '.env.*', '*.env', '*secret*', '*.pem'].flatMap((glob) => [`Edit(${glob})`, `Write(${glob})`]),
+  )('%s is weaker and passes nothing on', (rule) => {
+    const raw = JSON.stringify({ permissions: { deny: [rule] } });
+    const { findings, layer } = inspectClaudeSettingsLayer(raw, PROJECT_ANCHORS, SOURCE);
+    expect(findings.map((finding) => finding.class)).toEqual(['weaker']);
+    expect(layer).toEqual(emptyLayer());
+  });
+
+  test('the other rules of a file with such a glob still apply: a denied Bash command is refused', () => {
+    const layer = parse({ permissions: { deny: ['Edit(*.key)', 'Bash(curl:*)'] } });
+    const { bashRules } = mergeClaudeSettingsLayers([layer], []);
+    expect(checkBashPermission('curl https://example.com', bashRules).decision).toBe('blocked');
+    expect(checkBashPermission('ls', bashRules).decision).toBe('pass');
+  });
+
+  test.each(['Edit', 'Write'])('the %s rule finding names the rule', (tool) => {
+    const [finding] = inspectClaudeSettingsLayer(
+      JSON.stringify({ permissions: { deny: [`${tool}(*.key)`] } }),
+      PROJECT_ANCHORS,
+      SOURCE,
+    ).findings;
+    expect(finding.problem).toBe(
+      `the write deny "${tool}(*.key)" is not enforced by the OS sandbox: it uses a glob (only an exact path or a trailing /** is enforced)`,
+    );
+    expect(finding.fix).toBe(
+      `To have the sandbox enforce it, add an exact path or a trailing /** entry, for example ${tool}(~/private/**).`,
+    );
+  });
+
+  test('the denyWrite finding names the key', () => {
+    const [finding] = inspectClaudeSettingsLayer(
+      JSON.stringify({ sandbox: { filesystem: { denyWrite: ['*.key'] } } }),
+      PROJECT_ANCHORS,
+      SOURCE,
+    ).findings;
+    expect(finding.problem).toBe(
+      'the "sandbox.filesystem.denyWrite" entry "*.key" is not enforced by the OS sandbox: it uses a glob (only an exact path or a trailing /** is enforced)',
+    );
+    expect(finding.fix).toBe(
+      'To have the sandbox enforce it, add an exact path or a trailing /** entry, for example ~/private/**.',
+    );
   });
 
   test('read-side globs are passed through', () => {
@@ -693,8 +757,8 @@ describe('content that JSON does not allow', () => {
 // Measured reach, mutation "no check for `..` after a glob":
 // - this describe: every "deny %s throws" case under "denyRead" and "denyWrite", every
 //   "allow %s is ignored" case under "allowRead" and "allowWrite", and every
-//   "Read(...) deny %s throws" case. The "denyWrite" cases fail on the message only: the
-//   write-side glob check still refuses them.
+//   "Read(...) deny %s throws" case. Without the check, a "denyWrite" entry falls through to the
+//   write-side glob rule, which reports it as weaker instead of refusing.
 describe('a `..` after a glob segment', () => {
   const CLIMBING = [
     '/srv/builds/*/..',
@@ -907,9 +971,9 @@ const FINDING_ROWS: Row[] = [
   {
     name: 'denyWrite with a glob',
     ...onPath('denyWrite', '/a/*.key'),
-    class: 'blocks',
-    effect: BLOCKS,
-    fix: 'Use an exact path or a trailing /**, for example ~/private/**.',
+    class: 'weaker',
+    effect: WEAKER,
+    fix: 'To have the sandbox enforce it, add an exact path or a trailing /** entry, for example ~/private/**.',
   },
   ...['allowRead', 'allowWrite'].flatMap((key): Row[] => [
     {
@@ -965,9 +1029,9 @@ const FINDING_ROWS: Row[] = [
   ...['Edit', 'Write'].map((tool): Row => ({
     name: `deny ${tool} with a glob`,
     ...onRule('deny', `${tool}(//a/*.key)`),
-    class: 'blocks',
-    effect: BLOCKS,
-    fix: `Use an exact path or a trailing /**, for example ${tool}(~/private/**).`,
+    class: 'weaker',
+    effect: WEAKER,
+    fix: `To have the sandbox enforce it, add an exact path or a trailing /** entry, for example ${tool}(~/private/**).`,
   })),
   {
     name: 'unrecognised deny for a modeled tool',
