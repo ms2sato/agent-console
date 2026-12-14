@@ -271,6 +271,6 @@ describe('Client-Server Boundary: deliverWorkerNotification, embedded-agent targ
     expect(userMessageLine!.notification).toEqual({ kind: 'internal-conditional-wakeup' });
     expect(userMessageLine!.text).toContain('[internal:conditional-wakeup]');
     expect(userMessageLine!.text).toContain('wakeupId=wakeup-1');
-    expect(userMessageLine!.text).toContain('message="PR #1574 is ready for merge"');
+    expect(userMessageLine!.text).toContain("message='PR #1574 is ready for merge'");
   });
 });

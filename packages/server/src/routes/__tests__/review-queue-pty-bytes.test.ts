@@ -97,7 +97,7 @@ describe('review-queue PTY nudges: exact bytes', () => {
 
     expect(res.status).toBe(201);
     await expectTyped(
-      '\n[internal:review-comment] timestamp=2026-01-02T03:04:05.000Z session="Unknown session" file=src/index.ts line=15 body="Needs refactoring" intent=triage',
+      '\n[internal:review-comment] timestamp=2026-01-02T03:04:05.000Z session=\'Unknown session\' file=src/index.ts line=15 body=\'Needs refactoring\' intent=triage',
     );
   });
 
@@ -106,7 +106,7 @@ describe('review-queue PTY nudges: exact bytes', () => {
 
     expect(res.status).toBe(200);
     await expectTyped(
-      '\n[internal:reviewed] timestamp=2026-01-02T03:04:05.000Z session="Unknown session" workerId=diff-1 status=completed comments=0 intent=triage',
+      '\n[internal:reviewed] timestamp=2026-01-02T03:04:05.000Z session=\'Unknown session\' workerId=diff-1 status=completed comments=0 intent=triage',
     );
   });
 });

@@ -37,7 +37,6 @@ import type { SessionDeletionService } from '../session-deletion-service.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import { rootLogger } from '../../lib/logger.js';
 import { CONVERSION_HOLD_REFUSAL } from '../conversion-trust-hold.js';
 
 describe('SessionManager: the conversion hold', () => {
@@ -86,7 +85,7 @@ describe('SessionManager: the conversion hold', () => {
       ready(ptyOf(session.id, terminalAgent.id));
 
       await until(() => readLive.mock.calls.length > 0);
-      expect(h.manager.writePtyData(session.id, terminalAgent.id, 'echo')).toBe(false);
+      await expect(h.manager.sendMessage(session.id, null, terminalAgent.id, 'echo')).rejects.toThrow(CONVERSION_HOLD_REFUSAL);
     });
   });
 
@@ -121,26 +120,7 @@ describe('SessionManager: the conversion hold', () => {
       await until(() => pty.writtenData.join('').includes('hello there'));
     });
 
-    it('drops a process response echo and warns with its size, not its content', async () => {
-      const { session, workerId, pty, from } = await held();
-      const warn = spyOn(rootLogger, 'warn');
-      warn.mockClear();
-      try {
-        expect(h.manager.writePtyData(session.id, workerId, 'secret')).toBe(false);
-        expect(h.manager.injectPtyMessage(session.id, workerId, 'secret')).toBe(false);
 
-        expect(typed(pty, from)).toEqual([]);
-        expect(await rowsOf(session.id)).toHaveLength(1);
-        expect(warn.mock.calls).toHaveLength(2);
-        expect(warn.mock.calls[0][0]).toMatchObject({ sessionId: session.id, workerId, bytes: 6 });
-        expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
-      } finally {
-        warn.mockRestore();
-      }
-    });
-  });
-
-  describe('a notification during the hold', () => {
     it('delivers a notification that arrived during the wait exactly once, after the live judgement', async () => {
       h.record = LIVE;
       const { session, workerId, pty, from } = await resumed({ emit: false });
@@ -320,7 +300,7 @@ describe('SessionManager: the conversion hold', () => {
       ready(ptyOf(session.id, agent.id));
 
       await until(() => readLive.mock.calls.length > before);
-      expect(h.manager.writePtyData(session.id, agent.id, 'echo')).toBe(false);
+      await expect(h.manager.sendMessage(session.id, null, agent.id, 'echo')).rejects.toThrow(CONVERSION_HOLD_REFUSAL);
     });
   });
 

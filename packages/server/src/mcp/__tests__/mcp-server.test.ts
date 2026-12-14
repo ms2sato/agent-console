@@ -658,7 +658,6 @@ describe('MCP Server Tools', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       RUN_PROCESS_INLINE_WINDOW_MS,
     );
 
@@ -2447,7 +2446,7 @@ describe('MCP Server Tools', () => {
       // [1] = notification, [2] = reply instructions.
       const replyInstructions = mockPty.writtenData[2];
       expect(replyInstructions).toContain('[Reply Instructions]');
-      expect(replyInstructions).toContain(`toSessionId: "${senderSession.id}"`);
+      expect(replyInstructions).toContain(`toSessionId: ${senderSession.id}`);
       expect(replyInstructions).toContain('AGENT_CONSOLE_SESSION_ID');
     });
 
@@ -2690,7 +2689,7 @@ describe('MCP Server Tools', () => {
       expect(userMessageWrite!.text).toContain(`from=${senderSession.id}`);
       expect(userMessageWrite!.text).toContain('intent=triage');
       expect(userMessageWrite!.text).toContain('[Reply Instructions]');
-      expect(userMessageWrite!.text).toContain(`toSessionId: "${senderSession.id}"`);
+      expect(userMessageWrite!.text).toContain(`toSessionId: ${senderSession.id}`);
 
       const data = parseToolResult(response) as { messageId: string; path: string };
       expect(userMessageWrite!.text).toContain(data.path);
@@ -2954,7 +2953,7 @@ describe('MCP Server Tools', () => {
       expect(deferredRepository.rows).toHaveLength(0);
       expect(written.match(/\[internal:paused-digest\]/g)).toHaveLength(1);
       expect(written).toContain('count=1');
-      expect(written).toContain(`reply: send_session_message toSessionId=${JSON.stringify(sender.id)}`);
+      expect(written).toContain(`reply: send_session_message toSessionId=${sender.id}`);
     });
   });
 
@@ -6705,7 +6704,6 @@ describe('MCP Server Tools', () => {
           interactiveProcessManager = new InteractiveProcessManager(
             () => {},
             () => {},
-            undefined,
             undefined,
             (opts) => {
               commands.push(opts.command);

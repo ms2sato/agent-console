@@ -3379,15 +3379,15 @@ describe('EmbeddedAgentWorkerService — mid-turn notification queue (R3, Issue 
 
     h.fake.pushStdout('{"v":1,"type":"state","state":"idle"}\n');
     await waitFor(() => h.fake.stdinWrites.length === stdinWritesBeforeQueue + 1);
-    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue]).text).toContain('message="chunk proc-1"');
+    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue]).text).toContain("message='chunk proc-1'");
 
     h.fake.pushStdout('{"v":1,"type":"state","state":"idle"}\n');
     await waitFor(() => h.fake.stdinWrites.length === stdinWritesBeforeQueue + 2);
-    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue + 1]).text).toContain('message="chunk proc-2"');
+    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue + 1]).text).toContain("message='chunk proc-2'");
 
     h.fake.pushStdout('{"v":1,"type":"state","state":"idle"}\n');
     await waitFor(() => h.fake.stdinWrites.length === stdinWritesBeforeQueue + 3);
-    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue + 2]).text).toContain('message="chunk proc-3"');
+    expect(JSON.parse(h.fake.stdinWrites[stdinWritesBeforeQueue + 2]).text).toContain("message='chunk proc-3'");
   });
 });
 

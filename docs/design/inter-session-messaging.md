@@ -97,7 +97,7 @@ Sending is exposed as an MCP tool (`send_session_message`) rather than relying o
 When a message is sent, the server immediately sends a minimal notification to the targeted worker's PTY. The notification contains only metadata, not the message content.
 
 ```text
-[inbound:message] source=session from={senderSessionId} summary="Message from session {senderTitle}" path=/absolute/path/to/message.md intent=triage
+[inbound:message] source=session from={senderSessionId} summary='Message from session {senderTitle}' path=/absolute/path/to/message.md intent=triage
 ```
 
 This reuses the `[inbound:TYPE]` format established by the GitHub webhook integration (see [integration-inbound.md](./integration-inbound.md)):
@@ -110,7 +110,7 @@ This reuses the `[inbound:TYPE]` format established by the GitHub webhook integr
 | `path` | Absolute path to the message file |
 | `intent` | `triage` (agent should read and act) |
 
-All field values are sanitized: control characters are stripped and double quotes are escaped, consistent with `AgentWorkerHandler` in the inbound event system.
+Every field value is encoded by the one rule for typed notification lines: see [Encoding of supplied values](./integration-inbound.md#encoding-of-supplied-values).
 
 The agent then reads the file at its own pace to get the actual content.
 
@@ -225,10 +225,10 @@ Parent Agent (Session P, Worker W):
   3. Parent continues other work or waits.
      When children complete, PTY notifications arrive:
 
-  4. PTY ← [inbound:message] source=session from=A summary="Message from Fix-backend" path=/.../P/W/...-A.md intent=triage
+  4. PTY ← [inbound:message] source=session from=A summary='Message from Fix-backend' path=/.../P/W/...-A.md intent=triage
      → Parent reads file → { "status": "completed", "summary": "Backend auth refactored, 3 files changed" }
 
-  5. PTY ← [inbound:message] source=session from=B summary="Message from Fix-frontend" path=/.../P/W/...-B.md intent=triage
+  5. PTY ← [inbound:message] source=session from=B summary='Message from Fix-frontend' path=/.../P/W/...-B.md intent=triage
      → Parent reads file → { "status": "completed", "summary": "Frontend auth refactored, 5 files changed" }
 
   6. git merge fix/auth-backend && git merge fix/auth-frontend

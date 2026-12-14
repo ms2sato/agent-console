@@ -13,6 +13,7 @@ import { PTY_NOTIFICATION_KINDS, type PtyNotificationKind } from '@agent-console
 import type { DeferredWorkerNotificationRecord } from '../repositories/deferred-worker-notification-repository.js';
 import {
   buildPtyNotificationText,
+  formatFieldValue,
   type InternalPausedDigestPtyNotification,
   type PtyNotificationParams,
 } from './pty-notification.js';
@@ -103,14 +104,14 @@ function renderEntry(entry: PausedDigestEntry): string {
   const { body: _body, ...params } = entry.params;
   const line = buildPtyNotificationText({ ...params, timestamp: entry.createdAt }).trimStart();
   if (entry.kind === 'internal-message' && entry.replyToSessionId !== null) {
-    return `${line} | reply: send_session_message toSessionId=${JSON.stringify(entry.replyToSessionId)}`;
+    return `${line} reply: send_session_message toSessionId=${formatFieldValue(entry.replyToSessionId)}`;
   }
   return line;
 }
 
 function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: string, framing: string): string {
   const lines: string[] = [];
-  if (omitted > 0) lines.push(`${omitted} older entries omitted, full list at ${path}`);
+  if (omitted > 0) lines.push(`${omitted} older entries omitted, full list at ${formatFieldValue(path)}`);
   lines.push(framing);
   for (const entry of shown) lines.push(renderEntry(entry));
   return lines.join('\n');

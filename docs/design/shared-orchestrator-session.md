@@ -572,7 +572,7 @@ In a gated flush a row is deleted only after its text was written to the PTY. Th
 
 - **Server notifications** (timers, wakeups, inter-session and inbound messages, todo resolutions, process output, review comments) are stored with the held rows, whatever their kind, and delivered on release. Conversion rows are never evicted by the per-session row cap.
 - **A message from the composer** is refused; nothing is typed or stored.
-- **The `run_process` response echo** is dropped, and a warning records the session, the worker and the byte count.
+- **A `run_process` response** (`write_process_response`) goes to the process's STDIN only, held or not: there is no echo of it to the worker's PTY.
 
 Keystrokes typed in the terminal are never held.
 
@@ -580,10 +580,10 @@ Keystrokes typed in the terminal are never held.
 
 | Part | What happens to what arrives | Ends |
 |---|---|---|
-| Refuse | a composer send is refused and the `run_process` response echo is dropped, as for a held worker | when the restart path has decided: a new hold exists, or no gate applies |
+| Refuse | a composer send is refused, as for a held worker | when the restart path has decided: a new hold exists, or no gate applies |
 | Store | server notifications are stored, as for a held worker | when the new hold takes over, or, with no gate, when the last stored row has been typed and no store is in flight |
 
-When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held, and the session is not one a shared account owns with a conversion message stored; the host has no `/proc`; or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send and a response echo are typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
+When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held, and the session is not one a shared account owns with a conversion message stored; the host has no `/proc`; or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send is typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
 
 A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone. One that reaches its kill while the mark is still set takes it over, also when the worker by then runs another agent: the new mark waits for the stores still in flight, and while that mark is set the earlier restart's flush does nothing. If the later restart is already over when the earlier one flushes (its mark handed to a hold, replayed to the end, or dropped because it failed), the earlier flush decides the gate for the live worker as usual.
 
@@ -605,7 +605,6 @@ gated again.
 | Be told the completion message is held | do: the todo (session panel, `/todos`, badge) | not here: the todo routes carry it | not here: the agent has not received the message |
 | Send a message from the composer to a held worker | do: refused with "The agent is not ready: answer the prompt in the terminal first. Your message was not sent."; the composer keeps the message | do: `POST /sessions/:id/messages` answers the refusal | n/a |
 | A server notification reaches a held worker | not here: it has no control of its own; the todo tells the user the terminal is waiting | do: a review comment is stored and delivered on release | do: `send_session_message` and the other server senders are stored and delivered on release |
-| The `run_process` response echo reaches a held worker | not here: server-originated, no UI action | not here: no route writes the echo | do: dropped, and a warning is logged |
 | Release the held message | not here: answering the prompt in the terminal releases it; no button | not here: same | not here: same |
 | Trust the folder for the shared account | not here: only the person answers, in the terminal | not here: same | not here: same |
 

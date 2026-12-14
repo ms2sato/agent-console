@@ -113,7 +113,7 @@ interface StoreTracker {
 
 /**
  * A worker being restarted. While the entry exists, what arrives for it is
- * stored; while `deciding`, what a person or a process response sends is
+ * stored; while `deciding`, what a person sends is
  * refused too. To the restart that set it, it is the token that ends it.
  */
 export interface RestartMark extends StoreTracker {
@@ -192,7 +192,7 @@ export class ConversionTrustHolds {
     return this.holds.has(keyOf(sessionId, workerId));
   }
 
-  /** Whether a composer send or a process response must not reach the worker's PTY. */
+  /** Whether a composer send must not reach the worker's PTY. */
   refusesInput(sessionId: string, workerId: string): boolean {
     return this.isHeld(sessionId, workerId) || this.restarting.get(keyOf(sessionId, workerId))?.deciding === true;
   }

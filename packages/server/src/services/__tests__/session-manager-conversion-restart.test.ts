@@ -29,7 +29,6 @@ import {
   canLook,
   beforeClose,
 } from './conversion-hold-harness.js';
-import { rootLogger } from '../../lib/logger.js';
 import { getDatabase } from '../../database/connection.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../../repositories/sqlite-deferred-worker-notification-repository.js';
 import type { DeferredWorkerNotificationRepository } from '../../repositories/deferred-worker-notification-repository.js';
@@ -238,28 +237,6 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     }
   }
 
-  it('drops a response echo inside the window with the usual warn', async () => {
-    const { session, workerId } = await held();
-    const { restart, release } = await restartStopped(POINTS[1], session.id, workerId);
-    const warn = spyOn(rootLogger, 'warn');
-    warn.mockClear();
-    try {
-      expect(h.manager.writePtyData(session.id, workerId, 'echo-inside')).toBe(false);
-      expect(h.manager.injectPtyMessage(session.id, workerId, 'echo-inside')).toBe(false);
-      expect(ptyOf(session.id, workerId).writtenData.join('')).not.toContain('echo-inside');
-      const dropped = warn.mock.calls.filter((call) => String(call[1]).startsWith('Dropped a response echo'));
-      expect(dropped).toHaveLength(2);
-      expect(dropped[0][0]).toMatchObject({ sessionId: session.id, workerId, bytes: 11 });
-    } finally {
-      warn.mockRestore();
-    }
-
-    release();
-    await restart;
-    await releaseNewHold(session.id, workerId);
-    expect(marks()).toBe(0);
-  });
-
   it('a restart that throws after the kill leaves no mark, keeps the rows, and gates the worker again', async () => {
     const { session, workerId } = await held();
     const { restart, fail } = await restartStopped(POINTS[0], session.id, workerId);
@@ -349,7 +326,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await releaseNewHold(session.id, workerId);
       // Everything stored was typed and its pause is over: only the store on its way keeps the hold open.
       await sleep(SETTLE_MS * 2);
-      expect(h.manager.writePtyData(session.id, workerId, 'x')).toBe(false);
+      await expect(h.manager.sendMessage(session.id, null, workerId, 'x')).rejects.toThrow(CONVERSION_HOLD_REFUSAL);
 
       finishInsert();
       await delivered;
@@ -647,7 +624,6 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       await expect(h.manager.sendMessage(session.id, null, workerId, 'too early')).rejects.toThrow(
         CONVERSION_HOLD_REFUSAL,
       );
-      expect(h.manager.writePtyData(session.id, workerId, 'echo-early')).toBe(false);
       const pty = ptyOf(session.id, workerId);
       const pauses = stopSettlePauses();
       try {
@@ -655,11 +631,9 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         await restart;
         await until(() => listeners(session.id, workerId) === 1);
         expect(notices(pty)).toEqual([]);
-        // Decided: what a person or a process response sends is typed again.
+        // Decided: what a person sends is typed again.
         expect(await h.manager.sendMessage(session.id, null, workerId, 'typed after the decision')).not.toBeNull();
-        expect(h.manager.writePtyData(session.id, workerId, 'echo-late')).toBe(true);
         expect(pty.writtenData.join('')).toContain('typed after the decision');
-        expect(pty.writtenData.join('')).toContain('echo-late');
 
         ready(pty);
         await until(() => pauses.waiting.length === 1);
@@ -689,7 +663,6 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       }
       expect(untimed(replayed)).toEqual(untimed(notices(pty).slice(3)));
       expect(pty.writtenData.join('')).not.toContain('too early');
-      expect(pty.writtenData.join('')).not.toContain('echo-early');
     });
 
     it('keeps the rows, and gates the worker again, when the new terminal is gone before the replay', async () => {

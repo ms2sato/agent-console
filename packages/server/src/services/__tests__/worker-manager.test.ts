@@ -30,6 +30,7 @@ import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SingleUserMode, SpawnCwdMissingError } from '../user-mode.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import { formatFieldValue } from '../../lib/pty-notification.js';
 import type { assertSpawnCwdExists } from '../user-mode.js';
 import type {
   InternalAgentWorker,
@@ -1607,7 +1608,7 @@ describe('WorkerManager', () => {
         await expect(
           wm.activateAgentWorkerPty(worker, { ...defaultAgentActivationParams, sessionId: 'parity-single-s', username: 'testuser' }),
         ).rejects.toBeInstanceOf(SpawnCwdMissingError);
-        expect(notificationText(worker.outputBuffer)).toContain(DIAGNOSIS_TEXT);
+        expect(notificationText(worker.outputBuffer)).toContain(`diagnosis=${formatFieldValue(DIAGNOSIS_TEXT)}`);
       });
 
       it('elevated (exit 125 after the pre-spawn check passed): the notification carries the same diagnosis sentence', async () => {
@@ -1620,7 +1621,7 @@ describe('WorkerManager', () => {
         await ptyFactory.instances[ptyFactory.instances.length - 1].simulateExit(125);
 
         const text = notificationText(worker.outputBuffer);
-        expect(text).toContain(DIAGNOSIS_TEXT);
+        expect(text).toContain(`diagnosis=${formatFieldValue(DIAGNOSIS_TEXT)}`);
         expect(text).toContain('exitCode=125');
         expect(text).toContain(`username=${ELEVATED_USER}`);
       });

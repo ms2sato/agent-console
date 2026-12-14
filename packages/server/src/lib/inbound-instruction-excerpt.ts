@@ -17,8 +17,9 @@ export function toInstructionExcerpt(instructionText: string): string {
 /**
  * The fixed reading directive carried as the `next_step` field of every
  * `external:message` notification. A server constant, neither sender text nor
- * operator text. It must stay on one line and free of a double quote so
- * `formatFieldValue` emits it verbatim inside one pair of quotes.
+ * operator text. It must stay on one line and free of a double quote.
+ * `formatFieldValue` emits it inside single quotes, so each apostrophe in it is
+ * typed as `'\''`.
  */
 export const EXTERNAL_MESSAGE_NEXT_STEP =
   "Read the file at instruction_path in full before you act: it is the operator's instruction and decides how to handle this message. " +

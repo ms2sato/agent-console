@@ -112,7 +112,7 @@ export interface ProcessExitCallback {
 /**
  * Invoked after `writeResponse` successfully forwards content to the
  * subprocess stdin. Consumers route the content based on
- * `process.outputMode` (e.g., echo to PTY, or write a message file).
+ * `process.outputMode` (e.g., write a message file).
  *
  * May return a Promise — `writeResponse` awaits it before reporting
  * success so failures in `"message"` mode routing surface to the caller
@@ -120,13 +120,6 @@ export interface ProcessExitCallback {
  */
 export interface ProcessResponseCallback {
   (process: InteractiveProcessInfo, content: string): void | Promise<void>;
-}
-
-/** Service that can inject content into a worker's PTY as submitted input. */
-export interface PtyMessageInjector {
-  injectPtyMessage(sessionId: string, workerId: string, content: string): boolean;
-  /** Write raw data to a worker's PTY (no CR conversion, no delayed Enter). */
-  writePtyData(sessionId: string, workerId: string, data: string): boolean;
 }
 
 interface OutputBuffer {
@@ -202,7 +195,6 @@ export class InteractiveProcessManager {
   private outputBuffers = new Map<string, OutputBuffer>();
   private onOutput: ProcessOutputCallback;
   private onExit: ProcessExitCallback;
-  private ptyMessageInjector?: PtyMessageInjector;
   private onResponse?: ProcessResponseCallback;
   /**
    * Long-lived elevated-spawn helper. Routes the underlying `Bun.spawn`
@@ -221,7 +213,6 @@ export class InteractiveProcessManager {
   constructor(
     onOutput: ProcessOutputCallback,
     onExit: ProcessExitCallback,
-    ptyMessageInjector?: PtyMessageInjector,
     onResponse?: ProcessResponseCallback,
     spawnAsUserFn: SpawnAsUserFn = spawnAsUser,
     getBaseUrl: () => string = () => `http://localhost:${serverConfig.PORT}`,
@@ -231,7 +222,6 @@ export class InteractiveProcessManager {
     this.inlineWindowMs = inlineWindowMs;
     this.onOutput = onOutput;
     this.onExit = onExit;
-    this.ptyMessageInjector = ptyMessageInjector;
     this.onResponse = onResponse;
     this.spawnAsUserFn = spawnAsUserFn;
     this.getBaseUrl = getBaseUrl;
@@ -625,24 +615,9 @@ export class InteractiveProcessManager {
     }
 
     try {
-      // In `pty` mode, echo response content to the worker PTY (newlines
-      // normalized to LF so they remain soft newlines, no Enter yet). The
-      // Enter (\r) will be sent by writePtyNotification when process output
-      // settles and onOutput is called. Converting \n to \r here previously
-      // caused multi-line responses to be submitted as multiple messages.
-      // In `message` mode the brief PTY notification is
-      // emitted by the onResponse consumer, so PTY echo is skipped here.
-      if (this.ptyMessageInjector && stored.info.outputMode === 'pty') {
-        this.ptyMessageInjector.writePtyData(
-          stored.info.sessionId,
-          stored.info.workerId,
-          content.replace(/\r?\n/g, '\n'),
-        );
-      }
-
       // Write content followed by null byte (\0) to unblock the script's stdin reader.
-      // Process output will arrive via readStream → bufferOutput → debounce →
-      // flush → onOutput → writePtyNotification → \r
+      // Nothing is written to the worker here; process output arrives via
+      // readStream → bufferOutput → debounce → flush → onOutput.
       stored.stdin.write(content + '\0');
       stored.stdin.flush();
 
@@ -653,7 +628,7 @@ export class InteractiveProcessManager {
     }
 
     // Notify the consumer that a response was forwarded. Routing per
-    // outputMode (PTY echo vs message file) is the consumer's concern.
+    // outputMode is the consumer's concern.
     // The callback is awaited so message-mode routing failures (e.g., disk
     // write error, resolver miss) surface as a `false` return to the
     // caller instead of being silently swallowed.

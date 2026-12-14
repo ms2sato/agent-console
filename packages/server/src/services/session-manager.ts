@@ -2799,29 +2799,6 @@ export class SessionManager {
     return this.workerLifecycleManager.writeWorkerInput(sessionId, workerId, data);
   }
 
-  /** Inject content into a worker's PTY as submitted input (CR conversion + delayed Enter; sends ESC first to cancel an active interactive prompt when the worker is in the asking state). */
-  injectPtyMessage(sessionId: string, workerId: string, content: string): boolean {
-    if (this.dropsForHold(sessionId, workerId, content)) return false;
-    const isAsking = this.getWorkerActivityState(sessionId, workerId) === 'asking';
-    return this.ptyMessageInjectionService.injectMessage(sessionId, workerId, content, undefined, isAsking);
-  }
-
-  /** Write raw data to a worker's PTY (no CR conversion, no delayed Enter). */
-  writePtyData(sessionId: string, workerId: string, data: string): boolean {
-    if (this.dropsForHold(sessionId, workerId, data)) return false;
-    return this.writeWorkerInput(sessionId, workerId, data);
-  }
-
-  /** A process's response echo is not stored for a held worker: it is dropped. */
-  private dropsForHold(sessionId: string, workerId: string, text: string): boolean {
-    if (!this.conversionHolds?.refusesInput(sessionId, workerId)) return false;
-    logger.warn(
-      { sessionId, workerId, bytes: Buffer.byteLength(text, 'utf-8') },
-      'Dropped a response echo for a worker waiting at its terminal prompt',
-    );
-    return true;
-  }
-
   /** Whether a server notification for the worker is stored instead of typed. */
   storesNotifications(sessionId: string, workerId: string): boolean {
     return this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false;

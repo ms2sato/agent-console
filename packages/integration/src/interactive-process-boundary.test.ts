@@ -173,7 +173,6 @@ describe('Interactive Process MCP boundary: shared type contract', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       PTY_DESCRIBE_INLINE_WINDOW_MS,
     );
 
@@ -497,7 +496,6 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
       (process) => {
         void routeProcessExit(processRouterDeps, process);
       },
-      sessionManager,
       (process, content) => {
         if (process.outputMode === 'pty') {
           return;
@@ -532,6 +530,14 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
       createWorktreeWithSession,
       deleteWorktree,
       userRepository: new SqliteUserRepository(db),
+      // The session owners here are not OS accounts, so their settings cannot be
+      // read from disk.
+      resolveEmbeddedAgentSandboxConfigFn: async () => ({
+        enabled: false,
+        filesystem: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        network: { allowedDomains: [], deniedDomains: [] },
+        bashRules: { deny: [], allow: [], ask: [] },
+      }),
       artifactRepository: new SqliteArtifactRepository(db),
       bookmarkRepository: new SqliteBookmarkRepository(db),
       broadcastToApp: () => {},
@@ -663,6 +669,34 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
     const writeData = parseToolResult(writeResponse) as { written: boolean; processId: string };
     expect(writeData.written).toBe(true);
     expect(writeData.processId).toBe(processId);
+  });
+
+  it('write_process_response in pty mode writes nothing to the terminal worker\'s PTY', async () => {
+    const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(31007, 'proc-terminal-owner', '/home/proc-terminal-owner');
+    const session = await sessionManager.createSession(
+      { type: 'quick', locationPath: os.tmpdir() },
+      { createdBy: owner.id },
+    );
+    const worker = await sessionManager.createWorker(session.id, { type: 'terminal', name: 'Terminal' });
+    const typed = () => ptyFactory.instances.map((pty) => pty.writtenData.join('')).join('');
+
+    const runResponse = await callTool(app, mcpSessionId, 'run_process', {
+      command: 'cat > /dev/null',
+      sessionId: session.id,
+      workerId: worker!.id,
+    }, nextId++);
+    const { processId } = parseToolResult(runResponse) as { processId: string };
+
+    const writeResponse = await callTool(app, mcpSessionId, 'write_process_response', {
+      processId,
+      content: 'first-response-line\nsecond-response-line',
+    }, nextId++);
+    expect((parseToolResult(writeResponse) as { written: boolean }).written).toBe(true);
+
+    expect(typed()).not.toContain('response-line');
+    // Positive control: a write to this worker is visible to the same read.
+    expect(sessionManager.writeWorkerInput(session.id, worker!.id, 'control-write')).toBe(true);
+    expect(typed()).toContain('control-write');
   });
 
   it('message-mode stdout and exit notifications deliver to the embedded worker\'s loop in call order when the script prints and exits at once (Issue #1591)', async () => {

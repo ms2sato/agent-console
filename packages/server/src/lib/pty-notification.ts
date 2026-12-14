@@ -18,23 +18,29 @@ export function stripControlChars(value: string): string {
   return value.replace(/[\x00-\x08\x0e-\x1f\x7f\x80-\x9f]/g, '');
 }
 
+/** A value made only of these characters is typed without quotes. */
+const BARE_FIELD_VALUE = /^[A-Za-z0-9_.:/@+-]+$/;
+
 /**
- * Sanitize and quote a string value for use in a key=value PTY notification field.
+ * Encode a supplied value for a typed notification line, so it is read as
+ * literal text. Every supplied value in such a line goes through this function.
  *
  * - Strips terminal-interpreted control characters (C0, DEL, C1)
  * - Collapses whitespace into single spaces
- * - Quotes values containing spaces, equals signs, or double quotes
+ * - Emits a value bare when it matches {@link BARE_FIELD_VALUE}
+ * - Otherwise, the empty string included, emits it in single quotes, with every
+ *   backslash written twice and then every single quote written as `'\''`
+ *
+ * The backslashes are doubled because some shells treat a backslash as an escape
+ * inside single quotes. A reader of the line therefore sees them doubled.
+ * Not covered: csh-family shells, which expand `!` inside single quotes.
  */
 export function formatFieldValue(value: string): string {
   const sanitized = stripControlChars(value);
   const normalized = sanitized.replace(/\s+/g, ' ').trim();
-  if (normalized.includes('"')) {
-    return `"${normalized.replace(/"/g, '\\"')}"`;
-  }
-  if (normalized.includes(' ') || normalized.includes('=')) {
-    return `"${normalized}"`;
-  }
-  return normalized;
+  if (BARE_FIELD_VALUE.test(normalized)) return normalized;
+  const escaped = normalized.replace(/\\/g, '\\\\').replace(/'/g, "'\\''");
+  return `'${escaped}'`;
 }
 
 interface BasePtyNotificationParams {
@@ -344,8 +350,7 @@ export function extractNotificationSummary(params: PtyNotificationParams): strin
  * compose the delivered/persisted text via this helper).
  */
 export function buildReplyInstructions(senderSessionId: string): string {
-  const safeId = JSON.stringify(senderSessionId);
   return `\n[Reply Instructions] To reply, use the send_session_message MCP tool with:
-- toSessionId: ${safeId}
+- toSessionId: ${formatFieldValue(senderSessionId)}
 - fromSessionId: omit it if you are an embedded agent (your bearer token identifies you); terminal agents pass AGENT_CONSOLE_SESSION_ID`;
 }

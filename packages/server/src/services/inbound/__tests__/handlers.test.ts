@@ -366,9 +366,9 @@ describe('AgentWorkerHandler: worker resolution order (Issue #1739)', () => {
 // byte-for-byte contract deliverWorkerNotification's PTY branch (session-
 // manager.ts's isPtyBackedWorker branch) must reproduce unchanged.
 const PTY_BYTES_FIXTURE_FROM_MAIN_a3ffc100 = [
-  "\n[inbound:issue:labeled] timestamp=2026-09-17T00:00:00.000Z type=issue:labeled source=github repo=owner/repo branch=unknown url=https://example.com/issues/1 summary=\"Issue #1 labeled 'orchestrator-trigger': Some issue\" intent=triage",
+  "\n[inbound:issue:labeled] timestamp=2026-09-17T00:00:00.000Z type=issue:labeled source=github repo=owner/repo branch=unknown url=https://example.com/issues/1 summary='Issue #1 labeled '\\''orchestrator-trigger'\\'': Some issue' intent=triage",
   "\r",
-  "\n[inbound:ci:completed] timestamp=2026-09-17T00:00:00.000Z type=ci:completed source=github repo=owner/repo branch=feature-branch url=https://github.com/owner/repo/actions/runs/1 summary=\"CI passed: Build and Test\" intent=inform",
+  "\n[inbound:ci:completed] timestamp=2026-09-17T00:00:00.000Z type=ci:completed source=github repo=owner/repo branch=feature-branch url=https://github.com/owner/repo/actions/runs/1 summary='CI passed: Build and Test' intent=inform",
   "\r",
 ];
 

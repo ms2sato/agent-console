@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'bun:test';
 // Before any production module: the harness installs the fs mocks.
 import { h, installConversionHoldHarness, createSession, workerOfType, ptyOf, ready, readLive, until, rowsOf } from './conversion-hold-harness.js';
+import { CONVERSION_HOLD_REFUSAL } from '../conversion-trust-hold.js';
 import type { Session } from '@agent-console/shared';
 import {
   queueConversionMessage,
@@ -295,7 +296,7 @@ describe('queueConversionMessage and the hold of the completion message', () => 
     ready(ptyOf(session.id, workerId));
 
     await until(() => readLive.mock.calls.length > 0);
-    expect(h.manager.writePtyData(session.id, workerId, 'echo')).toBe(false);
+    await expect(h.manager.sendMessage(session.id, null, workerId, 'echo')).rejects.toThrow(CONVERSION_HOLD_REFUSAL);
     expect(await rowsOf(session.id)).toHaveLength(1);
   });
 });

@@ -120,6 +120,7 @@ import * as path from 'node:path';
 import { createScratchGitRepo, type ScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
 // Dependency-free constant module (no logger, no NODE_ENV read), so a static import is safe before the NODE_ENV check.
 import { EXTERNAL_MESSAGE_NEXT_STEP } from '../../packages/server/src/lib/inbound-instruction-excerpt.js';
+import { formatFieldValue } from '../../packages/server/src/lib/pty-notification.js';
 
 const REPO_ROOT = new URL('../..', import.meta.url).pathname;
 
@@ -652,8 +653,8 @@ async function main(): Promise<void> {
       ['source=webhook', 'source'],
       [`repo=${expectedSlug}`, 'the real remote slug'],
       ['branch=N/A', 'branch N/A'],
-      [`next_step="${EXTERNAL_MESSAGE_NEXT_STEP}"`, 'the fixed next_step directive'],
-      [`instruction_excerpt="${EXCERPT}"`, 'the one-line instruction excerpt'],
+      [`next_step=${formatFieldValue(EXTERNAL_MESSAGE_NEXT_STEP)}`, 'the fixed next_step directive'],
+      [`instruction_excerpt=${formatFieldValue(EXCERPT)}`, 'the one-line instruction excerpt'],
       [`instruction_path=${pathsL.instructionPath}`, 'the instruction path'],
       [`body_path=${pathsL.bodyPath}`, 'the body path'],
       ['intent=triage', 'intent'],
@@ -663,8 +664,8 @@ async function main(): Promise<void> {
     {
       const flatL = newL.replace(/\r?\n/g, '');
       expect(
-        flatL.includes('next_step="Read the file at instruction_path in full') && flatL.indexOf('next_step=') < flatL.indexOf('instruction_excerpt='),
-        "(1) L's notification carries next_step=\"Read the file at instruction_path in full ...\" before instruction_excerpt=",
+        flatL.includes("next_step='Read the file at instruction_path in full") && flatL.indexOf('next_step=') < flatL.indexOf('instruction_excerpt='),
+        "(1) L's notification carries next_step='Read the file at instruction_path in full ...' before instruction_excerpt=",
         flatL.slice(-700),
       );
     }
@@ -721,7 +722,7 @@ async function main(): Promise<void> {
       inboundE[0]?.text,
     );
     expect(
-      inboundE.length === 1 && inboundE[0]!.text!.includes(`next_step="${EXTERNAL_MESSAGE_NEXT_STEP}"`),
+      inboundE.length === 1 && inboundE[0]!.text!.includes(`next_step=${formatFieldValue(EXTERNAL_MESSAGE_NEXT_STEP)}`),
       "(2) E's user-message text carries the same next_step directive",
       inboundE[0]?.text,
     );

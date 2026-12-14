@@ -284,7 +284,7 @@ describe('holding the completion message of a converted session', () => {
       await until(async () => (await rowsOf(session.id)).length === 0);
 
       const [digest] = typed(pty, from);
-      expect(digest).toContain('summary="1 notifications arrived while the agent was waiting for an answer in the terminal"');
+      expect(digest).toContain("summary='1 notifications arrived while the agent was waiting for an answer in the terminal'");
       expect(digest.replace('[internal:paused-digest]', '')).not.toMatch(/paused|resumed/i);
     });
 
@@ -381,7 +381,8 @@ describe('holding the completion message of a converted session', () => {
       // At once, not after a quiet window.
       expect(worker.postInjectionOutputWaiters.size).toBe(0);
 
-      expect(h.manager.writePtyData(session.id, workerId, 'x')).toBe(false);
+      // No PTY is left to take anything.
+      expect(await h.manager.sendMessage(session.id, null, workerId, 'x')).toBeNull();
       expect(await rowsOf(session.id)).toHaveLength(1);
       expect(await openTodos(session.id)).toHaveLength(1);
     });
