@@ -849,6 +849,12 @@ A periodic notification mechanism for sessions, fixed or exponentially stretchin
 - **See:** MCP tools `create_timer` / `delete_timer` / `reset_timer`
 - **Contrast:** [ConditionalWakeup](#conditionalwakeup) (silent until condition true)
 
+### One-shot Timer
+A [Timer](#timer) created with `create_timer`'s `fireAt` instead of `intervalSeconds`: it fires one `[internal:timer]` notification at that instant (`late=true` when it fires 60 seconds or more after it) and is then removed from memory and the table. A pause or a server restart never moves the fire time. `reset_timer` refuses it; it has no backoff.
+- **Aliases:** `kind: 'once'` (`TimerInfo`)
+- **Code reference:** `fireAt`, `fire_at` (`timers` column, migration v58)
+- **See:** [session-pause-resume.md](./design/session-pause-resume.md) "One-shot timers"
+
 ### WebSocket Connection
 Real-time bidirectional communication channel between client and server.
 - **Types:** App Connection (`/ws/app`), Worker Connection (`/ws/session/:id/worker/:id`)

@@ -434,6 +434,31 @@ async resumeSession(id: string): Promise<Session | null> {
 }
 ```
 
+### One-shot timers (`create_timer` with `fireAt`)
+
+There is no dedicated timer design document; this file already owns the timer's pause and restart contract (above), so the one-shot form lives here too (Issue #2512).
+
+**What it is.** `create_timer` takes exactly one of `intervalSeconds` (the repeating timer) and `fireAt` (a one-shot). A one-shot fires one `[internal:timer]` notification at `fireAt` and is then removed from memory and from the `timers` table. It exists for an agent that must act once on a date weeks away, without a daily "not yet" turn or an hourly polling wakeup.
+
+**Surfaces.** Every cell is decided; `timers` have no UI and no REST route, for either form.
+
+| Operation | MCP | UI | REST | Embedded-agent-visible |
+|---|---|---|---|---|
+| Create a one-shot timer | do: `create_timer` with `fireAt` | not here: timers have no UI (same as interval timers) | not here: no timer route | do: the same MCP tool (the token limits it to its own worker, as today) |
+| List | do: `list_timers` (shows `fireAt`) | not here: same | not here: same | do: the same tool |
+| Delete | do: `delete_timer` (unchanged) | not here: same | not here: same | do: the same tool |
+| Reset | not here: a one-shot has no backoff; `reset_timer` refuses it | not here | not here | not here: same reason |
+
+**Input.** `fireAt` is ISO 8601 with `Z` or an offset, and must be a real date (`2026-02-30` is refused, not rolled into March). It is stored and shown as UTC with `Z`. At creation it must be at least 10 seconds and at most 366 days ahead of the server clock. `backoffFactor` and `maxIntervalSeconds` are refused with `fireAt`. The `run_process` refusal, the per-session cap of 20 and the worker and session checks apply as for an interval timer, except that the `run_process` refusal applies to the interval form only.
+
+**Storage.** Migration v58: `ALTER TABLE timers ADD COLUMN fire_at TEXT`. NULL is a repeating timer (every existing row); non-NULL is a one-shot, whose `interval_seconds` is stored as 0 and never read. In code, `TimerRecord` and `TimerInfo` are a union on `kind` (`'interval' | 'once'`), so a one-shot has no interval or backoff fields.
+
+**Firing.** The runtime never hands `setTimeout` more than 24 hours (a delay above 2^31-1 ms fires at once): it arms `min(remaining, 24 h)` and compares the wall clock with `fireAt` on each wake, re-arming or firing. The timer is removed BEFORE delivery, which matches the interval path: an interval timer arms its next fire before `onTick`, `onTick` is fire-and-forget, and a failed delivery is logged at warn and never retried. The notification carries `timerId`, `action`, `fireCount=1`, `scheduledFor=<fireAt>` and, only when it fires 60 seconds or more after `fireAt`, `late=true`. `nextIntervalSeconds` and `nextFireAt` are not sent for it.
+
+**Pause, resume, restart.** A pause never moves the fire time: a one-shot ignores the remembered `remainingMs` and recomputes its wait from `fireAt` on resume. If `fireAt` passed during the pause it fires once on resume, after the digest, where interval timers resume. `restoreTimers` restores one-shot rows from `fire_at`: a live session whose `fireAt` already passed fires once after restore completes with `late=true`; a session that is not live is restored suspended with `fireAt` kept. This differs from an interval timer, which restarts at the full base interval. Session deletion removes one-shots with the interval timers.
+
+**`reset_timer`** refuses a one-shot: "A one-shot timer cannot be reset. Delete it and create a new one."
+
 ## Future Considerations
 
 - **Quick Session pause support**: Add pause/resume for Quick Sessions with dedicated UI section for paused Quick Sessions
