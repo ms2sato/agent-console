@@ -1,6 +1,6 @@
 import { describe, it, expect, mock, beforeEach, afterEach, afterAll, spyOn } from 'bun:test'
 import type { Session, Worker, AgentActivityState, WorkerActivityInfo, WorkerMessage } from '@agent-console/shared'
-import { renderHook, act } from '@testing-library/react'
+import { renderHook, act, cleanup, waitFor } from '@testing-library/react'
 import { createElement, type ReactNode, useRef } from 'react'
 import { SessionDataContext, type SessionDataContextValue } from '../../../../contexts/root-contexts'
 import { useSessionPageState, type UseSessionPageStateOptions } from '../useSessionPageState'
@@ -164,8 +164,9 @@ async function mountHook(
   const wrapper = createContextWrapper(rootActivityStates)
   const hookResult = renderHook(() => useSessionPageState(options), { wrapper })
 
-  // Flush initial load fetch
-  await act(async () => {})
+  // Wait for the initial load to leave 'loading' (the observable every caller
+  // asserts on), instead of flushing one empty act and hoping the fetch landed.
+  await waitFor(() => expect(hookResult.result.current.state.type).not.toBe('loading'))
 
   return hookResult
 }
@@ -175,7 +176,16 @@ async function mountHook(
 describe('useSessionPageState', () => {
   let consoleErrorSpy: ReturnType<typeof spyOn>
 
+  // Order matters: `spyOn` on a module export is process-global, and the mock
+  // below is hook-less while the real `useAppWsEvent` has useRef + effects. A
+  // component still mounted (from the previous test, or from an earlier file in
+  // this bun process) that re-renders while the spy is installed sees a different
+  // hook list and throws `prevDeps.length` TypeErrors into whatever test is running.
+  // So unmount everything BEFORE installing the spies (beforeEach) and BEFORE
+  // restoring them (afterEach), i.e. only ever while the spy shape matches what
+  // was rendered.
   beforeEach(() => {
+    cleanup()
     consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {})
     useAppWsEventSpy = spyOn(useAppWsModule, 'useAppWsEvent').mockImplementation(
       (options = {}) => {
@@ -197,6 +207,7 @@ describe('useSessionPageState', () => {
   })
 
   afterEach(() => {
+    cleanup()
     consoleErrorSpy.mockRestore()
     useAppWsEventSpy.mockRestore()
     useAppWsStateSpy.mockRestore()

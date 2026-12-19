@@ -694,10 +694,26 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
         return wrapper;
       }
 
+      /**
+       * Wait until the INITIAL scroll of the currently selected tab has arrived
+       * (the observable the later assertions count against), then flush queued
+       * work, so nothing from the initial load can land inside a later `act` and
+       * be attributed to the frame under test. `aria-selected` alone observes the
+       * DOM, not the scroll effect.
+       */
+      async function settleInitialScroll() {
+        await waitFor(() => {
+          const selected = screen.getByRole('tab', { selected: true });
+          expect(calls.some((c) => c.el === selected.parentElement && JSON.stringify(c.options) === JSON.stringify(NEAREST))).toBe(true);
+        });
+        await act(async () => {});
+      }
+
       it('on first render, scrolls the non-first active tab into view', async () => {
         routeFetch(WORKERS);
         await renderSessionPage(sessionStopTasksValue, 'w-viewer');
         await waitFor(() => expect(screen.getByRole('tab', { name: 'File Viewer' }).getAttribute('aria-selected')).toBe('true'));
+        await settleInitialScroll();
 
         const viewerWrapper = wrapperOf('File Viewer');
         expect(calls.some((c) => c.el === viewerWrapper && JSON.stringify(c.options) === JSON.stringify(NEAREST))).toBe(true);
@@ -712,6 +728,7 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
         routeFetch(WORKERS);
         await renderSessionPage(sessionStopTasksValue, 'w-viewer');
         await waitFor(() => expect(screen.getByRole('tab', { name: 'File Viewer' }).getAttribute('aria-selected')).toBe('true'));
+        await settleInitialScroll();
         const appSocket = MockWebSocket.getInstances().find(ws => ws.url.includes('/ws/app'));
         expect(appSocket).toBeDefined();
         const send = (frame: unknown) => act(() => {
@@ -736,6 +753,7 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
         routeFetch(WORKERS);
         await renderSessionPage(sessionStopTasksValue, 'w-viewer');
         await waitFor(() => expect(screen.getByRole('tab', { name: 'File Viewer' }).getAttribute('aria-selected')).toBe('true'));
+        await settleInitialScroll();
         const appSocket = MockWebSocket.getInstances().find(ws => ws.url.includes('/ws/app'));
         expect(appSocket).toBeDefined();
         const send = (frame: unknown) => act(() => {
@@ -771,6 +789,7 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
         routeFetch(WORKERS);
         await renderSessionPage(sessionStopTasksValue, 'w-viewer');
         await waitFor(() => expect(screen.getByRole('tab', { name: 'File Viewer' }).getAttribute('aria-selected')).toBe('true'));
+        await settleInitialScroll();
         const appSocket = MockWebSocket.getInstances().find(ws => ws.url.includes('/ws/app'));
         expect(appSocket).toBeDefined();
 
@@ -829,6 +848,7 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
 
       it('switching tabs scrolls the newly active tab, and only it, with nearest/nearest', async () => {
         await renderAllKinds();
+        await settleInitialScroll();
         calls.length = 0;
 
         act(() => {
