@@ -327,7 +327,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | Tool | Description |
 |------|-------------|
 | `create_timer` | Create a periodic timer that sends notifications to a worker at specified intervals, or a one-shot timer (`fireAt`, ISO 8601 with `Z` or an offset) that fires once and is then removed |
-| `delete_timer` | Delete a periodic timer |
+| `delete_timer` | Delete a timer |
 | `reset_timer` | Reset a timer to its base interval (restarts exponential backoff) |
 | `list_timers` | List active timers (a one-shot shows its `fireAt`), optionally filtered by session |
 | `create_conditional_wakeup` | Check a shell command at intervals and notify only when the condition becomes true (exit 0) or a timeout is reached |

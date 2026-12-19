@@ -850,7 +850,7 @@ A periodic notification mechanism for sessions, fixed or exponentially stretchin
 - **Contrast:** [ConditionalWakeup](#conditionalwakeup) (silent until condition true)
 
 ### One-shot Timer
-A [Timer](#timer) created with `create_timer`'s `fireAt` instead of `intervalSeconds`: it fires one `[internal:timer]` notification at that instant (`late=true` when it fires 60 seconds or more after it) and is then removed from memory and the table. A pause or a server restart never moves the fire time. `reset_timer` refuses it; it has no backoff.
+A [Timer](#timer) created with `create_timer`'s `fireAt` instead of `intervalSeconds`: it fires one `[internal:timer]` notification at that instant (`late=true` when delivered 60 seconds or more after it) and is removed from memory and the table only after the delivery succeeded (a refused delivery is retried every 60 seconds; delivery is at least once). A pause or a server restart never moves the fire time. `reset_timer` refuses it; it has no backoff.
 - **Aliases:** `kind: 'once'` (`TimerInfo`)
 - **Code reference:** `fireAt`, `fire_at` (`timers` column, migration v58)
 - **See:** [session-pause-resume.md](./design/session-pause-resume.md) "One-shot timers"
