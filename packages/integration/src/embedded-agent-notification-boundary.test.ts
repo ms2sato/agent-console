@@ -52,6 +52,7 @@ import { JsonSessionRepository } from '@agent-console/server/src/repositories/in
 import { AnnotationService } from '@agent-console/server/src/services/annotation-service';
 import { AgentDirectory } from '@agent-console/server/src/services/agent-directory';
 import { TimerManager } from '@agent-console/server/src/services/timer-manager';
+import { buildTimerNotificationFields } from '@agent-console/server/src/lib/pty-notification';
 import { ConditionalWakeupManager } from '@agent-console/server/src/services/conditional-wakeup-manager';
 import { InteractiveProcessManager } from '@agent-console/server/src/services/interactive-process-manager';
 import { InterSessionMessageService } from '@agent-console/server/src/services/inter-session-message-service';
@@ -414,17 +415,11 @@ describe('Client-Server Boundary: create_timer targeting an embedded-agent worke
     // app-context.ts's timer-callback wiring (6.5) exactly, so this test
     // exercises the production callback shape rather than a
     // re-implementation of it.
-    timerManager = new TimerManager((timer) => {
+    timerManager = new TimerManager((timer, fire) => {
       void sessionManager.deliverWorkerNotification(timer.sessionId, timer.workerId, {
         kind: 'internal-timer',
         tag: 'internal:timer',
-        fields: {
-          timerId: timer.id,
-          action: timer.action,
-          fireCount: String(timer.fireCount),
-          nextIntervalSeconds: String(timer.currentIntervalSeconds),
-          nextFireAt: timer.nextFireAt,
-        },
+        fields: buildTimerNotificationFields(timer, fire),
         intent: 'inform',
       });
     });

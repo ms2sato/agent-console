@@ -5,7 +5,7 @@
  * key=value formatted messages into agent worker terminals.
  */
 
-import type { InboundEventType, PtyNotificationIntent, PtyNotificationKind } from '@agent-console/shared';
+import type { InboundEventType, PtyNotificationIntent, PtyNotificationKind, TimerInfo } from '@agent-console/shared';
 
 /**
  * Strip control characters that terminals may interpret:
@@ -119,10 +119,35 @@ export interface InternalTimerPtyNotification extends BasePtyNotificationParams 
     timerId: string;
     action: string;
     fireCount: string;
-    nextIntervalSeconds: string;
-    nextFireAt: string;
+    /** Interval timers only: the wait now pending. A one-shot has no next fire and omits both. */
+    nextIntervalSeconds?: string;
+    nextFireAt?: string;
+    /** One-shot timers only: the `fireAt` the timer was set for. */
+    scheduledFor?: string;
+    /** One-shot timers only, present (as `true`) just when it fired 60 s or more after `scheduledFor`. */
+    late?: string;
   };
   intent: PtyNotificationIntent;
+}
+
+/**
+ * The `[internal:timer]` fields for a fired timer. An interval timer reports the wait now pending; a
+ * one-shot has no next fire, so it reports what it was set for (`scheduledFor`) and, only when it
+ * fired 60 s or more after that, `late=true`. Absent keys are not emitted.
+ */
+export function buildTimerNotificationFields(
+  timer: TimerInfo,
+  fire: { late: boolean },
+): InternalTimerPtyNotification['fields'] {
+  const common = { timerId: timer.id, action: timer.action, fireCount: String(timer.fireCount) };
+  if (timer.kind === 'once') {
+    return { ...common, scheduledFor: timer.fireAt, ...(fire.late ? { late: 'true' } : {}) };
+  }
+  return {
+    ...common,
+    nextIntervalSeconds: String(timer.currentIntervalSeconds),
+    nextFireAt: timer.nextFireAt,
+  };
 }
 
 export interface InternalReviewCommentPtyNotification extends BasePtyNotificationParams {

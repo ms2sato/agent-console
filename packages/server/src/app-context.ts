@@ -86,7 +86,7 @@ import { TimerManager as TimerManagerClass } from './services/timer-manager.js';
 import { ConditionalWakeupManager as ConditionalWakeupManagerClass } from './services/conditional-wakeup-manager.js';
 import { InteractiveProcessManager as InteractiveProcessManagerClass } from './services/interactive-process-manager.js';
 import { routeProcessContent, routeProcessExit } from './services/process-output-router.js';
-import type { PtyNotificationParams } from './lib/pty-notification.js';
+import { buildTimerNotificationFields, type PtyNotificationParams } from './lib/pty-notification.js';
 import { WorktreeService as WorktreeServiceClass } from './services/worktree-service.js';
 import { RepositorySlackIntegrationService as RepositorySlackIntegrationServiceClass } from './services/notifications/repository-slack-integration-service.js';
 import { AnnotationService as AnnotationServiceClass } from './services/annotation-service.js';
@@ -698,7 +698,7 @@ export async function createAppContext(
 
   // 6.5. Create timer manager with persistence
   const timerRepository = new SqliteTimerRepository(db);
-  const timerManager = new TimerManagerClass((timer) => {
+  const timerManager = new TimerManagerClass((timer, fire) => {
     // TimerManagerClass's onTick callback is synchronous (fire-and-forget);
     // deliverWorkerNotification is async, so this stays a `void`-forwarded
     // promise, mirroring the try/catch-and-warn semantics the direct
@@ -707,13 +707,7 @@ export async function createAppContext(
       .deliverWorkerNotification(timer.sessionId, timer.workerId, {
         kind: 'internal-timer',
         tag: 'internal:timer',
-        fields: {
-          timerId: timer.id,
-          action: timer.action,
-          fireCount: String(timer.fireCount),
-          nextIntervalSeconds: String(timer.currentIntervalSeconds),
-          nextFireAt: timer.nextFireAt,
-        },
+        fields: buildTimerNotificationFields(timer, fire),
         intent: 'inform',
       })
       .then((result) => {

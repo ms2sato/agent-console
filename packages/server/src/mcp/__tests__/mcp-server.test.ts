@@ -6158,6 +6158,170 @@ describe('MCP Server Tools', () => {
       });
     });
 
+    describe('one-shot timer (create_timer with fireAt)', () => {
+      const inOneHour = () => new Date(Date.now() + 3600 * 1000).toISOString();
+
+      it('creates a one-shot and returns fireAt and nextFireAt without interval fields', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const fireAt = inOneHour();
+
+        const response = await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, fireAt, action: 'remind me',
+        }, nextId++);
+        const data = parseToolResult(response) as Record<string, unknown>;
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(data.fireAt).toBe(fireAt);
+        expect(data.nextFireAt).toBe(fireAt);
+        expect(data.kind).toBe('once');
+        expect(data).not.toHaveProperty('intervalSeconds');
+        expect(data).not.toHaveProperty('backoffFactor');
+        expect(timerManager.listTimers(sessionId)).toHaveLength(1);
+      });
+
+      it('both options refused', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+
+        const response = await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, fireAt: inOneHour(), action: 'x',
+        }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toBe('Give either intervalSeconds or fireAt, not both.');
+        expect(timerManager.listTimers(sessionId)).toHaveLength(0);
+      });
+
+      it('neither refused', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+
+        const response = await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, action: 'x',
+        }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toBe('Give either intervalSeconds or fireAt, not both.');
+        expect(timerManager.listTimers(sessionId)).toHaveLength(0);
+      });
+
+      it('backoff with fireAt refused', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+
+        for (const extra of [{ backoffFactor: 2 }, { maxIntervalSeconds: 600 }]) {
+          const response = await callTool(app, mcpSessionId, 'create_timer', {
+            sessionId, workerId, fireAt: inOneHour(), action: 'x', ...extra,
+          }, nextId++);
+          const data = parseToolResult(response) as { error: string };
+
+          expect(response.result?.isError).toBe(true);
+          expect(data.error).toBe('backoffFactor and maxIntervalSeconds apply only to an interval timer.');
+        }
+        expect(timerManager.listTimers(sessionId)).toHaveLength(0);
+      });
+
+      it('surfaces the fireAt validation text as an error result', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+
+        const response = await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, fireAt: '2027-02-30T00:00:00Z', action: 'x',
+        }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toBe('fireAt is not a real date: 2027-02-30T00:00:00Z.');
+      });
+
+      it('is not refused while a run_process is running (the refusal is for the interval form)', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const spy = jest
+          .spyOn(interactiveProcessManager, 'listProcesses')
+          .mockReturnValue([
+            { id: 'p', sessionId, workerId, command: 'sleep 60', status: 'running', startedAt: new Date().toISOString(), outputMode: 'pty' },
+          ] as InteractiveProcessInfo[]);
+        try {
+          const response = await callTool(app, mcpSessionId, 'create_timer', {
+            sessionId, workerId, fireAt: inOneHour(), action: 'x',
+          }, nextId++);
+
+          expect(response.result?.isError).toBeUndefined();
+          expect(timerManager.listTimers(sessionId)).toHaveLength(1);
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
+      it('still refuses a session that is pausing', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const pausingSpy = jest.spyOn(sessionManager, 'isPausing').mockReturnValue(true);
+        try {
+          const response = await callTool(app, mcpSessionId, 'create_timer', {
+            sessionId, workerId, fireAt: inOneHour(), action: 'x',
+          }, nextId++);
+
+          expect(response.result?.isError).toBe(true);
+          expect(timerManager.listTimers(sessionId)).toHaveLength(0);
+        } finally {
+          pausingSpy.mockRestore();
+        }
+      });
+
+      it('reset refused', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, fireAt: inOneHour(), action: 'x',
+        }, nextId++)) as { timerId: string };
+
+        const response = await callTool(app, mcpSessionId, 'reset_timer', { timerId: created.timerId }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toBe('A one-shot timer cannot be reset. Delete it and create a new one.');
+        expect(timerManager.listTimers(sessionId)).toHaveLength(1);
+      });
+
+      it('list_timers shows kind, fireAt, nextFireAt and createdAt, and no interval fields', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const fireAt = inOneHour();
+        await callTool(app, mcpSessionId, 'create_timer', { sessionId, workerId, fireAt, action: 'remind me' }, nextId++);
+
+        const response = await callTool(app, mcpSessionId, 'list_timers', { sessionId }, nextId++);
+        const data = parseToolResult(response) as { timers: Array<Record<string, unknown>> };
+
+        expect(data.timers).toHaveLength(1);
+        expect(data.timers[0]).toMatchObject({ sessionId, workerId, kind: 'once', action: 'remind me', fireAt, nextFireAt: fireAt });
+        expect(typeof data.timers[0].id).toBe('string');
+        expect(typeof data.timers[0].createdAt).toBe('string');
+        expect(data.timers[0]).not.toHaveProperty('intervalSeconds');
+        expect(data.timers[0]).not.toHaveProperty('suspendedAt');
+
+        timerManager.suspendTimersBySession(sessionId);
+        const paused = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', { sessionId }, nextId++)) as {
+          timers: Array<Record<string, unknown>>;
+        };
+        expect(typeof paused.timers[0].suspendedAt).toBe('string');
+      });
+
+      it('the tool descriptions no longer call timers periodic-only and describe fireAt', async () => {
+        const listResponse = await app.request('/mcp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/event-stream',
+            'Mcp-Session-Id': mcpSessionId,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: nextId++ }),
+        });
+        const body = (await listResponse.json()) as { result?: { tools?: Array<{ name: string; description?: string }> } };
+        const tools = body.result?.tools ?? [];
+        const create = tools.find((t) => t.name === 'create_timer')?.description ?? '';
+        const list = tools.find((t) => t.name === 'list_timers')?.description ?? '';
+
+        expect(create).toContain('fireAt');
+        expect(list).not.toContain('periodic');
+      });
+    });
+
     describe('list_timers', () => {
       it('should return empty array when no timers exist', async () => {
         const response = await callTool(app, mcpSessionId, 'list_timers', {}, nextId++);

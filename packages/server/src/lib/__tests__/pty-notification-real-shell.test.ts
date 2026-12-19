@@ -35,7 +35,10 @@ const FIELD_NAMES: {
     attachments_fetched: true, attachments_skipped: true,
   },
   'internal-message': { source: true, from: true, summary: true, path: true },
-  'internal-timer': { timerId: true, action: true, fireCount: true, nextIntervalSeconds: true, nextFireAt: true },
+  'internal-timer': {
+    timerId: true, action: true, fireCount: true, nextIntervalSeconds: true, nextFireAt: true,
+    scheduledFor: true, late: true,
+  },
   'internal-review-comment': { session: true, file: true, line: true, body: true },
   'internal-reviewed': { session: true, workerId: true, status: true, comments: true },
   'internal-process': { processId: true, command: true, message: true },

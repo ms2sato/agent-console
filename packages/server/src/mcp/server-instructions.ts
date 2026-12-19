@@ -24,7 +24,7 @@ For a question that needs a human's answer, or an action a human must carry out,
 
 For a page or report a human should look at, use \`create_html_artifact\` instead of writing an HTML file and reporting its path.
 
-For waiting: use \`create_conditional_wakeup\` to wait on a condition, and \`create_timer\` for a periodic check; the output of \`run_process\` arrives on its own. Do not poll with sleep in a shell.
+For waiting: use \`create_conditional_wakeup\` to wait on a condition, and \`create_timer\` for a periodic check or, with \`fireAt\`, a one-time reminder; the output of \`run_process\` arrives on its own. Do not poll with sleep in a shell.
 
 A notification tagged \`[internal:message]\` carries a file \`path\`; read that file, then answer with \`send_session_message\`.
 
