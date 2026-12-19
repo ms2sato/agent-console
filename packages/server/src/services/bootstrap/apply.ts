@@ -1,0 +1,297 @@
+/**
+ * Apply a loaded bootstrap config: make the listed repositories and inbound webhook endpoints exist.
+ * Spec: docs/design/bootstrap-config.md (rules R1-R9).
+ *
+ * Nothing here updates an existing resource (R2). A failed entry is reported and skipped together
+ * with what depends on it (R7). Under `dryRun` every decision is computed and nothing is written
+ * (R8): the only reads are the ones the real run would make, including the secret file.
+ */
+import * as v from 'valibot';
+import type { Repository } from '@agent-console/shared';
+import { CreateInboundWebhookEndpointRequestSchema, InboundWebhookSecretSchema } from '@agent-console/shared';
+import { canonicalPath } from '../../lib/canonical-path.js';
+import { resolveGitDir } from '../../lib/git.js';
+import { createLogger } from '../../lib/logger.js';
+import { classifyRepositoryPath } from '../../lib/repository-path-status.js';
+import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
+import type { InboundWebhookEndpointRepository } from '../../repositories/webhook-endpoint-repository.js';
+import {
+  loadBootstrapConfig,
+  type BootstrapConfig,
+  type BootstrapInboundWebhookEntry,
+  type BootstrapRepositoryEntry,
+} from './config.js';
+import {
+  buildBootstrapReport,
+  logBootstrapReport,
+  type BootstrapEntryResult,
+  type BootstrapLogger,
+  type BootstrapNotInConfig,
+  type BootstrapReport,
+} from './report.js';
+
+const defaultLogger = createLogger('bootstrap');
+
+/** The part of `RepositoryManager` the bootstrap uses. */
+export interface BootstrapRepositoryPort {
+  getRepository(id: string): Repository | undefined;
+  getAllRepositories(): Repository[];
+  registerRepository(repoPath: string): Promise<Repository>;
+}
+
+export type RepositoryPathProblem = 'missing' | 'inaccessible' | 'not-a-git-repository';
+
+export interface BootstrapDeps {
+  repositories: BootstrapRepositoryPort;
+  bindings: BootstrapBindingRepository;
+  endpoints: InboundWebhookEndpointRepository;
+  readTextFile: (filePath: string) => Promise<string>;
+  /** Read-only check of what `registerRepository` would refuse; null means the path is usable. */
+  inspectRepositoryPath: (repoPath: string) => Promise<RepositoryPathProblem | null>;
+  now: () => Date;
+}
+
+const PATH_PROBLEM_REASON: Record<RepositoryPathProblem, string> = {
+  missing: 'path does not exist',
+  inaccessible: 'path is not accessible',
+  'not-a-git-repository': 'path is not a git repository',
+};
+
+export async function inspectRepositoryPath(repoPath: string): Promise<RepositoryPathProblem | null> {
+  const status = await classifyRepositoryPath(repoPath);
+  if (status !== 'ok') return status;
+  return (await resolveGitDir(repoPath)) === null ? 'not-a-git-repository' : null;
+}
+
+type RepositoryOutcome = BootstrapEntryResult & { kind: 'repository' };
+
+function failure(kind: BootstrapEntryResult['kind'], key: string, reason: string): BootstrapEntryResult {
+  return { kind, key, decision: 'failed', reason };
+}
+
+function unexpectedFailure(kind: BootstrapEntryResult['kind'], key: string, error: unknown): BootstrapEntryResult {
+  const name = error instanceof Error ? error.name : 'unknown';
+  return failure(kind, key, `unexpected error (${name})`);
+}
+
+async function findRegisteredByCanonicalPath(
+  repositories: BootstrapRepositoryPort,
+  canonical: string,
+): Promise<Repository | undefined> {
+  for (const repo of repositories.getAllRepositories()) {
+    if ((await canonicalPath(repo.path)) === canonical) return repo;
+  }
+  return undefined;
+}
+
+async function applyRepository(
+  entry: BootstrapRepositoryEntry,
+  deps: BootstrapDeps,
+  dryRun: boolean,
+  claimedPaths: Map<string, string>,
+): Promise<RepositoryOutcome> {
+  const { key } = entry;
+  const binding = await deps.bindings.find('repository', key);
+  if (binding !== null && deps.repositories.getRepository(binding.resourceId) !== undefined) {
+    return { kind: 'repository', key, decision: 'exists', resourceId: binding.resourceId };
+  }
+  // A binding whose resource is gone (R4) is handled like no binding, except for the decision name.
+  const stale = binding !== null;
+
+  const canonical = await canonicalPath(entry.path);
+  const claimedBy = claimedPaths.get(canonical);
+  if (claimedBy !== undefined) {
+    return { ...failure('repository', key, `same path as repository "${claimedBy}"`), kind: 'repository' };
+  }
+
+  const registered = await findRegisteredByCanonicalPath(deps.repositories, canonical);
+  if (registered !== undefined) {
+    const holder = await deps.bindings.findByResource('repository', registered.id);
+    if (holder !== null && holder.key !== key) {
+      return { ...failure('repository', key, `already bound to repository "${holder.key}"`), kind: 'repository' };
+    }
+    claimedPaths.set(canonical, key);
+    const decision = stale ? 'recreate' : 'adopt';
+    if (dryRun) return { kind: 'repository', key, decision, resourceId: registered.id };
+    try {
+      if (stale) await deps.bindings.repoint('repository', key, registered.id);
+      else await deps.bindings.create({ kind: 'repository', key, resourceId: registered.id, now: deps.now().toISOString() });
+    } catch {
+      return { ...failure('repository', key, 'binding could not be written'), kind: 'repository' };
+    }
+    return { kind: 'repository', key, decision, resourceId: registered.id };
+  }
+
+  const problem = await deps.inspectRepositoryPath(entry.path);
+  if (problem !== null) {
+    return { ...failure('repository', key, PATH_PROBLEM_REASON[problem]), kind: 'repository' };
+  }
+  claimedPaths.set(canonical, key);
+  const decision = stale ? 'recreate' : 'create';
+  if (dryRun) return { kind: 'repository', key, decision };
+
+  let created: Repository;
+  try {
+    created = await deps.repositories.registerRepository(entry.path);
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'unknown';
+    return { ...failure('repository', key, `registration refused (${name})`), kind: 'repository' };
+  }
+  try {
+    if (stale) await deps.bindings.repoint('repository', key, created.id);
+    else await deps.bindings.create({ kind: 'repository', key, resourceId: created.id, now: deps.now().toISOString() });
+  } catch {
+    // The repository is registered; the next start adopts it by its path and writes the binding.
+    return {
+      ...failure('repository', key, 'registered, but the binding could not be written'),
+      kind: 'repository',
+      resourceId: created.id,
+    };
+  }
+  return { kind: 'repository', key, decision, resourceId: created.id };
+}
+
+/** Remove exactly one trailing line break (LF or CRLF) from the content of a secret file. */
+function removeOneTrailingNewline(text: string): string {
+  if (text.endsWith('\r\n')) return text.slice(0, -2);
+  if (text.endsWith('\n')) return text.slice(0, -1);
+  return text;
+}
+
+async function applyInboundWebhook(
+  entry: BootstrapInboundWebhookEntry,
+  parent: RepositoryOutcome | undefined,
+  deps: BootstrapDeps,
+  dryRun: boolean,
+): Promise<BootstrapEntryResult> {
+  const key = entry.id;
+  if (parent === undefined || parent.decision === 'failed' || parent.decision === 'skipped') {
+    return { kind: 'inboundWebhook', key, decision: 'skipped', reason: `repository "${entry.repository}" failed` };
+  }
+
+  // Presence only; the secrets of an existing endpoint are neither read nor kept.
+  if ((await deps.endpoints.findWithSecretById(entry.id)) !== null) {
+    return { kind: 'inboundWebhook', key, decision: 'exists' };
+  }
+
+  // The settings route's own schema decides label, instruction and Reply URL; there is no second validator.
+  const fields = v.safeParse(CreateInboundWebhookEndpointRequestSchema, {
+    label: entry.label,
+    instructionText: entry.instruction,
+    ...(entry.replyUrl !== undefined ? { replyUrl: entry.replyUrl } : {}),
+  });
+  if (!fields.success) return failure('inboundWebhook', key, fields.issues[0]!.message);
+
+  let secretText: string;
+  try {
+    secretText = await deps.readTextFile(entry.secretFile);
+  } catch {
+    return failure('inboundWebhook', key, `secret file ${entry.secretFile} cannot be read`);
+  }
+  const secret = v.safeParse(InboundWebhookSecretSchema, removeOneTrailingNewline(secretText));
+  if (!secret.success) {
+    return failure('inboundWebhook', key, `secret file ${entry.secretFile}: ${secret.issues[0]!.message}`);
+  }
+
+  if (dryRun) return { kind: 'inboundWebhook', key, decision: 'create' };
+
+  if (parent.resourceId === undefined) return failure('inboundWebhook', key, 'repository has no id');
+  try {
+    await deps.endpoints.create({
+      id: entry.id,
+      label: fields.output.label,
+      repositoryId: parent.resourceId,
+      instructionText: fields.output.instructionText,
+      ...(fields.output.replyUrl !== undefined ? { replyUrl: fields.output.replyUrl } : {}),
+      secret: secret.output,
+      now: deps.now().toISOString(),
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'unknown';
+    return failure('inboundWebhook', key, `create refused (${name})`);
+  }
+  return { kind: 'inboundWebhook', key, decision: 'create' };
+}
+
+/** Apply a config that already passed `loadBootstrapConfig`. Never throws for a bad entry. */
+export async function applyBootstrapConfig(
+  config: BootstrapConfig,
+  deps: BootstrapDeps,
+  dryRun: boolean,
+): Promise<BootstrapReport> {
+  const entries: BootstrapEntryResult[] = [];
+  const outcomes = new Map<string, RepositoryOutcome>();
+  const claimedPaths = new Map<string, string>();
+
+  for (const entry of config.repositories) {
+    let outcome: RepositoryOutcome;
+    try {
+      outcome = await applyRepository(entry, deps, dryRun, claimedPaths);
+    } catch (error) {
+      outcome = { ...unexpectedFailure('repository', entry.key, error), kind: 'repository' };
+    }
+    outcomes.set(entry.key, outcome);
+    entries.push(outcome);
+  }
+
+  for (const entry of config.inboundWebhooks) {
+    try {
+      entries.push(await applyInboundWebhook(entry, outcomes.get(entry.repository), deps, dryRun));
+    } catch (error) {
+      entries.push(unexpectedFailure('inboundWebhook', entry.id, error));
+    }
+  }
+
+  const configured = new Set(config.repositories.map((r) => r.key));
+  const notInConfig: BootstrapNotInConfig[] = (await deps.bindings.list('repository'))
+    .filter((b) => !configured.has(b.key))
+    .map((b) => ({ kind: 'repository', key: b.key, resourceId: b.resourceId }));
+
+  return buildBootstrapReport(dryRun, entries, notInConfig);
+}
+
+export interface RunBootstrapOptions {
+  /** `AGENT_CONSOLE_BOOTSTRAP_FILE`; undefined means the feature is off. */
+  file: string | undefined;
+  dryRun: boolean;
+  repositories: BootstrapRepositoryPort;
+  bindings: BootstrapBindingRepository;
+  endpoints: InboundWebhookEndpointRepository;
+  logger?: BootstrapLogger;
+  readTextFile?: BootstrapDeps['readTextFile'];
+  inspectRepositoryPath?: BootstrapDeps['inspectRepositoryPath'];
+  now?: () => Date;
+}
+
+/**
+ * The start-up entry. No file configured: nothing runs and nothing is logged. A config that fails as
+ * a whole logs one `Bootstrap: config rejected` error and applies nothing (B2). Never throws.
+ */
+export async function runBootstrap(options: RunBootstrapOptions): Promise<void> {
+  if (options.file === undefined) return;
+  const logger = options.logger ?? defaultLogger;
+  try {
+    const readTextFile = options.readTextFile ?? ((filePath: string) => Bun.file(filePath).text());
+    const loaded = await loadBootstrapConfig(options.file, readTextFile);
+    if (!loaded.ok) {
+      logger.error({ reason: loaded.reason, dryRun: options.dryRun }, 'Bootstrap: config rejected');
+      return;
+    }
+    const report = await applyBootstrapConfig(
+      loaded.config,
+      {
+        repositories: options.repositories,
+        bindings: options.bindings,
+        endpoints: options.endpoints,
+        readTextFile,
+        inspectRepositoryPath: options.inspectRepositoryPath ?? inspectRepositoryPath,
+        now: options.now ?? (() => new Date()),
+      },
+      options.dryRun,
+    );
+    logBootstrapReport(logger, report);
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'unknown';
+    logger.error({ errorName: name }, 'Bootstrap: failed unexpectedly');
+  }
+}

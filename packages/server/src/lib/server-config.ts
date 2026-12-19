@@ -515,6 +515,16 @@ export const serverConfig = {
     const raw = process.env.AGENT_CONSOLE_INTERNET_ORIGIN?.trim();
     return raw ? raw.replace(/\/+$/, '') : undefined;
   })(),
+  /**
+   * Path of the bootstrap config (YAML) applied at every start. Empty or unset means the feature is
+   * off. Whitespace is trimmed. See docs/design/bootstrap-config.md.
+   */
+  AGENT_CONSOLE_BOOTSTRAP_FILE: process.env.AGENT_CONSOLE_BOOTSTRAP_FILE?.trim() || undefined,
+  /**
+   * `1` makes the bootstrap log what it would do and write nothing. Any other value, or unset, is
+   * off.
+   */
+  AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: process.env.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN === '1',
 } as const;
 
 /**

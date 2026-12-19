@@ -104,3 +104,12 @@ At the end of `createAppContext`, after the inbound integration is initialised, 
 - An endpoint that already exists is not touched, and its secret file is not read (R2).
 - A repository whose path is missing or is not a git repository fails its entry; the endpoints that name it are skipped (R7).
 - Endpoint validation reuses the settings route's schemas (secret, instruction length, Reply URL); there is no second validator.
+- An endpoint's `id` and its `repository` field follow the key pattern; an endpoint is `exists` when any endpoint has that id, whichever repository owns it.
+- A repository adopted by canonical path is decided and logged as `adopt` (`would adopt` in a dry run); the other decisions are `create`, `exists` and `recreate`. A binding whose resource is gone and whose path is registered again by hand is `recreate` (the binding is repointed, the row is not touched).
+- Repointing a binding (R4) keeps its `created_at`.
+- R5 covers bindings, so in PR 1 only repositories: an endpoint has no binding, and one absent from the config cannot be told from one made by hand (R6).
+- Two entries that name the same directory: the second fails, and a registered repository already bound to another key is not taken over.
+- A secret file loses one trailing line break (LF or CRLF); a second one leaves the value invalid and fails the entry.
+- Log levels: `exists` / `created` / `adopted` info, `recreated` / `entry skipped` warn, `entry failed` and `config rejected` error. A rejected config logs a fixed phrase naming the failing field (for example `repositories[0].path: path must be absolute`), never a value. An unknown field is named by its key.
+- Logs name no repository path. The one path a line may carry is a secret file's, inside a failure reason.
+- A dry run reads the secret files and checks repository paths without registering (registration itself is skipped), so it reports the same failures a real run would.
