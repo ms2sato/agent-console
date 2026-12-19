@@ -53,6 +53,8 @@ import type { GenerateRepositoryDescriptionFn } from './services/repository-desc
 import type { BranchWatcherService as BranchWatcherServiceType } from './services/branch-watcher-service.js';
 import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
+import { runBootstrap } from './services/bootstrap/apply.js';
+import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
 import { initializeDatabase, createDatabaseForTest, closeDatabase, getGlobalDatabase } from './database/connection.js';
 import { JobQueue as JobQueueClass } from './jobs/job-queue.js';
 import { registerJobHandlers } from './jobs/handlers.js';
@@ -901,6 +903,16 @@ export async function createAppContext(
     systemCapabilities.detect(),
     readDeployedSha(),
   ]);
+
+  // 10. Apply the bootstrap config (no-op unless AGENT_CONSOLE_BOOTSTRAP_FILE is set). Awaited, and
+  // never throws: a broken file is one logged error, not a failed start.
+  await runBootstrap({
+    file: serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE,
+    dryRun: serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN,
+    repositories: repositoryManager,
+    bindings: new SqliteBootstrapBindingRepository(db),
+    endpoints: inboundWebhookEndpointRepository,
+  });
 
   logger.info('All services initialized');
 

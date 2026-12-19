@@ -246,7 +246,7 @@ export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH):
  * migration function's own `PRAGMA user_version = N` and the dispatch guards
  * stay literal: they ARE the migrations.
  */
-export const LATEST_SCHEMA_VERSION = 58;
+export const LATEST_SCHEMA_VERSION = 59;
 
 /**
  * Run database migrations based on PRAGMA user_version.
@@ -495,6 +495,10 @@ async function runMigrations(database: Kysely<Database>, dbPath: string): Promis
 
   if (currentVersion < 58) {
     await migrateToV58(database);
+  }
+
+  if (currentVersion < 59) {
+    await migrateToV59(database);
   }
 }
 
@@ -4083,4 +4087,50 @@ export async function migrateToV58(database: Kysely<Database>): Promise<void> {
   });
 
   logger.info('Migration to v58 completed');
+}
+
+/**
+ * Migration v59: Create `bootstrap_bindings` -- the ties between a bootstrap-config key and the
+ * resource the server created or adopted for it.
+ *
+ * There is no foreign key: `resource_id` points at three tables (repositories, sessions, timers),
+ * so a binding whose resource is gone is handled by the apply rules, not by the schema. No backfill.
+ *
+ * Owner-approved DDL:
+ * ```sql
+ * CREATE TABLE bootstrap_bindings (
+ *   kind TEXT NOT NULL CHECK (kind IN ('repository', 'session', 'timer')),
+ *   key TEXT NOT NULL,
+ *   resource_id TEXT NOT NULL,
+ *   created_at TEXT NOT NULL,
+ *   PRIMARY KEY (kind, key)
+ * );
+ * CREATE UNIQUE INDEX idx_bootstrap_bindings_resource ON bootstrap_bindings(kind, resource_id);
+ * PRAGMA user_version = 59;
+ * ```
+ *
+ * @internal Exported for testing.
+ */
+export async function migrateToV59(database: Kysely<Database>): Promise<void> {
+  logger.info('Running migration to v59: Creating bootstrap_bindings');
+
+  // One transaction: the table, its index and the version stamp commit together, so an interrupted
+  // run cannot leave the table at user_version 58 (a rerun would fail on "table already exists").
+  await database.transaction().execute(async (trx) => {
+    await sql`
+      CREATE TABLE bootstrap_bindings (
+        kind TEXT NOT NULL CHECK (kind IN ('repository', 'session', 'timer')),
+        key TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (kind, key)
+      )
+    `.execute(trx);
+    await sql`
+      CREATE UNIQUE INDEX idx_bootstrap_bindings_resource ON bootstrap_bindings(kind, resource_id)
+    `.execute(trx);
+    await sql`PRAGMA user_version = 59`.execute(trx);
+  });
+
+  logger.info('Migration to v59 completed');
 }

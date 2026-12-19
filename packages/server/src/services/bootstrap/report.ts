@@ -1,0 +1,105 @@
+/**
+ * The bootstrap report: what each entry decided, as log lines.
+ *
+ * Rule R9: a line carries keys, ids, kinds, decisions, counts and fixed reasons. Never the file's
+ * content, an instruction, a Reply URL or a secret. The one path a line may name is a secret file's,
+ * and only inside a failure reason.
+ */
+
+export interface BootstrapLogger {
+  info(obj: object, msg: string): void;
+  warn(obj: object, msg: string): void;
+  error(obj: object, msg: string): void;
+}
+
+export type BootstrapEntryKind = 'repository' | 'inboundWebhook';
+
+export const BOOTSTRAP_DECISIONS = ['exists', 'create', 'adopt', 'recreate', 'failed', 'skipped'] as const;
+export type BootstrapDecision = (typeof BOOTSTRAP_DECISIONS)[number];
+
+export interface BootstrapEntryResult {
+  kind: BootstrapEntryKind;
+  key: string;
+  decision: BootstrapDecision;
+  /** Id of the resource the entry ended on (or would end on), when there is one. */
+  resourceId?: string;
+  /** Why an entry failed or was skipped. A fixed phrase; see the module comment. */
+  reason?: string;
+}
+
+/** A binding whose key is no longer in the config (rule R5). */
+export interface BootstrapNotInConfig {
+  kind: 'repository';
+  key: string;
+  resourceId: string;
+}
+
+export interface BootstrapReport {
+  dryRun: boolean;
+  entries: BootstrapEntryResult[];
+  notInConfig: BootstrapNotInConfig[];
+  counts: Record<BootstrapDecision, number>;
+}
+
+export function buildBootstrapReport(
+  dryRun: boolean,
+  entries: BootstrapEntryResult[],
+  notInConfig: BootstrapNotInConfig[],
+): BootstrapReport {
+  const counts = Object.fromEntries(BOOTSTRAP_DECISIONS.map((d) => [d, 0])) as Record<BootstrapDecision, number>;
+  for (const entry of entries) counts[entry.decision] += 1;
+  return { dryRun, entries, notInConfig, counts };
+}
+
+function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntryResult): void {
+  const fields = {
+    kind: entry.kind,
+    key: entry.key,
+    ...(entry.resourceId !== undefined ? { resourceId: entry.resourceId } : {}),
+  };
+  switch (entry.decision) {
+    case 'exists':
+      logger.info(fields, 'Bootstrap: exists');
+      return;
+    case 'create':
+      logger.info(fields, dryRun ? 'Bootstrap: would create' : 'Bootstrap: created');
+      return;
+    case 'adopt':
+      logger.info(fields, dryRun ? 'Bootstrap: would adopt' : 'Bootstrap: adopted');
+      return;
+    case 'recreate':
+      // R4: a binding whose resource is gone is the one decision that is a warning by itself.
+      logger.warn(fields, dryRun ? 'Bootstrap: would recreate' : 'Bootstrap: recreated');
+      return;
+    case 'failed':
+      logger.error({ ...fields, reason: entry.reason }, 'Bootstrap: entry failed');
+      return;
+    case 'skipped':
+      logger.warn({ ...fields, reason: entry.reason }, 'Bootstrap: entry skipped');
+      return;
+    default: {
+      const _exhaustive: never = entry.decision;
+      throw new Error(`Unhandled bootstrap decision: ${String(_exhaustive)}`);
+    }
+  }
+}
+
+/** One line per entry, one info line per R5 binding, then the start report. */
+export function logBootstrapReport(logger: BootstrapLogger, report: BootstrapReport): void {
+  for (const entry of report.entries) logEntry(logger, report.dryRun, entry);
+  for (const item of report.notInConfig) {
+    logger.info(
+      { kind: item.kind, key: item.key, resourceId: item.resourceId },
+      'Bootstrap: bound but no longer in the config, left as is',
+    );
+  }
+  logger.info(
+    {
+      dryRun: report.dryRun,
+      counts: report.counts,
+      notInConfig: report.notInConfig.length,
+      entries: report.entries.map((e) => ({ kind: e.kind, key: e.key, decision: e.decision })),
+    },
+    'Bootstrap: start report',
+  );
+}

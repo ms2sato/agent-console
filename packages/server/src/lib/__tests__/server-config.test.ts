@@ -328,6 +328,31 @@ describe('server-config', () => {
       expect(serverConfig.AGENT_CONSOLE_INTERNET_ORIGIN).toBeUndefined();
     });
 
+    it('should leave the bootstrap feature off when AGENT_CONSOLE_BOOTSTRAP_FILE is unset, empty or blank', async () => {
+      delete process.env.AGENT_CONSOLE_BOOTSTRAP_FILE;
+      expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE).toBeUndefined();
+      for (const value of ['', '   ']) {
+        process.env.AGENT_CONSOLE_BOOTSTRAP_FILE = value;
+        expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE).toBeUndefined();
+      }
+    });
+
+    it('should read AGENT_CONSOLE_BOOTSTRAP_FILE trimmed', async () => {
+      process.env.AGENT_CONSOLE_BOOTSTRAP_FILE = '  /etc/agent-console/bootstrap.yaml ';
+      expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE).toBe('/etc/agent-console/bootstrap.yaml');
+    });
+
+    it('should turn the bootstrap dry run on only for the exact value 1', async () => {
+      delete process.env.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN;
+      expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN).toBe(false);
+      for (const value of ['', '0', 'true', 'yes', ' 1']) {
+        process.env.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN = value;
+        expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN).toBe(false);
+      }
+      process.env.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN = '1';
+      expect((await importServerConfig()).serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN).toBe(true);
+    });
+
     it('should default EMBEDDED_AGENT_BUN_PATH to process.execPath when not set (Issue #1291)', async () => {
       delete process.env.EMBEDDED_AGENT_BUN_PATH;
 

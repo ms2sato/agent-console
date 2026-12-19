@@ -32,6 +32,7 @@ export interface Database {
   inbound_webhook_endpoints: InboundWebhookEndpointsTable;
   inbound_webhook_deliveries: InboundWebhookDeliveriesTable;
   inbound_webhook_replies: InboundWebhookRepliesTable;
+  bootstrap_bindings: BootstrapBindingsTable;
 }
 
 /**
@@ -1010,3 +1011,22 @@ export interface InboundWebhookRepliesTable {
   /** Latest attempt timestamp as ISO 8601 string */
   last_attempt_at: string | null;
 }
+
+/**
+ * Bootstrap Bindings table schema: ties a bootstrap-config key to the id of the resource the server
+ * created or adopted for it. `resource_id` points at one of three tables depending on `kind`, so
+ * there is no foreign key; a binding whose resource is gone is handled when the config is applied.
+ */
+export interface BootstrapBindingsTable {
+  /** Which kind of resource the key names (part of the primary key) */
+  kind: 'repository' | 'session' | 'timer';
+  /** The key written in the config file (part of the primary key) */
+  key: string;
+  /** Id of the bound resource (unique per kind) */
+  resource_id: string;
+  /** Creation timestamp as ISO 8601 string */
+  created_at: string;
+}
+
+/** Bootstrap binding row as returned from SELECT queries */
+export type BootstrapBindingRow = Selectable<BootstrapBindingsTable>;
