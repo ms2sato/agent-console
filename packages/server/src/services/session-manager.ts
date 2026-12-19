@@ -29,7 +29,6 @@ import type {
 import type {
   InternalWorker,
   InternalAgentWorker,
-  InternalTerminalWorker,
   InternalPtyWorker,
   WorkerCallbacks,
   RestoreInfo,
@@ -576,6 +575,7 @@ export class SessionManager {
 
   /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
   private readonly readyAgentPtys = new WeakSet<object>();
+  private readonly waitingAgentPtys = new WeakSet<object>();
 
   /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
   private readonly resumeFlushStarted = new WeakSet<InternalSession>();
@@ -754,14 +754,14 @@ export class SessionManager {
             if (worker === undefined || !('pty' in worker) || worker.pty === null) return false;
             // An agent's terminal is a login shell until the agent has started: text typed then goes to
             // the shell, not the agent.
-            return worker.type !== 'agent' || this.readyAgentPtys.has(worker.pty);
+            return worker.type !== 'agent' || this.isAgentPtyReady(sessionId, worker);
           },
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
         })
       : null;
     // A terminal that attached may be able to take what waited for it.
-    this.workerManager.setOnPtyAttached((sessionId, workerId, worker) => this.onPtyAttached(sessionId, workerId, worker));
+    this.workerManager.setOnPtyAttached((sessionId, workerId) => this.onPtyAttached(sessionId, workerId));
 
     // Embedded-agent subprocess lifecycle. Constructed before the
     // WorkerLifecycleManager / deletion / pause services so their
@@ -2995,25 +2995,41 @@ export class SessionManager {
   }
 
   /**
-   * A PTY was attached. A terminal can take text at once; an agent's terminal can once the agent is
-   * ready (the same gate the resume flush waits for). The wait belongs to the terminal it began with: a
-   * terminal replaced meanwhile is not opened by it.
+   * A PTY was attached. Whatever waits for the worker is tried now; an agent's terminal that is not
+   * ready yet is made ready by {@link isAgentPtyReady}, which kicks again when it is.
    */
-  private onPtyAttached(sessionId: string, workerId: string, worker: InternalAgentWorker | InternalTerminalWorker): void {
-    if (worker.type !== 'agent' || worker.pty === null) {
-      this.notificationOutbox?.kick(sessionId, workerId);
-      return;
-    }
+  private onPtyAttached(sessionId: string, workerId: string): void {
+    this.notificationOutbox?.kick(sessionId, workerId);
+  }
+
+  /**
+   * Whether an agent's terminal can take a notification: the agent has started (the gate the resume flush
+   * also waits for, see {@link waitForAgentWorkerReady}). A terminal that is not ready starts that wait
+   * once, when something first needs it, and the outbox is kicked when it ends. The state belongs to the
+   * terminal itself, so a terminal replaced meanwhile is not made ready by an older wait.
+   */
+  private isAgentPtyReady(sessionId: string, worker: InternalAgentWorker): boolean {
     const pty = worker.pty;
-    void this.waitForAgentWorkerReady(sessionId, worker)
-      .then(() => {
-        // Keyed by the terminal itself: a terminal replaced while this waited is not made ready by it.
-        this.readyAgentPtys.add(pty);
-        this.notificationOutbox?.kick(sessionId, workerId);
-      })
-      .catch((err: unknown) => {
-        logger.warn({ sessionId, workerId, err }, 'Waiting for an agent worker before delivering waiting notifications failed');
-      });
+    if (pty === null) return false;
+    if (this.readyAgentPtys.has(pty)) return true;
+    const { minOutputBytes, settleMs } = this.readiness;
+    const quietFor = Date.now() - (worker.lastOutputAt ?? Date.now());
+    if (worker.postInjectionOutputBytes >= minOutputBytes && quietFor >= settleMs) {
+      this.readyAgentPtys.add(pty);
+      return true;
+    }
+    if (!this.waitingAgentPtys.has(pty)) {
+      this.waitingAgentPtys.add(pty);
+      void this.waitForAgentWorkerReady(sessionId, worker)
+        .then(() => {
+          this.readyAgentPtys.add(pty);
+          this.notificationOutbox?.kick(sessionId, worker.id);
+        })
+        .catch((err: unknown) => {
+          logger.warn({ sessionId, workerId: worker.id, err }, 'Waiting for an agent worker before delivering waiting notifications failed');
+        });
+    }
+    return false;
   }
 
   /**

@@ -458,7 +458,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
     });
 
     it('a live session is untouched: the notification is written to its PTY and nothing is stored', async () => {
-      const { manager } = await setup();
+      // A mock agent never starts; with no output floor it counts as started, as a running agent does.
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
 
