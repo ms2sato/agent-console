@@ -74,7 +74,8 @@ describe('logBootstrapReport', () => {
 
   it('an entry line never carries the reason of a non-failed decision or an unset resource id', () => {
     const { lines, logger } = capture();
-    logBootstrapReport(logger, buildBootstrapReport(false, [{ kind: 'repository', key: 'x', decision: 'create' }], []));
+    logBootstrapReport(logger, buildBootstrapReport(false, [{ kind: 'repository', key: 'x', decision: 'create', reason: 'MARKER-reason' }], []));
     expect(lines[0]!.obj).toEqual({ kind: 'repository', key: 'x' });
+    expect(JSON.stringify(lines)).not.toContain('MARKER-reason');
   });
 });

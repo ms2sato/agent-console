@@ -76,6 +76,24 @@ describe('loadBootstrapConfig', () => {
     );
   });
 
+  it('treats a key as known only when it is a declared field: inherited object names are unknown fields at every level', async () => {
+    const UUID_ID = '7c1f0d1e-2a3b-4c5d-8e9f-001122334455';
+    for (const name of ['toString', 'constructor', 'hasOwnProperty', 'valueOf', '__proto__']) {
+      // Positive control per level: an ordinary unknown key is rejected the same way.
+      for (const key of ['extra', name]) {
+        expect(await rejection(`version: 1\n${key}: 1\n`)).toBe(`${key}: unknown field`);
+        expect(await rejection(`version: 1\nrepositories:\n  - key: a\n    path: /x\n    ${key}: 1\n`)).toBe(
+          `repositories[0].${key}: unknown field`,
+        );
+        expect(
+          await rejection(
+            `version: 1\nrepositories:\n  - key: a\n    path: /x\ninboundWebhooks:\n  - id: ${UUID_ID}\n    repository: a\n    label: l\n    instruction: i\n    secretFile: /s\n    ${key}: 1\n`,
+          ),
+        ).toBe(`inboundWebhooks[0].${key}: unknown field`);
+      }
+    }
+  });
+
   it('rejects a bad key', async () => {
     for (const key of ['App', '-a', 'a b', 'x'.repeat(65), '""']) {
       const text = `version: 1\nrepositories:\n  - key: ${key.startsWith('"') ? key : JSON.stringify(key)}\n    path: /x\n`;

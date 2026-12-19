@@ -18,28 +18,43 @@ const AbsolutePathSchema = v.pipe(
   v.check((value) => path.isAbsolute(value), 'path must be absolute'),
 );
 
-const RepositoryEntrySchema = v.strictObject({
-  key: KeySchema,
-  path: AbsolutePathSchema,
-});
+/**
+ * valibot's strict object decides "known field" with the `in` operator, which also answers true for
+ * names inherited from Object.prototype (`toString`, `constructor`, ...). A prototype-less entries
+ * object makes a field known only when this file declares it.
+ */
+function ownEntries<T extends v.ObjectEntries>(entries: T): T {
+  return Object.assign(Object.create(null), entries);
+}
+
+const RepositoryEntrySchema = v.strictObject(
+  ownEntries({
+    key: KeySchema,
+    path: AbsolutePathSchema,
+  }),
+);
 
 // `label`, `instruction` and `replyUrl` are only typed here. Their rules (length, URL shape) are the
 // settings route's schema, applied per entry at apply time, so that one bad endpoint fails that
 // entry (R7) instead of rejecting the whole file (B2).
-const InboundWebhookEntrySchema = v.strictObject({
-  id: KeySchema,
-  repository: KeySchema,
-  label: v.string(),
-  instruction: v.string(),
-  secretFile: AbsolutePathSchema,
-  replyUrl: v.optional(v.string()),
-});
+const InboundWebhookEntrySchema = v.strictObject(
+  ownEntries({
+    id: KeySchema,
+    repository: KeySchema,
+    label: v.string(),
+    instruction: v.string(),
+    secretFile: AbsolutePathSchema,
+    replyUrl: v.optional(v.string()),
+  }),
+);
 
-const BootstrapConfigSchema = v.strictObject({
-  version: v.literal(1),
-  repositories: v.optional(v.array(RepositoryEntrySchema)),
-  inboundWebhooks: v.optional(v.array(InboundWebhookEntrySchema)),
-});
+const BootstrapConfigSchema = v.strictObject(
+  ownEntries({
+    version: v.literal(1),
+    repositories: v.optional(v.array(RepositoryEntrySchema)),
+    inboundWebhooks: v.optional(v.array(InboundWebhookEntrySchema)),
+  }),
+);
 
 export type BootstrapRepositoryEntry = v.InferOutput<typeof RepositoryEntrySchema>;
 export type BootstrapInboundWebhookEntry = v.InferOutput<typeof InboundWebhookEntrySchema>;

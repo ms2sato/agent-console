@@ -628,9 +628,17 @@ describe('runBootstrap', () => {
         );
       const all: LogLine[] = [];
 
-      await run(text);
-      all.push(...logs);
+      // The dry run goes first, on fresh state, so it reads the secret file and reports `would create`
+      // instead of `exists`; the absence check below is then not vacuous for it.
       await run(text, { dryRun: true });
+      expect(decisionsOf()).toEqual({
+        'repository:app': 'create',
+        [`inboundWebhook:${EP1}`]: 'create',
+        [`inboundWebhook:${EP2}`]: 'failed',
+      });
+      expect(reads).toContain('/run/secrets/a');
+      all.push(...logs);
+      await run(text);
       all.push(...logs);
       await run(`${text}\nunknownField: ${FILE_MARK}\n`);
       all.push(...logs);
@@ -660,14 +668,22 @@ describe('runBootstrap', () => {
       expect(lines('Bootstrap: entry failed')[0]!.obj.reason).toBe('unexpected error (Error)');
     });
 
-    it('a failure outside any entry (listing bindings) is one error line', async () => {
+    it('a failure listing bindings for the removed-key notices is one warn line, and the entry results and start report are still logged', async () => {
       bindings.list = async () => {
-        throw new Error('db gone');
+        throw new Error('db gone with a message that must not be logged');
       };
 
       await run(config(repoYaml(['app', '/srv/app'])));
 
-      expect(lines('Bootstrap: failed unexpectedly')).toHaveLength(1);
+      const warned = lines('Bootstrap: removed-key notices unavailable');
+      expect(warned).toHaveLength(1);
+      expect(warned[0]!.level).toBe('warn');
+      expect(warned[0]!.obj).toEqual({ errorName: 'Error' });
+      expect(logs.filter((l) => l.level === 'error')).toEqual([]);
+      expect(lines('Bootstrap: failed unexpectedly')).toHaveLength(0);
+      expect(decisionsOf()).toEqual({ 'repository:app': 'create' });
+      expect(lines('Bootstrap: start report')[0]!.obj.notInConfig).toBe(0);
+      expect(JSON.stringify(logs)).not.toContain('must not be logged');
     });
   });
 });

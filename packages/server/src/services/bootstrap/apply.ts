@@ -6,6 +6,7 @@
  * with what depends on it (R7). Under `dryRun` every decision is computed and nothing is written
  * (R8): the only reads are the ones the real run would make, including the secret file.
  */
+import { stat } from 'node:fs/promises';
 import * as v from 'valibot';
 import type { Repository } from '@agent-console/shared';
 import { CreateInboundWebhookEndpointRequestSchema, InboundWebhookSecretSchema } from '@agent-console/shared';
@@ -60,6 +61,16 @@ const PATH_PROBLEM_REASON: Record<RepositoryPathProblem, string> = {
   'not-a-git-repository': 'path is not a git repository',
   'bare-missing-refspec': 'bare repository has no remote.origin.fetch refspec',
 };
+
+/**
+ * The start-up's default reader, for the config file and every secret file. A FIFO or another
+ * non-regular file would block the read forever and stop the start-up, so it is refused before reading.
+ */
+async function readRegularTextFile(filePath: string): Promise<string> {
+  const info = await stat(filePath);
+  if (!info.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_A_REGULAR_FILE' });
+  return Bun.file(filePath).text();
+}
 
 export async function inspectRepositoryPath(repoPath: string): Promise<RepositoryPathProblem | null> {
   const status = await classifyRepositoryPath(repoPath);
@@ -234,6 +245,7 @@ export async function applyBootstrapConfig(
   config: BootstrapConfig,
   deps: BootstrapDeps,
   dryRun: boolean,
+  logger: BootstrapLogger = defaultLogger,
 ): Promise<BootstrapReport> {
   const entries: BootstrapEntryResult[] = [];
   const outcomes = new Map<string, RepositoryOutcome>();
@@ -259,9 +271,16 @@ export async function applyBootstrapConfig(
   }
 
   const configured = new Set(config.repositories.map((r) => r.key));
-  const notInConfig: BootstrapNotInConfig[] = (await deps.bindings.list('repository'))
-    .filter((b) => !configured.has(b.key))
-    .map((b) => ({ kind: 'repository', key: b.key, resourceId: b.resourceId }));
+  // The notices are an extra: when the listing fails the per-entry results and the start report still go out.
+  let notInConfig: BootstrapNotInConfig[] = [];
+  try {
+    notInConfig = (await deps.bindings.list('repository'))
+      .filter((b) => !configured.has(b.key))
+      .map((b) => ({ kind: 'repository', key: b.key, resourceId: b.resourceId }));
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'unknown';
+    logger.warn({ errorName: name }, 'Bootstrap: removed-key notices unavailable');
+  }
 
   return buildBootstrapReport(dryRun, entries, notInConfig);
 }
@@ -287,7 +306,7 @@ export async function runBootstrap(options: RunBootstrapOptions): Promise<void> 
   if (options.file === undefined) return;
   const logger = options.logger ?? defaultLogger;
   try {
-    const readTextFile = options.readTextFile ?? ((filePath: string) => Bun.file(filePath).text());
+    const readTextFile = options.readTextFile ?? readRegularTextFile;
     const loaded = await loadBootstrapConfig(options.file, readTextFile);
     if (!loaded.ok) {
       logger.error({ reason: loaded.reason, dryRun: options.dryRun }, 'Bootstrap: config rejected');
@@ -304,6 +323,7 @@ export async function runBootstrap(options: RunBootstrapOptions): Promise<void> 
         now: options.now ?? (() => new Date()),
       },
       options.dryRun,
+      logger,
     );
     logBootstrapReport(logger, report);
   } catch (error) {
