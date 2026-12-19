@@ -110,6 +110,12 @@ const keyOf = (sessionId: string, workerId: string): string => `${sessionId}\u00
 export class NotificationOutbox {
   private readonly chains = new Map<string, Promise<unknown>>();
   private readonly retries = new Map<string, RetryState>();
+  /**
+   * The rows this outbox recorded, by id. Only these are drained: other rows of the table belong to someone
+   * else (a conversion hold that stores what it keeps back, the resume digest), and typing them early would
+   * defeat that owner. After a restart nothing is owned, and what is left is delivered by the resume digest.
+   */
+  private readonly owned = new Map<string, { sessionId: string; workerId: string }>();
   private readonly retry: NotificationRetryOptions;
   private disposed = false;
 
@@ -136,6 +142,7 @@ export class NotificationOutbox {
           if (stale.length > 0) await this.deps.repository.deleteByIds(stale);
         }
         await this.deps.repository.insert(row, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, this.deps.neverEvictFrom);
+        this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId });
       } catch (err) {
         logger.error(
           { sessionId: entry.sessionId, workerId: entry.workerId, kind: entry.params.kind, err },
@@ -171,11 +178,17 @@ export class NotificationOutbox {
 
   clearWorker(sessionId: string, workerId: string): void {
     this.clearState(keyOf(sessionId, workerId));
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId && owner.workerId === workerId) this.owned.delete(id);
+    }
   }
 
   clearSession(sessionId: string): void {
     for (const [key, state] of [...this.retries]) {
       if (state.sessionId === sessionId) this.clearState(key);
+    }
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId) this.owned.delete(id);
     }
   }
 
@@ -183,6 +196,7 @@ export class NotificationOutbox {
   dispose(): void {
     this.disposed = true;
     for (const key of [...this.retries.keys()]) this.clearState(key);
+    this.owned.clear();
   }
 
   /** Test seam: how many workers currently have retry state. */
@@ -219,7 +233,13 @@ export class NotificationOutbox {
       this.clearState(key);
       return { status: 'held', own: 'waiting' };
     }
-    const rows = (await this.deps.repository.listBySession(sessionId)).filter((r) => r.workerId === workerId);
+    const stored = (await this.deps.repository.listBySession(sessionId)).filter((r) => r.workerId === workerId);
+    const rows = stored.filter((r) => this.owned.has(r.id));
+    // A row the table no longer holds (evicted by the cap, removed by a flush) is no longer ours either.
+    const present = new Set(stored.map((r) => r.id));
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId && owner.workerId === workerId && !present.has(id)) this.owned.delete(id);
+    }
     let ownDelivered = false;
     for (const row of rows) {
       if (!this.deps.canDrain(sessionId, workerId)) {
@@ -230,6 +250,7 @@ export class NotificationOutbox {
       if (params === null) {
         logger.warn({ sessionId, workerId, rowId: row.id, kind: row.kind }, 'Dropping a corrupt waiting notification');
         await this.deps.repository.deleteByIds([row.id]);
+        this.owned.delete(row.id);
         continue;
       }
       // A PTY worker with no terminal costs nothing to wait for: no write, no warning.
@@ -250,12 +271,14 @@ export class NotificationOutbox {
       }
       if (result.ok) {
         await this.deps.repository.deleteByIds([row.id]);
+        this.owned.delete(row.id);
         if (own && own.id === row.id) ownDelivered = true;
         continue;
       }
       if (result.reason === 'not-found' || result.reason === 'unsupported-worker') {
         // No worker can ever take these: drop them all.
         await this.deps.repository.deleteByIds(rows.map((r) => r.id));
+        for (const r of rows) this.owned.delete(r.id);
         this.clearState(key);
         logger.info(
           { sessionId, workerId, reason: result.reason, count: rows.length },

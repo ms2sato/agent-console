@@ -240,6 +240,7 @@ describe('Client-Server Boundary: exited.stderrTail survives to the client (#145
         getGlobalWorkerExitCallback: () => undefined,
         deliverWorkerNotification: async () => ({ ok: true }),
         isSessionPausing: () => false,
+        onWorkerReady: () => {},
         storeNotificationForPausingSession: async () => false,
         shutdownGraceMs: 200,
         sigtermTimeoutMs: 200,

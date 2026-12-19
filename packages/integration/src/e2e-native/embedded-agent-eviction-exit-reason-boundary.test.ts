@@ -233,6 +233,7 @@ describe('Client-Server Boundary: exited.reason survives to the client as `evict
         getGlobalWorkerExitCallback: () => undefined,
         deliverWorkerNotification: async () => ({ ok: true }),
         isSessionPausing: () => false,
+        onWorkerReady: () => {},
         storeNotificationForPausingSession: async () => false,
         shutdownGraceMs: 200,
         sigtermTimeoutMs: 200,

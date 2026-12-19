@@ -369,6 +369,35 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(written.indexOf('action=SECOND')).toBeLessThan(written.indexOf('action=THIRD'));
     });
 
+    it('a row the outbox did not record (a conversion hold keeps its own, a restart leaves some) is never drained on its own', async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      await real.insert(
+        {
+          id: 'foreign-row',
+          sessionId: session.id,
+          workerId: terminal.id,
+          kind: 'internal-timer',
+          sourceId: 'foreign',
+          paramsJson: JSON.stringify(timerParams('FOREIGN')),
+          replyToSessionId: null,
+          createdAt: new Date().toISOString(),
+        },
+        100,
+      );
+      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('OWN'))).toEqual({ ok: true, queued: true });
+
+      await control.attach();
+      await until(async () => (await rowsOf(session.id)).length === 1);
+      await settle(SHORT_RETRY.ptyMs * 3);
+
+      expect(allWrites()).toContain('action=OWN');
+      expect(allWrites()).not.toContain('action=FOREIGN');
+      expect((await rowsOf(session.id)).map((r) => r.id)).toEqual(['foreign-row']);
+    });
+
     it('a refused head blocks later rows: nothing behind it is attempted, and order is kept once it clears', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
