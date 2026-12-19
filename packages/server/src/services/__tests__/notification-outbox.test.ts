@@ -24,6 +24,7 @@ import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
 import { NotificationOutbox } from '../notification-outbox.js';
+import { toOnceDeliveryOutcome } from '../../lib/timer-delivery-outcome.js';
 
 /**
  * The notification outbox (Issue #2516, docs/design/session-pause-resume.md "Notification outbox"):
@@ -437,6 +438,70 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const rows = await rowsOf(session.id);
       expect(rows).toHaveLength(1);
       expect(JSON.parse(rows[0].paramsJson).fields.action).toBe('FIRST_TICK');
+    });
+  });
+
+  describe('a failed read after the notice was recorded', () => {
+    /** A repository whose next `listBySession` rejects once, after the flag is raised. */
+    function failingRead() {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      const flag = { failNext: false };
+      const repository: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: async (id) => {
+          if (flag.failNext) {
+            flag.failNext = false;
+            throw new Error('database is locked');
+          }
+          return real.listBySession(id);
+        },
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      return { repository, flag };
+    }
+
+    it('a failed read right after the insert returns queued and a retry delivers it once', async () => {
+      const { repository, flag } = failingRead();
+      const { manager } = await setup({ repository });
+      const { session, terminal } = await sessionWithTerminal(manager);
+      flag.failNext = true;
+
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('READ_FAILED_ONCE'));
+
+      expect(result).toEqual({ ok: true, queued: true });
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle(SHORT_RETRY.ptyMs * 3);
+      expect(countOf(allWrites(), 'action=READ_FAILED_ONCE')).toBe(1);
+    });
+
+    it('a one-shot timer whose notice was recorded before the read failed ends as delivered, with one row and not two', async () => {
+      const { repository, flag } = failingRead();
+      const { manager } = await setup({ repository });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      flag.failNext = true;
+
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('ONE_SHOT'));
+
+      // The mapping the timer's tick applies to this result: anything but 'delivered' fires the timer again.
+      expect(toOnceDeliveryOutcome(result)).toBe('delivered');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+    });
+
+    it('a failed read during an attach kick re-arms the retry and the notice is delivered once', async () => {
+      const { repository, flag } = failingRead();
+      const { manager } = await setup({ repository });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('KICK_READ_FAILED'));
+      flag.failNext = true;
+
+      await control.attach();
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle(SHORT_RETRY.ptyMs * 3);
+      expect(countOf(allWrites(), 'action=KICK_READ_FAILED')).toBe(1);
     });
   });
 
@@ -1081,6 +1146,69 @@ describe('notification outbox: the live path of the delivery seam', () => {
       } finally {
         kicks.mockRestore();
       }
+    });
+
+    describe('a failed delete in the resume flush', () => {
+      /** Fails the delete of every row of the given workers, once each (the flush's first try). */
+      function failingDeletes(failFor: () => Set<string>) {
+        const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+        const repository: DeferredWorkerNotificationRepository = {
+          insert: (...args) => real.insert(...args),
+          listBySession: (id) => real.listBySession(id),
+          countBySession: (id) => real.countBySession(id),
+          deleteByIds: async (ids) => {
+            if (ids.some((id) => failFor().has(id))) throw new Error('database is locked');
+            return real.deleteByIds(ids);
+          },
+        };
+        return repository;
+      }
+
+      it('its rows stay, it gets no digest, the hold is released and a later live notice is delivered', async () => {
+        let failing = new Set<string>();
+        const { manager } = await setup({ repository: failingDeletes(() => failing) });
+        const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+        control.lose();
+        await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/stuck.md'));
+        await manager.pauseSession(session.id);
+        failing = new Set((await rowsOf(session.id)).map((r) => r.id));
+        const original = manager.flushDeferredNotifications.bind(manager);
+        let settled = false;
+        manager.flushDeferredNotifications = async (...args: Parameters<typeof original>) => {
+          try { await original(...args); } finally { settled = true; }
+        };
+
+        await manager.resumeSession(session.id);
+        await until(() => settled);
+
+        expect(allWrites()).not.toContain('[internal:paused-digest]');
+        expect(await rowsOf(session.id)).toHaveLength(1);
+        const live = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_FAILED_DELETE'));
+        expect(live).toEqual({ ok: true });
+        expect(countOf(allWrites(), 'action=AFTER_FAILED_DELETE')).toBe(1);
+      });
+
+      it('the first worker\'s failed delete does not stop the second worker\'s digest', async () => {
+        let failing = new Set<string>();
+        const { manager } = await setup({ repository: failingDeletes(() => failing) });
+        const { session, terminal: first, terminalControl: firstControl } = await sessionWithTerminal(manager);
+        const second = (await manager.createWorker(session.id, { type: 'terminal', name: 'Second' }))!;
+        const secondControl = terminalControl(manager, session.id, second.id);
+        firstControl.lose();
+        secondControl.lose();
+        await manager.deliverWorkerNotification(session.id, first.id, messageParams('/messages/first.md'));
+        await manager.deliverWorkerNotification(session.id, second.id, messageParams('/messages/second.md'));
+        await manager.pauseSession(session.id);
+        failing = new Set((await rowsOf(session.id)).filter((r) => r.workerId === first.id).map((r) => r.id));
+
+        await manager.resumeSession(session.id);
+        await until(() => allWrites().includes('path=/messages/second.md'));
+
+        const written = allWrites();
+        expect(written).not.toContain('path=/messages/first.md');
+        expect(countOf(written, '[internal:paused-digest]')).toBe(1);
+        expect((await rowsOf(session.id)).map((r) => r.workerId)).toEqual([first.id]);
+      });
     });
 
     it('the digest is itself recorded; a refused digest stays as a row and is retried', async () => {
