@@ -1,6 +1,6 @@
 # Bootstrap Config: declare what must exist at server start
 
-Status: PR 1 in progress (repositories and inbound webhook endpoints); PR 2-4 (sessions, children, timers, restart prompts, multi-user) follow. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The README sentence is awaiting the owner's approval.
+Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 in progress (sessions, children, the Orchestrator mark, timers; single-user only); PR 3-4 (restart prompts, multi-user) follow. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The README sentence is awaiting the owner's approval.
 
 ## 1. Problem
 
@@ -21,14 +21,14 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | Clone a repository | not here: an outside tool clones before start, with its own credentials | not here | not here: existing clone dialog, unchanged | not here: unchanged |
 | Ensure an inbound webhook endpoint | do: `inboundWebhooks[]` | not here: no tool | not here: settings page, unchanged | not here: unchanged |
 | Rotate an endpoint secret | not here: R2; rotation stays on the settings page | not here | do: existing settings page | do: existing route |
-| Ensure a session (and children) | do (PR 2): `sessions[]` | not here: `delegate_to_worktree` unchanged | not here | not here |
-| Mark a session as designated Orchestrator | do (PR 2): `orchestrator: true`, at creation only | do: existing `set_orchestrator_session` | not here | not here |
-| Ensure a timer | do (PR 2): `sessions[].timers[]` | do: existing `create_timer` (unmanaged timers) | not here: timers have no UI | not here |
+| Ensure a session (and children) | do: `sessions[]` | not here: `delegate_to_worktree` unchanged | not here | not here |
+| Mark a session as designated Orchestrator | do: `orchestrator: true`, at creation only | do: existing `set_orchestrator_session` | not here | not here |
+| Ensure a timer | do: `sessions[].timers[]` | do: existing `create_timer` (unmanaged timers) | not here: timers have no UI | not here |
 | Send a prompt after a server restart | do (PR 3): `prompts.onRestart` | not here | not here | not here |
 | See or remove a binding | not here: the start report in the log lists every key and decision; removal is R5 | not here | not here | not here |
 | Update an existing resource from the config | not here: R2 | not here: R2 | not here: R2 | not here: R2 |
 
-PR 1 implements only the "do" cells marked without a PR number. The cells marked PR 2 and PR 3 are decided, not yet built.
+Every "do" cell without a PR number is built (PR 1 and PR 2). The cell marked PR 3 is decided, not yet built.
 
 ## 4. Rules
 
@@ -52,7 +52,7 @@ Behaviours (owner-approved):
 
 ## 5. Config shape
 
-YAML parsed with `Bun.YAML`; strict: an unknown field is an error. Only the PR 1 sections are accepted by PR 1; later sections are added by their PRs.
+YAML parsed with `Bun.YAML`; strict: an unknown field is an error. `prompts.onRestart` belongs to PR 3 and is an unknown field until then.
 
 ```yaml
 version: 1
@@ -67,12 +67,36 @@ inboundWebhooks:
       ...
     secretFile: /run/secrets/alerts-webhook      # absolute path; an outside tool writes it before start
     replyUrl: https://example.invalid/reply      # optional
+sessions:
+  - key: watch
+    repository: app                 # a key from repositories
+    branch: ops/watch               # used as is: the server never asks a model for a name
+    baseBranch: main                # optional; default = the repository's default branch
+    title: Watch                    # optional
+    agent: claude-code              # optional agent id; default = the repository's default agent
+    model: opus                     # optional
+    orchestrator: true              # optional; applied at creation only
+    prompts:
+      onCreate: |                   # the session's first prompt, delivered once
+        ...
+    timers:
+      - key: hourly
+        intervalSeconds: 3600
+        action: check the queue
+    children:                       # same shape, without `orchestrator` and `children`
+      - key: watch-helper
+        branch: ops/watch-helper    # `repository` is optional here and defaults to the parent's
+        prompts: { onCreate: "..." }
 ```
 
 Identity:
 
 - Repository: its binding, else an already registered repository with the same canonical path is adopted (bound, not changed).
 - Endpoint: its `id`. There is no binding row for endpoints.
+- Session (a parent or a child): its binding, else a session of that repository whose `worktree_id` equals `branch` is adopted (bound, not changed).
+- Timer: its binding, key `<sessionKey>/<timerKey>`. A timer cannot be adopted: nothing on a timer names the config entry.
+
+Keys are unique per kind across the whole file: sessions and children share the `session` kind, and a timer key is unique within its session. The `repository` of a session (and of a child, when given) must name a key in `repositories`, or the whole file is rejected (B2), as for endpoints.
 
 ## 6. Data model
 
@@ -89,13 +113,18 @@ CREATE TABLE bootstrap_bindings (
 CREATE UNIQUE INDEX idx_bootstrap_bindings_resource ON bootstrap_bindings(kind, resource_id);
 ```
 
-There is no foreign key: `resource_id` points at three tables. A binding whose resource is gone is handled by R4. PR 1 writes only `kind = 'repository'` rows.
+There is no foreign key: `resource_id` points at three tables. A binding whose resource is gone is handled by R4. PR 1 wrote `kind = 'repository'` rows; PR 2 adds `session` and `timer` rows. The kinds were in the CHECK constraint from the start, so PR 2 has no DDL.
 
 `API_SCHEMA_VERSION` does not move in PR 1 or PR 2: no shared schema or type is touched, and the config schema lives in `packages/server`.
 
 ## 7. Where it runs
 
-At the end of `createAppContext`, after the inbound integration is initialised, awaited and wrapped so it never throws. Sessions (PR 2) start after `Bun.serve`, because a new agent calls the MCP server, which must be listening.
+Two passes, one config read:
+
+1. **Repositories and endpoints** run at the end of `createAppContext`, after the inbound integration is initialised, awaited and wrapped so it never throws. This pass loads the file (a rejected file logs the one `Bootstrap: config rejected` line here and ends the bootstrap) and returns what the second pass needs: the config and, per repository key, the decision and the repository id. Nothing is re-read and no binding is re-resolved by the second pass, so a dry run (which writes no binding) hands over the same facts a real run does.
+2. **Sessions, children and timers** run from `index.ts` right after `Bun.serve`, not awaited (`void`): a new agent calls the MCP server, which must be listening. The entry point never throws. A dry run runs at the same place; it does not need the server, it only reads.
+
+The first pass runs before sessions are resumed or restored by anything else, and the second pass runs after the timers have been restored from the database (`restoreTimers` runs in `createAppContext`), so "is this timer present" reads the same state a running server would.
 
 **I-11 (session lifecycle participation) does not apply:** the bootstrap is a one-shot pass at start, with no per-session scheduler or long-lived per-session resource of its own.
 
@@ -114,8 +143,24 @@ At the end of `createAppContext`, after the inbound integration is initialised, 
 - Logs name no repository path. The one path a line may carry is a secret file's, inside a failure reason.
 - A dry run reads the secret files and checks repository paths without registering (registration itself is skipped), so it reports the same failures a real run would.
 
+PR 2 decisions:
+
+- **B3 is checked by the session pass.** `AUTH_MODE=multi-user` with a non-empty `sessions` logs one error line (`Bootstrap: sessions are not supported in multi-user mode`) and creates no session, child or timer; the repositories and endpoints pass has already run. A file with an empty or absent `sessions` is untouched by B3. A dry run logs the same line.
+- **A session exists when its row exists, in any state.** The check reads the `sessions` table by id without hydrating the row, so a live, a paused, an orphaned and even an unreadable session all answer `exists`: nothing is resumed, repaired or prompted (R2).
+- **Adoption is by repository and `worktree_id`.** Two or more sessions of a repository on one branch fail the entry (the choice would be a guess). A session already bound to another key fails the entry, as for repositories.
+- **A leftover branch is never reused.** A session that is missing but whose branch already exists in the repository (a worktree with no session, or a bare branch) fails the entry with the fixed reason `branch already exists and no session uses it`, and its children and timers are skipped (R7). The check runs in a dry run too.
+- **The session is created through `createWorktreeWithSession`**, the function the REST route and `delegate_to_worktree` use, with `autoStartSession: true`, `createdBy` the id of the server's own user (what `SingleUserMode` authenticates), the branch as written, `useRemote: true` (the default of both existing callers; a failed fetch falls back to the local branch), `initialPrompt` = `prompts.onCreate`, and the agent, model, title and base branch of the entry. `agent` is resolved like `delegate_to_worktree` does (terminal or embedded); the default is the repository's default agent. No name suggestion call is made. A reason for a failed creation is a fixed phrase (R9); the details are in the worktree service's own log.
+- **Rollback.** `createWorktreeWithSession` removes the worktree it made when a step after the worktree fails (the setup command, the session creation); it does not cover a failure after it returned. The bootstrap's own step after it is the binding write: if that fails the session is complete and running, the entry is reported failed with the session id, and the next start adopts the session by repository and branch and writes the binding. The Orchestrator mark is applied before the binding for that reason: a mark applied to a session that is adopted later is not lost.
+- **The Orchestrator mark is applied once, at creation** (`addOrchestratorSession`). An existing or adopted session is not re-marked, so a mark a human removed stays removed. A failed mark is a warn line and does not fail the entry. Two sessions of one repository that both say `orchestrator: true` are both designated.
+- **A child is created after its parent and only when the parent can receive a message.** The child gets `parentSessionId` and `parentWorkerId` of the parent's first agent worker (terminal or embedded) and its prompt is wrapped by the same callback instructions `delegate_to_worktree` uses (the function was moved to its own module, not copied); a child without `onCreate` gets the instructions alone. A parent that failed or was skipped skips its children (R7). A parent that exists but is not live (paused, orphaned) defers the child: an info line, no failure, and the child is created at a later start. A live parent without an agent worker fails the child. A child that already exists, or is adopted, needs none of this: parent state only matters when a child has to be created.
+- **A `deferred` entry is a fourth outcome beside failed and skipped.** It is logged at info level with its reason; it is a condition to wait out, not a defect.
+- **Timer presence is read from the timer manager's memory.** The manager restores persisted timers (also those of a paused session, suspended) before the bootstrap runs, and `list_timers` reads the same map. A timer is "present" when its bound id is in that map. A timer that is bound and present is untouched whatever the file says (R2, even for a changed interval); one the agent deleted is created again (B1).
+- **A timer is created only for a live session that has an agent worker.** A paused or orphaned session defers it (info line). The interval is checked against the timer manager's own bounds and the session's timer count against `MAX_TIMERS_PER_SESSION` before anything is written, in a dry run as well; a violation fails the entry.
+- **The timer and its binding cannot diverge.** The timer manager saves a timer without waiting (a failed save only logs and leaves a timer that is lost at the next restart). The bootstrap asks the manager for the result of that save (`waitUntilPersisted`, called in the same turn as `createTimer`) and writes the binding only when the row is durable; a failed save deletes the timer again and fails the entry. When the binding write itself fails after the row is durable, the timer is deleted again (its row too) so the next start creates it afresh instead of finding an unbound duplicate. The two stores are never left pointing at each other half way: the binding exists only if the durable row does, and a durable row without a binding is removed.
+- **Logs.** `session` and `timer` entries and their notices use the same lines as PR 1; the session pass ends with `Bootstrap: sessions report` (counts and decisions, no text). R5 lists bindings of kinds `session` and `timer` whose key left the config, and leaves them and their resources alone.
+- **The default file reader opens the path once.** It opens with `O_RDONLY | O_NONBLOCK`, reads the file type from the opened handle, refuses anything that is not a regular file, reads through that same handle and closes it on every path, so a file swapped for a FIFO between a check and a read can no longer block the start-up.
+
 ## 9. Known limits
 
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.
-- **The default reader checks a file, then reads it by path.** A regular file replaced by a FIFO between the check and the read would block the read and stop the start-up. It needs someone who can already write the config or secret path to swap the file within microseconds, so it is not reachable from outside. The fix is to open the path once with `O_RDONLY | O_NONBLOCK`, check the opened handle with `stat`, and read through that same handle. Recorded for a later PR.

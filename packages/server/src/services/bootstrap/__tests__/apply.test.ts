@@ -11,7 +11,9 @@ import { initializeDatabase } from '../../../database/connection.js';
 import { SqliteBootstrapBindingRepository } from '../../../repositories/sqlite-bootstrap-binding-repository.js';
 import { SqliteInboundWebhookEndpointRepository } from '../../../repositories/sqlite-inbound-webhook-endpoint-repository.js';
 import { SqliteRepositoryRepository } from '../../../repositories/sqlite-repository-repository.js';
+import { constants } from 'node:fs';
 import {
+  readRegularTextFile,
   runBootstrap,
   type BootstrapRepositoryPort,
   type RepositoryPathProblem,
@@ -186,7 +188,7 @@ describe('runBootstrap', () => {
       ['file missing', null],
       ['not YAML', 'version: [1\n'],
       ['wrong version', `version: 2\nrepositories:\n${valid}`],
-      ['unknown field', `version: 1\nrepositories:\n${valid}sessions: []\n`],
+      ['unknown field', `version: 1\nrepositories:\n${valid}bogus: []\n`],
       ['bad key', `version: 1\nrepositories:\n${valid}  - key: Bad\n    path: /srv/b\n`],
       ['duplicate key', `version: 1\nrepositories:\n${valid}${valid}`],
       ['relative path', `version: 1\nrepositories:\n${valid}  - key: rel\n    path: srv/rel\n`],
@@ -685,5 +687,59 @@ describe('runBootstrap', () => {
       expect(lines('Bootstrap: start report')[0]!.obj.notInConfig).toBe(0);
       expect(JSON.stringify(logs)).not.toContain('must not be logged');
     });
+  });
+});
+
+describe('readRegularTextFile (one open, one handle)', () => {
+  function fakeHandle(over: { isFile: boolean; text?: string; readFails?: boolean }) {
+    const calls: string[] = [];
+    return {
+      calls,
+      handle: {
+        stat: async () => {
+          calls.push('stat');
+          return { isFile: () => over.isFile } as never;
+        },
+        readFile: async () => {
+          calls.push('read');
+          if (over.readFails) throw new Error('read failed');
+          return (over.text ?? '') as never;
+        },
+        close: async () => {
+          calls.push('close');
+        },
+      },
+    };
+  }
+
+  it('opens once with the non-blocking flag, reads through the same handle and closes it', async () => {
+    const { calls, handle } = fakeHandle({ isFile: true, text: 'hello' });
+    const opened: Array<[string, number]> = [];
+
+    const text = await readRegularTextFile('/some/file', async (p, flags) => {
+      opened.push([p, flags]);
+      return handle;
+    });
+
+    expect(text).toBe('hello');
+    expect(opened).toEqual([['/some/file', constants.O_RDONLY | constants.O_NONBLOCK]]);
+    expect(calls).toEqual(['stat', 'read', 'close']);
+  });
+
+  it('refuses a handle that is not a regular file without reading it, and still closes it', async () => {
+    const { calls, handle } = fakeHandle({ isFile: false });
+
+    const error = await readRegularTextFile('/some/file', async () => handle).catch((e: unknown) => e);
+
+    expect((error as { code?: string }).code).toBe('NOT_A_REGULAR_FILE');
+    expect(calls).toEqual(['stat', 'close']);
+  });
+
+  it('closes the handle when the read fails', async () => {
+    const { calls, handle } = fakeHandle({ isFile: true, readFails: true });
+
+    await expect(readRegularTextFile('/some/file', async () => handle)).rejects.toThrow('read failed');
+
+    expect(calls).toEqual(['stat', 'read', 'close']);
   });
 });

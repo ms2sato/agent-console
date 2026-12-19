@@ -132,12 +132,15 @@ export interface SessionRepository {
   findAllSessionRefs(): Promise<SessionRef[]>;
 
   /**
-   * The id and title of every persisted session row that references the
-   * repository, read from the `id`, `title` and `repository_id` columns only:
-   * no worker join and no hydration, so a row `findAll()` skips as corrupted
-   * is still returned. One caller: the unregister in-use gate.
+   * The id, title and worktree id (the branch) of every persisted session row
+   * that references the repository, read from the `id`, `title`, `worktree_id`
+   * and `repository_id` columns only: no worker join and no hydration, so a
+   * row `findAll()` skips as corrupted is still returned. Callers: the
+   * unregister in-use gate and the bootstrap's adoption of a session by branch.
    */
-  findSessionRefsByRepositoryId(repositoryId: string): Promise<Array<{ id: string; title: string | null }>>;
+  findSessionRefsByRepositoryId(
+    repositoryId: string,
+  ): Promise<Array<{ id: string; title: string | null; worktreeId: string | null }>>;
 }
 
 /**

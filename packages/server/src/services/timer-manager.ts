@@ -1,5 +1,5 @@
 import type { IntervalTimerInfo, OnceTimerInfo, TimerInfo } from '@agent-console/shared';
-import type { TimerRepository } from '../repositories/timer-repository.js';
+import type { TimerRecord, TimerRepository } from '../repositories/timer-repository.js';
 import { createLogger } from '../lib/logger.js';
 
 const logger = createLogger('timer-manager');
@@ -154,6 +154,8 @@ export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<On
 
 export class TimerManager {
   private timers = new Map<string, StoredTimer>();
+  /** The in-flight save of each just-created timer, resolved to whether the row was written. */
+  private pendingSaves = new Map<string, Promise<boolean>>();
   private onTick: TimerTick;
 
   constructor(
@@ -192,16 +194,43 @@ export class TimerManager {
     const stored: StoredOnceTimer = { info, handle: undefined };
     this.timers.set(id, stored);
     this.armOnce(stored);
-    if (this.repository) {
-      this.repository
-        .save({ kind: 'once', id, sessionId, workerId, action, createdAt: info.createdAt, fireAt })
-        .catch((err) => {
-          logger.warn({ timerId: id, err }, 'Failed to persist timer, continuing as volatile');
-        });
-    }
+    this.persistNewTimer({ kind: 'once', id, sessionId, workerId, action, createdAt: info.createdAt, fireAt });
     logger.info({ timerId: id, sessionId, workerId, fireAt }, 'One-shot timer created');
 
     return { ...info };
+  }
+
+  /**
+   * Save a new timer's row without making the creator wait; a failed save only logs and leaves a
+   * volatile timer. The outcome is kept for {@link waitUntilPersisted} until the save settles.
+   */
+  private persistNewTimer(record: TimerRecord): void {
+    if (!this.repository) {
+      return;
+    }
+    const saved = this.repository.save(record).then(
+      () => true,
+      (err) => {
+        logger.warn({ timerId: record.id, err }, 'Failed to persist timer, continuing as volatile');
+        return false;
+      },
+    );
+    this.pendingSaves.set(record.id, saved);
+    void saved.then(() => {
+      if (this.pendingSaves.get(record.id) === saved) {
+        this.pendingSaves.delete(record.id);
+      }
+    });
+  }
+
+  /**
+   * Whether the row of a timer that was just created is durable: true once its save succeeded, false
+   * when the save failed or there is no repository. Call it in the same synchronous turn as
+   * `createTimer` (the outcome is dropped once the save settles, and a later call answers false). The
+   * bootstrap uses it so a binding is never written for a timer that would be lost at the next restart.
+   */
+  async waitUntilPersisted(timerId: string): Promise<boolean> {
+    return (await this.pendingSaves.get(timerId)) ?? false;
   }
 
   private assertSessionHasRoom(sessionId: string): void {
@@ -276,21 +305,17 @@ export class TimerManager {
     };
 
     this.timers.set(id, this.startChain(info));
-    if (this.repository) {
-      this.repository.save({
-        kind: 'interval',
-        id: info.id,
-        sessionId: info.sessionId,
-        workerId: info.workerId,
-        intervalSeconds: info.intervalSeconds,
-        action: info.action,
-        createdAt: info.createdAt,
-        backoffFactor: info.backoffFactor,
-        maxIntervalSeconds: info.maxIntervalSeconds,
-      }).catch((err) => {
-        logger.warn({ timerId: id, err }, 'Failed to persist timer, continuing as volatile');
-      });
-    }
+    this.persistNewTimer({
+      kind: 'interval',
+      id: info.id,
+      sessionId: info.sessionId,
+      workerId: info.workerId,
+      intervalSeconds: info.intervalSeconds,
+      action: info.action,
+      createdAt: info.createdAt,
+      backoffFactor: info.backoffFactor,
+      maxIntervalSeconds: info.maxIntervalSeconds,
+    });
     logger.info(
       { timerId: id, sessionId, workerId, intervalSeconds, backoffFactor, maxIntervalSeconds },
       'Timer created'

@@ -81,6 +81,7 @@ import {
   type CallerKind,
 } from '../services/caller-command-execution.js';
 import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
+import { buildMessageCallbackPrompt } from './message-callback-prompt.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
   Session,
@@ -310,37 +311,6 @@ function errorResult(message: string) {
     content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }],
     isError: true,
   };
-}
-
-/**
- * Build a prompt that includes callback instructions telling the delegated agent
- * to report results back to the parent session via send_session_message.
- */
-function buildMessageCallbackPrompt(
-  prompt: string,
-  parentSessionId: string,
-  parentWorkerId: string,
-): string {
-  return `${prompt}
----
-[Message Callback Instructions]
-You have a parent session that delegated this task to you. Use the \`send_session_message\` MCP tool to communicate with the parent session when needed.
-
-Common parameters for all messages:
-- toSessionId: "${parentSessionId}"
-- toWorkerId: "${parentWorkerId}"
-- fromSessionId: omit it if you are an embedded agent (your bearer token identifies you); terminal agents pass AGENT_CONSOLE_SESSION_ID
-
-When to send a message:
-
-1. **Task completion**: After completing this task (whether successful or not), you MUST report your results back.
-   - content: A concise summary of what you accomplished, the outcome (success/failure), and any important details the caller needs to know.
-
-2. **PR merged**: When you receive a \`[inbound:pr:merged]\` notification indicating your PR has been merged, notify the parent immediately.
-   - content: Report that the PR was merged, including the PR URL and any relevant details.
-
-3. **Questions or concerns**: When you encounter uncertainty, blocking issues, or need a decision from the parent, send a consultation message instead of making assumptions.
-   - content: Clearly describe the question or concern, the options you've considered, and what you recommend (if applicable). Then wait for a response before proceeding.`;
 }
 
 /** 5 MiB, measured on the raw received `content` string's UTF-8 byte length (docs/design/html-artifacts.md §1 req. 5). */

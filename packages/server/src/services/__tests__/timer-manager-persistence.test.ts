@@ -642,4 +642,42 @@ describe('TimerManager with persistence', () => {
       }
     });
   });
+
+  describe('waitUntilPersisted', () => {
+    it('answers true once the row is saved, for an interval timer and for a one-shot timer', async () => {
+      const interval = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      expect(await manager.waitUntilPersisted(interval.id)).toBe(true);
+      expect((await repository.findAll()).map((r) => r.id)).toContain(interval.id);
+
+      const once = manager.createTimer({ sessionId: 's', workerId: 'w', fireAt: new Date(Date.now() + 60_000).toISOString(), action: 'a' });
+      expect(await manager.waitUntilPersisted(once.id)).toBe(true);
+    });
+
+    it('answers false when the save fails, and the timer is still running (volatile)', async () => {
+      const original = repository.save.bind(repository);
+      repository.save = async () => {
+        throw new Error('disk full');
+      };
+      const timer = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+
+      expect(await manager.waitUntilPersisted(timer.id)).toBe(false);
+      expect(manager.getTimer(timer.id)).toBeDefined();
+      repository.save = original;
+    });
+
+    it('answers false for an id it never saw, and after the save has settled and been forgotten', async () => {
+      expect(await manager.waitUntilPersisted('no-such-timer')).toBe(false);
+      const timer = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      await flush();
+
+      expect(await manager.waitUntilPersisted(timer.id)).toBe(false);
+    });
+
+    it('answers false without a repository', async () => {
+      const volatile = new TimerManager(() => {});
+      const timer = volatile.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      expect(await volatile.waitUntilPersisted(timer.id)).toBe(false);
+      volatile.disposeAll();
+    });
+  });
 });

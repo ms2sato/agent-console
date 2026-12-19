@@ -54,6 +54,9 @@ import type { BranchWatcherService as BranchWatcherServiceType } from './service
 import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
+import { runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
+import { createBootstrapSessionDeps } from './services/bootstrap/session-ports.js';
+import { createWorktreeWithSession } from './services/worktree-creation-service.js';
 import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
 import { initializeDatabase, createDatabaseForTest, closeDatabase, getGlobalDatabase } from './database/connection.js';
 import { JobQueue as JobQueueClass } from './jobs/job-queue.js';
@@ -248,6 +251,13 @@ export interface AppContext {
 
   /** Inbound integration for processing external events (webhooks) */
   inboundIntegration: InboundIntegrationInstance;
+
+  /**
+   * The bootstrap config's session pass (sessions, children, timers), or null when there is nothing
+   * to run. `index.ts` starts it once, after the server is listening, and does not await it; it never
+   * throws. See docs/design/bootstrap-config.md section 7.
+   */
+  startBootstrapSessions: (() => Promise<void>) | null;
 
   /** Broadcast a message to all connected app WebSocket clients */
   broadcastToApp: (msg: AppServerMessage) => void;
@@ -906,13 +916,35 @@ export async function createAppContext(
 
   // 10. Apply the bootstrap config (no-op unless AGENT_CONSOLE_BOOTSTRAP_FILE is set). Awaited, and
   // never throws: a broken file is one logged error, not a failed start.
-  await runBootstrap({
+  const bootstrapBindings = new SqliteBootstrapBindingRepository(db);
+  const bootstrapHandoff = await runBootstrap({
     file: serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE,
     dryRun: serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN,
     repositories: repositoryManager,
-    bindings: new SqliteBootstrapBindingRepository(db),
+    bindings: bootstrapBindings,
     endpoints: inboundWebhookEndpointRepository,
   });
+  // The session pass needs the listening server (a new agent calls the MCP server), so it is not run
+  // here: `index.ts` starts it after `Bun.serve`. Null when there is nothing for it to do.
+  const startBootstrapSessions =
+    bootstrapHandoff === null
+      ? null
+      : () =>
+          runBootstrapSessions({
+            handoff: bootstrapHandoff,
+            multiUser: serverConfig.AUTH_MODE === 'multi-user',
+            deps: createBootstrapSessionDeps({
+              bindings: bootstrapBindings,
+              sessionRepository,
+              sessionManager,
+              repositoryManager,
+              agentDirectory,
+              worktreeService,
+              userMode,
+              timerManager,
+              createWorktreeWithSession,
+            }),
+          });
 
   logger.info('All services initialized');
 
@@ -943,6 +975,7 @@ export async function createAppContext(
     conditionalWakeupManager,
     interactiveProcessManager,
     inboundIntegration,
+    startBootstrapSessions,
     broadcastToApp: options?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,
@@ -1400,6 +1433,7 @@ export async function createTestContext(
     conditionalWakeupManager,
     interactiveProcessManager,
     inboundIntegration,
+    startBootstrapSessions: null,
     broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,

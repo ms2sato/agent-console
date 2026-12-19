@@ -273,3 +273,7 @@ const server = Bun.serve({
 });
 
 logger.info({ port: server.port }, 'Server listening');
+
+// The bootstrap config's sessions need the listening server: a new agent calls the MCP server at start.
+// Not awaited (it never throws), so a slow worktree creation cannot hold the rest of the start-up.
+void appContext.startBootstrapSessions?.();
