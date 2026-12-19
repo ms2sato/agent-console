@@ -703,12 +703,18 @@ export async function createAppContext(
     // An interval timer ignores the returned outcome; a one-shot removes itself only on 'delivered' or
     // 'gone' and tries again on 'retry'.
     try {
-      const result = await sessionManager.deliverWorkerNotification(timer.sessionId, timer.workerId, {
-        kind: 'internal-timer',
-        tag: 'internal:timer',
-        fields: buildTimerNotificationFields(timer, fire),
-        intent: 'inform',
-      });
+      const result = await sessionManager.deliverWorkerNotification(
+        timer.sessionId,
+        timer.workerId,
+        {
+          kind: 'internal-timer',
+          tag: 'internal:timer',
+          fields: buildTimerNotificationFields(timer, fire),
+          intent: 'inform',
+        },
+        // An interval timer keeps ONE waiting tick (the newer replaces the older); a one-shot has no next tick.
+        timer.kind === 'once' ? undefined : { sourceId: `timer:${timer.id}`, replaceSourceId: true },
+      );
       if (!result.ok) {
         logger.warn(
           { timerId: timer.id, sessionId: timer.sessionId, reason: result.reason, error: result.error },
@@ -1437,6 +1443,7 @@ export async function shutdownAppContext(
   context.conversionPrepareState.dispose();
   // Held conversion messages keep their rows; end their timers and output listeners first.
   context.sessionManager.disposeConversionHolds();
+  context.sessionManager.disposeNotificationOutbox();
 
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();

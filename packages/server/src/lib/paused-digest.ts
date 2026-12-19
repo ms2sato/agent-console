@@ -75,7 +75,7 @@ export interface PausedDigestOptions {
 export type PausedDigestParams = Omit<InternalPausedDigestPtyNotification, 'writeInput'> & { body: string };
 
 const FRAMING =
-  'These notifications arrived while this session was paused. They are listed oldest first, each with the time it originally arrived. ' +
+  'These notifications arrived while this session was paused or while this worker could not be reached. They are listed oldest first, each with the time it originally arrived. ' +
   'Some may need action, some may be stale by now, and some may need confirming with the sender before you act on them. ' +
   'Timers and wakeups were suspended while paused and resume after this digest.';
 
@@ -185,7 +185,7 @@ export function composeDeferredReadMore(
   const lines = [
     options.held
       ? '# Notifications that arrived while the agent was waiting for an answer in the terminal'
-      : '# Notifications that arrived while the session was paused',
+      : '# Notifications that arrived while the session was paused or while a worker could not be reached',
     '',
     ...(options.held ? [] : [`pausedAt: ${options.pausedAt}`, `resumedAt: ${options.resumedAt}`]),
     `count: ${ordered.length}`,

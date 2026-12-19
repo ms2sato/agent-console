@@ -122,7 +122,7 @@ describe('inbound webhook action: repository orchestrators', () => {
         getWorktreeIndexNumber: async () => 0,
       },
       // The resume digest waits for the agent PTY to be ready; the mock PTY never prints, so the cap ends the wait.
-      readiness: { minOutputBytes: 100, settleMs: 5, capMs: 200 },
+      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 200 },
     });
 
     endpoints = new SqliteInboundWebhookEndpointRepository(db());

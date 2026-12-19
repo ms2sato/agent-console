@@ -458,7 +458,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
     });
 
     it('a live session is untouched: the notification is written to its PTY and nothing is stored', async () => {
-      const { manager } = await setup();
+      // A mock agent never starts; with no output floor it counts as started, as a running agent does.
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
 
@@ -1278,7 +1279,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
     let inserts = 0;
     const failingOnce: DeferredWorkerNotificationRepository = {
-      insert: (...args) => (inserts++ === 0 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+      // The two live deliveries of busyWorker are recorded first (inserts 0 and 1); the pause stores the first held entry as insert 2.
+      insert: (...args) => (inserts++ === 2 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
       listBySession: (sessionId) => real.listBySession(sessionId),
       countBySession: (sessionId) => real.countBySession(sessionId),
       deleteByIds: (ids) => real.deleteByIds(ids),

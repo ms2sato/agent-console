@@ -338,6 +338,7 @@ export class WorkerManager {
   private globalPtyExitCallback?: PtyExitCallback;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
+  private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
 
   constructor(
     userMode: UserMode,
@@ -393,6 +394,19 @@ export class WorkerManager {
    */
   setGlobalWorkerExitCallback(callback: GlobalWorkerExitCallback): void {
     this.globalWorkerExitCallback = callback;
+  }
+
+  /** Called after an agent or terminal worker got a terminal (first activation, restore, restart). */
+  setOnPtyAttached(callback: (sessionId: string, workerId: string) => void): void {
+    this.onPtyAttachedCallback = callback;
+  }
+
+  private notifyPtyAttached(sessionId: string, workerId: string): void {
+    try {
+      this.onPtyAttachedCallback?.(sessionId, workerId);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'The PTY attach callback threw');
+    }
   }
 
   /**
@@ -956,6 +970,7 @@ export class WorkerManager {
       this.globalActivityCallback?.(sessionId, worker.id, 'idle');
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
+      this.notifyPtyAttached(sessionId, worker.id);
     } catch (err) {
       if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
         // The restart owns the token and prompt file paths now, and its token
@@ -1058,6 +1073,7 @@ export class WorkerManager {
     worker.pty = ptyProcess;
 
     this.setupWorkerEventHandlers(worker, sessionId, params.resolver);
+    this.notifyPtyAttached(sessionId, worker.id);
   }
 
   /**

@@ -401,6 +401,7 @@ PR [#1904](https://github.com/ms2sato/agent-console/pull/1904), fixing Issue #18
 | Component | delete | pause | resume | server restart |
 |---|---|---|---|---|
 | Timers and conditional wakeups (`TimerManager`, `ConditionalWakeupManager`) | cleanup callbacks | participants `timer` and `conditional-wakeup`: suspend | re-arm with the remaining wait | timers restore at the base interval; wakeups are lost |
+| Notification outbox (`NotificationOutbox`: per-worker retry timers and backoff, in memory only) | `clearWorker` on worker delete, `clearSession` on session delete | built-in participant `notification-outbox`: suspend clears the session's timers only (a failed pause kicks the workers again); the waiting rows stay and ride the resume digest | no drain until the resume flush settled (a resume hold, released on every exit of the resume), then every worker is kicked | timers are not restored; the rows are the durable part and a restart delivers them through the resume digest; `dispose` clears every timer at shutdown |
 | Interactive process manager | cleanup callback (a delete-only participant) | keep running: the process is the agent's own command, bounded by its timeout and `MAX_PROCESSES_PER_SESSION`; its output and exit notifications are deferred into the resume digest (`internal-process` is `defer`) | not applicable | the processes die with the server |
 
 ### Detection heuristics

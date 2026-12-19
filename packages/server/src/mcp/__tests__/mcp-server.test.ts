@@ -2803,9 +2803,10 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      expect(response.result?.isError).toBe(true);
-      const data = parseToolResult(response) as { error: string };
-      expect(data.error).toContain('Embedded agent definition not found');
+      // The notice is recorded and retried by the outbox, so a refused activation is not a tool error.
+      expect(response.result?.isError).toBeUndefined();
+      expect(deferredRepository.rows).toHaveLength(1);
+      expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
       expect(fakeEmbeddedSpawn.captured.length).toBe(0); // never reached the spawn step
     });
 
@@ -2838,10 +2839,11 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      expect(response.result?.isError).toBe(true);
-      const data = parseToolResult(response) as { error: string };
-      expect(data.error).not.toContain('ENOENT');
-      expect(data.error).toContain('Embedded-agent activation failed');
+      // The refusal is kept for retry, and neither the raw error nor a failure reaches the caller.
+      expect(response.result?.isError).toBeUndefined();
+      expect(JSON.stringify(response)).not.toContain('ENOENT');
+      expect(deferredRepository.rows).toHaveLength(1);
+      expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
     });
 
     // Regression: the pre-existing terminal-agent send_session_message tests
@@ -6435,6 +6437,45 @@ describe('MCP Server Tools', () => {
         const listResponse = await callTool(app, mcpSessionId, 'list_timers', {}, nextId++);
         const listData = parseToolResult(listResponse) as { timers: unknown[] };
         expect(listData.timers).toHaveLength(0);
+      });
+
+      it('discards the waiting notice of a deleted interval timer, and only that timer\'s', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const row = (id: string, sourceId: string) => ({
+          id, sessionId, workerId, kind: 'internal-timer' as const, paramsJson: '{}', sourceId,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+        await deferredRepository.insert(row('r1', `timer:${created.timerId}`));
+        await deferredRepository.insert(row('r2', 'timer:other'));
+
+        const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(deferredRepository.rows.map((r) => r.sourceId)).toEqual(['timer:other']);
+      });
+
+      it('keeps the timer listed when discarding its waiting notice fails, and a retry succeeds', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const discard = spyOn(sessionManager, 'discardDeferredNotifications').mockRejectedValueOnce(new Error('db busy'));
+        try {
+          const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+          expect(failed.result?.isError).toBe(true);
+          const listed = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: Array<{ id: string }> };
+          expect(listed.timers.map((t) => t.id)).toEqual([created.timerId]);
+
+          const retried = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+          expect(retried.result?.isError).toBeUndefined();
+          expect((parseToolResult(retried) as { deleted: boolean }).deleted).toBe(true);
+        } finally {
+          discard.mockRestore();
+        }
       });
 
       it('should return error for non-existent timer', async () => {

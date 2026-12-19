@@ -33,6 +33,44 @@ export const PAUSE_DISPOSITION = {
   'internal-agent-spawn-failed': 'live-only',
 } as const satisfies Record<PtyNotificationKind, PauseDisposition>;
 
+/**
+ * What the delivery seam does when a LIVE worker refuses a notification of each kind (its PTY is not
+ * active, an embedded worker fails to start).
+ *
+ * - `queue`: the notification is recorded before delivery and retried until the worker takes it.
+ * - `fail`: nothing is recorded; the refusal is the caller's result, as before the outbox. These are
+ *   about an already-live worker and meaningless later (review nudges, a failed agent spawn).
+ *
+ * See docs/design/session-pause-resume.md, "Notification outbox".
+ */
+export type RefusalDisposition = 'queue' | 'fail';
+
+export const REFUSAL_DISPOSITION = {
+  'inbound-event': 'queue',
+  'internal-message': 'queue',
+  'internal-process': 'queue',
+  'internal-todo-resolved': 'queue',
+  'internal-todo-comment': 'queue',
+  'internal-worker-interrupted': 'queue',
+  'internal-paused-digest': 'queue',
+  'internal-timer': 'queue',
+  'internal-conditional-wakeup': 'queue',
+  'internal-review-comment': 'fail',
+  'internal-reviewed': 'fail',
+  'internal-agent-spawn-failed': 'fail',
+} as const satisfies Record<PtyNotificationKind, RefusalDisposition>;
+
+/**
+ * When the notification outbox retries a refused delivery. A PTY worker is checked every `ptyMs` (the
+ * check costs nothing while its terminal is absent). An embedded worker is attempted at each offset
+ * after its FIRST refusal, then no more until something kicks it (the worker came up, or a new
+ * notification arrived), because each attempt can start a model turn.
+ */
+export const NOTIFICATION_RETRY_DEFAULTS = {
+  ptyMs: 60_000,
+  embeddedOffsetsMs: [60_000, 5 * 60_000, 30 * 60_000],
+} as const;
+
 /** The kinds stored while a session is paused, derived from {@link PAUSE_DISPOSITION}. */
 export const DEFERRABLE_NOTIFICATION_KINDS = (
   Object.keys(PAUSE_DISPOSITION) as PtyNotificationKind[]

@@ -4,6 +4,8 @@ import {
   PAUSE_DISPOSITION,
   DEFERRABLE_NOTIFICATION_KINDS,
   MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
+  REFUSAL_DISPOSITION,
+  NOTIFICATION_RETRY_DEFAULTS,
   type PauseDisposition,
 } from '../pause-disposition.js';
 
@@ -15,7 +17,9 @@ import {
 type Assert<T extends true> = T;
 type _EveryKindHasARow = Assert<PtyNotificationKind extends keyof typeof PAUSE_DISPOSITION ? true : false>;
 type _NoExtraRow = Assert<keyof typeof PAUSE_DISPOSITION extends PtyNotificationKind ? true : false>;
-export type _PauseDispositionPins = [_EveryKindHasARow, _NoExtraRow];
+type _EveryKindHasARefusalRow = Assert<PtyNotificationKind extends keyof typeof REFUSAL_DISPOSITION ? true : false>;
+type _NoExtraRefusalRow = Assert<keyof typeof REFUSAL_DISPOSITION extends PtyNotificationKind ? true : false>;
+export type _PauseDispositionPins = [_EveryKindHasARow, _NoExtraRow, _EveryKindHasARefusalRow, _NoExtraRefusalRow];
 
 describe('PAUSE_DISPOSITION', () => {
   it('has exactly the PTY_NOTIFICATION_KINDS as keys (as a set)', () => {
@@ -55,5 +59,27 @@ describe('PAUSE_DISPOSITION', () => {
 
   it('the per-session cap is 100', () => {
     expect(MAX_DEFERRED_NOTIFICATIONS_PER_SESSION).toBe(100);
+  });
+});
+
+describe('REFUSAL_DISPOSITION', () => {
+  it('is fail for exactly the three live-only kinds and queue for the other nine', () => {
+    const table: Record<string, string> = REFUSAL_DISPOSITION;
+    expect(Object.keys(table).filter((k) => table[k] === 'fail').sort()).toEqual([
+      'internal-agent-spawn-failed',
+      'internal-review-comment',
+      'internal-reviewed',
+    ]);
+    expect(Object.keys(table).filter((k) => table[k] === 'queue')).toHaveLength(9);
+    expect(new Set(Object.keys(table))).toEqual(new Set(PTY_NOTIFICATION_KINDS));
+  });
+});
+
+describe('NOTIFICATION_RETRY_DEFAULTS', () => {
+  it('checks a PTY worker every 60 s and retries an embedded one 1, 5 and 30 minutes after the first refusal', () => {
+    expect(NOTIFICATION_RETRY_DEFAULTS).toEqual({
+      ptyMs: 60_000,
+      embeddedOffsetsMs: [60_000, 5 * 60_000, 30 * 60_000],
+    });
   });
 });

@@ -10,6 +10,12 @@ describe('toOnceDeliveryOutcome', () => {
     expect(toOnceDeliveryOutcome({ ok: true, deferred: true })).toBe('delivered');
   });
 
+  it('maps a queued delivery (kept by the outbox for retry) to delivered', () => {
+    // Passes on main (boundary): `ok` alone decides. Worth having because the outbox reports a refused
+    // live delivery as ok+queued, and the one-shot timer must be removed once its notice is recorded.
+    expect(toOnceDeliveryOutcome({ ok: true, queued: true } as never)).toBe('delivered');
+  });
+
   it('maps not-found to gone', () => {
     expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason: 'not-found' })).toBe('gone');
   });
