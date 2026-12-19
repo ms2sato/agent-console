@@ -35,6 +35,8 @@ interface LogLine {
 class FakeRepositories implements BootstrapRepositoryPort {
   readonly byId = new Map<string, Repository>();
   registerCalls: string[] = [];
+  /** Paths the registrar itself refuses (its own validation); the default refuses nothing. */
+  refuse: (repoPath: string) => boolean = () => false;
   private counter = 0;
   constructor(private store: SqliteRepositoryRepository) {}
 
@@ -46,6 +48,7 @@ class FakeRepositories implements BootstrapRepositoryPort {
   }
   async registerRepository(repoPath: string): Promise<Repository> {
     this.registerCalls.push(repoPath);
+    if (this.refuse(repoPath)) throw new TypeError('refused with a message that must not be logged');
     const repo: Repository = {
       id: `reg-${++this.counter}`,
       name: repoPath.split('/').pop()!,
@@ -156,6 +159,8 @@ describe('runBootstrap', () => {
     files = new Map([['/run/secrets/a', `${SECRET_A}\n`]]);
     reads = [];
     pathProblems = new Map();
+    // The registrar validates in its own order; the inspector only explains a refusal afterwards.
+    fake.refuse = (p) => pathProblems.has(p);
     logs = [];
   });
 
@@ -270,10 +275,40 @@ describe('runBootstrap', () => {
         'repository:plain': 'failed',
         'repository:ok': 'create',
       });
-      expect(fake.registerCalls).toEqual(['/srv/ok']);
+      expect(fake.registerCalls).toEqual(['/srv/missing', '/srv/plain', '/srv/ok']);
       expect(await bindings.find('repository', 'gone')).toBeNull();
       const reasons = lines('Bootstrap: entry failed').map((l) => l.obj.reason);
       expect(reasons).toEqual(['path does not exist', 'path is not a git repository']);
+    });
+
+    it('a real run does not inspect before registering: a repository the registrar accepts is created even if the inspector would fail it', async () => {
+      pathProblems.set('/srv/app', 'not-a-git-repository');
+      fake.refuse = () => false;
+      files.set('/run/secrets/a', `${SECRET_A}\n`);
+
+      await run(config(repoYaml(['app', '/srv/app']), endpointYaml(EP1, 'app', '/run/secrets/a')));
+
+      expect(decisionsOf()).toEqual({ 'repository:app': 'create', [`inboundWebhook:${EP1}`]: 'create' });
+      expect(fake.registerCalls).toEqual(['/srv/app']);
+      expect(await endpoints.findWithSecretById(EP1)).not.toBeNull();
+    });
+
+    it('a real run whose registration is refused explains it with the inspector reason and skips the endpoints; the error message is not logged', async () => {
+      pathProblems.set('/srv/missing', 'missing');
+
+      await run(config(repoYaml(['gone', '/srv/missing']), endpointYaml(EP1, 'gone', '/run/secrets/a')));
+
+      expect(decisionsOf()).toEqual({ 'repository:gone': 'failed', [`inboundWebhook:${EP1}`]: 'skipped' });
+      expect(lines('Bootstrap: entry failed')[0]!.obj.reason).toBe('path does not exist');
+      expect(JSON.stringify(logs)).not.toContain('must not be logged');
+    });
+
+    it('a refused registration the inspector finds nothing wrong with keeps the generic reason', async () => {
+      fake.refuse = () => true;
+
+      await run(config(repoYaml(['app', '/srv/app'])));
+
+      expect(lines('Bootstrap: entry failed')[0]!.obj.reason).toBe('registration refused (TypeError)');
     });
 
     it('endpoints of a failed repository are skipped, endpoints of another repository are created', async () => {
@@ -533,6 +568,16 @@ describe('runBootstrap', () => {
 
       expect(decisionsOf()[`inboundWebhook:${EP1}`]).toBe('failed');
       expect(reads).toContain('/run/secrets/a');
+    });
+
+    it('a dry run reports a repository the real run would refuse (bare repository without a fetch refspec) as failed and skips its endpoints', async () => {
+      pathProblems.set('/srv/bare', 'bare-missing-refspec');
+
+      await run(config(repoYaml(['bare', '/srv/bare']), endpointYaml(EP1, 'bare', '/run/secrets/a')), { dryRun: true });
+
+      expect(decisionsOf()).toEqual({ 'repository:bare': 'failed', [`inboundWebhook:${EP1}`]: 'skipped' });
+      expect(lines('Bootstrap: entry failed')[0]!.obj.reason).toBe('bare repository has no remote.origin.fetch refspec');
+      expect(fake.registerCalls).toEqual([]);
     });
 
     it('a dry run of an adoption writes no binding', async () => {

@@ -10,7 +10,7 @@ import * as v from 'valibot';
 import type { Repository } from '@agent-console/shared';
 import { CreateInboundWebhookEndpointRequestSchema, InboundWebhookSecretSchema } from '@agent-console/shared';
 import { canonicalPath } from '../../lib/canonical-path.js';
-import { resolveGitDir } from '../../lib/git.js';
+import { assertOriginFetchRefspec, resolveGitDir } from '../../lib/git.js';
 import { createLogger } from '../../lib/logger.js';
 import { classifyRepositoryPath } from '../../lib/repository-path-status.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
@@ -39,14 +39,17 @@ export interface BootstrapRepositoryPort {
   registerRepository(repoPath: string): Promise<Repository>;
 }
 
-export type RepositoryPathProblem = 'missing' | 'inaccessible' | 'not-a-git-repository';
+export type RepositoryPathProblem = 'missing' | 'inaccessible' | 'not-a-git-repository' | 'bare-missing-refspec';
 
 export interface BootstrapDeps {
   repositories: BootstrapRepositoryPort;
   bindings: BootstrapBindingRepository;
   endpoints: InboundWebhookEndpointRepository;
   readTextFile: (filePath: string) => Promise<string>;
-  /** Read-only check of what `registerRepository` would refuse; null means the path is usable. */
+  /**
+   * Read-only check of what `registerRepository` would refuse; null means the path is usable. A dry run
+   * relies on it alone; a real run calls it only to explain a refused registration.
+   */
   inspectRepositoryPath: (repoPath: string) => Promise<RepositoryPathProblem | null>;
   now: () => Date;
 }
@@ -55,12 +58,16 @@ const PATH_PROBLEM_REASON: Record<RepositoryPathProblem, string> = {
   missing: 'path does not exist',
   inaccessible: 'path is not accessible',
   'not-a-git-repository': 'path is not a git repository',
+  'bare-missing-refspec': 'bare repository has no remote.origin.fetch refspec',
 };
 
 export async function inspectRepositoryPath(repoPath: string): Promise<RepositoryPathProblem | null> {
   const status = await classifyRepositoryPath(repoPath);
   if (status !== 'ok') return status;
-  return (await resolveGitDir(repoPath)) === null ? 'not-a-git-repository' : null;
+  const resolved = await resolveGitDir(repoPath);
+  if (resolved === null) return 'not-a-git-repository';
+  if (resolved.bare && (await assertOriginFetchRefspec(repoPath)) === 'missing') return 'bare-missing-refspec';
+  return null;
 }
 
 type RepositoryOutcome = BootstrapEntryResult & { kind: 'repository' };
@@ -122,18 +129,27 @@ async function applyRepository(
     return { kind: 'repository', key, decision, resourceId: registered.id };
   }
 
-  const problem = await deps.inspectRepositoryPath(entry.path);
-  if (problem !== null) {
-    return { ...failure('repository', key, PATH_PROBLEM_REASON[problem]), kind: 'repository' };
+  // A dry run has only the inspector to validate with. A real run lets `registerRepository` validate in
+  // its own order (it adds the safe.directory entry before reading the git directory, which the inspector
+  // cannot do) and asks the inspector only to explain a refusal.
+  if (dryRun) {
+    const problem = await deps.inspectRepositoryPath(entry.path);
+    if (problem !== null) {
+      return { ...failure('repository', key, PATH_PROBLEM_REASON[problem]), kind: 'repository' };
+    }
+    claimedPaths.set(canonical, key);
+    return { kind: 'repository', key, decision: stale ? 'recreate' : 'create' };
   }
+
   claimedPaths.set(canonical, key);
   const decision = stale ? 'recreate' : 'create';
-  if (dryRun) return { kind: 'repository', key, decision };
-
   let created: Repository;
   try {
     created = await deps.repositories.registerRepository(entry.path);
   } catch (error) {
+    // The error's message is never logged (R9); the name and the inspector's own wording are.
+    const problem = await deps.inspectRepositoryPath(entry.path).catch(() => null);
+    if (problem !== null) return { ...failure('repository', key, PATH_PROBLEM_REASON[problem]), kind: 'repository' };
     const name = error instanceof Error ? error.name : 'unknown';
     return { ...failure('repository', key, `registration refused (${name})`), kind: 'repository' };
   }

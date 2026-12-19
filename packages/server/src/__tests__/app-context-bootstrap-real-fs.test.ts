@@ -8,6 +8,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createAppContext, createTestContext, shutdownAppContext, type AppContext } from '../app-context.js';
+import { getConfigDir } from '../lib/config.js';
 import { serverConfig } from '../lib/server-config.js';
 import { assertRealFs } from './utils/memfs-detection.js';
 import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.js';
@@ -21,10 +22,14 @@ describe('bootstrap config call site (createAppContext only)', () => {
   const endpointId = '7c1f0d1e-2a3b-4c5d-8e9f-001122334455';
   const originalFile = serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE;
   const originalDryRun = serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN;
+  let originalHome: string | undefined;
 
   beforeEach(async () => {
     await assertRealFs('app-context-bootstrap-real-fs');
     workDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'app-context-bootstrap-')));
+    // createAppContext touches the config dir (legacy message-file rename): keep it off the operator's.
+    originalHome = process.env.AGENT_CONSOLE_HOME;
+    process.env.AGENT_CONSOLE_HOME = path.join(workDir, 'agent-console-home');
     scratch = await createScratchGitRepo({ parentDir: workDir, initialCommit: false });
     const secretPath = path.join(workDir, 'secret');
     configPath = path.join(workDir, 'bootstrap.yaml');
@@ -48,6 +53,8 @@ describe('bootstrap config call site (createAppContext only)', () => {
   });
 
   afterEach(async () => {
+    if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+    else process.env.AGENT_CONSOLE_HOME = originalHome;
     Object.assign(serverConfig, {
       AGENT_CONSOLE_BOOTSTRAP_FILE: originalFile,
       AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: originalDryRun,
@@ -65,6 +72,7 @@ describe('bootstrap config call site (createAppContext only)', () => {
 
     appContext = await createAppContext({ dbPath: ':memory:' });
 
+    expect(getConfigDir().startsWith(workDir)).toBe(true);
     expect((await appContext.db.selectFrom('repositories').select('path').execute()).map((r) => r.path)).toEqual([scratch.dir]);
     expect(await appContext.inboundWebhookEndpointRepository.findWithSecretById(endpointId)).not.toBeNull();
     expect(await appContext.db.selectFrom('bootstrap_bindings').select('key').execute()).toEqual([{ key: 'app' }]);

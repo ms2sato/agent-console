@@ -39,7 +39,7 @@ PR 1 implements only the "do" cells marked without a PR number. The cells marked
 - **R5** In the database but no longer in the config: one info line, nothing deleted, the binding kept.
 - **R6** A resource with no binding and no key match is never touched.
 - **R7** A failed entry is logged and skipped together with what depends on it; the other entries proceed.
-- **R8** Dry run: the same decisions, logged as `would create` / `exists` / `would recreate`, with no write of any kind (no database row, no file, no worktree).
+- **R8** Dry run: the same decisions, logged as `would create` / `exists` / `would recreate` / `would adopt` (adopting an already registered repository by its path writes a binding row, so it has its own word), with no write of any kind (no database row, no file, no worktree).
 - **R9** Logs carry keys, ids, kinds and counts only: never the file's content, a prompt, an instruction or a secret.
 
 Keys match `^[a-z0-9][a-z0-9._-]{0,63}$` and are unique per kind. Empty lists and an absent section are valid and do nothing. The env var unset means the feature is off, with no log line.
@@ -113,3 +113,8 @@ At the end of `createAppContext`, after the inbound integration is initialised, 
 - Log levels: `exists` / `created` / `adopted` info, `recreated` / `entry skipped` warn, `entry failed` and `config rejected` error. A rejected config logs a fixed phrase naming the failing field (for example `repositories[0].path: path must be absolute`), never a value. An unknown field is named by its key.
 - Logs name no repository path. The one path a line may carry is a secret file's, inside a failure reason.
 - A dry run reads the secret files and checks repository paths without registering (registration itself is skipped), so it reports the same failures a real run would.
+
+## 9. Known limits
+
+- **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
+- **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.
