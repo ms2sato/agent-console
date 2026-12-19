@@ -45,6 +45,11 @@ const LEFTOVER_BRANCH_REASON =
   'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
 /** git refused to attach a worktree to the old branch (for example it is checked out elsewhere). */
 const REUSE_REFUSED_REASON = 'the existing branch could not be attached to a new worktree';
+/** The old worktree or branch is in a state that is not this entry's to reuse: nothing was changed. */
+const REUSE_BLOCKED_REASON =
+  'the old worktree or branch cannot be reused (checked out elsewhere, not recorded here, or a session already uses it)';
+/** The session was made on its old worktree but the request failed. */
+const WORKTREE_REUSE_REFUSED_REASON = 'a session could not be created on the old worktree';
 
 /** What `createSession` is asked to make: one worktree session with its first prompt. */
 export interface BootstrapCreateSessionInput {
@@ -64,9 +69,26 @@ export interface BootstrapCreateSessionInput {
    * session's old branch is still there.
    */
   reuseBranch?: boolean;
+  /**
+   * Create the session on this existing worktree (the old one, kept when its session was ended) instead
+   * of making a worktree: the same session request `POST /api/sessions` makes, no git call, no setup
+   * command.
+   */
+  reuseWorktreePath?: string;
   /** Set for a child session: the parent's session and agent worker. */
   parent?: { sessionId: string; workerId: string };
 }
+
+/**
+ * Where the old session's work is, for an entry whose binding exists and whose session is gone (R4),
+ * looked at in this order: a worktree that can take a new session, a local branch that nothing has
+ * checked out, no branch at all, or something that cannot be reused.
+ */
+export type BootstrapOldWork =
+  | { kind: 'worktree'; path: string }
+  | { kind: 'branch' }
+  | { kind: 'none' }
+  | { kind: 'blocked' };
 
 export type BootstrapResolvedAgent =
   | { ok: true; agentId?: string; embeddedAgentId?: string }
@@ -92,6 +114,8 @@ export interface BootstrapSessionDeps {
   };
   /** Whether a local branch of that name exists in the repository (a read). */
   branchExists(repoPath: string, branch: string): Promise<boolean>;
+  /** R4: what is left of a deleted session's work (reads only). */
+  locateOldWork(repository: Repository, branch: string): Promise<BootstrapOldWork>;
   resolveAgent(agentId: string | undefined, repository: Repository): BootstrapResolvedAgent;
   /** Create the worktree and the session; `ok: false` after the creation step's own rollback. */
   createSession(
@@ -122,11 +146,19 @@ interface PassContext {
   entries: BootstrapEntryResult[];
 }
 
+interface EntryExtra {
+  resourceId?: string;
+  reason?: string;
+  branchReused?: boolean;
+  worktreeReused?: boolean;
+  orchestratorMarkFailed?: boolean;
+}
+
 function result(
   kind: 'session' | 'timer',
   key: string,
   decision: BootstrapDecision,
-  extra: { resourceId?: string; reason?: string; branchReused?: boolean } = {},
+  extra: EntryExtra = {},
 ): BootstrapEntryResult {
   return {
     kind,
@@ -134,6 +166,8 @@ function result(
     decision,
     ...(extra.resourceId !== undefined ? { resourceId: extra.resourceId } : {}),
     ...(extra.branchReused === true ? { branchReused: true } : {}),
+    ...(extra.worktreeReused === true ? { worktreeReused: true } : {}),
+    ...(extra.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
   };
 }
@@ -141,7 +175,7 @@ function result(
 function sessionResult(
   key: string,
   decision: BootstrapDecision,
-  extra: { resourceId?: string; reason?: string; branchReused?: boolean } = {},
+  extra: EntryExtra = {},
 ): SessionOutcome {
   return { ...result('session', key, decision, extra), kind: 'session' };
 }
@@ -195,6 +229,18 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   // R2: a bound session that exists in any state is left exactly as it is.
   const binding = await deps.bindings.find('session', key);
   if (binding !== null && (await deps.sessions.sessionExists(binding.resourceId))) {
+    // The mark is applied at creation only: one that is not there now is left as it is, and said so.
+    const repoId = repositoryResult.resourceId;
+    const markedNow =
+      repoId === undefined
+        ? true
+        : (deps.repositories.getRepository(repoId)?.orchestratorSessionIds ?? []).includes(binding.resourceId);
+    if (node.orchestrator && !markedNow) {
+      ctx.logger.info(
+        { kind: 'session', key, resourceId: binding.resourceId },
+        'Bootstrap: orchestrator mark absent, not changed',
+      );
+    }
     return sessionResult(key, 'exists', { resourceId: binding.resourceId });
   }
   // R4: a binding whose session is gone is handled like no binding, except for the decision name.
@@ -235,14 +281,23 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   const agent = deps.resolveAgent(entry.agent, repository);
   if (!agent.ok) return sessionResult(key, 'failed', { reason: 'agent not found' });
 
-  // No session uses the branch. A branch that exists is a leftover. With no binding it is somebody
-  // else's (R6): the entry fails and the branch is untouched. With a binding (R4) it is this entry's own
-  // old branch, and the new worktree is attached to it, so the work continues from its tip.
-  const branchIsThere = await deps.branchExists(repository.path, entry.branch);
-  if (branchIsThere && !stale) {
-    return sessionResult(key, 'failed', { reason: LEFTOVER_BRANCH_REASON });
+  // No session uses the branch. With no binding, a branch that exists is somebody else's (R6): the entry
+  // fails and the branch is untouched. With a binding (R4) the old work is reused, in this order: the
+  // old worktree (its session was only ended), else the old branch (its worktree was deleted), else the
+  // entry starts from `baseBranch` as the first time. Anything else is not this entry's to touch.
+  let reuseBranch = false;
+  let reuseWorktreePath: string | undefined;
+  if (!stale) {
+    if (await deps.branchExists(repository.path, entry.branch)) {
+      return sessionResult(key, 'failed', { reason: LEFTOVER_BRANCH_REASON });
+    }
+  } else {
+    const oldWork = await deps.locateOldWork(repository, entry.branch);
+    if (oldWork.kind === 'blocked') return sessionResult(key, 'failed', { reason: REUSE_BLOCKED_REASON });
+    if (oldWork.kind === 'worktree') reuseWorktreePath = oldWork.path;
+    if (oldWork.kind === 'branch') reuseBranch = true;
   }
-  const reuseBranch = branchIsThere;
+  const reuseExtra = { branchReused: reuseBranch, worktreeReused: reuseWorktreePath !== undefined };
 
   let parentLink: { sessionId: string; workerId: string } | undefined;
   if (parent !== undefined && parent.resourceId !== undefined) {
@@ -257,7 +312,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     parentLink = { sessionId: live.id, workerId: agentWorker.id };
   }
 
-  if (ctx.dryRun) return sessionResult(key, decision, { branchReused: reuseBranch });
+  if (ctx.dryRun) return sessionResult(key, decision, reuseExtra);
 
   const onCreate = entry.prompts?.onCreate;
   const initialPrompt =
@@ -275,33 +330,49 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     ...(agent.embeddedAgentId !== undefined ? { embeddedAgentId: agent.embeddedAgentId } : {}),
     ...(entry.model !== undefined ? { model: entry.model } : {}),
     ...(reuseBranch ? { reuseBranch: true } : {}),
+    ...(reuseWorktreePath !== undefined ? { reuseWorktreePath } : {}),
     ...(initialPrompt !== undefined ? { initialPrompt } : {}),
     ...(parentLink !== undefined ? { parent: parentLink } : {}),
   });
   if (!created.ok) {
     return sessionResult(key, 'failed', {
-      reason: created.reason ?? (reuseBranch ? REUSE_REFUSED_REASON : 'worktree creation failed'),
+      reason:
+        created.reason ??
+        (reuseWorktreePath !== undefined
+          ? WORKTREE_REUSE_REFUSED_REASON
+          : reuseBranch
+            ? REUSE_REFUSED_REASON
+            : 'worktree creation failed'),
     });
   }
 
-  // The mark comes before the binding: when the binding write fails, the next start adopts this session
-  // without marking it, so a mark applied after that point would be lost.
-  if (node.orchestrator) {
-    try {
-      await deps.repositories.addOrchestratorSession(repositoryId, created.sessionId);
-    } catch {
-      ctx.logger.warn({ kind: 'session', key, resourceId: created.sessionId }, 'Bootstrap: orchestrator mark failed');
-    }
-  }
-
+  // The binding comes first, straight after the creation: nothing that can fail after this point (the
+  // mark, the timers, the children) can leave a running session without it.
   if (!(await writeBinding(ctx, 'session', key, created.sessionId, stale))) {
-    // The session is complete and running; the next start finds it by repository and branch (adopt).
+    // The session is complete and running; the next start finds it by repository and branch (adopt). An
+    // adopted session is not marked, so the mark of this one is not applied.
     return sessionResult(key, 'failed', {
       resourceId: created.sessionId,
       reason: 'session created, but the binding could not be written',
     });
   }
-  return sessionResult(key, decision, { resourceId: created.sessionId, branchReused: reuseBranch });
+
+  // The mark is applied once, here. A failure keeps the session and its binding and does not stop the
+  // rest of the entry; it is not retried.
+  let orchestratorMarkFailed = false;
+  if (node.orchestrator) {
+    try {
+      await deps.repositories.addOrchestratorSession(repositoryId, created.sessionId);
+    } catch {
+      orchestratorMarkFailed = true;
+      ctx.logger.warn({ kind: 'session', key, resourceId: created.sessionId }, 'Bootstrap: orchestrator mark failed');
+    }
+  }
+  return sessionResult(key, decision, {
+    resourceId: created.sessionId,
+    ...reuseExtra,
+    orchestratorMarkFailed,
+  });
 }
 
 async function applyTimer(

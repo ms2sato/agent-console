@@ -277,19 +277,53 @@ describe('bootstrap session pass against the real services', () => {
     expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
   });
 
-  it('a session removed with End Session (worktree kept) cannot be re-created onto its branch: git refuses, the entry fails and nothing changes', async () => {
+  it('End Session keeps the worktree: the next run starts the new session on that same worktree, file still there, no second worktree', async () => {
     const { h, sessionId } = await firstRun();
     const oldPath = (ctx.sessionManager.getSession(sessionId) as unknown as { locationPath: string }).locationPath;
+    await writeFile(path.join(oldPath, 'uncommitted.txt'), 'not committed\n');
     await ctx.sessionManager.forceDeleteSession(sessionId);
     const worktreesBefore = await source.git(['worktree', 'list', '--porcelain']);
 
     await runPass(h);
 
-    expect(logs.find((l) => l.msg === 'Bootstrap: entry failed' && l.obj.key === 'watch')?.obj.reason).toBe(
-      'the existing branch could not be attached to a new worktree',
-    );
+    // This test fails if step (i) of R4 is skipped: the pass would then try to attach the branch to a new
+    // worktree, git would refuse (the branch is checked out in the old one), and the entry would fail.
+    expect(logs.filter((l) => l.msg === 'Bootstrap: entry failed')).toEqual([]);
+    const recreated = logs.find((l) => l.msg === 'Bootstrap: recreated' && l.obj.key === 'watch');
+    expect(recreated?.obj.worktreeReused).toBe(true);
+    expect(recreated?.obj.branchReused).toBeUndefined();
+    const newSessionId = recreated!.obj.resourceId as string;
+    expect(newSessionId).not.toBe(sessionId);
+    const newSession = ctx.sessionManager.getSession(newSessionId) as unknown as { locationPath: string };
+    expect(newSession.locationPath).toBe(oldPath);
+    expect(await readFile(path.join(oldPath, 'uncommitted.txt'), 'utf8')).toBe('not committed\n');
     expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
-    expect((await stat(oldPath)).isDirectory()).toBe(true);
-    expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
+    const binding = await new SqliteBootstrapBindingRepository(ctx.db).find('session', 'watch');
+    expect(binding?.resourceId).toBe(newSessionId);
+    // The prompt of the entry is sent again, as for any recreated session.
+    expect(await promptFilesCarryingPrompt()).toBe(1);
+  });
+
+  it('a different session already sits on the old worktree: the entry fails, the binding keeps the old id, that session is untouched', async () => {
+    const { h, sessionId } = await firstRun();
+    const oldPath = (ctx.sessionManager.getSession(sessionId) as unknown as { locationPath: string }).locationPath;
+    await ctx.sessionManager.forceDeleteSession(sessionId);
+    // A person starts their own session in that directory (a quick session: it does not carry the branch,
+    // so the by-branch adoption does not see it, and only the path check does).
+    const owner = ctx.userMode.authenticate(() => undefined)!;
+    const human = await ctx.sessionManager.createSession(
+      { type: 'quick', locationPath: oldPath, agentId: 'claude-code' },
+      { createdBy: owner.id },
+    );
+    const worktreesBefore = await source.git(['worktree', 'list', '--porcelain']);
+
+    await runPass(h);
+
+    expect(logs.find((l) => l.msg === 'Bootstrap: entry failed' && l.obj.key === 'watch')).toBeDefined();
+    const binding = await new SqliteBootstrapBindingRepository(ctx.db).find('session', 'watch');
+    expect(binding?.resourceId).toBe(sessionId);
+    expect((await ctx.sessionRepository.findAllSessionRefs()).map((r) => r.id)).toEqual([human.id]);
+    expect(ctx.sessionManager.getSession(human.id)).toBeDefined();
+    expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
   });
 });

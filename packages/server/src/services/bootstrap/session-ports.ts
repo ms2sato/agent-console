@@ -4,6 +4,8 @@
  * services. It holds no rule of its own.
  */
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
+import { stat } from 'node:fs/promises';
+import { canonicalPath } from '../../lib/canonical-path.js';
 import { gitRefExists } from '../../lib/git.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
 import type { SessionRepository } from '../../repositories/session-repository.js';
@@ -14,6 +16,24 @@ import type { UserMode } from '../user-mode.js';
 import type { WorktreeService } from '../worktree-service.js';
 import type { CreateWorktreeWithSessionFn } from '../worktree-creation-service.js';
 import type { BootstrapSessionDeps } from './apply-sessions.js';
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether any session, running or paused, is located at `path` (compared by canonical path). */
+async function sessionExistsAtPath(sessionManager: SessionManager, path: string): Promise<boolean> {
+  const wanted = await canonicalPath(path);
+  const sessions = [...sessionManager.getAllSessions(), ...(await sessionManager.getAllPausedSessions())];
+  for (const session of sessions) {
+    if ((await canonicalPath(session.locationPath)) === wanted) return true;
+  }
+  return false;
+}
 
 /** The base branch used when neither the entry nor the repository names one (as `delegate_to_worktree`). */
 const FALLBACK_BASE_BRANCH = 'main';
@@ -51,6 +71,22 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
     },
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
+    locateOldWork: async (repository, branch) => {
+      // Registered worktrees only (agent-console's worktree table) plus the main one, with the branch git
+      // reports for each. A listing that failed says nothing, so it is not read as "nothing there".
+      const { worktrees, pathStatus } = await worktreeService.listWorktrees(repository.path, repository.id);
+      if (pathStatus !== 'ok') return { kind: 'blocked' };
+      const holders = worktrees.filter((worktree) => worktree.branch === branch);
+      if (holders.length > 1) return { kind: 'blocked' };
+      const holder = holders[0];
+      if (holder !== undefined) {
+        if (holder.isMain || !(await isDirectory(holder.path)) || (await sessionExistsAtPath(sessionManager, holder.path))) {
+          return { kind: 'blocked' };
+        }
+        return { kind: 'worktree', path: holder.path };
+      }
+      return (await gitRefExists(`refs/heads/${branch}`, repository.path)) ? { kind: 'branch' } : { kind: 'none' };
+    },
     resolveAgent: (agentId, repository) => {
       if (agentId === undefined) {
         return { ok: true, agentId: repository.defaultAgentId ?? CLAUDE_CODE_AGENT_ID };
@@ -65,6 +101,30 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
       // The session belongs to the server's own user (single-user mode only, B3).
       const owner = source.userMode.authenticate(() => undefined);
       if (owner === null) return { ok: false, reason: 'the server user could not be resolved' };
+      if (input.reuseWorktreePath !== undefined) {
+        // The same session request `POST /api/sessions` makes, on the worktree that is still there.
+        try {
+          const session = await sessionManager.createSession(
+            {
+              type: 'worktree',
+              repositoryId: input.repositoryId,
+              worktreeId: input.branch,
+              locationPath: input.reuseWorktreePath,
+              agentId: input.agentId,
+              embeddedAgentId: input.embeddedAgentId,
+              model: input.model,
+              initialPrompt: input.initialPrompt,
+              title: input.title,
+              parentSessionId: input.parent?.sessionId,
+              parentWorkerId: input.parent?.workerId,
+            },
+            { createdBy: owner.id },
+          );
+          return { ok: true, sessionId: session.id };
+        } catch {
+          return { ok: false };
+        }
+      }
       // Reusing the old branch: no base branch at all (`git worktree add <path> <branch>`), so git cannot
       // create or move a branch, and no fetch. A new branch starts from the entry's, else the default one.
       const baseBranch = input.reuseBranch === true

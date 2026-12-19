@@ -25,6 +25,10 @@ export interface BootstrapEntryResult {
   resourceId?: string;
   /** A re-created session that was attached to its old, still existing branch instead of a new one. */
   branchReused?: boolean;
+  /** A re-created session that was started on its old, still existing worktree. */
+  worktreeReused?: boolean;
+  /** The entry's session was made, but its Orchestrator mark could not be applied (not retried). */
+  orchestratorMarkFailed?: boolean;
   /** Why an entry failed, was skipped or was deferred. A fixed phrase; see the module comment. */
   reason?: string;
 }
@@ -59,6 +63,8 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     key: entry.key,
     ...(entry.resourceId !== undefined ? { resourceId: entry.resourceId } : {}),
     ...(entry.branchReused === true ? { branchReused: true } : {}),
+    ...(entry.worktreeReused === true ? { worktreeReused: true } : {}),
+    ...(entry.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
   };
   switch (entry.decision) {
     case 'exists':

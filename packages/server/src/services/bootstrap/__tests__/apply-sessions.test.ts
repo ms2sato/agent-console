@@ -58,6 +58,10 @@ class FakeWorld {
   orchestratorMarks: Array<{ repositoryId: string; sessionId: string }> = [];
   failCreate = false;
   failMark = false;
+  /** Called inside the mark step, so a test can look at what exists at that moment. */
+  onMark: (() => Promise<void>) | null = null;
+  /** Old worktrees by branch: where a session of that branch can continue. `blocked` stands for any refusal. */
+  worktrees = new Map<string, { path: string; blocked?: boolean }>();
   /** Workers a newly created session gets; the default is one agent worker. */
   newSessionWorkers: Array<{ type: string }> = [{ type: 'agent' }];
   private counter = 0;
@@ -71,9 +75,17 @@ class FakeWorld {
       repositories: {
         getRepository: (id) =>
           id === REPO_ID || id === OTHER_REPO_ID
-            ? ({ id, name: id, path: id === REPO_ID ? '/srv/app' : '/srv/lib', setupCommand: null, defaultAgentId: null } as unknown as Repository)
+            ? ({
+                id,
+                name: id,
+                path: id === REPO_ID ? '/srv/app' : '/srv/lib',
+                setupCommand: null,
+                defaultAgentId: null,
+                orchestratorSessionIds: this.orchestratorMarks.filter((m) => m.repositoryId === id).map((m) => m.sessionId),
+              } as unknown as Repository)
             : undefined,
         addOrchestratorSession: async (repositoryId, sessionId) => {
+          await this.onMark?.();
           if (this.failMark) throw new Error('mark refused');
           this.orchestratorMarks.push({ repositoryId, sessionId });
         },
@@ -88,6 +100,11 @@ class FakeWorld {
         },
       },
       branchExists: async (_repoPath, branch) => this.branches.has(branch),
+      locateOldWork: async (_repository, branch) => {
+        const worktree = this.worktrees.get(branch);
+        if (worktree !== undefined) return worktree.blocked === true ? { kind: 'blocked' } : { kind: 'worktree', path: worktree.path };
+        return this.branches.has(branch) ? { kind: 'branch' } : { kind: 'none' };
+      },
       resolveAgent: (agentId) => {
         if (agentId === undefined) return { ok: true, agentId: 'claude-code' };
         if (agentId === 'unknown-agent') return { ok: false };
@@ -489,8 +506,8 @@ describe('runBootstrapSessions', () => {
       expect(failed?.obj.reason).toBe('session created, but the binding could not be written');
       expect(failed?.obj.resourceId).toBe('session-1');
       expect(await bindingOf('session', 'watch')).toBeNull();
-      // The mark came before the binding, so it is not lost to the adoption that follows.
-      expect(world.orchestratorMarks).toEqual([{ repositoryId: REPO_ID, sessionId: 'session-1' }]);
+      // The binding is written before the mark, so a failed binding leaves nothing marked.
+      expect(world.orchestratorMarks).toEqual([]);
 
       bindings.failCreateFor = null;
       await run([session({ orchestrator: true, prompts: { onCreate: PROMPT } })]);
@@ -498,7 +515,137 @@ describe('runBootstrapSessions', () => {
       expect(world.created).toHaveLength(1);
       expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
       expect(entryLine('Bootstrap: adopted', 'watch')?.obj.resourceId).toBe('session-1');
-      expect(world.orchestratorMarks).toHaveLength(1);
+      expect(world.orchestratorMarks).toEqual([]);
+    });
+
+    it('the binding exists and points at the new session when the mark step runs', async () => {
+      let seen: string | null | undefined;
+      world.onMark = async () => {
+        seen = (await bindingOf('session', 'watch'))?.resourceId ?? null;
+      };
+
+      await run([session({ orchestrator: true })]);
+
+      expect(seen).toBe('session-1');
+    });
+
+    it('the binding exists and points at the new session when the mark step throws', async () => {
+      world.failMark = true;
+
+      await run([session({ orchestrator: true })]);
+
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+    });
+
+    it('a failed mark does not stop the timers and the children of the entry, and is reported as orchestratorMarkFailed on a created entry', async () => {
+      world.failMark = true;
+
+      await run([
+        session({
+          orchestrator: true,
+          timers: [{ key: 'hourly', intervalSeconds: 60, action: ACTION }],
+          children: [{ key: 'helper', branch: 'ops/helper' }],
+        }),
+      ]);
+
+      expect(lines('Bootstrap: orchestrator mark failed')).toHaveLength(1);
+      expect(lines('Bootstrap: created').find((l) => l.obj.key === 'watch')?.obj.orchestratorMarkFailed).toBe(true);
+      expect(timers.listTimers()).toHaveLength(1);
+      expect((await bindingOf('session', 'helper'))?.resourceId).toBe('session-2');
+      expect(entryLine('Bootstrap: entry failed', 'watch')).toBeUndefined();
+    });
+
+    it('an existing session with orchestrator: true and no mark is not marked: one info line, no call to the mark', async () => {
+      await run([session({ orchestrator: true })]);
+      world.orchestratorMarks = [];
+      let calls = 0;
+      world.onMark = async () => {
+        calls += 1;
+      };
+      logs.length = 0;
+
+      await run([session({ orchestrator: true })]);
+
+      expect(calls).toBe(0);
+      expect(lines('Bootstrap: orchestrator mark absent, not changed')).toHaveLength(1);
+      expect(lines('Bootstrap: orchestrator mark absent, not changed')[0]!.level).toBe('info');
+    });
+
+    it('an existing session that is marked logs no mark line', async () => {
+      await run([session({ orchestrator: true })]);
+      logs.length = 0;
+
+      await run([session({ orchestrator: true })]);
+
+      expect(lines('Bootstrap: orchestrator mark absent, not changed')).toEqual([]);
+    });
+  });
+
+  describe('R4 on the old worktree', () => {
+    it('(i) the worktree is still there: the session is made on that path, no branch is attached, reported worktreeReused', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.worktrees.set('ops/watch', { path: '/wt/old' });
+      world.created = [];
+
+      await run([session()]);
+
+      expect(world.created).toHaveLength(1);
+      expect(world.created[0]!.reuseWorktreePath).toBe('/wt/old');
+      expect(world.created[0]!.reuseBranch).toBeUndefined();
+      const recreated = lines('Bootstrap: recreated')[0]!;
+      expect(recreated.obj.worktreeReused).toBe(true);
+      expect(recreated.obj.branchReused).toBeUndefined();
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-2');
+    });
+
+    it('(i) takes precedence over (ii): worktree and branch both there, the worktree is used', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.worktrees.set('ops/watch', { path: '/wt/old' });
+      expect(world.branches.has('ops/watch')).toBe(true);
+      world.created = [];
+
+      await run([session()]);
+
+      expect(world.created[0]!.reuseWorktreePath).toBe('/wt/old');
+    });
+
+    it('(iv) a worktree that cannot be reused fails the entry, the binding keeps the old id, nothing is created', async () => {
+      await run([session({ timers: [{ key: 'hourly', intervalSeconds: 60, action: ACTION }], children: [{ key: 'helper', branch: 'ops/helper' }] })]);
+      world.sessions.delete('session-1');
+      world.worktrees.set('ops/watch', { path: '/wt/old', blocked: true });
+      world.created = [];
+
+      await run([session({ timers: [{ key: 'hourly', intervalSeconds: 60, action: ACTION }], children: [{ key: 'helper', branch: 'ops/helper' }] })]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toContain('cannot be reused');
+      expect(world.created).toEqual([]);
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+    });
+
+    it('a request refused on the old worktree fails the entry with a fixed reason', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.worktrees.set('ops/watch', { path: '/wt/old' });
+      world.failCreate = true;
+
+      await run([session()]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('a session could not be created on the old worktree');
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+    });
+
+    it('dry run reports the same decision with worktreeReused and writes nothing', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.worktrees.set('ops/watch', { path: '/wt/old' });
+      world.created = [];
+
+      await run([session()], { dryRun: true });
+
+      expect(lines('Bootstrap: would recreate')[0]!.obj.worktreeReused).toBe(true);
+      expect(world.created).toEqual([]);
     });
   });
 
