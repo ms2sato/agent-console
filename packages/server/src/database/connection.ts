@@ -246,7 +246,7 @@ export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH):
  * migration function's own `PRAGMA user_version = N` and the dispatch guards
  * stay literal: they ARE the migrations.
  */
-export const LATEST_SCHEMA_VERSION = 57;
+export const LATEST_SCHEMA_VERSION = 58;
 
 /**
  * Run database migrations based on PRAGMA user_version.
@@ -491,6 +491,10 @@ async function runMigrations(database: Kysely<Database>, dbPath: string): Promis
 
   if (currentVersion < 57) {
     await migrateToV57(database);
+  }
+
+  if (currentVersion < 58) {
+    await migrateToV58(database);
   }
 }
 
@@ -4051,4 +4055,32 @@ export async function migrateToV57(database: Kysely<Database>): Promise<void> {
   });
 
   logger.info('Migration to v57 completed');
+}
+
+/**
+ * Migration v58: Add the nullable `fire_at` column to `timers` -- the one-shot timer.
+ *
+ * NULL means a repeating timer, which is every existing row. A non-NULL value is a one-shot timer's
+ * fire time (UTC, ISO 8601 with Z); its `interval_seconds` is stored as 0 and never read. No
+ * backfill, no table rebuild.
+ *
+ * Owner-approved DDL:
+ * ```sql
+ * ALTER TABLE timers ADD COLUMN fire_at TEXT;
+ * PRAGMA user_version = 58;
+ * ```
+ *
+ * @internal Exported for testing.
+ */
+export async function migrateToV58(database: Kysely<Database>): Promise<void> {
+  logger.info('Running migration to v58: Adding timers.fire_at');
+
+  // One transaction: the column and the version stamp commit together, so an interrupted run cannot
+  // leave `fire_at` added at user_version 57 (a rerun would fail on a duplicate column).
+  await database.transaction().execute(async (trx) => {
+    await sql`ALTER TABLE timers ADD COLUMN fire_at TEXT`.execute(trx);
+    await sql`PRAGMA user_version = 58`.execute(trx);
+  });
+
+  logger.info('Migration to v58 completed');
 }

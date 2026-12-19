@@ -1,0 +1,23 @@
+import { describe, it, expect } from 'bun:test';
+import { toOnceDeliveryOutcome } from '../timer-delivery-outcome.js';
+
+describe('toOnceDeliveryOutcome', () => {
+  it('maps an accepted delivery to delivered', () => {
+    expect(toOnceDeliveryOutcome({ ok: true })).toBe('delivered');
+  });
+
+  it('maps a deferred delivery (stored for the resume digest) to delivered', () => {
+    expect(toOnceDeliveryOutcome({ ok: true, deferred: true })).toBe('delivered');
+  });
+
+  it('maps not-found to gone', () => {
+    expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason: 'not-found' })).toBe('gone');
+  });
+
+  it.each(['pty-inactive', 'pty-write-failed', 'embedded-delivery-failed', 'unsupported-worker', 'deferral-failed'] as const)(
+    'maps %s to retry',
+    (reason) => {
+      expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason })).toBe('retry');
+    },
+  );
+});

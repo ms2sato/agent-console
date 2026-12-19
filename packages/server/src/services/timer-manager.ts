@@ -1,4 +1,4 @@
-import type { TimerInfo } from '@agent-console/shared';
+import type { IntervalTimerInfo, OnceTimerInfo, TimerInfo } from '@agent-console/shared';
 import type { TimerRepository } from '../repositories/timer-repository.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -9,14 +9,126 @@ export const MAX_INTERVAL_SECONDS = 86400;
 export const MAX_TIMERS_PER_SESSION = 20;
 export const MIN_BACKOFF_FACTOR = 1;
 export const MAX_BACKOFF_FACTOR = 10;
+export const MIN_ONCE_LEAD_SECONDS = 10;
+export const MAX_ONCE_LEAD_DAYS = 366;
+/**
+ * The longest single `setTimeout` wait. A delay above 2^31-1 ms (24.8 days) makes the runtime fire at
+ * once, so a one-shot farther out than this re-arms on each wake and compares the wall clock.
+ */
+export const MAX_ARM_MS = 24 * 60 * 60 * 1000;
+/** A one-shot that fires this long or longer after its `fireAt` is reported as late. */
+export const LATE_THRESHOLD_MS = 60 * 1000;
+/** The wait before the next delivery attempt of a one-shot whose last attempt asked for a retry. */
+export const ONCE_RETRY_MS = 60 * 1000;
 
-interface StoredTimer {
-  info: TimerInfo;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const FIRE_AT_FORMAT_ERROR =
+  'fireAt must be an ISO 8601 date and time with Z or an offset, for example 2027-01-05T09:00:00+09:00.';
+const FIRE_AT_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+export const ONCE_TIMER_RESET_REFUSED = 'A one-shot timer cannot be reset. Delete it and create a new one.';
+
+/** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
+export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone';
+
+/** What `onTick` is told besides the timer: a one-shot reports whether it fired 60 s or more after `fireAt`. */
+export interface TimerFire {
+  late: boolean;
+}
+
+interface StoredBase {
   handle: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Set while the owning session is paused; the pending fire's remaining wait. A one-shot ignores
+   * `remainingMs` on resume and recomputes the wait from `fireAt`, so a pause never moves its fire time.
+   */
+  suspended?: { at: string; remainingMs: number };
+}
+
+interface StoredIntervalTimer extends StoredBase {
+  info: IntervalTimerInfo;
   /** Fires since creation, restore or the last reset; runtime state, never persisted. */
   step: number;
-  /** Set while the owning session is paused; the pending fire's remaining wait. */
-  suspended?: { at: string; remainingMs: number };
+}
+
+interface StoredOnceTimer extends StoredBase {
+  info: OnceTimerInfo;
+  /** True from the moment a delivery attempt is handed to `onTick` until its outcome is settled. */
+  inFlight?: boolean;
+}
+
+type StoredTimer = StoredIntervalTimer | StoredOnceTimer;
+
+function isOnce(stored: StoredTimer): stored is StoredOnceTimer {
+  return stored.info.kind === 'once';
+}
+
+/**
+ * Parse a `fireAt` input and check it against the clock: ISO 8601 with `Z` or an offset, a real
+ * calendar date (a parser that rolls 2027-02-30 into March must not pass), at least 10 seconds and at
+ * most 366 days ahead of `nowMs`. Returns the instant as UTC ISO 8601 with `Z`.
+ */
+export function parseFireAt(value: string, nowMs: number): string {
+  const m = FIRE_AT_PATTERN.exec(value);
+  if (!m) {
+    throw new Error(FIRE_AT_FORMAT_ERROR);
+  }
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number) as [
+    number, number, number, number, number,
+  ];
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  const millis = m[7] === undefined ? 0 : Number(m[7].padEnd(3, '0'));
+  const offsetHours = m[9] === undefined ? 0 : Number(m[9]);
+  const offsetMinutes = m[10] === undefined ? 0 : Number(m[10]);
+  const offsetSign = m[8] === '-' ? -1 : 1;
+
+  // Read the digits as UTC wall-clock fields, then check they survive a round trip: a field that rolled
+  // over (day 30 of February, hour 24, second 60) comes back different.
+  const wallMs = Date.UTC(year, month - 1, day, hour, minute, second, millis);
+  const wall = new Date(wallMs);
+  const roundTrips =
+    year >= 100 &&
+    offsetHours <= 23 &&
+    offsetMinutes <= 59 &&
+    wall.getUTCFullYear() === year &&
+    wall.getUTCMonth() === month - 1 &&
+    wall.getUTCDate() === day &&
+    wall.getUTCHours() === hour &&
+    wall.getUTCMinutes() === minute &&
+    wall.getUTCSeconds() === second &&
+    wall.getUTCMilliseconds() === millis;
+  if (!roundTrips) {
+    throw new Error(`fireAt is not a real date: ${value}.`);
+  }
+
+  const instantMs = wallMs - offsetSign * (offsetHours * 60 + offsetMinutes) * 60 * 1000;
+  const leadMs = instantMs - nowMs;
+  if (leadMs < MIN_ONCE_LEAD_SECONDS * 1000) {
+    throw new Error(`fireAt must be at least ${MIN_ONCE_LEAD_SECONDS} seconds in the future.`);
+  }
+  if (leadMs > MAX_ONCE_LEAD_DAYS * DAY_MS) {
+    throw new Error(`fireAt must be within ${MAX_ONCE_LEAD_DAYS} days.`);
+  }
+  return new Date(instantMs).toISOString();
+}
+
+interface CreateTimerCommon {
+  sessionId: string;
+  workerId: string;
+  action: string;
+}
+
+export interface CreateIntervalTimerParams extends CreateTimerCommon {
+  intervalSeconds: number;
+  backoffFactor?: number;
+  maxIntervalSeconds?: number;
+}
+
+export interface CreateOnceTimerParams extends CreateTimerCommon {
+  /** ISO 8601 with Z or an offset; see {@link parseFireAt} */
+  fireAt: string;
 }
 
 /**
@@ -33,25 +145,75 @@ export function computeEffectiveIntervalSeconds(
   return Math.min(Math.ceil(base * factor ** step), max);
 }
 
+/**
+ * The tick callback. An interval timer ignores the return value (a failed tick is only logged). A
+ * one-shot awaits it as the outcome of its delivery attempt; a callback returning nothing counts as
+ * delivered.
+ */
+export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<OnceDeliveryOutcome>;
+
 export class TimerManager {
   private timers = new Map<string, StoredTimer>();
-  private onTick: (timer: TimerInfo) => void;
+  private onTick: TimerTick;
 
   constructor(
-    onTick: (timer: TimerInfo) => void,
+    onTick: TimerTick,
     private repository?: TimerRepository,
   ) {
     this.onTick = onTick;
   }
 
-  createTimer(params: {
-    sessionId: string;
-    workerId: string;
-    intervalSeconds: number;
-    action: string;
-    backoffFactor?: number;
-    maxIntervalSeconds?: number;
-  }): TimerInfo {
+  createTimer(params: CreateIntervalTimerParams): IntervalTimerInfo;
+  createTimer(params: CreateOnceTimerParams): OnceTimerInfo;
+  createTimer(params: CreateIntervalTimerParams | CreateOnceTimerParams): TimerInfo {
+    if ('fireAt' in params) {
+      return this.createOnceTimer(params);
+    }
+    return this.createIntervalTimer(params);
+  }
+
+  private createOnceTimer(params: CreateOnceTimerParams): OnceTimerInfo {
+    const { sessionId, workerId, action } = params;
+    const fireAt = parseFireAt(params.fireAt, Date.now());
+    this.assertSessionHasRoom(sessionId);
+
+    const id = crypto.randomUUID();
+    const info: OnceTimerInfo = {
+      kind: 'once',
+      id,
+      sessionId,
+      workerId,
+      action,
+      createdAt: new Date().toISOString(),
+      fireCount: 0,
+      fireAt,
+      nextFireAt: fireAt,
+    };
+    const stored: StoredOnceTimer = { info, handle: undefined };
+    this.timers.set(id, stored);
+    this.armOnce(stored);
+    if (this.repository) {
+      this.repository
+        .save({ kind: 'once', id, sessionId, workerId, action, createdAt: info.createdAt, fireAt })
+        .catch((err) => {
+          logger.warn({ timerId: id, err }, 'Failed to persist timer, continuing as volatile');
+        });
+    }
+    logger.info({ timerId: id, sessionId, workerId, fireAt }, 'One-shot timer created');
+
+    return { ...info };
+  }
+
+  private assertSessionHasRoom(sessionId: string): void {
+    const sessionTimerCount = this.listTimers(sessionId).length;
+    if (sessionTimerCount >= MAX_TIMERS_PER_SESSION) {
+      throw new Error(
+        `Session ${sessionId} already has ${sessionTimerCount} timers (max ${MAX_TIMERS_PER_SESSION})`
+      );
+    }
+  }
+
+  private createIntervalTimer(params: CreateIntervalTimerParams): IntervalTimerInfo {
     const { sessionId, workerId, intervalSeconds, action } = params;
     const backoffFactor = params.backoffFactor ?? MIN_BACKOFF_FACTOR;
 
@@ -95,15 +257,11 @@ export class TimerManager {
     }
     const maxIntervalSeconds = params.maxIntervalSeconds ?? MAX_INTERVAL_SECONDS;
 
-    const sessionTimerCount = this.listTimers(sessionId).length;
-    if (sessionTimerCount >= MAX_TIMERS_PER_SESSION) {
-      throw new Error(
-        `Session ${sessionId} already has ${sessionTimerCount} timers (max ${MAX_TIMERS_PER_SESSION})`
-      );
-    }
+    this.assertSessionHasRoom(sessionId);
 
     const id = crypto.randomUUID();
-    const info: TimerInfo = {
+    const info: IntervalTimerInfo = {
+      kind: 'interval',
       id,
       sessionId,
       workerId,
@@ -120,6 +278,7 @@ export class TimerManager {
     this.timers.set(id, this.startChain(info));
     if (this.repository) {
       this.repository.save({
+        kind: 'interval',
         id: info.id,
         sessionId: info.sessionId,
         workerId: info.workerId,
@@ -160,12 +319,16 @@ export class TimerManager {
   /**
    * Return a timer to its base interval: the next wait is `intervalSeconds`
    * from now and the backoff starts over. `fireCount` is kept. On a timer
-   * without backoff this simply restarts the wait from now.
+   * without backoff this simply restarts the wait from now. A one-shot has no
+   * interval to return to: resetting it throws.
    */
-  resetTimer(timerId: string): TimerInfo | undefined {
+  resetTimer(timerId: string): IntervalTimerInfo | undefined {
     const stored = this.timers.get(timerId);
     if (!stored) {
       return undefined;
+    }
+    if (isOnce(stored)) {
+      throw new Error(ONCE_TIMER_RESET_REFUSED);
     }
 
     clearTimeout(stored.handle);
@@ -265,7 +428,11 @@ export class TimerManager {
       const { remainingMs } = stored.suspended;
       stored.suspended = undefined;
       delete stored.info.suspendedAt;
-      this.armFire(stored, remainingMs);
+      if (isOnce(stored)) {
+        this.armOnce(stored);
+      } else {
+        this.armFire(stored, remainingMs);
+      }
       count += 1;
     }
     if (count > 0) {
@@ -297,8 +464,39 @@ export class TimerManager {
     }
 
     let restored = 0;
+    const dueOnceTimers: StoredOnceTimer[] = [];
     for (const record of records) {
-      const info: TimerInfo = {
+      const live = options.isSessionLive(record.sessionId);
+
+      if (record.kind === 'once') {
+        const info: OnceTimerInfo = {
+          kind: 'once',
+          id: record.id,
+          sessionId: record.sessionId,
+          workerId: record.workerId,
+          action: record.action,
+          createdAt: record.createdAt,
+          fireCount: 0,
+          fireAt: record.fireAt,
+          nextFireAt: record.fireAt,
+        };
+        const stored: StoredOnceTimer = { info, handle: undefined };
+        this.timers.set(record.id, stored);
+        if (!live) {
+          const at = new Date().toISOString();
+          stored.suspended = { at, remainingMs: 0 };
+          info.suspendedAt = at;
+        } else if (Date.parse(record.fireAt) <= Date.now()) {
+          dueOnceTimers.push(stored);
+        } else {
+          this.armOnce(stored);
+        }
+        restored += 1;
+        continue;
+      }
+
+      const info: IntervalTimerInfo = {
+        kind: 'interval',
         id: record.id,
         sessionId: record.sessionId,
         workerId: record.workerId,
@@ -312,7 +510,7 @@ export class TimerManager {
         nextFireAt: '',
       };
 
-      if (options.isSessionLive(record.sessionId)) {
+      if (live) {
         this.timers.set(record.id, this.startChain(info));
       } else {
         const now = Date.now();
@@ -330,6 +528,12 @@ export class TimerManager {
       restored += 1;
     }
 
+    // A one-shot whose time passed while the server was down fires once, now that every timer is back
+    // in place; reported as late whatever the margin, because the miss was the restart.
+    for (const stored of dueOnceTimers) {
+      this.fireOnce(stored, true);
+    }
+
     if (restored > 0) {
       logger.info({ count: restored }, 'Restored persisted timers');
     }
@@ -343,19 +547,19 @@ export class TimerManager {
    * and only then calls `onTick`, so the tick payload already describes the
    * next wake-up.
    */
-  private startChain(info: TimerInfo): StoredTimer {
-    const stored: StoredTimer = { info, step: 0, handle: undefined };
+  private startChain(info: IntervalTimerInfo): StoredIntervalTimer {
+    const stored: StoredIntervalTimer = { info, step: 0, handle: undefined };
     info.currentIntervalSeconds = info.intervalSeconds;
     this.scheduleNext(stored);
     return stored;
   }
 
-  private scheduleNext(stored: StoredTimer): void {
+  private scheduleNext(stored: StoredIntervalTimer): void {
     this.armFire(stored, stored.info.currentIntervalSeconds * 1000);
   }
 
   /** Arm the pending fire of a chain to run after `delayMs`. */
-  private armFire(stored: StoredTimer, delayMs: number): void {
+  private armFire(stored: StoredIntervalTimer, delayMs: number): void {
     const { info } = stored;
     info.nextFireAt = new Date(Date.now() + delayMs).toISOString();
     stored.handle = setTimeout(() => {
@@ -370,7 +574,108 @@ export class TimerManager {
       );
       this.scheduleNext(stored);
       logger.debug({ timerId: info.id, fireCount: info.fireCount }, 'Timer fired');
-      this.onTick({ ...info });
+      this.onTick({ ...info }, { late: false });
     }, delayMs);
+  }
+
+  /**
+   * Arm a one-shot toward its `fireAt`: wait min(remaining, 24 h), and on each wake compare the wall
+   * clock with `fireAt` -- re-arm if it is not yet due, fire if it is. The wait is recomputed from
+   * `fireAt` every time, so neither a pause nor a restart moves the fire time. An overdue one-shot
+   * (resumed after its time) is armed with a zero wait, so it fires after the caller's current work.
+   */
+  private armOnce(stored: StoredOnceTimer): void {
+    if (stored.inFlight) {
+      return;
+    }
+    const { info } = stored;
+    const waitMs = Math.min(Math.max(0, Date.parse(info.fireAt) - Date.now()), MAX_ARM_MS);
+    stored.handle = setTimeout(() => {
+      const overdueMs = Date.now() - Date.parse(info.fireAt);
+      if (overdueMs < 0) {
+        this.armOnce(stored);
+        return;
+      }
+      this.fireOnce(stored, overdueMs >= LATE_THRESHOLD_MS);
+    }, waitMs);
+  }
+
+  /**
+   * One delivery attempt of a one-shot. The timer stays in memory and in the table while `onTick` runs and
+   * is removed only once the outcome says it was delivered (or can never be: 'gone'). 'retry' keeps it and
+   * arms the next attempt `ONCE_RETRY_MS` later, without a cap: a refused delivery (the worker's PTY
+   * ended while its session stayed live, say) must not lose the timer. While an attempt is in
+   * flight the timer is not armed or attempted again.
+   */
+  private fireOnce(stored: StoredOnceTimer, late: boolean): void {
+    if (stored.inFlight) {
+      return;
+    }
+    const { info } = stored;
+    clearTimeout(stored.handle);
+    stored.handle = undefined;
+    stored.inFlight = true;
+    info.lastFiredAt = new Date().toISOString();
+    info.fireCount = 1;
+    logger.debug({ timerId: info.id, late }, 'One-shot timer fired');
+
+    let result: ReturnType<TimerTick>;
+    try {
+      result = this.onTick({ ...info }, { late });
+    } catch (err) {
+      logger.warn({ timerId: info.id, err }, 'One-shot timer tick threw, will retry');
+      this.settleOnce(stored, 'retry');
+      return;
+    }
+    if (result === undefined) {
+      this.settleOnce(stored, 'delivered');
+      return;
+    }
+    result.then(
+      (outcome) => this.settleOnce(stored, outcome),
+      (err) => {
+        logger.warn({ timerId: info.id, err }, 'One-shot timer tick rejected, will retry');
+        this.settleOnce(stored, 'retry');
+      },
+    );
+  }
+
+  private settleOnce(stored: StoredOnceTimer, outcome: OnceDeliveryOutcome): void {
+    stored.inFlight = false;
+    const { info } = stored;
+    // A delete_timer, session deletion or disposeAll during the attempt wins: the result is ignored.
+    if (this.timers.get(info.id) !== stored) {
+      return;
+    }
+    if (outcome === 'retry') {
+      // A timer paused during the attempt stays suspended; resume recomputes its wait from fireAt.
+      if (!stored.suspended) {
+        stored.handle = setTimeout(() => this.attemptOnce(stored), ONCE_RETRY_MS);
+      }
+      return;
+    }
+    this.timers.delete(info.id);
+    if (outcome === 'gone') {
+      logger.warn(
+        { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
+        'One-shot timer dropped: its worker no longer exists',
+      );
+    }
+    if (this.repository) {
+      this.repository.delete(info.id).catch((err) => {
+        logger.warn({ timerId: info.id, err }, 'Failed to delete persisted one-shot timer');
+      });
+    }
+  }
+
+  /** A later attempt, after a retry wait: late by the same 60 s rule, from the wall clock now. */
+  private attemptOnce(stored: StoredOnceTimer): void {
+    const overdueMs = Date.now() - Date.parse(stored.info.fireAt);
+    if (overdueMs < 0) {
+      // The wall clock moved back during the retry wait: wait out the rest of the time like any arming.
+      this.armOnce(stored);
+      return;
+    }
+    this.fireOnce(stored, overdueMs >= LATE_THRESHOLD_MS);
   }
 }

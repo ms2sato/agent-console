@@ -1,17 +1,28 @@
-/**
- * Domain record for a persisted timer.
- * Matches the fields stored in the timers table (camelCase).
- */
-export interface TimerRecord {
+interface TimerRecordBase {
   id: string;
   sessionId: string;
   workerId: string;
-  intervalSeconds: number;
   action: string;
   createdAt: string;
-  backoffFactor: number;
-  maxIntervalSeconds: number;
 }
+
+/**
+ * Domain record for a persisted timer, told apart by `kind`.
+ * Matches the fields stored in the timers table (camelCase). A one-shot is stored with
+ * `interval_seconds` 0 and the backoff defaults, which are never read; `fire_at` set marks it.
+ */
+export type TimerRecord =
+  | (TimerRecordBase & {
+      kind: 'interval';
+      intervalSeconds: number;
+      backoffFactor: number;
+      maxIntervalSeconds: number;
+    })
+  | (TimerRecordBase & {
+      kind: 'once';
+      /** UTC ISO 8601 with Z */
+      fireAt: string;
+    });
 
 /**
  * Repository interface for timer persistence.

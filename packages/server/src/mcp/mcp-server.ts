@@ -127,6 +127,37 @@ const NO_SHARED_ACCOUNTS: Pick<SharedAccountRegistry, 'isSharedUserId'> = { isSh
  */
 const RUN_PROCESS_WAKEUP_REFUSAL_BELOW_SECONDS = 120;
 
+const TIMER_EXACTLY_ONE_TIMING = 'Give either intervalSeconds or fireAt, not both.';
+const TIMER_BACKOFF_WITH_FIRE_AT = 'backoffFactor and maxIntervalSeconds apply only to an interval timer.';
+
+type TimerTiming =
+  | { kind: 'interval'; intervalSeconds: number }
+  | { kind: 'once'; fireAt: string }
+  | { error: string };
+
+/**
+ * `create_timer` takes exactly one of `intervalSeconds` (a repeating timer) and `fireAt` (a one-shot);
+ * the backoff options belong to the repeating form only. Checked here, not in the zod shape, because
+ * both are optional there.
+ */
+function resolveTimerTiming(input: {
+  intervalSeconds: number | undefined;
+  fireAt: string | undefined;
+  backoffFactor: number | undefined;
+  maxIntervalSeconds: number | undefined;
+}): TimerTiming {
+  const { intervalSeconds, fireAt, backoffFactor, maxIntervalSeconds } = input;
+  if (fireAt !== undefined) {
+    if (intervalSeconds !== undefined) return { error: TIMER_EXACTLY_ONE_TIMING };
+    if (backoffFactor !== undefined || maxIntervalSeconds !== undefined) {
+      return { error: TIMER_BACKOFF_WITH_FIRE_AT };
+    }
+    return { kind: 'once', fireAt };
+  }
+  if (intervalSeconds === undefined) return { error: TIMER_EXACTLY_ONE_TIMING };
+  return { kind: 'interval', intervalSeconds };
+}
+
 /**
  * Bound for the `command` field logged at the Bash permission gate's
  * rejection point (`bash-permission-rule-blocked`). Same local-constant +
@@ -2231,6 +2262,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'create_timer',
     'Create a periodic timer that sends notifications to a worker at specified intervals. ' +
       'Use this to set up recurring callbacks for monitoring tasks, checking CI status, etc. ' +
+      'Give fireAt instead of intervalSeconds for a one-shot timer that fires once at that date and time and is then removed. ' +
       'The worker can be an agent, terminal, or embedded-agent worker. ' +
       'The timer fires an [internal:timer] notification on each tick -- delivered as a PTY write for ' +
       'agent/terminal workers, or as a queued turn for embedded-agent workers. ' +
@@ -2259,7 +2291,15 @@ export function createMcpApp(deps: McpDependencies): Hono {
         .int()
         .min(10, 'Minimum interval is 10 seconds')
         .max(86400, 'Maximum interval is 86400 seconds (24 hours)')
+        .optional()
         .describe('Interval between ticks in seconds (min 10, max 86400); the first wait, and the base the backoff stretches from'),
+      fireAt: z
+        .string()
+        .optional()
+        .describe(
+          'The date and time at which a one-shot timer fires, ISO 8601 with Z or an offset, for example 2027-01-05T09:00:00+09:00. ' +
+            'Give this or intervalSeconds, not both.',
+        ),
       action: z
         .string()
         .min(1, 'Action is required')
@@ -2289,6 +2329,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       sessionId: requestedSessionId,
       workerId: requestedWorkerId,
       intervalSeconds,
+      fireAt,
       action,
       backoffFactor,
       maxIntervalSeconds,
@@ -2300,6 +2341,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
       );
       if (!self.ok) return errorResult(self.error);
       const { sessionId, workerId } = self;
+
+      const timing = resolveTimerTiming({ intervalSeconds, fireAt, backoffFactor, maxIntervalSeconds });
+      if ('error' in timing) return errorResult(timing.error);
 
       try {
         // Validate session and worker exist
@@ -2318,21 +2362,35 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
 
         if (
-          intervalSeconds < RUN_PROCESS_WAKEUP_REFUSAL_BELOW_SECONDS &&
+          timing.kind === 'interval' &&
+          timing.intervalSeconds < RUN_PROCESS_WAKEUP_REFUSAL_BELOW_SECONDS &&
           (backoffFactor === undefined || backoffFactor <= 1) &&
           interactiveProcessManager.listProcesses(sessionId).some((p) => p.status === 'running')
         ) {
-          logger.info({ sessionId, workerId, intervalSeconds }, 'create_timer refused: live run_process');
+          logger.info({ sessionId, workerId, intervalSeconds: timing.intervalSeconds }, 'create_timer refused: live run_process');
           return errorResult(TIMER_REFUSED_PROCESS_RUNNING);
         }
 
         const unschedulable = unschedulableSessionError(sessionId);
         if (unschedulable) return errorResult(unschedulable);
 
+        if (timing.kind === 'once') {
+          const oneShot = timerManager.createTimer({ sessionId, workerId, action, fireAt: timing.fireAt });
+          return textResult({
+            timerId: oneShot.id,
+            sessionId: oneShot.sessionId,
+            workerId: oneShot.workerId,
+            kind: oneShot.kind,
+            action: oneShot.action,
+            fireAt: oneShot.fireAt,
+            nextFireAt: oneShot.nextFireAt,
+          });
+        }
+
         const timer = timerManager.createTimer({
           sessionId,
           workerId,
-          intervalSeconds,
+          intervalSeconds: timing.intervalSeconds,
           action,
           backoffFactor,
           maxIntervalSeconds,
@@ -2360,7 +2418,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
   mcpServer.tool(
     'delete_timer',
-    'Delete a periodic timer. The timer stops firing immediately.',
+    'Delete a timer. The timer stops firing immediately.',
     {
       timerId: z.string().describe('The timer ID returned by create_timer'),
     },
@@ -2616,7 +2674,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
   mcpServer.tool(
     'list_timers',
-    'List active periodic timers. Optionally filter by session ID.',
+    'List active timers. Optionally filter by session ID.',
     {
       sessionId: z.string().optional().describe('Filter timers by session ID'),
     },

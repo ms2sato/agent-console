@@ -1,10 +1,12 @@
 import { describe, expect, it, jest, mock, setSystemTime, spyOn } from 'bun:test';
+import type { TimerInfo } from '@agent-console/shared';
 import {
   formatFieldValue,
   stripControlChars,
   writePtyNotification,
   buildPtyNotificationText,
   buildReplyInstructions,
+  buildTimerNotificationFields,
   extractNotificationSummary,
   NOTIFICATION_ENTER_DELAY_MS,
 } from '../pty-notification.js';
@@ -894,5 +896,71 @@ describe('buildPtyNotificationText: external:message fields', () => {
         'instruction_path=/data/instruction.md body_path=/data/body.md intent=triage',
     );
     expect(text).not.toContain('attachments_');
+  });
+});
+
+describe('buildTimerNotificationFields', () => {
+  const baseOnce: TimerInfo = {
+    kind: 'once',
+    id: 't1',
+    sessionId: 's1',
+    workerId: 'w1',
+    action: 'remind me',
+    createdAt: '2026-12-19T00:00:00.000Z',
+    fireCount: 1,
+    fireAt: '2027-01-05T00:00:00.000Z',
+    nextFireAt: '2027-01-05T00:00:00.000Z',
+  };
+  const interval: TimerInfo = {
+    kind: 'interval',
+    id: 't2',
+    sessionId: 's1',
+    workerId: 'w1',
+    action: 'check',
+    createdAt: '2026-12-19T00:00:00.000Z',
+    fireCount: 3,
+    intervalSeconds: 60,
+    backoffFactor: 2,
+    maxIntervalSeconds: 600,
+    currentIntervalSeconds: 240,
+    nextFireAt: '2026-12-19T00:10:00.000Z',
+  };
+
+  it('an interval timer reports the next wait and the next fire, and no one-shot fields', () => {
+    expect(buildTimerNotificationFields(interval, { late: false })).toEqual({
+      timerId: 't2',
+      action: 'check',
+      fireCount: '3',
+      nextIntervalSeconds: '240',
+      nextFireAt: '2026-12-19T00:10:00.000Z',
+    });
+  });
+
+  it('a one-shot reports scheduledFor and no next fire', () => {
+    const fields = buildTimerNotificationFields(baseOnce, { late: false });
+
+    expect(fields).toEqual({ timerId: 't1', action: 'remind me', fireCount: '1', scheduledFor: '2027-01-05T00:00:00.000Z' });
+    expect(Object.keys(fields)).not.toContain('late');
+    expect(Object.keys(fields)).not.toContain('nextIntervalSeconds');
+    expect(Object.keys(fields)).not.toContain('nextFireAt');
+  });
+
+  it('a late one-shot adds late=true', () => {
+    expect(buildTimerNotificationFields(baseOnce, { late: true })).toMatchObject({ late: 'true' });
+  });
+
+  it('the rendered one-shot line has no absent key', () => {
+    const text = buildPtyNotificationText({
+      kind: 'internal-timer',
+      tag: 'internal:timer',
+      fields: buildTimerNotificationFields(baseOnce, { late: false }),
+      intent: 'inform',
+    } as Parameters<typeof buildPtyNotificationText>[0]);
+
+    expect(text).toContain('scheduledFor=');
+    expect(text).not.toContain('nextFireAt');
+    expect(text).not.toContain('nextIntervalSeconds');
+    expect(text).not.toContain('late=');
+    expect(text).not.toContain('undefined');
   });
 });

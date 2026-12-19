@@ -534,6 +534,8 @@ export interface TimersTable {
   backoff_factor: number;
   /** Upper bound in seconds for the stretched wait */
   max_interval_seconds: number;
+  /** One-shot timer's fire time (UTC ISO 8601 with Z). NULL = a repeating timer; then `interval_seconds` is read. */
+  fire_at: string | null;
 }
 
 /** Timer row as returned from SELECT queries */

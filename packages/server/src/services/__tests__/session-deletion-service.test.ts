@@ -970,6 +970,7 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
       await seedSession('o-timer-rows', { inMemory: false });
       const timerRepository = new SqliteTimerRepository(db);
       await timerRepository.save({
+        kind: 'interval',
         id: 'timer-1',
         sessionId: 'o-timer-rows',
         workerId: 'worker-1',

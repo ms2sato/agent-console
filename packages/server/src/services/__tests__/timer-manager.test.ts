@@ -1,11 +1,19 @@
-import { describe, it, expect, mock, beforeEach, afterEach, jest } from 'bun:test';
+import { describe, it, expect, mock, beforeEach, afterEach, jest, setSystemTime } from 'bun:test';
 import {
   TimerManager,
   MIN_INTERVAL_SECONDS,
   MAX_INTERVAL_SECONDS,
   MAX_TIMERS_PER_SESSION,
+  ONCE_RETRY_MS,
   computeEffectiveIntervalSeconds,
 } from '../timer-manager.js';
+import type { IntervalTimerInfo, TimerInfo } from '@agent-console/shared';
+
+/** Narrow to an interval timer; the one-shot kind has no interval fields to assert on. */
+function intervalOf(info: TimerInfo | undefined): IntervalTimerInfo | undefined {
+  if (info !== undefined && info.kind !== 'interval') throw new Error('expected an interval timer');
+  return info;
+}
 
 describe('TimerManager', () => {
   let manager: TimerManager;
@@ -469,7 +477,7 @@ describe('TimerManager', () => {
       jest.advanceTimersByTime(1);
       expect(onTick).toHaveBeenCalledTimes(3);
       // The chain continued at step 3: the following wait is 80 s, not a restarted 10 s.
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(80);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(80);
       expect(manager.getTimer(timer.id)?.fireCount).toBe(3);
     });
 
@@ -552,7 +560,7 @@ describe('TimerManager', () => {
       const timer = manager.createTimer({ ...base, intervalSeconds: 10, backoffFactor: 2 });
       jest.advanceTimersByTime(10000);
       jest.advanceTimersByTime(20000);
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(40);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(40);
       manager.suspendTimersBySession('session-1');
 
       const reset = manager.resetTimer(timer.id);
@@ -568,7 +576,7 @@ describe('TimerManager', () => {
       expect(onTick).toHaveBeenCalledTimes(2);
       jest.advanceTimersByTime(1);
       expect(onTick).toHaveBeenCalledTimes(3);
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(20);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(20);
     });
 
     it('deleteTimersBySession removes suspended timers and they never fire', () => {
@@ -719,7 +727,7 @@ describe('TimerManager', () => {
       for (let i = 1; i <= 3; i++) {
         jest.advanceTimersByTime(60000);
         expect(onTick).toHaveBeenCalledTimes(i);
-        expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(60);
+        expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(60);
       }
     });
 
@@ -764,7 +772,7 @@ describe('TimerManager', () => {
       jest.advanceTimersByTime(60000);
       jest.advanceTimersByTime(120000);
       expect(onTick).toHaveBeenCalledTimes(2);
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(240);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(240);
 
       const reset = manager.resetTimer(timer.id);
 
@@ -775,7 +783,7 @@ describe('TimerManager', () => {
       expect(onTick).toHaveBeenCalledTimes(2);
       jest.advanceTimersByTime(1);
       expect(onTick).toHaveBeenCalledTimes(3);
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(120);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(120);
     });
 
     // Measured reach: removing the clearTimeout from resetTimer makes this fail
@@ -785,7 +793,7 @@ describe('TimerManager', () => {
       const timer = manager.createTimer({ ...base, intervalSeconds: 10, backoffFactor: 2 });
       jest.advanceTimersByTime(10000);
       expect(onTick).toHaveBeenCalledTimes(1);
-      expect(manager.getTimer(timer.id)?.currentIntervalSeconds).toBe(20);
+      expect(intervalOf(manager.getTimer(timer.id))?.currentIntervalSeconds).toBe(20);
 
       // Pending wait would fire at t=30 s; reset at t=15 s moves the next fire to t=25 s.
       jest.advanceTimersByTime(5000);
@@ -817,6 +825,353 @@ describe('TimerManager', () => {
 
     it('returns undefined for an unknown id', () => {
       expect(manager.resetTimer('nope')).toBeUndefined();
+    });
+  });
+  describe('one-shot timers', () => {
+    const base = { sessionId: 'session-1', workerId: 'worker-1', action: 'remind me' };
+    const NOW = '2026-12-19T00:00:00.000Z';
+    const SECOND = 1000;
+    const DAY = 24 * 60 * 60 * SECOND;
+    const at = (offsetMs: number) => new Date(Date.parse(NOW) + offsetMs).toISOString();
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      setSystemTime(new Date(NOW));
+    });
+
+    afterEach(() => {
+      manager.disposeAll();
+      jest.useRealTimers();
+    });
+
+    it('fires once at fireAt and is removed from memory', () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+
+      jest.advanceTimersByTime(60 * SECOND - 1);
+      expect(onTick).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+      const [info, fire] = onTick.mock.calls[0] as [TimerInfo, { late: boolean }];
+      expect(info.id).toBe(timer.id);
+      expect(info.kind).toBe('once');
+      expect(info.fireCount).toBe(1);
+      expect(fire.late).toBe(false);
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(manager.listTimers()).toHaveLength(0);
+
+      jest.advanceTimersByTime(10 * DAY);
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    /** Let the promise chain of a settled delivery attempt run. */
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    it('the tick still sees the timer in memory: it is removed only after the delivery reported', () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let seenInTick: TimerInfo | undefined;
+      onTick.mockImplementation(() => {
+        seenInTick = manager.getTimer(timer.id);
+        return new Promise(() => {});
+      });
+
+      jest.advanceTimersByTime(60 * SECOND);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect(seenInTick?.id).toBe(timer.id);
+      expect(manager.getTimer(timer.id)).toBeDefined();
+    });
+
+    it('worker not found: removed after one attempt', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('gone'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('delete_timer during a retry wait stops the attempts', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('retry'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+      expect(manager.getTimer(timer.id)).toBeDefined();
+
+      expect(manager.deleteTimer(timer.id)).toBe(true);
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('paused during a retry wait: no attempt until resume', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('retry'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+      manager.suspendTimersBySession('session-1');
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect(manager.getTimer(timer.id)?.suspendedAt).toBeDefined();
+
+      manager.resumeTimersBySession('session-1');
+      jest.advanceTimersByTime(1);
+      expect(onTick).toHaveBeenCalledTimes(2);
+    });
+
+    it('delete_timer during an in-flight attempt wins: the result is ignored', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      expect(manager.deleteTimer(timer.id)).toBe(true);
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('a resume during an in-flight attempt does not start a second attempt', async () => {
+      manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      manager.suspendTimersBySession('session-1');
+      manager.resumeTimersBySession('session-1');
+      jest.advanceTimersByTime(10 * SECOND);
+      expect(onTick).toHaveBeenCalledTimes(1);
+
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(ONCE_RETRY_MS);
+      expect(onTick).toHaveBeenCalledTimes(2);
+    });
+
+    it('a retry result for a timer suspended during the attempt leaves it suspended', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      manager.suspendTimersBySession('session-1');
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect(manager.getTimer(timer.id)?.suspendedAt).toBeDefined();
+    });
+
+    it('a fireAt 40 days ahead does not fire early', () => {
+      const delays: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      const spy = jest.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, delay?: number, ...rest: unknown[]) => {
+        delays.push(delay ?? 0);
+        return realSetTimeout(fn, delay, ...rest);
+      }) as unknown as typeof setTimeout);
+      try {
+        manager.createTimer({ ...base, fireAt: at(40 * DAY) });
+        // Checked before any time is advanced: a wait above 2^31-1 ms fires at once on a real runtime
+        // (and wedges the fake clock), so a too-long first wait must fail here, not later.
+        expect(Math.max(...delays)).toBeLessThanOrEqual(DAY);
+
+        jest.advanceTimersByTime(30 * DAY);
+        expect(onTick).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(10 * DAY - 1);
+        expect(onTick).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(1);
+        expect(onTick).toHaveBeenCalledTimes(1);
+        expect(Math.max(...delays)).toBeLessThanOrEqual(DAY);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('re-compares the wall clock on each wake instead of trusting the sum of waits', () => {
+      manager.createTimer({ ...base, fireAt: at(3 * DAY) });
+      jest.advanceTimersByTime(DAY); // first wake: re-armed, not fired
+      expect(onTick).not.toHaveBeenCalled();
+
+      // The wall clock jumps forward past fireAt without the pending wait elapsing.
+      setSystemTime(new Date(Date.parse(NOW) + 3 * DAY + SECOND));
+      jest.advanceTimersByTime(DAY);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    describe('input', () => {
+      it('accepts exactly now + 10 s', () => {
+        const timer = manager.createTimer({ ...base, fireAt: at(10 * SECOND) });
+        expect(timer.kind === 'once' && timer.fireAt).toBe(at(10 * SECOND));
+      });
+
+      it('refuses now + 9 s', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: at(9 * SECOND) })).toThrow(
+          'fireAt must be at least 10 seconds in the future.',
+        );
+      });
+
+      it('refuses a time in the past', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: at(-DAY) })).toThrow(
+          'fireAt must be at least 10 seconds in the future.',
+        );
+      });
+
+      it('accepts exactly now + 366 days', () => {
+        const timer = manager.createTimer({ ...base, fireAt: at(366 * DAY) });
+        expect(timer.kind).toBe('once');
+      });
+
+      it('refuses one second beyond 366 days', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: at(366 * DAY + SECOND) })).toThrow(
+          'fireAt must be within 366 days.',
+        );
+      });
+
+      it('refuses a value with no offset', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: '2027-01-05T09:00:00' })).toThrow(
+          'fireAt must be an ISO 8601 date and time with Z or an offset, for example 2027-01-05T09:00:00+09:00.',
+        );
+      });
+
+      it('refuses a date-only value', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: '2027-01-05' })).toThrow(
+          'fireAt must be an ISO 8601 date and time with Z or an offset',
+        );
+      });
+
+      it('refuses a date that does not exist instead of rolling it over', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: '2027-02-30T00:00:00Z' })).toThrow(
+          'fireAt is not a real date: 2027-02-30T00:00:00Z.',
+        );
+      });
+
+      it('refuses hour 24 and a seconds field of 60', () => {
+        expect(() => manager.createTimer({ ...base, fireAt: '2027-01-05T24:00:00Z' })).toThrow('fireAt is not a real date');
+        expect(() => manager.createTimer({ ...base, fireAt: '2027-01-05T10:00:60Z' })).toThrow('fireAt is not a real date');
+      });
+
+      it('accepts +09:00 and lists the same instant in Z', () => {
+        const timer = manager.createTimer({ ...base, fireAt: '2026-12-20T09:00:00+09:00' });
+
+        expect(timer.kind === 'once' && timer.fireAt).toBe('2026-12-20T00:00:00.000Z');
+        expect(timer.nextFireAt).toBe('2026-12-20T00:00:00.000Z');
+        expect(manager.listTimers()[0]).toMatchObject({ kind: 'once', fireAt: '2026-12-20T00:00:00.000Z' });
+      });
+
+      it('accepts a negative offset, optional seconds and milliseconds', () => {
+        const noSeconds = manager.createTimer({ ...base, fireAt: '2026-12-19T09:00-05:00' });
+        const withMillis = manager.createTimer({ ...base, fireAt: '2026-12-19T09:00:00.5-05:00' });
+        expect(noSeconds.kind === 'once' && noSeconds.fireAt).toBe('2026-12-19T14:00:00.000Z');
+        expect(withMillis.kind === 'once' && withMillis.fireAt).toBe('2026-12-19T14:00:00.500Z');
+      });
+
+      it('counts a one-shot toward the per-session cap', () => {
+        for (let i = 0; i < MAX_TIMERS_PER_SESSION; i += 1) {
+          manager.createTimer({ ...base, fireAt: at(DAY) });
+        }
+        expect(() => manager.createTimer({ ...base, fireAt: at(DAY) })).toThrow('already has');
+      });
+    });
+
+    describe('resetTimer', () => {
+      it('reset refused', () => {
+        const timer = manager.createTimer({ ...base, fireAt: at(DAY) });
+
+        expect(() => manager.resetTimer(timer.id)).toThrow('A one-shot timer cannot be reset. Delete it and create a new one.');
+        jest.advanceTimersByTime(DAY);
+        expect(onTick).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('pause and resume', () => {
+      it('paused past its time: fires once on resume', () => {
+        const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+        manager.suspendTimersBySession('session-1');
+
+        jest.advanceTimersByTime(10 * 60 * SECOND);
+        expect(onTick).not.toHaveBeenCalled();
+        expect(manager.getTimer(timer.id)?.suspendedAt).toBeDefined();
+
+        manager.resumeTimersBySession('session-1');
+        jest.advanceTimersByTime(1);
+        jest.advanceTimersByTime(DAY);
+
+        expect(onTick).toHaveBeenCalledTimes(1);
+        expect((onTick.mock.calls[0] as [TimerInfo, { late: boolean }])[1].late).toBe(true);
+        expect(manager.getTimer(timer.id)).toBeUndefined();
+      });
+
+      it('paused and resumed before its time: still fires at fireAt', () => {
+        manager.createTimer({ ...base, fireAt: at(1000 * SECOND) });
+        jest.advanceTimersByTime(100 * SECOND);
+        manager.suspendTimersBySession('session-1');
+        jest.advanceTimersByTime(300 * SECOND); // t = 400 s, paused
+        manager.resumeTimersBySession('session-1');
+
+        // fireAt is t = 1000 s; the remaining wait remembered at the pause (900 s) would land at t = 1300 s.
+        jest.advanceTimersByTime(599 * SECOND);
+        expect(onTick).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(1 * SECOND);
+        expect(onTick).toHaveBeenCalledTimes(1);
+      });
+
+      it('is late only when it fires 60 s or more after fireAt', () => {
+        manager.createTimer({ sessionId: 'on-time', workerId: 'worker-1', action: 'x', fireAt: at(100 * SECOND) });
+        manager.createTimer({ sessionId: 'late', workerId: 'worker-1', action: 'x', fireAt: at(100 * SECOND) });
+        manager.suspendTimersBySession('on-time');
+        manager.suspendTimersBySession('late');
+
+        // An overdue one-shot fires one millisecond after its resume. 'on-time' fires 59.999 s past
+        // fireAt, 'late' fires exactly 60 s past it.
+        jest.advanceTimersByTime(159_998);
+        manager.resumeTimersBySession('on-time');
+        jest.advanceTimersByTime(1);
+        manager.resumeTimersBySession('late');
+        jest.advanceTimersByTime(1);
+
+        const lateBySession = Object.fromEntries(
+          (onTick.mock.calls as Array<[TimerInfo, { late: boolean }]>).map(([info, fire]) => [info.sessionId, fire.late]),
+        );
+        expect(lateBySession).toEqual({ 'on-time': false, late: true });
+      });
+
+      it('keeps nextFireAt equal to fireAt across the pause', () => {
+        const timer = manager.createTimer({ ...base, fireAt: at(1000 * SECOND) });
+        manager.suspendTimersBySession('session-1');
+        jest.advanceTimersByTime(300 * SECOND);
+        manager.resumeTimersBySession('session-1');
+
+        const info = manager.getTimer(timer.id);
+        expect(info?.nextFireAt).toBe(at(1000 * SECOND));
+        expect(info?.suspendedAt).toBeUndefined();
+      });
+    });
+
+    it('session deletion removes one-shot timers', () => {
+      manager.createTimer({ ...base, fireAt: at(DAY) });
+      manager.createTimer({ ...base, intervalSeconds: 60 });
+
+      expect(manager.deleteTimersBySession('session-1')).toBe(2);
+
+      jest.advanceTimersByTime(2 * DAY);
+      expect(onTick).not.toHaveBeenCalled();
+      expect(manager.listTimers()).toHaveLength(0);
     });
   });
 });
