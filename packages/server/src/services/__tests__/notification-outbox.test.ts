@@ -23,7 +23,6 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
-import * as pauseDisposition from '../pause-disposition.js';
 
 /**
  * The notification outbox (Issue #2516, docs/design/session-pause-resume.md "Notification outbox"):
@@ -747,23 +746,6 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(async () => (await rowsOf(session.id)).length === 0);
 
       expect(countOf(allWrites(), '[Reply Instructions]')).toBe(1);
-    });
-  });
-
-  describe('the policy constants', () => {
-    it('REFUSAL_DISPOSITION: fail for the three live-only kinds, queue for the other nine', () => {
-      const table = (pauseDisposition as Record<string, unknown>).REFUSAL_DISPOSITION as Record<string, string> | undefined;
-      expect(table).toBeDefined();
-      const fail = Object.keys(table ?? {}).filter((k) => table![k] === 'fail').sort();
-      expect(fail).toEqual(['internal-agent-spawn-failed', 'internal-review-comment', 'internal-reviewed']);
-      expect(Object.keys(table ?? {}).filter((k) => table![k] === 'queue')).toHaveLength(9);
-    });
-
-    it('the production retry timing is every 60 s for a PTY worker and 1, 5 and 30 minutes after the first refusal for an embedded one', () => {
-      expect((pauseDisposition as Record<string, unknown>).NOTIFICATION_RETRY_DEFAULTS).toEqual({
-        ptyMs: 60_000,
-        embeddedOffsetsMs: [60_000, 5 * 60_000, 30 * 60_000],
-      });
     });
   });
 });

@@ -841,6 +841,58 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('setOnPtyAttached', () => {
+    it('is called with (sessionId, workerId) once an agent worker PTY is attached, and not before', async () => {
+      const calls: Array<[string, string]> = [];
+      workerManager.setOnPtyAttached((sessionId, workerId) => calls.push([sessionId, workerId]));
+      const worker = createTestAgentWorker('agent-attach');
+      expect(calls).toEqual([]);
+
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      expect(calls).toEqual([['session-1', 'agent-attach']]);
+    });
+
+    it('is called with (sessionId, workerId) once a terminal worker PTY is attached, and not before', async () => {
+      const calls: Array<[string, string]> = [];
+      workerManager.setOnPtyAttached((sessionId, workerId) => calls.push([sessionId, workerId]));
+      const worker = createTestTerminalWorker('terminal-attach');
+      expect(calls).toEqual([]);
+
+      await workerManager.activateTerminalWorkerPty(worker, defaultTerminalActivationParams);
+
+      expect(calls).toEqual([['session-1', 'terminal-attach']]);
+    });
+
+    it('is not called again by an activation that attaches nothing (the worker already has its PTY)', async () => {
+      const agent = createTestAgentWorker('agent-twice');
+      const terminal = createTestTerminalWorker('terminal-twice');
+      await workerManager.activateAgentWorkerPty(agent, defaultAgentActivationParams);
+      await workerManager.activateTerminalWorkerPty(terminal, defaultTerminalActivationParams);
+      const calls: Array<[string, string]> = [];
+      workerManager.setOnPtyAttached((sessionId, workerId) => calls.push([sessionId, workerId]));
+
+      await workerManager.activateAgentWorkerPty(agent, defaultAgentActivationParams);
+      await workerManager.activateTerminalWorkerPty(terminal, defaultTerminalActivationParams);
+
+      expect(calls).toEqual([]);
+    });
+
+    it('is not called when the spawn is refused', async () => {
+      const calls: Array<[string, string]> = [];
+      workerManager.setOnPtyAttached((sessionId, workerId) => calls.push([sessionId, workerId]));
+      const worker = createTestTerminalWorker('terminal-refused');
+      ptyFactory.spawn.mockImplementationOnce(() => {
+        throw new Error('spawn failed');
+      });
+
+      await expect(workerManager.activateTerminalWorkerPty(worker, defaultTerminalActivationParams)).rejects.toThrow('spawn failed');
+
+      expect(worker.pty).toBeNull();
+      expect(calls).toEqual([]);
+    });
+  });
+
   // ========== Worker I/O ==========
 
   describe('writeInput', () => {
