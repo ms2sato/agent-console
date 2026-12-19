@@ -23,6 +23,7 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
+import { NotificationOutbox } from '../notification-outbox.js';
 
 /**
  * The notification outbox (Issue #2516, docs/design/session-pause-resume.md "Notification outbox"):
@@ -773,6 +774,38 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(countOf(allWrites(), 'action=AGENT_A')).toBe(1);
     });
 
+    it('a cap that expires before the agent command was typed does not open the terminal', async () => {
+      // The login shell never prints its sentinel, so the command is never typed and the readiness wait
+      // can only end at its cap. A cap is not readiness: the row stays, and each later check costs a
+      // wait of its own, with the cap warn as its only log.
+      ptyFactory.setAutoEmitSentinel(false);
+      const { manager } = await setup({ readiness: { minOutputBytes: 100, settleMs: 5, capMs: 40 } });
+      const { session, agent } = await sessionWithAgent(manager);
+      const warns = spyOn(rootLogger, 'warn');
+      try {
+        expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEVER_TYPED'))).toEqual({ ok: true, queued: true });
+
+        await settle(300);
+
+        expect(allWrites()).not.toContain('action=NEVER_TYPED');
+        expect(await rowsOf(session.id)).toHaveLength(1);
+        const messages = warns.mock.calls.map((c) => String(c[1]));
+        expect(messages.length).toBeGreaterThan(0);
+        expect(messages.filter((m) => !m.includes('was not ready'))).toEqual([]);
+
+        const internal = manager.getWorker(session.id, agent.id);
+        if (!internal || !('pty' in internal) || internal.pty === null) throw new Error('no terminal');
+        const pty = internal.pty as unknown as MockPty;
+        pty.emitRaw(`${pty.loginShellSentinel}\n`);
+        pty.simulateData('x'.repeat(200));
+
+        await until(async () => (await rowsOf(session.id)).length === 0);
+        expect(countOf(allWrites(), 'action=NEVER_TYPED')).toBe(1);
+      } finally {
+        warns.mockRestore();
+      }
+    });
+
     it('a terminal worker keeps the immediate kick: a waiting row is written at attach, not after a readiness wait', async () => {
       const { manager } = await setup({ readiness: SLOW_CAP });
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
@@ -988,6 +1021,42 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       expect(result).toEqual({ ok: true });
       expect(countOf(allWrites(), 'action=AFTER_FAILED_RESUME')).toBe(1);
+    });
+
+    it('a second resume that returns the already-live session does not release the first resume\'s hold', async () => {
+      const { manager } = await setup();
+      const { session, terminal } = await sessionWithTerminal(manager);
+      await settle(250);
+      await manager.pauseSession(session.id);
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      await manager.setBranchWatcherCallbacks({ startWatching: async () => { await gate; }, stopWatching: () => undefined });
+      const first = manager.resumeSession(session.id);
+      await until(() => manager.getSession(session.id) !== undefined);
+
+      await manager.resumeSession(session.id);
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('BEHIND_THE_HOLD'));
+
+      expect(result).toEqual({ ok: true, queued: true });
+      await settle(60);
+      expect(allWrites()).not.toContain('action=BEHIND_THE_HOLD');
+      release();
+      await first;
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=BEHIND_THE_HOLD')).toBe(1);
+    });
+
+    it('a resume of a session that is live and holds nothing releases nothing and kicks nobody', async () => {
+      const { manager } = await setup();
+      const { session } = await sessionWithTerminal(manager);
+      const kicks = spyOn(NotificationOutbox.prototype, 'kickSession');
+      try {
+        await manager.resumeSession(session.id);
+
+        expect(kicks).not.toHaveBeenCalled();
+      } finally {
+        kicks.mockRestore();
+      }
     });
 
     it('the digest is itself recorded; a refused digest stays as a row and is retried', async () => {
