@@ -598,6 +598,85 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  describe('an agent worker is not attached until its agent is ready', () => {
+    // The mock terminal never prints the login-shell sentinel, so readiness comes from the 150 ms cap
+    // set in `setup`; the assertions below sit well inside that window.
+    const BEFORE_READY_MS = 60;
+
+    async function sessionWithAgent(manager: SessionManager) {
+      const session = await manager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: `branch-${Math.random().toString(36).slice(2, 8)}`,
+        agentId: 'claude-code',
+      });
+      const agent = session.workers.find((w) => w.type === 'agent')!;
+      return { session, agent, control: terminalControl(manager, session.id, agent.id) };
+    }
+
+    it('a waiting row is not typed into the login shell at attach: nothing is written until the agent is ready, then once', async () => {
+      const { manager } = await setup();
+      const { session, agent, control } = await sessionWithAgent(manager);
+      await settle(250);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_A'))).toEqual({ ok: true, queued: true });
+
+      await control.attach();
+      await settle(BEFORE_READY_MS);
+      expect(allWrites()).not.toContain('action=AGENT_A');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=AGENT_A')).toBe(1);
+    });
+
+    it('a terminal worker keeps the immediate kick: a waiting row is written at attach, not after a readiness wait', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      await settle(250);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('TERMINAL_B'))).toEqual({ ok: true, queued: true });
+
+      await control.attach();
+
+      await until(async () => (await rowsOf(session.id)).length === 0, 12);
+      expect(countOf(allWrites(), 'action=TERMINAL_B')).toBe(1);
+    });
+
+    it('a notice sent between attach and ready comes back queued, and is delivered once after ready', async () => {
+      const { manager } = await setup();
+      const { session, agent } = await sessionWithAgent(manager);
+
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_C'));
+
+      expect(result).toEqual({ ok: true, queued: true });
+      await settle(BEFORE_READY_MS);
+      expect(allWrites()).not.toContain('action=AGENT_C');
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=AGENT_C')).toBe(1);
+    });
+
+    it('a terminal that was replaced while the wait ran does not open the newer one', async () => {
+      const { manager } = await setup();
+      const { session, agent, control } = await sessionWithAgent(manager);
+      await settle(250);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_D'))).toEqual({ ok: true, queued: true });
+      await control.attach();
+      // The first terminal's wait is still running when it is replaced by a second one.
+      await settle(BEFORE_READY_MS / 2);
+      control.lose();
+      await control.attach();
+      const secondAttachAt = Date.now();
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+
+      expect(Date.now() - secondAttachAt).toBeGreaterThanOrEqual(100);
+      expect(countOf(allWrites(), 'action=AGENT_D')).toBe(1);
+    });
+  });
+
   describe('pause, resume and the digest', () => {
     const messageToQueue = () => messageParams('/messages/waiting.md');
 
@@ -639,6 +718,66 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(() => digestWrittenWhenFlushSettled !== null);
 
       expect(digestWrittenWhenFlushSettled).toBe(true);
+    });
+
+    it('a pause whose save throws leaves the session live and its waiting row is still delivered once the worker is reachable', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      await settle(250);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('PAUSE_FAILED'))).toEqual({ ok: true, queued: true });
+      const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
+      try {
+        await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
+      } finally {
+        save.mockRestore();
+      }
+      expect(manager.getSession(session.id)).toBeDefined();
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      await control.attach();
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=PAUSE_FAILED')).toBe(1);
+    });
+
+    it('a pause whose save throws re-arms the retry: a worker that becomes reachable without an attach still receives it', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      await settle(250);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('PAUSE_RETRY'));
+      const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
+      try {
+        await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
+      } finally {
+        save.mockRestore();
+      }
+      const internal = manager.getWorker(session.id, terminal.id);
+      if (!internal || !('pty' in internal)) throw new Error('not a PTY worker');
+      await settle(SHORT_RETRY.ptyMs * 3);
+      internal.pty = control.original as never;
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=PAUSE_RETRY')).toBe(1);
+    });
+
+    it('a resume that fails after the session was saved does not keep the hold: a later notice is delivered', async () => {
+      const { manager } = await setup();
+      const { session, terminal } = await sessionWithTerminal(manager);
+      await settle(250);
+      await manager.pauseSession(session.id);
+      await manager.setBranchWatcherCallbacks({
+        startWatching: async () => { throw new Error('watcher failed'); },
+        stopWatching: () => undefined,
+      });
+      await expect(manager.resumeSession(session.id)).rejects.toThrow('watcher failed');
+      expect(manager.getSession(session.id)).toBeDefined();
+
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_FAILED_RESUME'));
+
+      expect(result).toEqual({ ok: true });
+      expect(countOf(allWrites(), 'action=AFTER_FAILED_RESUME')).toBe(1);
     });
 
     it('the digest is itself recorded; a refused digest stays as a row and is retried', async () => {
