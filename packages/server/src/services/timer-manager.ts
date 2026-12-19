@@ -671,6 +671,11 @@ export class TimerManager {
   /** A later attempt, after a retry wait: late by the same 60 s rule, from the wall clock now. */
   private attemptOnce(stored: StoredOnceTimer): void {
     const overdueMs = Date.now() - Date.parse(stored.info.fireAt);
+    if (overdueMs < 0) {
+      // The wall clock moved back during the retry wait: wait out the rest of the time like any arming.
+      this.armOnce(stored);
+      return;
+    }
     this.fireOnce(stored, overdueMs >= LATE_THRESHOLD_MS);
   }
 }

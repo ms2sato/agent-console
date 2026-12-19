@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteTimerRepository } from '../../repositories/sqlite-timer-repository.js';
-import { TimerManager, ONCE_RETRY_MS } from '../timer-manager.js';
+import { TimerManager, ONCE_RETRY_MS, type TimerFire } from '../timer-manager.js';
 import type { IntervalTimerInfo, TimerInfo } from '@agent-console/shared';
 import type { TimerRecord } from '../../repositories/timer-repository.js';
 
@@ -412,7 +412,7 @@ describe('TimerManager with persistence', () => {
     function restartedManager() {
       jest.useFakeTimers();
       setSystemTime(new Date(NOW));
-      const onTick2 = mock(() => {});
+      const onTick2 = mock((_info: TimerInfo, _fire: TimerFire) => {});
       return { onTick2, manager2: new TimerManager(onTick2, repository) };
     }
 
@@ -467,7 +467,7 @@ describe('TimerManager with persistence', () => {
       jest.useFakeTimers();
       setSystemTime(new Date(NOW));
       const outcomes: Array<'retry' | 'delivered'> = ['retry', 'delivered'];
-      const onTick2 = mock((..._args: unknown[]) => Promise.resolve(outcomes.shift()!));
+      const onTick2 = mock((_info: TimerInfo, _fire: TimerFire) => Promise.resolve(outcomes.shift()!));
       const manager2 = new TimerManager(onTick2, repository);
       try {
         const timer = manager2.createTimer({ sessionId: 'session-1', workerId: 'worker-1', action: 'remind me', fireAt: at(60 * SECOND) });
@@ -476,7 +476,7 @@ describe('TimerManager with persistence', () => {
         for (let i = 0; i < 5; i++) await Promise.resolve();
 
         expect(onTick2).toHaveBeenCalledTimes(1);
-        expect((onTick2.mock.calls[0] as unknown as [unknown, { late: boolean }])[1].late).toBe(false);
+        expect(onTick2.mock.calls[0][1].late).toBe(false);
         expect(manager2.getTimer(timer.id)?.nextFireAt).toBe(at(60 * SECOND));
         expect(manager2.listTimers()).toHaveLength(1);
         expect(await repository.findAll()).toHaveLength(1);
@@ -487,9 +487,43 @@ describe('TimerManager with persistence', () => {
         for (let i = 0; i < 5; i++) await Promise.resolve();
 
         expect(onTick2).toHaveBeenCalledTimes(2);
-        expect((onTick2.mock.calls[1] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(onTick2.mock.calls[1][1].late).toBe(true);
         expect(manager2.getTimer(timer.id)).toBeUndefined();
         expect(await repository.findAll()).toEqual([]);
+      } finally {
+        manager2.disposeAll();
+      }
+    });
+
+    it('a retry wake before fireAt (the clock moved back): no delivery until fireAt', async () => {
+      jest.useFakeTimers();
+      setSystemTime(new Date(NOW));
+      const outcomes: Array<'retry' | 'delivered'> = ['retry', 'delivered'];
+      const onTick2 = mock((_info: TimerInfo, _fire: TimerFire) => Promise.resolve(outcomes.shift()!));
+      const manager2 = new TimerManager(onTick2, repository);
+      try {
+        const timer = manager2.createTimer({ sessionId: 'session-1', workerId: 'worker-1', action: 'remind me', fireAt: at(60 * SECOND) });
+
+        jest.advanceTimersByTime(60 * SECOND);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onTick2).toHaveBeenCalledTimes(1);
+
+        // The wall clock jumps back 10 minutes while the retry wait runs; the retry wake lands before fireAt.
+        setSystemTime(new Date(Date.parse(NOW) - 10 * 60 * SECOND));
+        jest.advanceTimersByTime(ONCE_RETRY_MS);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onTick2).toHaveBeenCalledTimes(1);
+        expect(manager2.getTimer(timer.id)).toBeDefined();
+
+        // The retry wake sits at NOW - 9 min, so fireAt is 10 min ahead: nothing is delivered before it.
+        jest.advanceTimersByTime(10 * 60 * SECOND - 1 * SECOND);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onTick2).toHaveBeenCalledTimes(1);
+
+        jest.advanceTimersByTime(1 * SECOND);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(onTick2).toHaveBeenCalledTimes(2);
+        expect(manager2.getTimer(timer.id)).toBeUndefined();
       } finally {
         manager2.disposeAll();
       }
@@ -500,14 +534,14 @@ describe('TimerManager with persistence', () => {
       jest.useFakeTimers();
       setSystemTime(new Date(NOW));
       const outcomes: Array<'retry' | 'delivered'> = ['retry', 'delivered'];
-      const onTick2 = mock((..._args: unknown[]) => Promise.resolve(outcomes.shift()!));
+      const onTick2 = mock((_info: TimerInfo, _fire: TimerFire) => Promise.resolve(outcomes.shift()!));
       const manager2 = new TimerManager(onTick2, repository);
       try {
         await manager2.restoreTimers({ isSessionLive: () => true });
         for (let i = 0; i < 5; i++) await Promise.resolve();
 
         expect(onTick2).toHaveBeenCalledTimes(1);
-        expect((onTick2.mock.calls[0] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(onTick2.mock.calls[0][1].late).toBe(true);
         expect(manager2.getTimer('once-1')).toBeDefined();
         expect(await repository.findAll()).toHaveLength(1);
 
@@ -515,7 +549,7 @@ describe('TimerManager with persistence', () => {
         for (let i = 0; i < 5; i++) await Promise.resolve();
 
         expect(onTick2).toHaveBeenCalledTimes(2);
-        expect((onTick2.mock.calls[1] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(onTick2.mock.calls[1][1].late).toBe(true);
         expect(manager2.getTimer('once-1')).toBeUndefined();
         jest.useRealTimers();
         await flush();
@@ -532,7 +566,7 @@ describe('TimerManager with persistence', () => {
         await manager2.restoreTimers({ isSessionLive: () => true });
 
         expect(onTick2).toHaveBeenCalledTimes(1);
-        const [info, fire] = onTick2.mock.calls[0] as unknown as [{ id: string; fireCount: number }, { late: boolean }];
+        const [info, fire] = onTick2.mock.calls[0];
         expect(info.id).toBe('once-1');
         expect(info.fireCount).toBe(1);
         expect(fire.late).toBe(true);
@@ -578,7 +612,7 @@ describe('TimerManager with persistence', () => {
         expect(onTick2).not.toHaveBeenCalled();
         jest.advanceTimersByTime(1 * SECOND);
         expect(onTick2).toHaveBeenCalledTimes(1);
-        expect((onTick2.mock.calls[0] as unknown as [unknown, { late: boolean }])[1].late).toBe(false);
+        expect(onTick2.mock.calls[0][1].late).toBe(false);
       } finally {
         manager2.disposeAll();
       }
