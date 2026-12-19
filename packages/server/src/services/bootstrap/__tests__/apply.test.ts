@@ -4,9 +4,6 @@
  * docs/design/bootstrap-config.md.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import * as path from 'node:path';
 import type { Kysely } from 'kysely';
 import type { Repository } from '@agent-console/shared';
 import type { Database } from '../../../database/schema.js';
@@ -602,33 +599,6 @@ describe('runBootstrap', () => {
       // Negative: none of the sensitive strings.
       for (const secret of [SECRET_A, SECRET_B, SECRET_A.slice(6), INSTRUCTION_MARK, FILE_MARK, 'Do the thing']) {
         expect(dump).not.toContain(secret);
-      }
-    });
-  });
-
-  describe('default file reader', () => {
-    it('reads the config and the secret from disk when no reader is injected', async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), 'bootstrap-apply-'));
-      try {
-        const secretPath = path.join(dir, 'secret');
-        const configPath = path.join(dir, 'bootstrap.yaml');
-        await writeFile(secretPath, `${SECRET_A}\n`);
-        await writeFile(configPath, config(repoYaml(['app', '/srv/app']), endpointYaml(EP1, 'app', secretPath)));
-        logs = [];
-
-        await runBootstrap({
-          file: configPath,
-          dryRun: false,
-          repositories: fake,
-          bindings,
-          endpoints,
-          logger,
-          inspectRepositoryPath: async () => null,
-        });
-
-        expect((await endpoints.findWithSecretById(EP1))?.secret).toBe(SECRET_A);
-      } finally {
-        await rm(dir, { recursive: true, force: true });
       }
     });
   });

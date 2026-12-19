@@ -1,0 +1,99 @@
+/**
+ * The `createAppContext` call site of the bootstrap config. It needs a real temp directory and a real
+ * scratch git repository (the repository it registers is checked with real git), so it runs in the
+ * second (real-fs) `bun test` invocation listed in `package.json`, and calls `assertRealFs` first.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createAppContext, createTestContext, shutdownAppContext, type AppContext } from '../app-context.js';
+import { serverConfig } from '../lib/server-config.js';
+import { assertRealFs } from './utils/memfs-detection.js';
+import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.js';
+
+describe('bootstrap config call site (createAppContext only)', () => {
+  let appContext: AppContext | null = null;
+  let workDir: string;
+  let scratch: ScratchGitRepo;
+  let configPath: string;
+  const secret = `whsec_${Buffer.alloc(32, 7).toString('base64')}`;
+  const endpointId = '7c1f0d1e-2a3b-4c5d-8e9f-001122334455';
+  const originalFile = serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE;
+  const originalDryRun = serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN;
+
+  beforeEach(async () => {
+    await assertRealFs('app-context-bootstrap-real-fs');
+    workDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'app-context-bootstrap-')));
+    scratch = await createScratchGitRepo({ parentDir: workDir, initialCommit: false });
+    const secretPath = path.join(workDir, 'secret');
+    configPath = path.join(workDir, 'bootstrap.yaml');
+    await writeFile(secretPath, `${secret}\n`);
+    await writeFile(
+      configPath,
+      [
+        'version: 1',
+        'repositories:',
+        '  - key: app',
+        `    path: ${scratch.dir}`,
+        'inboundWebhooks:',
+        `  - id: ${endpointId}`,
+        '    repository: app',
+        '    label: alerts',
+        '    instruction: Handle it',
+        `    secretFile: ${secretPath}`,
+        '',
+      ].join('\n'),
+    );
+  });
+
+  afterEach(async () => {
+    Object.assign(serverConfig, {
+      AGENT_CONSOLE_BOOTSTRAP_FILE: originalFile,
+      AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: originalDryRun,
+    });
+    if (appContext) {
+      await shutdownAppContext(appContext);
+      appContext = null;
+    }
+    await scratch.cleanup();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  it('createAppContext applies the configured file before it returns', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+
+    appContext = await createAppContext({ dbPath: ':memory:' });
+
+    expect((await appContext.db.selectFrom('repositories').select('path').execute()).map((r) => r.path)).toEqual([scratch.dir]);
+    expect(await appContext.inboundWebhookEndpointRepository.findWithSecretById(endpointId)).not.toBeNull();
+    expect(await appContext.db.selectFrom('bootstrap_bindings').select('key').execute()).toEqual([{ key: 'app' }]);
+  });
+
+  it('with the dry-run switch on, createAppContext writes nothing', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: true });
+
+    appContext = await createAppContext({ dbPath: ':memory:' });
+
+    expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
+    expect(await appContext.db.selectFrom('inbound_webhook_endpoints').selectAll().execute()).toEqual([]);
+    expect(await appContext.db.selectFrom('bootstrap_bindings').selectAll().execute()).toEqual([]);
+  });
+
+  it('a broken file does not stop createAppContext and applies nothing', async () => {
+    await writeFile(configPath, 'version: [1\n');
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+
+    appContext = await createAppContext({ dbPath: ':memory:' });
+
+    expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
+  });
+
+  it('createTestContext never applies the bootstrap config', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+
+    appContext = await createTestContext();
+
+    expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
+  });
+});
