@@ -187,6 +187,16 @@ describe('MCP server instructions (Issue #2318)', () => {
     }
   });
 
+  it('tells the agent create_timer can fire once at a date with fireAt, and create_timer accepts that parameter', async () => {
+    expect(MCP_SERVER_INSTRUCTIONS).toContain('`create_timer` for a periodic check or, with `fireAt`, a one-time reminder');
+
+    const { sessionId } = await initializeMcpWithResult(app);
+    const tools = await listTools(app, sessionId);
+    const createTimer = tools.find((t) => t.name === 'create_timer');
+    expect(createTimer).toBeDefined();
+    expect(JSON.stringify(createTimer)).toContain('fireAt');
+  });
+
   it('keeps write_memo / create_html_artifact / create_todo descriptions within the 4096-char tool-description budget', async () => {
     const { sessionId } = await initializeMcpWithResult(app);
     const tools = await listTools(app, sessionId);
