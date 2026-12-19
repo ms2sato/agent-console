@@ -672,7 +672,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       await until(async () => (await rowsOf(session.id)).length === 0);
 
-      expect(Date.now() - secondAttachAt).toBeGreaterThanOrEqual(100);
+      expect(Date.now() - secondAttachAt).toBeGreaterThanOrEqual(140);
       expect(countOf(allWrites(), 'action=AGENT_D')).toBe(1);
     });
   });
