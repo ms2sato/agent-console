@@ -1089,27 +1089,27 @@ export class SessionManager {
    * (a chunk every few tens of ms), from a prompt at rest. The activity detector
    * is not involved: its rate threshold does not fire on a TUI's few large redraws.
    */
-  waitForWorkerReady(sessionId: string, workerId: string): Promise<void> {
+  async waitForWorkerReady(sessionId: string, workerId: string): Promise<void> {
     const worker = this.getWorker(sessionId, workerId);
-    if (!worker || worker.type !== 'agent') return Promise.resolve();
-    return this.waitForAgentWorkerReady(sessionId, worker);
+    if (!worker || worker.type !== 'agent') return;
+    await this.waitForAgentWorkerReady(sessionId, worker);
   }
 
   /** {@link waitForWorkerReady} for a worker already in hand (a first activation runs before the worker is in its session). */
-  private waitForAgentWorkerReady(sessionId: string, worker: InternalAgentWorker): Promise<void> {
+  private waitForAgentWorkerReady(sessionId: string, worker: InternalAgentWorker): Promise<'settled' | 'cap'> {
     const workerId = worker.id;
     const { minOutputBytes, settleMs, capMs } = this.readiness;
 
-    return new Promise<void>((resolve) => {
+    return new Promise<'settled' | 'cap'>((resolve) => {
       let finished = false;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (): void => {
+      const finish = (outcome: 'settled' | 'cap' = 'settled'): void => {
         if (finished) return;
         finished = true;
         clearTimeout(settleTimer);
         clearTimeout(capTimer);
         worker.postInjectionOutputWaiters.delete(evaluate);
-        resolve();
+        resolve(outcome);
       };
       // Called after the injection, on every post-injection chunk, and on PTY exit.
       const evaluate = (): void => {
@@ -1121,14 +1121,14 @@ export class SessionManager {
         }
         if (worker.postInjectionOutputBytes < minOutputBytes) return;
         const quietFor = Date.now() - (worker.lastOutputAt ?? Date.now());
-        settleTimer = setTimeout(finish, Math.max(0, settleMs - quietFor));
+        settleTimer = setTimeout(() => finish(), Math.max(0, settleMs - quietFor));
       };
       const capTimer = setTimeout(() => {
         logger.warn(
           { sessionId, workerId, capMs, minOutputBytes, settleMs, outputBytes: worker.postInjectionOutputBytes },
           'Agent worker was not ready before the deferred digest; proceeding',
         );
-        finish();
+        finish('cap');
       }, capMs);
 
       void (worker.commandInjection?.promise ?? Promise.resolve()).then(() => {
@@ -2980,11 +2980,14 @@ export class SessionManager {
    * live and nothing else would ever release it.
    */
   private async guardResumeHold<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    // A hold that is already there belongs to an earlier resume of the same session, which this call may
+    // have merely found live: only a hold this call installed is this call's to release.
+    const before = this.resumeHolds.get(sessionId);
     try {
       return await run();
     } finally {
       const live = this.sessions.get(sessionId);
-      if (live && this.resumeHolds.get(sessionId) === live && !this.resumeFlushStarted.has(live)) {
+      if (live && this.resumeHolds.get(sessionId) === live && before !== live && !this.resumeFlushStarted.has(live)) {
         this.releaseResumeHold(sessionId, live);
       }
     }
@@ -3026,7 +3029,13 @@ export class SessionManager {
     if (!this.waitingAgentPtys.has(pty)) {
       this.waitingAgentPtys.add(pty);
       void this.waitForAgentWorkerReady(sessionId, worker)
-        .then(() => {
+        .then((outcome) => {
+          if (outcome === 'cap' && !worker.commandInjected) {
+            // The agent never started (no login-shell sentinel): a cap is not readiness. The row stays and
+            // the outbox's own retry timer asks again, which starts a new wait.
+            this.waitingAgentPtys.delete(pty);
+            return;
+          }
           this.readyAgentPtys.add(pty);
           this.notificationOutbox?.kick(sessionId, worker.id);
         })

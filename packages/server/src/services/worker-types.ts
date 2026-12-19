@@ -179,6 +179,12 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * not). Reset on each activation. Read by `SessionManager.waitForWorkerReady`.
    */
   postInjectionOutputBytes: number;
+  /**
+   * True once this activation's start command was typed into the login shell (or there was nothing to
+   * type). False from each activation until then. Read by `SessionManager` to tell a readiness wait that
+   * ended at its cap before the agent started from one that ended with the agent running.
+   */
+  commandInjected: boolean;
   /** `Date.now()` of the latest post-injection output chunk; null until one arrives. */
   lastOutputAt: number | null;
   /** Called after each post-injection chunk and when the PTY exits; fed to readiness waiters. */

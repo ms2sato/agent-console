@@ -444,6 +444,7 @@ export class WorkerManager {
       activityState: 'unknown',
       activityDetector: null,
       postInjectionOutputBytes: 0,
+      commandInjected: false,
       lastOutputAt: null,
       postInjectionOutputWaiters: new Set(),
       connectionCallbacks: new Map(),
@@ -961,6 +962,7 @@ export class WorkerManager {
       const injected = new Promise<void>((resolve) => { resolveInjection = resolve; });
       worker.commandInjection = { promise: injected, resolve: resolveInjection };
       worker.postInjectionOutputBytes = 0;
+      worker.commandInjected = false;
       worker.lastOutputAt = null;
 
       // Set initial activity state to match ActivityDetector's initial state ('idle').
@@ -1163,6 +1165,7 @@ export class WorkerManager {
         if (worker.pendingCommand && worker.pty) {
           worker.pty.write(worker.pendingCommand + '\r');
           worker.pendingCommand = undefined;
+          worker.commandInjected = true;
           worker.commandInjection?.resolve();
           // "Delivered" for a terminal-agent worker means this injection write
           // occurred while a prompt file was attached to the command. This is
@@ -1176,6 +1179,7 @@ export class WorkerManager {
           }
         } else {
           // Nothing to type (empty command or no PTY): the injection step is trivially done.
+          worker.commandInjected = true;
           worker.commandInjection?.resolve();
         }
         const afterSentinel = haystack.slice(idx + sentinel.length).replace(/^[\r\n]+/, '');
@@ -1581,6 +1585,7 @@ export class WorkerManager {
             activityState: 'unknown',
             activityDetector: null,
             postInjectionOutputBytes: 0,
+            commandInjected: false,
             lastOutputAt: null,
             postInjectionOutputWaiters: new Set(),
             mcpToken: null,
