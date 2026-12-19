@@ -149,7 +149,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
   });
 
   async function setup(
-    opts: { repository?: DeferredWorkerNotificationRepository; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void } = {},
+    opts: { repository?: DeferredWorkerNotificationRepository; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
   ) {
     const loops = opts.loops ?? fakeLoops({ failSpawn: false });
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
@@ -184,7 +184,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       spawnAsUserFn: loops.spawn,
       ensureMemoryDirFn: async () => undefined,
       jobQueue: new JobQueue(getDatabase()),
-      notificationRetry: SHORT_RETRY,
+      notificationRetry: opts.retry ?? SHORT_RETRY,
     });
     return { manager, loops };
   }
@@ -435,6 +435,20 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(allWrites()).toContain('action=WAIT');
     });
 
+    it('the attach kick alone delivers: with the timed check an hour away, a re-attached terminal still receives the notice at once', async () => {
+      const { manager } = await setup({ retry: { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] } });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('KICKED'))).toEqual({ ok: true, queued: true });
+      await settle(100);
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      await control.attach();
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(allWrites()).toContain('action=KICKED');
+    });
+
     it('PTY retry: the timed check delivers once the terminal is back, with no attach', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
@@ -477,6 +491,53 @@ describe('notification outbox: the live path of the delivery seam', () => {
         { createdBy: owner.id },
       );
     }
+  });
+
+  describe('lifecycle: no retry timer outlives its worker, session, pause or server', () => {
+    const pending = (manager: SessionManager): number =>
+      (manager as unknown as { notificationOutbox: { pendingRetryCount(): number } }).notificationOutbox.pendingRetryCount();
+
+    // Long timers: with the short ones a timer that fires during a slow deletion clears the state by itself,
+    // which would hide a missing explicit clear.
+    async function refusedWorker(retry: { ptyMs: number; embeddedOffsetsMs: number[] } = { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] }) {
+      const { manager } = await setup({ retry });
+      const fixture = await sessionWithTerminal(manager);
+      fixture.terminalControl.lose();
+      expect(await manager.deliverWorkerNotification(fixture.session.id, fixture.terminal.id, timerParams('W'))).toEqual({ ok: true, queued: true });
+      expect(pending(manager)).toBe(1);
+      return { manager, ...fixture };
+    }
+
+    it('deleting the worker clears its retry state', async () => {
+      const { manager, session, terminal } = await refusedWorker();
+      await manager.deleteWorker(session.id, terminal.id);
+      expect(pending(manager)).toBe(0);
+    });
+
+    it('deleting the session clears its retry state', async () => {
+      const { manager, session } = await refusedWorker();
+      await manager.deleteSession(session.id);
+      expect(pending(manager)).toBe(0);
+    });
+
+    it('pausing the session clears its retry state and keeps the row for the resume digest', async () => {
+      const { manager, session } = await refusedWorker();
+      await manager.pauseSession(session.id);
+      expect(pending(manager)).toBe(0);
+      expect(await rowsOf(session.id)).toHaveLength(1);
+    });
+
+    it('server shutdown clears every retry state, and nothing is delivered afterwards', async () => {
+      const { manager, session, terminalControl: control } = await refusedWorker(SHORT_RETRY);
+      manager.disposeNotificationOutbox();
+      expect(pending(manager)).toBe(0);
+
+      control.giveBack();
+      await settle(SHORT_RETRY.ptyMs * 4);
+
+      expect(await rowsOf(session.id)).toHaveLength(1);
+      expect(allWrites()).not.toContain('action=W');
+    });
   });
 
   describe('options', () => {
@@ -531,6 +592,25 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(countOf(written, '[internal:message]')).toBe(1);
       expect(countOf(written, 'path=/messages/waiting.md')).toBe(1);
       expect(written.indexOf('[internal:message]')).toBeGreaterThan(written.indexOf('[internal:paused-digest]'));
+    });
+
+    it('the resume flush settles only after its digest text was written (the hold ends before the digests, not after the flush)', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.pauseSession(session.id);
+      const original = manager.flushDeferredNotifications.bind(manager);
+      let digestWrittenWhenFlushSettled = null as boolean | null;
+      manager.flushDeferredNotifications = async (...args: Parameters<typeof original>) => {
+        await original(...args);
+        digestWrittenWhenFlushSettled = allWrites().includes('[internal:paused-digest]');
+      };
+
+      await manager.resumeSession(session.id);
+      await until(() => digestWrittenWhenFlushSettled !== null);
+
+      expect(digestWrittenWhenFlushSettled).toBe(true);
     });
 
     it('the digest is itself recorded; a refused digest stays as a row and is retried', async () => {
