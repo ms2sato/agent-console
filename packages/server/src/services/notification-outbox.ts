@@ -180,7 +180,15 @@ export class NotificationOutbox {
       }
       if (!this.deps.canDrain(entry.sessionId, entry.workerId)) return { ok: true, queued: true } as const;
 
-      const outcome = await this.drain(entry.sessionId, entry.workerId, { id: row.id });
+      let outcome: DrainOutcome;
+      try {
+        outcome = await this.drain(entry.sessionId, entry.workerId, { id: row.id });
+      } catch (err) {
+        // The notice is recorded: whatever went wrong while delivering it is not a failure to record it.
+        logger.warn({ sessionId: entry.sessionId, workerId: entry.workerId, err }, 'Notification outbox drain failed after recording');
+        this.armRetryAfterFailure(entry.sessionId, entry.workerId);
+        return { ok: true, queued: true } as const;
+      }
       if (outcome.own === 'delivered') return { ok: true } as const;
       if (outcome.own === 'gone') return outcome.status === 'gone' ? outcome.result : { ok: true, queued: true };
       return { ok: true, queued: true } as const;
@@ -193,6 +201,7 @@ export class NotificationOutbox {
     this.clearState(keyOf(sessionId, workerId));
     void this.serial(keyOf(sessionId, workerId), () => this.drain(sessionId, workerId)).catch((err: unknown) => {
       logger.warn({ sessionId, workerId, err }, 'Notification outbox drain failed');
+      this.armRetryAfterFailure(sessionId, workerId);
     });
   }
 
@@ -362,6 +371,12 @@ export class NotificationOutbox {
     return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
   }
 
+  /** A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply. */
+  private armRetryAfterFailure(sessionId: string, workerId: string): void {
+    if (this.disposed || !this.deps.canDrain(sessionId, workerId)) return;
+    this.armRetry(sessionId, workerId);
+  }
+
   private armRetry(sessionId: string, workerId: string): void {
     if (this.disposed) return;
     const key = keyOf(sessionId, workerId);
@@ -406,9 +421,7 @@ export class NotificationOutbox {
       // A failed read must not end the retries. `armRetry` keeps the bounds: a PTY worker is checked again
       // after its usual period, an embedded worker follows its 1/5/30 minute schedule (this attempt
       // already used one of its slots, so the schedule still ends).
-      if (this.retries.get(key) === state && !this.disposed && this.deps.canDrain(sessionId, workerId)) {
-        this.armRetry(sessionId, workerId);
-      }
+      if (this.retries.get(key) === state) this.armRetryAfterFailure(sessionId, workerId);
     });
   }
 }

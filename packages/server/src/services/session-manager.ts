@@ -1793,9 +1793,17 @@ export class SessionManager {
     const workerOrder = [...new Set([...capableWorkerIds, ...idsByWorker.keys()])].filter((id) => idsByWorker.has(id));
     // The listed rows are in the digests (the read-more file is written): remove them all before the
     // outbox may drain, so none is delivered a second time on its own. A digest that is then refused
-    // is recorded like any other notice and retried.
+    // is recorded like any other notice and retried. A worker whose rows cannot be removed keeps them
+    // and gets no digest (they would be delivered twice otherwise); the other workers go on.
     const digests = new Map<string, ReturnType<typeof composePausedDigest>>();
     for (const workerId of workerOrder) {
+      const ids = idsByWorker.get(workerId) ?? [];
+      try {
+        await repository.deleteByIds(ids);
+      } catch (err) {
+        logger.warn({ sessionId, workerId, count: ids.length, err }, 'Could not remove a worker\'s stored notifications; it gets no digest and keeps them for the next resume');
+        continue;
+      }
       digests.set(
         workerId,
         composePausedDigest(entries.filter((e) => e.workerId === workerId), {
@@ -1805,7 +1813,6 @@ export class SessionManager {
           maxChars: 6000,
         }),
       );
-      await repository.deleteByIds(idsByWorker.get(workerId) ?? []);
     }
     if (this.resumeHolds.get(sessionId) === live) this.resumeHolds.delete(sessionId);
     for (const workerId of workerOrder) {
