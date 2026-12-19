@@ -415,6 +415,46 @@ describe('TimerManager', () => {
       expect(count).toBe(0);
     });
   });
+  describe('suspend and resume of one timer', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      manager.disposeAll();
+      jest.useRealTimers();
+    });
+
+    const base = { sessionId: 'session-1', workerId: 'worker-1' };
+
+    it('suspendTimer stops one timer from firing and keeps it listed; resumeTimer re-arms it with its remaining wait', () => {
+      const first = manager.createTimer({ ...base, intervalSeconds: 60, action: 'a' });
+      const second = manager.createTimer({ ...base, intervalSeconds: 60, action: 'b' });
+
+      expect(manager.suspendTimer(first.id)).toBe(true);
+      jest.advanceTimersByTime(60_000);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect((onTick.mock.calls[0] as unknown as [TimerInfo])[0].id).toBe(second.id);
+      expect(typeof manager.getTimer(first.id)?.suspendedAt).toBe('string');
+
+      expect(manager.resumeTimer(first.id)).toBe(true);
+      expect(manager.getTimer(first.id)?.suspendedAt).toBeUndefined();
+      jest.advanceTimersByTime(60_000);
+      expect(onTick.mock.calls.some((call) => (call as unknown as [TimerInfo])[0].id === first.id)).toBe(true);
+    });
+
+    it('both are no-ops for an unknown timer and for a timer already in that state', () => {
+      const timer = manager.createTimer({ ...base, intervalSeconds: 60, action: 'a' });
+
+      expect(manager.suspendTimer('missing')).toBe(false);
+      expect(manager.resumeTimer('missing')).toBe(false);
+      expect(manager.resumeTimer(timer.id)).toBe(false);
+      expect(manager.suspendTimer(timer.id)).toBe(true);
+      expect(manager.suspendTimer(timer.id)).toBe(false);
+    });
+  });
+
   describe('suspend and resume by session', () => {
     beforeEach(() => {
       jest.useFakeTimers();

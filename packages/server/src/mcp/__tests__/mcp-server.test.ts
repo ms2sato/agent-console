@@ -6457,24 +6457,56 @@ describe('MCP Server Tools', () => {
         expect(deferredRepository.rows.map((r) => r.sourceId)).toEqual(['timer:other']);
       });
 
-      it('keeps the timer listed when discarding its waiting notice fails, and a retry succeeds', async () => {
+      it('keeps the timer listed when the storage fails while discarding its waiting notice, and a retry removes both', async () => {
         const { sessionId, workerId } = await createSessionWithWorker();
         const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
           sessionId, workerId, intervalSeconds: 60, action: 'x',
         }, nextId++)) as { timerId: string };
-        const discard = spyOn(sessionManager, 'discardDeferredNotifications').mockRejectedValueOnce(new Error('db busy'));
+        await deferredRepository.insert({
+          id: 'waiting-tick', sessionId, workerId, kind: 'internal-timer', paramsJson: '{}', sourceId: `timer:${created.timerId}`,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+        // The failure is the storage's, one level below the session manager.
+        const storage = spyOn(deferredRepository, 'deleteByIds').mockRejectedValueOnce(new Error('database is locked'));
         try {
           const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
           expect(failed.result?.isError).toBe(true);
           const listed = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: Array<{ id: string }> };
           expect(listed.timers.map((t) => t.id)).toEqual([created.timerId]);
+          expect(deferredRepository.rows.map((r) => r.id)).toEqual(['waiting-tick']);
 
           const retried = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
 
           expect(retried.result?.isError).toBeUndefined();
-          expect((parseToolResult(retried) as { deleted: boolean }).deleted).toBe(true);
+          const after = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: unknown[] };
+          expect(after.timers).toHaveLength(0);
+          expect(deferredRepository.rows).toHaveLength(0);
         } finally {
-          discard.mockRestore();
+          storage.mockRestore();
+        }
+      });
+
+      it('stops the timer from firing while its waiting notice is discarded, and re-arms it when the discard fails', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const during: Array<string | undefined> = [];
+        const storage = spyOn(deferredRepository, 'deleteByIds').mockImplementationOnce(async () => {
+          // A tick recorded now would be missed by this discard: the timer must not be able to fire.
+          during.push(timerManager.getTimer(created.timerId)?.suspendedAt);
+          throw new Error('database is locked');
+        });
+        try {
+          const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+          expect(failed.result?.isError).toBe(true);
+          expect(during).toHaveLength(1);
+          expect(typeof during[0]).toBe('string');
+          expect(timerManager.getTimer(created.timerId)).toBeDefined();
+          expect(timerManager.getTimer(created.timerId)?.suspendedAt).toBeUndefined();
+        } finally {
+          storage.mockRestore();
         }
       });
 

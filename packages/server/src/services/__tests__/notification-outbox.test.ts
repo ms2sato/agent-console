@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime, jest } from 'bun:test';
 import type { Worker } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -142,6 +142,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
   afterEach(async () => {
     setSystemTime();
+    jest.useRealTimers();
     // No retry timer of a manager created here may outlive its test, whatever the test asserted.
     for (const manager of managers.splice(0)) manager.disposeNotificationOutbox();
     await closeDatabase();
@@ -152,7 +153,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
   const managers: SessionManager[] = [];
 
   async function setup(
-    opts: { repository?: DeferredWorkerNotificationRepository; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
+    opts: { repository?: DeferredWorkerNotificationRepository; readiness?: { minOutputBytes: number; settleMs: number; capMs: number }; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
   ) {
     const loops = opts.loops ?? fakeLoops({ failSpawn: false });
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
@@ -183,7 +184,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         getWorktreeIndexNumber: async () => 5,
       }),
       executeHookCommand: async () => ({ success: true }),
-      readiness: { minOutputBytes: 100, settleMs: 20, capMs: 150 },
+      readiness: opts.readiness ?? { minOutputBytes: 100, settleMs: 20, capMs: 150 },
       spawnAsUserFn: loops.spawn,
       ensureMemoryDirFn: async () => undefined,
       jobQueue: new JobQueue(getDatabase()),
@@ -337,6 +338,104 @@ describe('notification outbox: the live path of the delivery seam', () => {
       } finally {
         warnSpy.mockRestore();
       }
+    });
+  });
+
+  describe('review follow-ups', () => {
+    it('onSubmitted of a notice that waited is called when the retry that delivers it writes its Enter', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      let submitted = 0;
+      expect(
+        await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SUBMITTED'), { onSubmitted: () => { submitted += 1; } }),
+      ).toEqual({ ok: true, queued: true });
+      expect(submitted).toBe(0);
+
+      await control.attach();
+
+      await until(() => submitted === 1);
+      await settle(300);
+      expect(submitted).toBe(1);
+    });
+
+    it('a notice the worker accepted is not sent again when deleting its row fails: the deletion is retried alone', async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let failDeletes = 1;
+      const flaky: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: (id) => real.listBySession(id),
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: async (ids) => {
+          if (failDeletes > 0) {
+            failDeletes -= 1;
+            throw new Error('database is locked');
+          }
+          return real.deleteByIds(ids);
+        },
+      };
+      const { manager } = await setup({ repository: flaky });
+      const { session, terminal } = await sessionWithTerminal(manager);
+
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('ACCEPTED_ONCE'));
+
+      // The worker took it: the caller is told so, and the row waits for its deletion.
+      expect(result).toEqual({ ok: true });
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('NEXT'));
+      expect(countOf(allWrites(), 'action=ACCEPTED_ONCE')).toBe(1);
+      expect(countOf(allWrites(), 'action=NEXT')).toBe(1);
+    });
+
+    it('a failed storage read during a timed retry does not end the retries', async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let failNextList = false;
+      const flaky: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: async (id) => {
+          if (failNextList) {
+            failNextList = false;
+            throw new Error('database is locked');
+          }
+          return real.listBySession(id);
+        },
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      const { manager } = await setup({ repository: flaky });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_READ_FAILURE'));
+      failNextList = true;
+      // The armed timed check reads the table and fails; the terminal comes back without an attach.
+      await until(() => !failNextList);
+      control.giveBack();
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=AFTER_READ_FAILURE')).toBe(1);
+    });
+
+    it('a replacement whose insert fails keeps the previous waiting tick', async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let failInserts = false;
+      const flaky: DeferredWorkerNotificationRepository = {
+        insert: (...args) => (failInserts ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+        listBySession: (id) => real.listBySession(id),
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      const { manager } = await setup({ repository: flaky });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('FIRST_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
+      failInserts = true;
+
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SECOND_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
+
+      expect(result).toMatchObject({ ok: false, reason: 'deferral-failed' });
+      const rows = await rowsOf(session.id);
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0].paramsJson).fields.action).toBe('FIRST_TICK');
     });
   });
 
@@ -635,9 +734,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
   });
 
   describe('an agent worker is not attached until its agent is ready', () => {
-    // The mock terminal never prints the login-shell sentinel, so readiness comes from the 150 ms cap
-    // set in `setup`; the assertions below sit well inside that window.
-    const BEFORE_READY_MS = 60;
+    // The cap is far longer than any test: readiness comes only from the terminal's own output, so no
+    // assertion below depends on how fast the runner is. `startAgent` is what a started agent does: the
+    // login shell prints its sentinel (the command is typed) and the agent draws its first frame.
+    const SLOW_CAP = { minOutputBytes: 100, settleMs: 5, capMs: 600_000 };
 
     async function sessionWithAgent(manager: SessionManager) {
       const session = await manager.createSession({
@@ -648,68 +748,87 @@ describe('notification outbox: the live path of the delivery seam', () => {
         agentId: 'claude-code',
       });
       const agent = session.workers.find((w) => w.type === 'agent')!;
-      return { session, agent, control: terminalControl(manager, session.id, agent.id) };
+      const startAgent = () => {
+        const internal = manager.getWorker(session.id, agent.id);
+        if (!internal || !('pty' in internal) || internal.pty === null) throw new Error('no terminal to start the agent in');
+        (internal.pty as unknown as MockPty).simulateData('x'.repeat(200));
+      };
+      return { session, agent, startAgent, control: terminalControl(manager, session.id, agent.id) };
     }
 
     it('a waiting row is not typed into the login shell at attach: nothing is written until the agent is ready, then once', async () => {
-      const { manager } = await setup();
-      const { session, agent, control } = await sessionWithAgent(manager);
-      await settle(250);
+      const { manager } = await setup({ readiness: SLOW_CAP });
+      const { session, agent, startAgent, control } = await sessionWithAgent(manager);
       control.lose();
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_A'))).toEqual({ ok: true, queued: true });
 
       await control.attach();
-      await settle(BEFORE_READY_MS);
+      await settle(30);
       expect(allWrites()).not.toContain('action=AGENT_A');
       expect(await rowsOf(session.id)).toHaveLength(1);
+
+      startAgent();
 
       await until(async () => (await rowsOf(session.id)).length === 0);
       expect(countOf(allWrites(), 'action=AGENT_A')).toBe(1);
     });
 
     it('a terminal worker keeps the immediate kick: a waiting row is written at attach, not after a readiness wait', async () => {
-      const { manager } = await setup();
+      const { manager } = await setup({ readiness: SLOW_CAP });
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
-      await settle(250);
       control.lose();
       expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('TERMINAL_B'))).toEqual({ ok: true, queued: true });
 
       await control.attach();
 
-      await until(async () => (await rowsOf(session.id)).length === 0, 12);
+      await until(async () => (await rowsOf(session.id)).length === 0);
       expect(countOf(allWrites(), 'action=TERMINAL_B')).toBe(1);
     });
 
     it('a notice sent between attach and ready comes back queued, and is delivered once after ready', async () => {
-      const { manager } = await setup();
-      const { session, agent } = await sessionWithAgent(manager);
+      const { manager } = await setup({ readiness: SLOW_CAP });
+      const { session, agent, startAgent } = await sessionWithAgent(manager);
 
       const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_C'));
 
       expect(result).toEqual({ ok: true, queued: true });
-      await settle(BEFORE_READY_MS);
+      await settle(30);
       expect(allWrites()).not.toContain('action=AGENT_C');
+      startAgent();
       await until(async () => (await rowsOf(session.id)).length === 0);
       expect(countOf(allWrites(), 'action=AGENT_C')).toBe(1);
     });
 
     it('a terminal that was replaced while the wait ran does not open the newer one', async () => {
-      const { manager } = await setup();
+      // Fake timers drive the readiness caps of two terminals of one worker: the first terminal's cap
+      // expires while the second is still waiting.
+      const { manager } = await setup({ readiness: { minOutputBytes: 100, settleMs: 5, capMs: 1000 } });
       const { session, agent, control } = await sessionWithAgent(manager);
-      await settle(250);
       control.lose();
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AGENT_D'))).toEqual({ ok: true, queued: true });
-      await control.attach();
-      // The first terminal's wait is still running when it is replaced by a second one.
-      await settle(BEFORE_READY_MS / 2);
-      control.lose();
-      await control.attach();
-      const secondAttachAt = Date.now();
+      jest.useFakeTimers();
+      try {
+        await control.attach();
+        jest.advanceTimersByTime(600);
+        control.lose();
+        await control.attach();
+        // Fake timers also stop Bun.sleep; microtasks are enough for the in-memory drain.
+        const flush = async () => { for (let i = 0; i < 300; i++) await Promise.resolve(); };
 
-      await until(async () => (await rowsOf(session.id)).length === 0);
+        jest.advanceTimersByTime(500);
+        await flush();
+        // The first terminal's wait has ended (it began 1100 ms ago); the second began 500 ms ago.
+        expect(allWrites()).not.toContain('action=AGENT_D');
+        expect(await rowsOf(session.id)).toHaveLength(1);
 
-      expect(Date.now() - secondAttachAt).toBeGreaterThanOrEqual(140);
-      expect(countOf(allWrites(), 'action=AGENT_D')).toBe(1);
+        jest.advanceTimersByTime(600);
+        await flush();
+        jest.useRealTimers();
+        await until(async () => (await rowsOf(session.id)).length === 0);
+        expect(countOf(allWrites(), 'action=AGENT_D')).toBe(1);
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 
