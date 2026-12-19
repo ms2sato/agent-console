@@ -740,6 +740,15 @@ describe('notification outbox: the live path of the delivery seam', () => {
     // login shell prints its sentinel (the command is typed) and the agent draws its first frame.
     const SLOW_CAP = { minOutputBytes: 100, settleMs: 5, capMs: 600_000 };
 
+    /** The fixture's own mock of the worker's current terminal: a terminal the fixture did not create fails here. */
+    function agentPty(manager: SessionManager, sessionId: string, workerId: string): MockPty {
+      const internal = manager.getWorker(sessionId, workerId);
+      const current = internal && 'pty' in internal ? internal.pty : null;
+      const mock = ptyFactory.instances.find((p) => p === current);
+      if (!mock) throw new Error('the worker has no terminal made by the fixture');
+      return mock;
+    }
+
     async function sessionWithAgent(manager: SessionManager) {
       const session = await manager.createSession({
         type: 'worktree',
@@ -750,9 +759,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       });
       const agent = session.workers.find((w) => w.type === 'agent')!;
       const startAgent = () => {
-        const internal = manager.getWorker(session.id, agent.id);
-        if (!internal || !('pty' in internal) || internal.pty === null) throw new Error('no terminal to start the agent in');
-        (internal.pty as unknown as MockPty).simulateData('x'.repeat(200));
+        agentPty(manager, session.id, agent.id).simulateData('x'.repeat(200));
       };
       return { session, agent, startAgent, control: terminalControl(manager, session.id, agent.id) };
     }
@@ -793,9 +800,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         expect(messages.length).toBeGreaterThan(0);
         expect(messages.filter((m) => !m.includes('was not ready'))).toEqual([]);
 
-        const internal = manager.getWorker(session.id, agent.id);
-        if (!internal || !('pty' in internal) || internal.pty === null) throw new Error('no terminal');
-        const pty = internal.pty as unknown as MockPty;
+        const pty = agentPty(manager, session.id, agent.id);
         pty.emitRaw(`${pty.loginShellSentinel}\n`);
         pty.simulateData('x'.repeat(200));
 
@@ -1048,16 +1053,19 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const gate = new Promise<void>((resolve) => { release = resolve; });
       await manager.setBranchWatcherCallbacks({ startWatching: async () => { await gate; }, stopWatching: () => undefined });
       const first = manager.resumeSession(session.id);
-      await until(() => manager.getSession(session.id) !== undefined);
+      try {
+        await until(() => manager.getSession(session.id) !== undefined);
 
-      await manager.resumeSession(session.id);
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('BEHIND_THE_HOLD'));
+        await manager.resumeSession(session.id);
+        const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('BEHIND_THE_HOLD'));
 
-      expect(result).toEqual({ ok: true, queued: true });
-      await settle(60);
-      expect(allWrites()).not.toContain('action=BEHIND_THE_HOLD');
-      release();
-      await first;
+        expect(result).toEqual({ ok: true, queued: true });
+        await settle(60);
+        expect(allWrites()).not.toContain('action=BEHIND_THE_HOLD');
+      } finally {
+        release();
+        await first;
+      }
       await until(async () => (await rowsOf(session.id)).length === 0);
       expect(countOf(allWrites(), 'action=BEHIND_THE_HOLD')).toBe(1);
     });

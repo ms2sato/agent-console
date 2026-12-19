@@ -435,13 +435,13 @@ describe('TimerManager', () => {
       jest.advanceTimersByTime(60_000);
 
       expect(onTick).toHaveBeenCalledTimes(1);
-      expect((onTick.mock.calls[0] as unknown as [TimerInfo])[0].id).toBe(second.id);
+      expect(onTick.mock.calls[0][0].id).toBe(second.id);
       expect(typeof manager.getTimer(first.id)?.suspendedAt).toBe('string');
 
       expect(manager.resumeTimer(first.id)).toBe(true);
       expect(manager.getTimer(first.id)?.suspendedAt).toBeUndefined();
       jest.advanceTimersByTime(60_000);
-      expect(onTick.mock.calls.some((call) => (call as unknown as [TimerInfo])[0].id === first.id)).toBe(true);
+      expect(onTick.mock.calls.some(([ticked]) => ticked.id === first.id)).toBe(true);
     });
 
     it('both are no-ops for an unknown timer and for a timer already in that state', () => {

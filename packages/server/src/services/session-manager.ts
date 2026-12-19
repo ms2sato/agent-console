@@ -1353,10 +1353,10 @@ export class SessionManager {
    *   notification instead of failing when the worker is mid-turn.
    * - Any other worker kind, or an unresolved session/worker: `{ ok: false }`.
    *
-   * `opts.replyToSessionId` is threaded through to the embedded-agent branch
-   * only -- the PTY-backed branch has never composed a reply-instructions
-   * block from it (send_session_message's PTY path appends that separately,
-   * outside this seam).
+   * `opts.replyToSessionId` is consumed by both worker paths: the embedded-agent
+   * branch composes its reply instructions, and the PTY branch writes the
+   * reply-instructions block itself once the text was accepted. A caller must
+   * not append a second block.
    */
   async deliverWorkerNotification(
     sessionId: string,
