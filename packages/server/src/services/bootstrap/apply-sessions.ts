@@ -111,6 +111,8 @@ export interface BootstrapSessionDeps {
     findIdsByBranch(repositoryId: string, branch: string): Promise<string[]>;
     /** The session when it is running, undefined when it is paused, orphaned or gone. */
     getLiveSession(sessionId: string): BootstrapLiveSession | undefined;
+    /** Starts the embedded agent of a new session (the entry point `delegate_to_worktree` uses). */
+    activateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void>;
   };
   /** Whether a local branch of that name exists in the repository (a read). */
   branchExists(repoPath: string, branch: string): Promise<boolean>;
@@ -152,6 +154,7 @@ interface EntryExtra {
   branchReused?: boolean;
   worktreeReused?: boolean;
   orchestratorMarkFailed?: boolean;
+  embeddedActivationFailed?: boolean;
 }
 
 function result(
@@ -168,6 +171,7 @@ function result(
     ...(extra.branchReused === true ? { branchReused: true } : {}),
     ...(extra.worktreeReused === true ? { worktreeReused: true } : {}),
     ...(extra.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
+    ...(extra.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
   };
 }
@@ -214,6 +218,15 @@ async function writeBinding(
   }
 }
 
+/** The mark is applied at creation only: an existing or adopted session that lacks it is left as it is, and said so. */
+function noteAbsentMark(ctx: PassContext, node: SessionNode, repositoryId: string | undefined, sessionId: string): void {
+  if (!node.orchestrator || repositoryId === undefined) return;
+  const marked = (ctx.deps.repositories.getRepository(repositoryId)?.orchestratorSessionIds ?? []).includes(sessionId);
+  if (!marked) {
+    ctx.logger.info({ kind: 'session', key: node.key, resourceId: sessionId }, 'Bootstrap: orchestrator mark absent, not changed');
+  }
+}
+
 async function applySession(node: SessionNode, parent: SessionOutcome | undefined, ctx: PassContext): Promise<SessionOutcome> {
   const { deps } = ctx;
   const { key, entry } = node;
@@ -229,18 +242,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   // R2: a bound session that exists in any state is left exactly as it is.
   const binding = await deps.bindings.find('session', key);
   if (binding !== null && (await deps.sessions.sessionExists(binding.resourceId))) {
-    // The mark is applied at creation only: one that is not there now is left as it is, and said so.
-    const repoId = repositoryResult.resourceId;
-    const markedNow =
-      repoId === undefined
-        ? true
-        : (deps.repositories.getRepository(repoId)?.orchestratorSessionIds ?? []).includes(binding.resourceId);
-    if (node.orchestrator && !markedNow) {
-      ctx.logger.info(
-        { kind: 'session', key, resourceId: binding.resourceId },
-        'Bootstrap: orchestrator mark absent, not changed',
-      );
-    }
+    noteAbsentMark(ctx, node, repositoryResult.resourceId, binding.resourceId);
     return sessionResult(key, 'exists', { resourceId: binding.resourceId });
   }
   // R4: a binding whose session is gone is handled like no binding, except for the decision name.
@@ -273,6 +275,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     if (!(await writeBinding(ctx, 'session', key, existingId, stale))) {
       return sessionResult(key, 'failed', { reason: 'binding could not be written' });
     }
+    noteAbsentMark(ctx, node, repositoryId, existingId);
     return sessionResult(key, decision, { resourceId: existingId });
   }
 
@@ -368,10 +371,28 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
       ctx.logger.warn({ kind: 'session', key, resourceId: created.sessionId }, 'Bootstrap: orchestrator mark failed');
     }
   }
+
+  // A terminal agent starts with its session; an embedded agent is started here, through the entry point
+  // `delegate_to_worktree` uses. A failure keeps the session and its binding and does not stop the rest.
+  let embeddedActivationFailed = false;
+  if (agent.embeddedAgentId !== undefined) {
+    try {
+      const worker = deps.sessions.getLiveSession(created.sessionId)?.workers.find((w) => w.type === 'embedded-agent');
+      if (worker === undefined) throw new Error('no embedded agent worker');
+      await deps.sessions.activateEmbeddedAgentWorker(created.sessionId, worker.id);
+    } catch (error) {
+      embeddedActivationFailed = true;
+      ctx.logger.warn(
+        { kind: 'session', key, resourceId: created.sessionId, errorName: error instanceof Error ? error.name : 'unknown' },
+        'Bootstrap: embedded agent activation failed',
+      );
+    }
+  }
   return sessionResult(key, decision, {
     resourceId: created.sessionId,
     ...reuseExtra,
     orchestratorMarkFailed,
+    embeddedActivationFailed,
   });
 }
 

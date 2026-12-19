@@ -735,6 +735,21 @@ describe('readRegularTextFile (one open, one handle)', () => {
     expect(calls).toEqual(['stat', 'close']);
   });
 
+  it('a close that rejects does not replace a successful read, and does not replace the read error either', async () => {
+    const ok = fakeHandle({ isFile: true, text: 'hello' });
+    ok.handle.close = async () => {
+      throw new Error('close failed');
+    };
+    expect(await readRegularTextFile('/some/file', async () => ok.handle)).toBe('hello');
+
+    const bad = fakeHandle({ isFile: true, readFails: true });
+    bad.handle.close = async () => {
+      throw new Error('close failed');
+    };
+    const error = await readRegularTextFile('/some/file', async () => bad.handle).catch((e: unknown) => e);
+    expect((error as Error).message).toBe('read failed');
+  });
+
   it('closes the handle when the read fails', async () => {
     const { calls, handle } = fakeHandle({ isFile: true, readFails: true });
 

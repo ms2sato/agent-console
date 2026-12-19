@@ -84,7 +84,13 @@ export async function readRegularTextFile(filePath: string, openFile: OpenFile =
     if (!info.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_A_REGULAR_FILE' });
     return await handle.readFile({ encoding: 'utf8' });
   } finally {
-    await handle.close();
+    // A close that fails must not replace what the read produced (a text, or its own error).
+    await handle.close().catch((error: unknown) => {
+      defaultLogger.warn(
+        { errorName: error instanceof Error ? error.name : 'unknown' },
+        'Bootstrap: a file handle could not be closed',
+      );
+    });
   }
 }
 

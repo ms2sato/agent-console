@@ -41,32 +41,42 @@ describe('bootstrap session pass against the real services', () => {
     error: (obj, msg) => void logs.push({ level: 'error', obj: obj as Record<string, unknown>, msg }),
   };
 
+  // Each step of the fixture registers its own undo as soon as it has happened, so a setup that fails half
+  // way is still cleaned up by afterEach (and a step that never ran has nothing to undo).
+  let cleanups: Array<() => Promise<void>> = [];
+
   beforeEach(async () => {
+    cleanups = [];
     await assertRealFs('session-ports-real-fs');
     workDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'bootstrap-sessions-')));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
     originalHome = process.env.AGENT_CONSOLE_HOME;
+    cleanups.push(async () => {
+      if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+      else process.env.AGENT_CONSOLE_HOME = originalHome;
+    });
     process.env.AGENT_CONSOLE_HOME = path.join(workDir, 'agent-console-home');
     // Empty, and told to accept a push to its checked-out branch: two scratch repositories that each made
     // their own initial commit would have different root commits whenever the clock ticked between them.
     origin = await createScratchGitRepo({ parentDir: workDir, name: 'origin-', initialCommit: false });
+    cleanups.push(() => origin.cleanup());
     await origin.git(['config', 'receive.denyCurrentBranch', 'ignore']);
     source = await createScratchGitRepo({ parentDir: workDir, name: 'source-' });
+    cleanups.push(() => source.cleanup());
     await source.git(['remote', 'add', 'origin', origin.dir]);
     await source.git(['push', 'origin', 'HEAD:main']);
     await source.git(['fetch', 'origin']);
     await source.git(['remote', 'set-head', 'origin', 'main']).catch(() => undefined);
     ptyFactory.reset();
     ctx = await createTestContext({ ptyProvider: ptyFactory.provider });
+    cleanups.push(() => shutdownAppContext(ctx));
     logs = [];
   });
 
   afterEach(async () => {
-    await shutdownAppContext(ctx);
-    if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
-    else process.env.AGENT_CONSOLE_HOME = originalHome;
-    await source.cleanup();
-    await origin.cleanup();
-    await rm(workDir, { recursive: true, force: true });
+    // Last registered, first undone; one failing undo does not stop the others.
+    for (const undo of cleanups.reverse()) await undo().catch(() => undefined);
+    cleanups = [];
   });
 
   async function handoff(): Promise<{ handoff: BootstrapHandoff; repositoryId: string }> {

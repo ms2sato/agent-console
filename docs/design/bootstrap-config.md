@@ -73,7 +73,7 @@ sessions:
     branch: ops/watch               # used as is: the server never asks a model for a name
     baseBranch: main                # optional; default = the repository's default branch
     title: Watch                    # optional
-    agent: claude-code              # optional agent id; default = the repository's default agent
+    agent: claude-code-builtin      # optional agent id; default = the repository's default agent
     model: opus                     # optional
     orchestrator: true              # optional; applied at creation only
     prompts:

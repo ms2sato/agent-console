@@ -29,6 +29,8 @@ export interface BootstrapEntryResult {
   worktreeReused?: boolean;
   /** The entry's session was made, but its Orchestrator mark could not be applied (not retried). */
   orchestratorMarkFailed?: boolean;
+  /** The entry's session was made, but its embedded agent could not be started (not retried). */
+  embeddedActivationFailed?: boolean;
   /** Why an entry failed, was skipped or was deferred. A fixed phrase; see the module comment. */
   reason?: string;
 }
@@ -65,6 +67,7 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     ...(entry.branchReused === true ? { branchReused: true } : {}),
     ...(entry.worktreeReused === true ? { worktreeReused: true } : {}),
     ...(entry.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
+    ...(entry.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
   };
   switch (entry.decision) {
     case 'exists':

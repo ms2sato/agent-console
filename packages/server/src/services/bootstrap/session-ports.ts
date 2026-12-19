@@ -69,6 +69,7 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
           .filter((ref) => ref.worktreeId === branch)
           .map((ref) => ref.id),
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
+      activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
     },
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
     locateOldWork: async (repository, branch) => {

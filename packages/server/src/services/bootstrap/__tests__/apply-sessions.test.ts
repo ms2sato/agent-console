@@ -58,6 +58,8 @@ class FakeWorld {
   orchestratorMarks: Array<{ repositoryId: string; sessionId: string }> = [];
   failCreate = false;
   failMark = false;
+  failActivation = false;
+  activations: Array<{ sessionId: string; workerId: string }> = [];
   /** Called inside the mark step, so a test can look at what exists at that moment. */
   onMark: (() => Promise<void>) | null = null;
   /** Old worktrees by branch: where a session of that branch can continue. `blocked` stands for any refusal. */
@@ -94,6 +96,10 @@ class FakeWorld {
         sessionExists: async (id) => this.sessions.has(id),
         findIdsByBranch: async (repositoryId, branch) =>
           [...this.sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+        activateEmbeddedAgentWorker: async (sessionId, workerId) => {
+          this.activations.push({ sessionId, workerId });
+          if (this.failActivation) throw new Error('ACTIVATION-ERROR-TEXT');
+        },
         getLiveSession: (id) => {
           const s = this.sessions.get(id);
           return s !== undefined && s.live ? ({ id: s.id, workers: s.workers } as never) : undefined;
@@ -599,6 +605,44 @@ describe('runBootstrapSessions', () => {
     });
   });
 
+  describe('embedded agent activation', () => {
+    const EMBEDDED = 'embedded-helper';
+
+    it('activates the embedded worker of a created session, after the binding, with the session and worker ids', async () => {
+      world.newSessionWorkers = [{ type: 'embedded-agent' }];
+
+      await run([session({ agent: EMBEDDED })]);
+
+      expect(world.activations).toEqual([{ sessionId: 'session-1', workerId: 'session-1-w0' }]);
+    });
+
+    it('does not activate for a terminal agent, nor for an adopted or existing session', async () => {
+      world.addSession({ id: 'by-hand', branch: 'ops/watch', workers: [{ id: 'by-hand-w0', type: 'embedded-agent' }] });
+      await run([session({ agent: EMBEDDED })]);
+      await run([session({ agent: EMBEDDED })]);
+      world.newSessionWorkers = [{ type: 'agent' }];
+      await run([session({ key: 'plain', branch: 'ops/plain' })]);
+
+      expect(world.activations).toEqual([]);
+    });
+
+    it('a failed activation keeps the session and binding, is one warn line with the flag, leaks no error text, and the timer is still created', async () => {
+      world.newSessionWorkers = [{ type: 'embedded-agent' }];
+      world.failActivation = true;
+
+      await run([session({ agent: EMBEDDED, timers: [{ key: 'hourly', intervalSeconds: 60, action: ACTION }] })]);
+
+      expect(lines('Bootstrap: embedded agent activation failed')).toHaveLength(1);
+      expect(lines('Bootstrap: embedded agent activation failed')[0]!.level).toBe('warn');
+      expect(JSON.stringify(logs)).not.toContain('ACTIVATION-ERROR-TEXT');
+      expect(lines('Bootstrap: created').find((l) => l.obj.key === 'watch')?.obj.embeddedActivationFailed).toBe(true);
+      expect(entryLine('Bootstrap: entry failed', 'watch')).toBeUndefined();
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+      expect(world.sessions.has('session-1')).toBe(true);
+      expect(timers.listTimers()).toHaveLength(1);
+    });
+  });
+
   describe('R4 on the old worktree', () => {
     it('(i) the worktree is still there: the session is made on that path, no branch is attached, reported worktreeReused', async () => {
       await run([session()]);
@@ -747,6 +791,7 @@ describe('runBootstrapSessions', () => {
       await run([session({ orchestrator: true })]);
 
       expect(world.orchestratorMarks).toEqual([]);
+      expect(lines('Bootstrap: orchestrator mark absent, not changed')).toHaveLength(1);
     });
 
     it('two sessions of one repository that both say orchestrator are both designated', async () => {
