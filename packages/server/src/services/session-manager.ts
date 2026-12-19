@@ -29,6 +29,7 @@ import type {
 import type {
   InternalWorker,
   InternalAgentWorker,
+  InternalTerminalWorker,
   InternalPtyWorker,
   WorkerCallbacks,
   RestoreInfo,
@@ -572,6 +573,12 @@ export class SessionManager {
    * incarnation never blocks a newer one.
    */
   private readonly resumeHolds = new Map<string, InternalSession>();
+
+  /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
+  private readonly readyAgentPtys = new WeakSet<object>();
+
+  /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
+  private readonly resumeFlushStarted = new WeakSet<InternalSession>();
   private readonly readiness: WorkerReadinessConfig;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
@@ -744,14 +751,17 @@ export class SessionManager {
           },
           isPtyAttached: (sessionId, workerId) => {
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
-            return worker !== undefined && 'pty' in worker && worker.pty !== null;
+            if (worker === undefined || !('pty' in worker) || worker.pty === null) return false;
+            // An agent's terminal is a login shell until the agent has started: text typed then goes to
+            // the shell, not the agent.
+            return worker.type !== 'agent' || this.readyAgentPtys.has(worker.pty);
           },
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
         })
       : null;
     // A terminal that attached may be able to take what waited for it.
-    this.workerManager.setOnPtyAttached((sessionId, workerId) => this.notificationOutbox?.kick(sessionId, workerId));
+    this.workerManager.setOnPtyAttached((sessionId, workerId, worker) => this.onPtyAttached(sessionId, workerId, worker));
 
     // Embedded-agent subprocess lifecycle. Constructed before the
     // WorkerLifecycleManager / deletion / pause services so their
@@ -966,7 +976,7 @@ export class SessionManager {
       getPauseParticipants: () => [
         // Built in, ahead of the registered ones: a pause ends the outbox's timers.
         ['notification-outbox', {
-          suspend: (id: string) => this.notificationOutbox?.clearSession(id),
+          suspend: (id: string) => this.notificationOutbox?.clearTimers(id),
           resume: () => undefined,
         }] as [string, PauseParticipant],
         ...this.pauseParticipants,
@@ -1004,7 +1014,7 @@ export class SessionManager {
     for (const sessionId of autoResumeSessionIds) {
       try {
         // A server restart resumes workers only; the resume command is for a user resume.
-        await this.sessionPauseResumeService.resumeSession(sessionId, false);
+        await this.guardResumeHold(sessionId, () => this.sessionPauseResumeService.resumeSession(sessionId, false));
         logger.info({ sessionId }, 'Auto-resumed previously active session');
       } catch (error) {
         logger.error({ sessionId, err: error }, 'Failed to auto-resume session');
@@ -1082,6 +1092,12 @@ export class SessionManager {
   waitForWorkerReady(sessionId: string, workerId: string): Promise<void> {
     const worker = this.getWorker(sessionId, workerId);
     if (!worker || worker.type !== 'agent') return Promise.resolve();
+    return this.waitForAgentWorkerReady(sessionId, worker);
+  }
+
+  /** {@link waitForWorkerReady} for a worker already in hand (a first activation runs before the worker is in its session). */
+  private waitForAgentWorkerReady(sessionId: string, worker: InternalAgentWorker): Promise<void> {
+    const workerId = worker.id;
     const { minOutputBytes, settleMs, capMs } = this.readiness;
 
     return new Promise<void>((resolve) => {
@@ -1634,6 +1650,7 @@ export class SessionManager {
    */
   async flushDeferredNotifications(sessionId: string, pausedAt?: string | null): Promise<void> {
     const live = this.sessions.get(sessionId);
+    if (live) this.resumeFlushStarted.add(live);
     try {
       await this.flushDeferredNotificationsInner(sessionId, pausedAt);
     } finally {
@@ -2726,6 +2743,10 @@ export class SessionManager {
       throw err;
     } finally {
       this.pausing.delete(id);
+      // A pause that failed leaves the session live: what the outbox recorded meanwhile, and could not
+      // deliver while the pause was in flight, is its to deliver again.
+      const live = this.sessions.get(id);
+      if (live) this.notificationOutbox?.kickSession(id, [...live.workers.keys()]);
     }
   }
 
@@ -2754,7 +2775,7 @@ export class SessionManager {
     // internally for its own bookkeeping.
     const persisted = await this.sessionRepository.findById(id);
     if (persisted) await this.primeUsernameCache(persisted.createdBy);
-    return this.sessionPauseResumeService.resumeSession(id, true, callerSessionId);
+    return this.guardResumeHold(id, () => this.sessionPauseResumeService.resumeSession(id, true, callerSessionId));
   }
 
   /**
@@ -2785,7 +2806,7 @@ export class SessionManager {
     // (post-conversion) owner.
     const persisted = await this.sessionRepository.findById(sessionId);
     if (persisted) await this.primeUsernameCache(persisted.createdBy);
-    return this.sessionPauseResumeService.resumeAsLifecycleLockHolder(sessionId);
+    return this.guardResumeHold(sessionId, () => this.sessionPauseResumeService.resumeAsLifecycleLockHolder(sessionId));
   }
 
   /**
@@ -2954,6 +2975,45 @@ export class SessionManager {
   /** Server shutdown: stop every notification retry timer, keeping the rows. */
   disposeNotificationOutbox(): void {
     this.notificationOutbox?.dispose();
+  }
+
+  /**
+   * Run a resume and make sure it cannot leave the outbox held. The hold is released by the resume flush;
+   * if the resume ends (by returning or by throwing) without the flush having begun, the session may be
+   * live and nothing else would ever release it.
+   */
+  private async guardResumeHold<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } finally {
+      const live = this.sessions.get(sessionId);
+      if (live && this.resumeHolds.get(sessionId) === live && !this.resumeFlushStarted.has(live)) {
+        this.resumeHolds.delete(sessionId);
+        this.notificationOutbox?.kickSession(sessionId, [...live.workers.keys()]);
+      }
+    }
+  }
+
+  /**
+   * A PTY was attached. A terminal can take text at once; an agent's terminal can once the agent is
+   * ready (the same gate the resume flush waits for). The wait belongs to the terminal it began with: a
+   * terminal replaced meanwhile is not opened by it.
+   */
+  private onPtyAttached(sessionId: string, workerId: string, worker: InternalAgentWorker | InternalTerminalWorker): void {
+    if (worker.type !== 'agent' || worker.pty === null) {
+      this.notificationOutbox?.kick(sessionId, workerId);
+      return;
+    }
+    const pty = worker.pty;
+    void this.waitForAgentWorkerReady(sessionId, worker)
+      .then(() => {
+        if (worker.pty !== pty) return;
+        this.readyAgentPtys.add(pty);
+        this.notificationOutbox?.kick(sessionId, workerId);
+      })
+      .catch((err: unknown) => {
+        logger.warn({ sessionId, workerId, err }, 'Waiting for an agent worker before delivering waiting notifications failed');
+      });
   }
 
   /**

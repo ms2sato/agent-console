@@ -183,10 +183,18 @@ export class NotificationOutbox {
     }
   }
 
-  clearSession(sessionId: string): void {
+  /**
+   * A pause freezes the timers and nothing else: if the pause fails the session stays live and what it
+   * recorded must still be delivered, so ownership is kept until the session is gone.
+   */
+  clearTimers(sessionId: string): void {
     for (const [key, state] of [...this.retries]) {
       if (state.sessionId === sessionId) this.clearState(key);
     }
+  }
+
+  clearSession(sessionId: string): void {
+    this.clearTimers(sessionId);
     for (const [id, owner] of [...this.owned]) {
       if (owner.sessionId === sessionId) this.owned.delete(id);
     }
