@@ -632,6 +632,11 @@ describe('SessionManager: the delayed Enter of a live notification', () => {
     const session = await createSession({ createdBy: h.ownerId });
     const workerId = workerOfType(session, 'agent').id;
     const pty = ptyOf(session.id, workerId);
+    // A mock agent never starts; give it the output of one that has, so the notification is typed at once.
+    const agent = h.manager.getWorker(session.id, workerId);
+    if (agent?.type !== 'agent') throw new Error('expected an agent worker');
+    agent.postInjectionOutputBytes = 1_000_000;
+    agent.lastOutputAt = 0;
     const onSubmitted = mock(() => {});
     const send = async () => {
       const from = pty.writtenData.length;

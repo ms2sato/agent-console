@@ -1654,13 +1654,10 @@ export class SessionManager {
     try {
       await this.flushDeferredNotificationsInner(sessionId, pausedAt);
     } finally {
-      // The flush settled (or was abandoned): the outbox may deliver what arrived meanwhile.
-      if (live && this.resumeHolds.get(sessionId) === live) {
-        this.resumeHolds.delete(sessionId);
-        if (this.sessions.get(sessionId) === live) {
-          this.notificationOutbox?.kickSession(sessionId, [...live.workers.keys()]);
-        }
-      }
+      // The flush settled (or was abandoned): the outbox may deliver what arrived meanwhile. The flush
+      // releases the hold itself before it delivers the digests, so the kick does not depend on the hold
+      // still being there: a notice recorded after the flush listed its rows is in no digest.
+      if (live) this.releaseResumeHold(sessionId, live);
     }
   }
 
@@ -2988,9 +2985,16 @@ export class SessionManager {
     } finally {
       const live = this.sessions.get(sessionId);
       if (live && this.resumeHolds.get(sessionId) === live && !this.resumeFlushStarted.has(live)) {
-        this.resumeHolds.delete(sessionId);
-        this.notificationOutbox?.kickSession(sessionId, [...live.workers.keys()]);
+        this.releaseResumeHold(sessionId, live);
       }
+    }
+  }
+
+  /** End a session's resume hold (if it is still there) and let the outbox deliver what waited behind it. One operation. */
+  private releaseResumeHold(sessionId: string, live: InternalSession): void {
+    if (this.resumeHolds.get(sessionId) === live) this.resumeHolds.delete(sessionId);
+    if (this.sessions.get(sessionId) === live) {
+      this.notificationOutbox?.kickSession(sessionId, [...live.workers.keys()]);
     }
   }
 
@@ -3013,7 +3017,8 @@ export class SessionManager {
     if (pty === null) return false;
     if (this.readyAgentPtys.has(pty)) return true;
     const { minOutputBytes, settleMs } = this.readiness;
-    const quietFor = Date.now() - (worker.lastOutputAt ?? Date.now());
+    // No output at all is quiet for ever; only a zero floor lets that pass.
+    const quietFor = worker.lastOutputAt === null ? Infinity : Date.now() - worker.lastOutputAt;
     if (worker.postInjectionOutputBytes >= minOutputBytes && quietFor >= settleMs) {
       this.readyAgentPtys.add(pty);
       return true;

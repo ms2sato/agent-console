@@ -250,6 +250,9 @@ export class NotificationOutbox {
     }
     let ownDelivered = false;
     for (const row of rows) {
+      // After shutdown no further attempt starts. One already in flight is not waited for: a notice that
+      // was sent and not yet deleted is delivered again through the resume digest (at-least-once).
+      if (this.disposed) return { status: 'held', own: 'waiting' };
       if (!this.deps.canDrain(sessionId, workerId)) {
         this.clearState(key);
         return { status: 'held', own: 'waiting' };
