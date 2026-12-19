@@ -884,6 +884,20 @@ describe('TimerManager', () => {
       expect(manager.getTimer(timer.id)).toBeDefined();
     });
 
+    it('a listed one-shot waiting for its delivery shows fireCount 0 and no lastFiredAt; the tick still reports fireCount 1', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('retry'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+
+      const listed = manager.getTimer(timer.id);
+      expect(listed?.fireCount).toBe(0);
+      expect(listed?.lastFiredAt).toBeUndefined();
+      expect(manager.listTimers()[0].fireCount).toBe(0);
+      expect((onTick.mock.calls[0] as [TimerInfo])[0].fireCount).toBe(1);
+    });
+
     it('worker not found: removed after one attempt', async () => {
       const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
       onTick.mockImplementation(() => Promise.resolve('gone'));

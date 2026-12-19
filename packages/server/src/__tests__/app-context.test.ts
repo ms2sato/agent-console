@@ -690,6 +690,34 @@ describe('AppContext', () => {
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('running');
     });
 
+    it('hands an interval timer tick to the seam with its own source id and replaceSourceId, and a one-shot without either', async () => {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, timerManager } = appContext;
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: true }));
+      jest.useFakeTimers();
+      let interval!: { id: string };
+      let once!: { id: string };
+      try {
+        interval = timerManager.createTimer({ sessionId: 's-outbox', workerId: 'w1', intervalSeconds: 60, action: 'tick' });
+        once = timerManager.createTimer({
+          sessionId: 's-outbox',
+          workerId: 'w1',
+          action: 'once',
+          fireAt: new Date(Date.now() + 120_000).toISOString(),
+        });
+        jest.advanceTimersByTime(60_000);
+      } finally {
+        jest.useRealTimers();
+      }
+      await waitForCondition(() => deliverSpy.mock.calls.length >= 1);
+      const [, , intervalParams, intervalOptions] = deliverSpy.mock.calls[0]!;
+      expect((intervalParams.fields as { timerId: string }).timerId).toBe(interval.id);
+      expect(intervalOptions).toEqual({ sourceId: `timer:${interval.id}`, replaceSourceId: true });
+      expect(once.id).not.toBe(interval.id);
+    });
+
     it('ends a conditional wakeup blocked by an unresolved Bash permission policy through the real onWakeup -> deliverWorkerNotification wiring (Issue #2376)', async () => {
       // createTestContext() wires ConditionalWakeupManagerClass with a no-op
       // onWakeup callback (see the "Create conditional wakeup manager
