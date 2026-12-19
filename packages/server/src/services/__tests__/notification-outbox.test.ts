@@ -806,6 +806,22 @@ describe('notification outbox: the live path of the delivery seam', () => {
       }
     });
 
+    it('a re-activated terminal whose command was not typed yet is not opened by a cap, whatever the previous one did', async () => {
+      const { manager } = await setup({ readiness: { minOutputBytes: 100, settleMs: 5, capMs: 40 } });
+      const { session, agent, startAgent, control } = await sessionWithAgent(manager);
+      startAgent();
+      await settle(30);
+      control.lose();
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SECOND_TERMINAL'))).toEqual({ ok: true, queued: true });
+      ptyFactory.setAutoEmitSentinel(false);
+
+      await control.attach();
+      await settle(300);
+
+      expect(allWrites()).not.toContain('action=SECOND_TERMINAL');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+    });
+
     it('a terminal worker keeps the immediate kick: a waiting row is written at attach, not after a readiness wait', async () => {
       const { manager } = await setup({ readiness: SLOW_CAP });
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
