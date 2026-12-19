@@ -459,6 +459,51 @@ There is no dedicated timer design document; this file already owns the timer's 
 
 **`reset_timer`** refuses a one-shot: "A one-shot timer cannot be reset. Delete it and create a new one."
 
+### Notification outbox
+
+Issue #2516. Producers (timers, conditional wakeups, `send_session_message`, inbound events, `run_process`, TODO notices) only hand a notice to `SessionManager.deliverWorkerNotification`. Before this section a refused live delivery (the PTY is not active, an embedded worker fails to start) was a warn log and a lost notice; an interval timer recovered on its next tick, a one-shot and everything else did not. The seam now records the notice, delivers it, removes it on success and retries a refusal itself. Owner-approved 2026-12-19: no DDL, texts T1-T3, behaviours B1-B6 below.
+
+**No DDL.** The outbox is `deferred_worker_notifications` (v55): it already holds session, worker, kind, `source_id`, `params_json`, `reply_to_session_id` and `created_at`, and its foreign keys already end a row when the session or worker is deleted. Retry state (timers, backoff) lives in memory only. The existing cap (100 rows per session, oldest dropped with a warn) now also covers notices waiting for an unreachable worker. `API_SCHEMA_VERSION` does not move: no new kind, no schema file touched.
+
+**Surfaces.** Every cell is decided (owner-confirmed 2026-12-19).
+
+| Operation | MCP | UI | REST | Embedded-visible |
+|---|---|---|---|---|
+| Record a notice | not here: producers call the seam; no tool | not here: same | not here: same | not here: same |
+| See waiting notices | not here: no caller needs it; info log with counts | not here: same | not here: same | not here: same |
+| Cancel a waiting notice | do: `delete_timer` (an interval timer's waiting tick only) | not here: timers have no UI | not here: no route | do: same MCP tool |
+| Cancel a fired one-shot | not here: B3 | not here | not here | not here |
+| Durable embedded mid-turn queue | not here: later, Issue #2517 | same | same | same |
+
+**Steps of the seam.** Steps (0) held, (1) pausing and (3) paused of `deliverWorkerNotification` are unchanged. Only step (2), the live path, changes:
+
+- **Record first.** `not-found` and `unsupported-worker` are rejected as before. Otherwise the row is inserted (same `insert(row, cap, neverEvictFrom)`), then the worker's queue is drained.
+- **Drain.** One serial chain per worker, oldest row first (`created_at`, then arrival). For the head row: attempt today's PTY or embedded delivery. ok: delete the row, take the next. `not-found`: delete that worker's rows. `pty-inactive`, `pty-write-failed`, `embedded-delivery-failed` or a throw: stop, the rows stay, arm the retry. A refused head blocks the later rows, so order is kept.
+- **Result.** `{ ok: true }` when the caller's own row was delivered in this call; `{ ok: true, queued: true }` when it is still stored; `ok: false` only for `not-found`, `unsupported-worker` and `deferral-failed`. Callers treat `queued` like `deferred`.
+- **Retry triggers.** (i) A kick when the worker becomes reachable: where a PTY is attached, and on a successful embedded activation. (ii) Timed, with state per worker (not per row). A PTY worker with waiting rows is checked every 60 s: `pty` is read first and an attempt is made only when it is non-null, so an unreachable worker costs no write and no warn. An embedded worker follows B2.
+- **Never concurrently with the resume flush.** The drain does not run for a session that is pausing, paused, held (`conversionHolds.storesNotifications`) or whose `flushStoredNotifications` has not settled. Rows still waiting at a pause or a server restart are delivered by the resume digest (T2). The auto-resume at server start reaches that flush through the same `resumeSessionInternal` path as a user resume. The digest notice is itself recorded like any other, which closes the old loss (rows deleted, digest delivery failed, warn only).
+- **Late mark (T1).** At delivery, if now minus `created_at` is 60 s or more, `fields` gains `late: 'true'` and `queuedAt` (the ISO time it was recorded). An existing `late` is not overwritten. The word is the same as the one-shot timer's `late`.
+- **Reply instructions** move into the seam: on the PTY branch, after the text is accepted and `opts.replyToSessionId` is set, the seam writes `buildReplyInstructions`; `send_session_message` no longer writes them. Otherwise a queued message would arrive without them.
+- **`immediateOnly: true`** (option): attempt once, record nothing on the live path, today's results. Used by `conversion-message-queue.ts` only; its behaviour does not change.
+- **`replaceSourceId: true`** (option): inside the worker's chain, delete that worker's waiting rows with the same `sourceId` before inserting. Used by interval timers (`sourceId: 'timer:<id>'`); `delete_timer` of an interval timer discards its waiting row.
+- **`REFUSAL_DISPOSITION`** (`pause-disposition.ts`, `satisfies Record<PtyNotificationKind, 'queue' | 'fail'>`): `fail` for `internal-review-comment`, `internal-reviewed`, `internal-agent-spawn-failed` (these never reach the seam's live path as recordable); `queue` for the other nine. A `fail` kind that is refused records nothing and returns today's result.
+- **One-shot timer.** `toOnceDeliveryOutcome`: ok (also queued) is `delivered`; `not-found` is `gone`; `deferral-failed` or a throw is `retry`. The 60 s loop stays only for "could not be recorded", so the timer row is removed only after the outbox row exists. `fireOnce` no longer sets `fireCount` / `lastFiredAt` before the outcome; a listed one-shot always shows `fireCount: 0`.
+
+**Behaviour changes (owner-approved 2026-12-19).**
+
+- B1: `send_session_message` to an embedded-agent worker no longer returns an error when the worker cannot take the message right now; it is kept and retried. It still errors when the worker does not exist.
+- B2: retries that would START an embedded-agent worker are limited: 1, 5 and 30 minutes after the first refusal, then no timed retry; the notice is delivered when that worker next starts. One failed start is not log-only: it writes the session row, broadcasts a session update, and can add an `exited` row to the chat and a `restore-failure-boundary` line to the history file each time. PTY workers are checked every 60 s without writing anything.
+- B3: a one-shot timer leaves `list_timers` as soon as its notice is recorded; from then it cannot be cancelled with `delete_timer`.
+- B4: an interval timer keeps at most ONE waiting notice per timer (a newer tick replaces the older one).
+- B5: review nudges (`internal-review-comment`, `internal-reviewed`) stay as today (not kept): `PAUSE_DISPOSITION` already rules them live-only.
+- B6: "delivered" stays as today: the PTY text was accepted, or the embedded worker accepted it, including its in-memory mid-turn queue. Known gap, not fixed here: that queue is lost on a server restart or an unexpected exit, and a subprocess that starts and then crashes reports success. Issue #2517.
+
+**User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
+
+**Logs** carry counts and ids only, never `params_json`.
+
+**PR split.** PR 1 is everything above. PR 2 removes `deliverWithRetry` in `process-output-router.ts` (its transient reasons now queue) and the one-shot texts above that describe the 60 s retry of a refused delivery.
+
 ## Future Considerations
 
 - **Quick Session pause support**: Add pause/resume for Quick Sessions with dedicated UI section for paused Quick Sessions
