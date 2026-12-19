@@ -720,6 +720,25 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(digestWrittenWhenFlushSettled).toBe(true);
     });
 
+    it('a notice sent while the resume flush is still running waits for the digest and is delivered after it', async () => {
+      const { manager } = await setup();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      await settle(250);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.pauseSession(session.id);
+
+      await manager.resumeSession(session.id);
+      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('DURING_FLUSH'));
+
+      expect(result).toEqual({ ok: true, queued: true });
+      await until(async () => allWrites().includes('action=DURING_FLUSH'));
+      const written = allWrites();
+      expect(written.indexOf('[internal:paused-digest]')).toBeGreaterThanOrEqual(0);
+      expect(written.indexOf('action=DURING_FLUSH')).toBeGreaterThan(written.indexOf('[internal:paused-digest]'));
+      expect(countOf(written, 'action=DURING_FLUSH')).toBe(1);
+    });
+
     it('a pause whose save throws leaves the session live and its waiting row is still delivered once the worker is reachable', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);

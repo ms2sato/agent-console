@@ -3007,7 +3007,7 @@ export class SessionManager {
     const pty = worker.pty;
     void this.waitForAgentWorkerReady(sessionId, worker)
       .then(() => {
-        if (worker.pty !== pty) return;
+        // Keyed by the terminal itself: a terminal replaced while this waited is not made ready by it.
         this.readyAgentPtys.add(pty);
         this.notificationOutbox?.kick(sessionId, workerId);
       })
