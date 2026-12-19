@@ -643,41 +643,82 @@ describe('TimerManager with persistence', () => {
     });
   });
 
-  describe('waitUntilPersisted', () => {
-    it('answers true once the row is saved, for an interval timer and for a one-shot timer', async () => {
-      const interval = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
-      expect(await manager.waitUntilPersisted(interval.id)).toBe(true);
-      expect((await repository.findAll()).map((r) => r.id)).toContain(interval.id);
+  describe('createIntervalTimerWithSave', () => {
+    it("reports 'saved' once the row is written, and the row is there", async () => {
+      const { timer, saved } = manager.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
 
-      const once = manager.createTimer({ sessionId: 's', workerId: 'w', fireAt: new Date(Date.now() + 60_000).toISOString(), action: 'a' });
-      expect(await manager.waitUntilPersisted(once.id)).toBe(true);
+      expect(await saved).toBe('saved');
+      expect((await repository.findAll()).map((r) => r.id)).toContain(timer.id);
     });
 
-    it('answers false when the save fails, and the timer is still running (volatile)', async () => {
+    it("reports 'failed' when the save fails, and the timer is still running (volatile)", async () => {
       const original = repository.save.bind(repository);
       repository.save = async () => {
         throw new Error('disk full');
       };
-      const timer = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      try {
+        const { timer, saved } = manager.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
 
-      expect(await manager.waitUntilPersisted(timer.id)).toBe(false);
-      expect(manager.getTimer(timer.id)).toBeDefined();
-      repository.save = original;
+        expect(await saved).toBe('failed');
+        expect(manager.getTimer(timer.id)).toBeDefined();
+        expect(await repository.findAll()).toEqual([]);
+      } finally {
+        repository.save = original;
+      }
     });
 
-    it('answers false for an id it never saw, and after the save has settled and been forgotten', async () => {
-      expect(await manager.waitUntilPersisted('no-such-timer')).toBe(false);
+    it("reports 'volatile' without a repository, and the answer is still there long after the save would have settled", async () => {
+      const volatile = new TimerManager(() => {});
+      const { saved } = volatile.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      await flush();
+
+      expect(await saved).toBe('volatile');
+      volatile.disposeAll();
+    });
+
+    it('the plain createTimer is unchanged: it returns the timer itself, saved in the background', async () => {
       const timer = manager.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
       await flush();
 
-      expect(await manager.waitUntilPersisted(timer.id)).toBe(false);
+      expect(timer.kind).toBe('interval');
+      expect((await repository.findAll()).map((r) => r.id)).toEqual([timer.id]);
+    });
+  });
+
+  describe('deleteTimerAwaitingRow', () => {
+    it('removes the timer from memory and waits until its row is gone', async () => {
+      const { timer, saved } = manager.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      await saved;
+
+      expect(await manager.deleteTimerAwaitingRow(timer.id)).toBe(true);
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(await repository.findAll()).toEqual([]);
     });
 
-    it('answers false without a repository', async () => {
-      const volatile = new TimerManager(() => {});
-      const timer = volatile.createTimer({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
-      expect(await volatile.waitUntilPersisted(timer.id)).toBe(false);
-      volatile.disposeAll();
+    it('answers false when the row delete fails, and the row survives', async () => {
+      const { timer, saved } = manager.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      await saved;
+      const original = repository.delete.bind(repository);
+      repository.delete = async () => {
+        throw new Error('disk full');
+      };
+      try {
+        expect(await manager.deleteTimerAwaitingRow(timer.id)).toBe(false);
+        expect(manager.getTimer(timer.id)).toBeUndefined();
+        expect((await repository.findAll()).map((r) => r.id)).toEqual([timer.id]);
+      } finally {
+        repository.delete = original;
+      }
+    });
+
+    it('deletes the row of a timer that is no longer in memory', async () => {
+      const { timer, saved } = manager.createIntervalTimerWithSave({ sessionId: 's', workerId: 'w', intervalSeconds: 60, action: 'a' });
+      await saved;
+      manager.disposeAll();
+
+      expect(await manager.deleteTimerAwaitingRow(timer.id)).toBe(true);
+      expect(await repository.findAll()).toEqual([]);
     });
   });
 });

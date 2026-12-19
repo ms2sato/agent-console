@@ -23,6 +23,8 @@ export interface BootstrapEntryResult {
   decision: BootstrapDecision;
   /** Id of the resource the entry ended on (or would end on), when there is one. */
   resourceId?: string;
+  /** A re-created session that was attached to its old, still existing branch instead of a new one. */
+  branchReused?: boolean;
   /** Why an entry failed, was skipped or was deferred. A fixed phrase; see the module comment. */
   reason?: string;
 }
@@ -56,6 +58,7 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     kind: entry.kind,
     key: entry.key,
     ...(entry.resourceId !== undefined ? { resourceId: entry.resourceId } : {}),
+    ...(entry.branchReused === true ? { branchReused: true } : {}),
   };
   switch (entry.decision) {
     case 'exists':

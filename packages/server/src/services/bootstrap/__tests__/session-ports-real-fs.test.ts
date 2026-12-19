@@ -7,7 +7,7 @@
  * the second (real-fs) `bun test` invocation listed in `package.json`, and calls `assertRealFs` first.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdtemp, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createTestContext, shutdownAppContext, type AppContext } from '../../../app-context.js';
@@ -15,7 +15,9 @@ import { SqliteBootstrapBindingRepository } from '../../../repositories/sqlite-b
 import { assertRealFs } from '../../../__tests__/utils/memfs-detection.js';
 import { createMockPtyFactory } from '../../../__tests__/utils/mock-pty.js';
 import { createScratchGitRepo, type ScratchGitRepo } from '../../../__tests__/utils/scratch-git.js';
+import { getCurrentBranch } from '../../../lib/git.js';
 import { createWorktreeWithSession } from '../../worktree-creation-service.js';
+import { deleteWorktree } from '../../worktree-deletion-service.js';
 import { runBootstrapSessions } from '../apply-sessions.js';
 import { loadBootstrapConfig } from '../config.js';
 import { createBootstrapSessionDeps } from '../session-ports.js';
@@ -44,7 +46,10 @@ describe('bootstrap session pass against the real services', () => {
     workDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'bootstrap-sessions-')));
     originalHome = process.env.AGENT_CONSOLE_HOME;
     process.env.AGENT_CONSOLE_HOME = path.join(workDir, 'agent-console-home');
-    origin = await createScratchGitRepo({ parentDir: workDir, name: 'origin-' });
+    // Empty, and told to accept a push to its checked-out branch: two scratch repositories that each made
+    // their own initial commit would have different root commits whenever the clock ticked between them.
+    origin = await createScratchGitRepo({ parentDir: workDir, name: 'origin-', initialCommit: false });
+    await origin.git(['config', 'receive.denyCurrentBranch', 'ignore']);
     source = await createScratchGitRepo({ parentDir: workDir, name: 'source-' });
     await source.git(['remote', 'add', 'origin', origin.dir]);
     await source.git(['push', 'origin', 'HEAD:main']);
@@ -147,14 +152,144 @@ describe('bootstrap session pass against the real services', () => {
     expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toHaveLength(2);
   });
 
-  it('a branch left behind with no session fails the entry and creates no second worktree (real git)', async () => {
+  async function firstRun() {
     const { handoff: h } = await handoff();
-    await source.git(['branch', 'ops/watch', 'main']);
+    await runPass(h);
+    const sessionBinding = await ctx.db.selectFrom('bootstrap_bindings').select('resource_id').where('kind', '=', 'session').executeTakeFirstOrThrow();
+    return { h, sessionId: sessionBinding.resource_id };
+  }
+
+  it('with the session binding rows deleted, a rerun adopts the session by repository and branch: no new session, no second prompt, same id bound again', async () => {
+    const { h, sessionId } = await firstRun();
+    const spawned = ptyFactory.instances.length;
+    await ctx.db.deleteFrom('bootstrap_bindings').where('kind', '=', 'session').execute();
 
     await runPass(h);
 
-    expect(logs.find((l) => l.msg === 'Bootstrap: entry failed')?.obj.reason).toBe('branch already exists and no session uses it');
+    expect(logs.find((l) => l.msg === 'Bootstrap: adopted')?.obj).toMatchObject({ key: 'watch', resourceId: sessionId });
+    expect((await ctx.sessionRepository.findAllSessionRefs()).map((r) => r.id)).toEqual([sessionId]);
+    expect(ptyFactory.instances).toHaveLength(spawned);
+    expect(await promptFilesCarryingPrompt()).toBe(1);
+    const rebound = await ctx.db.selectFrom('bootstrap_bindings').select('resource_id').where('kind', '=', 'session').execute();
+    expect(rebound.map((r) => r.resource_id)).toEqual([sessionId]);
+  });
+
+  it('a session that was paused since is left alone: no resume, no new PTY, no prompt', async () => {
+    const { h, sessionId } = await firstRun();
+    await ctx.sessionManager.pauseSession(sessionId);
+    expect(ctx.sessionManager.getSession(sessionId)).toBeUndefined();
+    const spawned = ptyFactory.instances.length;
+
+    await runPass(h);
+
+    expect(logs.find((l) => l.msg === 'Bootstrap: exists' && l.obj.key === 'watch')?.obj.resourceId).toBe(sessionId);
+    expect(logs.filter((l) => l.level === 'error' || l.msg === 'Bootstrap: entry failed')).toEqual([]);
+    expect(ctx.sessionManager.getSession(sessionId)).toBeUndefined();
+    expect(ptyFactory.instances).toHaveLength(spawned);
+    // Pausing removed the first prompt file; a resume or a re-created agent would write one again.
+    expect(await promptFilesCarryingPrompt()).toBe(0);
+    expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toHaveLength(2);
+  });
+
+  it('R4: a bound session that is gone (row, worktree and branch removed) is created again and both bindings are repointed', async () => {
+    const { h, sessionId } = await firstRun();
+    const locationPath = (ctx.sessionManager.getSession(sessionId) as unknown as { locationPath: string }).locationPath;
+    await ctx.sessionManager.deleteSession(sessionId);
+    await source.git(['worktree', 'remove', '--force', locationPath]);
+    await source.git(['branch', '-D', 'ops/watch']);
+    expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
+    const spawnedBefore = ptyFactory.instances.length;
+
+    await runPass(h);
+
+    expect(logs.filter((l) => l.msg === 'Bootstrap: recreated').map((l) => l.obj.key).sort()).toEqual(['watch', 'watch/hourly']);
+    const rows = await ctx.db.selectFrom('bootstrap_bindings').select(['kind', 'resource_id']).orderBy('kind').execute();
+    const newSessionId = rows.find((r) => r.kind === 'session')!.resource_id;
+    expect(newSessionId).not.toBe(sessionId);
+    expect((await ctx.sessionRepository.findAllSessionRefs()).map((r) => r.id)).toEqual([newSessionId]);
+    expect(ctx.timerManager.listTimers(newSessionId)).toHaveLength(1);
+    // Deleting the old session removed its prompt file; the new session wrote its own.
+    expect(await promptFilesCarryingPrompt()).toBe(1);
+    expect(ptyFactory.instances.length).toBeGreaterThan(spawnedBefore);
+  });
+
+  const LEFTOVER_REASON =
+    'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
+
+  it('R4, the branch is still there: delete through the UI delete service call, run again: same branch, tip unchanged, new session on it', async () => {
+    const { h, sessionId } = await firstRun();
+    const oldPath = (ctx.sessionManager.getSession(sessionId) as unknown as { locationPath: string }).locationPath;
+    // One commit on the branch, in the session's worktree.
+    await writeFile(path.join(oldPath, 'work.txt'), 'work in progress\n');
+    await source.git(['-C', oldPath, 'add', 'work.txt']);
+    await source.git(['-C', oldPath, 'commit', '-m', 'work']);
+    const tipBefore = await source.git(['rev-parse', 'refs/heads/ops/watch']);
+    const mainTip = await source.git(['rev-parse', 'refs/heads/main']);
+    expect(tipBefore).not.toBe(mainTip);
+
+    // The same service call the worktree delete route makes (DELETE /api/repositories/:id/worktrees/*): it
+    // removes the worktree and the session and leaves the branch.
+    const deleted = await deleteWorktree(
+      { repoId: (await ctx.repositoryManager.getAllRepositories())[0]!.id, worktreePath: oldPath, force: false, requestUsername: null },
+      {
+        worktreeService: ctx.worktreeService,
+        sessionManager: ctx.sessionManager,
+        repositoryManager: ctx.repositoryManager,
+        findOpenPullRequest: async () => null,
+        getCurrentBranch,
+      },
+    );
+    expect(deleted.success).toBe(true);
+    expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
+    await expect(stat(oldPath)).rejects.toThrow();
+    expect(await source.git(['rev-parse', 'refs/heads/ops/watch'])).toBe(tipBefore);
+
+    await runPass(h);
+
+    // This test fails if the R4 path passes `baseBranch` to the worktree creation: git would then be asked
+    // for `worktree add -b ops/watch ...` on a branch that exists, and the entry would fail (or, with a
+    // reset, the tip would move off the commit above).
+    expect(logs.filter((l) => l.msg === 'Bootstrap: entry failed')).toEqual([]);
+    const recreated = logs.find((l) => l.msg === 'Bootstrap: recreated' && l.obj.key === 'watch');
+    expect(recreated?.obj.branchReused).toBe(true);
+    const newSessionId = recreated!.obj.resourceId as string;
+    expect(newSessionId).not.toBe(sessionId);
+    const newPath = (ctx.sessionManager.getSession(newSessionId) as unknown as { locationPath: string }).locationPath;
+    expect(newPath).not.toBe(oldPath);
+    expect(await source.git(['-C', newPath, 'branch', '--show-current'])).toBe('ops/watch');
+    expect(await source.git(['rev-parse', 'refs/heads/ops/watch'])).toBe(tipBefore);
+    expect(await source.git(['-C', newPath, 'log', '-1', '--format=%s'])).toBe('work');
+    expect(JSON.stringify(logs)).not.toContain('ops/watch');
+  });
+
+  it('a first-time entry whose branch exists with no binding fails: branch tip unchanged, no worktree added', async () => {
+    const { handoff: h } = await handoff();
+    await source.git(['branch', 'ops/watch', 'main']);
+    const tip = await source.git(['rev-parse', 'refs/heads/ops/watch']);
+    const worktreesBefore = await source.git(['worktree', 'list', '--porcelain']);
+
+    await runPass(h);
+
+    expect(logs.find((l) => l.msg === 'Bootstrap: entry failed')?.obj.reason).toBe(LEFTOVER_REASON);
+    expect(await source.git(['rev-parse', 'refs/heads/ops/watch'])).toBe(tip);
+    expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
     expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toEqual([]);
+    expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
+  });
+
+  it('a session removed with End Session (worktree kept) cannot be re-created onto its branch: git refuses, the entry fails and nothing changes', async () => {
+    const { h, sessionId } = await firstRun();
+    const oldPath = (ctx.sessionManager.getSession(sessionId) as unknown as { locationPath: string }).locationPath;
+    await ctx.sessionManager.forceDeleteSession(sessionId);
+    const worktreesBefore = await source.git(['worktree', 'list', '--porcelain']);
+
+    await runPass(h);
+
+    expect(logs.find((l) => l.msg === 'Bootstrap: entry failed' && l.obj.key === 'watch')?.obj.reason).toBe(
+      'the existing branch could not be attached to a new worktree',
+    );
+    expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
+    expect((await stat(oldPath)).isDirectory()).toBe(true);
     expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
   });
 });

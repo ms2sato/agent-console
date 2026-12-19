@@ -81,7 +81,7 @@ import {
   type CallerKind,
 } from '../services/caller-command-execution.js';
 import { MCP_SERVER_INSTRUCTIONS } from './server-instructions.js';
-import { buildMessageCallbackPrompt } from './message-callback-prompt.js';
+import { buildMessageCallbackPrompt } from '../services/message-callback-prompt.js';
 import type { ReplyInput, ReplyOutcome } from '../services/inbound-webhook/reply.js';
 import type {
   Session,

@@ -31,6 +31,8 @@ import type { BootstrapLogger } from '../report.js';
 const REPO_ID = 'repo-1';
 const OTHER_REPO_ID = 'repo-2';
 const FIXED_NOW = new Date('2026-12-20T10:00:00.000Z');
+const LEFTOVER_REASON =
+  'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
 const PROMPT = 'PROMPT-TEXT-MUST-NOT-BE-LOGGED';
 const ACTION = 'ACTION-TEXT-MUST-NOT-BE-LOGGED';
 
@@ -127,11 +129,26 @@ class FakeWorld {
 class FakeTimerStore implements TimerRepository {
   rows = new Map<string, TimerRecord>();
   failSave = false;
+  failDelete = false;
+  /** When set, `save` does not settle until `releaseSave()` is called. */
+  private gate: Promise<void> | null = null;
+  private release: (() => void) | null = null;
+  saveStarted = 0;
+  holdSaves(): void {
+    this.gate = new Promise<void>((resolve) => (this.release = resolve));
+  }
+  releaseSave(): void {
+    this.release?.();
+    this.gate = null;
+  }
   async save(record: TimerRecord): Promise<void> {
+    this.saveStarted += 1;
+    if (this.gate) await this.gate;
     if (this.failSave) throw new Error('disk full');
     this.rows.set(record.id, record);
   }
   async delete(id: string): Promise<void> {
+    if (this.failDelete) throw new Error('disk full');
     this.rows.delete(id);
   }
   async deleteBySessionId(sessionId: string): Promise<number> {
@@ -179,6 +196,8 @@ describe('runBootstrapSessions', () => {
   let timers: TimerManager;
   let bindings: FlakyBindings;
   let logs: LogLine[];
+  /** Every line of every `run` in the test, for assertions that must hold over the whole test. */
+  let allLogs: LogLine[];
 
   const logger: BootstrapLogger = {
     info: (obj, msg) => void logs.push({ level: 'info', obj: obj as Record<string, unknown>, msg }),
@@ -213,6 +232,7 @@ describe('runBootstrapSessions', () => {
       deps: world.deps(bindings, timers),
       logger,
     });
+    allLogs.push(...logs);
   }
 
   const lines = (msg: string) => logs.filter((l) => l.msg === msg);
@@ -226,6 +246,7 @@ describe('runBootstrapSessions', () => {
     store = new FakeTimerStore();
     timers = new TimerManager(() => {}, store);
     bindings = new FlakyBindings(new SqliteBootstrapBindingRepository(db));
+    allLogs = [];
   });
 
   afterEach(async () => {
@@ -370,7 +391,7 @@ describe('runBootstrapSessions', () => {
         }),
       ]);
 
-      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('branch already exists and no session uses it');
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe(LEFTOVER_REASON);
       expect(world.created).toEqual([]);
       expect(entryLine('Bootstrap: entry skipped', 'helper')?.obj.reason).toBe('parent session "watch" failed');
       expect(entryLine('Bootstrap: entry skipped', 'watch/hourly')?.obj.reason).toBe('session "watch" failed');
@@ -400,6 +421,66 @@ describe('runBootstrapSessions', () => {
       expect(world.created).toEqual([]);
     });
 
+    it('R4 with the old branch still there: the new worktree is attached to it (reuseBranch), reported as branchReused, binding repointed', async () => {
+      await run([session({ baseBranch: 'develop' })]);
+      world.sessions.delete('session-1');
+      expect(world.branches.has('ops/watch')).toBe(true);
+      world.created = [];
+
+      await run([session({ baseBranch: 'develop' })]);
+
+      expect(world.created).toHaveLength(1);
+      expect(world.created[0]!.reuseBranch).toBe(true);
+      const recreated = lines('Bootstrap: recreated')[0]!;
+      expect(recreated.obj.branchReused).toBe(true);
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-2');
+    });
+
+    it('R4 with the old branch gone: created from the base branch like the first time, not marked branchReused', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.branches.delete('ops/watch');
+      world.created = [];
+
+      await run([session()]);
+
+      expect(world.created[0]!.reuseBranch).toBeUndefined();
+      expect(lines('Bootstrap: recreated')[0]!.obj.branchReused).toBeUndefined();
+    });
+
+    it('R4 with the old branch there but git refusing the attach: the entry fails with a fixed reason, children and timers are skipped', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.failCreate = true;
+
+      await run([session({ timers: [{ key: 'hourly', intervalSeconds: 60, action: ACTION }], children: [{ key: 'helper', branch: 'ops/helper' }] })]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('the existing branch could not be attached to a new worktree');
+      expect(entryLine('Bootstrap: entry skipped', 'helper')).toBeDefined();
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+    });
+
+    it('a first-time entry (no binding) whose branch exists is never reused: failed, nothing created', async () => {
+      world.branches.add('ops/watch');
+
+      await run([session()]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe(LEFTOVER_REASON);
+      expect(world.created).toEqual([]);
+    });
+
+    it('dry run reports the same R4 decision, branchReused included, and writes nothing', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.created = [];
+
+      await run([session()], { dryRun: true });
+
+      expect(lines('Bootstrap: would recreate')[0]!.obj.branchReused).toBe(true);
+      expect(world.created).toEqual([]);
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+    });
+
     it('rollback: when the binding cannot be written the session is complete, the entry fails with its id, and the next start adopts it by branch', async () => {
       bindings.failCreateFor = 'session';
       await run([session({ orchestrator: true, prompts: { onCreate: PROMPT } })]);
@@ -418,6 +499,69 @@ describe('runBootstrapSessions', () => {
       expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
       expect(entryLine('Bootstrap: adopted', 'watch')?.obj.resourceId).toBe('session-1');
       expect(world.orchestratorMarks).toHaveLength(1);
+    });
+  });
+
+  describe('bindings and ports', () => {
+    it('a stale binding that vanished before it was repointed is created instead, and the entry still succeeds', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.branches.delete('ops/watch');
+      const original = bindings.repoint.bind(bindings);
+      // The binding row vanishes between the read and the repoint: the repoint finds nothing to update.
+      bindings.repoint = async (kind, key) => {
+        await db.deleteFrom('bootstrap_bindings').where('kind', '=', kind).where('key', '=', key).execute();
+        return false;
+      };
+      try {
+        await run([session()]);
+      } finally {
+        bindings.repoint = original;
+      }
+
+      expect(lines('Bootstrap: recreated')).toHaveLength(1);
+      expect(lines('Bootstrap: entry failed')).toEqual([]);
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-2');
+    });
+
+    it('a binding write failure is logged by error name only', async () => {
+      bindings.failCreateFor = 'session';
+
+      await run([session({ prompts: { onCreate: PROMPT } })]);
+
+      const warn = lines('Bootstrap: binding could not be written')[0]!;
+      expect(warn.level).toBe('warn');
+      expect(warn.obj).toEqual({ kind: 'session', key: 'watch', errorName: 'Error' });
+      expect(JSON.stringify(logs)).not.toContain('binding store unavailable');
+    });
+
+    it('deps built by a function that throws: one error line, nothing thrown', async () => {
+      logs = [];
+
+      await runBootstrapSessions({
+        handoff: await handoffFor([session()]),
+        multiUser: false,
+        deps: () => {
+          throw new TypeError('cannot build');
+        },
+        logger,
+      });
+
+      expect(logs).toEqual([{ level: 'error', obj: { errorName: 'TypeError' }, msg: 'Bootstrap: sessions failed unexpectedly' }]);
+    });
+
+    it('a session creation that reports its own fixed reason keeps it', async () => {
+      const deps = world.deps(bindings, timers);
+      logs = [];
+
+      await runBootstrapSessions({
+        handoff: await handoffFor([session()]),
+        multiUser: false,
+        deps: { ...deps, createSession: async () => ({ ok: false, reason: 'the server user could not be resolved' }) },
+        logger,
+      });
+
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('the server user could not be resolved');
     });
   });
 
@@ -609,6 +753,20 @@ describe('runBootstrapSessions', () => {
       expect(lines('Bootstrap: recreated')).toHaveLength(1);
     });
 
+    it('a bound timer that belongs to another session (the session was re-created) is treated as gone and created again for the new one', async () => {
+      await run([withTimer()]);
+      const [old] = timers.listTimers();
+      world.sessions.delete('session-1');
+      world.branches.delete('ops/watch');
+
+      await run([withTimer()]);
+
+      const forNew = timers.listTimers('session-2');
+      expect(forNew).toHaveLength(1);
+      expect((await bindingOf('timer', 'watch/hourly'))?.resourceId).toBe(forNew[0]!.id);
+      expect(forNew[0]!.id).not.toBe(old!.id);
+    });
+
     it('a bound timer of a paused session is exists, not deferred (R2 holds in any state)', async () => {
       await run([withTimer()]);
       world.sessions.get('session-1')!.live = false;
@@ -668,6 +826,25 @@ describe('runBootstrapSessions', () => {
       expect(await bindingOf('timer', 'watch/hourly')).toBeNull();
     });
 
+    it('persistence: while the timer save is pending no timer binding exists; it appears only after the save settles', async () => {
+      store.holdSaves();
+
+      const pass = run([withTimer()]);
+      while (store.saveStarted === 0) await new Promise((r) => setTimeout(r, 1));
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(timers.listTimers()).toHaveLength(1);
+      expect(await bindingOf('timer', 'watch/hourly')).toBeNull();
+      expect(await bindingOf('session', 'watch')).not.toBeNull();
+
+      store.releaseSave();
+      await pass;
+
+      const binding = await bindingOf('timer', 'watch/hourly');
+      expect(binding?.resourceId).toBe(timers.listTimers()[0]!.id);
+      expect(store.rows.size).toBe(1);
+    });
+
     it('persistence: when the binding cannot be written the durable timer is removed with its row, so the next start creates exactly one', async () => {
       bindings.failCreateFor = 'timer';
       await run([withTimer()]);
@@ -682,6 +859,45 @@ describe('runBootstrapSessions', () => {
       expect(timers.listTimers()).toHaveLength(1);
       expect(store.rows.size).toBe(1);
       expect([...store.rows.keys()]).toEqual([(await bindingOf('timer', 'watch/hourly'))!.resourceId]);
+    });
+
+    it('persistence: when the binding cannot be written and the row cannot be removed either, the entry fails with its own reason', async () => {
+      bindings.failCreateFor = 'timer';
+      store.failDelete = true;
+
+      await run([withTimer()]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch/hourly')?.obj.reason).toBe(
+        'timer created, the binding could not be written, and the timer could not be removed',
+      );
+      expect(timers.listTimers()).toEqual([]);
+      expect(store.rows.size).toBe(1);
+    });
+
+    it('persistence: the rollback of an unbound timer waits for the row delete (the row is gone when the entry reports)', async () => {
+      bindings.failCreateFor = 'timer';
+
+      await run([withTimer()]);
+
+      expect(entryLine('Bootstrap: entry failed', 'watch/hourly')?.obj.reason).toBe('timer created, but the binding could not be written');
+      expect(store.rows.size).toBe(0);
+    });
+
+    it('a timer manager with no store behind it (volatile) is not bound: the timer is removed again and the entry fails', async () => {
+      const volatile = new TimerManager(() => {});
+      logs = [];
+
+      await runBootstrapSessions({
+        handoff: await handoffFor([withTimer()]),
+        multiUser: false,
+        deps: world.deps(bindings, volatile),
+        logger,
+      });
+
+      expect(entryLine('Bootstrap: entry failed', 'watch/hourly')?.obj.reason).toBe('timer could not be saved');
+      expect(volatile.listTimers()).toEqual([]);
+      expect(await bindingOf('timer', 'watch/hourly')).toBeNull();
+      volatile.disposeAll();
     });
 
     it('a child timer is bound under the child key', async () => {
@@ -766,7 +982,7 @@ describe('runBootstrapSessions', () => {
 
       await run(FULL(), { dryRun: true });
 
-      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('branch already exists and no session uses it');
+      expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe(LEFTOVER_REASON);
     });
 
     it('reports exists, adopt and would-recreate from what is there, and writes nothing', async () => {
@@ -812,26 +1028,45 @@ describe('runBootstrapSessions', () => {
       expect(logs).toEqual([]);
     });
 
-    it('R9: no log line carries a prompt or an action text; the keys are there (positive control)', async () => {
-      world.branches.add('ops/blocked');
-      await run([
+    it('R9: no line of any run (real, failing, marked, dry) carries a prompt or an action text; the keys are in the same scanned log', async () => {
+      const FULL_TREE = [
         session({
           prompts: { onCreate: PROMPT },
           timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }],
           children: [{ key: 'helper', branch: 'ops/helper', prompts: { onCreate: PROMPT }, timers: [{ key: 'tick', intervalSeconds: 5, action: ACTION }] }],
         }),
         session({ key: 'blocked', branch: 'ops/blocked', prompts: { onCreate: PROMPT } }),
-      ]);
-      await run([session({ prompts: { onCreate: PROMPT }, timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }] })], { dryRun: true });
+        session({ key: 'marked', branch: 'ops/marked', orchestrator: true, prompts: { onCreate: PROMPT } }),
+      ];
+      world.branches.add('ops/blocked');
+      world.failMark = true;
+      await run(FULL_TREE);
+      expect(lines('Bootstrap: orchestrator mark failed')).toHaveLength(1);
+      // The dry run of the full config: its "would create" lines are the ones most likely to echo the text.
+      await run([
+        session({
+          key: 'dry',
+          branch: 'ops/dry',
+          prompts: { onCreate: PROMPT },
+          timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }],
+          children: [{ key: 'dry-helper', branch: 'ops/dry-helper', prompts: { onCreate: PROMPT }, timers: [{ key: 'tick', intervalSeconds: 60, action: ACTION }] }],
+        }),
+      ], { dryRun: true });
+      expect(lines('Bootstrap: would create').map((l) => l.obj.key).sort()).toEqual(['dry', 'dry-helper', 'dry-helper/tick', 'dry/hourly']);
+      // A dry run over a session that exists and is running, with a timer that is not there yet: the one
+      // path that reaches the timer's dry-run decision with a session id.
+      await run([session({ prompts: { onCreate: PROMPT }, timers: [{ key: 'extra', intervalSeconds: 60, action: ACTION }] })], { dryRun: true });
+      expect(entryLine('Bootstrap: would create', 'watch/extra')?.obj.kind).toBe('timer');
 
-      const text = JSON.stringify(logs);
+      const text = JSON.stringify(allLogs);
+      // Positive control, same scanned text: keys of real, failed, dry and timer entries are in it.
+      for (const key of ['watch', 'helper', 'blocked', 'marked', 'dry', 'dry-helper', 'watch/hourly', 'watch/extra']) {
+        expect(text).toContain(`"key":"${key}"`);
+      }
       expect(text).not.toContain(PROMPT);
       expect(text).not.toContain(ACTION);
       expect(text).not.toContain('Message Callback');
-
-      logs = [];
-      await run([session({ prompts: { onCreate: PROMPT } })]);
-      expect(JSON.stringify(logs)).toContain('"key":"watch"');
+      expect(text).not.toContain('ops/');
     });
 
     it('an unexpected error in one entry fails that entry only', async () => {

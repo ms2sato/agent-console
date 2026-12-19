@@ -64,9 +64,12 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
     createSession: async (input) => {
       // The session belongs to the server's own user (single-user mode only, B3).
       const owner = source.userMode.authenticate(() => undefined);
-      if (owner === null) return { ok: false };
-      const baseBranch =
-        input.baseBranch ?? (await worktreeService.getDefaultBranch(input.repoPath)) ?? FALLBACK_BASE_BRANCH;
+      if (owner === null) return { ok: false, reason: 'the server user could not be resolved' };
+      // Reusing the old branch: no base branch at all (`git worktree add <path> <branch>`), so git cannot
+      // create or move a branch, and no fetch. A new branch starts from the entry's, else the default one.
+      const baseBranch = input.reuseBranch === true
+        ? undefined
+        : (input.baseBranch ?? (await worktreeService.getDefaultBranch(input.repoPath)) ?? FALLBACK_BASE_BRANCH);
       const result = await source.createWorktreeWithSession(
         {
           repoPath: input.repoPath,
@@ -74,7 +77,7 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
           setupCommand: input.setupCommand,
           branch: input.branch,
           baseBranch,
-          useRemote: true,
+          useRemote: input.reuseBranch !== true,
           agentId: input.agentId,
           embeddedAgentId: input.embeddedAgentId,
           model: input.model,

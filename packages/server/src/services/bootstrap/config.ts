@@ -65,11 +65,17 @@ const SessionPromptsSchema = v.strictObject(
 
 const NonEmptyStringSchema = v.pipe(v.string(), v.minLength(1));
 
+// A branch name that starts with `-` would be read by git as an option.
+const BranchNameSchema = v.pipe(
+  NonEmptyStringSchema,
+  v.check((value) => !value.startsWith('-'), 'must not start with "-"'),
+);
+
 // Fields a parent session and a child share. `repository` and `orchestrator` differ and are added below.
 const sessionCommonEntries = {
   key: KeySchema,
-  branch: NonEmptyStringSchema,
-  baseBranch: v.optional(NonEmptyStringSchema),
+  branch: BranchNameSchema,
+  baseBranch: v.optional(BranchNameSchema),
   title: v.optional(v.string()),
   agent: v.optional(NonEmptyStringSchema),
   model: v.optional(NonEmptyStringSchema),

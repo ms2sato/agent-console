@@ -14,12 +14,13 @@ import { canReceiveSessionMessages } from '@agent-console/shared';
 import type { Repository, Session } from '@agent-console/shared';
 import { createLogger } from '../../lib/logger.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
-import { buildMessageCallbackPrompt } from '../../mcp/message-callback-prompt.js';
+import { buildMessageCallbackPrompt } from '../message-callback-prompt.js';
 import {
   MAX_INTERVAL_SECONDS,
   MAX_TIMERS_PER_SESSION,
   MIN_INTERVAL_SECONDS,
   type TimerManager,
+  type TimerSaveOutcome,
 } from '../timer-manager.js';
 import type { BootstrapHandoff, BootstrapRepositoryResult } from './apply.js';
 import type {
@@ -39,6 +40,12 @@ import {
 
 const defaultLogger = createLogger('bootstrap');
 
+/** A first-time entry whose branch is already there: the operator's to delete, never the bootstrap's. */
+const LEFTOVER_BRANCH_REASON =
+  'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
+/** git refused to attach a worktree to the old branch (for example it is checked out elsewhere). */
+const REUSE_REFUSED_REASON = 'the existing branch could not be attached to a new worktree';
+
 /** What `createSession` is asked to make: one worktree session with its first prompt. */
 export interface BootstrapCreateSessionInput {
   repositoryId: string;
@@ -51,6 +58,12 @@ export interface BootstrapCreateSessionInput {
   embeddedAgentId?: string;
   model?: string;
   initialPrompt?: string;
+  /**
+   * Attach the new worktree to the branch that already exists (`git worktree add <path> <branch>`):
+   * never a new branch, never a reset, no base branch and no remote fetch. Set only when a re-created
+   * session's old branch is still there.
+   */
+  reuseBranch?: boolean;
   /** Set for a child session: the parent's session and agent worker. */
   parent?: { sessionId: string; workerId: string };
 }
@@ -81,8 +94,13 @@ export interface BootstrapSessionDeps {
   branchExists(repoPath: string, branch: string): Promise<boolean>;
   resolveAgent(agentId: string | undefined, repository: Repository): BootstrapResolvedAgent;
   /** Create the worktree and the session; `ok: false` after the creation step's own rollback. */
-  createSession(input: BootstrapCreateSessionInput): Promise<{ ok: true; sessionId: string } | { ok: false }>;
-  timers: Pick<TimerManager, 'getTimer' | 'listTimers' | 'createTimer' | 'deleteTimer' | 'waitUntilPersisted'>;
+  createSession(
+    input: BootstrapCreateSessionInput,
+  ): Promise<{ ok: true; sessionId: string } | { ok: false; reason?: string }>;
+  timers: Pick<
+    TimerManager,
+    'getTimer' | 'listTimers' | 'createIntervalTimerWithSave' | 'deleteTimer' | 'deleteTimerAwaitingRow'
+  >;
   now: () => Date;
 }
 
@@ -108,13 +126,14 @@ function result(
   kind: 'session' | 'timer',
   key: string,
   decision: BootstrapDecision,
-  extra: { resourceId?: string; reason?: string } = {},
+  extra: { resourceId?: string; reason?: string; branchReused?: boolean } = {},
 ): BootstrapEntryResult {
   return {
     kind,
     key,
     decision,
     ...(extra.resourceId !== undefined ? { resourceId: extra.resourceId } : {}),
+    ...(extra.branchReused === true ? { branchReused: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
   };
 }
@@ -122,7 +141,7 @@ function result(
 function sessionResult(
   key: string,
   decision: BootstrapDecision,
-  extra: { resourceId?: string; reason?: string } = {},
+  extra: { resourceId?: string; reason?: string; branchReused?: boolean } = {},
 ): SessionOutcome {
   return { ...result('session', key, decision, extra), kind: 'session' };
 }
@@ -137,18 +156,26 @@ function unexpected(kind: 'session' | 'timer', key: string, error: unknown): Boo
   return result(kind, key, 'failed', { reason: `unexpected error (${name})` });
 }
 
+/**
+ * Write a session's or timer's binding. For a stale one (its resource is gone) the binding is pointed
+ * at the new resource; when it has vanished in the meantime a new one is created instead. A failure is
+ * logged by error name only (R9) and reported as `false`.
+ */
 async function writeBinding(
-  deps: BootstrapSessionDeps,
+  ctx: PassContext,
   kind: 'session' | 'timer',
   key: string,
   resourceId: string,
   stale: boolean,
 ): Promise<boolean> {
+  const { deps } = ctx;
   try {
-    if (stale) await deps.bindings.repoint(kind, key, resourceId);
-    else await deps.bindings.create({ kind, key, resourceId, now: deps.now().toISOString() });
+    const repointed = stale && (await deps.bindings.repoint(kind, key, resourceId));
+    if (!repointed) await deps.bindings.create({ kind, key, resourceId, now: deps.now().toISOString() });
     return true;
-  } catch {
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : 'unknown';
+    ctx.logger.warn({ kind, key, errorName }, 'Bootstrap: binding could not be written');
     return false;
   }
 }
@@ -197,7 +224,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     }
     const decision = stale ? 'recreate' : 'adopt';
     if (ctx.dryRun) return sessionResult(key, decision, { resourceId: existingId });
-    if (!(await writeBinding(deps, 'session', key, existingId, stale))) {
+    if (!(await writeBinding(ctx, 'session', key, existingId, stale))) {
       return sessionResult(key, 'failed', { reason: 'binding could not be written' });
     }
     return sessionResult(key, decision, { resourceId: existingId });
@@ -208,10 +235,14 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   const agent = deps.resolveAgent(entry.agent, repository);
   if (!agent.ok) return sessionResult(key, 'failed', { reason: 'agent not found' });
 
-  // No session uses the branch, so a branch that exists is a leftover: it is never reused.
-  if (await deps.branchExists(repository.path, entry.branch)) {
-    return sessionResult(key, 'failed', { reason: 'branch already exists and no session uses it' });
+  // No session uses the branch. A branch that exists is a leftover. With no binding it is somebody
+  // else's (R6): the entry fails and the branch is untouched. With a binding (R4) it is this entry's own
+  // old branch, and the new worktree is attached to it, so the work continues from its tip.
+  const branchIsThere = await deps.branchExists(repository.path, entry.branch);
+  if (branchIsThere && !stale) {
+    return sessionResult(key, 'failed', { reason: LEFTOVER_BRANCH_REASON });
   }
+  const reuseBranch = branchIsThere;
 
   let parentLink: { sessionId: string; workerId: string } | undefined;
   if (parent !== undefined && parent.resourceId !== undefined) {
@@ -226,7 +257,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     parentLink = { sessionId: live.id, workerId: agentWorker.id };
   }
 
-  if (ctx.dryRun) return sessionResult(key, decision);
+  if (ctx.dryRun) return sessionResult(key, decision, { branchReused: reuseBranch });
 
   const onCreate = entry.prompts?.onCreate;
   const initialPrompt =
@@ -243,10 +274,15 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     ...(agent.agentId !== undefined ? { agentId: agent.agentId } : {}),
     ...(agent.embeddedAgentId !== undefined ? { embeddedAgentId: agent.embeddedAgentId } : {}),
     ...(entry.model !== undefined ? { model: entry.model } : {}),
+    ...(reuseBranch ? { reuseBranch: true } : {}),
     ...(initialPrompt !== undefined ? { initialPrompt } : {}),
     ...(parentLink !== undefined ? { parent: parentLink } : {}),
   });
-  if (!created.ok) return sessionResult(key, 'failed', { reason: 'worktree creation failed' });
+  if (!created.ok) {
+    return sessionResult(key, 'failed', {
+      reason: created.reason ?? (reuseBranch ? REUSE_REFUSED_REASON : 'worktree creation failed'),
+    });
+  }
 
   // The mark comes before the binding: when the binding write fails, the next start adopts this session
   // without marking it, so a mark applied after that point would be lost.
@@ -258,14 +294,14 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     }
   }
 
-  if (!(await writeBinding(deps, 'session', key, created.sessionId, stale))) {
+  if (!(await writeBinding(ctx, 'session', key, created.sessionId, stale))) {
     // The session is complete and running; the next start finds it by repository and branch (adopt).
     return sessionResult(key, 'failed', {
       resourceId: created.sessionId,
       reason: 'session created, but the binding could not be written',
     });
   }
-  return sessionResult(key, decision, { resourceId: created.sessionId });
+  return sessionResult(key, decision, { resourceId: created.sessionId, branchReused: reuseBranch });
 }
 
 async function applyTimer(
@@ -285,8 +321,10 @@ async function applyTimer(
   }
 
   // R2: a bound timer that is still there is untouched, whatever the file now says.
+  // A bound timer that belongs to another session (the session was re-created) is gone for this one.
   const binding = await deps.bindings.find('timer', key);
-  if (binding !== null && deps.timers.getTimer(binding.resourceId) !== undefined) {
+  const bound = binding === null ? undefined : deps.timers.getTimer(binding.resourceId);
+  if (binding !== null && bound !== undefined && bound.sessionId === sessionOutcome.resourceId) {
     return result('timer', key, 'exists', { resourceId: binding.resourceId });
   }
   const stale = binding !== null;
@@ -316,26 +354,31 @@ async function applyTimer(
 
   if (ctx.dryRun) return result('timer', key, decision);
 
-  let timerId: string;
+  let created: { timer: { id: string }; saved: Promise<TimerSaveOutcome> };
   try {
-    timerId = deps.timers.createTimer({
+    created = deps.timers.createIntervalTimerWithSave({
       sessionId,
       workerId: agentWorker.id,
       intervalSeconds: timer.intervalSeconds,
       action: timer.action,
-    }).id;
+    });
   } catch {
     return result('timer', key, 'failed', { reason: 'timer could not be created' });
   }
-  // Asked in the same turn as the creation: the manager forgets the outcome once the save has settled.
-  const durable = await deps.timers.waitUntilPersisted(timerId);
-  if (!durable) {
+  const timerId = created.timer.id;
+  // The outcome of the save `createIntervalTimerWithSave` itself started, so there is no later moment at
+  // which it could be unknown: only a row that was written is bound.
+  if ((await created.saved) !== 'saved') {
     deps.timers.deleteTimer(timerId);
     return result('timer', key, 'failed', { reason: 'timer could not be saved' });
   }
-  if (!(await writeBinding(deps, 'timer', key, timerId, stale))) {
+  if (!(await writeBinding(ctx, 'timer', key, timerId, stale))) {
     // A durable timer with no binding would be found again next start and created a second time.
-    deps.timers.deleteTimer(timerId);
+    if (!(await deps.timers.deleteTimerAwaitingRow(timerId))) {
+      return result('timer', key, 'failed', {
+        reason: 'timer created, the binding could not be written, and the timer could not be removed',
+      });
+    }
     return result('timer', key, 'failed', { reason: 'timer created, but the binding could not be written' });
   }
   return result('timer', key, decision, { resourceId: timerId });
@@ -398,7 +441,8 @@ export interface RunBootstrapSessionsOptions {
   handoff: BootstrapHandoff | null;
   /** `AUTH_MODE=multi-user`: sessions are refused (B3). */
   multiUser: boolean;
-  deps: BootstrapSessionDeps;
+  /** The ports, or a function building them: building them can fail, and then it happens inside the pass's try. */
+  deps: BootstrapSessionDeps | (() => BootstrapSessionDeps);
   logger?: BootstrapLogger;
 }
 
@@ -407,7 +451,7 @@ export interface RunBootstrapSessionsOptions {
  * config logs one error and creates nothing (B3). Never throws.
  */
 export async function runBootstrapSessions(options: RunBootstrapSessionsOptions): Promise<void> {
-  const { handoff, deps } = options;
+  const { handoff } = options;
   if (handoff === null) return;
   const logger = options.logger ?? defaultLogger;
   try {
@@ -417,6 +461,7 @@ export async function runBootstrapSessions(options: RunBootstrapSessionsOptions)
       return;
     }
 
+    const deps = typeof options.deps === 'function' ? options.deps() : options.deps;
     const ctx: PassContext = { deps, repositories: handoff.repositories, dryRun, logger, entries: [] };
     for (const session of config.sessions) {
       const node: SessionNode = { key: session.key, repository: session.repository, entry: session, orchestrator: session.orchestrator === true };

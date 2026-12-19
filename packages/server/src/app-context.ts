@@ -933,17 +933,19 @@ export async function createAppContext(
           runBootstrapSessions({
             handoff: bootstrapHandoff,
             multiUser: serverConfig.AUTH_MODE === 'multi-user',
-            deps: createBootstrapSessionDeps({
-              bindings: bootstrapBindings,
-              sessionRepository,
-              sessionManager,
-              repositoryManager,
-              agentDirectory,
-              worktreeService,
-              userMode,
-              timerManager,
-              createWorktreeWithSession,
-            }),
+            // Built inside the pass's own try block, so a failure here is logged and not thrown.
+            deps: () =>
+              createBootstrapSessionDeps({
+                bindings: bootstrapBindings,
+                sessionRepository,
+                sessionManager,
+                repositoryManager,
+                agentDirectory,
+                worktreeService,
+                userMode,
+                timerManager,
+                createWorktreeWithSession,
+              }),
           });
 
   logger.info('All services initialized');

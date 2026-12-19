@@ -240,6 +240,16 @@ describe('loadBootstrapConfig: sessions', () => {
     expect(await rejection(HEAD + 'sessions:\n  - key: s\n    branch: b\n')).toContain('sessions[0].repository');
   });
 
+  it('rejects a branch or a base branch that starts with a dash (git would read it as an option)', async () => {
+    const withBranch = (fields: string) => HEAD + `sessions:\n  - key: s\n    repository: app\n${fields}`;
+    expect(await rejection(withBranch('    branch: --upload-pack=x\n'))).toBe('sessions[0].branch: must not start with "-"');
+    expect(await rejection(withBranch('    branch: ok\n    baseBranch: -b\n'))).toBe('sessions[0].baseBranch: must not start with "-"');
+    expect(
+      await rejection(withBranch('    branch: ok\n    children:\n      - key: c\n        branch: -x\n')),
+    ).toBe('sessions[0].children[0].branch: must not start with "-"');
+    expect((await load(withBranch('    branch: feat/-dash-inside\n'))).ok).toBe(true);
+  });
+
   it('rejects an interval that is not a whole number, and empty required strings', async () => {
     const timer = (interval: string) =>
       HEAD + `sessions:\n  - key: s\n    repository: app\n    branch: b\n    timers:\n      - key: t\n        intervalSeconds: ${interval}\n        action: x\n`;

@@ -8,6 +8,7 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { mockGit, resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { buildMessageCallbackPrompt } from '../../services/message-callback-prompt.js';
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
 import { JobQueue } from '../../jobs/job-queue.js';
 import { registerJobHandlers } from '../../jobs/handlers.js';
@@ -3872,6 +3873,26 @@ describe('MCP Server Tools', () => {
       // {{prompt}}-bearing promptFilePath write occurred).
       return extractPromptFromSpawnCommand(command);
     }
+
+    it('gives the delegated child exactly the shared module\'s callback prompt (the one the bootstrap config\'s children get)', async () => {
+      await setupDelegateEnvironment('feat/callback-shared-module');
+
+      const parent = await createValidDelegateParent();
+
+      const response = await callTool(app, mcpSessionId, 'delegate_to_worktree', {
+        repositoryId: 'test-repo',
+        prompt: 'Shared module prompt',
+        branch: 'feat/callback-shared-module',
+        parentSessionId: parent.parentSessionId,
+        parentWorkerId: parent.parentWorkerId,
+      }, nextId++);
+
+      expect(response.result?.isError).toBeUndefined();
+      const data = parseToolResult(response) as { sessionId: string };
+      expect(getAgentPromptForSession(data.sessionId)).toBe(
+        buildMessageCallbackPrompt('Shared module prompt', parent.parentSessionId, parent.parentWorkerId),
+      );
+    });
 
     it('should append callback instructions to prompt when parent IDs are provided', async () => {
       await setupDelegateEnvironment('feat/callback-test');
