@@ -83,6 +83,7 @@ import { getPtyProvider } from './lib/pty-provider.js';
 import { serverConfig } from './lib/server-config.js';
 import { createLogger } from './lib/logger.js';
 import { TimerManager as TimerManagerClass } from './services/timer-manager.js';
+import { toOnceDeliveryOutcome } from './lib/timer-delivery-outcome.js';
 import { ConditionalWakeupManager as ConditionalWakeupManagerClass } from './services/conditional-wakeup-manager.js';
 import { InteractiveProcessManager as InteractiveProcessManagerClass } from './services/interactive-process-manager.js';
 import { routeProcessContent, routeProcessExit } from './services/process-output-router.js';
@@ -698,32 +699,30 @@ export async function createAppContext(
 
   // 6.5. Create timer manager with persistence
   const timerRepository = new SqliteTimerRepository(db);
-  const timerManager = new TimerManagerClass((timer, fire) => {
-    // TimerManagerClass's onTick callback is synchronous (fire-and-forget);
-    // deliverWorkerNotification is async, so this stays a `void`-forwarded
-    // promise, mirroring the try/catch-and-warn semantics the direct
-    // writePtyNotification call used to have.
-    void sessionManager
-      .deliverWorkerNotification(timer.sessionId, timer.workerId, {
+  const timerManager = new TimerManagerClass(async (timer, fire) => {
+    // An interval timer ignores the returned outcome; a one-shot removes itself only on 'delivered' or
+    // 'gone' and tries again on 'retry'.
+    try {
+      const result = await sessionManager.deliverWorkerNotification(timer.sessionId, timer.workerId, {
         kind: 'internal-timer',
         tag: 'internal:timer',
         fields: buildTimerNotificationFields(timer, fire),
         intent: 'inform',
-      })
-      .then((result) => {
-        if (!result.ok) {
-          logger.warn(
-            { timerId: timer.id, sessionId: timer.sessionId, error: result.error },
-            'Failed to deliver timer notification',
-          );
-        }
-      })
-      .catch((err) => {
+      });
+      if (!result.ok) {
         logger.warn(
-          { timerId: timer.id, sessionId: timer.sessionId, err },
+          { timerId: timer.id, sessionId: timer.sessionId, reason: result.reason, error: result.error },
           'Failed to deliver timer notification',
         );
-      });
+      }
+      return toOnceDeliveryOutcome(result);
+    } catch (err) {
+      logger.warn(
+        { timerId: timer.id, sessionId: timer.sessionId, err },
+        'Failed to deliver timer notification',
+      );
+      return 'retry';
+    }
   }, timerRepository);
 
   // 6.6. Wire timer cleanup into session lifecycle

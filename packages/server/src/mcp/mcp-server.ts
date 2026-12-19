@@ -2418,7 +2418,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
   mcpServer.tool(
     'delete_timer',
-    'Delete a periodic timer. The timer stops firing immediately.',
+    'Delete a timer. The timer stops firing immediately.',
     {
       timerId: z.string().describe('The timer ID returned by create_timer'),
     },

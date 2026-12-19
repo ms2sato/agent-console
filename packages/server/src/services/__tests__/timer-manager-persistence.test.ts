@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteTimerRepository } from '../../repositories/sqlite-timer-repository.js';
-import { TimerManager } from '../timer-manager.js';
+import { TimerManager, ONCE_RETRY_MS } from '../timer-manager.js';
 import type { IntervalTimerInfo, TimerInfo } from '@agent-console/shared';
 import type { TimerRecord } from '../../repositories/timer-repository.js';
 
@@ -437,23 +437,91 @@ describe('TimerManager with persistence', () => {
       expect(await repository.findAll()).toEqual([]);
     });
 
-    it('issues the table delete before the tick is handed over', async () => {
+    it('a delivery that succeeds removes the row only after it succeeded', async () => {
       jest.useFakeTimers();
       setSystemTime(new Date(NOW));
-      const deleteSpy = jest.spyOn(repository, 'delete');
-      let deletesAtTick = -1;
-      const manager2 = new TimerManager(() => {
-        deletesAtTick = deleteSpy.mock.calls.length;
-      }, repository);
+      let resolveAttempt: (outcome: 'delivered') => void = () => {};
+      const manager2 = new TimerManager(
+        () => new Promise((resolve) => { resolveAttempt = resolve; }),
+        repository,
+      );
       try {
-        manager2.createTimer({ sessionId: 'session-1', workerId: 'worker-1', action: 'remind me', fireAt: at(60 * SECOND) });
+        const timer = manager2.createTimer({ sessionId: 'session-1', workerId: 'worker-1', action: 'remind me', fireAt: at(60 * SECOND) });
 
         jest.advanceTimersByTime(60 * SECOND);
+        await Promise.resolve();
+        // The attempt is still in flight: nothing has been removed.
+        expect(manager2.getTimer(timer.id)).toBeDefined();
+        expect(await repository.findAll()).toHaveLength(1);
 
-        expect(deletesAtTick).toBe(1);
+        resolveAttempt('delivered');
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(manager2.getTimer(timer.id)).toBeUndefined();
+        expect(await repository.findAll()).toEqual([]);
       } finally {
         manager2.disposeAll();
-        deleteSpy.mockRestore();
+      }
+    });
+
+    it('delivery refused (terminal not active): the timer stays in the list and the table, and is delivered on a later attempt with late=true', async () => {
+      jest.useFakeTimers();
+      setSystemTime(new Date(NOW));
+      const outcomes: Array<'retry' | 'delivered'> = ['retry', 'delivered'];
+      const onTick2 = mock((..._args: unknown[]) => Promise.resolve(outcomes.shift()!));
+      const manager2 = new TimerManager(onTick2, repository);
+      try {
+        const timer = manager2.createTimer({ sessionId: 'session-1', workerId: 'worker-1', action: 'remind me', fireAt: at(60 * SECOND) });
+
+        jest.advanceTimersByTime(60 * SECOND);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+
+        expect(onTick2).toHaveBeenCalledTimes(1);
+        expect((onTick2.mock.calls[0] as unknown as [unknown, { late: boolean }])[1].late).toBe(false);
+        expect(manager2.getTimer(timer.id)?.nextFireAt).toBe(at(60 * SECOND));
+        expect(manager2.listTimers()).toHaveLength(1);
+        expect(await repository.findAll()).toHaveLength(1);
+
+        jest.advanceTimersByTime(ONCE_RETRY_MS - 1);
+        expect(onTick2).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(1);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+
+        expect(onTick2).toHaveBeenCalledTimes(2);
+        expect((onTick2.mock.calls[1] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(manager2.getTimer(timer.id)).toBeUndefined();
+        expect(await repository.findAll()).toEqual([]);
+      } finally {
+        manager2.disposeAll();
+      }
+    });
+
+    it('restored after its time for a worker with no terminal: not lost; delivered once the terminal is active', async () => {
+      await repository.save(onceRecord('once-1', at(-3 * DAY)));
+      jest.useFakeTimers();
+      setSystemTime(new Date(NOW));
+      const outcomes: Array<'retry' | 'delivered'> = ['retry', 'delivered'];
+      const onTick2 = mock((..._args: unknown[]) => Promise.resolve(outcomes.shift()!));
+      const manager2 = new TimerManager(onTick2, repository);
+      try {
+        await manager2.restoreTimers({ isSessionLive: () => true });
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+
+        expect(onTick2).toHaveBeenCalledTimes(1);
+        expect((onTick2.mock.calls[0] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(manager2.getTimer('once-1')).toBeDefined();
+        expect(await repository.findAll()).toHaveLength(1);
+
+        jest.advanceTimersByTime(ONCE_RETRY_MS);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+
+        expect(onTick2).toHaveBeenCalledTimes(2);
+        expect((onTick2.mock.calls[1] as unknown as [unknown, { late: boolean }])[1].late).toBe(true);
+        expect(manager2.getTimer('once-1')).toBeUndefined();
+        jest.useRealTimers();
+        await flush();
+        expect(await repository.findAll()).toEqual([]);
+      } finally {
+        manager2.disposeAll();
       }
     });
 
@@ -491,8 +559,9 @@ describe('TimerManager with persistence', () => {
       try {
         await ticking.restoreTimers({ isSessionLive: () => true });
 
-        // Both rows were inserted before the first tick ran: the first tick still sees the other timer.
-        expect(timersInMemoryAtTick).toEqual([1, 0]);
+        // Both rows were inserted before the first tick ran, and a one-shot stays in memory until its own
+        // delivery is settled: the first tick sees both, the second sees only itself.
+        expect(timersInMemoryAtTick).toEqual([2, 1]);
       } finally {
         ticking.disposeAll();
       }

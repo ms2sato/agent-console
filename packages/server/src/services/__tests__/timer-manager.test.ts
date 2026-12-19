@@ -4,6 +4,7 @@ import {
   MIN_INTERVAL_SECONDS,
   MAX_INTERVAL_SECONDS,
   MAX_TIMERS_PER_SESSION,
+  ONCE_RETRY_MS,
   computeEffectiveIntervalSeconds,
 } from '../timer-manager.js';
 import type { IntervalTimerInfo, TimerInfo } from '@agent-console/shared';
@@ -863,17 +864,117 @@ describe('TimerManager', () => {
       expect(onTick).toHaveBeenCalledTimes(1);
     });
 
-    it('the tick sees the timer already gone from memory', () => {
+    /** Let the promise chain of a settled delivery attempt run. */
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    it('the tick still sees the timer in memory: it is removed only after the delivery reported', () => {
       const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
-      let seenInTick: TimerInfo | undefined = timer;
+      let seenInTick: TimerInfo | undefined;
       onTick.mockImplementation(() => {
         seenInTick = manager.getTimer(timer.id);
+        return new Promise(() => {});
       });
 
       jest.advanceTimersByTime(60 * SECOND);
 
       expect(onTick).toHaveBeenCalledTimes(1);
-      expect(seenInTick).toBeUndefined();
+      expect(seenInTick?.id).toBe(timer.id);
+      expect(manager.getTimer(timer.id)).toBeDefined();
+    });
+
+    it('worker not found: removed after one attempt', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('gone'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('delete_timer during a retry wait stops the attempts', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('retry'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+      expect(manager.getTimer(timer.id)).toBeDefined();
+
+      expect(manager.deleteTimer(timer.id)).toBe(true);
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('paused during a retry wait: no attempt until resume', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      onTick.mockImplementation(() => Promise.resolve('retry'));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      await settle();
+      manager.suspendTimersBySession('session-1');
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect(manager.getTimer(timer.id)?.suspendedAt).toBeDefined();
+
+      manager.resumeTimersBySession('session-1');
+      jest.advanceTimersByTime(1);
+      expect(onTick).toHaveBeenCalledTimes(2);
+    });
+
+    it('delete_timer during an in-flight attempt wins: the result is ignored', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      expect(manager.deleteTimer(timer.id)).toBe(true);
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+      await settle();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it('a resume during an in-flight attempt does not start a second attempt', async () => {
+      manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      manager.suspendTimersBySession('session-1');
+      manager.resumeTimersBySession('session-1');
+      jest.advanceTimersByTime(10 * SECOND);
+      expect(onTick).toHaveBeenCalledTimes(1);
+
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(ONCE_RETRY_MS);
+      expect(onTick).toHaveBeenCalledTimes(2);
+    });
+
+    it('a retry result for a timer suspended during the attempt leaves it suspended', async () => {
+      const timer = manager.createTimer({ ...base, fireAt: at(60 * SECOND) });
+      let resolveAttempt: (outcome: 'retry') => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { resolveAttempt = resolve; }));
+
+      jest.advanceTimersByTime(60 * SECOND);
+      manager.suspendTimersBySession('session-1');
+      resolveAttempt('retry');
+      await settle();
+      jest.advanceTimersByTime(10 * ONCE_RETRY_MS);
+
+      expect(onTick).toHaveBeenCalledTimes(1);
+      expect(manager.getTimer(timer.id)?.suspendedAt).toBeDefined();
     });
 
     it('a fireAt 40 days ahead does not fire early', () => {

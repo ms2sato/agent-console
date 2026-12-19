@@ -18,6 +18,8 @@ export const MAX_ONCE_LEAD_DAYS = 366;
 export const MAX_ARM_MS = 24 * 60 * 60 * 1000;
 /** A one-shot that fires this long or longer after its `fireAt` is reported as late. */
 export const LATE_THRESHOLD_MS = 60 * 1000;
+/** The wait before the next delivery attempt of a one-shot whose last attempt asked for a retry. */
+export const ONCE_RETRY_MS = 60 * 1000;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -27,6 +29,9 @@ const FIRE_AT_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 export const ONCE_TIMER_RESET_REFUSED = 'A one-shot timer cannot be reset. Delete it and create a new one.';
+
+/** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
+export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone';
 
 /** What `onTick` is told besides the timer: a one-shot reports whether it fired 60 s or more after `fireAt`. */
 export interface TimerFire {
@@ -50,6 +55,8 @@ interface StoredIntervalTimer extends StoredBase {
 
 interface StoredOnceTimer extends StoredBase {
   info: OnceTimerInfo;
+  /** True from the moment a delivery attempt is handed to `onTick` until its outcome is settled. */
+  inFlight?: boolean;
 }
 
 type StoredTimer = StoredIntervalTimer | StoredOnceTimer;
@@ -138,12 +145,19 @@ export function computeEffectiveIntervalSeconds(
   return Math.min(Math.ceil(base * factor ** step), max);
 }
 
+/**
+ * The tick callback. An interval timer ignores the return value (a failed tick is only logged). A
+ * one-shot awaits it as the outcome of its delivery attempt; a callback returning nothing counts as
+ * delivered.
+ */
+export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<OnceDeliveryOutcome>;
+
 export class TimerManager {
   private timers = new Map<string, StoredTimer>();
-  private onTick: (timer: TimerInfo, fire: TimerFire) => void;
+  private onTick: TimerTick;
 
   constructor(
-    onTick: (timer: TimerInfo, fire: TimerFire) => void,
+    onTick: TimerTick,
     private repository?: TimerRepository,
   ) {
     this.onTick = onTick;
@@ -571,6 +585,9 @@ export class TimerManager {
    * (resumed after its time) is armed with a zero wait, so it fires after the caller's current work.
    */
   private armOnce(stored: StoredOnceTimer): void {
+    if (stored.inFlight) {
+      return;
+    }
     const { info } = stored;
     const waitMs = Math.min(Math.max(0, Date.parse(info.fireAt) - Date.now()), MAX_ARM_MS);
     stored.handle = setTimeout(() => {
@@ -584,22 +601,76 @@ export class TimerManager {
   }
 
   /**
-   * Fire a one-shot: remove it from memory and from the table FIRST, then hand it to `onTick`. A failed
-   * delivery is not retried for interval timers either (the tick is fire-and-forget), so removing before
-   * the tick loses nothing the interval path keeps, and a crash after the tick cannot fire it twice.
+   * One delivery attempt of a one-shot. The timer stays in memory and in the table while `onTick` runs and
+   * is removed only once the outcome says it was delivered (or can never be: 'gone'). 'retry' keeps it and
+   * arms the next attempt `ONCE_RETRY_MS` later, without a cap: a refused delivery (a terminal worker has
+   * no PTY after a restart until a browser attaches) must not lose the timer. While an attempt is in
+   * flight the timer is not armed or attempted again.
    */
   private fireOnce(stored: StoredOnceTimer, late: boolean): void {
+    if (stored.inFlight) {
+      return;
+    }
     const { info } = stored;
     clearTimeout(stored.handle);
+    stored.handle = undefined;
+    stored.inFlight = true;
+    info.lastFiredAt = new Date().toISOString();
+    info.fireCount = 1;
+    logger.debug({ timerId: info.id, late }, 'One-shot timer fired');
+
+    let result: ReturnType<TimerTick>;
+    try {
+      result = this.onTick({ ...info }, { late });
+    } catch (err) {
+      logger.warn({ timerId: info.id, err }, 'One-shot timer tick threw, will retry');
+      this.settleOnce(stored, 'retry');
+      return;
+    }
+    if (result === undefined) {
+      this.settleOnce(stored, 'delivered');
+      return;
+    }
+    result.then(
+      (outcome) => this.settleOnce(stored, outcome),
+      (err) => {
+        logger.warn({ timerId: info.id, err }, 'One-shot timer tick rejected, will retry');
+        this.settleOnce(stored, 'retry');
+      },
+    );
+  }
+
+  private settleOnce(stored: StoredOnceTimer, outcome: OnceDeliveryOutcome): void {
+    stored.inFlight = false;
+    const { info } = stored;
+    // A delete_timer, session deletion or disposeAll during the attempt wins: the result is ignored.
+    if (this.timers.get(info.id) !== stored) {
+      return;
+    }
+    if (outcome === 'retry') {
+      // A timer paused during the attempt stays suspended; resume recomputes its wait from fireAt.
+      if (!stored.suspended) {
+        stored.handle = setTimeout(() => this.attemptOnce(stored), ONCE_RETRY_MS);
+      }
+      return;
+    }
     this.timers.delete(info.id);
+    if (outcome === 'gone') {
+      logger.warn(
+        { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
+        'One-shot timer dropped: its worker no longer exists',
+      );
+    }
     if (this.repository) {
       this.repository.delete(info.id).catch((err) => {
         logger.warn({ timerId: info.id, err }, 'Failed to delete persisted one-shot timer');
       });
     }
-    info.lastFiredAt = new Date().toISOString();
-    info.fireCount = 1;
-    logger.debug({ timerId: info.id, late }, 'One-shot timer fired');
-    this.onTick({ ...info }, { late });
+  }
+
+  /** A later attempt, after a retry wait: late by the same 60 s rule, from the wall clock now. */
+  private attemptOnce(stored: StoredOnceTimer): void {
+    const overdueMs = Date.now() - Date.parse(stored.info.fireAt);
+    this.fireOnce(stored, overdueMs >= LATE_THRESHOLD_MS);
   }
 }
