@@ -36,6 +36,11 @@ interface Delivery {
   resolveResolver: () => Promise<SessionDataPathResolver>;
   /** Keeping the message for a later resume counts as not delivered. */
   requireRunning?: boolean;
+  /**
+   * Attempt a live delivery once and record nothing: the conversion holds and retries this message
+   * itself, so the notification outbox must not keep a second copy. Has no effect on a paused session.
+   */
+  immediateOnly?: true;
   onHandOff?: () => void;
   /** Called once a PTY worker's Enter for this message has been written. */
   onSubmitted?: () => void;
@@ -81,6 +86,7 @@ export function sendConversionMessage(
 ): QueuedConversionMessage {
   return deliver(deps, sessionId, workerId, content, {
     ...options,
+    immediateOnly: true,
     resolveResolver: async () => {
       const resolver = deps.getLiveResolver(sessionId) ?? (await deps.resolvePausedMessageTarget(sessionId))?.resolver;
       if (!resolver) throw new Error('the session cannot receive messages');
@@ -138,7 +144,7 @@ function deliver(
         intent: 'triage',
       },
       // The file identifies this entry, so that it can be removed again.
-      { sourceId: path, onSubmitted: delivery.onSubmitted },
+      { sourceId: path, onSubmitted: delivery.onSubmitted, ...(delivery.immediateOnly ? { immediateOnly: true as const } : {}) },
     );
     if (!result.ok) {
       await deps.removeMessageFile(path);

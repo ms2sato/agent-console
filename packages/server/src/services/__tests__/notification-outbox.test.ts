@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime } from 'bun:test';
-import * as fs from 'fs';
 import type { Worker } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -181,7 +180,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         getWorktreeIndexNumber: async () => 5,
       }),
       executeHookCommand: async () => ({ success: true }),
-      readiness: { minOutputBytes: 100, settleMs: 60, capMs: 10_000 },
+      readiness: { minOutputBytes: 100, settleMs: 20, capMs: 150 },
       spawnAsUserFn: loops.spawn,
       ensureMemoryDirFn: async () => undefined,
       jobQueue: new JobQueue(getDatabase()),
@@ -327,7 +326,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         const rows = await rowsOf(session.id);
         expect(rows).toHaveLength(100);
         expect(rows[0].sourceId).toBe('s1');
-        const dropWarns = warnSpy.mock.calls.filter((c) => (c[0] as { kind?: string })?.kind === 'internal-timer');
+        const dropWarns = warnSpy.mock.calls.filter((c) => (c[0] as { droppedKind?: string })?.droppedKind === 'internal-timer');
         expect(dropWarns.length).toBeGreaterThan(0);
         expect(JSON.stringify(dropWarns[0][0])).not.toContain('action=');
         expect(JSON.stringify(dropWarns[0][0])).not.toContain('N0');
@@ -528,8 +527,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       const written = allWrites();
       expect(countOf(written, '[internal:paused-digest]')).toBe(1);
-      expect(countOf(written, '[internal:message]')).toBe(0);
-      expect(countOf(written, '/messages/waiting.md')).toBe(countOf(written.slice(written.indexOf('[internal:paused-digest]')), '/messages/waiting.md'));
+      // The digest lists the notice once; a second occurrence would be a single delivery of the same row.
+      expect(countOf(written, '[internal:message]')).toBe(1);
+      expect(countOf(written, 'path=/messages/waiting.md')).toBe(1);
+      expect(written.indexOf('[internal:message]')).toBeGreaterThan(written.indexOf('[internal:paused-digest]'));
     });
 
     it('the digest is itself recorded; a refused digest stays as a row and is retried', async () => {
@@ -610,24 +611,26 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('are written by the seam for a PTY target, after the text, exactly once per delivery', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const sender = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
 
       const result = await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/r.md'), {
-        replyToSessionId: 'sender-session',
+        replyToSessionId: sender.id,
       });
 
       expect(result).toEqual({ ok: true });
       const written = control.original.writtenData.join('');
       expect(countOf(written, '[Reply Instructions]')).toBe(1);
       expect(written.indexOf('[internal:message]')).toBeLessThan(written.indexOf('[Reply Instructions]'));
-      expect(written).toContain('toSessionId: sender-session');
+      expect(written).toContain(`toSessionId: ${sender.id}`);
     });
 
     it('arrive with a retried delivery too, once, and not with the refusal', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const sender = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
       control.lose();
       await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/r.md'), {
-        replyToSessionId: 'sender-session',
+        replyToSessionId: sender.id,
       });
       expect(allWrites()).not.toContain('[Reply Instructions]');
 

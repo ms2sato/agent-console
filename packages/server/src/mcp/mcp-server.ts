@@ -36,7 +36,7 @@ import { getCurrentBranch } from '../lib/git.js';
 import { CLAUDE_CODE_AGENT_ID } from '../services/agent-manager.js';
 import type { SuggestSessionMetadataFn } from '../services/session-metadata-suggester.js';
 import type { InterSessionMessageService } from '../services/inter-session-message-service.js';
-import { buildReplyInstructions, stripControlChars } from '../lib/pty-notification.js';
+import { stripControlChars } from '../lib/pty-notification.js';
 import { getRemoteUrl, GitError } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
 import { SessionPausingError, SessionDeletingError, SessionOrphanedError } from '../lib/errors.js';
@@ -1334,8 +1334,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           // the tool call fails with a classified message rather than
           // silently dropping the notification. `replyToSessionId` is
           // threaded through so the delivered/persisted text carries reply
-          // instructions, matching what the PTY branch below writes
-          // separately.
+          // instructions (the PTY branch gets them from the same seam).
           const deliveryResult = await sessionManager.deliverWorkerNotification(
             toSessionId,
             resolvedWorkerId,
@@ -1350,18 +1349,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
             return errorResult(`Failed to deliver message to embedded agent: ${deliveryResult.error}`);
           }
         } else {
-          // PTY notification (best-effort -- message file is already
-          // written, so a delivery failure here is logged, not surfaced as
-          // a tool error). The seam's PTY-backed branch does not compose
-          // reply instructions (see deliverWorkerNotification's doc
-          // comment) -- send_session_message is the sole caller that wants
-          // them, so it appends them itself, as a second write, only after
-          // the notification itself was delivered successfully (mirroring
-          // the pre-seam behavior, where a failed notification write never
-          // reached the reply-instructions write either).
-          // A deferred result (paused target) is success: the message file is the
-          // record and the resume digest carries its own reply hint, so the
-          // reply-instructions write below is skipped.
+          // PTY notification (best-effort -- the message file is already written, so a delivery
+          // failure here is logged, not surfaced as a tool error). The seam records the notice,
+          // retries a refusal itself and writes the reply instructions after the text; `queued`
+          // and `deferred` results are success.
           const deliveryResult = await sessionManager.deliverWorkerNotification(
             toSessionId,
             resolvedWorkerId,
@@ -1373,15 +1364,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
               { toSessionId, toWorkerId: resolvedWorkerId, error: deliveryResult.error },
               'PTY notification failed (message file was written successfully)',
             );
-          } else if (!deliveryResult.deferred) {
-            try {
-              sessionManager.writeWorkerInput(toSessionId, resolvedWorkerId, buildReplyInstructions(fromSessionId));
-            } catch (notifyErr) {
-              logger.warn(
-                { err: notifyErr, toSessionId, toWorkerId: resolvedWorkerId },
-                'Reply instructions write failed (message file was written successfully)',
-              );
-            }
           }
         }
 
@@ -2424,9 +2406,15 @@ export function createMcpApp(deps: McpDependencies): Hono {
     },
     async ({ timerId }) => {
       try {
+        const timer = timerManager.getTimer(timerId);
         const deleted = timerManager.deleteTimer(timerId);
         if (!deleted) {
           return errorResult(`Timer not found: ${timerId}`);
+        }
+        // An interval timer's tick that is still waiting for its worker goes with it. A one-shot
+        // that already fired is not cancellable: its notice is recorded and leaves the timer list.
+        if (timer && timer.kind !== 'once') {
+          await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timerId}`);
         }
         return textResult({ deleted: true });
       } catch (err) {

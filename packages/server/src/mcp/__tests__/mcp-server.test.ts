@@ -6448,8 +6448,8 @@ describe('MCP Server Tools', () => {
           id, sessionId, workerId, kind: 'internal-timer' as const, paramsJson: '{}', sourceId,
           replyToSessionId: null, createdAt: new Date().toISOString(),
         });
-        await deferredRepository.insert(row('r1', `timer:${created.timerId}`), 100);
-        await deferredRepository.insert(row('r2', 'timer:other'), 100);
+        await deferredRepository.insert(row('r1', `timer:${created.timerId}`));
+        await deferredRepository.insert(row('r2', 'timer:other'));
 
         const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
 

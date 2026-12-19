@@ -615,13 +615,13 @@ export class TimerManager {
     clearTimeout(stored.handle);
     stored.handle = undefined;
     stored.inFlight = true;
-    info.lastFiredAt = new Date().toISOString();
-    info.fireCount = 1;
     logger.debug({ timerId: info.id, late }, 'One-shot timer fired');
 
     let result: ReturnType<TimerTick>;
     try {
-      result = this.onTick({ ...info }, { late });
+      // The tick reports the firing (fireCount 1); the stored, listed timer stays unfired until its
+      // notice is recorded, which removes it.
+      result = this.onTick({ ...info, lastFiredAt: new Date().toISOString(), fireCount: 1 }, { late });
     } catch (err) {
       logger.warn({ timerId: info.id, err }, 'One-shot timer tick threw, will retry');
       this.settleOnce(stored, 'retry');

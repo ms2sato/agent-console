@@ -1278,7 +1278,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
     let inserts = 0;
     const failingOnce: DeferredWorkerNotificationRepository = {
-      insert: (...args) => (inserts++ === 0 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+      // The two live deliveries of busyWorker are recorded first (inserts 0 and 1); the pause stores the first held entry as insert 2.
+      insert: (...args) => (inserts++ === 2 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
       listBySession: (sessionId) => real.listBySession(sessionId),
       countBySession: (sessionId) => real.countBySession(sessionId),
       deleteByIds: (ids) => real.deleteByIds(ids),

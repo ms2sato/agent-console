@@ -500,6 +500,8 @@ Issue #2516. Producers (timers, conditional wakeups, `send_session_message`, inb
 
 **User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
 
+**Lifecycle (I-11).** Per-worker retry state lives in `NotificationOutbox` (memory only): it is cleared on worker delete, on session delete, when the session pauses (built-in pause participant `notification-outbox`) and on server shutdown (`disposeNotificationOutbox`). A resume sets a resume hold when the session object enters memory; the hold ends when the resume flush settles, after the listed rows are removed and before the digests are delivered, and every worker is then kicked once. A refused digest is recorded and retried like any other notice. Rows recorded between the flush's listing and a digest's delivery are delivered after that digest's own insert order, which can place them just ahead of the digest.
+
 **Logs** carry counts and ids only, never `params_json`.
 
 **PR split.** PR 1 is everything above. PR 2 removes `deliverWithRetry` in `process-output-router.ts` (its transient reasons now queue) and the one-shot texts above that describe the 60 s retry of a refused delivery.

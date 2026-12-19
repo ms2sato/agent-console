@@ -1,4 +1,3 @@
-import { randomUUID } from 'crypto';
 import { access } from 'fs/promises';
 import * as path from 'path';
 import type { Kysely } from 'kysely';
@@ -75,12 +74,14 @@ import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
-import { PAUSE_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
+import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
+import { NotificationOutbox, newDeferredRow, type NotificationRetryOptions } from './notification-outbox.js';
 import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
   writePtyNotification,
   NOTIFICATION_ENTER_DELAY_MS,
+  buildReplyInstructions,
   type PtyNotificationParams,
   type WritePtyNotificationParams,
 } from '../lib/pty-notification.js';
@@ -159,8 +160,11 @@ export type WorkerNotificationFailureReason =
   | 'deferral-failed';
 
 export type WorkerNotificationResult =
-  /** `deferred: true`: the session is paused or pausing and the notification was stored for the resume digest. */
-  | { ok: true; deferred?: true }
+  /**
+   * `deferred: true`: the session is paused or pausing and the notification was stored for the resume digest.
+   * `queued: true`: the live worker did not take it yet; it is recorded and the outbox retries it.
+   */
+  | { ok: true; deferred?: true; queued?: true }
   | { ok: false; error: string; reason: WorkerNotificationFailureReason };
 
 export interface WebSocketCallbacks {
@@ -282,6 +286,8 @@ interface SessionManagerOptions {
   deferredNotificationRepository?: DeferredWorkerNotificationRepository;
   /** Overrides for the agent-worker readiness gate ({@link SessionManager.waitForWorkerReady}); production uses the defaults. */
   readiness?: Partial<WorkerReadinessConfig>;
+  /** Overrides for the notification outbox's retry timing; production uses `NOTIFICATION_RETRY_DEFAULTS`. */
+  notificationRetry?: NotificationRetryOptions;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
   /**
@@ -558,6 +564,14 @@ export class SessionManager {
   private jobQueue: JobQueue | null = null;
   private db: Kysely<Database> | null = null;
   private deferredNotificationRepository: DeferredWorkerNotificationRepository | null = null;
+  /** Records and retries a live delivery a worker refused. Null without a store: deliveries are attempted once, as before. */
+  private notificationOutbox: NotificationOutbox | null = null;
+  /**
+   * Sessions whose resume has put the session object in memory but whose deferred rows are not flushed yet. The
+   * outbox must not drain them: the rows belong to the digest. Keyed by the session object, so a hold of an older
+   * incarnation never blocks a newer one.
+   */
+  private readonly resumeHolds = new Map<string, InternalSession>();
   private readonly readiness: WorkerReadinessConfig;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
@@ -716,6 +730,29 @@ export class SessionManager {
         })
       : null;
 
+    this.notificationOutbox = this.deferredNotificationRepository
+      ? new NotificationOutbox({
+          repository: this.deferredNotificationRepository,
+          attempt: (sessionId, workerId, params, attemptOpts) =>
+            this.attemptLiveDelivery(sessionId, workerId, params, attemptOpts),
+          canDrain: (sessionId, workerId) => this.canDrainNotifications(sessionId, workerId),
+          workerKind: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            if (!worker) return null;
+            if (worker.type === 'embedded-agent') return 'embedded';
+            return worker.type === 'agent' || worker.type === 'terminal' ? 'pty' : null;
+          },
+          isPtyAttached: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return worker !== undefined && 'pty' in worker && worker.pty !== null;
+          },
+          neverEvictFrom: CONVERSION_SENDER,
+          retry: options.notificationRetry,
+        })
+      : null;
+    // A terminal that attached may be able to take what waited for it.
+    this.workerManager.setOnPtyAttached((sessionId, workerId) => this.notificationOutbox?.kick(sessionId, workerId));
+
     // Embedded-agent subprocess lifecycle. Constructed before the
     // WorkerLifecycleManager / deletion / pause services so their
     // `deactivateEmbeddedAgentWorker` dep can route here.
@@ -744,6 +781,7 @@ export class SessionManager {
       getGlobalWorkerExitCallback: () => this.globalWorkerExitCallback,
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
+      onWorkerReady: (sessionId, workerId) => this.notificationOutbox?.kick(sessionId, workerId),
       storeNotificationForPausingSession: async (s, w, p, opts) =>
         (await this.storeForPausingSession(s, w, p, opts))?.ok === false,
     });
@@ -855,7 +893,11 @@ export class SessionManager {
     this.sessionDeletionService = new SessionDeletionService({
       getSession: (id) => this.sessions.get(id),
       setSession: (id, session) => this.sessions.set(id, session),
-      deleteSessionFromMemory: (id) => this.sessions.delete(id),
+      deleteSessionFromMemory: (id) => {
+        this.notificationOutbox?.clearSession(id);
+        this.resumeHolds.delete(id);
+        return this.sessions.delete(id);
+      },
       saveGate: this.sessionSaveGate,
       sessionRepository: this.sessionRepository,
       workerManager: this.workerManager,
@@ -887,8 +929,17 @@ export class SessionManager {
 
     this.sessionPauseResumeService = new SessionPauseResumeService({
       getSession: (id) => this.sessions.get(id),
-      setSession: (id, session) => this.sessions.set(id, session),
-      deleteSession: (id) => { this.sessions.delete(id); },
+      // The resumed object is live before its workers are up and before the flush ran: its waiting
+      // notices belong to the digest, so the outbox stays away until the flush settles.
+      setSession: (id, session) => {
+        this.sessions.set(id, session);
+        this.resumeHolds.set(id, session);
+      },
+      deleteSession: (id) => {
+        this.notificationOutbox?.clearSession(id);
+        this.resumeHolds.delete(id);
+        this.sessions.delete(id);
+      },
       saveGate: this.sessionSaveGate,
       sessionRepository: this.sessionRepository,
       workerManager: this.workerManager,
@@ -912,7 +963,14 @@ export class SessionManager {
       startBranchWatching: (sessionId, locationPath, currentBranch) =>
         this.branchWatcherCallbacks?.startWatching(sessionId, locationPath, currentBranch) ?? Promise.resolve(),
       stopBranchWatching: (sessionId) => this.branchWatcherCallbacks?.stopWatching(sessionId),
-      getPauseParticipants: () => [...this.pauseParticipants],
+      getPauseParticipants: () => [
+        // Built in, ahead of the registered ones: a pause ends the outbox's timers.
+        ['notification-outbox', {
+          suspend: (id: string) => this.notificationOutbox?.clearSession(id),
+          resume: () => undefined,
+        }] as [string, PauseParticipant],
+        ...this.pauseParticipants,
+      ],
       isPausing: (id) => this.isPausing(id),
       flushDeferredNotifications: (id, pausedAt) => this.flushDeferredNotifications(id, pausedAt),
       onSessionResumed: (session) => this.checkSandboxSettingsInBackground(session),
@@ -1288,8 +1346,18 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    /** `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery. */
-    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void } = {},
+    /**
+     * `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery.
+     * `immediateOnly`: attempt once, record nothing on the live path, report a refusal as before.
+     * `replaceSourceId`: replace this worker's waiting notices that carry the same `sourceId`.
+     */
+    opts: {
+      replyToSessionId?: string;
+      sourceId?: string;
+      onSubmitted?: () => void;
+      immediateOnly?: true;
+      replaceSourceId?: true;
+    } = {},
   ): Promise<WorkerNotificationResult> {
     // (0) A held or restarting worker takes nothing typed: every kind is stored, whatever its pause disposition.
     const holds = this.conversionHolds;
@@ -1320,6 +1388,51 @@ export class SessionManager {
     if (!session || !worker) {
       return { ok: false, error: `Worker ${workerId} not found in session ${sessionId}`, reason: 'not-found' };
     }
+    if (!isPtyBackedWorker(worker) && worker.type !== 'embedded-agent') {
+      return this.attemptLiveDelivery(sessionId, workerId, params, opts);
+    }
+
+    // Record, deliver, delete on success, retry a refusal. Without a store, for a kind that is not kept,
+    // or when the caller asked for a single attempt, the delivery is attempted once as before.
+    // A session that is pausing or being deleted records nothing: the pause step above already stored what the
+    // disposition table keeps, and the rest keeps today's refusal.
+    const outbox = this.notificationOutbox;
+    if (
+      !outbox ||
+      opts.immediateOnly ||
+      REFUSAL_DISPOSITION[params.kind] === 'fail' ||
+      this.isPausing(sessionId) ||
+      this.isDeleting(sessionId)
+    ) {
+      return this.attemptLiveDelivery(sessionId, workerId, params, opts);
+    }
+    return outbox.submit({
+      sessionId,
+      workerId,
+      params,
+      replyToSessionId: opts.replyToSessionId,
+      sourceId: opts.sourceId,
+      replaceSourceId: opts.replaceSourceId,
+      onSubmitted: opts.onSubmitted,
+    });
+  }
+
+  /**
+   * One delivery attempt straight to a live worker, recording nothing. PTY-backed workers get the text
+   * (and, for a reply-able message, the reply instructions); an embedded-agent worker is activated on
+   * delivery. Never throws: failures are the return value.
+   */
+  private async attemptLiveDelivery(
+    sessionId: string,
+    workerId: string,
+    params: PtyNotificationParams,
+    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void },
+  ): Promise<WorkerNotificationResult> {
+    const session = this.getSession(sessionId);
+    const worker = session?.workers.find((w) => w.id === workerId);
+    if (!session || !worker) {
+      return { ok: false, error: `Worker ${workerId} not found in session ${sessionId}`, reason: 'not-found' };
+    }
 
     if (isPtyBackedWorker(worker)) {
       // The delayed Enter goes to the terminal that took the text, or nowhere.
@@ -1344,6 +1457,14 @@ export class SessionManager {
         } as WritePtyNotificationParams, opts.onSubmitted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
+        }
+        if (opts.replyToSessionId) {
+          // After the text was accepted only: a refused notice must not leave instructions behind.
+          try {
+            this.writeWorkerInput(sessionId, workerId, buildReplyInstructions(opts.replyToSessionId));
+          } catch (notifyErr) {
+            logger.warn({ sessionId, workerId, err: notifyErr }, 'Reply instructions write failed');
+          }
         }
         return { ok: true };
       } catch (err) {
@@ -1447,17 +1568,7 @@ export class SessionManager {
     if (!repository) return null;
     try {
       await repository.insert(
-        {
-          id: randomUUID(),
-          sessionId,
-          workerId,
-          kind: params.kind,
-          sourceId: opts.sourceId ?? null,
-          paramsJson: JSON.stringify(params),
-          replyToSessionId: opts.replyToSessionId ?? null,
-          // A queued notification keeps the time it was queued.
-          createdAt: opts.queuedAt ?? new Date().toISOString(),
-        },
+        newDeferredRow(sessionId, workerId, params, opts),
         MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
         CONVERSION_SENDER,
       );
@@ -1522,6 +1633,21 @@ export class SessionManager {
    * without one the digest reports the earliest entry's arrival instead.
    */
   async flushDeferredNotifications(sessionId: string, pausedAt?: string | null): Promise<void> {
+    const live = this.sessions.get(sessionId);
+    try {
+      await this.flushDeferredNotificationsInner(sessionId, pausedAt);
+    } finally {
+      // The flush settled (or was abandoned): the outbox may deliver what arrived meanwhile.
+      if (live && this.resumeHolds.get(sessionId) === live) {
+        this.resumeHolds.delete(sessionId);
+        if (this.sessions.get(sessionId) === live) {
+          this.notificationOutbox?.kickSession(sessionId, [...live.workers.keys()]);
+        }
+      }
+    }
+  }
+
+  private async flushDeferredNotificationsInner(sessionId: string, pausedAt?: string | null): Promise<void> {
     const prepared = this.conversionPrepare?.recipient(sessionId) ?? null;
     const flush = this.flushStoredNotifications(sessionId, pausedAt);
     if (prepared !== null) {
@@ -1651,12 +1777,25 @@ export class SessionManager {
     }
 
     const workerOrder = [...new Set([...capableWorkerIds, ...idsByWorker.keys()])].filter((id) => idsByWorker.has(id));
+    // The listed rows are in the digests (the read-more file is written): remove them all before the
+    // outbox may drain, so none is delivered a second time on its own. A digest that is then refused
+    // is recorded like any other notice and retried.
+    const digests = new Map<string, ReturnType<typeof composePausedDigest>>();
     for (const workerId of workerOrder) {
-      const digest = composePausedDigest(
-        entries.filter((e) => e.workerId === workerId),
-        { ...header, path: readMorePath, maxEntries: 50, maxChars: 6000 },
+      digests.set(
+        workerId,
+        composePausedDigest(entries.filter((e) => e.workerId === workerId), {
+          ...header,
+          path: readMorePath,
+          maxEntries: 50,
+          maxChars: 6000,
+        }),
       );
       await repository.deleteByIds(idsByWorker.get(workerId) ?? []);
+    }
+    if (this.resumeHolds.get(sessionId) === live) this.resumeHolds.delete(sessionId);
+    for (const workerId of workerOrder) {
+      const digest = digests.get(workerId);
       if (!digest) continue;
       try {
         const result = await this.deliverWorkerNotification(sessionId, workerId, digest, { sourceId: readMorePath });
@@ -2780,7 +2919,10 @@ export class SessionManager {
     const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
       this.workerLifecycleManager.deleteWorker(sessionId, workerId),
     );
-    if (deleted) await this.conversionHolds?.forget(sessionId, workerId);
+    if (deleted) {
+      this.notificationOutbox?.clearWorker(sessionId, workerId);
+      await this.conversionHolds?.forget(sessionId, workerId);
+    }
     return deleted;
   }
 
@@ -2807,6 +2949,23 @@ export class SessionManager {
   /** Server shutdown: end every held message, keeping its rows. */
   disposeConversionHolds(): void {
     this.conversionHolds?.dispose();
+  }
+
+  /** Server shutdown: stop every notification retry timer, keeping the rows. */
+  disposeNotificationOutbox(): void {
+    this.notificationOutbox?.dispose();
+  }
+
+  /**
+   * Whether the outbox may deliver to the worker now: the session is live, no pause, deletion, resume
+   * flush or conversion hold is in the way.
+   */
+  private canDrainNotifications(sessionId: string, workerId: string): boolean {
+    const live = this.sessions.get(sessionId);
+    if (!live) return false;
+    if (this.isPausing(sessionId) || this.isDeleting(sessionId)) return false;
+    if (this.resumeHolds.get(sessionId) === live) return false;
+    return !(this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false);
   }
 
   /** Resize a worker's PTY. */
