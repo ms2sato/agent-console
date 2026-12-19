@@ -341,6 +341,24 @@ describe('runBootstrapSessions', () => {
       expect(entryLine('Bootstrap: adopted', 'watch')?.obj.resourceId).toBe('by-hand');
     });
 
+    it('R4 with a stale binding and a session found by repository and branch: reported adopt (would adopt in a dry run), binding repointed, nothing created, no recreated line', async () => {
+      await run([session()]);
+      world.sessions.delete('session-1');
+      world.addSession({ id: 'by-hand', branch: 'ops/watch' });
+      world.created = [];
+
+      await run([session()], { dryRun: true });
+      expect(entryLine('Bootstrap: would adopt', 'watch')?.obj.resourceId).toBe('by-hand');
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('session-1');
+
+      await run([session()]);
+
+      expect(entryLine('Bootstrap: adopted', 'watch')?.obj.resourceId).toBe('by-hand');
+      expect(lines('Bootstrap: recreated')).toEqual([]);
+      expect(world.created).toEqual([]);
+      expect((await bindingOf('session', 'watch'))?.resourceId).toBe('by-hand');
+    });
+
     it('a session of another repository on the same branch is not adopted', async () => {
       world.addSession({ id: 'other-repo', repositoryId: 'repo-2', branch: 'ops/watch' });
 

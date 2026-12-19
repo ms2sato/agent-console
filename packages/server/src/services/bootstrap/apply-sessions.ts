@@ -268,7 +268,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     if (holder !== null && holder.key !== key) {
       return sessionResult(key, 'failed', { reason: `already bound to session "${holder.key}"` });
     }
-    const decision = stale ? 'recreate' : 'adopt';
+    const decision = 'adopt';
     if (ctx.dryRun) return sessionResult(key, decision, { resourceId: existingId });
     if (!(await writeBinding(ctx, 'session', key, existingId, stale))) {
       return sessionResult(key, 'failed', { reason: 'binding could not be written' });

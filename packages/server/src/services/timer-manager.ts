@@ -30,10 +30,10 @@ const FIRE_AT_PATTERN =
 
 export const ONCE_TIMER_RESET_REFUSED = 'A one-shot timer cannot be reset. Delete it and create a new one.';
 
-/** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
 /** What saving a new timer's row came to: written, failed, or there is no repository to write to. */
 export type TimerSaveOutcome = 'saved' | 'failed' | 'volatile';
 
+/** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
 export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone';
 
 /** What `onTick` is told besides the timer: a one-shot reports whether it fired 60 s or more after `fireAt`. */
