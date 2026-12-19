@@ -500,6 +500,8 @@ Issue #2516. Producers (timers, conditional wakeups, `send_session_message`, inb
 
 **User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
 
+**Owned rows.** The drain delivers only the rows this outbox recorded in the current server run (it remembers their ids in memory). Other rows in the table belong to someone else: a conversion hold stores what it keeps back, and a pause or a restart leaves rows for the resume digest; typing them early would defeat that owner. After a server restart nothing is owned, so what is left is delivered by the resume digest (T2). This is the reason a not-found worker deletes only the rows the outbox owns.
+
 **Lifecycle (I-11).** Per-worker retry state lives in `NotificationOutbox` (memory only): it is cleared on worker delete, on session delete, when the session pauses (built-in pause participant `notification-outbox`) and on server shutdown (`disposeNotificationOutbox`). A resume sets a resume hold when the session object enters memory; the hold ends when the resume flush settles, after the listed rows are removed and before the digests are delivered, and every worker is then kicked once. A refused digest is recorded and retried like any other notice. Rows recorded between the flush's listing and a digest's delivery are delivered after that digest's own insert order, which can place them just ahead of the digest.
 
 **Logs** carry counts and ids only, never `params_json`.
