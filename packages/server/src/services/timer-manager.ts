@@ -391,6 +391,49 @@ export class TimerManager {
   }
 
   /**
+   * Freeze one armed timer: the pending fire is cancelled and its remaining wait remembered, the timer
+   * stays listed. Returns false for an unknown timer or one that is already suspended.
+   */
+  suspendTimer(timerId: string): boolean {
+    const stored = this.timers.get(timerId);
+    if (!stored || stored.suspended) {
+      return false;
+    }
+    this.suspendStored(stored, Date.now());
+    return true;
+  }
+
+  /** Re-arm one suspended timer with its remaining wait. Returns false for an unknown or not suspended timer. */
+  resumeTimer(timerId: string): boolean {
+    const stored = this.timers.get(timerId);
+    if (!stored || !stored.suspended) {
+      return false;
+    }
+    this.resumeStored(stored);
+    return true;
+  }
+
+  private suspendStored(stored: StoredTimer, now: number): void {
+    clearTimeout(stored.handle);
+    stored.handle = undefined;
+    const remainingMs = Math.max(0, Date.parse(stored.info.nextFireAt) - now);
+    const at = new Date(now).toISOString();
+    stored.suspended = { at, remainingMs };
+    stored.info.suspendedAt = at;
+  }
+
+  private resumeStored(stored: StoredTimer): void {
+    const remainingMs = stored.suspended?.remainingMs ?? 0;
+    stored.suspended = undefined;
+    delete stored.info.suspendedAt;
+    if (isOnce(stored)) {
+      this.armOnce(stored);
+    } else {
+      this.armFire(stored, remainingMs);
+    }
+  }
+
+  /**
    * Freeze every armed timer of a session: the pending fire is cancelled and
    * its remaining wait remembered. Backoff state is untouched. Idempotent.
    */
@@ -401,12 +444,7 @@ export class TimerManager {
       if (stored.info.sessionId !== sessionId || stored.suspended) {
         continue;
       }
-      clearTimeout(stored.handle);
-      stored.handle = undefined;
-      const remainingMs = Math.max(0, Date.parse(stored.info.nextFireAt) - now);
-      const at = new Date(now).toISOString();
-      stored.suspended = { at, remainingMs };
-      stored.info.suspendedAt = at;
+      this.suspendStored(stored, now);
       count += 1;
     }
     if (count > 0) {
@@ -425,14 +463,7 @@ export class TimerManager {
       if (stored.info.sessionId !== sessionId || !stored.suspended) {
         continue;
       }
-      const { remainingMs } = stored.suspended;
-      stored.suspended = undefined;
-      delete stored.info.suspendedAt;
-      if (isOnce(stored)) {
-        this.armOnce(stored);
-      } else {
-        this.armFire(stored, remainingMs);
-      }
+      this.resumeStored(stored);
       count += 1;
     }
     if (count > 0) {

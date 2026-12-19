@@ -2412,23 +2412,19 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         // An interval timer's tick that is still waiting for its worker goes with it. A one-shot
         // that already fired is not cancellable: its notice is recorded and leaves the timer list.
-        // The notice is discarded FIRST, so a failure leaves the timer listed and the call can be retried.
-        const discardsTick = timer.kind !== 'once';
-        if (discardsTick) {
-          await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timerId}`);
-        }
-        const deleted = timerManager.deleteTimer(timerId);
-        if (!deleted) {
-          return errorResult(`Timer not found: ${timerId}`);
-        }
-        // A tick may have been recorded between the discard and the removal; it is discarded once more,
-        // best effort (a retry of the tool would find no timer).
-        if (discardsTick) {
+        // The timer is stopped first (it stays listed), so no tick can be recorded behind the discard;
+        // if the discard fails the timer is re-armed and the call can be retried.
+        if (timer.kind !== 'once') {
+          const stopped = timerManager.suspendTimer(timerId);
           try {
             await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timerId}`);
           } catch (err) {
-            logger.warn({ err, timerId, sessionId: timer.sessionId }, 'delete_timer: discarding a late waiting tick failed');
+            if (stopped) timerManager.resumeTimer(timerId);
+            throw err;
           }
+        }
+        if (!timerManager.deleteTimer(timerId)) {
+          return errorResult(`Timer not found: ${timerId}`);
         }
         return textResult({ deleted: true });
       } catch (err) {
