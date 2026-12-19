@@ -6457,6 +6457,27 @@ describe('MCP Server Tools', () => {
         expect(deferredRepository.rows.map((r) => r.sourceId)).toEqual(['timer:other']);
       });
 
+      it('keeps the timer listed when discarding its waiting notice fails, and a retry succeeds', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const discard = spyOn(sessionManager, 'discardDeferredNotifications').mockRejectedValueOnce(new Error('db busy'));
+        try {
+          const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+          expect(failed.result?.isError).toBe(true);
+          const listed = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: Array<{ id: string }> };
+          expect(listed.timers.map((t) => t.id)).toEqual([created.timerId]);
+
+          const retried = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+          expect(retried.result?.isError).toBeUndefined();
+          expect((parseToolResult(retried) as { deleted: boolean }).deleted).toBe(true);
+        } finally {
+          discard.mockRestore();
+        }
+      });
+
       it('should return error for non-existent timer', async () => {
         const response = await callTool(app, mcpSessionId, 'delete_timer', {
           timerId: 'non-existent-timer-id',

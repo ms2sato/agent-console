@@ -142,10 +142,14 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
   afterEach(async () => {
     setSystemTime();
+    // No retry timer of a manager created here may outlive its test, whatever the test asserted.
+    for (const manager of managers.splice(0)) manager.disposeNotificationOutbox();
     await closeDatabase();
     cleanupMemfs();
     delete process.env.AGENT_CONSOLE_HOME;
   });
+
+  const managers: SessionManager[] = [];
 
   async function setup(
     opts: { repository?: DeferredWorkerNotificationRepository; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
@@ -185,6 +189,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       jobQueue: new JobQueue(getDatabase()),
       notificationRetry: opts.retry ?? SHORT_RETRY,
     });
+    managers.push(manager);
     return { manager, loops };
   }
 
@@ -568,6 +573,37 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  describe('shutdown', () => {
+    it('after the outbox is disposed a drain starts no further attempt', async () => {
+      let dispose: () => void = () => undefined;
+      const { manager } = await setup({
+        wrapPty: (pty) => {
+          const write = pty.write.bind(pty);
+          pty.write = (data: string) => {
+            const accepted = write(data);
+            if (data.includes('action=SHUT_ONE')) dispose();
+            return accepted;
+          };
+        },
+      });
+      dispose = () => manager.disposeNotificationOutbox();
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      await settle(250);
+      control.lose();
+      for (const name of ['SHUT_ONE', 'SHUT_TWO', 'SHUT_THREE']) {
+        await manager.deliverWorkerNotification(session.id, terminal.id, timerParams(name));
+      }
+
+      await control.attach();
+      await until(() => allWrites().includes('action=SHUT_ONE'));
+      await settle(SHORT_RETRY.ptyMs * 4);
+
+      expect(allWrites()).not.toContain('action=SHUT_TWO');
+      expect(allWrites()).not.toContain('action=SHUT_THREE');
+      expect((await rowsOf(session.id)).length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
   describe('options', () => {
     it('replaceSourceId keeps one waiting notice per source: the newer tick replaces the older, other sources stay', async () => {
       const { manager } = await setup();
@@ -737,6 +773,42 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(written.indexOf('[internal:paused-digest]')).toBeGreaterThanOrEqual(0);
       expect(written.indexOf('action=DURING_FLUSH')).toBeGreaterThan(written.indexOf('[internal:paused-digest]'));
       expect(countOf(written, 'action=DURING_FLUSH')).toBe(1);
+    });
+
+    it('a notice for a worker without a digest that arrives after the flush listed its rows is delivered when the flush settles, with no other trigger', async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let duringFlush: (() => Promise<unknown>) | null = null;
+      const hooked: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: (id) => real.listBySession(id),
+        countBySession: (id) => real.countBySession(id),
+        // The flush removes the rows it listed before it releases the resume hold: a notice recorded here
+        // arrived after the listing and is in no digest.
+        deleteByIds: async (ids) => {
+          const hook = duringFlush;
+          duringFlush = null;
+          await hook?.();
+          return real.deleteByIds(ids);
+        },
+      };
+      const { manager } = await setup({ repository: hooked });
+      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const other = (await manager.createWorker(session.id, { type: 'terminal', name: 'Other' }))!;
+      await settle(250);
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.pauseSession(session.id);
+      let hookResult: unknown = null;
+      duringFlush = async () => {
+        hookResult = await manager.deliverWorkerNotification(session.id, other.id, timerParams('OTHER_AFTER_LISTING'));
+      };
+
+      await manager.resumeSession(session.id);
+      await until(() => hookResult !== null);
+
+      expect(hookResult).toEqual({ ok: true, queued: true });
+      await until(async () => !(await rowsOf(session.id)).some((r) => r.workerId === other.id));
+      expect(countOf(allWrites(), 'action=OTHER_AFTER_LISTING')).toBe(1);
     });
 
     it('a pause whose save throws leaves the session live and its waiting row is still delivered once the worker is reachable', async () => {
