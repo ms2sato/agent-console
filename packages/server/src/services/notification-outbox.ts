@@ -1,0 +1,427 @@
+/**
+ * The notification outbox: the live path of the delivery seam records a notification in
+ * `deferred_worker_notifications` BEFORE delivering it, deletes the row once the worker took it, and
+ * keeps retrying a refusal itself. See docs/design/session-pause-resume.md, "Notification outbox".
+ *
+ * Per worker, everything runs through one serial chain, so rows leave the table oldest first and a
+ * refused head blocks what is behind it. Retry state (timers, backoff) is in memory only: the rows are
+ * the durable part, and a restart starts from the rows.
+ *
+ * Retry lifetime: a timer exists only while a worker has a refused row. It is cleared when the worker
+ * or the session is deleted, when the session pauses (the drain is refused and the state dropped), and
+ * on server shutdown ({@link NotificationOutbox.dispose}).
+ */
+import { randomUUID } from 'node:crypto';
+import type { PtyNotificationParams } from '../lib/pty-notification.js';
+import { createLogger } from '../lib/logger.js';
+import type {
+  DeferredWorkerNotificationRecord,
+  DeferredWorkerNotificationRepository,
+  NewDeferredWorkerNotification,
+} from '../repositories/deferred-worker-notification-repository.js';
+import type { WorkerNotificationResult } from './session-manager.js';
+import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_RETRY_DEFAULTS } from './pause-disposition.js';
+
+const logger = createLogger('notification-outbox');
+
+/** A notification that waited at least this long is delivered with `late=true`. */
+export const LATE_AFTER_MS = 60_000;
+
+export interface NotificationRetryOptions {
+  ptyMs: number;
+  /** Offsets from the first refusal at which an embedded worker is attempted again. */
+  embeddedOffsetsMs: readonly number[];
+}
+
+export type OutboxWorkerKind = 'pty' | 'embedded';
+
+export interface OutboxAttemptOptions {
+  replyToSessionId?: string;
+  sourceId?: string;
+  onSubmitted?: () => void;
+}
+
+export interface NotificationOutboxDeps {
+  repository: DeferredWorkerNotificationRepository;
+  /** One delivery attempt straight to the worker. Never records anything. */
+  attempt: (
+    sessionId: string,
+    workerId: string,
+    params: PtyNotificationParams,
+    opts: OutboxAttemptOptions,
+  ) => Promise<WorkerNotificationResult>;
+  /** False while the session is not live in memory, pausing, deleting, resuming, or the worker is held. */
+  canDrain: (sessionId: string, workerId: string) => boolean;
+  workerKind: (sessionId: string, workerId: string) => OutboxWorkerKind | null;
+  isPtyAttached: (sessionId: string, workerId: string) => boolean;
+  /** The row's owner of a never-evicted sender (see the repository's `insert`). */
+  neverEvictFrom?: string;
+  retry?: NotificationRetryOptions;
+}
+
+export interface OutboxSubmit {
+  sessionId: string;
+  workerId: string;
+  params: PtyNotificationParams;
+  replyToSessionId?: string;
+  sourceId?: string;
+  /** Replace this worker's waiting rows with the same `sourceId` instead of adding another. */
+  replaceSourceId?: boolean;
+  /** Called when the Enter of THIS notification's delivery was written. */
+  onSubmitted?: () => void;
+}
+
+/** The row every deferral writes, whether the session is paused or the worker is refusing. */
+export function newDeferredRow(
+  sessionId: string,
+  workerId: string,
+  params: PtyNotificationParams,
+  opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string },
+): NewDeferredWorkerNotification {
+  return {
+    id: randomUUID(),
+    sessionId,
+    workerId,
+    kind: params.kind,
+    sourceId: opts.sourceId ?? null,
+    paramsJson: JSON.stringify(params),
+    replyToSessionId: opts.replyToSessionId ?? null,
+    // A queued notification keeps the time it was queued.
+    createdAt: opts.queuedAt ?? new Date().toISOString(),
+  };
+}
+
+type DrainOutcome =
+  | { status: 'done'; own: 'delivered' | 'waiting' }
+  | { status: 'refused'; own: 'delivered' | 'waiting' }
+  | { status: 'gone'; own: 'gone'; result: Extract<WorkerNotificationResult, { ok: false }> }
+  | { status: 'held'; own: 'waiting' };
+
+/**
+ * A row this outbox recorded in this server run. `accepted` is set the moment the worker took the notice,
+ * before the row's deletion is awaited: if that deletion fails, only the deletion is retried and the notice
+ * is never sent again in this run. The entry (and with it the flag and the callback) ends with the row's
+ * deletion, `clearWorker`, `clearSession`, `dispose`, or when the table no longer holds the row.
+ */
+interface OwnedRow {
+  sessionId: string;
+  workerId: string;
+  /** Called when the Enter of this row's delivery was written, whichever drain delivers it. */
+  onSubmitted?: () => void;
+  accepted?: true;
+}
+
+interface RetryState {
+  sessionId: string;
+  workerId: string;
+  firstRefusalAt: number;
+  timedAttempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const keyOf = (sessionId: string, workerId: string): string => `${sessionId}\u0000${workerId}`;
+
+export class NotificationOutbox {
+  private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly retries = new Map<string, RetryState>();
+  /**
+   * The rows this outbox recorded, by id. Only these are drained: other rows of the table belong to someone
+   * else (a conversion hold that stores what it keeps back, the resume digest), and typing them early would
+   * defeat that owner. After a restart nothing is owned, and what is left is delivered by the resume digest.
+   */
+  private readonly owned = new Map<string, OwnedRow>();
+  private readonly retry: NotificationRetryOptions;
+  private disposed = false;
+
+  constructor(private readonly deps: NotificationOutboxDeps) {
+    this.retry = deps.retry ?? NOTIFICATION_RETRY_DEFAULTS;
+  }
+
+  /**
+   * Record, then deliver. `{ ok: true }` means this notification reached the worker; `queued` means
+   * it is recorded and will be retried; a failure is returned only when it cannot be recorded
+   * (`deferral-failed`) or the worker is gone (`not-found` / `unsupported-worker`).
+   */
+  submit(entry: OutboxSubmit): Promise<WorkerNotificationResult> {
+    return this.serial(keyOf(entry.sessionId, entry.workerId), async () => {
+      const row = newDeferredRow(entry.sessionId, entry.workerId, entry.params, {
+        replyToSessionId: entry.replyToSessionId,
+        sourceId: entry.sourceId,
+      });
+      try {
+        // The older tick of this source goes only after the new one is recorded: a failed insert keeps it.
+        const stale =
+          entry.replaceSourceId && entry.sourceId
+            ? (await this.deps.repository.listBySession(entry.sessionId))
+                .filter((r) => r.workerId === entry.workerId && r.sourceId === entry.sourceId)
+                .map((r) => r.id)
+            : [];
+        await this.deps.repository.insert(row, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, this.deps.neverEvictFrom);
+        this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId, onSubmitted: entry.onSubmitted });
+        if (stale.length > 0) {
+          try {
+            await this.deps.repository.deleteByIds(stale);
+            for (const id of stale) this.owned.delete(id);
+          } catch (err) {
+            // The new tick is recorded; the older one stays and is delivered too (at-least-once).
+            logger.warn({ sessionId: entry.sessionId, workerId: entry.workerId, count: stale.length, err }, 'Could not remove the replaced waiting tick');
+          }
+        }
+      } catch (err) {
+        logger.error(
+          { sessionId: entry.sessionId, workerId: entry.workerId, kind: entry.params.kind, err },
+          'Failed to record a notification',
+        );
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to store the notification',
+          reason: 'deferral-failed',
+        } satisfies WorkerNotificationResult;
+      }
+      if (!this.deps.canDrain(entry.sessionId, entry.workerId)) return { ok: true, queued: true } as const;
+
+      let outcome: DrainOutcome;
+      try {
+        outcome = await this.drain(entry.sessionId, entry.workerId, { id: row.id });
+      } catch (err) {
+        // The notice is recorded: whatever went wrong while delivering it is not a failure to record it.
+        logger.warn({ sessionId: entry.sessionId, workerId: entry.workerId, err }, 'Notification outbox drain failed after recording');
+        this.armRetryAfterFailure(entry.sessionId, entry.workerId);
+        return { ok: true, queued: true } as const;
+      }
+      if (outcome.own === 'delivered') return { ok: true } as const;
+      if (outcome.own === 'gone') return outcome.status === 'gone' ? outcome.result : { ok: true, queued: true };
+      return { ok: true, queued: true } as const;
+    });
+  }
+
+  /** Something that may have made the worker deliverable happened (it attached, it became ready). */
+  kick(sessionId: string, workerId: string): void {
+    if (this.disposed) return;
+    this.clearState(keyOf(sessionId, workerId));
+    void this.serial(keyOf(sessionId, workerId), () => this.drain(sessionId, workerId)).catch((err: unknown) => {
+      logger.warn({ sessionId, workerId, err }, 'Notification outbox drain failed');
+      this.armRetryAfterFailure(sessionId, workerId);
+    });
+  }
+
+  kickSession(sessionId: string, workerIds: readonly string[]): void {
+    for (const workerId of workerIds) this.kick(sessionId, workerId);
+  }
+
+  clearWorker(sessionId: string, workerId: string): void {
+    this.clearState(keyOf(sessionId, workerId));
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId && owner.workerId === workerId) this.owned.delete(id);
+    }
+  }
+
+  /**
+   * A pause freezes the timers and nothing else: if the pause fails the session stays live and what it
+   * recorded must still be delivered, so ownership is kept until the session is gone.
+   */
+  clearTimers(sessionId: string): void {
+    for (const [key, state] of [...this.retries]) {
+      if (state.sessionId === sessionId) this.clearState(key);
+    }
+  }
+
+  clearSession(sessionId: string): void {
+    this.clearTimers(sessionId);
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId) this.owned.delete(id);
+    }
+  }
+
+  /** Server shutdown: no timer may outlive it. */
+  dispose(): void {
+    this.disposed = true;
+    for (const key of [...this.retries.keys()]) this.clearState(key);
+    this.owned.clear();
+  }
+
+  /** Test seam: how many workers currently have retry state. */
+  pendingRetryCount(): number {
+    return this.retries.size;
+  }
+
+  private serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.chains.get(key) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.catch(() => undefined);
+    this.chains.set(key, tail);
+    void tail.then(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    });
+    return run;
+  }
+
+  private clearState(key: string): void {
+    const state = this.retries.get(key);
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    this.retries.delete(key);
+  }
+
+  /** Deliver the worker's rows, oldest first, stopping at the first refusal. */
+  private async drain(
+    sessionId: string,
+    workerId: string,
+    own?: { id: string },
+  ): Promise<DrainOutcome> {
+    const key = keyOf(sessionId, workerId);
+    if (!this.deps.canDrain(sessionId, workerId)) {
+      this.clearState(key);
+      return { status: 'held', own: 'waiting' };
+    }
+    const stored = (await this.deps.repository.listBySession(sessionId)).filter((r) => r.workerId === workerId);
+    const rows = stored.filter((r) => this.owned.has(r.id));
+    // A row the table no longer holds (evicted by the cap, removed by a flush) is no longer ours either.
+    const present = new Set(stored.map((r) => r.id));
+    for (const [id, owner] of [...this.owned]) {
+      if (owner.sessionId === sessionId && owner.workerId === workerId && !present.has(id)) this.owned.delete(id);
+    }
+    let ownDelivered = false;
+    for (const row of rows) {
+      // After shutdown no further attempt starts. One already in flight is not waited for: a notice that
+      // was sent and not yet deleted is delivered again through the resume digest (at-least-once).
+      if (this.disposed) return { status: 'held', own: 'waiting' };
+      if (!this.deps.canDrain(sessionId, workerId)) {
+        this.clearState(key);
+        return { status: 'held', own: 'waiting' };
+      }
+      const owner = this.owned.get(row.id);
+      if (!owner) continue;
+      if (!owner.accepted) {
+        const params = this.paramsOf(row);
+        if (params === null) {
+          logger.warn({ sessionId, workerId, rowId: row.id, kind: row.kind }, 'Dropping a corrupt waiting notification');
+          await this.deps.repository.deleteByIds([row.id]);
+          this.owned.delete(row.id);
+          continue;
+        }
+        // A PTY worker with no terminal costs nothing to wait for: no write, no warning.
+        if (this.deps.workerKind(sessionId, workerId) === 'pty' && !this.deps.isPtyAttached(sessionId, workerId)) {
+          this.armRetry(sessionId, workerId);
+          return { status: 'refused', own: 'waiting' };
+        }
+        let result: WorkerNotificationResult;
+        try {
+          result = await this.deps.attempt(sessionId, workerId, this.withLateMark(row, params), {
+            replyToSessionId: row.replyToSessionId ?? undefined,
+            sourceId: row.sourceId ?? undefined,
+            onSubmitted: owner.onSubmitted,
+          });
+        } catch (err) {
+          logger.warn({ sessionId, workerId, rowId: row.id, err }, 'A waiting notification attempt threw');
+          result = { ok: false, error: err instanceof Error ? err.message : 'delivery failed', reason: 'pty-write-failed' };
+        }
+        if (!result.ok) {
+          if (result.reason === 'not-found' || result.reason === 'unsupported-worker') {
+            // No worker can ever take these: drop them all.
+            await this.deps.repository.deleteByIds(rows.map((r) => r.id));
+            for (const r of rows) this.owned.delete(r.id);
+            this.clearState(key);
+            logger.info(
+              { sessionId, workerId, reason: result.reason, count: rows.length },
+              'Dropped the waiting notifications of a worker that is gone',
+            );
+            return { status: 'gone', own: 'gone', result };
+          }
+          logger.info(
+            { sessionId, workerId, rowId: row.id, kind: row.kind, reason: result.reason },
+            'A notification was refused; it stays recorded and will be retried',
+          );
+          this.armRetry(sessionId, workerId);
+          return { status: 'refused', own: 'waiting' };
+        }
+        // The worker took it: from here only the row's deletion may be retried, never the delivery.
+        owner.accepted = true;
+      }
+      const isOwn = own !== undefined && own.id === row.id;
+      try {
+        await this.deps.repository.deleteByIds([row.id]);
+      } catch (err) {
+        logger.warn({ sessionId, workerId, rowId: row.id, err }, 'A delivered notification could not be deleted; the deletion is retried without sending it again');
+        this.armRetry(sessionId, workerId);
+        return { status: 'refused', own: isOwn ? 'delivered' : 'waiting' };
+      }
+      this.owned.delete(row.id);
+      if (isOwn) ownDelivered = true;
+    }
+    this.clearState(key);
+    return { status: 'done', own: ownDelivered ? 'delivered' : 'waiting' };
+  }
+
+  private paramsOf(row: DeferredWorkerNotificationRecord): PtyNotificationParams | null {
+    try {
+      const parsed = JSON.parse(row.paramsJson) as PtyNotificationParams;
+      return parsed && typeof parsed === 'object' && typeof parsed.kind === 'string' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A notification that waited a minute or more says so, and when it was queued. An existing `late` is kept. */
+  private withLateMark(row: DeferredWorkerNotificationRecord, params: PtyNotificationParams): PtyNotificationParams {
+    const waited = Date.now() - Date.parse(row.createdAt);
+    const fields = params.fields as Record<string, string>;
+    if (!(waited >= LATE_AFTER_MS) || 'late' in fields) return params;
+    // `fields` is a per-kind typed record (the cast goes through unknown for that reason); `late` and `queuedAt` are the outbox's own additions to any kind.
+    return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
+  }
+
+  /** A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply. */
+  private armRetryAfterFailure(sessionId: string, workerId: string): void {
+    if (this.disposed || !this.deps.canDrain(sessionId, workerId)) return;
+    this.armRetry(sessionId, workerId);
+  }
+
+  private armRetry(sessionId: string, workerId: string): void {
+    if (this.disposed) return;
+    const key = keyOf(sessionId, workerId);
+    let state = this.retries.get(key);
+    if (!state) {
+      state = { sessionId, workerId, firstRefusalAt: Date.now(), timedAttempts: 0, timer: null };
+      this.retries.set(key, state);
+    }
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = null;
+
+    const kind = this.deps.workerKind(sessionId, workerId);
+    let delay: number;
+    if (kind === 'embedded') {
+      const offset = this.retry.embeddedOffsetsMs[state.timedAttempts];
+      if (offset === undefined) return; // out of timed attempts: wait for a kick or a new arrival
+      delay = Math.max(0, offset - (Date.now() - state.firstRefusalAt));
+    } else {
+      delay = this.retry.ptyMs;
+    }
+    const armed = state;
+    armed.timer = setTimeout(() => {
+      armed.timer = null;
+      this.onTimer(key, armed);
+    }, delay);
+    armed.timer.unref?.();
+  }
+
+  private onTimer(key: string, state: RetryState): void {
+    if (this.retries.get(key) !== state || this.disposed) return;
+    const { sessionId, workerId } = state;
+    void this.serial(key, async () => {
+      if (this.retries.get(key) !== state) return;
+      if (!this.deps.canDrain(sessionId, workerId)) {
+        this.clearState(key);
+        return;
+      }
+      state.timedAttempts += 1;
+      await this.drain(sessionId, workerId);
+    }).catch((err: unknown) => {
+      logger.warn({ sessionId, workerId, err }, 'Notification outbox retry failed');
+      // A failed read must not end the retries. `armRetry` keeps the bounds: a PTY worker is checked again
+      // after its usual period, an embedded worker follows its 1/5/30 minute schedule (this attempt
+      // already used one of its slots, so the schedule still ends).
+      if (this.retries.get(key) === state) this.armRetryAfterFailure(sessionId, workerId);
+    });
+  }
+}

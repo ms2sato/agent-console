@@ -214,6 +214,21 @@ describe('sendConversionMessage', () => {
     expect(sent[0]!.resolver).toBe(LIVE);
   });
 
+  it('asks the seam for an immediate-only delivery: the conversion keeps its own hold and must not be recorded by the outbox', async () => {
+    const seen: unknown[] = [];
+    const { deps } = senderDeps({
+      deliverWorkerNotification: async (_sessionId, _workerId, _params, opts) => {
+        seen.push(opts);
+        return { ok: true };
+      },
+    });
+
+    await sendConversionMessage(deps, 'session-1', 'w-1', 'c', { requireRunning: true }).stored;
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ immediateOnly: true });
+  });
+
   it('hands onSubmitted to the delivery, which alone knows when the Enter is written', async () => {
     let submitted = 0;
     const { deps } = senderDeps({

@@ -567,6 +567,7 @@ function setup(opts?: {
     getGlobalWorkerExitCallback: () => globalExit as never,
     deliverWorkerNotification: deliverWorkerNotification as never,
     isSessionPausing: () => false,
+    onWorkerReady: () => {},
     storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs,
@@ -8371,5 +8372,24 @@ describe('EmbeddedAgentWorkerService — input after a stop request (#2478)', ()
     });
     expect(textsTo(child)).toEqual(['busy']);
     await exit();
+  });
+});
+
+describe('EmbeddedAgentWorkerService — the worker-ready callback', () => {
+  const READY_LINE = `${JSON.stringify({ v: 1, type: 'ready' })}\n`;
+
+  it('is called once with the session and worker when an incarnation reports ready, and not before', async () => {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({ spawnAsUserFnOverride: fake.fn, everActivated: true });
+    const calls: Array<[string, string]> = [];
+    h.deps.onWorkerReady = (sessionId, workerId) => { calls.push([sessionId, workerId]); };
+
+    await h.service.activate(h.sessionId, h.workerId);
+    expect(calls).toEqual([]);
+
+    fake.children[0].pushStdout(READY_LINE);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    expect(calls).toEqual([[h.sessionId, h.workerId]]);
   });
 });

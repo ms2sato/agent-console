@@ -49,8 +49,9 @@ describe('SessionManager: the conversion hold', () => {
       await until(() => typed(pty, from).length === 1);
       expect(readLive).not.toHaveBeenCalled();
       expect(await allTodos(session.id)).toHaveLength(0);
-      // The ordinary flush deletes before it delivers.
-      expect(h.events).toEqual(['delete', 'write']);
+      // The ordinary flush deletes the listed rows before it delivers; the digest is itself recorded by the
+      // notification outbox, so its own row is deleted once it was written.
+      expect(h.events).toEqual(['delete', 'write', 'delete']);
     }
 
     it('a session owned by a person is flushed as before, even with a conversion message', async () => {

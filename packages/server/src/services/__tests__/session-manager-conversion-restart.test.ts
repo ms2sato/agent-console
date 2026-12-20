@@ -737,6 +737,11 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     const workerId = workerOfType(session, 'agent').id;
     const { restart, release } = await restartStopped(POINTS[1], session.id, workerId);
     const pty = ptyOf(session.id, workerId);
+    // A mock agent never starts; give the restarted terminal the output of one that has.
+    const agent = h.manager.getWorker(session.id, workerId);
+    if (agent?.type !== 'agent') throw new Error('expected an agent worker');
+    agent.postInjectionOutputBytes = 1_000_000;
+    agent.lastOutputAt = 0;
 
     expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'))).toEqual({ ok: true });
     const inside = notices(pty);

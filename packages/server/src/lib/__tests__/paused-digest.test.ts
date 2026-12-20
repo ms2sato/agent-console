@@ -165,7 +165,7 @@ describe('composePausedDigest', () => {
 
   it('states the framing in the body and appends no [Reply Instructions] block', () => {
     const digest = composePausedDigest([message('a', at(1))], OPTIONS)!;
-    expect(digest.body.startsWith('These notifications arrived while this session was paused.')).toBe(true);
+    expect(digest.body.startsWith('These notifications arrived while this session was paused or while this worker could not be reached.')).toBe(true);
     expect(digest.body).toContain('Some may need action');
     expect(digest.body).toContain('some may be stale by now');
     expect(digest.body).toContain('some may need confirming with the sender');
@@ -264,6 +264,7 @@ describe('composeDeferredReadMore', () => {
     ];
     const text = composeDeferredReadMore(entries, OPTIONS);
 
+    expect(text).toContain('# Notifications that arrived while the session was paused or while a worker could not be reached');
     expect(text).toContain('count: 63');
     expect(text).toContain(`pausedAt: ${OPTIONS.pausedAt}`);
     expect(text).toContain(`resumedAt: ${OPTIONS.resumedAt}`);

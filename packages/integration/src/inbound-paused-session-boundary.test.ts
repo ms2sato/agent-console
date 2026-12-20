@@ -200,7 +200,12 @@ describe('Boundary: inbound webhook to a paused session is deferred into the res
       expect(ledger.map((r) => r.session_id).sort()).toEqual([sessionId, paused.id].sort());
       expect(ledger.every((r) => r.status === 'delivered')).toBe(true);
 
-      const deferred = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+      // The live session's notice is recorded first and waits (at most the readiness cap) until its
+      // agent has started; once delivered its row is gone. Only the paused session's row stays.
+      const deferred = await waitFor(async () => {
+        const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+        return rows.every((r) => r.session_id === paused.id) ? rows : null;
+      }, 'the live session notice to be delivered and its row removed');
       expect(deferred.map((r) => r.session_id)).toEqual([paused.id]);
     } finally {
       findPausedSpy.mockRestore();

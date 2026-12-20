@@ -384,6 +384,11 @@ export interface EmbeddedAgentWorkerServiceDeps {
    */
   isSessionPausing: (sessionId: string) => boolean;
   /**
+   * Called when an incarnation reports `ready` (it can take a user turn). REQUIRED: the notification
+   * outbox uses it to deliver what waited for the worker to start.
+   */
+  onWorkerReady: (sessionId: string, workerId: string) => void;
+  /**
    * True while the session is being deleted. `activate` refuses (rejects with
    * `SessionDeletingError`) so a socket accepted during the deletion's awaited
    * cleanup cannot spawn a subprocess after the kill loop ran. Optional:
@@ -3076,6 +3081,11 @@ export class EmbeddedAgentWorkerService {
       // every other arm site, whatever order the engine emits its events in.
       runtime.ready = true;
       this.touchIdle(ctx.workerId);
+      try {
+        this.deps.onWorkerReady(ctx.sessionId, ctx.workerId);
+      } catch (err) {
+        logger.warn({ sessionId: ctx.sessionId, workerId: ctx.workerId, err }, 'The worker-ready callback threw');
+      }
     }
 
     // (e): SDK engine only -- persist the worker's CURRENT SDK session id.

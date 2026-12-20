@@ -2804,9 +2804,10 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      expect(response.result?.isError).toBe(true);
-      const data = parseToolResult(response) as { error: string };
-      expect(data.error).toContain('Embedded agent definition not found');
+      // The notice is recorded and retried by the outbox, so a refused activation is not a tool error.
+      expect(response.result?.isError).toBeUndefined();
+      expect(deferredRepository.rows).toHaveLength(1);
+      expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
       expect(fakeEmbeddedSpawn.captured.length).toBe(0); // never reached the spawn step
     });
 
@@ -2839,10 +2840,11 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      expect(response.result?.isError).toBe(true);
-      const data = parseToolResult(response) as { error: string };
-      expect(data.error).not.toContain('ENOENT');
-      expect(data.error).toContain('Embedded-agent activation failed');
+      // The refusal is kept for retry, and neither the raw error nor a failure reaches the caller.
+      expect(response.result?.isError).toBeUndefined();
+      expect(JSON.stringify(response)).not.toContain('ENOENT');
+      expect(deferredRepository.rows).toHaveLength(1);
+      expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
     });
 
     // Regression: the pre-existing terminal-agent send_session_message tests
@@ -6456,6 +6458,77 @@ describe('MCP Server Tools', () => {
         const listResponse = await callTool(app, mcpSessionId, 'list_timers', {}, nextId++);
         const listData = parseToolResult(listResponse) as { timers: unknown[] };
         expect(listData.timers).toHaveLength(0);
+      });
+
+      it('discards the waiting notice of a deleted interval timer, and only that timer\'s', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const row = (id: string, sourceId: string) => ({
+          id, sessionId, workerId, kind: 'internal-timer' as const, paramsJson: '{}', sourceId,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+        await deferredRepository.insert(row('r1', `timer:${created.timerId}`));
+        await deferredRepository.insert(row('r2', 'timer:other'));
+
+        const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(deferredRepository.rows.map((r) => r.sourceId)).toEqual(['timer:other']);
+      });
+
+      it('keeps the timer listed when the storage fails while discarding its waiting notice, and a retry removes both', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        await deferredRepository.insert({
+          id: 'waiting-tick', sessionId, workerId, kind: 'internal-timer', paramsJson: '{}', sourceId: `timer:${created.timerId}`,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+        // The failure is the storage's, one level below the session manager.
+        const storage = spyOn(deferredRepository, 'deleteByIds').mockRejectedValueOnce(new Error('database is locked'));
+        try {
+          const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+          expect(failed.result?.isError).toBe(true);
+          const listed = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: Array<{ id: string }> };
+          expect(listed.timers.map((t) => t.id)).toEqual([created.timerId]);
+          expect(deferredRepository.rows.map((r) => r.id)).toEqual(['waiting-tick']);
+
+          const retried = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+          expect(retried.result?.isError).toBeUndefined();
+          const after = parseToolResult(await callTool(app, mcpSessionId, 'list_timers', {}, nextId++)) as { timers: unknown[] };
+          expect(after.timers).toHaveLength(0);
+          expect(deferredRepository.rows).toHaveLength(0);
+        } finally {
+          storage.mockRestore();
+        }
+      });
+
+      it('stops the timer from firing while its waiting notice is discarded, and re-arms it when the discard fails', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const during: Array<string | undefined> = [];
+        const storage = spyOn(deferredRepository, 'deleteByIds').mockImplementationOnce(async () => {
+          // A tick recorded now would be missed by this discard: the timer must not be able to fire.
+          during.push(timerManager.getTimer(created.timerId)?.suspendedAt);
+          throw new Error('database is locked');
+        });
+        try {
+          const failed = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+          expect(failed.result?.isError).toBe(true);
+          expect(during).toHaveLength(1);
+          expect(typeof during[0]).toBe('string');
+          expect(timerManager.getTimer(created.timerId)).toBeDefined();
+          expect(timerManager.getTimer(created.timerId)?.suspendedAt).toBeUndefined();
+        } finally {
+          storage.mockRestore();
+        }
       });
 
       it('should return error for non-existent timer', async () => {

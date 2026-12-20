@@ -338,6 +338,7 @@ export class WorkerManager {
   private globalPtyExitCallback?: PtyExitCallback;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
+  private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
 
   constructor(
     userMode: UserMode,
@@ -395,6 +396,19 @@ export class WorkerManager {
     this.globalWorkerExitCallback = callback;
   }
 
+  /** Called after an agent or terminal worker got a terminal (first activation, restore, restart). */
+  setOnPtyAttached(callback: (sessionId: string, workerId: string) => void): void {
+    this.onPtyAttachedCallback = callback;
+  }
+
+  private notifyPtyAttached(sessionId: string, workerId: string): void {
+    try {
+      this.onPtyAttachedCallback?.(sessionId, workerId);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'The PTY attach callback threw');
+    }
+  }
+
   /**
    * Set the callback fired when a terminal-agent worker's initial-prompt
    * command is injected into its PTY. See `OnInitialPromptInjectedCallback`.
@@ -430,6 +444,7 @@ export class WorkerManager {
       activityState: 'unknown',
       activityDetector: null,
       postInjectionOutputBytes: 0,
+      commandInjected: false,
       lastOutputAt: null,
       postInjectionOutputWaiters: new Set(),
       connectionCallbacks: new Map(),
@@ -947,6 +962,7 @@ export class WorkerManager {
       const injected = new Promise<void>((resolve) => { resolveInjection = resolve; });
       worker.commandInjection = { promise: injected, resolve: resolveInjection };
       worker.postInjectionOutputBytes = 0;
+      worker.commandInjected = false;
       worker.lastOutputAt = null;
 
       // Set initial activity state to match ActivityDetector's initial state ('idle').
@@ -956,6 +972,7 @@ export class WorkerManager {
       this.globalActivityCallback?.(sessionId, worker.id, 'idle');
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
+      this.notifyPtyAttached(sessionId, worker.id);
     } catch (err) {
       if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
         // The restart owns the token and prompt file paths now, and its token
@@ -1058,6 +1075,7 @@ export class WorkerManager {
     worker.pty = ptyProcess;
 
     this.setupWorkerEventHandlers(worker, sessionId, params.resolver);
+    this.notifyPtyAttached(sessionId, worker.id);
   }
 
   /**
@@ -1147,6 +1165,7 @@ export class WorkerManager {
         if (worker.pendingCommand && worker.pty) {
           worker.pty.write(worker.pendingCommand + '\r');
           worker.pendingCommand = undefined;
+          worker.commandInjected = true;
           worker.commandInjection?.resolve();
           // "Delivered" for a terminal-agent worker means this injection write
           // occurred while a prompt file was attached to the command. This is
@@ -1160,6 +1179,7 @@ export class WorkerManager {
           }
         } else {
           // Nothing to type (empty command or no PTY): the injection step is trivially done.
+          worker.commandInjected = true;
           worker.commandInjection?.resolve();
         }
         const afterSentinel = haystack.slice(idx + sentinel.length).replace(/^[\r\n]+/, '');
@@ -1565,6 +1585,7 @@ export class WorkerManager {
             activityState: 'unknown',
             activityDetector: null,
             postInjectionOutputBytes: 0,
+            commandInjected: false,
             lastOutputAt: null,
             postInjectionOutputWaiters: new Set(),
             mcpToken: null,
