@@ -195,7 +195,10 @@ describe('SessionManager: the notification outbox across a deletion', () => {
       await expect(manager.deleteSession(session.id)).rejects.toThrow('row delete failed');
       await settle(50);
 
+      // rootLogger is process-global: another file's un-disposed manager can warn
+      // late, so only warns carrying this test's own session id count.
       const outboxWarns = warnSpy.mock.calls
+        .filter((c) => (c[0] as { sessionId?: string } | undefined)?.sessionId === session.id)
         .map((c) => String(c[1]))
         .filter((m) => /notification outbox|waiting notification/i.test(m));
       expect(outboxWarns).toEqual([]);
