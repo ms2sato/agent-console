@@ -583,6 +583,8 @@ export class SessionManager {
   private readonly readiness: WorkerReadinessConfig;
   /** Cancels of the readiness waits still in flight (see {@link cancelReadinessWaits}). */
   private readonly readinessWaitCancels = new Set<() => void>();
+  /** Set by {@link dispose}; once set, no readiness wait is registered (see {@link waitForAgentWorkerReady}). */
+  private disposed = false;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
   private workerOutputFileManager: WorkerOutputFileManager;
@@ -1103,6 +1105,10 @@ export class SessionManager {
 
   /** {@link waitForWorkerReady} for a worker already in hand (a first activation runs before the worker is in its session). */
   private waitForAgentWorkerReady(sessionId: string, worker: InternalAgentWorker): Promise<'settled' | 'cap'> {
+    // After dispose nothing may start a timer or a waiter. The promise stays pending, as a wait cancelled by
+    // cancelReadinessWaits does, so no continuation runs against torn-down state.
+    if (this.disposed) return new Promise<'settled' | 'cap'>(() => {});
+
     const workerId = worker.id;
     const { minOutputBytes, settleMs, capMs } = this.readiness;
 
@@ -3002,9 +3008,10 @@ export class SessionManager {
 
   /**
    * Stop everything this manager keeps running on timers: held conversion messages, outbox retries and
-   * readiness waits. Touches no database. Idempotent.
+   * readiness waits. Touches no database. Idempotent. After it, a new readiness wait never settles.
    */
   dispose(): void {
+    this.disposed = true;
     this.disposeConversionHolds();
     this.disposeNotificationOutbox();
     this.cancelReadinessWaits();

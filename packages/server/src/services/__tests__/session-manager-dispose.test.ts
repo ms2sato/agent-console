@@ -156,6 +156,36 @@ describe('SessionManager.dispose / cancelReadinessWaits', () => {
     }
   });
 
+  it('a readiness wait requested after dispose registers no timer or waiter, never warns and stays pending', async () => {
+    const manager = await createManager();
+    const session = await manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: `branch-dispose-${branchCounter++}`,
+      agentId: 'claude-code',
+    });
+    const agent = session.workers.find((w) => w.type === 'agent')!;
+    const internal = manager.getWorker(session.id, agent.id);
+    if (!internal || internal.type !== 'agent') throw new Error('not an agent worker');
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      manager.dispose();
+
+      let settled = false;
+      void manager.waitForWorkerReady(session.id, agent.id).then(() => {
+        settled = true;
+      });
+      await settle(OBSERVE_MS);
+
+      expect(internal.postInjectionOutputWaiters.size).toBe(0);
+      expect(warnsFor(warnSpy, session.id)).toEqual([]);
+      expect(settled).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('dispose runs the three stops in order', async () => {
     const manager = await createManager();
     const order: string[] = [];

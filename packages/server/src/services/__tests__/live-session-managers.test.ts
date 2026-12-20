@@ -64,22 +64,32 @@ describe('live-session-managers', () => {
     expect(a.calls.count).toBe(1);
   });
 
-  it('a manager whose disposal throws does not stop the others, and the sweep does not throw', () => {
+  it('a manager whose disposal throws does not stop the others, and its error is returned', () => {
+    const boom = new Error('boom');
     const first = fakeManager();
     const thrower = fakeManager(() => {
-      throw new Error('boom');
+      throw boom;
     });
     const last = fakeManager();
     registerLiveSessionManager(first);
     registerLiveSessionManager(thrower);
     registerLiveSessionManager(last);
 
-    expect(() => disposeAllLiveSessionManagers()).not.toThrow();
+    let errors: unknown[] = [];
+    expect(() => {
+      errors = disposeAllLiveSessionManagers();
+    }).not.toThrow();
 
     expect([first.calls.count, thrower.calls.count, last.calls.count]).toEqual([1, 1, 1]);
+    expect(errors).toEqual([boom]);
+    // The thrower was dropped too: a second sweep neither disposes it again nor reports it again.
+    expect(disposeAllLiveSessionManagers()).toEqual([]);
+    expect(thrower.calls.count).toBe(1);
   });
 
-  it('does nothing when no manager is registered', () => {
-    expect(() => disposeAllLiveSessionManagers()).not.toThrow();
+  it('returns no errors when every disposal succeeds or none is registered', () => {
+    expect(disposeAllLiveSessionManagers()).toEqual([]);
+    registerLiveSessionManager(fakeManager());
+    expect(disposeAllLiveSessionManagers()).toEqual([]);
   });
 });

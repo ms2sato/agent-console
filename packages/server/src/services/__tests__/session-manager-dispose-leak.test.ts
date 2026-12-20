@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn, type Mock } from 'bun:test';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
@@ -32,7 +32,9 @@ import type { NotificationOutbox } from '../notification-outbox.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const LONG_RETRY = { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] };
-const CAP_MS = 100;
+// Long enough that the cap cannot elapse before the third test runs, even on a loaded runner: the cap only
+// fires inside the third test's settle window, so the pin does not depend on timing between tests.
+const CAP_MS = 1000;
 
 const ptyFactory = createMockPtyFactory(30000);
 let agentManager: AgentManager;
@@ -47,8 +49,18 @@ const timerParams = (action: string): PtyNotificationParams => ({
 
 // Module scope on purpose: it is what outlives the first test.
 let leaked: { outbox: NotificationOutbox; sessionId: string } | undefined;
+// Recording starts before the first test creates the wait and ends after the last assertion.
+let warnSpy: Mock<typeof rootLogger.warn>;
 
 describe('SessionManager created by a test is disposed after it', () => {
+  beforeAll(() => {
+    warnSpy = spyOn(rootLogger, 'warn');
+  });
+
+  afterAll(() => {
+    warnSpy.mockRestore();
+  });
+
   beforeEach(async () => {
     await closeDatabase();
     setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
@@ -114,14 +126,8 @@ describe('SessionManager created by a test is disposed after it', () => {
 
   it('the previous test\'s manager never fires its readiness cap', async () => {
     expect(leaked).toBeDefined();
-    const warnSpy = spyOn(rootLogger, 'warn');
-    try {
-      warnSpy.mockClear();
-      await settle(CAP_MS * 2.5);
-      const own = warnSpy.mock.calls.filter((c) => (c[0] as { sessionId?: string } | undefined)?.sessionId === leaked!.sessionId);
-      expect(own.map((c) => String(c[1]))).toEqual([]);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    await settle(CAP_MS * 1.5);
+    const own = warnSpy.mock.calls.filter((c) => (c[0] as { sessionId?: string } | undefined)?.sessionId === leaked!.sessionId);
+    expect(own.map((c) => String(c[1]))).toEqual([]);
   });
 });

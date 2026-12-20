@@ -20,14 +20,19 @@ export function unregisterLiveSessionManager(manager: Disposable): void {
   live.delete(manager);
 }
 
-/** Dispose every registered manager. A manager whose disposal throws does not stop the rest. */
-export function disposeAllLiveSessionManagers(): void {
+/**
+ * Dispose every registered manager. A manager whose disposal throws does not stop the rest, and is dropped
+ * like the others. The errors thrown are returned (empty when none) so the caller can report them.
+ */
+export function disposeAllLiveSessionManagers(): unknown[] {
+  const errors: unknown[] = [];
   for (const manager of [...live]) {
     try {
       manager.dispose();
-    } catch {
-      // Cleanup must not throw. The manager is dropped below either way.
+    } catch (error) {
+      errors.push(error);
     }
     live.delete(manager);
   }
+  return errors;
 }

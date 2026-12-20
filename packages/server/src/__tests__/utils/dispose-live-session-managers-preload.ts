@@ -9,5 +9,7 @@ import { afterEach } from 'bun:test';
 import { disposeAllLiveSessionManagers } from '../../services/live-session-managers.js';
 
 afterEach(() => {
-  disposeAllLiveSessionManagers();
+  for (const error of disposeAllLiveSessionManagers()) {
+    console.warn('A SessionManager failed to dispose after the test; its timers may still be running:', error);
+  }
 });
