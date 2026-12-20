@@ -145,14 +145,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
   afterEach(async () => {
     setSystemTime();
     jest.useRealTimers();
-    // No retry timer of a manager created here may outlive its test, whatever the test asserted.
-    for (const manager of managers.splice(0)) manager.disposeNotificationOutbox();
     await closeDatabase();
     cleanupMemfs();
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  const managers: SessionManager[] = [];
 
   async function setup(
     opts: { repository?: DeferredWorkerNotificationRepository; readiness?: { minOutputBytes: number; settleMs: number; capMs: number }; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
@@ -192,7 +189,6 @@ describe('notification outbox: the live path of the delivery seam', () => {
       jobQueue: new JobQueue(getDatabase()),
       notificationRetry: opts.retry ?? SHORT_RETRY,
     });
-    managers.push(manager);
     return { manager, loops };
   }
 

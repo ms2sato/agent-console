@@ -1489,9 +1489,9 @@ export async function shutdownAppContext(
 ): Promise<void> {
   // Stops the reply watches. First, so the disposals below broadcast no count change.
   context.conversionPrepareState.dispose();
-  // Held conversion messages keep their rows; end their timers and output listeners first.
-  context.sessionManager.disposeConversionHolds();
-  context.sessionManager.disposeNotificationOutbox();
+  // Ends the held conversion messages (their rows are kept, their timers and output listeners stop), the
+  // notification outbox retry timers and the readiness waits still in flight. First, before teardown below.
+  context.sessionManager.dispose();
 
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();

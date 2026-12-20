@@ -67,7 +67,6 @@ class FailableSessionRepository extends SqliteSessionRepository {
 }
 
 describe('SessionManager: the notification outbox across a deletion', () => {
-  const managers: SessionManager[] = [];
 
   beforeEach(async () => {
     await closeDatabase();
@@ -83,7 +82,6 @@ describe('SessionManager: the notification outbox across a deletion', () => {
 
   afterEach(async () => {
     setSystemTime();
-    for (const manager of managers.splice(0)) manager.disposeNotificationOutbox();
     await closeDatabase();
     cleanupMemfs();
     delete process.env.AGENT_CONSOLE_HOME;
@@ -109,7 +107,6 @@ describe('SessionManager: the notification outbox across a deletion', () => {
       jobQueue: new JobQueue(getDatabase()),
       notificationRetry: LONG_RETRY,
     });
-    managers.push(manager);
     const outbox = (manager as unknown as { notificationOutbox: NotificationOutbox }).notificationOutbox;
     return { manager, sessionRepository, outbox };
   }

@@ -141,6 +141,7 @@ import {
   validateTerminalAgentParameters,
   type TerminalAgentParameterPatch,
 } from './terminal-agent-model-params.js';
+import { registerLiveSessionManager, unregisterLiveSessionManager } from './live-session-managers.js';
 
 /**
  * Callbacks for WebSocket operations.
@@ -580,6 +581,10 @@ export class SessionManager {
   /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
   private readonly resumeFlushStarted = new WeakSet<InternalSession>();
   private readonly readiness: WorkerReadinessConfig;
+  /** Cancels of the readiness waits still in flight (see {@link cancelReadinessWaits}). */
+  private readonly readinessWaitCancels = new Set<() => void>();
+  /** Set by {@link dispose}; once set, no readiness wait is registered (see {@link waitForAgentWorkerReady}). */
+  private disposed = false;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
   private workerOutputFileManager: WorkerOutputFileManager;
@@ -611,6 +616,7 @@ export class SessionManager {
    */
   static async create(options: SessionManagerOptions): Promise<SessionManager> {
     const manager = new SessionManager(options);
+    registerLiveSessionManager(manager);
     await manager.initialize();
     return manager;
   }
@@ -1099,18 +1105,26 @@ export class SessionManager {
 
   /** {@link waitForWorkerReady} for a worker already in hand (a first activation runs before the worker is in its session). */
   private waitForAgentWorkerReady(sessionId: string, worker: InternalAgentWorker): Promise<'settled' | 'cap'> {
+    // After dispose nothing may start a timer or a waiter. The promise stays pending, as a wait cancelled by
+    // cancelReadinessWaits does, so no continuation runs against torn-down state.
+    if (this.disposed) return new Promise<'settled' | 'cap'>(() => {});
+
     const workerId = worker.id;
     const { minOutputBytes, settleMs, capMs } = this.readiness;
 
     return new Promise<'settled' | 'cap'>((resolve) => {
       let finished = false;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (outcome: 'settled' | 'cap' = 'settled'): void => {
-        if (finished) return;
+      const release = (): void => {
         finished = true;
         clearTimeout(settleTimer);
         clearTimeout(capTimer);
         worker.postInjectionOutputWaiters.delete(evaluate);
+        this.readinessWaitCancels.delete(release);
+      };
+      const finish = (outcome: 'settled' | 'cap' = 'settled'): void => {
+        if (finished) return;
+        release();
         resolve(outcome);
       };
       // Called after the injection, on every post-injection chunk, and on PTY exit.
@@ -1132,6 +1146,8 @@ export class SessionManager {
         );
         finish('cap');
       }, capMs);
+
+      this.readinessWaitCancels.add(release);
 
       void (worker.commandInjection?.promise ?? Promise.resolve()).then(() => {
         if (finished) return;
@@ -2980,6 +2996,26 @@ export class SessionManager {
   /** Whether a server notification for the worker is stored instead of typed. */
   storesNotifications(sessionId: string, workerId: string): boolean {
     return this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false;
+  }
+
+  /**
+   * Stop every readiness wait still in flight without resolving it: their continuations (a deferred digest
+   * flush) would run against state that is being torn down. Logs nothing.
+   */
+  cancelReadinessWaits(): void {
+    for (const cancel of [...this.readinessWaitCancels]) cancel();
+  }
+
+  /**
+   * Stop everything this manager keeps running on timers: held conversion messages, outbox retries and
+   * readiness waits. Touches no database. Idempotent. After it, a new readiness wait never settles.
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.disposeConversionHolds();
+    this.disposeNotificationOutbox();
+    this.cancelReadinessWaits();
+    unregisterLiveSessionManager(this);
   }
 
   /** Server shutdown: end every held message, keeping its rows. */
