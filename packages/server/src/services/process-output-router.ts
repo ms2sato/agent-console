@@ -200,8 +200,9 @@ export const deliveryTails = new Map<string, Promise<unknown>>();
  * Deliver one notification, once. A notice the worker cannot take right now
  * is recorded and retried by the notification outbox behind
  * `deliverNotification`, so the router has no retry of its own. A result of
- * `ok: false` (the worker is gone, or the notice could not be recorded) or a
- * throw is logged once as `failureMessage` and swallowed.
+ * `ok: false` (the worker is gone, the notice could not be recorded, or the
+ * session is being deleted so nothing is recorded and the refusal is returned
+ * as it is) or a throw is logged once as `failureMessage` and swallowed.
  *
  * Runs inside the caller's per-process `enqueue` step, so ordering between
  * the notices of one process is preserved. Never throws.

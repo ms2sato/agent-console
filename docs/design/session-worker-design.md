@@ -436,9 +436,11 @@ discriminant, one per branch:
 | `unsupported-worker` | the worker kind cannot receive notifications |
 | `deferral-failed` | the notice could not be recorded |
 
-The transient refusals (`pty-inactive`, `pty-write-failed`, `embedded-delivery-failed`)
-no longer reach the caller as failures: the outbox keeps the notice and the result is
-`{ ok: true, queued: true }`. The router's per-process delivery tail still orders the
+Outside a session deletion, the transient refusals (`pty-inactive`, `pty-write-failed`,
+`embedded-delivery-failed`) no longer reach the caller as failures: the outbox keeps the
+notice and the result is `{ ok: true, queued: true }`. While the session is being
+deleted nothing is recorded, so the caller receives the refusal itself and the router
+logs it and drops the notice. The router's per-process delivery tail still orders the
 hand-over (content before the exit notice), and the outbox delivers a worker's waiting
 notices oldest first, so a later notice never overtakes a waiting one.
 

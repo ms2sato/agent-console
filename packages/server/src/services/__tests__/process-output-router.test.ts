@@ -632,8 +632,8 @@ describe('delivery (one attempt per notice; the outbox owns retries)', () => {
   const NOT_FOUND = { ok: false, error: 'worker gone', reason: 'not-found' } as const;
   const FAILED_TO_RECORD = { ok: false, error: 'disk full', reason: 'deferral-failed' } as const;
 
-  type Kind = 'pty-stdout' | 'message-stdout' | 'exit';
-  const KINDS: Kind[] = ['pty-stdout', 'message-stdout', 'exit'];
+  const KINDS = ['pty-stdout', 'message-stdout', 'exit'] as const;
+  type Kind = (typeof KINDS)[number];
 
   async function run(result: WorkerNotificationResult | Error, kind: Kind = 'exit') {
     const deliverNotification = mock(
@@ -671,19 +671,19 @@ describe('delivery (one attempt per notice; the outbox owns retries)', () => {
     }
   }
 
-  it.each(KINDS)('%s: a queued notice is one call and no warning', async (kind) => {
+  it.each([...KINDS])('%s: a queued notice is one call and no warning', async (kind) => {
     const r = await run(QUEUED, kind);
     expect(r.calls).toBe(1);
     expect(r.warns).toEqual([]);
   });
 
-  it.each(KINDS)('%s: a delivered notice is one call and no warning', async (kind) => {
+  it.each([...KINDS])('%s: a delivered notice is one call and no warning', async (kind) => {
     const r = await run({ ok: true }, kind);
     expect(r.calls).toBe(1);
     expect(r.warns).toEqual([]);
   });
 
-  it.each(KINDS)('%s: not-found is one call and one warning with the reason', async (kind) => {
+  it.each([...KINDS])('%s: not-found is one call and one warning with the reason', async (kind) => {
     const r = await run(NOT_FOUND, kind);
     expect(r.calls).toBe(1);
     expect(r.warns).toHaveLength(1);
@@ -698,7 +698,7 @@ describe('delivery (one attempt per notice; the outbox owns retries)', () => {
     expect(r.warns[0]).toMatchObject({ reason: 'deferral-failed', error: 'disk full' });
   });
 
-  it.each(KINDS)('%s: a throw is one call and one warning with the message', async (kind) => {
+  it.each([...KINDS])('%s: a throw is one call and one warning with the message', async (kind) => {
     const r = await run(new Error('boom'), kind);
     expect(r.calls).toBe(1);
     expect(r.warns).toHaveLength(1);
