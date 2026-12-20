@@ -420,28 +420,27 @@ A process that finishes within the 5-second inline window (`INLINE_RESULT_WINDOW
 sends no notices at all: its output and exit code are returned in the `run_process`
 tool result and nothing is routed as a turn. For a process that outlives the
 window, delivery of `run_process` notices (stdout chunks and the exit notice) to the
-calling worker is best-effort with a bounded retry: at most 3 attempts, waiting
-1 s and then 2 s between them, for the two transient shapes a still-live
-worker can hit. After the last attempt the notice is dropped with one warning
-carrying `attempts` and the last `reason`.
+calling worker goes through `SessionManager.deliverWorkerNotification` once per
+notice. A notice the worker cannot take right now is recorded and retried by the
+notification outbox (see [Notification outbox](./session-pause-resume.md#notification-outbox)),
+so this router has no retry of its own. A delivery that still reports `ok: false`
+(`not-found`, `unsupported-worker`, `deferral-failed`) or throws is dropped with one
+warning carrying the `reason` or error.
 
 `SessionManager.deliverWorkerNotification` reports a failure with a `reason`
 discriminant, one per branch:
 
-| `reason` | Meaning | Retried |
-|---|---|---|
-| `not-found` | session or worker does not exist | no |
-| `pty-inactive` | the worker's PTY is not active | no |
-| `pty-write-failed` | the PTY write threw | yes |
-| `embedded-delivery-failed` | the embedded-agent system-notification send failed | yes |
-| `unsupported-worker` | the worker kind cannot receive notifications | no |
+| `reason` | Meaning |
+|---|---|
+| `not-found` | session or worker does not exist |
+| `unsupported-worker` | the worker kind cannot receive notifications |
+| `deferral-failed` | the notice could not be recorded |
 
-A thrown delivery call is treated as the same transient class. Where no worker
-can receive the notice nobody is listening, so retrying would only delay
-cleanup. The retry runs inside the per-process delivery tail, so a notice
-waiting to retry still delivers before any later notice (including the exit
-notice) for the same process. There is no persistence: a notice dropped after
-the last attempt is not re-delivered on a later activation.
+The transient refusals (`pty-inactive`, `pty-write-failed`, `embedded-delivery-failed`)
+no longer reach the caller as failures: the outbox keeps the notice and the result is
+`{ ok: true, queued: true }`. The router's per-process delivery tail still orders the
+hand-over (content before the exit notice), and the outbox delivers a worker's waiting
+notices oldest first, so a later notice never overtakes a waiting one.
 
 ## Server Startup Behavior
 

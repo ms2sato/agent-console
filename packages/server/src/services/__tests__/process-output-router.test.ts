@@ -55,7 +55,6 @@ function makeDeps(
       overrides.deliverNotification ??
       ((sessionId, workerId, params) => deliverNotification(sessionId, workerId, params)),
     sendMessage: overrides.sendMessage ?? ((params) => sendMessage(params)),
-    sleep: overrides.sleep ?? (async () => {}),
   };
   return { deps, deliverNotification, sendMessage, getResolver };
 }
@@ -628,151 +627,139 @@ describe('routeProcessExit ordering (Issue #1591)', () => {
   });
 });
 
-describe('delivery retry (bounded, transient failures only)', () => {
-  const TRANSIENT_PTY = { ok: false, error: 'pty write blew up', reason: 'pty-write-failed' } as const;
-  const TRANSIENT_EMBEDDED = { ok: false, error: 'stdin closed', reason: 'embedded-delivery-failed' } as const;
+describe('delivery (one attempt per notice; the outbox owns retries)', () => {
+  const QUEUED = { ok: true, queued: true } as const;
+  const NOT_FOUND = { ok: false, error: 'worker gone', reason: 'not-found' } as const;
+  const FAILED_TO_RECORD = { ok: false, error: 'disk full', reason: 'deferral-failed' } as const;
 
-  function scripted(results: Array<WorkerNotificationResult | Error>) {
-    let i = 0;
-    return mock(async (_s: string, _w: string, _p: PtyNotificationParams): Promise<WorkerNotificationResult> => {
-      const next = results[Math.min(i++, results.length - 1)];
-      if (next instanceof Error) throw next;
-      return next;
-    });
-  }
+  type Kind = 'pty-stdout' | 'message-stdout' | 'exit';
+  const KINDS: Kind[] = ['pty-stdout', 'message-stdout', 'exit'];
 
-  async function run(
-    results: Array<WorkerNotificationResult | Error>,
-    kind: 'pty-stdout' | 'message-stdout' | 'exit' = 'exit',
-  ) {
-    const deliverNotification = scripted(results);
-    const sleeps: number[] = [];
-    const { deps } = makeDeps({
-      deliverNotification: (s, w, p) => deliverNotification(s, w, p),
-      sleep: async (ms) => {
-        sleeps.push(ms);
+  async function run(result: WorkerNotificationResult | Error, kind: Kind = 'exit') {
+    const deliverNotification = mock(
+      async (_s: string, _w: string, _p: PtyNotificationParams): Promise<WorkerNotificationResult> => {
+        if (result instanceof Error) throw result;
+        return result;
       },
-    });
+    );
+    const { deps } = makeDeps({ deliverNotification: (s, w, p) => deliverNotification(s, w, p) });
     const warnSpy = spyOn(rootLogger, 'warn');
     // Another test file may have left calls on a shared, unrestored spy.
     warnSpy.mockClear();
-    // The no-warn cases below are anchored by their positive sibling ("three
-    // transient failures: ONE warn with attempts 3"), which uses the same
-    // 'Failed to deliver' filter and would fail on a renamed message -- so a
+    // The no-warn cases are anchored by their positive siblings, which use the
+    // same 'Failed to deliver' filter and would fail on a renamed message, so a
     // rename cannot make the no-warn cases pass vacuously.
     try {
+      const id = `once-${Math.random()}`;
+      let outcome: Promise<void>;
       if (kind === 'exit') {
-        await routeProcessExit(deps, makeProcess({ id: `retry-${Math.random()}`, status: 'exited', exitCode: 0 }));
+        outcome = routeProcessExit(deps, makeProcess({ id, status: 'exited', exitCode: 0 }));
       } else {
-        await routeProcessContent(deps, {
-          process: makeProcess({ id: `retry-${Math.random()}`, outputMode: kind === 'pty-stdout' ? 'pty' : 'message' }),
+        outcome = routeProcessContent(deps, {
+          process: makeProcess({ id, outputMode: kind === 'pty-stdout' ? 'pty' : 'message' }),
           content: 'out',
           direction: 'stdout',
         });
       }
+      await expect(outcome).resolves.toBeUndefined();
       const warns = warnSpy.mock.calls
         .filter((c) => String(c[1]).startsWith('Failed to deliver'))
         .map((c) => c[0] as Record<string, unknown>);
-      return { calls: deliverNotification.mock.calls.length, sleeps, warns };
+      return { id, calls: deliverNotification.mock.calls.length, warns };
     } finally {
       warnSpy.mockRestore();
     }
   }
 
-  // Reach (measured by mutating the router): dropping the `reason` gate
-  // (retry everything) fails 4 cases (the three no-retry reasons and the
-  // transient-then-not-found case); capping attempts at 1 fails 8 cases
-  // (every multi-attempt one); not retrying a thrown call fails the two throw
-  // cases; removing the sleep fails the recorded-waits assertions and the
-  // ordering test's mid-wait check -- but the ordering test's FINAL order
-  // assertion alone would still hold, so the wait is a politeness, not what
-  // keeps exit behind stdout (that is the delivery tail).
-  it('success on the first attempt: one call, no warn', async () => {
-    const r = await run([{ ok: true }]);
-    expect(r).toEqual({ calls: 1, sleeps: [], warns: [] });
+  it.each(KINDS)('%s: a queued notice is one call and no warning', async (kind) => {
+    const r = await run(QUEUED, kind);
+    expect(r.calls).toBe(1);
+    expect(r.warns).toEqual([]);
   });
 
-  it('a deferred delivery (paused session) counts as delivered: one call, no retry, no warn', async () => {
-    const r = await run([{ ok: true, deferred: true }]);
-    expect(r).toEqual({ calls: 1, sleeps: [], warns: [] });
+  it.each(KINDS)('%s: a delivered notice is one call and no warning', async (kind) => {
+    const r = await run({ ok: true }, kind);
+    expect(r.calls).toBe(1);
+    expect(r.warns).toEqual([]);
   });
 
-  it('transient, transient, ok: three calls, waits 1s then 2s, no warn', async () => {
-    const r = await run([TRANSIENT_PTY, TRANSIENT_EMBEDDED, { ok: true }]);
-    expect(r).toEqual({ calls: 3, sleeps: [1000, 2000], warns: [] });
-  });
-
-  it('three transient failures: three calls, ONE warn with attempts 3 and the last reason', async () => {
-    const r = await run([TRANSIENT_PTY, TRANSIENT_PTY, TRANSIENT_EMBEDDED]);
-    expect(r.calls).toBe(3);
+  it.each(KINDS)('%s: not-found is one call and one warning with the reason', async (kind) => {
+    const r = await run(NOT_FOUND, kind);
+    expect(r.calls).toBe(1);
     expect(r.warns).toHaveLength(1);
-    expect(r.warns[0]).toMatchObject({ attempts: 3, reason: 'embedded-delivery-failed', error: 'stdin closed' });
+    expect(r.warns[0]).toMatchObject({ reason: 'not-found', error: 'worker gone' });
+    expect(r.warns[0]).not.toHaveProperty('attempts');
   });
 
-  it.each(['not-found', 'pty-inactive', 'unsupported-worker'] as const)(
-    '%s on attempt 1: no retry, one warn with attempts 1',
-    async (reason) => {
-      const r = await run([{ ok: false, error: 'nobody listening', reason }]);
-      expect(r.calls).toBe(1);
-      expect(r.sleeps).toEqual([]);
-      expect(r.warns).toHaveLength(1);
-      expect(r.warns[0]).toMatchObject({ attempts: 1, reason });
-    },
-  );
-
-  it('a thrown call then ok: two calls, delivered, no warn', async () => {
-    const r = await run([new Error('boom'), { ok: true }]);
-    expect(r).toEqual({ calls: 2, sleeps: [1000], warns: [] });
-  });
-
-  it('three throws: one warn with attempts 3 and the thrown message', async () => {
-    const r = await run([new Error('boom')]);
-    expect(r.calls).toBe(3);
+  it('deferral-failed is one call and one warning with the reason', async () => {
+    const r = await run(FAILED_TO_RECORD, 'pty-stdout');
+    expect(r.calls).toBe(1);
     expect(r.warns).toHaveLength(1);
-    expect(r.warns[0]).toMatchObject({ attempts: 3, error: 'boom' });
+    expect(r.warns[0]).toMatchObject({ reason: 'deferral-failed', error: 'disk full' });
   });
 
-  it('transient then not-found: stops at the second attempt, one warn attempts 2 reason not-found', async () => {
-    const r = await run([TRANSIENT_PTY, { ok: false, error: 'gone', reason: 'not-found' }]);
-    expect(r.calls).toBe(2);
+  it.each(KINDS)('%s: a throw is one call and one warning with the message', async (kind) => {
+    const r = await run(new Error('boom'), kind);
+    expect(r.calls).toBe(1);
     expect(r.warns).toHaveLength(1);
-    expect(r.warns[0]).toMatchObject({ attempts: 2, reason: 'not-found' });
+    expect(r.warns[0]).toMatchObject({ error: 'boom' });
+    expect(r.warns[0]).not.toHaveProperty('attempts');
   });
 
-  it.each(['pty-stdout', 'message-stdout'] as const)('%s path retries the same way', async (kind) => {
-    const r = await run([TRANSIENT_PTY, { ok: true }], kind);
-    expect(r).toEqual({ calls: 2, sleeps: [1000], warns: [] });
+  it('a throw during the exit notice still clears the process delivery tail', async () => {
+    const r = await run(new Error('boom'), 'exit');
+    expect(deliveryTails.has(r.id)).toBe(false);
   });
 
-  it('ordering: a stdout notice stuck in its retry wait is still delivered before the exit notice', async () => {
-    const order: string[] = [];
-    let release!: () => void;
-    const gate = new Promise<void>((res) => {
-      release = res;
+  it('message mode: the file is written and a refused notice does not throw', async () => {
+    let notices = 0;
+    const { deps, sendMessage } = makeDeps({
+      deliverNotification: async () => {
+        notices += 1;
+        return NOT_FOUND;
+      },
     });
-    let stdoutAttempts = 0;
+    await expect(
+      routeProcessContent(deps, {
+        process: makeProcess({ id: 'once-message', outputMode: 'message' }),
+        content: 'a single chunk',
+        direction: 'stdout',
+      }),
+    ).resolves.toBeUndefined();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(notices).toBe(1);
+  });
+
+  it('empty content makes no delivery call', async () => {
+    const calls: string[] = [];
+    const { deps } = makeDeps({
+      deliverNotification: async () => {
+        calls.push('called');
+        return { ok: true };
+      },
+    });
+    await routeProcessContent(deps, {
+      process: makeProcess({ id: 'once-empty' }),
+      content: '',
+      direction: 'stdout',
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it('a queued stdout notice does not hold back the exit notice: both are handed over once, in order', async () => {
+    const order: string[] = [];
     const { deps } = makeDeps({
       deliverNotification: async (_s, _w, params) => {
         const message = (params.fields as { message: string }).message;
-        if (message.startsWith('Process exited')) {
-          order.push('exit');
-          return { ok: true };
-        }
-        stdoutAttempts += 1;
-        order.push(`stdout-${stdoutAttempts}`);
-        return stdoutAttempts === 1 ? TRANSIENT_PTY : { ok: true };
+        order.push(message.startsWith('Process exited') ? 'exit' : 'stdout');
+        return message.startsWith('Process exited') ? { ok: true } : QUEUED;
       },
-      sleep: () => gate,
     });
-    const process = makeProcess({ id: 'retry-order', outputMode: 'pty' });
-
-    const stdoutPromise = routeProcessContent(deps, { process, content: 'out', direction: 'stdout' });
-    const exitPromise = routeProcessExit(deps, process);
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-    expect(order).toEqual(['stdout-1']);
-
-    release();
-    await Promise.all([stdoutPromise, exitPromise]);
-    expect(order).toEqual(['stdout-1', 'stdout-2', 'exit']);
+    const process = makeProcess({ id: 'once-order', outputMode: 'pty' });
+    await Promise.all([
+      routeProcessContent(deps, { process, content: 'out', direction: 'stdout' }),
+      routeProcessExit(deps, process),
+    ]);
+    expect(order).toEqual(['stdout', 'exit']);
   });
 });
