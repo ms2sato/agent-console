@@ -676,10 +676,11 @@ export class TimerManager {
   /**
    * One delivery attempt of a one-shot. The timer stays in memory and in the table while `onTick` runs and
    * is removed only once the outcome says it was delivered (or can never be: 'gone'). 'retry' keeps it and
-   * arms the next attempt `ONCE_RETRY_MS` later, without a cap. A 'retry' happens only when the notice
-   * could NOT be recorded (`deferral-failed`, or the delivery call threw): a worker that refuses the
-   * notice (its PTY ended while its session stayed live, say) is not a reason to keep the timer, because
-   * the notification outbox has recorded the notice and retries it. While an attempt is in flight the
+   * arms the next attempt `ONCE_RETRY_MS` later, without a cap. Every failure other than
+   * 'gone' maps to 'retry': the notice could not be recorded (`deferral-failed`, or the delivery call threw),
+   * or it was refused while nothing is recorded (the session was being deleted when it fired). A worker that
+   * refuses the notice (its PTY ended while its session stayed live, say) is not a reason to keep the timer,
+   * because the notification outbox has recorded the notice and retries it. While an attempt is in flight the
    * timer is not armed or attempted again.
    */
   private fireOnce(stored: StoredOnceTimer, late: boolean): void {

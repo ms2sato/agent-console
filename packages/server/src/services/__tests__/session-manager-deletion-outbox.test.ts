@@ -143,7 +143,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     (outbox as unknown as { owned: Map<string, unknown> }).owned.size;
 
   it('a deletion that fails restores the session, and a notice recorded for a terminal that was not attached is delivered once when it attaches', async () => {
-    const { manager, sessionRepository } = await setup();
+    const { manager, sessionRepository, outbox } = await setup();
     const { session, terminal, lose, attach } = await sessionWithTerminal(manager);
     lose();
     expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SURVIVES'))).toEqual({ ok: true, queued: true });
@@ -153,6 +153,8 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     await expect(manager.deleteSession(session.id)).rejects.toThrow('row delete failed');
     expect(manager.getSession(session.id)).toBeDefined();
     expect(await rowsOf(session.id)).toHaveLength(1);
+    // The kick after the failed deletion re-armed the worker's retry; the timers were cleared when the session left memory.
+    expect(outbox.pendingRetryCount()).toBe(1);
 
     await attach();
 
