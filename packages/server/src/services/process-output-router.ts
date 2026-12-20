@@ -44,11 +44,6 @@ export interface ProcessOutputRouterDeps {
     workerId: string,
     params: PtyNotificationParams,
   ) => Promise<WorkerNotificationResult>;
-  /**
-   * Wait between delivery retries. Defaults to a real timer; injected so
-   * tests do not wait.
-   */
-  sleep?: (ms: number) => Promise<void>;
   /** Send a message file via the inter-session message service. */
   sendMessage: (params: {
     toSessionId: string;
@@ -201,30 +196,18 @@ export function splitContentIntoChunks(content: string, targetBytes: number): st
  */
 export const deliveryTails = new Map<string, Promise<unknown>>();
 
-/** Waits before the 2nd and 3rd attempt of a transiently failing delivery. */
-const DELIVERY_RETRY_WAITS_MS = [1000, 2000] as const;
-
-/** Total delivery attempts: the first try plus one retry per wait. */
-const MAX_DELIVERY_ATTEMPTS = DELIVERY_RETRY_WAITS_MS.length + 1;
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /**
- * Deliver one notification, retrying a bounded number of times when the
- * failure is one a still-live worker can hit transiently: a PTY write that
- * threw, an embedded-agent delivery error, or the delivery call itself
- * throwing. Failures where no worker can receive the notice (`not-found`,
- * `pty-inactive`, `unsupported-worker`) are not retried -- nobody is
- * listening, and waiting only delays cleanup.
+ * Deliver one notification, once. A notice the worker cannot take right now
+ * is recorded and retried by the notification outbox behind
+ * `deliverNotification`, so the router has no retry of its own. A result of
+ * `ok: false` (the worker is gone, the notice could not be recorded, or the
+ * session is being deleted so nothing is recorded and the refusal is returned
+ * as it is) or a throw is logged once as `failureMessage` and swallowed.
  *
- * Runs inside the caller's per-process `enqueue` step, so the wait also
- * holds back later notices for the same process: ordering is preserved.
- * Never throws; after the last failed attempt it logs `failureMessage`
- * once with the attempt count and the last reason/error, and returns.
+ * Runs inside the caller's per-process `enqueue` step, so ordering between
+ * the notices of one process is preserved. Never throws.
  */
-async function deliverWithRetry(
+async function deliverOnce(
   deps: ProcessOutputRouterDeps,
   sessionId: string,
   workerId: string,
@@ -232,32 +215,17 @@ async function deliverWithRetry(
   failureMessage: string,
   logContext: Record<string, unknown>,
 ): Promise<boolean> {
-  const sleep = deps.sleep ?? defaultSleep;
-  let lastError = '';
-  let lastReason: string | undefined;
-  for (let attempt = 1; attempt <= MAX_DELIVERY_ATTEMPTS; attempt++) {
-    let retryable: boolean;
-    try {
-      const result = await deps.deliverNotification(sessionId, workerId, params);
-      if (result.ok) {
-        return true;
-      }
-      lastError = result.error;
-      lastReason = result.reason;
-      retryable = result.reason === 'pty-write-failed' || result.reason === 'embedded-delivery-failed';
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      lastReason = undefined;
-      retryable = true;
+  try {
+    const result = await deps.deliverNotification(sessionId, workerId, params);
+    if (result.ok) {
+      return true;
     }
-    if (!retryable || attempt === MAX_DELIVERY_ATTEMPTS) {
-      logger.warn(
-        { ...logContext, error: lastError, reason: lastReason, attempts: attempt },
-        failureMessage,
-      );
-      return false;
-    }
-    await sleep(DELIVERY_RETRY_WAITS_MS[attempt - 1]);
+    logger.warn({ ...logContext, error: result.error, reason: result.reason }, failureMessage);
+  } catch (error) {
+    logger.warn(
+      { ...logContext, error: error instanceof Error ? error.message : String(error) },
+      failureMessage,
+    );
   }
   return false;
 }
@@ -318,7 +286,7 @@ async function deliverProcessContent(
   }
 
   if (process.outputMode === 'pty') {
-    await deliverWithRetry(
+    await deliverOnce(
       deps,
       process.sessionId,
       process.workerId,
@@ -362,7 +330,7 @@ async function deliverProcessContent(
         ? `[stdout via message] path=${sendResult.path} bytes=${bytes}`
         : `[response via message] path=${sendResult.path} bytes=${bytes}`;
 
-    await deliverWithRetry(
+    await deliverOnce(
       deps,
       process.sessionId,
       process.workerId,
@@ -420,7 +388,7 @@ async function deliverProcessExit(
   deps: ProcessOutputRouterDeps,
   process: InteractiveProcessInfo,
 ): Promise<void> {
-  await deliverWithRetry(
+  await deliverOnce(
     deps,
     process.sessionId,
     process.workerId,

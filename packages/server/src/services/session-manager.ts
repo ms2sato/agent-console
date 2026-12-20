@@ -904,7 +904,9 @@ export class SessionManager {
       getSession: (id) => this.sessions.get(id),
       setSession: (id, session) => this.sessions.set(id, session),
       deleteSessionFromMemory: (id) => {
-        this.notificationOutbox?.clearSession(id);
+        // Timers only: the session leaves memory before its row delete, which can still fail and restore it.
+        // Ownership of the recorded rows ends in `runDeletion`, once the row is gone.
+        this.notificationOutbox?.clearTimers(id);
         this.resumeHolds.delete(id);
         return this.sessions.delete(id);
       },
@@ -2615,11 +2617,20 @@ export class SessionManager {
         if (deleted) {
           this.conversionPrepare?.forget(id);
           this.conversionHolds?.forgetSession(id);
+          // The row is gone (its notices went with it through the foreign keys): nothing is left to deliver.
+          this.notificationOutbox?.clearSession(id);
         }
         return deleted;
       } finally {
         // Only the call that installed the entry may remove it: an earlier call's settle must not drop a replacement.
-        if (this.deleting.get(id) === entry) this.deleting.delete(id);
+        if (this.deleting.get(id) === entry) {
+          this.deleting.delete(id);
+          // A deletion that failed restored the session: what the outbox recorded meanwhile, and could not
+          // deliver while the deletion was in flight, is its to deliver again. A force that replaced this entry
+          // does the same when it settles.
+          const live = this.sessions.get(id);
+          if (live) this.notificationOutbox?.kickSession(id, [...live.workers.keys()]);
+        }
       }
     })();
     return entry.promise;
