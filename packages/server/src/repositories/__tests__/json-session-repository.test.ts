@@ -282,8 +282,8 @@ describe('JsonSessionRepository', () => {
         repositoryId: 'repo-x',
       };
       const testSessions = [
-        buildPersistedWorktreeSession({ id: 'repo-x-1', repositoryId: 'repo-x', title: 'First' }),
-        buildPersistedWorktreeSession({ id: 'repo-x-2', repositoryId: 'repo-x' }),
+        buildPersistedWorktreeSession({ id: 'repo-x-1', repositoryId: 'repo-x', title: 'First', worktreeId: 'ops/watch' }),
+        buildPersistedWorktreeSession({ id: 'repo-x-2', repositoryId: 'repo-x', worktreeId: 'main' }),
         buildPersistedWorktreeSession({ id: 'repo-y-1', repositoryId: 'repo-y' }),
         buildPersistedQuickSession({ id: 'quick-1' }),
         quickSameRepoId,
@@ -293,8 +293,8 @@ describe('JsonSessionRepository', () => {
       const refs = await repository.findSessionRefsByRepositoryId('repo-x');
 
       expect(refs.map((r) => r.id).sort()).toEqual(['repo-x-1', 'repo-x-2']);
-      expect(refs).toContainEqual({ id: 'repo-x-1', title: 'First' });
-      expect(refs).toContainEqual({ id: 'repo-x-2', title: null });
+      expect(refs).toContainEqual({ id: 'repo-x-1', title: 'First', worktreeId: 'ops/watch' });
+      expect(refs).toContainEqual({ id: 'repo-x-2', title: null, worktreeId: 'main' });
     });
 
     it('returns an empty array when no row references the repository', async () => {

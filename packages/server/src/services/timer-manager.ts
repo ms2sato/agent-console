@@ -1,5 +1,5 @@
 import type { IntervalTimerInfo, OnceTimerInfo, TimerInfo } from '@agent-console/shared';
-import type { TimerRepository } from '../repositories/timer-repository.js';
+import type { TimerRecord, TimerRepository } from '../repositories/timer-repository.js';
 import { createLogger } from '../lib/logger.js';
 
 const logger = createLogger('timer-manager');
@@ -29,6 +29,9 @@ const FIRE_AT_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 export const ONCE_TIMER_RESET_REFUSED = 'A one-shot timer cannot be reset. Delete it and create a new one.';
+
+/** What saving a new timer's row came to: written, failed, or there is no repository to write to. */
+export type TimerSaveOutcome = 'saved' | 'failed' | 'volatile';
 
 /** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
 export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone';
@@ -169,7 +172,7 @@ export class TimerManager {
     if ('fireAt' in params) {
       return this.createOnceTimer(params);
     }
-    return this.createIntervalTimer(params);
+    return this.createIntervalTimerCore(params).timer;
   }
 
   private createOnceTimer(params: CreateOnceTimerParams): OnceTimerInfo {
@@ -192,16 +195,59 @@ export class TimerManager {
     const stored: StoredOnceTimer = { info, handle: undefined };
     this.timers.set(id, stored);
     this.armOnce(stored);
-    if (this.repository) {
-      this.repository
-        .save({ kind: 'once', id, sessionId, workerId, action, createdAt: info.createdAt, fireAt })
-        .catch((err) => {
-          logger.warn({ timerId: id, err }, 'Failed to persist timer, continuing as volatile');
-        });
-    }
+    this.persistNewTimer({ kind: 'once', id, sessionId, workerId, action, createdAt: info.createdAt, fireAt });
     logger.info({ timerId: id, sessionId, workerId, fireAt }, 'One-shot timer created');
 
     return { ...info };
+  }
+
+  /**
+   * Start saving a new timer's row. The returned promise settles with what happened and never rejects;
+   * a failed save is logged and leaves a volatile timer. Plain `createTimer` callers do not wait on it.
+   */
+  private persistNewTimer(record: TimerRecord): Promise<TimerSaveOutcome> {
+    if (!this.repository) {
+      return Promise.resolve('volatile');
+    }
+    return this.repository.save(record).then(
+      (): TimerSaveOutcome => 'saved',
+      (err): TimerSaveOutcome => {
+        logger.warn({ timerId: record.id, err }, 'Failed to persist timer, continuing as volatile');
+        return 'failed';
+      },
+    );
+  }
+
+  /**
+   * Create an interval timer together with the outcome of saving its row, so a caller that must not
+   * act on a timer that would be lost at the next restart (the bootstrap, before it writes a binding)
+   * reads the outcome from what `createTimer` itself started rather than asking afterwards. `saved`
+   * never rejects.
+   */
+  createIntervalTimerWithSave(params: CreateIntervalTimerParams): { timer: IntervalTimerInfo; saved: Promise<TimerSaveOutcome> } {
+    return this.createIntervalTimerCore(params);
+  }
+
+  /**
+   * Delete a timer and wait for its row to be gone: true when the row is deleted (or there is no
+   * repository), false when the delete failed, in which case the row survives and the timer returns
+   * at the next restart. `deleteTimer` stays fire-and-forget for ordinary callers. A timer that is no
+   * longer in memory still gets its row deleted.
+   */
+  async deleteTimerAwaitingRow(timerId: string): Promise<boolean> {
+    const stored = this.timers.get(timerId);
+    if (stored) {
+      clearTimeout(stored.handle);
+      this.timers.delete(timerId);
+    }
+    if (!this.repository) return true;
+    try {
+      await this.repository.delete(timerId);
+      return true;
+    } catch (err) {
+      logger.warn({ timerId, err }, 'Failed to delete persisted timer');
+      return false;
+    }
   }
 
   private assertSessionHasRoom(sessionId: string): void {
@@ -213,7 +259,7 @@ export class TimerManager {
     }
   }
 
-  private createIntervalTimer(params: CreateIntervalTimerParams): IntervalTimerInfo {
+  private createIntervalTimerCore(params: CreateIntervalTimerParams): { timer: IntervalTimerInfo; saved: Promise<TimerSaveOutcome> } {
     const { sessionId, workerId, intervalSeconds, action } = params;
     const backoffFactor = params.backoffFactor ?? MIN_BACKOFF_FACTOR;
 
@@ -276,27 +322,23 @@ export class TimerManager {
     };
 
     this.timers.set(id, this.startChain(info));
-    if (this.repository) {
-      this.repository.save({
-        kind: 'interval',
-        id: info.id,
-        sessionId: info.sessionId,
-        workerId: info.workerId,
-        intervalSeconds: info.intervalSeconds,
-        action: info.action,
-        createdAt: info.createdAt,
-        backoffFactor: info.backoffFactor,
-        maxIntervalSeconds: info.maxIntervalSeconds,
-      }).catch((err) => {
-        logger.warn({ timerId: id, err }, 'Failed to persist timer, continuing as volatile');
-      });
-    }
+    const saved = this.persistNewTimer({
+      kind: 'interval',
+      id: info.id,
+      sessionId: info.sessionId,
+      workerId: info.workerId,
+      intervalSeconds: info.intervalSeconds,
+      action: info.action,
+      createdAt: info.createdAt,
+      backoffFactor: info.backoffFactor,
+      maxIntervalSeconds: info.maxIntervalSeconds,
+    });
     logger.info(
       { timerId: id, sessionId, workerId, intervalSeconds, backoffFactor, maxIntervalSeconds },
       'Timer created'
     );
 
-    return { ...info };
+    return { timer: { ...info }, saved };
   }
 
   deleteTimer(timerId: string): boolean {

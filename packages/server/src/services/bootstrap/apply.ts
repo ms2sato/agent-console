@@ -6,7 +6,8 @@
  * with what depends on it (R7). Under `dryRun` every decision is computed and nothing is written
  * (R8): the only reads are the ones the real run would make, including the secret file.
  */
-import { stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import * as v from 'valibot';
 import type { Repository } from '@agent-console/shared';
 import { CreateInboundWebhookEndpointRequestSchema, InboundWebhookSecretSchema } from '@agent-console/shared';
@@ -25,6 +26,7 @@ import {
 import {
   buildBootstrapReport,
   logBootstrapReport,
+  type BootstrapDecision,
   type BootstrapEntryResult,
   type BootstrapLogger,
   type BootstrapNotInConfig,
@@ -62,14 +64,34 @@ const PATH_PROBLEM_REASON: Record<RepositoryPathProblem, string> = {
   'bare-missing-refspec': 'bare repository has no remote.origin.fetch refspec',
 };
 
+type OpenFile = (filePath: string, flags: number) => Promise<Pick<import('node:fs/promises').FileHandle, 'stat' | 'readFile' | 'close'>>;
+
 /**
  * The start-up's default reader, for the config file and every secret file. A FIFO or another
  * non-regular file would block the read forever and stop the start-up, so it is refused before reading.
+ *
+ * The path is opened once, with `O_NONBLOCK` (opening a FIFO that has no writer then returns at once
+ * instead of waiting for one), the file type is read from the opened handle and the content is read
+ * through that same handle, so the file that was checked is the file that is read: a path swapped for a
+ * FIFO between a check and a read cannot block the start-up. The handle is closed on every path.
+ *
+ * @internal Exported for testing; `openFile` is the test seam for a handle that disagrees with its path.
  */
-async function readRegularTextFile(filePath: string): Promise<string> {
-  const info = await stat(filePath);
-  if (!info.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_A_REGULAR_FILE' });
-  return Bun.file(filePath).text();
+export async function readRegularTextFile(filePath: string, openFile: OpenFile = open): Promise<string> {
+  const handle = await openFile(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_A_REGULAR_FILE' });
+    return await handle.readFile({ encoding: 'utf8' });
+  } finally {
+    // A close that fails must not replace what the read produced (a text, or its own error).
+    await handle.close().catch((error: unknown) => {
+      defaultLogger.warn(
+        { errorName: error instanceof Error ? error.name : 'unknown' },
+        'Bootstrap: a file handle could not be closed',
+      );
+    });
+  }
 }
 
 export async function inspectRepositoryPath(repoPath: string): Promise<RepositoryPathProblem | null> {
@@ -240,13 +262,20 @@ async function applyInboundWebhook(
   return { kind: 'inboundWebhook', key, decision: 'create' };
 }
 
+/** What the repositories pass decided for one key; the session pass reads it to find the repository id. */
+export interface BootstrapRepositoryResult {
+  decision: BootstrapDecision;
+  /** The repository's id, absent when the entry failed or (in a dry run) would create the repository. */
+  resourceId?: string;
+}
+
 /** Apply a config that already passed `loadBootstrapConfig`. Never throws for a bad entry. */
 export async function applyBootstrapConfig(
   config: BootstrapConfig,
   deps: BootstrapDeps,
   dryRun: boolean,
   logger: BootstrapLogger = defaultLogger,
-): Promise<BootstrapReport> {
+): Promise<{ report: BootstrapReport; repositories: Map<string, BootstrapRepositoryResult> }> {
   const entries: BootstrapEntryResult[] = [];
   const outcomes = new Map<string, RepositoryOutcome>();
   const claimedPaths = new Map<string, string>();
@@ -282,7 +311,21 @@ export async function applyBootstrapConfig(
     logger.warn({ errorName: name }, 'Bootstrap: removed-key notices unavailable');
   }
 
-  return buildBootstrapReport(dryRun, entries, notInConfig);
+  const repositories = new Map<string, BootstrapRepositoryResult>();
+  for (const [key, outcome] of outcomes) {
+    repositories.set(key, {
+      decision: outcome.decision,
+      ...(outcome.resourceId !== undefined ? { resourceId: outcome.resourceId } : {}),
+    });
+  }
+  return { report: buildBootstrapReport(dryRun, entries, notInConfig), repositories };
+}
+
+/** What the first pass hands to the session pass: the loaded config and the repository decisions. */
+export interface BootstrapHandoff {
+  config: BootstrapConfig;
+  dryRun: boolean;
+  repositories: Map<string, BootstrapRepositoryResult>;
 }
 
 export interface RunBootstrapOptions {
@@ -299,20 +342,24 @@ export interface RunBootstrapOptions {
 }
 
 /**
- * The start-up entry. No file configured: nothing runs and nothing is logged. A config that fails as
- * a whole logs one `Bootstrap: config rejected` error and applies nothing (B2). Never throws.
+ * The start-up entry for repositories and endpoints. No file configured: nothing runs and nothing is
+ * logged. A config that fails as a whole logs one `Bootstrap: config rejected` error and applies
+ * nothing (B2). Never throws.
+ *
+ * @returns what the session pass needs, or null when there is nothing to hand over (the feature is
+ *   off, the config was rejected, or this pass failed unexpectedly).
  */
-export async function runBootstrap(options: RunBootstrapOptions): Promise<void> {
-  if (options.file === undefined) return;
+export async function runBootstrap(options: RunBootstrapOptions): Promise<BootstrapHandoff | null> {
+  if (options.file === undefined) return null;
   const logger = options.logger ?? defaultLogger;
   try {
     const readTextFile = options.readTextFile ?? readRegularTextFile;
     const loaded = await loadBootstrapConfig(options.file, readTextFile);
     if (!loaded.ok) {
       logger.error({ reason: loaded.reason, dryRun: options.dryRun }, 'Bootstrap: config rejected');
-      return;
+      return null;
     }
-    const report = await applyBootstrapConfig(
+    const { report, repositories } = await applyBootstrapConfig(
       loaded.config,
       {
         repositories: options.repositories,
@@ -326,8 +373,10 @@ export async function runBootstrap(options: RunBootstrapOptions): Promise<void> 
       logger,
     );
     logBootstrapReport(logger, report);
+    return { config: loaded.config, dryRun: options.dryRun, repositories };
   } catch (error) {
     const name = error instanceof Error ? error.name : 'unknown';
     logger.error({ errorName: name }, 'Bootstrap: failed unexpectedly');
+    return null;
   }
 }

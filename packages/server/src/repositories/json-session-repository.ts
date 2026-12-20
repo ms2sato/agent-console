@@ -146,18 +146,18 @@ export class JsonSessionRepository implements SessionRepository {
   }
 
   /**
-   * The id and title of every persisted session row that references the
-   * repository, read from the `id`, `title` and `repository_id` columns only:
-   * no worker join and no hydration (this implementation has neither to
-   * begin with). One caller: the unregister in-use gate.
+   * The id, title and worktree id of every persisted session row that
+   * references the repository, no worker join and no hydration (this
+   * implementation has neither to begin with). Callers: the unregister in-use
+   * gate and the bootstrap's adoption of a session by branch.
    */
   async findSessionRefsByRepositoryId(
     repositoryId: string,
-  ): Promise<Array<{ id: string; title: string | null }>> {
+  ): Promise<Array<{ id: string; title: string | null; worktreeId: string | null }>> {
     const sessions = await this.findAll();
     return sessions
       .filter((s) => s.type === 'worktree' && s.repositoryId === repositoryId)
-      .map((s) => ({ id: s.id, title: s.title ?? null }));
+      .map((s) => ({ id: s.id, title: s.title ?? null, worktreeId: s.type === 'worktree' ? s.worktreeId : null }));
   }
 
   async findPaused(): Promise<PersistedSession[]> {

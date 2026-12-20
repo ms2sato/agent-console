@@ -12,9 +12,9 @@ export interface BootstrapLogger {
   error(obj: object, msg: string): void;
 }
 
-export type BootstrapEntryKind = 'repository' | 'inboundWebhook';
+export type BootstrapEntryKind = 'repository' | 'inboundWebhook' | 'session' | 'timer';
 
-export const BOOTSTRAP_DECISIONS = ['exists', 'create', 'adopt', 'recreate', 'failed', 'skipped'] as const;
+export const BOOTSTRAP_DECISIONS = ['exists', 'create', 'adopt', 'recreate', 'failed', 'skipped', 'deferred'] as const;
 export type BootstrapDecision = (typeof BOOTSTRAP_DECISIONS)[number];
 
 export interface BootstrapEntryResult {
@@ -23,13 +23,21 @@ export interface BootstrapEntryResult {
   decision: BootstrapDecision;
   /** Id of the resource the entry ended on (or would end on), when there is one. */
   resourceId?: string;
-  /** Why an entry failed or was skipped. A fixed phrase; see the module comment. */
+  /** A re-created session that was attached to its old, still existing branch instead of a new one. */
+  branchReused?: boolean;
+  /** A re-created session that was started on its old, still existing worktree. */
+  worktreeReused?: boolean;
+  /** The entry's session was made, but its Orchestrator mark could not be applied (not retried). */
+  orchestratorMarkFailed?: boolean;
+  /** The entry's session was made, but its embedded agent could not be started (not retried). */
+  embeddedActivationFailed?: boolean;
+  /** Why an entry failed, was skipped or was deferred. A fixed phrase; see the module comment. */
   reason?: string;
 }
 
 /** A binding whose key is no longer in the config (rule R5). */
 export interface BootstrapNotInConfig {
-  kind: 'repository';
+  kind: 'repository' | 'session' | 'timer';
   key: string;
   resourceId: string;
 }
@@ -56,6 +64,10 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     kind: entry.kind,
     key: entry.key,
     ...(entry.resourceId !== undefined ? { resourceId: entry.resourceId } : {}),
+    ...(entry.branchReused === true ? { branchReused: true } : {}),
+    ...(entry.worktreeReused === true ? { worktreeReused: true } : {}),
+    ...(entry.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
+    ...(entry.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
   };
   switch (entry.decision) {
     case 'exists':
@@ -77,6 +89,10 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     case 'skipped':
       logger.warn({ ...fields, reason: entry.reason }, 'Bootstrap: entry skipped');
       return;
+    case 'deferred':
+      // Something to wait out (a paused parent, a paused session), not a defect: info, not warn.
+      logger.info({ ...fields, reason: entry.reason }, 'Bootstrap: entry deferred');
+      return;
     default: {
       const _exhaustive: never = entry.decision;
       throw new Error(`Unhandled bootstrap decision: ${String(_exhaustive)}`);
@@ -84,8 +100,15 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
   }
 }
 
-/** One line per entry, one info line per R5 binding, then the start report. */
-export function logBootstrapReport(logger: BootstrapLogger, report: BootstrapReport): void {
+export const START_REPORT_MESSAGE = 'Bootstrap: start report';
+export const SESSIONS_REPORT_MESSAGE = 'Bootstrap: sessions report';
+
+/** One line per entry, one info line per R5 binding, then the report line (`message`). */
+export function logBootstrapReport(
+  logger: BootstrapLogger,
+  report: BootstrapReport,
+  message: string = START_REPORT_MESSAGE,
+): void {
   for (const entry of report.entries) logEntry(logger, report.dryRun, entry);
   for (const item of report.notInConfig) {
     logger.info(
@@ -100,6 +123,6 @@ export function logBootstrapReport(logger: BootstrapLogger, report: BootstrapRep
       notInConfig: report.notInConfig.length,
       entries: report.entries.map((e) => ({ kind: e.kind, key: e.key, decision: e.decision })),
     },
-    'Bootstrap: start report',
+    message,
   );
 }

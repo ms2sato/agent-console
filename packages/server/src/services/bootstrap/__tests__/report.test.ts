@@ -29,7 +29,7 @@ const ENTRIES: BootstrapEntryResult[] = [
 describe('buildBootstrapReport', () => {
   it('counts every decision, including the ones with zero entries', () => {
     const report = buildBootstrapReport(false, ENTRIES, []);
-    expect(report.counts).toEqual({ exists: 1, create: 1, adopt: 1, recreate: 1, failed: 1, skipped: 1 });
+    expect(report.counts).toEqual({ exists: 1, create: 1, adopt: 1, recreate: 1, failed: 1, skipped: 1, deferred: 0 });
     expect(Object.keys(buildBootstrapReport(true, [], []).counts)).toEqual([...BOOTSTRAP_DECISIONS]);
   });
 });

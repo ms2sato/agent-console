@@ -37,7 +37,7 @@ describe('loadBootstrapConfig', () => {
 
   it('accepts a file that only says version 1 (empty sections)', async () => {
     const result = await load('version: 1\n');
-    expect(result).toEqual({ ok: true, config: { repositories: [], inboundWebhooks: [] } });
+    expect(result).toEqual({ ok: true, config: { repositories: [], inboundWebhooks: [], sessions: [] } });
   });
 
   it('accepts empty lists', async () => {
@@ -66,8 +66,8 @@ describe('loadBootstrapConfig', () => {
     expect(await rejection('repositories: []\n')).toContain('version');
   });
 
-  it('rejects an unknown top-level field, including sessions (a later section)', async () => {
-    expect(await rejection('version: 1\nsessions: []\n')).toBe('sessions: unknown field');
+  it('rejects an unknown top-level field, including timers (they live inside a session)', async () => {
+    expect(await rejection('version: 1\ntimers: []\n')).toBe('timers: unknown field');
   });
 
   it('rejects an unknown field inside an entry', async () => {
@@ -152,5 +152,109 @@ describe('loadBootstrapConfig', () => {
   it('reports how many more problems there were after the first', async () => {
     const reason = await rejection('version: 1\nrepositories:\n  - key: A\n    path: rel\n');
     expect(reason).toContain('(+1 more)');
+  });
+});
+
+describe('loadBootstrapConfig: sessions', () => {
+  const HEAD = 'version: 1\nrepositories:\n  - key: app\n    path: /srv/app\n  - key: lib\n    path: /srv/lib\n';
+
+  it('accepts a session with children, timers and a first prompt', async () => {
+    const result = await load(
+      HEAD +
+        [
+          'sessions:',
+          '  - key: orch',
+          '    repository: app',
+          '    branch: ops/orch',
+          '    baseBranch: main',
+          '    title: Orchestrator',
+          '    agent: claude-code',
+          '    model: opus',
+          '    orchestrator: true',
+          '    prompts:',
+          '      onCreate: Start here',
+          '    timers:',
+          '      - key: hourly',
+          '        intervalSeconds: 3600',
+          '        action: Check',
+          '    children:',
+          '      - key: helper',
+          '        branch: ops/helper',
+          '        timers:',
+          '          - key: hourly',
+          '            intervalSeconds: 60',
+          '            action: Tick',
+          '',
+        ].join('\n'),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.config.sessions).toHaveLength(1);
+    expect(result.config.sessions[0]!.children?.[0]?.key).toBe('helper');
+  });
+
+  it('keeps prompts.onRestart rejected until a later change adds it', async () => {
+    expect(
+      await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onRestart: x\n'),
+    ).toBe('sessions[0].prompts.onRestart: unknown field');
+  });
+
+  it('rejects a session key repeated across the tree, parent and child alike', async () => {
+    const reason = await rejection(
+      HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: a\n    children:\n      - key: s\n        branch: b\n',
+    );
+    expect(reason).toContain('duplicate');
+  });
+
+  it('rejects a session key repeated in two top-level sessions', async () => {
+    const reason = await rejection(
+      HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: a\n  - key: s\n    repository: app\n    branch: b\n',
+    );
+    expect(reason).toContain('duplicate');
+  });
+
+  it('allows the same timer key under two different sessions but not twice in one', async () => {
+    const t = (sessionKey: string, timerKeys: string[]) =>
+      `  - key: ${sessionKey}\n    repository: app\n    branch: ${sessionKey}\n    timers:\n` +
+      timerKeys.map((k) => `      - key: ${k}\n        intervalSeconds: 60\n        action: x\n`).join('');
+    expect((await load(HEAD + 'sessions:\n' + t('a', ['tick']) + t('b', ['tick']))).ok).toBe(true);
+    expect(await rejection(HEAD + 'sessions:\n' + t('a', ['tick', 'tick']))).toContain('duplicate');
+  });
+
+  it('rejects a session or a child naming a repository that is not in the file', async () => {
+    expect(await rejection(HEAD + 'sessions:\n  - key: s\n    repository: nope\n    branch: b\n')).toBe(
+      'sessions[0].repository: names a repository key that is not in repositories',
+    );
+    expect(
+      await rejection(
+        HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    children:\n      - key: c\n        repository: nope\n        branch: c\n',
+      ),
+    ).toBe('sessions[0].children[0].repository: names a repository key that is not in repositories');
+  });
+
+  it('rejects orchestrator and children on a child, and a session without a repository', async () => {
+    const child = (extra: string) =>
+      HEAD + `sessions:\n  - key: s\n    repository: app\n    branch: b\n    children:\n      - key: c\n        branch: c\n${extra}`;
+    expect(await rejection(child('        orchestrator: true\n'))).toBe('sessions[0].children[0].orchestrator: unknown field');
+    expect(await rejection(child('        children: []\n'))).toBe('sessions[0].children[0].children: unknown field');
+    expect(await rejection(HEAD + 'sessions:\n  - key: s\n    branch: b\n')).toContain('sessions[0].repository');
+  });
+
+  it('rejects a branch or a base branch that starts with a dash (git would read it as an option)', async () => {
+    const withBranch = (fields: string) => HEAD + `sessions:\n  - key: s\n    repository: app\n${fields}`;
+    expect(await rejection(withBranch('    branch: --upload-pack=x\n'))).toBe('sessions[0].branch: must not start with "-"');
+    expect(await rejection(withBranch('    branch: ok\n    baseBranch: -b\n'))).toBe('sessions[0].baseBranch: must not start with "-"');
+    expect(
+      await rejection(withBranch('    branch: ok\n    children:\n      - key: c\n        branch: -x\n')),
+    ).toBe('sessions[0].children[0].branch: must not start with "-"');
+    expect((await load(withBranch('    branch: feat/-dash-inside\n'))).ok).toBe(true);
+  });
+
+  it('rejects an interval that is not a whole number, and empty required strings', async () => {
+    const timer = (interval: string) =>
+      HEAD + `sessions:\n  - key: s\n    repository: app\n    branch: b\n    timers:\n      - key: t\n        intervalSeconds: ${interval}\n        action: x\n`;
+    expect(await rejection(timer('1.5'))).toContain('timers[0].intervalSeconds');
+    expect(await rejection(timer('soon'))).toContain('timers[0].intervalSeconds');
+    expect(await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: ""\n')).toContain('sessions[0].branch');
   });
 });

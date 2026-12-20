@@ -1895,8 +1895,18 @@ describe('SqliteSessionRepository', () => {
       await insertSessionRef('with-title', { title: 'My Session' });
 
       const refs = await repository.findSessionRefsByRepositoryId('repo-x');
-      expect(refs).toContainEqual({ id: 'no-title', title: null });
-      expect(refs).toContainEqual({ id: 'with-title', title: 'My Session' });
+      expect(refs).toContainEqual({ id: 'no-title', title: null, worktreeId: 'main' });
+      expect(refs).toContainEqual({ id: 'with-title', title: 'My Session', worktreeId: 'main' });
+    });
+
+    // The bootstrap adopts a session by its repository and branch, so the branch must come back.
+    it('returns each row\'s worktree id, null when the column is NULL', async () => {
+      await insertSessionRef('on-branch', { worktree_id: 'ops/watch' });
+      await insertSessionRef('no-branch', { worktree_id: null });
+
+      const refs = await repository.findSessionRefsByRepositoryId('repo-x');
+      expect(refs).toContainEqual({ id: 'on-branch', title: null, worktreeId: 'ops/watch' });
+      expect(refs).toContainEqual({ id: 'no-branch', title: null, worktreeId: null });
     });
   });
 

@@ -257,20 +257,21 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   /**
-   * The id and title of every persisted session row that references the
-   * repository, read from the `id`, `title` and `repository_id` columns only:
-   * no worker join and no hydration, so a row `findAll()` skips as corrupted
-   * is still returned. One caller: the unregister in-use gate.
+   * The id, title and worktree id of every persisted session row that
+   * references the repository, read from the `id`, `title`, `worktree_id` and
+   * `repository_id` columns only: no worker join and no hydration, so a row
+   * `findAll()` skips as corrupted is still returned. Callers: the unregister
+   * in-use gate and the bootstrap's adoption of a session by branch.
    */
   async findSessionRefsByRepositoryId(
     repositoryId: string,
-  ): Promise<Array<{ id: string; title: string | null }>> {
+  ): Promise<Array<{ id: string; title: string | null; worktreeId: string | null }>> {
     const rows = await this.db
       .selectFrom('sessions')
       .where('repository_id', '=', repositoryId)
-      .select(['id', 'title'])
+      .select(['id', 'title', 'worktree_id'])
       .execute();
-    return rows.map((row) => ({ id: row.id, title: row.title }));
+    return rows.map((row) => ({ id: row.id, title: row.title, worktreeId: row.worktree_id }));
   }
 
   async findPaused(): Promise<PersistedSession[]> {

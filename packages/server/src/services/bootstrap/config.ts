@@ -48,21 +48,78 @@ const InboundWebhookEntrySchema = v.strictObject(
   }),
 );
 
+const TimerEntrySchema = v.strictObject(
+  ownEntries({
+    key: KeySchema,
+    // The timer manager's own bounds are applied per entry at apply time (R7), not here.
+    intervalSeconds: v.pipe(v.number(), v.integer()),
+    action: v.string(),
+  }),
+);
+
+const SessionPromptsSchema = v.strictObject(
+  ownEntries({
+    onCreate: v.optional(v.string()),
+  }),
+);
+
+const NonEmptyStringSchema = v.pipe(v.string(), v.minLength(1));
+
+// A branch name that starts with `-` would be read by git as an option.
+const BranchNameSchema = v.pipe(
+  NonEmptyStringSchema,
+  v.check((value) => !value.startsWith('-'), 'must not start with "-"'),
+);
+
+// Fields a parent session and a child share. `repository` and `orchestrator` differ and are added below.
+const sessionCommonEntries = {
+  key: KeySchema,
+  branch: BranchNameSchema,
+  baseBranch: v.optional(BranchNameSchema),
+  title: v.optional(v.string()),
+  agent: v.optional(NonEmptyStringSchema),
+  model: v.optional(NonEmptyStringSchema),
+  prompts: v.optional(SessionPromptsSchema),
+  timers: v.optional(v.array(TimerEntrySchema)),
+};
+
+// A child has no `orchestrator` and no `children`; its `repository` defaults to its parent's.
+const ChildSessionEntrySchema = v.strictObject(
+  ownEntries({
+    ...sessionCommonEntries,
+    repository: v.optional(KeySchema),
+  }),
+);
+
+const SessionEntrySchema = v.strictObject(
+  ownEntries({
+    ...sessionCommonEntries,
+    repository: KeySchema,
+    orchestrator: v.optional(v.boolean()),
+    children: v.optional(v.array(ChildSessionEntrySchema)),
+  }),
+);
+
 const BootstrapConfigSchema = v.strictObject(
   ownEntries({
     version: v.literal(1),
     repositories: v.optional(v.array(RepositoryEntrySchema)),
     inboundWebhooks: v.optional(v.array(InboundWebhookEntrySchema)),
+    sessions: v.optional(v.array(SessionEntrySchema)),
   }),
 );
 
 export type BootstrapRepositoryEntry = v.InferOutput<typeof RepositoryEntrySchema>;
 export type BootstrapInboundWebhookEntry = v.InferOutput<typeof InboundWebhookEntrySchema>;
+export type BootstrapTimerEntry = v.InferOutput<typeof TimerEntrySchema>;
+export type BootstrapChildSessionEntry = v.InferOutput<typeof ChildSessionEntrySchema>;
+export type BootstrapSessionEntry = v.InferOutput<typeof SessionEntrySchema>;
 
 /** A config that passed every check; absent sections are empty lists. */
 export interface BootstrapConfig {
   repositories: BootstrapRepositoryEntry[];
   inboundWebhooks: BootstrapInboundWebhookEntry[];
+  sessions: BootstrapSessionEntry[];
 }
 
 export type LoadBootstrapConfigResult =
@@ -94,6 +151,14 @@ function describeIssue(issue: v.BaseIssue<unknown>): string {
       return 'must be a string';
     case 'literal':
       return 'unsupported value';
+    case 'number':
+      return 'must be a number';
+    case 'integer':
+      return 'must be an integer';
+    case 'boolean':
+      return 'must be true or false';
+    case 'min_length':
+      return 'must not be empty';
     case 'regex':
       return 'invalid key format';
     case 'check':
@@ -116,6 +181,47 @@ function findDuplicateOrUnknown(config: BootstrapConfig): string | null {
     if (!repositoryKeys.has(entry.repository)) {
       return `inboundWebhooks[${index}].repository: names a repository key that is not in repositories`;
     }
+  }
+
+  // Sessions and children share the `session` kind, so one key space for the whole tree.
+  const sessionKeys = new Set<string>();
+  for (const [index, session] of config.sessions.entries()) {
+    const at = `sessions[${index}]`;
+    const problem =
+      checkSessionKey(session.key, `${at}.key`, sessionKeys) ??
+      checkRepositoryKey(session.repository, `${at}.repository`, repositoryKeys) ??
+      checkTimerKeys(session.timers ?? [], at);
+    if (problem !== null) return problem;
+    for (const [childIndex, child] of (session.children ?? []).entries()) {
+      const childAt = `${at}.children[${childIndex}]`;
+      const childProblem =
+        checkSessionKey(child.key, `${childAt}.key`, sessionKeys) ??
+        (child.repository === undefined
+          ? null
+          : checkRepositoryKey(child.repository, `${childAt}.repository`, repositoryKeys)) ??
+        checkTimerKeys(child.timers ?? [], childAt);
+      if (childProblem !== null) return childProblem;
+    }
+  }
+  return null;
+}
+
+function checkSessionKey(key: string, at: string, seen: Set<string>): string | null {
+  if (seen.has(key)) return `${at}: duplicate key`;
+  seen.add(key);
+  return null;
+}
+
+function checkRepositoryKey(key: string, at: string, repositoryKeys: Set<string>): string | null {
+  return repositoryKeys.has(key) ? null : `${at}: names a repository key that is not in repositories`;
+}
+
+/** A timer key is unique within its session; the session key makes `<session>/<timer>` unique overall. */
+function checkTimerKeys(timers: BootstrapTimerEntry[], at: string): string | null {
+  const seen = new Set<string>();
+  for (const [index, timer] of timers.entries()) {
+    const problem = checkSessionKey(timer.key, `${at}.timers[${index}].key`, seen);
+    if (problem !== null) return problem;
   }
   return null;
 }
@@ -153,6 +259,7 @@ export async function loadBootstrapConfig(
   const config: BootstrapConfig = {
     repositories: result.output.repositories ?? [],
     inboundWebhooks: result.output.inboundWebhooks ?? [],
+    sessions: result.output.sessions ?? [],
   };
   const problem = findDuplicateOrUnknown(config);
   if (problem !== null) return { ok: false, reason: problem };
