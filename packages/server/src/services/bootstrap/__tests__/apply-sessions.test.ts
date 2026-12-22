@@ -74,8 +74,8 @@ class FakeWorld {
   notices: Array<{ sessionId: string; workerId: string; path: string }> = [];
   /** `no-place`: no path resolver; `throw`: the write fails. */
   writeFailure: 'no-place' | 'throw' | null = null;
-  /** `refused`: `ok: false`; `throw`; `queued`: accepted, to be delivered later. */
-  noticeResult: 'sent' | 'queued' | 'refused' | 'throw' = 'sent';
+  /** `refused`: `ok: false`; `throw`; `queued` and `deferred`: recorded, to be delivered later. */
+  noticeResult: 'sent' | 'queued' | 'deferred' | 'refused' | 'throw' = 'sent';
   failRemove = false;
   /** Sessions whose message write fails, whatever `writeFailure` says. */
   failWriteFor = new Set<string>();
@@ -135,7 +135,8 @@ class FakeWorld {
           this.onNotice?.();
           if (this.noticeResult === 'throw') throw new TypeError(`cannot notify about ${path}`);
           if (this.noticeResult === 'refused') return { ok: false };
-          return this.noticeResult === 'queued' ? { ok: true, deferred: true } : { ok: true };
+          if (this.noticeResult === 'queued') return { ok: true, queued: true };
+          return this.noticeResult === 'deferred' ? { ok: true, deferred: true } : { ok: true };
         },
         removeMessageFile: async (path) => {
           if (this.failRemove) throw new Error('cannot remove');
@@ -1291,13 +1292,17 @@ describe('runBootstrapSessions', () => {
       expect(world.activations).toEqual([]);
     });
 
-    it('a notice that is queued counts as sent and keeps the file', async () => {
+    // Mutation: returning `restartPromptSent` for a queued or deferred result fails "a notice that is queued is
+    // reported as queued, not sent, and keeps the file", "a notice that is deferred is reported as queued, not
+    // sent, and keeps the file" and, in bootstrap-config-boundary.test.ts, "a running bound session gets exactly
+    // one system internal-message whose file holds the text".
+    it.each(['queued', 'deferred'] as const)('a notice that is %s is reported as queued, not sent, and keeps the file', async (result) => {
       await bound();
-      world.noticeResult = 'queued';
+      world.noticeResult = result;
 
       await run([session(WITH_PROMPT)]);
 
-      expect(restartFlags()).toEqual({ restartPromptSent: true });
+      expect(restartFlags()).toEqual({ restartPromptQueued: true });
       expect(world.files.size).toBe(1);
     });
 

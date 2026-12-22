@@ -31,8 +31,10 @@ export interface BootstrapEntryResult {
   orchestratorMarkFailed?: boolean;
   /** The entry's session was made, but its embedded agent could not be started (not retried). */
   embeddedActivationFailed?: boolean;
-  /** The running session's restart prompt was handed over for delivery (it may still be waiting). */
+  /** The running session's worker took the restart prompt. */
   restartPromptSent?: boolean;
+  /** The restart prompt is recorded and delivered later (the session or its worker could not take it yet). */
+  restartPromptQueued?: boolean;
   /** The entry has a restart prompt, but its session is not running, so nothing was written. */
   restartPromptSkipped?: boolean;
   /** The restart prompt of the running session could not be handed over (not retried). */
@@ -75,6 +77,7 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     ...(entry.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
     ...(entry.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
     ...(entry.restartPromptSent === true ? { restartPromptSent: true } : {}),
+    ...(entry.restartPromptQueued === true ? { restartPromptQueued: true } : {}),
     ...(entry.restartPromptSkipped === true ? { restartPromptSkipped: true } : {}),
     ...(entry.restartPromptFailed === true ? { restartPromptFailed: true } : {}),
   };

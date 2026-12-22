@@ -691,6 +691,119 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       return { session, agent, terminal };
     }
 
+    // Mutation: dropping the outbox-ownership filter of the flush fails this test, "only notices recorded
+    // during the resume hold make no digest and no read-more file, and each arrives once" and "with both
+    // kinds of rows, the digest and the read-more file hold only the paused-time ones"; in
+    // notification-outbox.test.ts it fails "a notice sent while the resume flush is still running is
+    // delivered once as itself, ahead of the digest".
+    it('a notice submitted while the resume hold is up is delivered as itself, not folded into the paused-session digest', async () => {
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      await manager.pauseSession(session.id);
+      expect(await rowsOf(session.id)).toHaveLength(0);
+      let finishWaiting: () => void = () => {};
+      const waiting = new Promise<void>((resolve) => { finishWaiting = resolve; });
+      const ready = spyOn(manager, 'waitForWorkerReady').mockImplementation(() => waiting);
+      try {
+        await manager.resumeSession(session.id);
+        await until(() => ready.mock.calls.length > 0);
+        // Positive control: the hold is up, so the notice is recorded and waits.
+        expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/held.md')))
+          .toEqual({ ok: true, queued: true });
+
+        finishWaiting();
+        const written = () => ptyFactory.instances.flatMap((p) => p.writtenData).join('');
+        await until(() => written().includes('/messages/held.md'));
+        await until(async () => (await rowsOf(session.id)).length === 0);
+        await settle();
+
+        expect(written()).toContain('[internal:message]');
+        expect(written()).not.toContain('[internal:paused-digest]');
+      } finally {
+        finishWaiting();
+        ready.mockRestore();
+      }
+    });
+
+    /** Resume a paused session and keep its readiness wait, and so the resume hold, up until `release`. */
+    async function resumeHeld(manager: SessionManager, sessionId: string) {
+      let release: () => void = () => {};
+      const waiting = new Promise<void>((resolve) => { release = resolve; });
+      const ready = spyOn(manager, 'waitForWorkerReady').mockImplementation(() => waiting);
+      await manager.resumeSession(sessionId);
+      await until(() => ready.mock.calls.length > 0);
+      return { release, restore: () => { release(); ready.mockRestore(); } };
+    }
+
+    const written = () => ptyFactory.instances.flatMap((p) => p.writtenData).join('');
+    const countOf = (needle: string) => written().split(needle).length - 1;
+    const readMoreFiles = (manager: SessionManager, sessionId: string): string[] => {
+      const dir = manager.getPathResolverForSessionId(sessionId)!.getDeferredDir();
+      return fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => `${dir}/${name}`) : [];
+    };
+
+    it('only notices recorded during the resume hold make no digest and no read-more file, and each arrives once', async () => {
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      await manager.pauseSession(session.id);
+      const held = await resumeHeld(manager, session.id);
+      try {
+        for (const [workerId, file] of [[agent.id, '/messages/one.md'], [agent.id, '/messages/two.md'], [terminal.id, '/messages/three.md']]) {
+          expect(await manager.deliverWorkerNotification(session.id, workerId, messageParams(file)))
+            .toEqual({ ok: true, queued: true });
+        }
+        expect(countOf('[internal:message]')).toBe(0);
+
+        held.release();
+        await until(async () => (await rowsOf(session.id)).length === 0);
+        await settle();
+
+        for (const file of ['/messages/one.md', '/messages/two.md', '/messages/three.md']) {
+          expect(countOf(`path=${file}`)).toBe(1);
+        }
+        expect(countOf('[internal:paused-digest]')).toBe(0);
+        expect(readMoreFiles(manager, session.id)).toEqual([]);
+      } finally {
+        held.restore();
+      }
+    });
+
+    it('with both kinds of rows, the digest and the read-more file hold only the paused-time ones', async () => {
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      await manager.pauseSession(session.id);
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/paused.md')))
+        .toEqual({ ok: true, deferred: true });
+      const held = await resumeHeld(manager, session.id);
+      try {
+        expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/held.md')))
+          .toEqual({ ok: true, queued: true });
+
+        held.release();
+        await until(() => written().includes('[internal:paused-digest]'));
+        await until(async () => (await rowsOf(session.id)).length === 0);
+        await settle();
+
+        expect(countOf('[internal:paused-digest]')).toBe(1);
+        expect(written()).toContain('count=1');
+        // Delivered on its own, once; the paused-time notice appears once, as the digest's entry.
+        expect(countOf('path=/messages/held.md')).toBe(1);
+        expect(countOf('path=/messages/paused.md')).toBe(1);
+        expect(countOf('[internal:message]')).toBe(2);
+        const files = readMoreFiles(manager, session.id);
+        expect(files).toHaveLength(1);
+        const readMore = fs.readFileSync(files[0], 'utf-8');
+        expect(readMore).toContain('/messages/paused.md');
+        expect(readMore).not.toContain('/messages/held.md');
+      } finally {
+        held.restore();
+      }
+    });
+
     it('delivers exactly one internal-paused-digest per worker, in worker order, never one per row', async () => {
       const { manager } = await setup();
       const { session, agent, terminal } = await twoWorkerSession(manager);
@@ -844,6 +957,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       await flush;
       expect(done).toBe(true);
       expect(calls).toHaveLength(0);
+      expect(fs.existsSync(manager.getPathResolverForSessionId(session.id)!.getDeferredDir())).toBe(false);
     });
 
     it('delivers to an agent PTY worker only after it is ready, and does not wait for a terminal worker', async () => {
@@ -1092,6 +1206,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
       pathExists: async () => true,
     });
 
+    // The row predates this server run, so no outbox owns it: it belongs to the startup digest.
     await until(() => repository.rows.length === 0);
     const written = ptyFactory.instances.flatMap((p) => p.writtenData).join('');
     expect(written).toContain('[internal:paused-digest]');

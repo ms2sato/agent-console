@@ -120,7 +120,11 @@ export interface BootstrapSessionDeps {
     /** Writes `content` for the worker; null when the session has no place to keep messages. */
     writeMessageFile(sessionId: string, workerId: string, content: string): Promise<string | null>;
     /** Notifies the worker of the restart prompt at `path`; `ok: false` when the notice is refused. */
-    deliverRestartNotice(sessionId: string, workerId: string, path: string): Promise<{ ok: boolean }>;
+    deliverRestartNotice(
+      sessionId: string,
+      workerId: string,
+      path: string,
+    ): Promise<{ ok: boolean; queued?: true; deferred?: true }>;
     removeMessageFile(path: string): Promise<void>;
   };
   /** Whether a local branch of that name exists in the repository (a read). */
@@ -165,6 +169,7 @@ interface EntryExtra {
   orchestratorMarkFailed?: boolean;
   embeddedActivationFailed?: boolean;
   restartPromptSent?: boolean;
+  restartPromptQueued?: boolean;
   restartPromptSkipped?: boolean;
   restartPromptFailed?: boolean;
 }
@@ -185,6 +190,7 @@ function result(
     ...(extra.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
     ...(extra.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
     ...(extra.restartPromptSent === true ? { restartPromptSent: true } : {}),
+    ...(extra.restartPromptQueued === true ? { restartPromptQueued: true } : {}),
     ...(extra.restartPromptSkipped === true ? { restartPromptSkipped: true } : {}),
     ...(extra.restartPromptFailed === true ? { restartPromptFailed: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
@@ -242,7 +248,10 @@ function noteAbsentMark(ctx: PassContext, node: SessionNode, repositoryId: strin
   }
 }
 
-type RestartPromptFlags = Pick<EntryExtra, 'restartPromptSent' | 'restartPromptSkipped' | 'restartPromptFailed'>;
+type RestartPromptFlags = Pick<
+  EntryExtra,
+  'restartPromptSent' | 'restartPromptQueued' | 'restartPromptSkipped' | 'restartPromptFailed'
+>;
 
 /**
  * Send the entry's restart prompt to its session, which existed before this start. A session that is not
@@ -275,7 +284,10 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
       await messages.removeMessageFile(path);
       return failed({ reason: 'the notice was refused' });
     }
-    return { restartPromptSent: true };
+    // Recorded and delivered later: not yet something the worker took.
+    return delivered.queued === true || delivered.deferred === true
+      ? { restartPromptQueued: true }
+      : { restartPromptSent: true };
   } catch (error) {
     return failed({ errorName: error instanceof Error ? error.name : 'unknown' });
   }

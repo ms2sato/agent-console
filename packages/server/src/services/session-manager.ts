@@ -569,8 +569,8 @@ export class SessionManager {
   private notificationOutbox: NotificationOutbox | null = null;
   /**
    * Sessions whose resume has put the session object in memory but whose deferred rows are not flushed yet. The
-   * outbox must not drain them: the rows belong to the digest. Keyed by the session object, so a hold of an older
-   * incarnation never blocks a newer one.
+   * outbox must not drain: what was stored before belongs to the digest and goes first. Keyed by the session object,
+   * so a hold of an older incarnation never blocks a newer one.
    */
   private readonly resumeHolds = new Map<string, InternalSession>();
 
@@ -947,8 +947,8 @@ export class SessionManager {
 
     this.sessionPauseResumeService = new SessionPauseResumeService({
       getSession: (id) => this.sessions.get(id),
-      // The resumed object is live before its workers are up and before the flush ran: its waiting
-      // notices belong to the digest, so the outbox stays away until the flush settles.
+      // The resumed object is live before its workers are up and before the flush ran: the outbox stays
+      // away until then, so that nothing is typed into a worker that is not ready.
       setSession: (id, session) => {
         this.sessions.set(id, session);
         this.resumeHolds.set(id, session);
@@ -1674,7 +1674,7 @@ export class SessionManager {
     } finally {
       // The flush settled (or was abandoned): the outbox may deliver what arrived meanwhile. The flush
       // releases the hold itself before it delivers the digests, so the kick does not depend on the hold
-      // still being there: a notice recorded after the flush listed its rows is in no digest.
+      // still being there: what the outbox recorded while the hold was up is in no digest.
       if (live) this.releaseResumeHold(sessionId, live);
     }
   }
@@ -1780,7 +1780,11 @@ export class SessionManager {
     // The look takes time: a pause that began meanwhile must find the other workers' rows still stored.
     if (this.isPausing(sessionId) || this.sessions.get(sessionId) !== live) return;
     const heldWorkerIds = new Set(held.map((hold) => hold.workerId));
-    const rows = (await repository.listBySession(sessionId)).filter((row) => !heldWorkerIds.has(row.workerId));
+    // A row the outbox owns was recorded in this server run (also while the resume hold was up): the
+    // outbox delivers it as itself, so it is no part of the paused-session digest.
+    const rows = (await repository.listBySession(sessionId)).filter(
+      (row) => !heldWorkerIds.has(row.workerId) && !this.notificationOutbox?.owns(row.id),
+    );
     if (rows.length === 0) return;
 
     const entries: PausedDigestEntry[] = [];

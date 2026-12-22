@@ -194,7 +194,7 @@ describe('Bootstrap config: the restart prompt on the real delivery seam', () =>
       logger: { info: record, warn: record, error: record },
     });
 
-    expect(logs.find((l) => l.msg === 'Bootstrap: exists')?.obj).toMatchObject({ restartPromptSent: true });
+    expect(logs.find((l) => l.msg === 'Bootstrap: exists')?.obj).toMatchObject({ restartPromptQueued: true });
     const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
     const typed = ptyFactory.instances.flatMap((pty) => pty.writtenData).filter((data) => data.includes('[internal:message]'));
     expect(rows.length + typed.length).toBe(1);

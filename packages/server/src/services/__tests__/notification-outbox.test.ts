@@ -765,6 +765,53 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  describe('ownership', () => {
+    /** An outbox that may not drain, over a repository whose insert can be made to fail. */
+    function heldOutbox(failInsert: boolean) {
+      const seen: Array<{ id: string; ownedDuringInsert: boolean }> = [];
+      const outbox: NotificationOutbox = new NotificationOutbox({
+        repository: {
+          insert: async (row) => {
+            seen.push({ id: row.id, ownedDuringInsert: outbox.owns(row.id) });
+            if (failInsert) throw new Error('disk full');
+          },
+          listBySession: async () => [],
+          countBySession: async () => 0,
+          deleteByIds: async () => 0,
+        },
+        attempt: async () => ({ ok: true }),
+        canDrain: () => false,
+        workerKind: () => 'pty',
+        isPtyAttached: () => true,
+      });
+      const submit = () => outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams('OWNS') });
+      return { outbox, seen, submit };
+    }
+
+    it('owns a row from before its insert until the session is cleared, and no other row', async () => {
+      const { outbox, seen, submit } = heldOutbox(false);
+
+      expect(await submit()).toEqual({ ok: true, queued: true });
+
+      expect(seen).toHaveLength(1);
+      expect(seen[0].ownedDuringInsert).toBe(true);
+      expect(outbox.owns(seen[0].id)).toBe(true);
+      expect(outbox.owns('another-row')).toBe(false);
+      outbox.clearSession('s');
+      expect(outbox.owns(seen[0].id)).toBe(false);
+    });
+
+    // Mutation: not releasing the ownership in the failed-insert path fails this test.
+    it('releases the ownership of a row whose insert failed', async () => {
+      const { outbox, seen, submit } = heldOutbox(true);
+
+      expect(await submit()).toMatchObject({ ok: false, reason: 'deferral-failed' });
+
+      expect(seen).toHaveLength(1);
+      expect(outbox.owns(seen[0].id)).toBe(false);
+    });
+  });
+
   describe('options', () => {
     it('replaceSourceId keeps one waiting notice per source: the newer tick replaces the older, other sources stay', async () => {
       const { manager } = await setup();
@@ -990,7 +1037,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(digestWrittenWhenFlushSettled).toBe(true);
     });
 
-    it('a notice sent while the resume flush is still running waits for the digest and is delivered after it', async () => {
+    it('a notice sent while the resume flush is still running is delivered once as itself, ahead of the digest', async () => {
       const { manager } = await setup();
       const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
       await settle(250);
@@ -1003,10 +1050,12 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       expect(result).toEqual({ ok: true, queued: true });
       await until(async () => allWrites().includes('action=DURING_FLUSH'));
-      const written = allWrites();
-      expect(written.indexOf('[internal:paused-digest]')).toBeGreaterThanOrEqual(0);
-      expect(written.indexOf('action=DURING_FLUSH')).toBeGreaterThan(written.indexOf('[internal:paused-digest]'));
-      expect(countOf(written, 'action=DURING_FLUSH')).toBe(1);
+      await until(async () => allWrites().includes('[internal:paused-digest]'));
+      const all = allWrites();
+      // Its row is older than the digest's own, and the outbox delivers oldest first.
+      expect(all.indexOf('action=DURING_FLUSH')).toBeLessThan(all.indexOf('[internal:paused-digest]'));
+      expect(countOf(all, 'action=DURING_FLUSH')).toBe(1);
+      expect(countOf(all, 'count=1')).toBe(1);
     });
 
     it('a notice for a worker without a digest that arrives after the flush listed its rows is delivered when the flush settles, with no other trigger', async () => {
