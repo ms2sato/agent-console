@@ -37,7 +37,10 @@ export interface ClaudeHomes {
 }
 
 export function createClaudeHomes(): ClaudeHomes {
-  const root = path.join(os.tmpdir(), `agent-console-claude-homes-${randomUUID()}`);
+  // `-ef` is in every script through this path, as a random UUID would put it
+  // there now and then: a test that picks a script by that bare text then fails
+  // on every run instead of on some.
+  const root = path.join(os.tmpdir(), `agent-console-claude-homes-ef-${randomUUID()}`);
   const homeOf = (username: string) => path.join(root, username, '.claude');
   const envFor = (username: string | null | undefined) => ({ CLAUDE_CONFIG_DIR: homeOf(username ?? '') });
   return {
