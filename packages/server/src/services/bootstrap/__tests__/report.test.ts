@@ -80,6 +80,7 @@ describe('logBootstrapReport', () => {
         false,
         [
           { kind: 'session', key: 'sent', decision: 'exists', restartPromptSent: true },
+          { kind: 'session', key: 'waiting', decision: 'exists', restartPromptQueued: true },
           { kind: 'session', key: 'paused', decision: 'exists', restartPromptSkipped: true },
           { kind: 'session', key: 'bad', decision: 'exists', restartPromptFailed: true },
           { kind: 'session', key: 'none', decision: 'exists' },
@@ -87,8 +88,9 @@ describe('logBootstrapReport', () => {
         [],
       ),
     );
-    expect(lines.slice(0, 4).map((l) => l.obj)).toEqual([
+    expect(lines.slice(0, 5).map((l) => l.obj)).toEqual([
       { kind: 'session', key: 'sent', restartPromptSent: true },
+      { kind: 'session', key: 'waiting', restartPromptQueued: true },
       { kind: 'session', key: 'paused', restartPromptSkipped: true },
       { kind: 'session', key: 'bad', restartPromptFailed: true },
       { kind: 'session', key: 'none' },

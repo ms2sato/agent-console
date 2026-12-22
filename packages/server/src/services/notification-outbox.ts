@@ -127,7 +127,8 @@ export class NotificationOutbox {
   /**
    * The rows this outbox recorded, by id. Only these are drained: other rows of the table belong to someone
    * else (a conversion hold that stores what it keeps back, the resume digest), and typing them early would
-   * defeat that owner. After a restart nothing is owned, and what is left is delivered by the resume digest.
+   * defeat that owner. The resume flush likewise leaves the owned rows out of the digest. After a restart
+   * nothing is owned, and what is left is delivered by the resume digest.
    */
   private readonly owned = new Map<string, OwnedRow>();
   private readonly retry: NotificationRetryOptions;
@@ -148,6 +149,9 @@ export class NotificationOutbox {
         replyToSessionId: entry.replyToSessionId,
         sourceId: entry.sourceId,
       });
+      // Claimed before the insert: the resume flush can list the row as soon as it is committed, and
+      // must already see it as this outbox's. Nothing drains it earlier: this worker's chain is ours.
+      this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId, onSubmitted: entry.onSubmitted });
       try {
         // The older tick of this source goes only after the new one is recorded: a failed insert keeps it.
         const stale =
@@ -157,7 +161,6 @@ export class NotificationOutbox {
                 .map((r) => r.id)
             : [];
         await this.deps.repository.insert(row, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, this.deps.neverEvictFrom);
-        this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId, onSubmitted: entry.onSubmitted });
         if (stale.length > 0) {
           try {
             await this.deps.repository.deleteByIds(stale);
@@ -168,6 +171,7 @@ export class NotificationOutbox {
           }
         }
       } catch (err) {
+        this.owned.delete(row.id);
         logger.error(
           { sessionId: entry.sessionId, workerId: entry.workerId, kind: entry.params.kind, err },
           'Failed to record a notification',
@@ -193,6 +197,14 @@ export class NotificationOutbox {
       if (outcome.own === 'gone') return outcome.status === 'gone' ? outcome.result : { ok: true, queued: true };
       return { ok: true, queued: true } as const;
     });
+  }
+
+  /**
+   * Whether this outbox recorded the row in this server run and still answers for delivering it. The
+   * resume flush leaves such rows alone, so a notice has exactly one deliverer.
+   */
+  owns(rowId: string): boolean {
+    return this.owned.has(rowId);
   }
 
   /** Something that may have made the worker deliverable happened (it attached, it became ready). */
