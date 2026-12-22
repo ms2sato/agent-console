@@ -147,6 +147,16 @@ describe('ConversationCarryOver', () => {
     return [`projects/${PROJECT_DIR}/memory/MEMORY.md`, `projects/${PROJECT_DIR}/shared-own.jsonl`];
   }
 
+  /**
+   * The script that removes what an attempt installed, told by its file
+   * comparison. Not by a bare `-ef`: every script holds the homes' path, and a
+   * random UUID in it can spell that (`...-ef01-...`), which stubbed the
+   * transcript look-up too and made it exit 3.
+   */
+  function isRemovalScript(command: string): boolean {
+    return command.includes(' -ef "$H/');
+  }
+
   /** The same spawn running `command` instead, still as the leader of its own group. */
   function running(opts: Parameters<typeof homes.spawnAsUserImpl>[0], command: string) {
     return leading({ ...opts, command: inOwnProcessGroup(command, markerOf(opts.command)) });
@@ -1885,7 +1895,7 @@ describe('ConversationCarryOver', () => {
     /** `find` fails in the removal script only. */
     const failingFind: typeof homes.runAsUserImpl = (opts) =>
       homes.runAsUserImpl(
-        opts.command.includes('-ef') ? { ...opts, command: `find() { return 1; }\n${opts.command}` } : opts,
+        isRemovalScript(opts.command) ? { ...opts, command: `find() { return 1; }\n${opts.command}` } : opts,
       );
 
     it('keeps the staging directory and the manifest, so that a later attempt removes what was installed', async () => {
@@ -2008,7 +2018,7 @@ describe('ConversationCarryOver', () => {
       const before = await recorded();
       const service = carryOver({
         runAsUserImpl: (opts) =>
-          homes.runAsUserImpl(opts.command.includes('-ef') ? { ...opts, command: 'exit 9' } : opts),
+          homes.runAsUserImpl(isRemovalScript(opts.command) ? { ...opts, command: 'exit 9' } : opts),
       });
 
       expect(await failure(carry([agent()], service))).toContain('earlier attempt');
