@@ -4,19 +4,27 @@
  * Real `AppContext` (real SQLite, real `RepositoryManager`, real endpoint repository) -> `runBootstrap`
  * with the config and the secret read from real files -> the real `POST /webhooks/in/:id` route. The
  * route accepts a request signed with the file's secret and refuses one signed with another secret.
+ *
+ * And a restart prompt reaches the shipping delivery seam: the session pass over a real `SessionManager`
+ * with a running bound session, the real ports and message store, and a mock PTY.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { createHmac } from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import { Hono } from 'hono';
 
 import { setupTestEnvironment, cleanupTestEnvironment, getTestConfigDir } from '@agent-console/server/src/__tests__/test-utils';
 import { setupMemfs } from '@agent-console/server/src/__tests__/utils/mock-fs-helper';
-import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
+import { createMockPtyFactory, createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
 import { v2Body } from '@agent-console/server/src/__tests__/utils/inbound-webhook-body';
 import { createTestContext, shutdownAppContext } from '@agent-console/server/src/app-context';
 import type { AppBindings, AppContext } from '@agent-console/server/src/app-context';
 import { webhooks } from '@agent-console/server/src/routes/webhooks';
 import { runBootstrap } from '@agent-console/server/src/services/bootstrap/apply';
+import { runBootstrapSessions } from '@agent-console/server/src/services/bootstrap/apply-sessions';
+import { loadBootstrapConfig } from '@agent-console/server/src/services/bootstrap/config';
+import { createBootstrapSessionDeps } from '@agent-console/server/src/services/bootstrap/session-ports';
+import { createWorktreeWithSession } from '@agent-console/server/src/services/worktree-creation-service';
 import { SqliteBootstrapBindingRepository } from '@agent-console/server/src/repositories/sqlite-bootstrap-binding-repository';
 
 const TEST_REPO_PATH = '/test/bootstrap-repo';
@@ -121,5 +129,80 @@ describe('Bootstrap config: the created endpoint on the real receive route', () 
     expect(await ctx.db.selectFrom('inbound_webhook_endpoints').selectAll().execute()).toEqual(endpointsBefore);
     expect(await ctx.db.selectFrom('bootstrap_bindings').selectAll().execute()).toEqual(bindingsBefore);
     expect((await post(FILE_SECRET, 'Ev-again')).status).toBe(200);
+  });
+});
+
+describe('Bootstrap config: the restart prompt on the real delivery seam', () => {
+  const RESTART = 'RESTART-PROMPT-BOUNDARY-TEXT';
+  const SUMMARY = 'Restart prompt from the bootstrap config. Read the file at path.';
+  const ptyFactory = createMockPtyFactory();
+  let ctx: AppContext;
+
+  beforeEach(async () => {
+    await setupTestEnvironment();
+    ptyFactory.reset();
+    ctx = await createTestContext({ ptyProvider: ptyFactory.provider });
+    setupMemfs({
+      [`${getTestConfigDir()}/.keep`]: '',
+      [`${TEST_REPO_PATH}/.git/HEAD`]: 'ref: refs/heads/main',
+    });
+  });
+
+  afterEach(async () => {
+    await shutdownAppContext(ctx);
+    await cleanupTestEnvironment();
+  });
+
+  it('a running bound session gets exactly one system internal-message whose file holds the text', async () => {
+    const owner = ctx.userMode.authenticate(() => undefined)!;
+    const session = await ctx.sessionManager.createSession(
+      { type: 'quick', locationPath: TEST_REPO_PATH, agentId: 'claude-code' },
+      { createdBy: owner.id },
+    );
+    const bindings = new SqliteBootstrapBindingRepository(ctx.db);
+    await bindings.create({ kind: 'session', key: 'watch', resourceId: session.id, now: new Date().toISOString() });
+    const loaded = await loadBootstrapConfig('/cfg.yaml', async () =>
+      JSON.stringify({
+        version: 1,
+        repositories: [{ key: 'app', path: TEST_REPO_PATH }],
+        sessions: [{ key: 'watch', repository: 'app', branch: 'ops/watch', prompts: { onRestart: RESTART } }],
+      }),
+    );
+    if (!loaded.ok) throw new Error(`fixture rejected: ${loaded.reason}`);
+    const logs: Array<{ obj: object; msg: string }> = [];
+    const record = (obj: object, msg: string) => void logs.push({ obj, msg });
+
+    await runBootstrapSessions({
+      handoff: {
+        config: loaded.config,
+        dryRun: false,
+        repositories: new Map([['app', { decision: 'exists', resourceId: 'unused-for-an-existing-session' }]]),
+      },
+      multiUser: false,
+      deps: createBootstrapSessionDeps({
+        bindings,
+        sessionRepository: ctx.sessionRepository,
+        sessionManager: ctx.sessionManager,
+        interSessionMessageService: ctx.interSessionMessageService,
+        repositoryManager: ctx.repositoryManager,
+        agentDirectory: ctx.agentDirectory,
+        worktreeService: ctx.worktreeService,
+        userMode: ctx.userMode,
+        timerManager: ctx.timerManager,
+        createWorktreeWithSession,
+      }),
+      logger: { info: record, warn: record, error: record },
+    });
+
+    expect(logs.find((l) => l.msg === 'Bootstrap: exists')?.obj).toMatchObject({ restartPromptSent: true });
+    const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+    const typed = ptyFactory.instances.flatMap((pty) => pty.writtenData).filter((data) => data.includes('[internal:message]'));
+    expect(rows.length + typed.length).toBe(1);
+    const notice = typed[0] ?? JSON.stringify(rows[0]);
+    expect(notice).toContain('system');
+    expect(notice).toContain(SUMMARY);
+    const messagePath = /[^\s"=\\]+\/messages\/[^\s"\\]+\.md/.exec(notice)?.[0];
+    expect(messagePath).toBeDefined();
+    expect(await fs.readFile(messagePath!, 'utf-8')).toBe(RESTART);
   });
 });

@@ -1,15 +1,16 @@
 /**
  * The real implementations of the ports the bootstrap's session pass uses (`BootstrapSessionDeps`):
- * the thin glue between the pass's rules and the server's session, repository, worktree and timer
- * services. It holds no rule of its own.
+ * the thin glue between the pass's rules and the server's session, repository, worktree, message and
+ * timer services. It holds no rule of its own.
  */
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import { stat } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import { canonicalPath } from '../../lib/canonical-path.js';
 import { gitRefExists } from '../../lib/git.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
 import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { AgentDirectory } from '../agent-directory.js';
+import type { InterSessionMessageService } from '../inter-session-message-service.js';
 import type { RepositoryManager } from '../repository-manager.js';
 import type { SessionManager } from '../session-manager.js';
 import type { UserMode } from '../user-mode.js';
@@ -42,6 +43,7 @@ export interface BootstrapSessionPortsSource {
   bindings: BootstrapBindingRepository;
   sessionRepository: Pick<SessionRepository, 'findAllSessionRefs' | 'findSessionRefsByRepositoryId'>;
   sessionManager: SessionManager;
+  interSessionMessageService: Pick<InterSessionMessageService, 'sendMessage'>;
   repositoryManager: Pick<RepositoryManager, 'getRepository' | 'addOrchestratorSession'>;
   agentDirectory: Pick<AgentDirectory, 'resolve'>;
   worktreeService: WorktreeService;
@@ -70,6 +72,40 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
           .map((ref) => ref.id),
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
       activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
+    },
+    messages: {
+      // The session is its own sender: no other session wrote this text, and none is to be replied to.
+      writeMessageFile: async (sessionId, workerId, content) => {
+        const resolver = sessionManager.getPathResolverForSessionId(sessionId);
+        if (resolver === null) return null;
+        const sent = await source.interSessionMessageService.sendMessage({
+          toSessionId: sessionId,
+          toWorkerId: workerId,
+          fromSessionId: sessionId,
+          content,
+          resolver,
+        });
+        return sent.path;
+      },
+      deliverRestartNotice: (sessionId, workerId, path) =>
+        sessionManager.deliverWorkerNotification(
+          sessionId,
+          workerId,
+          {
+            kind: 'internal-message',
+            tag: 'internal:message',
+            fields: {
+              source: 'system',
+              from: sessionId,
+              summary: 'Restart prompt from the bootstrap config. Read the file at path.',
+              path,
+            },
+            intent: 'triage',
+          },
+          // The file identifies this notice.
+          { sourceId: path },
+        ),
+      removeMessageFile: (path) => rm(path, { force: true }),
     },
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
     locateOldWork: async (repository, branch) => {

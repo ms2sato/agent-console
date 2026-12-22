@@ -35,6 +35,7 @@ const LEFTOVER_REASON =
   'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
 const PROMPT = 'PROMPT-TEXT-MUST-NOT-BE-LOGGED';
 const ACTION = 'ACTION-TEXT-MUST-NOT-BE-LOGGED';
+const RESTART = 'RESTART-TEXT-MUST-NOT-BE-LOGGED';
 
 interface LogLine {
   level: 'info' | 'warn' | 'error';
@@ -67,6 +68,19 @@ class FakeWorld {
   /** Workers a newly created session gets; the default is one agent worker. */
   newSessionWorkers: Array<{ type: string }> = [{ type: 'agent' }];
   private counter = 0;
+  /** Message files on "disk": path to content, and every write and notice in order. */
+  files = new Map<string, string>();
+  writes: Array<{ sessionId: string; workerId: string; content: string }> = [];
+  notices: Array<{ sessionId: string; workerId: string; path: string }> = [];
+  /** `no-place`: no path resolver; `throw`: the write fails. */
+  writeFailure: 'no-place' | 'throw' | null = null;
+  /** `refused`: `ok: false`; `throw`; `queued`: accepted, to be delivered later. */
+  noticeResult: 'sent' | 'queued' | 'refused' | 'throw' = 'sent';
+  failRemove = false;
+  /** Sessions whose message write fails, whatever `writeFailure` says. */
+  failWriteFor = new Set<string>();
+  /** Called inside the notice step, so a test can look at what exists at that moment. */
+  onNotice: (() => void) | null = null;
 
   deps(
     bindings: BootstrapBindingRepository,
@@ -103,6 +117,29 @@ class FakeWorld {
         getLiveSession: (id) => {
           const s = this.sessions.get(id);
           return s !== undefined && s.live ? ({ id: s.id, workers: s.workers } as never) : undefined;
+        },
+      },
+      messages: {
+        writeMessageFile: async (sessionId, workerId, content) => {
+          this.writes.push({ sessionId, workerId, content });
+          if (this.writeFailure === 'throw' || this.failWriteFor.has(sessionId)) {
+            throw new RangeError(`cannot write ${content}`);
+          }
+          if (this.writeFailure === 'no-place') return null;
+          const path = `/messages/${this.writes.length}.md`;
+          this.files.set(path, content);
+          return path;
+        },
+        deliverRestartNotice: async (sessionId, workerId, path) => {
+          this.notices.push({ sessionId, workerId, path });
+          this.onNotice?.();
+          if (this.noticeResult === 'throw') throw new TypeError(`cannot notify about ${path}`);
+          if (this.noticeResult === 'refused') return { ok: false };
+          return this.noticeResult === 'queued' ? { ok: true, deferred: true } : { ok: true };
+        },
+        removeMessageFile: async (path) => {
+          if (this.failRemove) throw new Error('cannot remove');
+          this.files.delete(path);
         },
       },
       branchExists: async (_repoPath, branch) => this.branches.has(branch),
@@ -1211,6 +1248,239 @@ describe('runBootstrapSessions', () => {
     });
   });
 
+  describe('restart prompt', () => {
+    const WITH_PROMPT = { prompts: { onRestart: RESTART } };
+
+    /** A session bound under `key`, as an earlier start left it. */
+    async function bound(key = 'watch', over: Partial<FakeSession> = {}): Promise<FakeSession> {
+      const existing = world.addSession({ id: `old-${key}`, branch: `ops/${key}`, ...over });
+      await bindings.create({ kind: 'session', key, resourceId: existing.id, now: FIXED_NOW.toISOString() });
+      return existing;
+    }
+
+    function expectNothingSent(): void {
+      expect(world.writes).toEqual([]);
+      expect(world.notices).toEqual([]);
+    }
+
+    function restartFlags(key = 'watch'): Record<string, unknown> {
+      const obj = logs.find((l) => l.obj.key === key && 'kind' in l.obj && !l.msg.startsWith('Bootstrap: restart prompt'))!.obj;
+      return Object.fromEntries(Object.entries(obj).filter(([name]) => name.startsWith('restartPrompt')));
+    }
+
+    it('a session that existed and is running is sent the text once, to its agent worker', async () => {
+      await bound('watch', { workers: [{ id: 'term', type: 'terminal' }, { id: 'agent', type: 'agent' }] });
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(world.writes).toEqual([{ sessionId: 'old-watch', workerId: 'agent', content: RESTART }]);
+      expect(world.notices).toEqual([{ sessionId: 'old-watch', workerId: 'agent', path: '/messages/1.md' }]);
+      expect(world.files.get('/messages/1.md')).toBe(RESTART);
+      expect(entryLine('Bootstrap: exists', 'watch')).toBeDefined();
+      expect(restartFlags()).toEqual({ restartPromptSent: true });
+      expect(world.activations).toEqual([]);
+      expect(world.orchestratorMarks).toEqual([]);
+    });
+
+    it('an embedded agent session is sent it through the same carrier, without an activation of its own', async () => {
+      await bound('watch', { workers: [{ id: 'emb', type: 'embedded-agent' }] });
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(world.notices.map((n) => n.workerId)).toEqual(['emb']);
+      expect(world.activations).toEqual([]);
+    });
+
+    it('a notice that is queued counts as sent and keeps the file', async () => {
+      await bound();
+      world.noticeResult = 'queued';
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(restartFlags()).toEqual({ restartPromptSent: true });
+      expect(world.files.size).toBe(1);
+    });
+
+    it('a session that is not running is left alone: flag, one info line, nothing written, not resumed', async () => {
+      const existing = await bound('watch', { live: false });
+
+      await run([session(WITH_PROMPT)]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({ restartPromptSkipped: true });
+      expect(lines('Bootstrap: restart prompt skipped, session is not running').map((l) => l.level)).toEqual(['info']);
+      expect(existing.live).toBe(false);
+      expect(world.created).toEqual([]);
+    });
+
+    it.each([
+      ['empty', ''],
+      ['whitespace only', ' \n\t '],
+    ])('%s text is the same as no prompt: nothing written and no flag', async (_name, text) => {
+      await bound();
+
+      await run([session({ prompts: { onRestart: text } })]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({});
+    });
+
+    it('a session created at this start gets onCreate only', async () => {
+      await run([session({ prompts: { onCreate: PROMPT, onRestart: RESTART } })]);
+
+      expect(world.created.map((c) => c.initialPrompt)).toEqual([PROMPT]);
+      expectNothingSent();
+      expect(restartFlags()).toEqual({});
+    });
+
+    it('a recreated session gets no restart prompt', async () => {
+      await bindings.create({ kind: 'session', key: 'watch', resourceId: 'gone', now: FIXED_NOW.toISOString() });
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(entryLine('Bootstrap: recreated', 'watch')).toBeDefined();
+      expectNothingSent();
+    });
+
+    it('an adopted session gets no restart prompt', async () => {
+      world.addSession({ id: 'human', branch: 'ops/watch' });
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(entryLine('Bootstrap: adopted', 'watch')).toBeDefined();
+      expectNothingSent();
+    });
+
+    it('a failed and a skipped entry send nothing', async () => {
+      world.branches.add('ops/watch');
+      await run([session(WITH_PROMPT)]);
+      expect(entryLine('Bootstrap: entry failed', 'watch')).toBeDefined();
+      expectNothingSent();
+
+      await bound();
+      await run([session(WITH_PROMPT)], { repository: { decision: 'failed' } });
+      expect(entryLine('Bootstrap: entry skipped', 'watch')).toBeDefined();
+      expectNothingSent();
+    });
+
+    it('a deferred child sends nothing', async () => {
+      await bound('watch', { live: false });
+
+      await run([session({ children: [{ key: 'helper', branch: 'ops/helper', ...WITH_PROMPT }] })]);
+
+      expect(entryLine('Bootstrap: entry deferred', 'helper')).toBeDefined();
+      expectNothingSent();
+    });
+
+    it('a running child that existed is sent its own prompt', async () => {
+      await bound('watch');
+      await bound('helper');
+
+      await run([session({ children: [{ key: 'helper', branch: 'ops/helper', ...WITH_PROMPT }] })]);
+
+      expect(world.writes).toEqual([{ sessionId: 'old-helper', workerId: 'old-helper-w0', content: RESTART }]);
+      expect(restartFlags('helper')).toEqual({ restartPromptSent: true });
+    });
+
+    it('a session with no worker that can receive messages fails the prompt only', async () => {
+      await bound('watch', { workers: [{ id: 'term', type: 'terminal' }] });
+
+      await run([session(WITH_PROMPT)]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({ restartPromptFailed: true });
+      expect(lines('Bootstrap: restart prompt failed').map((l) => l.obj.reason)).toEqual(['session has no agent worker']);
+    });
+
+    it.each([
+      ['no place for messages', () => (world.writeFailure = 'no-place'), { reason: 'session has no place for messages' }],
+      ['the file write throws', () => (world.writeFailure = 'throw'), { errorName: 'RangeError' }],
+      ['the notice throws', () => (world.noticeResult = 'throw'), { errorName: 'TypeError' }],
+      ['the notice is refused', () => (world.noticeResult = 'refused'), { reason: 'the notice was refused' }],
+    ])('%s: the entry stays exists, one warn line, timers and children continue', async (_name, arrange, why) => {
+      await bound();
+      arrange();
+
+      await run([
+        session({
+          ...WITH_PROMPT,
+          timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }],
+          children: [{ key: 'helper', branch: 'ops/helper' }],
+        }),
+      ]);
+
+      expect(entryLine('Bootstrap: exists', 'watch')).toBeDefined();
+      expect(restartFlags()).toEqual({ restartPromptFailed: true });
+      const warns = logs.filter((l) => l.level === 'warn');
+      expect(warns.map((l) => l.msg)).toEqual(['Bootstrap: restart prompt failed']);
+      expect(warns[0]!.obj).toMatchObject(why);
+      expect(entryLine('Bootstrap: created', 'watch/hourly')).toBeDefined();
+      expect(entryLine('Bootstrap: created', 'helper')).toBeDefined();
+      expect(JSON.stringify(logs)).not.toContain('/messages/');
+    });
+
+    it('a refused notice removes the file that was written', async () => {
+      await bound();
+      world.noticeResult = 'refused';
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(world.notices).toHaveLength(1);
+      expect(world.files.size).toBe(0);
+    });
+
+    it('a refused notice whose file cannot be removed is still one failed prompt', async () => {
+      await bound();
+      world.noticeResult = 'refused';
+      world.failRemove = true;
+
+      await run([session(WITH_PROMPT)]);
+
+      expect(restartFlags()).toEqual({ restartPromptFailed: true });
+      expect(lines('Bootstrap: restart prompt failed')).toHaveLength(1);
+    });
+
+    it('a failed prompt of one session does not stop the next one', async () => {
+      await bound('watch');
+      await bound('two');
+      world.failWriteFor.add('old-watch');
+
+      await run([session(WITH_PROMPT), session({ key: 'two', branch: 'ops/two', ...WITH_PROMPT })]);
+
+      expect(restartFlags('watch')).toEqual({ restartPromptFailed: true });
+      expect(restartFlags('two')).toEqual({ restartPromptSent: true });
+      expect(world.notices.map((n) => n.sessionId)).toEqual(['old-two']);
+    });
+
+    it('is sent before the entry\'s timers and children', async () => {
+      await bound();
+      const seen: Array<{ timers: number; created: number }> = [];
+      world.onNotice = () => seen.push({ timers: timers.listTimers().length, created: world.created.length });
+
+      await run([
+        session({
+          ...WITH_PROMPT,
+          timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }],
+          children: [{ key: 'helper', branch: 'ops/helper' }],
+        }),
+      ]);
+
+      expect(seen).toEqual([{ timers: 0, created: 0 }]);
+    });
+
+    it('a dry run writes no file and sends no notice, and reports no flag for running or paused sessions', async () => {
+      await bound('watch');
+      await bound('two', { live: false });
+
+      await run([session(WITH_PROMPT), session({ key: 'two', branch: 'ops/two', ...WITH_PROMPT })], { dryRun: true });
+
+      expectNothingSent();
+      expect(restartFlags('watch')).toEqual({});
+      expect(restartFlags('two')).toEqual({});
+      expect(lines('Bootstrap: restart prompt skipped, session is not running')).toEqual([]);
+    });
+  });
+
   describe('R5 and the report', () => {
     it('a session and a timer removed from the config are one info line each, and binding and resource stay', async () => {
       await run([session({ timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION }] })]);
@@ -1238,7 +1508,7 @@ describe('runBootstrapSessions', () => {
       expect(logs).toEqual([]);
     });
 
-    it('R9: no line of any run (real, failing, marked, dry) carries a prompt or an action text; the keys are in the same scanned log', async () => {
+    it('R9: no line of any run (real, failing, marked, dry) carries a prompt, a restart prompt or an action text; the keys are in the same scanned log', async () => {
       const FULL_TREE = [
         session({
           prompts: { onCreate: PROMPT },
@@ -1269,12 +1539,27 @@ describe('runBootstrapSessions', () => {
       expect(entryLine('Bootstrap: would create', 'watch/extra')?.obj.kind).toBe('timer');
 
       const text = JSON.stringify(allLogs);
+      // The restart prompt's paths on a running session: sent, failed at the write, refused, not running.
+      const restarting = session({ prompts: { onRestart: RESTART } });
+      await run([restarting]);
+      expect(world.writes.map((w) => w.content)).toEqual([RESTART]);
+      world.writeFailure = 'throw';
+      await run([restarting]);
+      world.writeFailure = null;
+      world.noticeResult = 'refused';
+      await run([restarting]);
+      expect(lines('Bootstrap: restart prompt failed')).toHaveLength(1);
+      for (const running of world.sessions.values()) running.live = false;
+      await run([restarting]);
+      expect(lines('Bootstrap: restart prompt skipped, session is not running')).toHaveLength(1);
+
       // Positive control, same scanned text: keys of real, failed, dry and timer entries are in it.
       for (const key of ['watch', 'helper', 'blocked', 'marked', 'dry', 'dry-helper', 'watch/hourly', 'watch/extra']) {
         expect(text).toContain(`"key":"${key}"`);
       }
       expect(text).not.toContain(PROMPT);
       expect(text).not.toContain(ACTION);
+      expect(text).not.toContain(RESTART);
       expect(text).not.toContain('Message Callback');
       expect(text).not.toContain('ops/');
     });
