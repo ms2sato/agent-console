@@ -56,7 +56,7 @@ Owner-approved 2026-12-22:
 
 1. Sent only to a session that already existed at this start (the entry's decision is `exists`) and is live. A session created or recreated at this start gets `onCreate` only; an adopted one gets neither.
 2. A paused (or orphaned) session is not resumed and gets no restart prompt: nothing is written, the entry carries `restartPromptSkipped: true` and one info line is logged.
-3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself.
+3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself. Readiness is judged from terminal output and has a time cap, so it does not cover an agent that waits at a dialog (see Known limits, section 9).
 4. The notice summary is "Restart prompt from the bootstrap config. Read the file at path."
 5. `prompts.onRestart` is sent to a managed session after each server restart.
 
@@ -193,5 +193,6 @@ PR 2 decisions:
 
 ## 9. Known limits
 
+- **Trust the repository folder for the agent before using `prompts.onRestart`.** A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.
