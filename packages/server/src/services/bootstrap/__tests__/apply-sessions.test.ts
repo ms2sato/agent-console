@@ -1538,7 +1538,6 @@ describe('runBootstrapSessions', () => {
       await run([session({ prompts: { onCreate: PROMPT }, timers: [{ key: 'extra', intervalSeconds: 60, action: ACTION }] })], { dryRun: true });
       expect(entryLine('Bootstrap: would create', 'watch/extra')?.obj.kind).toBe('timer');
 
-      const text = JSON.stringify(allLogs);
       // The restart prompt's paths on a running session: sent, failed at the write, refused, not running.
       const restarting = session({ prompts: { onRestart: RESTART } });
       await run([restarting]);
@@ -1553,6 +1552,7 @@ describe('runBootstrapSessions', () => {
       await run([restarting]);
       expect(lines('Bootstrap: restart prompt skipped, session is not running')).toHaveLength(1);
 
+      const text = JSON.stringify(allLogs);
       // Positive control, same scanned text: keys of real, failed, dry and timer entries are in it.
       for (const key of ['watch', 'helper', 'blocked', 'marked', 'dry', 'dry-helper', 'watch/hourly', 'watch/extra']) {
         expect(text).toContain(`"key":"${key}"`);
