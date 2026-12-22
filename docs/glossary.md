@@ -140,7 +140,7 @@ One reply an agent sends, through the server, to the sender of an inbound delive
 - **Aliases:** `inbound_webhook_replies`, reply id, `reply_to_inbound_webhook`, delivery id, `delivery_id`
 
 ### Bootstrap config
-The YAML file named by the optional server setting `AGENT_CONSOLE_BOOTSTRAP_FILE`: it lists the repositories, inbound webhook endpoints, sessions (with their child sessions, first prompt and optional Orchestrator mark) and timers that must exist. Sessions and timers apply only when `AUTH_MODE` is not `multi-user`, and run after the server is listening. At each start the server creates the missing ones and changes nothing that already exists; a broken file applies nothing and logs one error line. `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1` logs the same decisions without writing anything. Unset means the feature is off.
+The YAML file named by the optional server setting `AGENT_CONSOLE_BOOTSTRAP_FILE`: it lists the repositories, inbound webhook endpoints, sessions (with their child sessions, first prompt, restart prompt and optional Orchestrator mark) and timers that must exist. Sessions and timers apply only when `AUTH_MODE` is not `multi-user`, and run after the server is listening. At each start the server creates the missing ones and changes nothing that already exists (a running session that existed before the start is sent its restart prompt, `prompts.onRestart`, once); a broken file applies nothing and logs one error line. `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1` logs the same decisions without writing anything. Unset means the feature is off.
 - **Aliases:** bootstrap file, declarative bootstrap
 - **See:** [bootstrap-config.md](design/bootstrap-config.md)
 

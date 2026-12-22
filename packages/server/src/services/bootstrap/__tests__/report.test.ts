@@ -72,6 +72,29 @@ describe('logBootstrapReport', () => {
     expect(lines.some((l) => l.msg === 'Bootstrap: bound but no longer in the config, left as is')).toBe(true);
   });
 
+  it('an exists line carries the restart prompt flag that is set, and only that one', () => {
+    const { lines, logger } = capture();
+    logBootstrapReport(
+      logger,
+      buildBootstrapReport(
+        false,
+        [
+          { kind: 'session', key: 'sent', decision: 'exists', restartPromptSent: true },
+          { kind: 'session', key: 'paused', decision: 'exists', restartPromptSkipped: true },
+          { kind: 'session', key: 'bad', decision: 'exists', restartPromptFailed: true },
+          { kind: 'session', key: 'none', decision: 'exists' },
+        ],
+        [],
+      ),
+    );
+    expect(lines.slice(0, 4).map((l) => l.obj)).toEqual([
+      { kind: 'session', key: 'sent', restartPromptSent: true },
+      { kind: 'session', key: 'paused', restartPromptSkipped: true },
+      { kind: 'session', key: 'bad', restartPromptFailed: true },
+      { kind: 'session', key: 'none' },
+    ]);
+  });
+
   it('an entry line never carries the reason of a non-failed decision or an unset resource id', () => {
     const { lines, logger } = capture();
     logBootstrapReport(logger, buildBootstrapReport(false, [{ kind: 'repository', key: 'x', decision: 'create', reason: 'MARKER-reason' }], []));

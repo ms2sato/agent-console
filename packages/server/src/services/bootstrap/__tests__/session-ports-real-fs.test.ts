@@ -116,6 +116,7 @@ describe('bootstrap session pass against the real services', () => {
         bindings: new SqliteBootstrapBindingRepository(ctx.db),
         sessionRepository: ctx.sessionRepository,
         sessionManager: ctx.sessionManager,
+        interSessionMessageService: ctx.interSessionMessageService,
         repositoryManager: ctx.repositoryManager,
         agentDirectory: ctx.agentDirectory,
         worktreeService: ctx.worktreeService,

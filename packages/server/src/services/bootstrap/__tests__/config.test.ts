@@ -193,10 +193,28 @@ describe('loadBootstrapConfig: sessions', () => {
     expect(result.config.sessions[0]!.children?.[0]?.key).toBe('helper');
   });
 
-  it('keeps prompts.onRestart rejected until a later change adds it', async () => {
+  it('accepts prompts.onRestart on a parent and on a child', async () => {
+    const result = await load(
+      HEAD +
+        'sessions:\n  - key: s\n    repository: app\n    branch: a\n    prompts:\n      onRestart: again\n' +
+        '    children:\n      - key: c\n        branch: b\n        prompts:\n          onRestart: child again\n',
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.config.sessions[0]!.prompts?.onRestart).toBe('again');
+    expect(result.config.sessions[0]!.children?.[0]?.prompts?.onRestart).toBe('child again');
+  });
+
+  it('rejects an unknown field under prompts', async () => {
     expect(
-      await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onRestart: x\n'),
-    ).toBe('sessions[0].prompts.onRestart: unknown field');
+      await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onResume: x\n'),
+    ).toBe('sessions[0].prompts.onResume: unknown field');
+  });
+
+  it('rejects a prompts.onRestart that is not a string', async () => {
+    expect(
+      await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onRestart: 5\n'),
+    ).toBe('sessions[0].prompts.onRestart: must be a string');
   });
 
   it('rejects a session key repeated across the tree, parent and child alike', async () => {

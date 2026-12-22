@@ -60,6 +60,7 @@ const TimerEntrySchema = v.strictObject(
 const SessionPromptsSchema = v.strictObject(
   ownEntries({
     onCreate: v.optional(v.string()),
+    onRestart: v.optional(v.string()),
   }),
 );
 

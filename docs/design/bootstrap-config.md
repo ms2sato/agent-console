@@ -1,6 +1,6 @@
 # Bootstrap Config: declare what must exist at server start
 
-Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 in progress (sessions, children, the Orchestrator mark, timers; single-user only); PR 3-4 (restart prompts, multi-user) follow. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The README sentence is awaiting the owner's approval.
+Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 merged (sessions, children, the Orchestrator mark, timers; single-user only); PR 3 (restart prompts); PR 4 (multi-user) follows. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The restart prompt rules (section 4) and its README sentence were owner-approved 2026-12-22.
 
 ## 1. Problem
 
@@ -24,11 +24,11 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | Ensure a session (and children) | do: `sessions[]` | not here: `delegate_to_worktree` unchanged | not here | not here |
 | Mark a session as designated Orchestrator | do: `orchestrator: true`, at creation only | do: existing `set_orchestrator_session` | not here | not here |
 | Ensure a timer | do: `sessions[].timers[]` | do: existing `create_timer` (unmanaged timers) | not here: timers have no UI | not here |
-| Send a prompt after a server restart | do (PR 3): `prompts.onRestart` | not here | not here | not here |
+| Send a prompt after a server restart | do: `prompts.onRestart` | not here | not here | not here |
 | See or remove a binding | not here: the start report in the log lists every key and decision; removal is R5 | not here | not here | not here |
 | Update an existing resource from the config | not here: R2 | not here: R2 | not here: R2 | not here: R2 |
 
-Every "do" cell without a PR number is built (PR 1 and PR 2). The cell marked PR 3 is decided, not yet built.
+Every "do" cell is built.
 
 ## 4. Rules
 
@@ -50,9 +50,30 @@ Behaviours (owner-approved):
 - **B2** A broken config file does not stop the server: nothing is applied and one error line is logged (`Bootstrap: config rejected`), so an alarm can match it.
 - **B3** Until PR 4, a config with `sessions` is refused when `AUTH_MODE=multi-user` (repositories and endpoints still apply).
 
+### Restart prompt (`prompts.onRestart`)
+
+Owner-approved 2026-12-22:
+
+1. Sent only to a session that already existed at this start (the entry's decision is `exists`) and is live. A session created or recreated at this start gets `onCreate` only; an adopted one gets neither.
+2. A paused (or orphaned) session is not resumed and gets no restart prompt: nothing is written, the entry carries `restartPromptSkipped: true` and one info line is logged.
+3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself. Readiness is judged from terminal output and has a time cap, so it does not cover an agent that waits at a dialog (see Known limits, section 9).
+4. The notice summary is "Restart prompt from the bootstrap config. Read the file at path."
+5. `prompts.onRestart` is sent to a managed session after each server restart.
+
+How it is carried: the text is written as a message file (the same message store as inter-session messages, with the session itself as the sender), and an `internal-message` notification with `source: system`, `intent: triage` and no reply instructions is delivered to the session's first worker that can receive messages. There is no new notification kind, no schema change and no migration.
+
+- Valid on parents and children. Empty or whitespace-only text is the same as absent: no file, no notice, no flag.
+- At most one per session per server start; the bootstrap never retries it.
+- Order inside an entry: after the R2 check and the Orchestrator mark note, before the entry's timers and children. The mark and the embedded activation are not touched for an `exists` entry.
+- A delivered, queued or deferred notice counts as sent (`restartPromptSent: true`). No worker that can receive messages, no path for the message, a failed file write, a refused notice or a thrown error leaves the decision `exists` with `restartPromptFailed: true` and one warn line (the error name or reason only); the timers and children are still processed. When the notice is refused after the file was written, the file is removed.
+- A dry run writes no file and sends no notice; its report is unchanged.
+- The prompt text never reaches a log (R9).
+
+Known and accepted: delivery is at least once across restarts. A restart prompt still waiting in the outbox when the server stops goes out in the next start's resume digest, and that start sends its own as well.
+
 ## 5. Config shape
 
-YAML parsed with `Bun.YAML`; strict: an unknown field is an error. `prompts.onRestart` belongs to PR 3 and is an unknown field until then.
+YAML parsed with `Bun.YAML`; strict: an unknown field is an error.
 
 ```yaml
 version: 1
@@ -79,6 +100,8 @@ sessions:
     prompts:
       onCreate: |                   # the session's first prompt, delivered once
         ...
+      onRestart: |                  # sent after each server restart to the running session
+        ...
     timers:
       - key: hourly
         intervalSeconds: 3600
@@ -86,7 +109,7 @@ sessions:
     children:                       # same shape, without `orchestrator` and `children`
       - key: watch-helper
         branch: ops/watch-helper    # `repository` is optional here and defaults to the parent's
-        prompts: { onCreate: "..." }
+        prompts: { onCreate: "...", onRestart: "..." }
 ```
 
 Identity:
@@ -170,5 +193,6 @@ PR 2 decisions:
 
 ## 9. Known limits
 
+- **Trust the repository folder for the agent before using `prompts.onRestart`.** A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.

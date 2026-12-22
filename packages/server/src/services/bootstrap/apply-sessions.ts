@@ -1,5 +1,6 @@
 /**
- * The bootstrap's session pass: make the listed sessions, their child sessions and their timers exist.
+ * The bootstrap's session pass: make the listed sessions, their child sessions and their timers exist, and
+ * send each running session that already existed its restart prompt.
  * Spec: docs/design/bootstrap-config.md (rules R1-R9, B3, and the PR 2 decisions of section 8).
  *
  * It runs after the repositories and endpoints pass, from `index.ts` once the server is listening (a
@@ -114,6 +115,14 @@ export interface BootstrapSessionDeps {
     /** Starts the embedded agent of a new session (the entry point `delegate_to_worktree` uses). */
     activateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void>;
   };
+  /** The carrier of a restart prompt: a message file and the notice that names it. */
+  messages: {
+    /** Writes `content` for the worker; null when the session has no place to keep messages. */
+    writeMessageFile(sessionId: string, workerId: string, content: string): Promise<string | null>;
+    /** Notifies the worker of the restart prompt at `path`; `ok: false` when the notice is refused. */
+    deliverRestartNotice(sessionId: string, workerId: string, path: string): Promise<{ ok: boolean }>;
+    removeMessageFile(path: string): Promise<void>;
+  };
   /** Whether a local branch of that name exists in the repository (a read). */
   branchExists(repoPath: string, branch: string): Promise<boolean>;
   /** R4: what is left of a deleted session's work (reads only). */
@@ -155,6 +164,9 @@ interface EntryExtra {
   worktreeReused?: boolean;
   orchestratorMarkFailed?: boolean;
   embeddedActivationFailed?: boolean;
+  restartPromptSent?: boolean;
+  restartPromptSkipped?: boolean;
+  restartPromptFailed?: boolean;
 }
 
 function result(
@@ -172,6 +184,9 @@ function result(
     ...(extra.worktreeReused === true ? { worktreeReused: true } : {}),
     ...(extra.orchestratorMarkFailed === true ? { orchestratorMarkFailed: true } : {}),
     ...(extra.embeddedActivationFailed === true ? { embeddedActivationFailed: true } : {}),
+    ...(extra.restartPromptSent === true ? { restartPromptSent: true } : {}),
+    ...(extra.restartPromptSkipped === true ? { restartPromptSkipped: true } : {}),
+    ...(extra.restartPromptFailed === true ? { restartPromptFailed: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
   };
 }
@@ -227,6 +242,45 @@ function noteAbsentMark(ctx: PassContext, node: SessionNode, repositoryId: strin
   }
 }
 
+type RestartPromptFlags = Pick<EntryExtra, 'restartPromptSent' | 'restartPromptSkipped' | 'restartPromptFailed'>;
+
+/**
+ * Send the entry's restart prompt to its session, which existed before this start. A session that is not
+ * running is left as it is. Never throws, so that the entry's decision and its dependants are unaffected;
+ * a failure is logged by a fixed reason or an error name only (R9), and is not retried.
+ */
+async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: PassContext): Promise<RestartPromptFlags> {
+  const { sessions, messages } = ctx.deps;
+  const content = node.entry.prompts?.onRestart;
+  if (content === undefined || content.trim() === '') return {};
+  const fields = { kind: 'session', key: node.key, resourceId: sessionId };
+  const failed = (why: { reason: string } | { errorName: string }): RestartPromptFlags => {
+    ctx.logger.warn({ ...fields, ...why }, 'Bootstrap: restart prompt failed');
+    return { restartPromptFailed: true };
+  };
+
+  try {
+    const live = sessions.getLiveSession(sessionId);
+    if (live === undefined) {
+      ctx.logger.info(fields, 'Bootstrap: restart prompt skipped, session is not running');
+      return { restartPromptSkipped: true };
+    }
+    const worker = live.workers.find(canReceiveSessionMessages);
+    if (worker === undefined) return failed({ reason: 'session has no agent worker' });
+    const path = await messages.writeMessageFile(sessionId, worker.id, content);
+    if (path === null) return failed({ reason: 'session has no place for messages' });
+    const delivered = await messages.deliverRestartNotice(sessionId, worker.id, path);
+    if (!delivered.ok) {
+      // Nothing will ever name the file, so it does not stay behind.
+      await messages.removeMessageFile(path);
+      return failed({ reason: 'the notice was refused' });
+    }
+    return { restartPromptSent: true };
+  } catch (error) {
+    return failed({ errorName: error instanceof Error ? error.name : 'unknown' });
+  }
+}
+
 async function applySession(node: SessionNode, parent: SessionOutcome | undefined, ctx: PassContext): Promise<SessionOutcome> {
   const { deps } = ctx;
   const { key, entry } = node;
@@ -243,7 +297,8 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   const binding = await deps.bindings.find('session', key);
   if (binding !== null && (await deps.sessions.sessionExists(binding.resourceId))) {
     noteAbsentMark(ctx, node, repositoryResult.resourceId, binding.resourceId);
-    return sessionResult(key, 'exists', { resourceId: binding.resourceId });
+    const restartPrompt = ctx.dryRun ? {} : await sendRestartPrompt(node, binding.resourceId, ctx);
+    return sessionResult(key, 'exists', { resourceId: binding.resourceId, ...restartPrompt });
   }
   // R4: a binding whose session is gone is handled like no binding, except for the decision name.
   const stale = binding !== null;
