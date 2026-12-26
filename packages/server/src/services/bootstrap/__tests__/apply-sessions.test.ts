@@ -68,17 +68,12 @@ class FakeWorld {
   /** Workers a newly created session gets; the default is one agent worker. */
   newSessionWorkers: Array<{ type: string }> = [{ type: 'agent' }];
   private counter = 0;
-  /** Message files on "disk": path to content, and every write and notice in order. */
-  files = new Map<string, string>();
-  writes: Array<{ sessionId: string; workerId: string; content: string }> = [];
-  notices: Array<{ sessionId: string; workerId: string; path: string }> = [];
-  /** `no-place`: no path resolver; `throw`: the write fails. */
-  writeFailure: 'no-place' | 'throw' | null = null;
+  /** Every restart notice, in order. */
+  notices: Array<{ sessionId: string; workerId: string; sessionKey: string; prompt: string }> = [];
   /** `refused`: `ok: false`; `throw`; `queued` and `deferred`: recorded, to be delivered later. */
   noticeResult: 'sent' | 'queued' | 'deferred' | 'refused' | 'throw' = 'sent';
-  failRemove = false;
-  /** Sessions whose message write fails, whatever `writeFailure` says. */
-  failWriteFor = new Set<string>();
+  /** Sessions whose notice throws, whatever `noticeResult` says. */
+  failNoticeFor = new Set<string>();
   /** Called inside the notice step, so a test can look at what exists at that moment. */
   onNotice: (() => void) | null = null;
 
@@ -119,28 +114,16 @@ class FakeWorld {
           return s !== undefined && s.live ? ({ id: s.id, workers: s.workers } as never) : undefined;
         },
       },
-      messages: {
-        writeMessageFile: async (sessionId, workerId, content) => {
-          this.writes.push({ sessionId, workerId, content });
-          if (this.writeFailure === 'throw' || this.failWriteFor.has(sessionId)) {
-            throw new RangeError(`cannot write ${content}`);
-          }
-          if (this.writeFailure === 'no-place') return null;
-          const path = `/messages/${this.writes.length}.md`;
-          this.files.set(path, content);
-          return path;
-        },
-        deliverRestartNotice: async (sessionId, workerId, path) => {
-          this.notices.push({ sessionId, workerId, path });
+      notices: {
+        deliverRestartNotice: async (sessionId, workerId, sessionKey, prompt) => {
+          this.notices.push({ sessionId, workerId, sessionKey, prompt });
           this.onNotice?.();
-          if (this.noticeResult === 'throw') throw new TypeError(`cannot notify about ${path}`);
+          if (this.noticeResult === 'throw' || this.failNoticeFor.has(sessionId)) {
+            throw new TypeError(`cannot notify about ${prompt}`);
+          }
           if (this.noticeResult === 'refused') return { ok: false };
           if (this.noticeResult === 'queued') return { ok: true, queued: true };
           return this.noticeResult === 'deferred' ? { ok: true, deferred: true } : { ok: true };
-        },
-        removeMessageFile: async (path) => {
-          if (this.failRemove) throw new Error('cannot remove');
-          this.files.delete(path);
         },
       },
       branchExists: async (_repoPath, branch) => this.branches.has(branch),
@@ -1260,7 +1243,6 @@ describe('runBootstrapSessions', () => {
     }
 
     function expectNothingSent(): void {
-      expect(world.writes).toEqual([]);
       expect(world.notices).toEqual([]);
     }
 
@@ -1274,9 +1256,7 @@ describe('runBootstrapSessions', () => {
 
       await run([session(WITH_PROMPT)]);
 
-      expect(world.writes).toEqual([{ sessionId: 'old-watch', workerId: 'agent', content: RESTART }]);
-      expect(world.notices).toEqual([{ sessionId: 'old-watch', workerId: 'agent', path: '/messages/1.md' }]);
-      expect(world.files.get('/messages/1.md')).toBe(RESTART);
+      expect(world.notices).toEqual([{ sessionId: 'old-watch', workerId: 'agent', sessionKey: 'watch', prompt: RESTART }]);
       expect(entryLine('Bootstrap: exists', 'watch')).toBeDefined();
       expect(restartFlags()).toEqual({ restartPromptSent: true });
       expect(world.activations).toEqual([]);
@@ -1293,20 +1273,19 @@ describe('runBootstrapSessions', () => {
     });
 
     // Mutation: returning `restartPromptSent` for a queued or deferred result fails "a notice that is queued is
-    // reported as queued, not sent, and keeps the file", "a notice that is deferred is reported as queued, not
-    // sent, and keeps the file" and, in bootstrap-config-boundary.test.ts, "a running bound session gets exactly
-    // one system internal-message whose file holds the text".
-    it.each(['queued', 'deferred'] as const)('a notice that is %s is reported as queued, not sent, and keeps the file', async (result) => {
+    // reported as queued, not sent", "a notice that is deferred is reported as queued, not sent" and, in
+    // bootstrap-config-boundary.test.ts, "a running bound session gets exactly one internal-restart-prompt
+    // notification holding the text".
+    it.each(['queued', 'deferred'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
       await bound();
       world.noticeResult = result;
 
       await run([session(WITH_PROMPT)]);
 
       expect(restartFlags()).toEqual({ restartPromptQueued: true });
-      expect(world.files.size).toBe(1);
     });
 
-    it('a session that is not running is left alone: flag, one info line, nothing written, not resumed', async () => {
+    it('a session that is not running is left alone: flag, one info line, nothing sent, not resumed', async () => {
       const existing = await bound('watch', { live: false });
 
       await run([session(WITH_PROMPT)]);
@@ -1321,7 +1300,7 @@ describe('runBootstrapSessions', () => {
     it.each([
       ['empty', ''],
       ['whitespace only', ' \n\t '],
-    ])('%s text is the same as no prompt: nothing written and no flag', async (_name, text) => {
+    ])('%s text is the same as no prompt: nothing sent and no flag', async (_name, text) => {
       await bound();
 
       await run([session({ prompts: { onRestart: text } })]);
@@ -1383,7 +1362,9 @@ describe('runBootstrapSessions', () => {
 
       await run([session({ children: [{ key: 'helper', branch: 'ops/helper', ...WITH_PROMPT }] })]);
 
-      expect(world.writes).toEqual([{ sessionId: 'old-helper', workerId: 'old-helper-w0', content: RESTART }]);
+      expect(world.notices).toEqual([
+        { sessionId: 'old-helper', workerId: 'old-helper-w0', sessionKey: 'helper', prompt: RESTART },
+      ]);
       expect(restartFlags('helper')).toEqual({ restartPromptSent: true });
     });
 
@@ -1398,8 +1379,6 @@ describe('runBootstrapSessions', () => {
     });
 
     it.each([
-      ['no place for messages', () => (world.writeFailure = 'no-place'), { reason: 'session has no place for messages' }],
-      ['the file write throws', () => (world.writeFailure = 'throw'), { errorName: 'RangeError' }],
       ['the notice throws', () => (world.noticeResult = 'throw'), { errorName: 'TypeError' }],
       ['the notice is refused', () => (world.noticeResult = 'refused'), { reason: 'the notice was refused' }],
     ])('%s: the entry stays exists, one warn line, timers and children continue', async (_name, arrange, why) => {
@@ -1421,40 +1400,19 @@ describe('runBootstrapSessions', () => {
       expect(warns[0]!.obj).toMatchObject(why);
       expect(entryLine('Bootstrap: created', 'watch/hourly')).toBeDefined();
       expect(entryLine('Bootstrap: created', 'helper')).toBeDefined();
-      expect(JSON.stringify(logs)).not.toContain('/messages/');
-    });
-
-    it('a refused notice removes the file that was written', async () => {
-      await bound();
-      world.noticeResult = 'refused';
-
-      await run([session(WITH_PROMPT)]);
-
-      expect(world.notices).toHaveLength(1);
-      expect(world.files.size).toBe(0);
-    });
-
-    it('a refused notice whose file cannot be removed is still one failed prompt', async () => {
-      await bound();
-      world.noticeResult = 'refused';
-      world.failRemove = true;
-
-      await run([session(WITH_PROMPT)]);
-
-      expect(restartFlags()).toEqual({ restartPromptFailed: true });
-      expect(lines('Bootstrap: restart prompt failed')).toHaveLength(1);
+      expect(JSON.stringify(logs)).not.toContain(RESTART);
     });
 
     it('a failed prompt of one session does not stop the next one', async () => {
       await bound('watch');
       await bound('two');
-      world.failWriteFor.add('old-watch');
+      world.failNoticeFor.add('old-watch');
 
       await run([session(WITH_PROMPT), session({ key: 'two', branch: 'ops/two', ...WITH_PROMPT })]);
 
       expect(restartFlags('watch')).toEqual({ restartPromptFailed: true });
       expect(restartFlags('two')).toEqual({ restartPromptSent: true });
-      expect(world.notices.map((n) => n.sessionId)).toEqual(['old-two']);
+      expect(world.notices.map((n) => n.sessionId)).toEqual(['old-watch', 'old-two']);
     });
 
     it('is sent before the entry\'s timers and children', async () => {
@@ -1473,7 +1431,7 @@ describe('runBootstrapSessions', () => {
       expect(seen).toEqual([{ timers: 0, created: 0 }]);
     });
 
-    it('a dry run writes no file and sends no notice, and reports no flag for running or paused sessions', async () => {
+    it('a dry run sends no notice, and reports no flag for running or paused sessions', async () => {
       await bound('watch');
       await bound('two', { live: false });
 
@@ -1543,13 +1501,12 @@ describe('runBootstrapSessions', () => {
       await run([session({ prompts: { onCreate: PROMPT }, timers: [{ key: 'extra', intervalSeconds: 60, action: ACTION }] })], { dryRun: true });
       expect(entryLine('Bootstrap: would create', 'watch/extra')?.obj.kind).toBe('timer');
 
-      // The restart prompt's paths on a running session: sent, failed at the write, refused, not running.
+      // The restart prompt's paths on a running session: sent, failed by a throw that quotes it, refused, not running.
       const restarting = session({ prompts: { onRestart: RESTART } });
       await run([restarting]);
-      expect(world.writes.map((w) => w.content)).toEqual([RESTART]);
-      world.writeFailure = 'throw';
+      expect(world.notices.map((n) => n.prompt)).toEqual([RESTART]);
+      world.noticeResult = 'throw';
       await run([restarting]);
-      world.writeFailure = null;
       world.noticeResult = 'refused';
       await run([restarting]);
       expect(lines('Bootstrap: restart prompt failed')).toHaveLength(1);
