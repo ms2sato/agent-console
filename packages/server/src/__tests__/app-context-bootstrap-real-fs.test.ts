@@ -16,6 +16,9 @@ import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.j
 import { SqliteConditionalWakeupRepository } from '../repositories/sqlite-conditional-wakeup-repository.js';
 import { buildPersistedAgentWorker, buildPersistedWorktreeSession } from './utils/build-test-data.js';
 
+// Above the 5 s default: full boots on a real disk plus child processes (one case measured 1.4 to 3.3 s under ordinary load).
+const BOOT_TIMEOUT_MS = 30_000;
+
 describe('bootstrap config call site (createAppContext only)', () => {
   let appContext: AppContext | null = null;
   let workDir: string;
@@ -79,7 +82,7 @@ describe('bootstrap config call site (createAppContext only)', () => {
     expect((await appContext.db.selectFrom('repositories').select('path').execute()).map((r) => r.path)).toEqual([scratch.dir]);
     expect(await appContext.inboundWebhookEndpointRepository.findWithSecretById(endpointId)).not.toBeNull();
     expect(await appContext.db.selectFrom('bootstrap_bindings').select('key').execute()).toEqual([{ key: 'app' }]);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('with the dry-run switch on, createAppContext writes nothing', async () => {
     Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: true });
@@ -89,7 +92,7 @@ describe('bootstrap config call site (createAppContext only)', () => {
     expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
     expect(await appContext.db.selectFrom('inbound_webhook_endpoints').selectAll().execute()).toEqual([]);
     expect(await appContext.db.selectFrom('bootstrap_bindings').selectAll().execute()).toEqual([]);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('a broken file does not stop createAppContext and applies nothing', async () => {
     await writeFile(configPath, 'version: [1\n');
@@ -98,7 +101,7 @@ describe('bootstrap config call site (createAppContext only)', () => {
     appContext = await createAppContext({ dbPath: ':memory:' });
 
     expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('createTestContext never applies the bootstrap config', async () => {
     Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
@@ -106,7 +109,7 @@ describe('bootstrap config call site (createAppContext only)', () => {
     appContext = await createTestContext();
 
     expect(await appContext.db.selectFrom('repositories').selectAll().execute()).toEqual([]);
-  });
+  }, BOOT_TIMEOUT_MS);
 });
 
 describe('conditional wakeup restore (createAppContext)', () => {
