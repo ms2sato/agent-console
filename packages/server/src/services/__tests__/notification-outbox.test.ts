@@ -1864,36 +1864,6 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(() => humanInputAtOf(manager, session.id, agent.id)! > afterPanel!);
     });
 
-    it('logs one line for a notice typed within 10 s after the worker left asking, and none later', async () => {
-      const { manager, session, agent, pty } = await started();
-      const infoSpy = spyOn(rootLogger, 'info');
-      const lines = () =>
-        infoSpy.mock.calls.filter((c) => String(c[1]) === 'Typed a notice soon after the worker left asking');
-      try {
-        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEVER_ASKED'));
-        expect(lines()).toHaveLength(0);
-
-        await makeAsking(manager, session.id, agent.id, pty);
-        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SOON'));
-        manager.writeWorkerInput(session.id, agent.id, '\r');
-        await until(() => allWrites().includes('action=SOON'));
-
-        expect(lines()).toHaveLength(1);
-        const fields = lines()[0][0] as unknown as Record<string, unknown>;
-        expect(Object.keys(fields).sort()).toEqual(['msSinceAsking', 'sessionId', 'workerId']);
-        expect(fields).toMatchObject({ sessionId: session.id, workerId: agent.id });
-        expect(fields.msSinceAsking).toBeLessThanOrEqual(10_000);
-
-        await settle(200);
-        setSystemTime(new Date(Date.now() + 10_001));
-        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('LATER'));
-        await until(() => allWrites().includes('action=LATER'));
-        expect(lines()).toHaveLength(1);
-      } finally {
-        infoSpy.mockRestore();
-      }
-    });
-
     it('no retry state outlives dispose, worker deletion or session deletion for a held notice', async () => {
       for (const end of ['dispose', 'worker', 'session'] as const) {
         const { manager, session, agent, pty } = await started({ idleGate: { quietMs: 600_000 } });

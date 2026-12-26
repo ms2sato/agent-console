@@ -187,9 +187,6 @@ export interface WebSocketCallbacks {
 
 const logger = createLogger('session-manager');
 
-/** A notice typed this soon after its worker left `asking` is logged. */
-const NOTICE_AFTER_ASKING_LOG_WINDOW_MS = 10_000;
-
 /** When the terminal last printed or a person last wrote to it; null when neither happened. */
 function lastTerminalActivityAt(worker: InternalAgentWorker): number | null {
   const { lastOutputAt, lastHumanInputAt } = worker;
@@ -597,7 +594,7 @@ export class SessionManager {
   private readonly waitingAgentPtys = new WeakSet<object>();
   /** The agent workers whose terminal shows a question or a permission prompt. */
   private readonly askingAgentWorkers = new WeakSet<object>();
-  /** When each agent worker last left `asking`: the bound of a held notice counts from it, and a notice typed soon after is logged. */
+  /** When each agent worker last left `asking`: the bound of a held notice counts from it. */
   private readonly leftAskingAt = new WeakMap<object, number>();
   private readonly idleGate: NotificationIdleGateOptions;
 
@@ -1549,7 +1546,6 @@ export class SessionManager {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
         opts.onEnterPending?.(enterAttempted);
-        this.logNoticeSoonAfterAsking(sessionId, workerId);
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
@@ -3210,15 +3206,6 @@ export class SessionManager {
     const answering = worker.answerQuietUntil !== null && Date.now() < worker.answerQuietUntil;
     const quiet = !answering && (lastActivityAt === null || Date.now() - lastActivityAt >= this.idleGate.quietMs);
     return quiet ? 'go' : 'busy';
-  }
-
-  private logNoticeSoonAfterAsking(sessionId: string, workerId: string): void {
-    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
-    const leftAt = worker ? this.leftAskingAt.get(worker) : undefined;
-    if (leftAt === undefined) return;
-    const msSinceAsking = Date.now() - leftAt;
-    if (msSinceAsking > NOTICE_AFTER_ASKING_LOG_WINDOW_MS) return;
-    logger.info({ sessionId, workerId, msSinceAsking }, 'Typed a notice soon after the worker left asking');
   }
 
   /**
