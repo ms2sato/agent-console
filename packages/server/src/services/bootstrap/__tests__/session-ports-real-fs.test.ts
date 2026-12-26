@@ -26,6 +26,9 @@ import type { BootstrapLogger } from '../report.js';
 
 const PROMPT = 'FIRST-PROMPT-FOR-THE-AGENT';
 
+// Above the 5 s default: full boots on a real disk plus child processes (one case measured 1.4 to 3.3 s under ordinary load).
+const BOOT_TIMEOUT_MS = 30_000;
+
 describe('bootstrap session pass against the real services', () => {
   let workDir: string;
   let origin: ScratchGitRepo;
@@ -71,7 +74,7 @@ describe('bootstrap session pass against the real services', () => {
     ctx = await createTestContext({ ptyProvider: ptyFactory.provider });
     cleanups.push(() => shutdownAppContext(ctx));
     logs = [];
-  });
+  }, BOOT_TIMEOUT_MS);
 
   afterEach(async () => {
     // Last registered, first undone; one failing undo does not stop the others.
@@ -160,7 +163,7 @@ describe('bootstrap session pass against the real services', () => {
     expect(await promptFilesCarryingPrompt()).toBe(1);
     expect(await ctx.db.selectFrom('timers').select('id').execute()).toHaveLength(1);
     expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toHaveLength(2);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   async function firstRun() {
     const { handoff: h } = await handoff();
@@ -182,7 +185,7 @@ describe('bootstrap session pass against the real services', () => {
     expect(await promptFilesCarryingPrompt()).toBe(1);
     const rebound = await ctx.db.selectFrom('bootstrap_bindings').select('resource_id').where('kind', '=', 'session').execute();
     expect(rebound.map((r) => r.resource_id)).toEqual([sessionId]);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('a session that was paused since is left alone: no resume, no new PTY, no prompt', async () => {
     const { h, sessionId } = await firstRun();
@@ -199,7 +202,7 @@ describe('bootstrap session pass against the real services', () => {
     // Pausing removed the first prompt file; a resume or a re-created agent would write one again.
     expect(await promptFilesCarryingPrompt()).toBe(0);
     expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toHaveLength(2);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('R4: a bound session that is gone (row, worktree and branch removed) is created again and both bindings are repointed', async () => {
     const { h, sessionId } = await firstRun();
@@ -221,7 +224,7 @@ describe('bootstrap session pass against the real services', () => {
     // Deleting the old session removed its prompt file; the new session wrote its own.
     expect(await promptFilesCarryingPrompt()).toBe(1);
     expect(ptyFactory.instances.length).toBeGreaterThan(spawnedBefore);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   const LEFTOVER_REASON =
     'a branch with this name already exists and no session uses it; delete the leftover branch and restart';
@@ -270,7 +273,7 @@ describe('bootstrap session pass against the real services', () => {
     expect(await source.git(['rev-parse', 'refs/heads/ops/watch'])).toBe(tipBefore);
     expect(await source.git(['-C', newPath, 'log', '-1', '--format=%s'])).toBe('work');
     expect(JSON.stringify(logs)).not.toContain('ops/watch');
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('a first-time entry whose branch exists with no binding fails: branch tip unchanged, no worktree added', async () => {
     const { handoff: h } = await handoff();
@@ -285,7 +288,7 @@ describe('bootstrap session pass against the real services', () => {
     expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
     expect(await ctx.db.selectFrom('bootstrap_bindings').select('key').execute()).toEqual([]);
     expect(await ctx.sessionRepository.findAllSessionRefs()).toEqual([]);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('End Session keeps the worktree: the next run starts the new session on that same worktree, file still there, no second worktree', async () => {
     const { h, sessionId } = await firstRun();
@@ -312,7 +315,7 @@ describe('bootstrap session pass against the real services', () => {
     expect(binding?.resourceId).toBe(newSessionId);
     // The prompt of the entry is sent again, as for any recreated session.
     expect(await promptFilesCarryingPrompt()).toBe(1);
-  });
+  }, BOOT_TIMEOUT_MS);
 
   it('a different session already sits on the old worktree: the entry fails, the binding keeps the old id, that session is untouched', async () => {
     const { h, sessionId } = await firstRun();
@@ -335,5 +338,5 @@ describe('bootstrap session pass against the real services', () => {
     expect((await ctx.sessionRepository.findAllSessionRefs()).map((r) => r.id)).toEqual([human.id]);
     expect(ctx.sessionManager.getSession(human.id)).toBeDefined();
     expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
-  });
+  }, BOOT_TIMEOUT_MS);
 });
