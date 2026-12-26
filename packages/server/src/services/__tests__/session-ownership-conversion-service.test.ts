@@ -701,7 +701,14 @@ describe('SessionOwnershipConversionService', () => {
         undefined, undefined, undefined, null, undefined, undefined, undefined,
         repository(),
       );
-      expect(await fresh.restoreWakeups({ isSessionLive: () => false, hasWorker: async () => true })).toBe(0);
+      expect(
+        await fresh.restoreWakeups({
+          isSessionLive: () => false,
+          hasWorker: async () => true,
+          // The stored name, so that only the deleted row can explain an empty restore.
+          currentOwner: async () => ({ resolved: true, username: `os-${PREV}` }),
+        }),
+      ).toBe(0);
       expect(fresh.listWakeups(SID)).toEqual([]);
       await fresh.disposeAll();
     });

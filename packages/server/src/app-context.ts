@@ -820,6 +820,22 @@ export async function createAppContext(
       const session = sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId));
       return session?.workers.some((worker) => worker.id === workerId) ?? false;
     },
+    currentOwner: async (sessionId) => {
+      const session = sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId));
+      const createdBy = session?.createdBy;
+      const username = await resolveRequestUsername(
+        createdBy,
+        userRepository,
+        { toolName: 'restore-conditional-wakeup', sessionId },
+        {
+          logger: {
+            warn: (payload) =>
+              logger.warn(payload, 'Owner of a persisted conditional wakeup is not a user; not restoring it'),
+          },
+        },
+      );
+      return createdBy && username === null ? { resolved: false } : { resolved: true, username };
+    },
   });
 
   // 6.7. Create interactive process manager (in-memory, volatile).

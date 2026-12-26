@@ -19,6 +19,7 @@ import {
   MAX_WAKEUPS_PER_SESSION,
   type ConditionalWakeupNotice,
   type ConditionalWakeupSessionManager,
+  type CurrentSessionOwner,
 } from '../conditional-wakeup-manager.js';
 import type { OnceDeliveryOutcome } from '../timer-manager.js';
 import type { SpawnAsUserFn } from '../privilege-elevation.js';
@@ -45,6 +46,10 @@ describe('ConditionalWakeupManager persistence', () => {
   let outcome: OnceDeliveryOutcome | 'throw';
   let managers: ConditionalWakeupManager[];
   let state: { live: boolean; pausing: boolean; deleting: boolean; converting: boolean; owner: string };
+  let currentOwner: () => Promise<CurrentSessionOwner>;
+  const ownedBy = (username: string | null) => {
+    currentOwner = async () => ({ resolved: true, username });
+  };
   const originalAuthMode = process.env.AUTH_MODE;
 
   const spawn: SpawnAsUserFn = (opts) => {
@@ -102,7 +107,11 @@ describe('ConditionalWakeupManager persistence', () => {
   }
 
   const restore = (manager: ConditionalWakeupManager, hasWorker = true) =>
-    manager.restoreWakeups({ isSessionLive: () => state.live, hasWorker: async () => hasWorker });
+    manager.restoreWakeups({
+      isSessionLive: () => state.live,
+      hasWorker: async () => hasWorker,
+      currentOwner: () => currentOwner(),
+    });
 
   const record = (overrides: Partial<ConditionalWakeupRecord> = {}): ConditionalWakeupRecord => ({
     id: 'wk-1',
@@ -167,6 +176,7 @@ describe('ConditionalWakeupManager persistence', () => {
     rowsAtDelivery = [];
     managers = [];
     outcome = 'delivered';
+    ownedBy(null);
     state = { live: true, pausing: false, deleting: false, converting: false, owner: OWNER };
   });
 
@@ -408,17 +418,91 @@ describe('ConditionalWakeupManager persistence', () => {
     });
 
     it.each([
-      ['NULL (single-user)', null, 'none'],
+      ['NULL (no owner)', null, 'none'],
       ['the frozen name (multi-user)', 'some-other-user', 'multi-user'],
     ])('runs the check with request_username %s', async (_label, requestUsername, authMode) => {
       process.env.AUTH_MODE = authMode;
       await repository.insert(record({ requestUsername }));
+      ownedBy(requestUsername);
 
       await restore(boot());
       await settle();
 
       expect(spawned).toHaveLength(1);
       expect(spawned[0]!.username ?? null).toBe(requestUsername);
+    });
+
+    it('does not arm a row of a previous owner: one lost notice, and the row is gone', async () => {
+      await repository.insert(record({ requestUsername: 'alice' }));
+      ownedBy('bob');
+
+      expect(await restore(boot())).toBe(0);
+      await advance(120_000);
+
+      expect(spawned).toHaveLength(0);
+      expect(statuses()).toEqual(['lost']);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('arms a single-user row, which holds the server user name of its owner', async () => {
+      process.env.AUTH_MODE = 'none';
+      await repository.insert(record({ requestUsername: 'server-user' }));
+      ownedBy('server-user');
+
+      expect(await restore(boot())).toBe(1);
+      await settle();
+
+      expect(spawned).toHaveLength(1);
+      expect(notices).toEqual([]);
+    });
+
+    it('keeps the row and runs no check when the owner lookup throws', async () => {
+      await repository.insert(record({ requestUsername: 'alice' }));
+      currentOwner = async () => {
+        throw new Error('database is locked');
+      };
+      const manager = boot();
+
+      expect(await restore(manager)).toBe(0);
+      await advance(120_000);
+
+      expect(spawned).toHaveLength(0);
+      expect(notices).toEqual([]);
+      expect(manager.listWakeups('s1')).toEqual([]);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('reports the lost row of a paused session with another owner on its resume', async () => {
+      state.live = false;
+      await repository.insert(record({ requestUsername: 'alice' }));
+      ownedBy('bob');
+      const manager = boot();
+      await restore(manager);
+      await settle();
+      expect(notices).toEqual([]);
+      expect(manager.listWakeups('s1')).toEqual([]);
+
+      manager.resumeWakeupsBySession('s1');
+      await settle();
+
+      expect(statuses()).toEqual(['lost']);
+      expect(spawned).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it.each([
+      ['a row with a username', 'alice'],
+      ['a NULL row', null],
+    ])('treats an owner who is no longer a user as a mismatch for %s', async (_label, requestUsername) => {
+      await repository.insert(record({ requestUsername }));
+      currentOwner = async () => ({ resolved: false });
+
+      expect(await restore(boot())).toBe(0);
+      await settle();
+
+      expect(spawned).toHaveLength(0);
+      expect(statuses()).toEqual(['lost']);
+      expect(await rows()).toEqual([]);
     });
 
     it('deletes the row of a worker that no longer exists, silently', async () => {
@@ -469,6 +553,26 @@ describe('ConditionalWakeupManager persistence', () => {
       expect(await rows()).toEqual([]);
     });
 
+    it('reports rows it could not load as an error, and does not throw', async () => {
+      const error = spyOn(rootLogger, 'error').mockImplementation((() => {}) as never);
+      try {
+        const manager = boot({
+          insert: (r) => repository.insert(r),
+          updateTimeout: (id, s) => repository.updateTimeout(id, s),
+          delete: (id) => repository.delete(id),
+          deleteBySessionId: (id) => repository.deleteBySessionId(id),
+          findAll: async () => {
+            throw new Error('database is locked');
+          },
+        });
+
+        expect(await restore(manager)).toBe(0);
+        expect(error).toHaveBeenCalledTimes(1);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
     it('logs no script and no message', async () => {
       const calls: unknown[] = [];
       const spies = (['info', 'warn', 'error'] as const).map((level) =>
@@ -481,6 +585,8 @@ describe('ConditionalWakeupManager persistence', () => {
         outcome = 'throw';
         await restore(boot());
         await settle();
+        // Positive control: the spies do see the manager's lines.
+        expect(JSON.stringify(calls)).toContain('cannot be restored');
         expect(JSON.stringify(calls)).not.toContain('SECRET');
       } finally {
         for (const spy of spies) spy.mockRestore();
@@ -552,6 +658,51 @@ describe('ConditionalWakeupManager persistence', () => {
       expect(wakeup.status).toBe('suspended');
       expect(spawned).toHaveLength(0);
       expect((await rows())[0]).toMatchObject({ timeoutDeadlineAt: null, timeoutRemainingMs: 600_000 });
+    });
+
+    it('counts the timeout from before the insert', async () => {
+      const manager = boot(heldRepository);
+      const pending = create(manager, { timeoutSeconds: 600 });
+
+      await advance(100_000);
+      release();
+      await pending;
+      await settle();
+      expect((await rows())[0]).toMatchObject({ timeoutDeadlineAt: new Date(NOW.getTime() + 600_000).toISOString() });
+      await advance(499_999);
+      expect(statuses()).toEqual([]);
+      await advance(1);
+
+      expect(statuses()).toEqual(['completed_timeout']);
+    });
+
+    it('still completes when the deadline passed during the insert', async () => {
+      const manager = boot(heldRepository);
+      const pending = create(manager, { timeoutSeconds: 60 });
+
+      await advance(90_000);
+      release();
+      await pending;
+      await advance(1);
+
+      expect(statuses()).toEqual(['completed_timeout']);
+      expect(manager.listWakeups('s1')).toEqual([]);
+      expect(await rows()).toEqual([]);
+    });
+
+    it.each([
+      ['part of the wait', 100_000, 500_000],
+      ['the whole wait', 700_000, 0],
+    ])('arms suspended with what is left after the insert took %s', async (_label, insertMs, leftMs) => {
+      const manager = boot(heldRepository);
+      const pending = create(manager, { timeoutSeconds: 600 });
+
+      await advance(insertMs);
+      state.pausing = true;
+      release();
+      await pending;
+
+      expect((await rows())[0]).toMatchObject({ timeoutDeadlineAt: null, timeoutRemainingMs: leftMs });
     });
 
     it('keeps the row and arms nothing when the manager was disposed meanwhile', async () => {

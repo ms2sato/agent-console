@@ -82,6 +82,13 @@ export type ConditionalWakeupNotice = Omit<ConditionalWakeupInfo, 'status'> & {
  */
 export type ConditionalWakeupListener = (notice: ConditionalWakeupNotice) => Promise<OnceDeliveryOutcome>;
 
+/**
+ * Who owns a session now, as an elevation username. `username: null` is a real
+ * answer (no owner); `resolved: false` means the session names an owner who is
+ * no longer a user, which matches no stored name, not even NULL.
+ */
+export type CurrentSessionOwner = { resolved: true; username: string | null } | { resolved: false };
+
 export const LOST_WAKEUP_MESSAGE =
   'This conditional wakeup could not be restored after the server restarted. Create it again if you still need it.';
 
@@ -576,6 +583,8 @@ export class ConditionalWakeupManager {
     };
     const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : undefined;
     const epoch = this.sessionDeleteEpochs.get(sessionId) ?? 0;
+    // Counted from before the insert, so a slow one does not extend the wait.
+    const deadlineMs = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
 
     this.creating.set(sessionId, pending + 1);
     try {
@@ -588,7 +597,7 @@ export class ConditionalWakeupManager {
         onTrueMessage,
         timeoutSeconds: timeoutSeconds || null,
         onTimeoutMessage: onTimeoutMessage ?? null,
-        timeoutDeadlineAt: timeoutMs === undefined ? null : new Date(Date.now() + timeoutMs).toISOString(),
+        timeoutDeadlineAt: deadlineMs === undefined ? null : new Date(deadlineMs).toISOString(),
         timeoutRemainingMs: null,
         requestUsername: requestUsername ?? null,
         createdAt,
@@ -613,13 +622,15 @@ export class ConditionalWakeupManager {
 
     const stored: StoredWakeup = { info, checking: false, epoch: 0, requestUsername };
     let persisted: Promise<void> | undefined;
+    const remainingMs = deadlineMs === undefined ? undefined : Math.max(0, deadlineMs - Date.now());
     if (verdict === 'suspended') {
-      this.markSuspended(stored, timeoutMs);
-      if (timeoutMs !== undefined) {
-        persisted = this.writeTimeout(id, { timeoutDeadlineAt: null, timeoutRemainingMs: timeoutMs });
+      this.markSuspended(stored, remainingMs);
+      if (remainingMs !== undefined) {
+        persisted = this.writeTimeout(id, { timeoutDeadlineAt: null, timeoutRemainingMs: remainingMs });
       }
     } else {
-      this.armRunning(id, stored, timeoutMs);
+      // Never 0 here: that arms no polling and leaves the check to `checkNow`, which a create does not call.
+      this.armRunning(id, stored, remainingMs === undefined ? undefined : Math.max(1, remainingMs));
     }
     this.wakeups.set(id, stored);
     this.countChanged(sessionId);
@@ -663,6 +674,8 @@ export class ConditionalWakeupManager {
     isSessionLive: (sessionId: string) => boolean;
     /** Must answer for paused sessions too. */
     hasWorker: (sessionId: string, workerId: string) => Promise<boolean>;
+    /** Must answer for paused sessions too. */
+    currentOwner: (sessionId: string) => Promise<CurrentSessionOwner>;
   }): Promise<number> {
     if (!this.repository || this.restored) return 0;
     this.restored = true;
@@ -671,7 +684,7 @@ export class ConditionalWakeupManager {
     try {
       records = await this.repository.findAll();
     } catch (err) {
-      logger.warn({ err }, 'Failed to load persisted conditional wakeups');
+      logger.error({ err }, 'Failed to load persisted conditional wakeups; none is active until the next start');
       return 0;
     }
 
@@ -691,9 +704,19 @@ export class ConditionalWakeupManager {
         continue;
       }
 
+      // The stored name is not trusted: a row can outlive an ownership change.
+      let owner: CurrentSessionOwner;
+      try {
+        owner = await options.currentOwner(record.sessionId);
+      } catch (err) {
+        logger.warn({ ...ids, err }, 'Could not look up the owner of a persisted conditional wakeup; keeping its row');
+        continue;
+      }
+      const ownedByCreator = owner.resolved && owner.username === record.requestUsername;
+
       const live = options.isSessionLive(record.sessionId);
       try {
-        if (isRestorable(record)) {
+        if (ownedByCreator && isRestorable(record)) {
           this.restoreOne(record, live);
           restored += 1;
           continue;
