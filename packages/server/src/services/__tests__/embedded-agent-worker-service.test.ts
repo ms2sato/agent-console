@@ -7344,7 +7344,13 @@ describe('Claude Code version log line', () => {
   const forwarded = () =>
     debugSpy.mock.calls
       .filter((call) => (call[1] as unknown) === 'Embedded-agent stderr')
-      .map((call) => (call[0] as unknown as { stderr: string }).stderr);
+      .map((call) => {
+        const fields: unknown = call[0];
+        if (typeof fields !== 'object' || fields === null || !('stderr' in fields) || typeof fields.stderr !== 'string') {
+          throw new Error('stderr debug log without a string stderr field');
+        }
+        return fields.stderr;
+      });
 
   /** Pushes each chunk as its own read and returns once all have been forwarded. */
   async function feed(h: ReturnType<typeof setup>, ...chunks: string[]): Promise<void> {

@@ -119,9 +119,21 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { shq } from './probe-sdk-sandbox-settings-interaction.js';
 import { seedIsolatedClaudeConfig, assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS } from './isolated-claude-config.js';
+import { findClaudeCode } from '../../packages/embedded-agent/src/claude-code-resolver.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 
 const FAKE_ANTHROPIC_API_KEY = 'sk-ant-stub-not-a-real-key';
+
+/**
+ * `pathEnv` with the directory of `claudePath` appended when it is missing, so
+ * that a worker whose `HOME` has been replaced still finds an installation at
+ * the account's `~/.local/bin`.
+ */
+export function pathWithClaudeDir(pathEnv: string, claudePath: string | null): string {
+  if (claudePath === null) return pathEnv;
+  const dir = path.dirname(claudePath);
+  return pathEnv.split(path.delimiter).includes(dir) ? pathEnv : [pathEnv, dir].filter(Boolean).join(path.delimiter);
+}
 
 const failures: string[] = [];
 let passes = 0;
@@ -279,6 +291,7 @@ async function main(): Promise<void> {
   // operator home, even transiently. Both restored in `finally`.
   const homeEnvWasSet = Object.prototype.hasOwnProperty.call(process.env, 'HOME');
   const originalHomeEnv = process.env.HOME;
+  const originalPathEnv = process.env.PATH;
   const claudeConfigDirEnvWasSet = Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_CONFIG_DIR');
   const originalClaudeConfigDirEnv = process.env.CLAUDE_CONFIG_DIR;
   const anthropicBaseUrlEnvWasSet = Object.prototype.hasOwnProperty.call(process.env, 'ANTHROPIC_BASE_URL');
@@ -304,6 +317,8 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------
     const fakeHomeDir = path.join(fixtureRoot, 'fake-home');
     fs.mkdirSync(fakeHomeDir, { recursive: true });
+    // Looked up before HOME is replaced; with none found the workers refuse to start.
+    process.env.PATH = pathWithClaudeDir(process.env.PATH ?? '', findClaudeCode());
     process.env.HOME = fakeHomeDir;
     const fakeHomeSettingsDir = path.join(fakeHomeDir, '.claude');
     fs.mkdirSync(fakeHomeSettingsDir, { recursive: true });
@@ -755,6 +770,7 @@ async function main(): Promise<void> {
     } catch {
       // best-effort
     }
+    process.env.PATH = originalPathEnv;
     if (homeEnvWasSet) {
       process.env.HOME = originalHomeEnv;
     } else {

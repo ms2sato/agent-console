@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { access, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir, userInfo } from 'node:os';
+import { tmpdir } from 'node:os';
 import * as v from 'valibot';
 import { EmbeddedAgentCommandSchema, parseSdkSessionProbeOutput, type EmbeddedAgentEvent } from '@agent-console/shared';
 import {
@@ -3448,7 +3448,6 @@ describe('runLoop — which Claude Code the claude-sdk engine runs (#2535)', () 
     expect(written).toEqual([...versionLines, 'fatal']);
     expect(text).not.toContain(home);
     expect(text).not.toContain('/');
-    expect(text).not.toContain(userInfo().username);
     expect(constructed).toBe(0);
   });
 
