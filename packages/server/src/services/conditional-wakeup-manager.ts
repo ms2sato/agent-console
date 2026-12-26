@@ -78,7 +78,7 @@ export type ConditionalWakeupNotice = Omit<ConditionalWakeupInfo, 'status'> & {
 
 /**
  * Deliver a notice. `retry` keeps the persisted row, so the next start repeats
- * the notification; `delivered` and `gone` remove it.
+ * the notification; every other outcome removes it.
  */
 export type ConditionalWakeupListener = (notice: ConditionalWakeupNotice) => Promise<OnceDeliveryOutcome>;
 

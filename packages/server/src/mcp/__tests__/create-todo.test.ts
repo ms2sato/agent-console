@@ -297,6 +297,18 @@ describe('create_todo / list_todos', () => {
       expect(await todoRepository.list({})).toEqual([]);
     });
 
+    it('refuses a plain terminal worker as the delivery worker and writes nothing', async () => {
+      const { sessionId } = await createOwnedSession();
+      const terminal = (await sessionManager.createWorker(sessionId, { type: 'terminal', name: 'Shell' }))!;
+
+      const error = await toolError(await createTodoViaTool({ kind: 'action', title: 't', body: 'b', sessionId, workerId: terminal.id }));
+
+      expect(error).toBe(
+        `Worker ${terminal.id} in session ${sessionId} cannot receive notifications: requires an agent or embedded-agent worker`,
+      );
+      expect(await todoRepository.list({})).toEqual([]);
+    });
+
     it('a terminal caller without a token must pass sessionId and workerId', async () => {
       const error = await toolError(await createTodoViaTool({ kind: 'action', title: 't', body: 'b' }));
       expect(error).toContain('requires sessionId');

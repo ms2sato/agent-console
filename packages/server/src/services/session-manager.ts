@@ -16,7 +16,6 @@ import type {
   EmbeddedAgentSandboxResolution,
 } from '@agent-console/shared';
 import {
-  isPtyBackedWorker,
   canReceiveNotifications,
   EMBEDDED_AGENT_ENGINE_PARAMETER_CAPABILITIES,
   EMBEDDED_AGENT_IMAGE_MIME_TYPES,
@@ -76,7 +75,7 @@ import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustH
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
 import { NotificationOutbox, newDeferredRow, type NotificationRetryOptions } from './notification-outbox.js';
-import type { DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
+import type { DeferredWorkerNotificationRecord, DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
   writePtyNotification,
@@ -753,14 +752,15 @@ export class SessionManager {
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
             if (!worker) return null;
             if (worker.type === 'embedded-agent') return 'embedded';
-            return worker.type === 'agent' || worker.type === 'terminal' ? 'pty' : null;
+            return worker.type === 'agent' ? 'pty' : null;
           },
           isPtyAttached: (sessionId, workerId) => {
+            // Asked only about a worker whose kind is 'pty', which is an agent worker.
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
-            if (worker === undefined || !('pty' in worker) || worker.pty === null) return false;
+            if (worker?.type !== 'agent' || worker.pty === null) return false;
             // An agent's terminal is a login shell until the agent has started: text typed then goes to
             // the shell, not the agent.
-            return worker.type !== 'agent' || this.isAgentPtyReady(sessionId, worker);
+            return this.isAgentPtyReady(sessionId, worker);
           },
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
@@ -1357,22 +1357,22 @@ export class SessionManager {
   /**
    * Single delivery seam for a structured notification (internal-timer,
    * internal-conditional-wakeup, internal-message, ...) to ANY worker kind
-   * eligible per `canReceiveNotifications` (agent/terminal/embedded-agent).
+   * eligible per `canReceiveNotifications` (agent/embedded-agent).
    * Callers (the timer/conditional-wakeup callbacks in app-context.ts,
    * send_session_message in mcp-server.ts) no longer branch on the target
    * worker's kind themselves -- this method does it once.
    *
-   * - PTY-backed (agent/terminal): writes via writePtyNotification, exactly
-   *   as the direct calls this method replaces used to. Never throws --
+   * - agent: writes to its PTY via writePtyNotification. Never throws --
    *   failures are reported via the return value, matching the best-effort
    *   semantics those direct calls already had.
    * - embedded-agent: delegates to sendEmbeddedAgentSystemNotification,
    *   which activates a dormant worker on delivery and (R3) queues the
    *   notification instead of failing when the worker is mid-turn.
-   * - Any other worker kind, or an unresolved session/worker: `{ ok: false }`.
+   * - Any other worker kind (a plain terminal included), or an unresolved
+   *   session/worker: `{ ok: false }`, with nothing written.
    *
    * `opts.replyToSessionId` is consumed by both worker paths: the embedded-agent
-   * branch composes its reply instructions, and the PTY branch writes the
+   * branch composes its reply instructions, and the agent branch writes the
    * reply-instructions block itself once the text was accepted. A caller must
    * not append a second block.
    */
@@ -1381,7 +1381,7 @@ export class SessionManager {
     workerId: string,
     params: PtyNotificationParams,
     /**
-     * `onSubmitted`: a PTY worker's Enter has been written; not called for any other delivery.
+     * `onSubmitted`: an agent worker's Enter has been written; not called for any other delivery.
      * `immediateOnly`: attempt once, record nothing on the live path, report a refusal as before.
      * `replaceSourceId`: replace this worker's waiting notices that carry the same `sourceId`.
      */
@@ -1422,7 +1422,7 @@ export class SessionManager {
     if (!session || !worker) {
       return { ok: false, error: `Worker ${workerId} not found in session ${sessionId}`, reason: 'not-found' };
     }
-    if (!isPtyBackedWorker(worker) && worker.type !== 'embedded-agent') {
+    if (!canReceiveNotifications(worker)) {
       return this.attemptLiveDelivery(sessionId, workerId, params, opts);
     }
 
@@ -1452,8 +1452,8 @@ export class SessionManager {
   }
 
   /**
-   * One delivery attempt straight to a live worker, recording nothing. PTY-backed workers get the text
-   * (and, for a reply-able message, the reply instructions); an embedded-agent worker is activated on
+   * One delivery attempt straight to a live worker, recording nothing. Agent workers get the text
+   * typed into their PTY (and, for a reply-able message, the reply instructions); an embedded-agent worker is activated on
    * delivery. Never throws: failures are the return value.
    */
   private async attemptLiveDelivery(
@@ -1468,7 +1468,7 @@ export class SessionManager {
       return { ok: false, error: `Worker ${workerId} not found in session ${sessionId}`, reason: 'not-found' };
     }
 
-    if (isPtyBackedWorker(worker)) {
+    if (worker.type === 'agent') {
       // The delayed Enter goes to the terminal that took the text, or nowhere.
       let tookText: unknown = null;
       const writeInput = (data: string): boolean => {
@@ -1782,9 +1782,10 @@ export class SessionManager {
     const heldWorkerIds = new Set(held.map((hold) => hold.workerId));
     // A row the outbox owns was recorded in this server run (also while the resume hold was up): the
     // outbox delivers it as itself, so it is no part of the paused-session digest.
-    const rows = (await repository.listBySession(sessionId)).filter(
+    const stored = (await repository.listBySession(sessionId)).filter(
       (row) => !heldWorkerIds.has(row.workerId) && !this.notificationOutbox?.owns(row.id),
     );
+    const rows = await this.discardRowsForIncapableWorkers(sessionId, live, stored);
     if (rows.length === 0) return;
 
     const entries: PausedDigestEntry[] = [];
@@ -1850,6 +1851,32 @@ export class SessionManager {
       }
     }
     logger.info({ sessionId, count: rows.length, path: readMorePath }, 'Flushed deferred notifications');
+  }
+
+  /**
+   * Delete the stored rows of workers that are in the session but may not receive notifications, and
+   * return the others. A row whose worker is no longer in the session is returned unchanged.
+   */
+  private async discardRowsForIncapableWorkers(
+    sessionId: string,
+    live: InternalSession,
+    rows: DeferredWorkerNotificationRecord[],
+  ): Promise<DeferredWorkerNotificationRecord[]> {
+    const incapableIds = new Set(
+      [...live.workers.values()]
+        .filter((w) => !canReceiveNotifications(this.workerManager.toPublicWorker(w)))
+        .map((w) => w.id),
+    );
+    const discarded = rows.filter((row) => incapableIds.has(row.workerId));
+    if (discarded.length === 0) return rows;
+    const context = { sessionId, count: discarded.length, workerIds: [...new Set(discarded.map((row) => row.workerId))] };
+    try {
+      await this.deferredNotificationRepository?.deleteByIds(discarded.map((row) => row.id));
+      logger.info(context, 'Discarded stored notifications of workers that cannot receive them');
+    } catch (err) {
+      logger.warn({ ...context, err }, 'Could not delete stored notifications of workers that cannot receive them');
+    }
+    return rows.filter((row) => !incapableIds.has(row.workerId));
   }
 
   /** Forward a cancel command to an embedded-agent worker's loop. */

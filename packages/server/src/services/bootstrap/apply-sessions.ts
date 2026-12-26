@@ -11,7 +11,7 @@
  * Every reason in a report is a fixed phrase naming keys at most (R9): a prompt, an action or the
  * details of a git error never reach a log line from here.
  */
-import { canReceiveSessionMessages } from '@agent-console/shared';
+import { canReceiveNotifications } from '@agent-console/shared';
 import type { Repository, Session } from '@agent-console/shared';
 import { createLogger } from '../../lib/logger.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
@@ -275,7 +275,7 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
       ctx.logger.info(fields, 'Bootstrap: restart prompt skipped, session is not running');
       return { restartPromptSkipped: true };
     }
-    const worker = live.workers.find(canReceiveSessionMessages);
+    const worker = live.workers.find(canReceiveNotifications);
     if (worker === undefined) return failed({ reason: 'session has no agent worker' });
     const delivered = await notices.deliverRestartNotice(sessionId, worker.id, node.key, content);
     if (!delivered.ok) return failed({ reason: 'the notice was refused' });
@@ -370,7 +370,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     if (live === undefined) {
       return sessionResult(key, 'deferred', { reason: 'parent session is not running' });
     }
-    const agentWorker = live.workers.find(canReceiveSessionMessages);
+    const agentWorker = live.workers.find(canReceiveNotifications);
     if (agentWorker === undefined) {
       return sessionResult(key, 'failed', { reason: 'parent session has no agent worker' });
     }
@@ -498,7 +498,7 @@ async function applyTimer(
   if (live === undefined) {
     return result('timer', key, 'deferred', { reason: 'session is not running' });
   }
-  const agentWorker = live.workers.find(canReceiveSessionMessages);
+  const agentWorker = live.workers.find(canReceiveNotifications);
   if (agentWorker === undefined) {
     return result('timer', key, 'failed', { reason: 'session has no agent worker' });
   }

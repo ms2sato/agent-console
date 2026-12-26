@@ -105,11 +105,12 @@ describe('SessionManager created by a test is disposed after it', () => {
       worktreeId: 'branch-leak',
       agentId: 'claude-code',
     });
-    const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-    const internalTerminal = manager.getWorker(session.id, terminal.id);
-    if (!internalTerminal || !('pty' in internalTerminal)) throw new Error('not a PTY worker');
-    internalTerminal.pty = null;
-    expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('LEAK'))).toEqual({ ok: true, queued: true });
+    // An agent worker without a terminal: the notice waits in the outbox.
+    const refused = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Refused' }))!;
+    const internalRefused = manager.getWorker(session.id, refused.id);
+    if (!internalRefused || !('pty' in internalRefused)) throw new Error('not a PTY worker');
+    internalRefused.pty = null;
+    expect(await manager.deliverWorkerNotification(session.id, refused.id, timerParams('LEAK'))).toEqual({ ok: true, queued: true });
 
     const outbox = (manager as unknown as { notificationOutbox: NotificationOutbox }).notificationOutbox;
     expect(outbox.pendingRetryCount()).toBeGreaterThan(0);

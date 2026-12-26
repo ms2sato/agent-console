@@ -36,7 +36,7 @@ export interface ProcessOutputRouterDeps {
   /**
    * Deliver a notification to the calling worker via the shared delivery
    * seam ({@link SessionManager.deliverWorkerNotification}) -- a PTY write
-   * for agent/terminal workers, or a queued turn for embedded-agent
+   * for agent workers, or a queued turn for embedded-agent
    * workers.
    */
   deliverNotification: (

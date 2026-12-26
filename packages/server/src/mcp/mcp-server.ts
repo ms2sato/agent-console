@@ -94,8 +94,6 @@ import type {
   EmbeddedAgentSandboxResolution,
 } from '@agent-console/shared';
 import {
-  isPtyBackedWorker,
-  canReceiveSessionMessages,
   canReceiveNotifications,
   CreateBookmarkRequestSchema,
   CreateTodoRequestSchema,
@@ -111,6 +109,7 @@ import {
 } from '@agent-console/shared';
 import { resolvePermissionDecisions } from '../lib/mcp-server-permissions.js';
 import { canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
+import { notificationTargetRefusal } from '../lib/worker-refusal-messages.js';
 import type { SharedAccountRegistry } from '../services/shared-account-registry.js';
 
 const logger = createLogger('mcp');
@@ -1214,14 +1213,14 @@ export function createMcpApp(deps: McpDependencies): Hono {
           if (!worker) {
             return errorResult(`Worker ${toWorkerId} not found in session ${toSessionId}`);
           }
-          if (!isPtyBackedWorker(worker) && !canReceiveSessionMessages(worker)) {
+          if (!canReceiveNotifications(worker)) {
             return errorResult(
-              `Worker ${toWorkerId} in session ${toSessionId} cannot receive inbound messages: requires a PTY-backed worker (agent/terminal) or an embedded-agent worker`,
+              `Worker ${toWorkerId} in session ${toSessionId} cannot receive inbound messages: requires an agent or embedded-agent worker`,
             );
           }
           resolvedWorkerId = toWorkerId;
         } else {
-          const agentWorkers = targetSession.workers.filter(canReceiveSessionMessages);
+          const agentWorkers = targetSession.workers.filter(canReceiveNotifications);
           if (agentWorkers.length === 0) {
             return errorResult(`Session ${toSessionId} has no agent workers`);
           }
@@ -1607,7 +1606,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         if (!parentWorker) {
           return errorResult(`Parent worker not found in session ${parentSessionId}: ${parentWorkerId}`);
         }
-        if (!canReceiveSessionMessages(parentWorker)) {
+        if (!canReceiveNotifications(parentWorker)) {
           return errorResult(
             `Parent worker ${parentWorkerId} cannot receive session messages (type: ${parentWorker.type})`,
           );
@@ -2215,9 +2214,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'Create a periodic timer that sends notifications to a worker at specified intervals. ' +
       'Use this to set up recurring callbacks for monitoring tasks, checking CI status, etc. ' +
       'Give fireAt instead of intervalSeconds for a one-shot timer that fires once at that date and time and is then removed. ' +
-      'The worker can be an agent, terminal, or embedded-agent worker. ' +
+      'The worker can be an agent or embedded-agent worker. ' +
       'The timer fires an [internal:timer] notification on each tick -- delivered as a PTY write for ' +
-      'agent/terminal workers, or as a queued turn for embedded-agent workers. ' +
+      'agent workers, or as a queued turn for embedded-agent workers. ' +
       'Not for waiting on `run_process` output -- that always arrives on its own. ' +
       `Refused while this session has a running run_process and intervalSeconds is under ${RUN_PROCESS_WAKEUP_REFUSAL_BELOW_SECONDS} and no backoffFactor above 1: that process wakes you itself. ` +
       'One standing timer per delegate; call `list_timers` first. ' +
@@ -2309,7 +2308,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         if (!canReceiveNotifications(worker)) {
           return errorResult(
-            `Worker ${workerId} in session ${sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(workerId, sessionId),
           );
         }
 
@@ -2441,7 +2440,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
     'create_conditional_wakeup',
     'Create a conditional wakeup that checks a shell command at intervals and sends notification only when the condition becomes true (exit 0) or timeout is reached. ' +
       'Silent polling preserves LLM context windows by avoiding unnecessary notifications. ' +
-      'The worker can be an agent, terminal, or embedded-agent worker. ' +
+      'The worker can be an agent or embedded-agent worker. ' +
       'Returns a wakeup ID for cancellation. The wakeup auto-stops after sending one notification. ' +
       'Suspended while the session is paused; resumed with the remaining wait. ' +
       'It survives a server restart. ' +
@@ -2508,7 +2507,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         if (!canReceiveNotifications(worker)) {
           return errorResult(
-            `Worker ${workerId} in session ${sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(workerId, sessionId),
           );
         }
 
@@ -2672,7 +2671,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'A process that finishes within 5 seconds returns its output and exit code HERE, in this result, and sends no further turn, unless its output passes 60 KB inside the window, in which case it is delivered as turns like a longer process. ' +
       'A longer process reports back on its own as new turns: its output as it runs, then an exit notice -- or a timeout notice if it runs past timeoutSeconds (default 600), in which case it is killed. ' +
       'The script can drive a workflow via STDOUT and block on STDIN waiting for responses via write_process_response. ' +
-      'The worker can be an agent, terminal, or embedded-agent worker. ' +
+      'The worker can be an agent or embedded-agent worker. ' +
       'Set outputMode="message" to keep long-paragraph script I/O out of the calling agent\'s conversation; ' +
       'a process that finishes within 5 seconds still returns its output in this result in that mode (up to 60 KB), because it is your own call and not a conversation turn. ' +
       'Processes are volatile and will not survive server restarts.',
@@ -2705,7 +2704,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         .describe(
           'Routing mode for script I/O. ' +
             '"pty" (default): script stdout is delivered as an [internal:process] notification with full content -- ' +
-            'a PTY write for agent/terminal workers, or a queued turn for embedded-agent workers. ' +
+            'a PTY write for agent workers, or a queued turn for embedded-agent workers. ' +
             '"message": script stdout and write_process_response content are routed via inter-session message files ' +
             '(toSessionId/toWorkerId match this run_process call); the worker receives only a brief notification with ' +
             'the message file path and byte count. ' +
@@ -2747,7 +2746,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         if (!canReceiveNotifications(worker)) {
           return errorResult(
-            `Worker ${workerId} in session ${sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(workerId, sessionId),
           );
         }
 
@@ -3788,7 +3787,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         if (!canReceiveNotifications(worker)) {
           return errorResult(
-            `Worker ${workerId} in session ${sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(workerId, sessionId),
           );
         }
 
@@ -4175,7 +4174,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         }
         if (!canReceiveNotifications(worker)) {
           return errorResult(
-            `Worker ${workerId} in session ${sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(workerId, sessionId),
           );
         }
 

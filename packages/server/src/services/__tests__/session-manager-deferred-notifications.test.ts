@@ -10,7 +10,6 @@ import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests_
 import {
   buildPersistedAgentWorker,
   buildPersistedGitDiffWorker,
-  buildPersistedTerminalWorker,
   buildPersistedWorktreeSession,
 } from '../../__tests__/utils/build-test-data.js';
 import { createTestSessionRepository } from '../../__tests__/utils/test-session-repository.js';
@@ -217,6 +216,36 @@ describe('SessionManager: notifications deferred while a session is paused or pa
   }
 
   describe('the delivery seam', () => {
+    it('a live session: types into an agent worker; a terminal worker is unsupported-worker and gets nothing, reply instructions included', async () => {
+      // A zero readiness floor: the agent's terminal takes the notice at once.
+      const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
+      const sender = await createSession(manager);
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const ptyOfWorker = (workerId: string) => {
+        const internal = manager.getWorker(session.id, workerId);
+        const found = ptyFactory.instances.find((p) => internal && 'pty' in internal && p === internal.pty);
+        if (!found) throw new Error('no PTY');
+        return found;
+      };
+      const terminalBefore = ptyOfWorker(terminal.id).writtenData.length;
+
+      const refused = await manager.deliverWorkerNotification(session.id, terminal.id, messageParams(), {
+        replyToSessionId: sender.id,
+      });
+      const accepted = await manager.deliverWorkerNotification(session.id, agent.id, messageParams(), {
+        replyToSessionId: sender.id,
+      });
+
+      expect(refused).toMatchObject({ ok: false, reason: 'unsupported-worker' });
+      expect(accepted).toEqual({ ok: true });
+      await settle();
+      expect(ptyOfWorker(terminal.id).writtenData.length).toBe(terminalBefore);
+      expect(ptyOfWorker(agent.id).writtenData.join('')).toContain('[internal:message]');
+      expect(await rowsOf(session.id)).toHaveLength(0);
+    });
+
     it('a paused session: an internal-message to its agent worker is stored with sender and source, and reported deferred', async () => {
       const { manager } = await setup();
       const target = await createSession(manager);
@@ -300,16 +329,29 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect((await rowsOf(parent.id)).map((r) => r.kind)).toEqual(['internal-worker-interrupted']);
     });
 
-    it('a paused session: a terminal worker and an embedded-agent worker are deferral targets too', async () => {
+    it('a paused session: an agent worker and an embedded-agent worker are deferral targets too', async () => {
       const { manager } = await setup();
       const session = await createSession(manager, 'embedded');
-      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const agent = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
       const embedded = workerOfType(session, 'embedded-agent');
       await manager.pauseSession(session.id);
 
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, messageParams())).toEqual({ ok: true, deferred: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams())).toEqual({ ok: true, deferred: true });
       expect(await manager.deliverWorkerNotification(session.id, embedded.id, messageParams())).toEqual({ ok: true, deferred: true });
-      expect((await rowsOf(session.id)).map((r) => r.workerId).sort()).toEqual([terminal.id, embedded.id].sort());
+      expect((await rowsOf(session.id)).map((r) => r.workerId).sort()).toEqual([agent.id, embedded.id].sort());
+    });
+
+    it('a paused session: a terminal worker is not a deferral target and nothing is stored', async () => {
+      const { manager } = await setup();
+      const session = await createSession(manager);
+      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      await manager.pauseSession(session.id);
+
+      expect(await manager.deliverWorkerNotification(session.id, terminal.id, messageParams())).toMatchObject({
+        ok: false,
+        reason: 'not-found',
+      });
+      expect(await rowsOf(session.id)).toHaveLength(0);
     });
 
     it('a paused session: internal-timer is not stored, fails not-found and warns once naming the kind', async () => {
@@ -687,8 +729,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       spyOn(manager, 'waitForWorkerReady').mockResolvedValue();
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-      return { session, agent, terminal };
+      const second = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
+      return { session, agent, second };
     }
 
     // Mutation: dropping the outbox-ownership filter of the flush fails this test, "only notices recorded
@@ -747,11 +789,11 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const second = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
       await manager.pauseSession(session.id);
       const held = await resumeHeld(manager, session.id);
       try {
-        for (const [workerId, file] of [[agent.id, '/messages/one.md'], [agent.id, '/messages/two.md'], [terminal.id, '/messages/three.md']]) {
+        for (const [workerId, file] of [[agent.id, '/messages/one.md'], [agent.id, '/messages/two.md'], [second.id, '/messages/three.md']]) {
           expect(await manager.deliverWorkerNotification(session.id, workerId, messageParams(file)))
             .toEqual({ ok: true, queued: true });
         }
@@ -806,8 +848,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
     it('delivers exactly one internal-paused-digest per worker, in worker order, never one per row', async () => {
       const { manager } = await setup();
-      const { session, agent, terminal } = await twoWorkerSession(manager);
-      await store(session.id, terminal.id, '2026-01-01T00:00:01.000Z');
+      const { session, agent, second } = await twoWorkerSession(manager);
+      await store(session.id, second.id, '2026-01-01T00:00:01.000Z');
       await store(session.id, agent.id, '2026-01-01T00:00:02.000Z');
       await store(session.id, agent.id, '2026-01-01T00:00:03.000Z');
       await store(session.id, agent.id, '2026-01-01T00:00:04.000Z');
@@ -817,7 +859,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       expect(calls.map((c) => [c.workerId, c.params.kind])).toEqual([
         [agent.id, 'internal-paused-digest'],
-        [terminal.id, 'internal-paused-digest'],
+        [second.id, 'internal-paused-digest'],
       ]);
       expect(calls.map((c) => (c.params.fields as { count: string }).count)).toEqual(['3', '1']);
       expect(await rowsOf(session.id)).toHaveLength(0);
@@ -837,10 +879,10 @@ describe('SessionManager: notifications deferred while a session is paused or pa
         },
       };
       const { manager } = await setup({ deferredRepository: recording });
-      const { session, agent, terminal } = await twoWorkerSession(manager);
+      const { session, agent, second } = await twoWorkerSession(manager);
       deferredDir = manager.getPathResolverForSessionId(session.id)!.getDeferredDir();
       await store(session.id, agent.id, '2026-01-01T00:00:02.000Z');
-      await store(session.id, terminal.id, '2026-01-01T00:00:03.000Z');
+      await store(session.id, second.id, '2026-01-01T00:00:03.000Z');
       const { calls } = fakeSeam(manager);
 
       await manager.flushDeferredNotifications(session.id, '2026-01-01T00:00:00.000Z');
@@ -960,15 +1002,15 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect(fs.existsSync(manager.getPathResolverForSessionId(session.id)!.getDeferredDir())).toBe(false);
     });
 
-    it('delivers to an agent PTY worker only after it is ready, and does not wait for a terminal worker', async () => {
+    it('delivers to an agent PTY worker only after it is ready, and does not wait for an embedded-agent worker', async () => {
       const { manager } = await setup();
       const { session, agent, inject, output } = await pendingInjectionAgent(manager);
-      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const embedded = (await manager.createWorker(session.id, { type: 'embedded-agent', embeddedAgentId: EMBEDDED_DEF.id, name: 'Embedded' }))!;
       await store(session.id, agent.id, '2026-01-01T00:00:02.000Z');
-      await store(session.id, terminal.id, '2026-01-01T00:00:03.000Z');
+      await store(session.id, embedded.id, '2026-01-01T00:00:03.000Z');
       const order: string[] = [];
       spyOn(manager, 'deliverWorkerNotification').mockImplementation(async (_s, workerId) => {
-        order.push(`deliver:${workerId === agent.id ? 'agent' : 'terminal'}`);
+        order.push(`deliver:${workerId === agent.id ? 'agent' : 'embedded'}`);
         return { ok: true };
       });
       const flush = manager.flushDeferredNotifications(session.id);
@@ -980,14 +1022,13 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       output(TEST_READINESS.minOutputBytes);
       order.push('ready');
       await flush;
-      expect(order).toEqual(['ready', 'deliver:agent', 'deliver:terminal']);
+      expect(order).toEqual(['ready', 'deliver:agent', 'deliver:embedded']);
     });
 
-    it('a session whose only capable workers are a terminal and an embedded agent needs no activity: the flush completes at once', async () => {
+    it('a session whose only capable worker is an embedded agent needs no activity: the flush completes at once', async () => {
       const { manager } = await setup();
       const session = await createSession(manager, 'embedded');
-      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-      await store(session.id, terminal.id, '2026-01-01T00:00:03.000Z');
+      await store(session.id, workerOfType(session, 'embedded-agent').id, '2026-01-01T00:00:03.000Z');
       const { calls } = fakeSeam(manager);
 
       await manager.flushDeferredNotifications(session.id);
@@ -995,7 +1036,33 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect(calls).toHaveLength(1);
     });
 
-    it('a terminal-only session needs no idle: the flush completes without any activity event', async () => {
+    it('discards the stored rows of a terminal worker: no digest entry, none in the read-more file, one log line without params', async () => {
+      const { manager } = await setup();
+      const { session, agent } = await twoWorkerSession(manager);
+      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      await store(session.id, terminal.id, '2026-01-01T00:00:01.000Z');
+      await store(session.id, terminal.id, '2026-01-01T00:00:02.000Z');
+      await store(session.id, agent.id, '2026-01-01T00:00:03.000Z');
+      const { calls } = fakeSeam(manager);
+      const infoSpy = spyOn(rootLogger, 'info');
+      infoSpy.mockClear();
+      try {
+        await manager.flushDeferredNotifications(session.id);
+
+        expect(calls.map((c) => [c.workerId, (c.params.fields as { count: string }).count])).toEqual([[agent.id, '1']]);
+        const readMore = fs.readFileSync((calls[0].params.fields as { path: string }).path, 'utf-8');
+        expect(readMore).toContain('/messages/2026-01-01T00:00:03.000Z.md');
+        expect(readMore).not.toContain('/messages/2026-01-01T00:00:01.000Z.md');
+        expect(readMore).not.toContain('/messages/2026-01-01T00:00:02.000Z.md');
+        expect(await rowsOf(session.id)).toHaveLength(0);
+        const lines = infoSpy.mock.calls.filter((c) => String(c[1]).startsWith('Discarded stored notifications'));
+        expect(lines.map((c) => c[0] as unknown)).toEqual([{ sessionId: session.id, count: 2, workerIds: [terminal.id] }]);
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
+
+    it('a terminal-only session: the flush completes without any activity, delivers nothing and removes the row', async () => {
       const { manager } = await setup();
       manager.setGlobalActivityCallback(() => {});
       const session = await createSession(manager);
@@ -1006,7 +1073,9 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       await manager.flushDeferredNotifications(session.id);
 
-      expect(calls).toHaveLength(1);
+      expect(calls).toHaveLength(0);
+      expect(await rowsOf(session.id)).toHaveLength(0);
+      expect(fs.existsSync(manager.getPathResolverForSessionId(session.id)!.getDeferredDir())).toBe(false);
     });
 
     it('leaves the rows when a pause begins while it waits for readiness', async () => {
@@ -1165,7 +1234,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  it('delivers one digest to a terminal worker of an auto-resumed session and removes the rows', async () => {
+  it('delivers one digest to an agent worker of an auto-resumed session and removes the rows', async () => {
     // A server pid that is not alive: the session is picked up for auto-resume.
     fs.writeFileSync(
       `${TEST_CONFIG_DIR}/sessions.json`,
@@ -1177,7 +1246,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
           dataScope: 'repository',
           dataScopeSlug: 'test-repo',
           serverPid: 424242,
-          workers: [buildPersistedTerminalWorker({ id: 'boot-terminal', pid: 1 })],
+          workers: [buildPersistedAgentWorker({ id: 'boot-agent', pid: 1 })],
         }),
       ]),
     );
@@ -1185,7 +1254,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
     await repository.insert({
       id: 'r1',
       sessionId: 'boot-session',
-      workerId: 'boot-terminal',
+      workerId: 'boot-agent',
       kind: 'internal-message',
       sourceId: '/messages/m.md',
       paramsJson: JSON.stringify(messageParams('/messages/m.md')),
@@ -1204,6 +1273,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: makeRepositoryEnvLookup({ mapping: () => ({ name: 'test-repo', path: '/test/repo' }) }),
       pathExists: async () => true,
+      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 150 },
     });
 
     // The row predates this server run, so no outbox owns it: it belongs to the startup digest.

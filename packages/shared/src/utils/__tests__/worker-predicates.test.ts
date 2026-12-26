@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { isPtyBackedWorker, canReceiveSessionMessages, canReceiveNotifications } from '../worker-predicates.js';
+import { isPtyBackedWorker, canReceiveNotifications } from '../worker-predicates.js';
 import type {
   AgentWorker,
   TerminalWorker,
@@ -84,55 +84,13 @@ describe('isPtyBackedWorker', () => {
   });
 });
 
-describe('canReceiveSessionMessages', () => {
-  it('returns true for an agent worker', () => {
-    expect(canReceiveSessionMessages(agentWorker)).toBe(true);
-  });
-
-  it('returns false for a terminal worker', () => {
-    expect(canReceiveSessionMessages(terminalWorker)).toBe(false);
-  });
-
-  it('returns false for a git-diff worker', () => {
-    expect(canReceiveSessionMessages(gitDiffWorker)).toBe(false);
-  });
-
-  it('returns false for a file-viewer worker (not a target)', () => {
-    expect(canReceiveSessionMessages(fileViewerWorker)).toBe(false);
-  });
-
-  it('returns true for an embedded-agent worker (Issue #1260 PR-2)', () => {
-    expect(canReceiveSessionMessages(embeddedAgentWorker)).toBe(true);
-  });
-
-  it('narrows to an agent worker with an agentId field', () => {
-    const w = agentWorker as AgentWorker | TerminalWorker | GitDiffWorker;
-    if (canReceiveSessionMessages(w)) {
-      // Type narrowing: `agentId` exists only on AgentWorker.
-      expect(w.agentId).toBe('claude-code-builtin');
-    } else {
-      throw new Error('expected agent worker to receive session messages');
-    }
-  });
-
-  it('narrows to an embedded-agent worker with an embeddedAgentId field', () => {
-    const w = embeddedAgentWorker as AgentWorker | TerminalWorker | GitDiffWorker | EmbeddedAgentWorker;
-    if (canReceiveSessionMessages(w) && w.type === 'embedded-agent') {
-      // Type narrowing: `embeddedAgentId` exists only on EmbeddedAgentWorker.
-      expect(w.embeddedAgentId).toBe('def-1');
-    } else {
-      throw new Error('expected embedded-agent worker to receive session messages');
-    }
-  });
-});
-
 describe('canReceiveNotifications', () => {
   it('returns true for an agent worker', () => {
     expect(canReceiveNotifications(agentWorker)).toBe(true);
   });
 
-  it('returns true for a terminal worker', () => {
-    expect(canReceiveNotifications(terminalWorker)).toBe(true);
+  it('returns false for a terminal worker (nothing is typed into a plain terminal, Issue #2492)', () => {
+    expect(canReceiveNotifications(terminalWorker)).toBe(false);
   });
 
   it('returns true for an embedded-agent worker (notification-target parity, Issue #1574)', () => {
@@ -145,6 +103,16 @@ describe('canReceiveNotifications', () => {
 
   it('returns false for a file-viewer worker (not a target)', () => {
     expect(canReceiveNotifications(fileViewerWorker)).toBe(false);
+  });
+
+  it('narrows to an agent worker with an agentId field', () => {
+    const w = agentWorker as AgentWorker | TerminalWorker | GitDiffWorker;
+    if (canReceiveNotifications(w)) {
+      // Type narrowing: `agentId` exists only on AgentWorker.
+      expect(w.agentId).toBe('claude-code-builtin');
+    } else {
+      throw new Error('expected agent worker to receive notifications');
+    }
   });
 
   it('narrows to an embedded-agent worker with an embeddedAgentId field', () => {

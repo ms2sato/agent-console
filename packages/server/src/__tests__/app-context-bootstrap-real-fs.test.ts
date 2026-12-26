@@ -5,7 +5,7 @@
  * invocation listed in `package.json`, and call `assertRealFs` first.
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createAppContext, createTestContext, shutdownAppContext, type AppContext } from '../app-context.js';
@@ -15,7 +15,12 @@ import { assertRealFs } from './utils/memfs-detection.js';
 import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.js';
 import { SqliteConditionalWakeupRepository } from '../repositories/sqlite-conditional-wakeup-repository.js';
 import { SqliteUserRepository } from '../repositories/sqlite-user-repository.js';
-import { buildPersistedAgentWorker, buildPersistedWorktreeSession } from './utils/build-test-data.js';
+import {
+  buildPersistedAgentWorker,
+  buildPersistedQuickSession,
+  buildPersistedTerminalWorker,
+  buildPersistedWorktreeSession,
+} from './utils/build-test-data.js';
 
 // Above the 5 s default: full boots on a real disk plus child processes (one case measured 1.4 to 3.3 s under ordinary load).
 const BOOT_TIMEOUT_MS = 30_000;
@@ -233,5 +238,68 @@ describe('conditional wakeup restore (createAppContext)', () => {
 
     expect(appContext.conditionalWakeupManager.listWakeups('owned-session').map((w) => w.id)).toEqual(['current']);
     expect(appContext.conditionalWakeupManager.listWakeups('orphaned-session')).toEqual([]);
+  }, BOOT_TIMEOUT_MS);
+
+  it('a restored wakeup naming a plain terminal is refused at completion: nothing typed, row gone', async () => {
+    // Resuming writes the worker's output under the config dir, which must exist.
+    await mkdir(path.join(workDir, 'agent-console-home'), { recursive: true });
+    const dbPath = path.join(workDir, 'terminal.db');
+    const first = await createAppContext({ dbPath });
+    appContext = first;
+    await first.sessionRepository.save(
+      buildPersistedQuickSession({
+        id: 'terminal-session',
+        locationPath: workDir,
+        serverPid: null,
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        workers: [buildPersistedTerminalWorker({ id: 't1' })],
+      }),
+    );
+    // Written straight to the table: creation now refuses a terminal target.
+    await new SqliteConditionalWakeupRepository(first.db).insert({
+      id: 'terminal-wakeup',
+      sessionId: 'terminal-session',
+      workerId: 't1',
+      intervalSeconds: 30,
+      conditionScript: 'exit 0',
+      onTrueMessage: 'done',
+      timeoutSeconds: null,
+      onTimeoutMessage: null,
+      timeoutDeadlineAt: null,
+      timeoutRemainingMs: null,
+      requestUsername: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    await shutdownAppContext(first);
+    appContext = null;
+
+    appContext = await createAppContext({ dbPath });
+    const { sessionManager, db } = appContext;
+    const delivery = spyOn(sessionManager, 'deliverWorkerNotification');
+    try {
+      expect(await sessionManager.resumeSession('terminal-session')).not.toBeNull();
+      const worker = sessionManager.getWorker('terminal-session', 't1');
+      if (worker?.type !== 'terminal' || !worker.pty) throw new Error('the terminal worker has no PTY');
+      const write = spyOn(worker.pty, 'write');
+
+      const rows = () => new SqliteConditionalWakeupRepository(db).findAll();
+      const deadline = Date.now() + BOOT_TIMEOUT_MS / 2;
+      while ((await rows()).length > 0 && Date.now() < deadline) await Bun.sleep(20);
+
+      expect(await rows()).toEqual([]);
+      expect(delivery).toHaveBeenCalledTimes(1);
+      // The completion, not the notice for a row that could not be restored, which is refused the same way.
+      expect(delivery.mock.calls[0]![2].fields).toMatchObject({ wakeupId: 'terminal-wakeup', status: 'completed_true' });
+      const result = await delivery.mock.results[0]!.value;
+      expect(write).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false, reason: 'unsupported-worker' });
+      // The spy does see what reaches this terminal.
+      sessionManager.writeWorkerInput('terminal-session', 't1', '\n');
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      delivery.mockRestore();
+      // shutdownAppContext does not end PTY workers.
+      await sessionManager.deleteSession('terminal-session');
+    }
   }, BOOT_TIMEOUT_MS);
 });
