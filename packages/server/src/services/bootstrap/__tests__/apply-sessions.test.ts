@@ -1020,6 +1020,14 @@ describe('runBootstrapSessions', () => {
       expect(await bindingOf('timer', 'watch/hourly')).toBeNull();
     });
 
+    it('a timer skips a plain terminal and goes to the embedded-agent worker', async () => {
+      world.newSessionWorkers = [{ type: 'terminal' }, { type: 'embedded-agent' }];
+
+      await run([withTimer()]);
+
+      expect(timers.listTimers()[0]).toMatchObject({ workerId: 'session-1-w1' });
+    });
+
     it('a session with no agent worker fails the timer entry', async () => {
       world.newSessionWorkers = [{ type: 'terminal' }];
 
