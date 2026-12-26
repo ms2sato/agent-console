@@ -29,6 +29,12 @@ import {
 } from '../mcp/mcp-tool-policy.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import { resolveEmbeddedAgentSandboxConfig } from './embedded-agent-sandbox-config.js';
+import type {
+  ConditionalWakeupRecord,
+  ConditionalWakeupRepository,
+} from '../repositories/conditional-wakeup-repository.js';
+import type { OnceDeliveryOutcome } from './timer-manager.js';
+import { SessionConversionConflictError, SessionDeletingError } from '../lib/errors.js';
 
 const logger = createLogger('conditional-wakeup-manager');
 
@@ -55,7 +61,29 @@ export interface ConditionalWakeupSession extends EmbeddedToolPolicySession {
  */
 export interface ConditionalWakeupSessionManager extends EmbeddedToolPolicySessionManager {
   getSession(sessionId: string): ConditionalWakeupSession | undefined;
+  isDeleting(sessionId: string): boolean;
+  isPausing(sessionId: string): boolean;
+  /** Whether an ownership conversion holds the session's lifecycle lock. */
+  isConverting(sessionId: string): boolean;
 }
+
+/**
+ * What `onWakeup` is told. `lost` is a server-internal status for a persisted
+ * wakeup that could not be restored; it is not part of the shared union.
+ */
+export type ConditionalWakeupNotice = Omit<ConditionalWakeupInfo, 'status'> & {
+  status: ConditionalWakeupInfo['status'] | 'lost';
+  notificationMessage: string;
+};
+
+/**
+ * Deliver a notice. `retry` keeps the persisted row, so the next start repeats
+ * the notification; `delivered` and `gone` remove it.
+ */
+export type ConditionalWakeupListener = (notice: ConditionalWakeupNotice) => Promise<OnceDeliveryOutcome>;
+
+export const LOST_WAKEUP_MESSAGE =
+  'This conditional wakeup could not be restored after the server restarted. Create it again if you still need it.';
 
 /**
  * Read every chunk from `stream` and discard it. Returns when the stream
@@ -199,7 +227,8 @@ interface CurrentProcessRecord {
 
 interface StoredWakeup {
   info: ConditionalWakeupInfo;
-  handle: ReturnType<typeof setInterval>;
+  /** Absent for a wakeup that is suspended or running its one due check. */
+  handle?: ReturnType<typeof setInterval>;
   timeoutHandle?: ReturnType<typeof setTimeout>;
   currentProcess?: CurrentProcessRecord;
   /**
@@ -251,7 +280,20 @@ interface StoredWakeup {
 export class ConditionalWakeupManager {
   private wakeups = new Map<string, StoredWakeup>();
   private countChangeListener?: (sessionId: string) => void;
-  private onWakeup: (wakeup: ConditionalWakeupInfo) => void;
+  private onWakeup: ConditionalWakeupListener;
+  private repository: ConditionalWakeupRepository | null;
+  /** Creates whose row insert is pending, per session; they count toward the cap. */
+  private creating = new Map<string, number>();
+  /** Bumped by `deleteWakeupsBySession`, so a pending create can tell it ran. */
+  private sessionDeleteEpochs = new Map<string, number>();
+  /** Unrestorable rows of sessions that were not live at restore; reported on resume. */
+  private unreportedLost = new Map<string, ConditionalWakeupRecord>();
+  /** Process-tree cleanups of completed wakeups that already left `wakeups`. */
+  private draining = new Set<{ sessionId: string; done: Promise<void> }>();
+  /** Row updates and deletes, applied in the order they were requested. */
+  private writes: Promise<void> = Promise.resolve();
+  private restored = false;
+  private disposed = false;
   /**
    * Long-lived elevated-spawn helper. Routes the underlying `Bun.spawn`
    * through `sudo -u <user> -i sh -c ...` when the requesting user differs
@@ -296,7 +338,7 @@ export class ConditionalWakeupManager {
   private processTreeTerminationBoundMs: number;
 
   constructor(
-    onWakeup: (wakeup: ConditionalWakeupInfo) => void,
+    onWakeup: ConditionalWakeupListener,
     spawnAsUserFn: SpawnAsUserFn = spawnAsUser,
     sessionManager?: ConditionalWakeupSessionManager,
     repositoryManager?: EmbeddedToolPolicyRepositoryManager,
@@ -329,7 +371,10 @@ export class ConditionalWakeupManager {
       sigtermGraceMs?: number;
       terminationBoundMs?: number;
     } = {},
+    /** Without one the wakeups are held in memory only (tests). */
+    repository: ConditionalWakeupRepository | null = null,
   ) {
+    this.repository = repository;
     this.onWakeup = onWakeup;
     this.spawnAsUserFn = spawnAsUserFn;
     this.sessionManager = sessionManager;
@@ -459,7 +504,11 @@ export class ConditionalWakeupManager {
     this.sandboxSettingsCheck = check;
   }
 
-  createWakeup(params: {
+  /**
+   * Persist the wakeup, then arm it. A failed insert rejects and arms nothing.
+   * The session is checked again after the insert; see `recheckAfterInsert`.
+   */
+  async createWakeup(params: {
     sessionId: string;
     workerId: string;
     intervalSeconds: number;
@@ -474,7 +523,9 @@ export class ConditionalWakeupManager {
      * session's `createdBy`.
      */
     requestUsername?: string | null;
-  }): ConditionalWakeupInfo {
+    /** The session owner `requestUsername` was resolved from. */
+    ownerUserId?: string;
+  }): Promise<ConditionalWakeupInfo> {
     const {
       sessionId,
       workerId,
@@ -484,6 +535,7 @@ export class ConditionalWakeupManager {
       timeoutSeconds,
       onTimeoutMessage,
       requestUsername,
+      ownerUserId,
     } = params;
 
     if (intervalSeconds < MIN_INTERVAL_SECONDS) {
@@ -497,7 +549,8 @@ export class ConditionalWakeupManager {
       );
     }
 
-    const sessionWakeupCount = this.listWakeups(sessionId).filter(
+    const pending = this.creating.get(sessionId) ?? 0;
+    const sessionWakeupCount = pending + this.listWakeups(sessionId).filter(
       w => w.status === 'running' || w.status === 'suspended'
     ).length;
     if (sessionWakeupCount >= MAX_WAKEUPS_PER_SESSION) {
@@ -521,26 +574,53 @@ export class ConditionalWakeupManager {
       checkCount: 0,
       status: 'running',
     };
+    const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : undefined;
+    const epoch = this.sessionDeleteEpochs.get(sessionId) ?? 0;
 
-    const handle = setInterval(() => {
-      this.checkCondition(id);
-    }, intervalSeconds * 1000);
-
-    const stored: StoredWakeup = { info, handle, checking: false, epoch: 0, requestUsername };
-
-    // Set up timeout if specified
-    if (timeoutSeconds) {
-      const timeoutHandle = setTimeout(() => {
-        // Fire-and-forget: a `setTimeout` callback has no caller to await.
-        // Errors are logged rather than left as an unhandled rejection.
-        this.handleTimeout(id).catch((error) => {
-          logger.error({ wakeupId: id, error }, 'Error handling conditional wakeup timeout');
-        });
-      }, timeoutSeconds * 1000);
-      stored.timeoutHandle = timeoutHandle;
-      stored.timeoutDeadlineMs = Date.now() + timeoutSeconds * 1000;
+    this.creating.set(sessionId, pending + 1);
+    try {
+      await this.repository?.insert({
+        id,
+        sessionId,
+        workerId,
+        intervalSeconds,
+        conditionScript,
+        onTrueMessage,
+        timeoutSeconds: timeoutSeconds || null,
+        onTimeoutMessage: onTimeoutMessage ?? null,
+        timeoutDeadlineAt: timeoutMs === undefined ? null : new Date(Date.now() + timeoutMs).toISOString(),
+        timeoutRemainingMs: null,
+        requestUsername: requestUsername ?? null,
+        createdAt,
+      });
+    } finally {
+      const left = (this.creating.get(sessionId) ?? 1) - 1;
+      if (left > 0) this.creating.set(sessionId, left);
+      else this.creating.delete(sessionId);
     }
 
+    // Shutting down: the row is kept for the next start and nothing is armed.
+    if (this.disposed) return { ...info };
+
+    // NO `await` between this re-check and the map insert / arming below: a
+    // pause, delete or conversion starting in such a gap would never see this
+    // wakeup, so it would be neither suspended nor removed.
+    const verdict = this.recheckAfterInsert(sessionId, ownerUserId, epoch);
+    if (verdict instanceof Error) {
+      await this.deleteRow(id);
+      throw verdict;
+    }
+
+    const stored: StoredWakeup = { info, checking: false, epoch: 0, requestUsername };
+    let persisted: Promise<void> | undefined;
+    if (verdict === 'suspended') {
+      this.markSuspended(stored, timeoutMs);
+      if (timeoutMs !== undefined) {
+        persisted = this.writeTimeout(id, { timeoutDeadlineAt: null, timeoutRemainingMs: timeoutMs });
+      }
+    } else {
+      this.armRunning(id, stored, timeoutMs);
+    }
     this.wakeups.set(id, stored);
     this.countChanged(sessionId);
 
@@ -549,7 +629,233 @@ export class ConditionalWakeupManager {
       'Conditional wakeup created'
     );
 
-    return { ...info };
+    const created = { ...info };
+    await persisted;
+    return created;
+  }
+
+  /**
+   * What may have happened to the session while the insert was pending: an error
+   * abandons the create; `suspended` arms nothing until a resume.
+   */
+  private recheckAfterInsert(
+    sessionId: string,
+    ownerUserId: string | undefined,
+    epochAtStart: number,
+  ): Error | 'running' | 'suspended' {
+    const sessions = this.sessionManager;
+    const deletedSince = (this.sessionDeleteEpochs.get(sessionId) ?? 0) !== epochAtStart;
+    if (sessions?.isDeleting(sessionId)) return new SessionDeletingError(sessionId);
+    if (deletedSince || sessions?.isConverting(sessionId)) return new SessionConversionConflictError(sessionId);
+    if (!sessions) return 'running';
+    const live = sessions.getSession(sessionId);
+    if (live && live.createdBy !== ownerUserId) return new SessionConversionConflictError(sessionId);
+    return !live || sessions.isPausing(sessionId) ? 'suspended' : 'running';
+  }
+
+  /**
+   * Restore the persisted wakeups. Call once, after the pause participants are
+   * registered; a later call does nothing.
+   *
+   * @returns How many wakeups were restored (armed or suspended)
+   */
+  async restoreWakeups(options: {
+    isSessionLive: (sessionId: string) => boolean;
+    /** Must answer for paused sessions too. */
+    hasWorker: (sessionId: string, workerId: string) => Promise<boolean>;
+  }): Promise<number> {
+    if (!this.repository || this.restored) return 0;
+    this.restored = true;
+
+    let records: ConditionalWakeupRecord[];
+    try {
+      records = await this.repository.findAll();
+    } catch (err) {
+      logger.warn({ err }, 'Failed to load persisted conditional wakeups');
+      return 0;
+    }
+
+    let restored = 0;
+    for (const record of records) {
+      const ids = { wakeupId: record.id, sessionId: record.sessionId, workerId: record.workerId };
+      let workerExists: boolean;
+      try {
+        workerExists = await options.hasWorker(record.sessionId, record.workerId);
+      } catch (err) {
+        logger.warn({ ...ids, err }, 'Could not look up the worker of a persisted conditional wakeup; keeping its row');
+        continue;
+      }
+      if (!workerExists) {
+        logger.warn(ids, 'Worker of a persisted conditional wakeup no longer exists; deleting it');
+        await this.deleteRow(record.id);
+        continue;
+      }
+
+      const live = options.isSessionLive(record.sessionId);
+      try {
+        if (isRestorable(record)) {
+          this.restoreOne(record, live);
+          restored += 1;
+          continue;
+        }
+      } catch (err) {
+        logger.warn({ ...ids, errorName: err instanceof Error ? err.name : 'unknown' }, 'Failed to arm a persisted conditional wakeup');
+      }
+      logger.warn(ids, 'Persisted conditional wakeup cannot be restored');
+      if (live) void this.reportLost(record);
+      else this.unreportedLost.set(record.id, record);
+    }
+
+    if (restored > 0) {
+      logger.info({ count: restored }, 'Restored persisted conditional wakeups');
+    }
+    return restored;
+  }
+
+  private restoreOne(record: ConditionalWakeupRecord, live: boolean): void {
+    const info: ConditionalWakeupInfo = {
+      id: record.id,
+      sessionId: record.sessionId,
+      workerId: record.workerId,
+      intervalSeconds: record.intervalSeconds,
+      conditionScript: record.conditionScript,
+      onTrueMessage: record.onTrueMessage,
+      timeoutSeconds: record.timeoutSeconds ?? undefined,
+      onTimeoutMessage: record.onTimeoutMessage ?? undefined,
+      createdAt: record.createdAt,
+      checkCount: 0,
+      status: 'running',
+    };
+    const stored: StoredWakeup = { info, checking: false, epoch: 0, requestUsername: record.requestUsername };
+    // Wall-clock time counts, including the time the server was down; only a pause stops it.
+    const remainingMs =
+      record.timeoutRemainingMs ??
+      (record.timeoutDeadlineAt === null ? undefined : Math.max(0, Date.parse(record.timeoutDeadlineAt) - Date.now()));
+
+    if (!live) {
+      this.markSuspended(stored, remainingMs);
+      this.wakeups.set(record.id, stored);
+      if (remainingMs !== undefined && record.timeoutRemainingMs === null) {
+        void this.writeTimeout(record.id, { timeoutDeadlineAt: null, timeoutRemainingMs: remainingMs });
+      }
+    } else {
+      this.armRunning(record.id, stored, remainingMs);
+      this.wakeups.set(record.id, stored);
+      // A row left with a remaining wait (a crash around a resume) runs from now.
+      if (remainingMs !== undefined && record.timeoutRemainingMs !== null) {
+        void this.writeTimeout(record.id, {
+          timeoutDeadlineAt: new Date(Date.now() + remainingMs).toISOString(),
+          timeoutRemainingMs: null,
+        });
+      }
+      this.checkNow(record.id, stored, remainingMs);
+    }
+    this.countChanged(record.sessionId);
+  }
+
+  private markSuspended(stored: StoredWakeup, timeoutRemainingMs: number | undefined): void {
+    const at = new Date().toISOString();
+    stored.suspended = { at, timeoutRemainingMs };
+    stored.info.status = 'suspended';
+    stored.info.suspendedAt = at;
+  }
+
+  /**
+   * Arm polling and the timeout of a running wakeup. With no time left there is
+   * no polling: `checkNow` runs the one remaining check.
+   */
+  private armRunning(wakeupId: string, stored: StoredWakeup, timeoutRemainingMs: number | undefined): void {
+    const intervalMs = stored.info.intervalSeconds * 1000;
+    const due = timeoutRemainingMs !== undefined && timeoutRemainingMs <= 0;
+    if (!due) {
+      stored.handle = setInterval(() => {
+        this.checkCondition(wakeupId);
+      }, intervalMs);
+    }
+    if (timeoutRemainingMs === undefined) return;
+    stored.timeoutDeadlineMs = Date.now() + timeoutRemainingMs;
+    // For a due wakeup the timer only bounds that one check.
+    stored.timeoutHandle = setTimeout(() => this.fireTimeout(wakeupId), due ? intervalMs : timeoutRemainingMs);
+  }
+
+  /**
+   * Check the condition at once. When the deadline has already passed this is
+   * the last check: the wakeup completes true, or else times out.
+   */
+  private checkNow(wakeupId: string, stored: StoredWakeup, timeoutRemainingMs: number | undefined): void {
+    const epoch = stored.epoch;
+    const due = timeoutRemainingMs !== undefined && timeoutRemainingMs <= 0;
+    this.checkCondition(wakeupId)
+      .then(() => {
+        // A suspend during the check leaves the verdict to the next resume.
+        if (due && stored.epoch === epoch) this.fireTimeout(wakeupId);
+      })
+      .catch((error) => {
+        logger.error({ wakeupId, error }, 'Error checking a conditional wakeup');
+      });
+  }
+
+  private fireTimeout(wakeupId: string): void {
+    // Fire-and-forget: a timer callback has no caller to await.
+    this.handleTimeout(wakeupId).catch((error) => {
+      logger.error({ wakeupId, error }, 'Error handling conditional wakeup timeout');
+    });
+  }
+
+  private async reportLost(record: ConditionalWakeupRecord): Promise<void> {
+    const outcome = await this.deliver({
+      id: record.id,
+      sessionId: record.sessionId,
+      workerId: record.workerId,
+      intervalSeconds: record.intervalSeconds,
+      conditionScript: record.conditionScript,
+      onTrueMessage: record.onTrueMessage,
+      createdAt: record.createdAt,
+      checkCount: 0,
+      status: 'lost',
+      notificationMessage: LOST_WAKEUP_MESSAGE,
+    });
+    if (outcome !== 'retry') await this.deleteRow(record.id);
+  }
+
+  private async deliver(notice: ConditionalWakeupNotice): Promise<OnceDeliveryOutcome> {
+    try {
+      return await this.onWakeup(notice);
+    } catch (err) {
+      logger.warn({ wakeupId: notice.id, err }, 'Conditional wakeup delivery failed');
+      return 'retry';
+    }
+  }
+
+  private deleteRow(wakeupId: string): Promise<void> {
+    return this.write({ wakeupId }, async (repository) => repository.delete(wakeupId));
+  }
+
+  private writeTimeout(
+    wakeupId: string,
+    state: { timeoutDeadlineAt: string | null; timeoutRemainingMs: number | null },
+  ): Promise<void> {
+    return this.write({ wakeupId }, async (repository) => repository.updateTimeout(wakeupId, state));
+  }
+
+  /** Append to the write chain. The returned promise never rejects. */
+  private write(
+    ids: { wakeupId?: string; sessionId?: string },
+    operation: (repository: ConditionalWakeupRepository) => Promise<unknown>,
+  ): Promise<void> {
+    const repository = this.repository;
+    if (!repository) return Promise.resolve();
+    this.writes = this.writes
+      .then(async () => {
+        await operation(repository);
+      })
+      .catch((err) => {
+        logger.warn(
+          { ...ids, error: err instanceof Error ? err.message : 'Unknown error' },
+          'Failed to write a conditional wakeup row',
+        );
+      });
+    return this.writes;
   }
 
   /** Told after a wakeup is added or removed. */
@@ -566,12 +872,14 @@ export class ConditionalWakeupManager {
   }
 
   async deleteWakeup(wakeupId: string): Promise<boolean> {
-    const stored = this.wakeups.get(wakeupId);
-    if (!stored) {
+    if (!this.wakeups.has(wakeupId)) {
       return false;
     }
 
+    // The row first: stopping the check's process tree can take seconds.
+    const rowDeleted = this.deleteRow(wakeupId);
     await this.cleanupWakeup(wakeupId, 'cancelled');
+    await rowDeleted;
     logger.info({ wakeupId }, 'Conditional wakeup deleted');
     return true;
   }
@@ -590,6 +898,12 @@ export class ConditionalWakeupManager {
   }
 
   async deleteWakeupsBySession(sessionId: string): Promise<number> {
+    this.sessionDeleteEpochs.set(sessionId, (this.sessionDeleteEpochs.get(sessionId) ?? 0) + 1);
+    for (const [id, record] of this.unreportedLost) {
+      if (record.sessionId === sessionId) this.unreportedLost.delete(id);
+    }
+    const rowsDeleted = this.write({ sessionId }, async (repository) => repository.deleteBySessionId(sessionId));
+
     const idsToDelete = Array.from(this.wakeups.entries())
       .filter(([, stored]) => stored.info.sessionId === sessionId)
       .map(([id]) => id);
@@ -597,7 +911,11 @@ export class ConditionalWakeupManager {
     // Concurrently, not sequentially: a session can have up to
     // MAX_WAKEUPS_PER_SESSION wakeups, and awaiting each cleanup in turn
     // would multiply PROCESS_TREE_TERMINATION_BOUND_MS by that count.
-    await Promise.all(idsToDelete.map((id) => this.cleanupWakeup(id, 'cancelled')));
+    await Promise.all([
+      ...idsToDelete.map((id) => this.cleanupWakeup(id, 'cancelled')),
+      ...[...this.draining].filter((entry) => entry.sessionId === sessionId).map((entry) => entry.done),
+      rowsDeleted,
+    ]);
     if (idsToDelete.length > 0) {
       logger.info({ sessionId, count: idsToDelete.length }, 'Deleted wakeups for session');
     }
@@ -605,15 +923,19 @@ export class ConditionalWakeupManager {
   }
 
   /**
-   * Awaits every in-flight process-tree termination before clearing
-   * bookkeeping. Called at shutdown (`shutdownAppContext`), so blocking
-   * briefly here is acceptable and preferable to leaving a confirmed state
-   * unknown.
+   * Stop every wakeup and keep its persisted row, so the next start restores it.
+   * Awaits every in-flight process-tree termination and pending row write.
+   * Called at shutdown (`shutdownAppContext`), so blocking briefly here is
+   * acceptable and preferable to leaving a confirmed state unknown.
    */
   async disposeAll(): Promise<void> {
+    this.disposed = true;
     const count = this.wakeups.size;
-    const idsToDelete = Array.from(this.wakeups.keys());
-    await Promise.all(idsToDelete.map((id) => this.cleanupWakeup(id, 'cancelled')));
+    await Promise.all([
+      ...Array.from(this.wakeups.keys(), (id) => this.cleanupWakeup(id, 'cancelled')),
+      ...[...this.draining].map((entry) => entry.done),
+    ]);
+    await this.writes;
     logger.info({ count }, 'All wakeups disposed');
   }
 
@@ -640,10 +962,10 @@ export class ConditionalWakeupManager {
       this.killCurrentProcess(wakeupId, stored);
       stored.epoch += 1;
       stored.checking = false;
-      const at = new Date(now).toISOString();
-      stored.suspended = { at, timeoutRemainingMs };
-      stored.info.status = 'suspended';
-      stored.info.suspendedAt = at;
+      this.markSuspended(stored, timeoutRemainingMs);
+      if (timeoutRemainingMs !== undefined) {
+        void this.writeTimeout(wakeupId, { timeoutDeadlineAt: null, timeoutRemainingMs });
+      }
       count += 1;
     }
     if (count > 0) {
@@ -659,7 +981,13 @@ export class ConditionalWakeupManager {
    * an interval. Idempotent.
    */
   resumeWakeupsBySession(sessionId: string): number {
-    const resumedIds: string[] = [];
+    for (const [id, record] of this.unreportedLost) {
+      if (record.sessionId !== sessionId) continue;
+      this.unreportedLost.delete(id);
+      void this.reportLost(record);
+    }
+
+    const resumed: Array<{ wakeupId: string; stored: StoredWakeup; timeoutRemainingMs?: number }> = [];
     for (const [wakeupId, stored] of this.wakeups) {
       if (stored.info.sessionId !== sessionId || stored.info.status !== 'suspended') {
         continue;
@@ -668,27 +996,22 @@ export class ConditionalWakeupManager {
       stored.suspended = undefined;
       delete stored.info.suspendedAt;
       stored.info.status = 'running';
-      stored.handle = setInterval(() => {
-        this.checkCondition(wakeupId);
-      }, stored.info.intervalSeconds * 1000);
+      this.armRunning(wakeupId, stored, timeoutRemainingMs);
       if (timeoutRemainingMs !== undefined) {
-        stored.timeoutDeadlineMs = Date.now() + timeoutRemainingMs;
-        stored.timeoutHandle = setTimeout(() => {
-          // Fire-and-forget: a `setTimeout` callback has no caller to await.
-          this.handleTimeout(wakeupId).catch((error) => {
-            logger.error({ wakeupId, error }, 'Error handling conditional wakeup timeout');
-          });
-        }, timeoutRemainingMs);
+        void this.writeTimeout(wakeupId, {
+          timeoutDeadlineAt: new Date(Date.now() + timeoutRemainingMs).toISOString(),
+          timeoutRemainingMs: null,
+        });
       }
-      resumedIds.push(wakeupId);
+      resumed.push({ wakeupId, stored, timeoutRemainingMs });
     }
-    if (resumedIds.length > 0) {
-      logger.info({ sessionId, count: resumedIds.length }, 'Resumed wakeups for session');
+    if (resumed.length > 0) {
+      logger.info({ sessionId, count: resumed.length }, 'Resumed wakeups for session');
     }
-    for (const wakeupId of resumedIds) {
-      void this.checkCondition(wakeupId);
+    for (const { wakeupId, stored, timeoutRemainingMs } of resumed) {
+      this.checkNow(wakeupId, stored, timeoutRemainingMs);
     }
-    return resumedIds.length;
+    return resumed.length;
   }
 
   /**
@@ -1214,18 +1537,26 @@ export class ConditionalWakeupManager {
         `Conditional wakeup timed out after ${stored.info.timeoutSeconds}s`;
     }
 
-    const notificationInfo = {
-      ...stored.info,
-      notificationMessage: message
-    };
+    await this.finishWakeup(wakeupId, stored, message);
+  }
 
-    // Send the notification
-    this.onWakeup(notificationInfo);
-
-    // Clean up resources and remove the record
-    await this.cleanupWakeupResources(wakeupId);
+  /**
+   * Leave the map at once (so nothing completes twice), record the notification,
+   * and only then delete the row.
+   */
+  private async finishWakeup(wakeupId: string, stored: StoredWakeup, notificationMessage: string): Promise<void> {
+    const cleanup = this.cleanupWakeupResources(wakeupId, stored);
     this.wakeups.delete(wakeupId);
+    const draining = { sessionId: stored.info.sessionId, done: cleanup };
+    this.draining.add(draining);
+    void cleanup.finally(() => this.draining.delete(draining));
     this.countChanged(stored.info.sessionId);
+
+    const outcome = await this.deliver({ ...stored.info, notificationMessage });
+    if (outcome !== 'retry') {
+      await this.deleteRow(wakeupId);
+    }
+    await cleanup;
   }
 
   /**
@@ -1262,16 +1593,7 @@ export class ConditionalWakeupManager {
         : 'Create a new conditional wakeup once your Bash permission policy allows this command.';
     const notificationMessage = `Conditional wakeup cancelled: ${error.message} ${guidance}`;
 
-    const notificationInfo = {
-      ...stored.info,
-      notificationMessage,
-    };
-
-    this.onWakeup(notificationInfo);
-
-    await this.cleanupWakeupResources(wakeupId);
-    this.wakeups.delete(wakeupId);
-    this.countChanged(stored.info.sessionId);
+    await this.finishWakeup(wakeupId, stored, notificationMessage);
 
     logger.info({ wakeupId, errorName: error.name }, 'Conditional wakeup blocked by Bash permission gate');
   }
@@ -1283,7 +1605,7 @@ export class ConditionalWakeupManager {
     const stored = this.wakeups.get(wakeupId);
     if (stored) {
       stored.info.status = status;
-      await this.cleanupWakeupResources(wakeupId);
+      await this.cleanupWakeupResources(wakeupId, stored);
       this.wakeups.delete(wakeupId);
       this.countChanged(stored.info.sessionId);
     }
@@ -1305,12 +1627,7 @@ export class ConditionalWakeupManager {
    * proceeds -- there is no "abort" semantics here, only for the
    * session-ownership-conversion pre-commit path (a separate phase).
    */
-  private async cleanupWakeupResources(wakeupId: string): Promise<void> {
-    const stored = this.wakeups.get(wakeupId);
-    if (!stored) {
-      return;
-    }
-
+  private async cleanupWakeupResources(wakeupId: string, stored: StoredWakeup): Promise<void> {
     // Clear the interval
     clearInterval(stored.handle);
 
@@ -1333,4 +1650,18 @@ export class ConditionalWakeupManager {
     }
   }
 
+}
+
+/**
+ * Whether a persisted row describes a wakeup that can be armed. A wakeup with a
+ * timeout has exactly one of the two timeout columns set; one without has neither.
+ */
+function isRestorable(record: ConditionalWakeupRecord): boolean {
+  const { intervalSeconds, timeoutSeconds, timeoutDeadlineAt, timeoutRemainingMs, createdAt } = record;
+  if (!(intervalSeconds >= MIN_INTERVAL_SECONDS && intervalSeconds <= MAX_INTERVAL_SECONDS)) return false;
+  if (Number.isNaN(Date.parse(createdAt))) return false;
+  if (timeoutDeadlineAt !== null && Number.isNaN(Date.parse(timeoutDeadlineAt))) return false;
+  if (timeoutRemainingMs !== null && !Number.isFinite(timeoutRemainingMs)) return false;
+  const columnsSet = [timeoutDeadlineAt, timeoutRemainingMs].filter((value) => value !== null).length;
+  return columnsSet === (timeoutSeconds === null ? 0 : 1);
 }

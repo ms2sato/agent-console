@@ -19,11 +19,12 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
 import type { EmbeddedAgentDefinition } from '@agent-console/shared';
+import { SqliteConditionalWakeupRepository } from '../repositories/sqlite-conditional-wakeup-repository.js';
 import { getPtyProvider } from '../lib/pty-provider.js';
 import { serverConfig } from '../lib/server-config.js';
 import type { TerminalPtySpawnRequest } from '../services/user-mode.js';
 import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mock-pty.js';
-import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
+import { buildPersistedAgentWorker, buildPersistedWorktreeSession } from './utils/build-test-data.js';
 import type { CallerCommandContext } from '../services/caller-command-execution.js';
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -664,7 +665,7 @@ describe('AppContext', () => {
       );
       expect(await sessionManager.resumeSession('sched-session')).not.toBeNull();
       timerManager.createTimer({ sessionId: 'sched-session', workerId: 'w1', intervalSeconds: 60, action: 'x' });
-      conditionalWakeupManager.createWakeup({
+      await conditionalWakeupManager.createWakeup({
         sessionId: 'sched-session',
         workerId: 'w1',
         intervalSeconds: 30,
@@ -688,6 +689,48 @@ describe('AppContext', () => {
       );
       expect(timerManager.listTimers('sched-session')[0]?.suspendedAt).toBeUndefined();
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('running');
+    });
+
+    it('createAppContext restores persisted conditional wakeups of a paused session and drops those of a missing worker', async () => {
+      // A real file: the second boot has to read what the first one wrote.
+      const dbPath = path.join(os.tmpdir(), `agent-console-wakeup-restore-${crypto.randomUUID()}.db`);
+      try {
+        const first = await createAppContext({ dbPath });
+        await first.sessionRepository.save(
+          buildPersistedWorktreeSession({
+            id: 'paused-session',
+            serverPid: null,
+            pausedAt: '2026-01-01T00:00:00.000Z',
+            workers: [buildPersistedAgentWorker({ id: 'w1' })],
+          }),
+        );
+        const record = {
+          sessionId: 'paused-session',
+          intervalSeconds: 30,
+          conditionScript: 'exit 1',
+          onTrueMessage: 'done',
+          timeoutSeconds: null,
+          onTimeoutMessage: null,
+          timeoutDeadlineAt: null,
+          timeoutRemainingMs: null,
+          requestUsername: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        };
+        const written = new SqliteConditionalWakeupRepository(first.db);
+        await written.insert({ ...record, id: 'kept', workerId: 'w1' });
+        await written.insert({ ...record, id: 'orphan', workerId: 'gone' });
+        await shutdownAppContext(first);
+
+        appContext = await createAppContext({ dbPath });
+
+        expect(appContext.conditionalWakeupManager.listWakeups('paused-session').map((w) => [w.id, w.status])).toEqual([
+          ['kept', 'suspended'],
+        ]);
+        const rows = await new SqliteConditionalWakeupRepository(appContext.db).findAll();
+        expect(rows.map((row) => row.id)).toEqual(['kept']);
+      } finally {
+        await rm(dbPath, { force: true });
+      }
     });
 
     it('hands an interval timer tick to the seam with its own source id and replaceSourceId, and a one-shot without either', async () => {
@@ -785,13 +828,14 @@ describe('AppContext', () => {
       try {
         try {
           jest.useFakeTimers();
-          conditionalWakeupManager.createWakeup({
+          await conditionalWakeupManager.createWakeup({
             sessionId: 'blocked-wakeup-session',
             workerId: 'w1',
             intervalSeconds: 30,
             conditionScript: 'exit 0',
             onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
             requestUsername: unresolvableUsername,
+            ownerUserId: sessionManager.getSession('blocked-wakeup-session')?.createdBy,
           });
 
           // The interval callback fires synchronously inside

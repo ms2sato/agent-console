@@ -77,6 +77,7 @@ import { SqliteEmbeddedAgentRepository } from './repositories/sqlite-embedded-ag
 import { AgentDirectory } from './services/agent-directory.js';
 import { McpTokenRegistry } from './mcp/mcp-auth.js';
 import { SqliteTimerRepository } from './repositories/sqlite-timer-repository.js';
+import { SqliteConditionalWakeupRepository } from './repositories/sqlite-conditional-wakeup-repository.js';
 import { SqliteUserRepository } from './repositories/sqlite-user-repository.js';
 import { SystemCapabilitiesService as SystemCapabilitiesServiceClass } from './services/system-capabilities-service.js';
 import { readDeployedSha } from './lib/deployed-sha.js';
@@ -234,7 +235,7 @@ export interface AppContext {
   /** Periodic timer management (persisted when repository is available) */
   timerManager: TimerManager;
 
-  /** Conditional wakeup management (in-memory, volatile) */
+  /** Conditional wakeup management (persisted; restored at startup) */
   conditionalWakeupManager: ConditionalWakeupManager;
 
   /** Interactive process management (in-memory, volatile) */
@@ -756,46 +757,43 @@ export async function createAppContext(
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
   });
 
-  // 6.6.2. Create conditional wakeup manager (in-memory, volatile). Wires
+  // 6.6.2. Create conditional wakeup manager (persisted). Wires
   // sessionManager/repositoryManager so each periodic check
   // can re-resolve the calling session's caller-command context (embedded
   // vs. terminal, designated-Orchestrator status) at check time.
-  const conditionalWakeupManager = new ConditionalWakeupManagerClass((wakeup) => {
-    const message = (wakeup as any).notificationMessage ||
-      (wakeup.status === 'completed_true' ? wakeup.onTrueMessage :
-       wakeup.onTimeoutMessage || `Conditional wakeup timed out after ${wakeup.timeoutSeconds}s`);
-
-    // ConditionalWakeupManagerClass's onWakeup callback is synchronous
-    // (fire-and-forget); deliverWorkerNotification is async, so this stays a
-    // `void`-forwarded promise, mirroring the try/catch-and-warn semantics
-    // the direct writePtyNotification call used to have.
-    void sessionManager
-      .deliverWorkerNotification(wakeup.sessionId, wakeup.workerId, {
-        kind: 'internal-conditional-wakeup',
-        tag: 'internal:conditional-wakeup',
-        fields: {
-          wakeupId: wakeup.id,
-          status: wakeup.status,
-          checkCount: String(wakeup.checkCount),
-          message,
-        },
-        intent: 'inform',
-      })
-      .then((result) => {
+  const conditionalWakeupManager = new ConditionalWakeupManagerClass(
+    async (wakeup) => {
+      const ids = { wakeupId: wakeup.id, sessionId: wakeup.sessionId };
+      try {
+        const result = await sessionManager.deliverWorkerNotification(wakeup.sessionId, wakeup.workerId, {
+          kind: 'internal-conditional-wakeup',
+          tag: 'internal:conditional-wakeup',
+          fields: {
+            wakeupId: wakeup.id,
+            status: wakeup.status,
+            checkCount: String(wakeup.checkCount),
+            message: wakeup.notificationMessage,
+          },
+          intent: 'inform',
+        });
         if (!result.ok) {
-          logger.warn(
-            { wakeupId: wakeup.id, sessionId: wakeup.sessionId, error: result.error },
-            'Failed to deliver conditional wakeup notification',
-          );
+          logger.warn({ ...ids, error: result.error }, 'Failed to deliver conditional wakeup notification');
         }
-      })
-      .catch((err) => {
-        logger.warn(
-          { wakeupId: wakeup.id, sessionId: wakeup.sessionId, err },
-          'Failed to deliver conditional wakeup notification',
-        );
-      });
-  }, undefined, sessionManager, repositoryManager, userRepository);
+        return toOnceDeliveryOutcome(result);
+      } catch (err) {
+        logger.warn({ ...ids, err }, 'Failed to deliver conditional wakeup notification');
+        return 'retry';
+      }
+    },
+    undefined,
+    sessionManager,
+    repositoryManager,
+    userRepository,
+    undefined,
+    undefined,
+    undefined,
+    new SqliteConditionalWakeupRepository(db),
+  );
 
   // 6.6.3. Wire conditional wakeup cleanup into session lifecycle
   conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
@@ -811,6 +809,17 @@ export async function createAppContext(
   sessionManager.registerPauseParticipant('conditional-wakeup', {
     suspend: (sessionId) => conditionalWakeupManager.suspendWakeupsBySession(sessionId),
     resume: (sessionId) => conditionalWakeupManager.resumeWakeupsBySession(sessionId),
+  });
+
+  // 6.6.5. Restore persisted conditional wakeups, after the participants above are registered: a
+  // wakeup restored suspended is re-armed by them.
+  await conditionalWakeupManager.restoreWakeups({
+    isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
+    // A paused session is not in memory, so its workers are read from the persisted row.
+    hasWorker: async (sessionId, workerId) => {
+      const session = sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId));
+      return session?.workers.some((worker) => worker.id === workerId) ?? false;
+    },
   });
 
   // 6.7. Create interactive process manager (in-memory, volatile).
@@ -1369,12 +1378,15 @@ export async function createTestContext(
   // sessionManager/repositoryManager the same way the
   // production path above does.
   const conditionalWakeupManager = new ConditionalWakeupManagerClass(
-    () => {},
+    async () => 'delivered',
     undefined,
     sessionManager,
     repositoryManager,
     userRepository,
     overrides?.resolveSandboxConfigFn,
+    undefined,
+    undefined,
+    new SqliteConditionalWakeupRepository(db),
   );
   conditionalWakeupManager.setSandboxSettingsCheck(sandboxSettingsCheck);
   sessionManager.setConditionalWakeupCleanupCallback(async (sessionId) => {

@@ -19,6 +19,8 @@ import { randomUUID } from 'crypto';
 import { $ } from 'bun';
 import { Hono } from 'hono';
 import type { ConditionalWakeupInfo, Session } from '@agent-console/shared';
+import { ConditionalWakeupManager } from '../conditional-wakeup-manager.js';
+import { SqliteConditionalWakeupRepository } from '../../repositories/sqlite-conditional-wakeup-repository.js';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
@@ -657,6 +659,112 @@ describe('SessionOwnershipConversionService', () => {
       });
       await service.convert(SID, CALLER);
       expect(seen.atCommit).toEqual({ oldFile: true, newFile: true, rowOwner: PREV });
+    });
+  });
+
+  describe('conditional wakeups', () => {
+    const repository = () => new SqliteConditionalWakeupRepository(db);
+    const seedWakeupRow = () =>
+      repository().insert({
+        id: 'wk-row',
+        sessionId: SID,
+        workerId: 'w-agent-1',
+        intervalSeconds: 30,
+        conditionScript: 'true',
+        onTrueMessage: 'done',
+        timeoutSeconds: null,
+        onTimeoutMessage: null,
+        timeoutDeadlineAt: null,
+        timeoutRemainingMs: null,
+        requestUsername: `os-${PREV}`,
+        createdAt: FIXED_NOW.toISOString(),
+      });
+
+    it('leaves no wakeup for a restart to restore when the post-commit cancellation never happens', async () => {
+      await seedWorktreeSession();
+      await seedWakeupRow();
+
+      await makeService({
+        conditionalWakeups: {
+          listWakeups: () => [],
+          deleteWakeupsBySession: async () => {
+            throw new Error('the process died here');
+          },
+        },
+      })
+        .convert(SID, CALLER)
+        .catch(() => {});
+
+      expect((await sessionRow()).created_by).toBe(SHARED);
+      const fresh = new ConditionalWakeupManager(
+        async () => 'delivered',
+        undefined, undefined, undefined, null, undefined, undefined, undefined,
+        repository(),
+      );
+      expect(await fresh.restoreWakeups({ isSessionLive: () => false, hasWorker: async () => true })).toBe(0);
+      expect(fresh.listWakeups(SID)).toEqual([]);
+      await fresh.disposeAll();
+    });
+
+    it('keeps the rows when the commit itself fails', async () => {
+      await seedWorktreeSession();
+      await seedWakeupRow();
+      await injectFault('workers-update');
+
+      await makeService().convert(SID, CALLER).catch(() => {});
+
+      expect((await repository().findAll()).map((r) => r.id)).toEqual(['wk-row']);
+    });
+
+    it('a create whose insert is held open across a whole conversion rejects and leaves no row', async () => {
+      await seedWorktreeSession();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const inner = repository();
+      let owner = PREV;
+      const manager = new ConditionalWakeupManager(
+        async () => 'delivered',
+        undefined,
+        {
+          getSession: () => ({ type: 'worktree', workers: [], locationPath: LOCATION, createdBy: owner }),
+          isDeleting: () => false,
+          isPausing: () => false,
+          isConverting: (id) => lifecycleLocks.has(id),
+        },
+        undefined, null, undefined, undefined, undefined,
+        {
+          insert: async (record) => {
+            await held;
+            await inner.insert(record);
+          },
+          updateTimeout: (id, state) => inner.updateTimeout(id, state),
+          delete: (id) => inner.delete(id),
+          deleteBySessionId: (id) => inner.deleteBySessionId(id),
+          findAll: () => inner.findAll(),
+        },
+      );
+      const create = manager.createWakeup({
+        sessionId: SID,
+        workerId: 'w-agent-1',
+        intervalSeconds: 30,
+        conditionScript: 'true',
+        onTrueMessage: 'done',
+        requestUsername: `os-${PREV}`,
+        ownerUserId: PREV,
+      });
+      // Not `expect().rejects`: it blocks until the promise settles, which needs the release below.
+      const rejected = create.catch((err: unknown) => err);
+
+      await makeService({ conditionalWakeups: manager }).convert(SID, CALLER);
+      owner = SHARED;
+      release();
+
+      expect(await rejected).toBeInstanceOf(SessionConversionConflictError);
+      expect(await inner.findAll()).toEqual([]);
+      expect(manager.listWakeups(SID)).toEqual([]);
+      await manager.disposeAll();
     });
   });
 
