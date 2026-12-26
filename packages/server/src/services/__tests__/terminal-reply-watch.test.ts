@@ -236,6 +236,26 @@ describe('a terminal agent worker replying to the prepare message', () => {
     expect(ready()).toBe(false);
   });
 
+  // The reminder itself does not clear what the detector reads: the recovery is the output that follows it
+  it('a reminder after a short answered question recovers once enough output has followed the question', async () => {
+    const { manager, service, pty, sessionId, workerId, prepare, ready } = await setup();
+    await prepare();
+    pty.simulateData('Do you want to proceed?');
+    advance(QUIET);
+    manager.writeWorkerInput(sessionId, workerId, '\r');
+    pty.simulateData('Ready for the conversion.');
+    advance(QUIET);
+    expect(ready()).toBe(false);
+
+    await service.remind(sessionId, CALLER);
+    advance(ENTER_DELAY_MS);
+    pty.simulateData('Ready for the conversion. '.repeat(30));
+    advance(QUIET);
+
+    expect(manager.getWorkerActivityState(sessionId, workerId)).not.toBe('asking');
+    expect(ready()).toBe(true);
+  });
+
   it('a worker busy across the Enter is ready only after its output stops', async () => {
     const { service, pty, sessionId, ready } = await setup();
     pty.simulateData('busy');

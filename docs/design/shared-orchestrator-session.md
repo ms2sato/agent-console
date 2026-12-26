@@ -434,6 +434,7 @@ The server never reads the agent's reply: `ready` is decided only as above.
 - An embedded agent with other messages queued ahead of the request is marked ready by the turn on one of them, before the request is handled.
 - The completion message of a successful conversion goes to the recipient chosen at conversion time. An embedded agent worker added between preparing and converting receives it, not the worker that was asked to prepare.
 - In every case the wakeup and process counts still gate `ready`, and the conversion still refuses while either exists.
+- A terminal agent that answers a question during preparing and then prints less than the detector's window (about 500 characters) is still read as `asking`, so the session stays not ready until there is more output; "Ask the agent again" gets it going, because the reminder and the reply to it add output.
 
 ### Sequence
 
