@@ -5,7 +5,7 @@
  * Fixtures under ./fixtures are recorded terminal chunks with their original
  * boundaries. `dialog-*`, `short-question-1` and `long-question-1` end with a
  * question on screen. `over-*` is the output after that question is answered
- * or dismissed.
+ * or dismissed. The `*-number-*` pairs are answered with a number key alone.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { join } from 'node:path';
@@ -90,6 +90,25 @@ describe('Claude Code asking footer', () => {
       });
     });
 
+    it.each([
+      { transition: 'from a short question 1 to 2', before: 'short-question-1-before-2', after: 'short-question-1-to-2' },
+      { transition: 'from the long last question to the submit screen', before: 'long-question-last', after: 'long-question-last-to-submit' },
+    ])('stays asking $transition', async ({ before, after }) => {
+      const first = await loadChunks(before);
+      const second = await loadChunks(after);
+
+      withTime((time) => {
+        feed(time, first);
+        expect(detector.getState()).toBe('asking');
+
+        // Enter
+        detector.clearUserTyping(false);
+        feed(time, second);
+
+        expect(detector.getState()).toBe('asking');
+      });
+    });
+
     it('stays asking while the cursor moves through the options', async () => {
       const dialog = await loadChunks('dialog-arrows');
       const moves = await loadChunks('long-question-arrows');
@@ -126,6 +145,74 @@ describe('Claude Code asking footer', () => {
 
         expect(detector.getState()).toBe('idle');
       });
+    });
+  });
+
+  describe('a dialog that is submitted', () => {
+    it('reads as idle after the submit screen is answered with Enter', async () => {
+      const lastQuestion = await loadChunks('long-question-last');
+      const submitScreen = await loadChunks('long-question-last-to-submit');
+      const after = await loadChunks('over-submit');
+
+      withTime((time) => {
+        feed(time, lastQuestion);
+        detector.clearUserTyping(false);
+        feed(time, submitScreen);
+        expect(detector.getState()).toBe('asking');
+
+        detector.clearUserTyping(false);
+        feed(time, after);
+
+        expect(detector.getState()).toBe('idle');
+      });
+    });
+  });
+
+  describe('a question answered with a number key, without Enter', () => {
+    it.each(['question', 'permission'])('reads as idle after answering a %s', async (kind) => {
+      const question = await loadChunks(`dialog-number-${kind}`);
+      const after = await loadChunks(`over-number-${kind}`);
+
+      withTime((time) => {
+        feed(time, question);
+        expect(detector.getState()).toBe('asking');
+
+        // The '1' keystroke
+        detector.setUserTyping();
+        feed(time, after);
+
+        expect(detector.getState()).toBe('idle');
+      });
+    });
+  });
+
+  describe('output after answering with Enter', () => {
+    async function answerThenFeed(chunks: string[], expected: AgentActivityState): Promise<void> {
+      const question = await loadChunks('short-question-1');
+
+      withTime((time) => {
+        feed(time, question);
+        expect(detector.getState()).toBe('asking');
+
+        detector.clearUserTyping(false);
+        feed(time, chunks);
+
+        expect(detector.getState()).toBe(expected);
+      });
+    }
+
+    it('stays idle with no output', async () => {
+      await answerThenFeed([], 'idle');
+    });
+
+    // Known cost: the answered question's footer is still within the 500
+    // characters analyzed, so it reads as asking until more output comes
+    it('reads as asking again after 100 characters and then silence', async () => {
+      await answerThenFeed(['x'.repeat(100)], 'asking');
+    });
+
+    it('reads as idle after 600 characters without a pattern', async () => {
+      await answerThenFeed(['x'.repeat(600)], 'idle');
     });
   });
 
