@@ -158,6 +158,9 @@ export function installConversionHoldHarness(): void {
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: makeRepositoryEnvLookup({ mapping: () => ({ name: 'test-repo', path: '/test/repo' }) }),
       readiness: { minOutputBytes: 100, settleMs: 30, capMs: 10_000 },
+      // As in production, a terminal that is ready is quiet enough to type into: the settle above stands for the
+      // production one, which exceeds the gate's quiet time.
+      notificationIdleGate: { quietMs: 0, answerQuietMs: 0 },
       conversionTrustHold: { canLook, readConfigDir, readLive, quietMs: QUIET_MS, submitSettleMs: 200 },
     });
   });

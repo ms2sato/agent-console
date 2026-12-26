@@ -5134,6 +5134,24 @@ describe('SessionManager', () => {
     });
   });
 
+  describe('setGlobalActivityCallback and the notification outbox', () => {
+    it('keeps calling the callback with idle after the outbox kick was wired in', async () => {
+      const manager = await getSessionManager();
+      const globalCallback = mock(() => {});
+      manager.setGlobalActivityCallback(globalCallback);
+      const session = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
+      const workerId = session.workers.find((w: Worker) => w.type === 'agent')!.id;
+      const pty = ptyFactory.instances[0];
+      for (let i = 0; i < 25; i++) pty.simulateData('output\n');
+      globalCallback.mockClear();
+
+      // A submit forces the detector back to idle.
+      manager.writeWorkerInput(session.id, workerId, '\r');
+
+      expect(globalCallback).toHaveBeenCalledWith(session.id, workerId, 'idle');
+    });
+  });
+
   describe('setGlobalWorkerExitCallback', () => {
     it('should call global callback on worker exit', async () => {
       const manager = await getSessionManager();

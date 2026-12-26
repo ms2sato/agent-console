@@ -35,7 +35,7 @@ import type {
 } from './worker-types.js';
 import { isInternalPtyWorker, isStreamWorker } from './worker-types.js';
 import type { InternalSession } from './internal-types.js';
-import { ActivationSupersededError, type WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, type InputOrigin, type WorkerManager } from './worker-manager.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { JobQueue } from '../jobs/index.js';
@@ -1921,11 +1921,11 @@ export class WorkerLifecycleManager {
     return this.deps.workerManager.detachCallbacks(worker, connectionId);
   }
 
-  writeWorkerInput(sessionId: string, workerId: string, data: string): boolean {
+  writeWorkerInput(sessionId: string, workerId: string, data: string, origin?: InputOrigin): boolean {
     const worker = this.getWorker(sessionId, workerId);
     if (!worker || !isInternalPtyWorker(worker)) return false;
 
-    return this.deps.workerManager.writeInput(worker, data);
+    return this.deps.workerManager.writeInput(worker, data, origin);
   }
 
   resizeWorker(sessionId: string, workerId: string, cols: number, rows: number): boolean {

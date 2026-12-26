@@ -909,6 +909,20 @@ describe('WorkerManager', () => {
   // ========== Worker I/O ==========
 
   describe('writeInput', () => {
+    it('marks user typing for text that was written, not for a write that threw', async () => {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      const write = worker.pty!.write.bind(worker.pty);
+      worker.pty!.write = () => { throw new Error('write failed'); };
+
+      expect(() => workerManager.writeInput(worker, 'a')).toThrow('write failed');
+      expect(worker.activityDetector!.isUserTyping()).toBe(false);
+
+      worker.pty!.write = write;
+      workerManager.writeInput(worker, 'a');
+      expect(worker.activityDetector!.isUserTyping()).toBe(true);
+    });
+
     it('should write data to the PTY', async () => {
       const worker = createTestTerminalWorker();
       await workerManager.activateTerminalWorkerPty(worker, defaultTerminalActivationParams);

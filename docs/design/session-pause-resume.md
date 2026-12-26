@@ -530,6 +530,39 @@ Issue #2516. Producers (timers, conditional wakeups, `send_session_message`, inb
 - B5: review nudges (`internal-review-comment`, `internal-reviewed`) stay as today (not kept): `PAUSE_DISPOSITION` already rules them live-only.
 - B6: "delivered" stays as today: the PTY text was accepted, or the embedded worker accepted it, including its in-memory mid-turn queue. Known gap, not fixed here: that queue is lost on a server restart or an unexpected exit, and a subprocess that starts and then crashes reports success. Issue #2517.
 
+#### Idle gate for agent terminals
+
+Issue #2244. A notice is typed only while the agent is idle; a busy agent waits at most 120 s. After a person answers a prompt, a notification waits until 30 seconds have passed since their last key. A notice typed into a permission prompt or a question is read as the answer to it.
+
+The outbox asks `typingGate(sessionId, workerId)` where it asks whether the terminal is attached, for a PTY worker's head row:
+
+| Answer | When | The head row |
+|---|---|---|
+| `go` | the terminal is ready, it has printed nothing for 2 s, no person has written to it for 2 s, the activity state is not `asking`, the wait after an answered prompt is over, and no human keystroke is inside the typing window | typed |
+| `busy` | the terminal printed, or a person wrote to it, within the last 2 s; or, after a person answered a prompt, 30 s have not passed since their last key | waits; typed anyway at the 120 s bound |
+| `human-typing` | a human keystroke is inside the activity detector's typing window | waits; typed anyway at the 120 s bound |
+| `asking` | the state is `asking` | waits, with no bound |
+
+- **Quiet is measured on the output, not the activity state.** The state reads `idle` whenever fewer than 20 chunks arrived in 2 s, so a slowly printed answer is `idle` throughout. The state is used only for `asking`.
+- **A person's input counts as well as output.** Enter or Esc on a prompt leaves `asking` and clears the typing flag at once, while the last output can be old: the gate would be open before the next question is painted. So the worker records when a person last wrote to it, any key included (Enter and Esc too) and the writes of a message sent from the message panel or REST. Focus events do not count, and neither does what the server types itself (notices, their Enter, reply instructions, held conversion messages). The 2 s is not the only hold after an answer (next item).
+- **The wait after an answered prompt.** 2 s is shorter than reading the next question, so a person's write to a worker whose state is `asking` (read before the key is handed to the detector) starts a 30 s window (`answerQuietMs`), and every further key inside it renews it. Enter, Esc and number keys are treated alike; the cost is a delay. A key on a worker that was not asking starts no window, what the server types neither starts nor renews one, and a worker that leaves `asking` through output alone keeps the 2 s rule. The window needs no action from anyone to end, and an unattended agent gets no human input, so it pays nothing. It makes the gap smaller and does not close it.
+- **The 120 s bound** counts waiting on a busy agent, not on a question: it runs from the time the row was recorded, or from the time the worker last left `asking` if that is later. A notice that waited behind a prompt for longer than 120 s is therefore not typed the instant the prompt is answered. A renewed window ends at the bound.
+- **Triggers.** A worker with a waiting row has one timer: for `busy` it is due 2 s after the last output or input, or at the end of the wait after an answered prompt if that is later, and output or input that arrived meanwhile moves it when it fires; for `human-typing` it is due no sooner than 2 s ahead; in both cases never later than the head row's 120 s bound. A worker that leaves `asking` is kicked. The 60 s check is the fallback. A waiting notice is `queued` to its caller and keeps its `late` mark as above.
+- **One notice at a time.** The next row's text is not written before the previous notice's Enter has been attempted and the submit settle time has passed after it (`SUBMIT_SETTLE_MS`, shared with the conversion trust hold), so two waiting notices are written text, Enter, pause, text, Enter. A text written right after an Enter still joins that turn. The gate is asked again for the next row after the pause. The first notice's caller is not held by the wait, and a dispose, a worker deletion or a session deletion ends it.
+- **Agents without prompt patterns** are never `asking`, so only `busy` and `human-typing` hold their notices, and never for more than 120 s.
+- **Not covered** (the activity detector's limits, #2445). A later question of a long multi-question dialog is not seen as `asking` when its footer is not repainted, so a waiting notice is typed into it once the terminal and the person are quiet: after an answer to the question before it, that takes 30 s without a key, or the 120 s bound. A trust screen at start is not recognised as `asking`. A final answer that ends in "Do you want to proceed?" reads as `asking`, so notices are held. The remaining gap is not counted; counting it needs the screen model (#2445). After a prompt is answered with Enter, a short reply (under the detector's window) followed by silence can read as `asking` again. Notices then wait until the agent prints or a person presses a key. The session shows as waiting and the waiting alert is raised. A bound here would type into a live later question, which reads the same.
+- **Constants** sit next to `NOTIFICATION_RETRY_DEFAULTS`. No DDL and no wire change; `API_SCHEMA_VERSION` does not move.
+
+| Write to an agent terminal | Idle gate and one-at-a-time |
+|---|---|
+| Outbox drain (submit, kick, timed retry, the drain after a resume) | do: `typingGate` in `NotificationOutbox.drain` |
+| Resume digest | do: it is delivered through the outbox |
+| Single-attempt path (`immediateOnly`, kinds that are not kept, pausing or deleting session) | not here: its callers need the result of one attempt at once |
+| Embedded-agent worker | not here: it has its own turn queue |
+| Terminal worker | not here: nothing the server sends is typed into a shell |
+| Conversion trust hold (`conversion-trust-hold.ts`) | not here: it writes under its own hold, which the outbox already respects |
+| A human's message from the message panel or REST | not here: the human chooses when to send |
+
 **User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
 
 **Owned rows.** The drain delivers only the rows this outbox recorded in the current server run (it remembers their ids in memory), and the resume flush leaves those rows alone: it builds the digest, its `count` and the read-more file from the other rows only, so a notice has exactly one deliverer. Other rows in the table belong to someone else: a conversion hold stores what it keeps back, and a pause or a restart leaves rows for the resume digest; typing them early would defeat that owner. After a server restart nothing is owned, so what is left is delivered by the resume digest (T2). This is the reason a not-found worker deletes only the rows the outbox owns. The ownership entry also carries the submitter's `onSubmitted` callback, so the retry that finally delivers a queued notice calls it, and an `accepted` mark set the moment the worker took the notice: if deleting the row then fails, only the deletion is retried (the notice is never sent again in this run; after a restart the row rides the resume digest, at-least-once). A drain whose read of the table fails re-arms the retry like a refusal, within the same bounds.

@@ -6,6 +6,7 @@ import {
   MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
   REFUSAL_DISPOSITION,
   NOTIFICATION_RETRY_DEFAULTS,
+  NOTIFICATION_IDLE_GATE_DEFAULTS,
   type PauseDisposition,
 } from '../pause-disposition.js';
 
@@ -73,6 +74,12 @@ describe('REFUSAL_DISPOSITION', () => {
     ]);
     expect(Object.keys(table).filter((k) => table[k] === 'queue')).toHaveLength(10);
     expect(new Set(Object.keys(table))).toEqual(new Set(PTY_NOTIFICATION_KINDS));
+  });
+});
+
+describe('NOTIFICATION_IDLE_GATE_DEFAULTS', () => {
+  it('wants 2 s without output and 30 s after an answered prompt, and types a held notice to a busy agent 120 s after it was recorded', () => {
+    expect(NOTIFICATION_IDLE_GATE_DEFAULTS).toEqual({ maxWaitMs: 120_000, quietMs: 2_000, answerQuietMs: 30_000 });
   });
 });
 

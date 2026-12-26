@@ -347,6 +347,8 @@ export function writePtyNotification(
   params: WritePtyNotificationParams,
   /** Called when the delayed Enter that submits the notification has been written. */
   onSubmitted?: () => void,
+  /** Called once the delayed Enter was attempted, whether or not it was written. Not called when `written` is false. */
+  onEnterAttempted?: () => void,
 ): { notification: string; written: boolean } {
   const { writeInput } = params;
   const notification = buildPtyNotificationText(params);
@@ -361,6 +363,7 @@ export function writePtyNotification(
       } catch {
         // PTY may have been disposed; ignore
       }
+      onEnterAttempted?.();
       if (submitted) onSubmitted?.();
     }, NOTIFICATION_ENTER_DELAY_MS);
   }

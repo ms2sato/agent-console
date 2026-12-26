@@ -33,7 +33,7 @@ import type {
   RestoreInfo,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import { WorkerManager } from './worker-manager.js';
+import { WorkerManager, type InputOrigin } from './worker-manager.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
@@ -73,8 +73,15 @@ import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
-import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
-import { NotificationOutbox, newDeferredRow, type NotificationRetryOptions } from './notification-outbox.js';
+import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
+import {
+  NotificationOutbox,
+  newDeferredRow,
+  type NotificationIdleGateOptions,
+  type NotificationRetryOptions,
+  type OutboxAttemptOptions,
+  type TypingGate,
+} from './notification-outbox.js';
 import type { DeferredWorkerNotificationRecord, DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
@@ -179,6 +186,13 @@ export interface WebSocketCallbacks {
 }
 
 const logger = createLogger('session-manager');
+
+/** When the terminal last printed or a person last wrote to it; null when neither happened. */
+function lastTerminalActivityAt(worker: InternalAgentWorker): number | null {
+  const { lastOutputAt, lastHumanInputAt } = worker;
+  if (lastOutputAt === null) return lastHumanInputAt;
+  return lastHumanInputAt === null ? lastOutputAt : Math.max(lastOutputAt, lastHumanInputAt);
+}
 
 const BARE_SOURCE_REPOSITORY_MESSAGE =
   'a bare source repository has no working tree; open a session on a worktree';
@@ -288,6 +302,8 @@ interface SessionManagerOptions {
   readiness?: Partial<WorkerReadinessConfig>;
   /** Overrides for the notification outbox's retry timing; production uses `NOTIFICATION_RETRY_DEFAULTS`. */
   notificationRetry?: NotificationRetryOptions;
+  /** Overrides for the notification idle gate's timing; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
+  notificationIdleGate?: Partial<NotificationIdleGateOptions>;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
   /**
@@ -576,6 +592,11 @@ export class SessionManager {
   /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
   private readonly readyAgentPtys = new WeakSet<object>();
   private readonly waitingAgentPtys = new WeakSet<object>();
+  /** The agent workers whose terminal shows a question or a permission prompt. */
+  private readonly askingAgentWorkers = new WeakSet<object>();
+  /** When each agent worker last left `asking`: the bound of a held notice counts from it. */
+  private readonly leftAskingAt = new WeakMap<object, number>();
+  private readonly idleGate: NotificationIdleGateOptions;
 
   /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
   private readonly resumeFlushStarted = new WeakSet<InternalSession>();
@@ -737,11 +758,13 @@ export class SessionManager {
           spawnPty: (request) => userMode.spawnPty(request),
           getPathResolver: (session) => this.getPathResolverForSession(session),
           waitForWorkerReady: (sessionId, workerId) => this.waitForWorkerReady(sessionId, workerId),
-          writeInput: (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data),
+          writeInput: (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data, 'server'),
           broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
         })
       : null;
 
+    this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
+    this.idleGate = { ...NOTIFICATION_IDLE_GATE_DEFAULTS, ...options.notificationIdleGate };
     this.notificationOutbox = this.deferredNotificationRepository
       ? new NotificationOutbox({
           repository: this.deferredNotificationRepository,
@@ -762,10 +785,40 @@ export class SessionManager {
             // the shell, not the agent.
             return this.isAgentPtyReady(sessionId, worker);
           },
+          typingGate: (sessionId, workerId) => this.agentTypingGate(sessionId, workerId),
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
+          idleGate: this.idleGate,
+          lastActivityAt: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return worker?.type === 'agent' ? lastTerminalActivityAt(worker) : null;
+          },
+          lastLeftAskingAt: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return (worker && this.leftAskingAt.get(worker)) ?? null;
+          },
+          answerQuietUntil: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return worker?.type === 'agent' ? worker.answerQuietUntil : null;
+          },
+          submitSettleMs: this.submitSettleMs,
         })
       : null;
+    // Agent terminals only report here; embedded workers report to the external callback directly, so
+    // nothing here resets their limited retries.
+    this.workerManager.setAnswerQuietMs(this.idleGate.answerQuietMs);
+    this.workerManager.setGlobalActivityCallback((sessionId, workerId, state) => {
+      // Leaving `asking` is the one state change that can open the gate; the outbox's timer covers the rest.
+      const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+      if (worker) {
+        if (state === 'asking') this.askingAgentWorkers.add(worker);
+        else if (this.askingAgentWorkers.delete(worker)) {
+          this.leftAskingAt.set(worker, Date.now());
+          this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+        }
+      }
+      this.globalActivityCallback?.(sessionId, workerId, state);
+    });
     // A terminal that attached may be able to take what waited for it.
     this.workerManager.setOnPtyAttached((sessionId, workerId) => this.onPtyAttached(sessionId, workerId));
 
@@ -815,7 +868,6 @@ export class SessionManager {
     // construct SessionManager directly do not need to thread through the
     // registry just to satisfy the converter dep.
     const sharedAccountLookup = options.sharedAccountLookup ?? { isSharedUserId: () => false };
-    this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.sharedAccountLookup = sharedAccountLookup;
 
     this.sessionConverterService = new SessionConverterService({
@@ -1074,7 +1126,6 @@ export class SessionManager {
     // Store then forward: PTY workers observe it via WorkerManager; embedded-agent
     // workers observe it via EmbeddedAgentWorkerService's getGlobalActivityCallback.
     this.globalActivityCallback = callback;
-    this.workerManager.setGlobalActivityCallback(callback);
   }
 
   /**
@@ -1460,7 +1511,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void },
+    opts: OutboxAttemptOptions,
   ): Promise<WorkerNotificationResult> {
     const session = this.getSession(sessionId);
     const worker = session?.workers.find((w) => w.id === workerId);
@@ -1475,7 +1526,7 @@ export class SessionManager {
         const current = this.getWorker(sessionId, workerId);
         const pty = current && 'pty' in current ? current.pty : null;
         if (tookText !== null && pty !== tookText) return false;
-        const written = this.writeWorkerInput(sessionId, workerId, data);
+        const written = this.writeWorkerInput(sessionId, workerId, data, 'server');
         if (written) tookText ??= pty;
         return written;
       };
@@ -1485,17 +1536,20 @@ export class SessionManager {
         // from PtyNotificationParams + writeInput -- the cast is safe
         // because `params` is already a valid member of the union and
         // `writeInput` is the only field Omit removed.
+        let markEnterAttempted!: () => void;
+        const enterAttempted = new Promise<void>((resolve) => { markEnterAttempted = resolve; });
         const { written } = writePtyNotification({
           ...params,
           writeInput,
-        } as WritePtyNotificationParams, opts.onSubmitted);
+        } as WritePtyNotificationParams, opts.onSubmitted, markEnterAttempted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
+        opts.onEnterPending?.(enterAttempted);
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
-            this.writeWorkerInput(sessionId, workerId, buildReplyInstructions(opts.replyToSessionId));
+            this.writeWorkerInput(sessionId, workerId, buildReplyInstructions(opts.replyToSessionId), 'server');
           } catch (notifyErr) {
             logger.warn({ sessionId, workerId, err: notifyErr }, 'Reply instructions write failed');
           }
@@ -3025,8 +3079,8 @@ export class SessionManager {
   }
 
   /** Write input data to a worker's PTY. */
-  writeWorkerInput(sessionId: string, workerId: string, data: string): boolean {
-    return this.workerLifecycleManager.writeWorkerInput(sessionId, workerId, data);
+  writeWorkerInput(sessionId: string, workerId: string, data: string, origin?: InputOrigin): boolean {
+    return this.workerLifecycleManager.writeWorkerInput(sessionId, workerId, data, origin);
   }
 
   /** Whether a server notification for the worker is stored instead of typed. */
@@ -3134,6 +3188,24 @@ export class SessionManager {
         });
     }
     return false;
+  }
+
+  /**
+   * Whether a notice may be typed into an agent terminal that is ready (the outbox asks only after
+   * {@link isAgentPtyReady} said so).
+   */
+  private agentTypingGate(sessionId: string, workerId: string): TypingGate {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    // Not an agent worker: nothing to hold, the delivery attempt reports what is wrong.
+    if (worker?.type !== 'agent') return 'go';
+    if (worker.activityState === 'asking') return 'asking';
+    if (worker.activityDetector?.isUserTyping()) return 'human-typing';
+    // The activity state reads `idle` through a slow stream of output, so quiet is measured on the output itself.
+    // A person's input counts too: Enter or Esc on a prompt leaves `asking` before the next screen is painted.
+    const lastActivityAt = lastTerminalActivityAt(worker);
+    const answering = worker.answerQuietUntil !== null && Date.now() < worker.answerQuietUntil;
+    const quiet = !answering && (lastActivityAt === null || Date.now() - lastActivityAt >= this.idleGate.quietMs);
+    return quiet ? 'go' : 'busy';
   }
 
   /**

@@ -321,6 +321,19 @@ describe('ActivityDetector', () => {
   });
 
   describe('user typing', () => {
+    it('isUserTyping is true inside the typing window and false after it or after a submit', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        expect(detector.isUserTyping()).toBe(false);
+        detector.setUserTyping();
+        expect(detector.isUserTyping()).toBe(true);
+        detector.clearUserTyping();
+        expect(detector.isUserTyping()).toBe(false);
+        detector.setUserTyping();
+        c.tick(TEST_TIMEOUTS.userTypingTimeoutMs + 50);
+        expect(detector.isUserTyping()).toBe(false);
+      });
+    });
+
     it('should not transition to active while user is typing', () => {
       detector.setUserTyping();
 

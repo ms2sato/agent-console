@@ -78,6 +78,7 @@ import { toPublicTerminalAgentModelParams } from './terminal-agent-model-params.
 import { createLogger } from '../lib/logger.js';
 import { getConfigDir } from '../lib/config.js';
 import * as path from 'node:path';
+import { NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 
 const logger = createLogger('worker-manager');
 
@@ -320,6 +321,9 @@ export type GlobalWorkerExitCallback = (
  */
 export type OnInitialPromptInjectedCallback = (sessionId: string, workerId: string) => void;
 
+/** Who wrote the input: a person, or the server on its own. */
+export type InputOrigin = 'human' | 'server';
+
 /**
  * Session info for notification events.
  * Minimal interface to avoid circular dependency with InternalSession.
@@ -339,6 +343,13 @@ export class WorkerManager {
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
+
+  private answerQuietMs: number = NOTIFICATION_IDLE_GATE_DEFAULTS.answerQuietMs;
+
+  /** How long after a person answers a prompt their keys are waited for before a notice is typed. */
+  setAnswerQuietMs(ms: number): void {
+    this.answerQuietMs = ms;
+  }
 
   constructor(
     userMode: UserMode,
@@ -446,6 +457,8 @@ export class WorkerManager {
       postInjectionOutputBytes: 0,
       commandInjected: false,
       lastOutputAt: null,
+      lastHumanInputAt: null,
+      answerQuietUntil: null,
       postInjectionOutputWaiters: new Set(),
       connectionCallbacks: new Map(),
       mcpToken: null,
@@ -966,6 +979,8 @@ export class WorkerManager {
       worker.postInjectionOutputBytes = 0;
       worker.commandInjected = false;
       worker.lastOutputAt = null;
+      worker.lastHumanInputAt = null;
+      worker.answerQuietUntil = null;
 
       // Set initial activity state to match ActivityDetector's initial state ('idle').
       // The onStateChange callback only fires on state *changes*, not on initialization,
@@ -1512,28 +1527,43 @@ export class WorkerManager {
   }
 
   /**
-   * Write input data to a worker's PTY.
+   * Write input data to a worker's PTY. `origin` is `server` for text the server types on its own
+   * (notices), which does not count as a person's input.
    */
-  writeInput(worker: InternalPtyWorker, data: string): boolean {
+  writeInput(worker: InternalPtyWorker, data: string, origin: InputOrigin = 'human'): boolean {
     if (!worker.pty) {
       logger.warn({ workerId: worker.id }, 'Cannot write input: worker PTY is not active');
       return false;
     }
 
     // Handle activity detection for agent workers
+    const isFocusEvent = data === '\x1b[I' || data === '\x1b[O';
+    let typed = false;
+    // Read before the detector is told: an Enter or Esc leaves `asking` at once.
+    const wasAsking = worker.type === 'agent' && worker.activityState === 'asking';
     if (worker.type === 'agent' && worker.activityDetector) {
       if (data.includes('\r')) {
         worker.activityDetector.clearUserTyping(false);
       } else if (data === '\x1b') {
         worker.activityDetector.clearUserTyping(true);
-      } else if (data === '\x1b[I' || data === '\x1b[O') {
+      } else if (isFocusEvent) {
         // Ignore focus events
       } else {
-        worker.activityDetector.setUserTyping();
+        typed = true;
       }
     }
 
     worker.pty.write(data);
+    // Marked only once written: text that never reached the terminal is not typing, and no Enter would end it.
+    if (typed && worker.type === 'agent') worker.activityDetector?.setUserTyping();
+    if (worker.type === 'agent' && origin === 'human' && !isFocusEvent) {
+      const now = Date.now();
+      worker.lastHumanInputAt = now;
+      // Answering a prompt starts the window; every further key renews it.
+      if (wasAsking || (worker.answerQuietUntil !== null && now < worker.answerQuietUntil)) {
+        worker.answerQuietUntil = now + this.answerQuietMs;
+      }
+    }
     return true;
   }
 
@@ -1589,6 +1619,8 @@ export class WorkerManager {
             postInjectionOutputBytes: 0,
             commandInjected: false,
             lastOutputAt: null,
+            lastHumanInputAt: null,
+            answerQuietUntil: null,
             postInjectionOutputWaiters: new Set(),
             mcpToken: null,
             promptFile: null,
