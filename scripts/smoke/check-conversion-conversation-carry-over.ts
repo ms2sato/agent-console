@@ -754,7 +754,7 @@ async function main(): Promise<number> {
       version: string;
       claudeCodeVersion: string;
     };
-    observe('the embedded engine uses the SDK and its bundled CLI', `${sdkMeta.version} / ${sdkMeta.claudeCodeVersion}`);
+    observe('the SDK version and the Claude Code floor it declares (the engine runs the installed CLI)', `${sdkMeta.version} / ${sdkMeta.claudeCodeVersion}`);
 
     // ---- The server, in this process ----
     const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');

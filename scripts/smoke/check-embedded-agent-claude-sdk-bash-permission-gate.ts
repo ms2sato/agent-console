@@ -8,7 +8,7 @@ import './_env.js';
  * cases -- sandbox OFF and sandbox ON -- each with a same-run positive
  * control, all through the real `EmbeddedAgentWorkerService.activate`: the
  * real spawn, the real `sh -> bun -> claude` tree, the real installed
- * `@anthropic-ai/claude-agent-sdk` and its bundled `claude` CLI.
+ * `@anthropic-ai/claude-agent-sdk` and the account's installed `claude` CLI.
  *
  * WHAT IS REAL: a real `AppContext` (real SQLite via `createTestContext`), a
  * real `/mcp` on a real port, two real `claude-sdk` embedded-agent workers

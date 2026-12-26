@@ -61,7 +61,8 @@ import type { McpTokenRegistry } from '../mcp/mcp-auth.js';
 import type { McpServerPermissionRepository } from '../repositories/mcp-server-permission-repository.js';
 import { listAllowedProjectMcpServerPairs, resolveMcpPermissionScope } from '../lib/mcp-server-permissions.js';
 import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
-import { spawnAsUser, shellEscape, type SpawnAsUserFn } from './privilege-elevation.js';
+import { spawnAsUser, type SpawnAsUserFn } from './privilege-elevation.js';
+import { buildEmbeddedAgentLoopCommand } from './embedded-agent-loop-command.js';
 import { getCleanChildProcessEnv } from './env-filter.js';
 import { buildAgentConsoleEnv, buildAgentConsoleRuntimeEnv } from './agent-console-env.js';
 import { IdleEvictionTimers } from './embedded-agent-idle-eviction.js';
@@ -1604,7 +1605,7 @@ export class EmbeddedAgentWorkerService {
       if (currentSession !== session) throw new SessionPausingError(sessionId);
       const { subprocess, stdin } = this.spawnAsUserFn({
         username,
-        command: `${shellEscape(this.bunPath)} ${shellEscape(this.entryPath)}`,
+        command: buildEmbeddedAgentLoopCommand(this.bunPath, this.entryPath),
         cwd: session.locationPath,
         baseEnv: getCleanChildProcessEnv(),
         // Loop-only runtime config (the outbound TLS CA file path) rides the

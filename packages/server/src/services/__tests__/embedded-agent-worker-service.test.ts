@@ -774,7 +774,7 @@ describe('EmbeddedAgentWorkerService.activate', () => {
     // Not an override -- exercises the real default, which is
     // `serverConfig.EMBEDDED_AGENT_BUN_PATH` (`process.execPath` unless
     // overridden by env, Issue #1291), not a hardcoded bare 'bun'.
-    expect(opts.command).toBe(`'${serverConfig.EMBEDDED_AGENT_BUN_PATH}' '${ENTRY_PATH}'`);
+    expect(opts.command).toBe(`'${serverConfig.EMBEDDED_AGENT_BUN_PATH}' '--no-install' '${ENTRY_PATH}'`);
     // Negative assertions: no secrets in the command line.
     expect(opts.command).not.toContain(TOKEN);
     expect(opts.command).not.toContain(API_KEY);
@@ -913,7 +913,7 @@ describe('EmbeddedAgentWorkerService.activate', () => {
 
     expect(h.fake.captured.length).toBe(1);
     const opts = h.fake.captured[0];
-    expect(opts.command).toBe(`'/usr/local/bin/bun' '${ENTRY_PATH}'`);
+    expect(opts.command).toBe(`'/usr/local/bin/bun' '--no-install' '${ENTRY_PATH}'`);
   });
 
   it('writes a valid init command as the first stdin line carrying secrets + context', async () => {
@@ -1218,7 +1218,7 @@ describe('EmbeddedAgentWorkerService.activate', () => {
     // Not an override -- exercises the real default (see the sibling test
     // above for why this is `serverConfig.EMBEDDED_AGENT_BUN_PATH`, not 'bun').
     const escapedBunPath = serverConfig.EMBEDDED_AGENT_BUN_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const match = new RegExp(`^'${escapedBunPath}' '(.+)'$`).exec(command);
+    const match = new RegExp(`^'${escapedBunPath}' '--no-install' '(.+)'$`).exec(command);
     expect(match).not.toBeNull();
     const resolvedEntry = match![1];
     expect(resolvedEntry.endsWith('packages/embedded-agent/src/main.ts')).toBe(true);

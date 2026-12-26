@@ -16,8 +16,8 @@
  * in `docs/design/asrt-task0-probe-findings.md`): the model is a local
  * scripted stub Anthropic API (`Bun.serve` SSE, `ANTHROPIC_BASE_URL`
  * pointed at it, a fake `ANTHROPIC_API_KEY`). What is REAL: the installed
- * `@anthropic-ai/claude-agent-sdk` package and the bundled `claude` CLI
- * binary it spawns -- no login, no billing. Every case uses a disposable,
+ * `@anthropic-ai/claude-agent-sdk` package and the installed `claude` CLI
+ * it is pointed at -- no login, no billing. Every case uses a disposable,
  * per-case `HOME`/`CLAUDE_CONFIG_DIR`/cwd; the operator's real `~/.claude`
  * is never read or written. `shq` (shell-quoting) is imported directly
  * from that sibling probe rather than reimplemented (`workflow.md`'s
@@ -86,6 +86,7 @@ import * as path from 'node:path';
 import { query, type HookCallback, type Options } from '../../packages/embedded-agent/node_modules/@anthropic-ai/claude-agent-sdk';
 import { checkBashPermission } from '../../packages/shared/src/utils/bash-permission-matcher.ts';
 import { shq } from './probe-sdk-sandbox-settings-interaction.ts';
+import { probeClaudeCodePath } from './probe-sdk-session-harness.ts';
 
 export const PROBE_EXIT = { MEASURED: 0, INCONCLUSIVE: 1, HARNESS: 2 } as const;
 
@@ -225,6 +226,7 @@ async function runCase(baseUrl: string, opts: CaseOpts): Promise<CaseResult> {
         cwd: home,
         model: 'claude-sonnet-5',
         executable: 'bun',
+        pathToClaudeCodeExecutable: probeClaudeCodePath(),
         tools: opts.tools ?? ['Bash'],
         // Exactly as `sdk-engine.ts`'s `buildOptions()` sets it today (the
         // Issue's own requirement for P1): a hook-based deny is the only
@@ -564,6 +566,8 @@ async function main(): Promise<number> {
   const verdicts: Partial<Record<'p1' | 'p2' | 'p3' | 'p4' | 'p5', Verdict>> = {};
   let harnessError = false;
   try {
+    // Resolved here so that a missing CLI is a harness failure, not a case's query error.
+    probeClaudeCodePath();
     if (parsed.arms.includes('p1')) {
       verdicts.p1 = await runP1(baseUrl);
     }

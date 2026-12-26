@@ -52,9 +52,11 @@ import {
   type SpawnOptions,
 } from '../../packages/embedded-agent/node_modules/@anthropic-ai/claude-agent-sdk';
 import { spawnClaudeCodeProcess, UserMessageQueue } from '../../packages/embedded-agent/src/sdk-engine.js';
+import { findClaudeCode } from '../../packages/embedded-agent/src/claude-code-resolver.js';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export type CompactBoundary = Extract<SDKMessage, { type: 'system'; subtype: 'compact_boundary' }>;
 export type ResultMessage = Extract<SDKMessage, { type: 'result' }>;
@@ -92,6 +94,25 @@ const SETTLE_DELAY_MS = 500;
 const MAX_ATTEMPTS = 6;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+let probeClaudeCode: string | undefined;
+
+/**
+ * The `claude` a probe runs: `PROBE_CLAUDE_PATH` if set, else the one the
+ * production lookup finds. Prints its version the first time. Reads this
+ * process's own `HOME` / `PATH`, never a case's disposable ones. No version
+ * floor: a probe may measure any CLI.
+ */
+export function probeClaudeCodePath(): string {
+  if (probeClaudeCode !== undefined) return probeClaudeCode;
+  const override = process.env.PROBE_CLAUDE_PATH;
+  const path = override ? resolve(override) : findClaudeCode();
+  if (path === null) throw new Error('No installed claude was found; set PROBE_CLAUDE_PATH');
+  const version = execFileSync(path, ['--version'], { cwd: homedir(), encoding: 'utf8', timeout: 5000 }).trim();
+  console.log(`Claude Code under test: ${version}`);
+  probeClaudeCode = path;
+  return path;
+}
 
 const isolatedConfigDirs = new Set<string>();
 let cleanupInstalled = false;
@@ -356,7 +377,11 @@ export class ProbeSession {
 
     this.q = query({
       prompt: this.queue.stream(),
-      options: { ...opts.options, spawnClaudeCodeProcess: captureSpawn },
+      options: {
+        pathToClaudeCodeExecutable: probeClaudeCodePath(),
+        ...opts.options,
+        spawnClaudeCodeProcess: captureSpawn,
+      },
     });
     this.consumePromise = this.consume();
   }

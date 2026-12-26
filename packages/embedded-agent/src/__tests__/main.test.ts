@@ -1,7 +1,8 @@
-import { describe, it, expect, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { access, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import * as v from 'valibot';
 import { EmbeddedAgentCommandSchema, parseSdkSessionProbeOutput, type EmbeddedAgentEvent } from '@agent-console/shared';
 import {
@@ -11,6 +12,7 @@ import {
   type LoopIO,
   type McpClientLike,
 } from '../main.js';
+import { resolveClaudeCode } from '../claude-code-resolver.js';
 import {
   ProviderError,
   type ProviderAdapter,
@@ -157,6 +159,7 @@ function makeFactories(overrides: Partial<LoopFactories> = {}): LoopFactories {
     loadInstructions: async () => ({ segments: [] }),
     loadCompactionPrompt: async () => ({ content: 'DEFAULT_COMPACTION_PROMPT_STUB', origin: 'bundled-default' }),
     createSdkEngine: () => new NoopEngine(),
+    resolveClaudeCode: async () => ({ path: '/opt/test/claude', version: '2.1.300' }),
     // R1: default the pre-flight to "the session exists" so the vast
     // majority of tests, which are not about resume at all, exercise the
     // resume-is-honoured path. The resume tests override it explicitly.
@@ -1121,7 +1124,8 @@ describe('runLoop — reasoningEffort/effort threading (agent-surface.md Ruling 
     });
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(errors).toEqual([]);
+    // Nothing but the activation's own version line.
+    expect(errors).toEqual(['Claude Code version: declared 2.1.238, found 2.1.300']);
     expect(capturedDeps).toBeDefined();
     expect(capturedDeps?.sandboxRefusalText).toBe(expected);
   });
@@ -3350,4 +3354,124 @@ describe('main bootstrap — --probe-session mode', () => {
       await rm(home, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe('runLoop — which Claude Code the claude-sdk engine runs (#2535)', () => {
+  const sdkInit = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'claude-sdk',
+      allowedProjectMcpServers: [],
+      disableClaudeAiConnectors: false,
+      sandboxConfig: null,
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { model: 'claude-sonnet-5' },
+      context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
+      maxToolIterations: 5,
+      ...extra,
+    });
+
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'main-claude-code-'));
+  });
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** The production resolver, pointed at a disposable account. */
+  const resolveIn = (homeDir: string) => () => resolveClaudeCode({ homeDir, pathEnv: '' });
+
+  function install(script: string): void {
+    const bin = join(home, '.local', 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'claude'), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(bin, 'claude'), 0o755);
+  }
+
+  it.each([
+    ['none installed', null, 'Claude Code is not installed for this account. Install it, then start the agent again.'],
+    [
+      'an older one',
+      'echo "2.1.99 (Claude Code)"',
+      'The installed Claude Code (2.1.99) is older than this server supports (2.1.238 or newer). Update it, then start the agent again.',
+    ],
+    [
+      'an unreadable version',
+      'echo "$0"; exit 1',
+      'The version of the installed Claude Code could not be read. Update or reinstall it, then start the agent again.',
+    ],
+  ])('with %s, the fatal event is the refusal text alone', async (_case, script, text) => {
+    if (script !== null) install(script);
+    let constructed = 0;
+    const { io, events, errors } = makeIo([sdkInit({ resume: { sdkSessionId: 'sess-1' } })]);
+    const factories = makeFactories({
+      resolveClaudeCode: resolveIn(home),
+      probeSdkSession: async () => 'not-found',
+      createSdkEngine: () => {
+        constructed += 1;
+        return new NoopEngine();
+      },
+    });
+
+    expect(await runLoop(io, factories)).toBe(1);
+
+    expect(events).toEqual([{ v: 1, type: 'fatal', message: text }]);
+    expect(errors).toEqual([text]);
+    expect(text).not.toContain(home);
+    expect(text).not.toContain('/');
+    expect(text).not.toContain(userInfo().username);
+    expect(constructed).toBe(0);
+  });
+
+  it.each([
+    ['a first start', {}],
+    ['a resume', { resume: { sdkSessionId: 'sess-1' } }],
+  ])('on %s, hands the resolved path to the engine and logs the two versions once', async (_case, extra) => {
+    let claudeCodePath: string | undefined;
+    install('echo "2.1.300 (Claude Code)"');
+    const { io, errors } = makeIo([sdkInit(extra), JSON.stringify({ v: 1, type: 'shutdown' })]);
+    const factories = makeFactories({
+      resolveClaudeCode: resolveIn(home),
+      createSdkEngine: (deps) => {
+        claudeCodePath = deps.claudeCodePath;
+        return new NoopEngine();
+      },
+    });
+
+    expect(await runLoop(io, factories)).toBe(0);
+
+    expect(claudeCodePath).toBe(join(home, '.local', 'bin', 'claude'));
+    expect(errors).toEqual(['Claude Code version: declared 2.1.238, found 2.1.300']);
+  });
+
+  it('an openai-api activation does not look for Claude Code', async () => {
+    let calls = 0;
+    const { io, events } = makeIo([
+      JSON.stringify({
+        v: 1,
+        type: 'init',
+        compaction: { auto: false },
+        engine: 'openai-api',
+        mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+        provider: { baseUrl: 'http://provider/v1', model: 'm' },
+        context: { sessionId: 's', workerId: 'w', cwd: '/tmp' },
+        maxToolIterations: 5,
+        sandboxConfig: null,
+      }),
+      JSON.stringify({ v: 1, type: 'shutdown' }),
+    ]);
+    const factories = makeFactories({
+      resolveClaudeCode: async () => {
+        calls += 1;
+        throw new Error('must not be called');
+      },
+    });
+
+    expect(await runLoop(io, factories)).toBe(0);
+    expect(events.map((e) => e.type)).toContain('ready');
+    expect(calls).toBe(0);
+  });
 });

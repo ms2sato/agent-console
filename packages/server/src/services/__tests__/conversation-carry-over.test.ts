@@ -1004,10 +1004,22 @@ describe('ConversationCarryOver', () => {
       // Written by the SDK's older CLI.
       await homes.write(FROM, transcriptPathOf(ID), transcriptLine(ID, { version: '2.1.238' }) + '\n');
 
-      const carried = await carryKept([embedded()]);
+      const commands: string[] = [];
+      const service = carryOver({
+        runAsUserImpl: (opts) => {
+          commands.push(opts.command);
+          return homes.runAsUserImpl(opts);
+        },
+      });
+
+      const carried = await carryKept([embedded()], service);
 
       expect(carried.sdkSessionIds.get('e1')).toBe(ID);
       expect(await homes.files(TO)).toEqual([transcriptPathOf(ID)]);
+      // The probe starts the loop entry, which must never fetch a package at run time.
+      expect(commands.filter((command) => command.includes('--probe-session'))).toEqual([
+        expect.stringContaining("'--no-install' '" + EMBEDDED_ENTRY + "' '--probe-session'"),
+      ]);
     }, 30_000);
 
     it('fails and removes the copy when the SDK does not find the copied session', async () => {

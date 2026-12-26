@@ -271,6 +271,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       loadInstructions,
       loadCompactionPrompt: async () => ({ content: 'STUB', origin: 'bundled-default' }),
       createSdkEngine: () => new NoopEngine(),
+      resolveClaudeCode: async () => ({ path: '/opt/test/claude', version: '2.1.300' }),
       probeSdkSession: async () => 'found',
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
@@ -313,6 +314,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
         capturedDeps = deps;
         return new NoopEngine();
       },
+      resolveClaudeCode: async () => ({ path: '/opt/test/claude', version: '2.1.300' }),
       probeSdkSession: async () => 'found',
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
@@ -462,6 +464,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
       loadInstructions,
       loadCompactionPrompt: async () => ({ content: 'STUB', origin: 'bundled-default' }),
       createSdkEngine: () => new NoopEngine(),
+      resolveClaudeCode: async () => ({ path: '/opt/test/claude', version: '2.1.300' }),
       probeSdkSession: async () => 'found',
       discoverProjectMcpServers: async () => ({ servers: [] }),
       readUserLocalMcpNames: async () => ({ names: new Set(), unavailable: false }),
