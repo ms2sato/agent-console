@@ -171,7 +171,8 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
     const sessionId = 'session-is-converting';
 
     expect(manager.isConverting(sessionId)).toBe(false);
-    for (const holder of ['resume', 'prepare'] as const) {
+    // Omitting the holder means a resume.
+    for (const holder of [undefined, 'prepare', 'parameters'] as const) {
       expect(manager.acquireSessionLifecycleLock(sessionId, holder)).toBe(true);
       expect(manager.isConverting(sessionId)).toBe(false);
       manager.releaseSessionLifecycleLock(sessionId);
