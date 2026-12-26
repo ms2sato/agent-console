@@ -752,14 +752,15 @@ export class SessionManager {
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
             if (!worker) return null;
             if (worker.type === 'embedded-agent') return 'embedded';
-            return worker.type === 'agent' || worker.type === 'terminal' ? 'pty' : null;
+            return worker.type === 'agent' ? 'pty' : null;
           },
           isPtyAttached: (sessionId, workerId) => {
+            // Asked only about a worker whose kind is 'pty', which is an agent worker.
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
-            if (worker === undefined || !('pty' in worker) || worker.pty === null) return false;
+            if (worker?.type !== 'agent' || worker.pty === null) return false;
             // An agent's terminal is a login shell until the agent has started: text typed then goes to
             // the shell, not the agent.
-            return worker.type !== 'agent' || this.isAgentPtyReady(sessionId, worker);
+            return this.isAgentPtyReady(sessionId, worker);
           },
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,

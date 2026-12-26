@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime, jest } from 'bun:test';
+import * as fs from 'fs';
 import type { Worker } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -245,6 +246,69 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
   const allWrites = (): string => ptyFactory.instances.map((p) => p.writtenData.join('')).join('');
   const countOf = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+
+  describe('a row stored for a plain terminal worker', () => {
+    /** A terminal worker and a row for it, written straight to the table as a delivery to a terminal once did. */
+    async function terminalWithStoredRow(manager: SessionManager) {
+      const { session } = await sessionWithPtyAgent(manager);
+      const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const row = {
+        id: 'old-terminal-row',
+        sessionId: session.id,
+        workerId: terminal.id,
+        kind: 'internal-timer' as const,
+        sourceId: null,
+        paramsJson: JSON.stringify(timerParams('OLD_TERMINAL_ROW')),
+        replyToSessionId: null,
+        createdAt: new Date().toISOString(),
+      };
+      await new SqliteDeferredWorkerNotificationRepository(getDatabase()).insert(row, 100);
+      const outbox = (manager as unknown as { notificationOutbox: NotificationOutbox }).notificationOutbox;
+      return { session, terminal, row, outbox };
+    }
+
+    // Mutations: letting the drain take rows the outbox does not own fails this test at the "left in
+    // the table" line, and at the first "never typed" line when the delivery seam also types into
+    // terminals; removing the resume flush's discard fails it at the read-more line.
+    it('is left alone by kick and attach, then discarded by the resume flush, and is never typed', async () => {
+      const { manager } = await setup();
+      const { session, terminal, outbox } = await terminalWithStoredRow(manager);
+
+      outbox.kick(session.id, terminal.id);
+      await manager.restoreWorker(session.id, terminal.id);
+      await settle(SHORT_RETRY.ptyMs * 4);
+
+      expect(allWrites()).not.toContain('OLD_TERMINAL_ROW');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      await manager.pauseSession(session.id);
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle(SHORT_RETRY.ptyMs * 4);
+
+      expect(allWrites()).not.toContain('OLD_TERMINAL_ROW');
+      expect(allWrites()).not.toContain('[internal:paused-digest]');
+      const deferredDir = manager.getPathResolverForSessionId(session.id)!.getDeferredDir();
+      expect(fs.existsSync(deferredDir)).toBe(false);
+    });
+
+    // No path records such a row as the outbox's own, so ownership is set by hand here. Mutation:
+    // answering 'pty' for a terminal worker fails this test (the row would wait for a terminal).
+    it('is dropped without a write even if the outbox owned it and the terminal is gone', async () => {
+      const { manager } = await setup();
+      const { session, terminal, row, outbox } = await terminalWithStoredRow(manager);
+      (outbox as unknown as { owned: Map<string, unknown> }).owned.set(row.id, { sessionId: session.id, workerId: terminal.id });
+      const internal = manager.getWorker(session.id, terminal.id);
+      if (!internal || !('pty' in internal)) throw new Error('not a PTY worker');
+      internal.pty = null;
+
+      outbox.kick(session.id, terminal.id);
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(allWrites()).not.toContain('OLD_TERMINAL_ROW');
+      expect(outbox.pendingRetryCount()).toBe(0);
+    });
+  });
 
   describe('record before delivery', () => {
     it('live path records before delivering: the row exists when the terminal is written and is deleted only after it was accepted', async () => {
