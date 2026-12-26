@@ -33,7 +33,7 @@ describe('PAUSE_DISPOSITION', () => {
     }
   });
 
-  it('derives the seven deferrable kinds, literally', () => {
+  it('derives the eight deferrable kinds, literally', () => {
     const expected: PtyNotificationKind[] = [
       'inbound-event',
       'internal-message',
@@ -42,6 +42,7 @@ describe('PAUSE_DISPOSITION', () => {
       'internal-todo-comment',
       'internal-worker-interrupted',
       'internal-paused-digest',
+      'internal-restart-prompt',
     ];
     expect([...DEFERRABLE_NOTIFICATION_KINDS].sort()).toEqual(expected.sort());
   });
@@ -63,14 +64,14 @@ describe('PAUSE_DISPOSITION', () => {
 });
 
 describe('REFUSAL_DISPOSITION', () => {
-  it('is fail for exactly the three live-only kinds and queue for the other nine', () => {
+  it('is fail for exactly the three live-only kinds and queue for the other ten', () => {
     const table: Record<string, string> = REFUSAL_DISPOSITION;
     expect(Object.keys(table).filter((k) => table[k] === 'fail').sort()).toEqual([
       'internal-agent-spawn-failed',
       'internal-review-comment',
       'internal-reviewed',
     ]);
-    expect(Object.keys(table).filter((k) => table[k] === 'queue')).toHaveLength(9);
+    expect(Object.keys(table).filter((k) => table[k] === 'queue')).toHaveLength(10);
     expect(new Set(Object.keys(table))).toEqual(new Set(PTY_NOTIFICATION_KINDS));
   });
 });
