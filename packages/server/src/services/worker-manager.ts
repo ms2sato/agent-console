@@ -784,7 +784,9 @@ export class WorkerManager {
         template,
         cwd: locationPath,
         templateVars: effectiveTemplateVars,
-        ...(promptFilePath !== undefined ? { promptFilePath } : { prompt: initialPrompt }),
+        // No inline `prompt`: the command is typed into the PTY, and a prompt
+        // reaches it only through the prompt file.
+        promptFilePath,
       });
       capturedCommand = command;
 

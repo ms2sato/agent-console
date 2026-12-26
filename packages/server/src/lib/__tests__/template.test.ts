@@ -8,13 +8,19 @@ import { shellEscape } from '../../services/elevation-args.js';
 
 describe('expandTemplate', () => {
   describe('shell quoting is the elevation-args single writer', () => {
-    it.each(['', "it's", "''", 'a b', '$(x)', 'a`b$(c)`', 'line1\nline2', 'caf\u00e9'])(
+    it.each(['', "it's", "''", 'a b', '$(x)', 'a`b$(c)`', 'caf\u00e9'])(
       'quotes the {{cwd}} value %j exactly as elevation-args shellEscape does',
       (cwd) => {
         const result = expandTemplate({ template: '{{cwd}}', prompt: 'x', cwd });
 
         expect(result.command).toBe(shellEscape(cwd));
       },
+    );
+  });
+
+  it('refuses the cwd value "line1\nline2"', () => {
+    expect(() => expandTemplate({ template: '{{cwd}}', prompt: 'x', cwd: 'line1\nline2' })).toThrow(
+      TemplateExpansionError,
     );
   });
 
@@ -721,6 +727,178 @@ describe('promptFilePath option', () => {
     const expected = `"$(cat '/home/alice/.agent-console/prompts/w1.prompt')"`;
     expect(result.command).toBe(`cmd ${expected} --extra ${expected}`);
     expect(result.env).toEqual({});
+  });
+});
+
+describe('expandTemplate inserted values are literal', () => {
+  const LOOKALIKES = ['{{other}}', '{{other:x}}', '{{other:+--flag}}', '{{cwd}}', '{{prompt}}'];
+  const templateVars = { other: 'replaced' };
+
+  it.each(LOOKALIKES)('keeps a cwd of %j literal', (text) => {
+    const result = expandTemplate({ template: 'run {{cwd}}', cwd: text, prompt: 'p', templateVars });
+
+    expect(result.command).toBe(`run ${shellEscape(text)}`);
+  });
+
+  it.each(LOOKALIKES)('keeps a direct prompt of %j literal', (text) => {
+    const result = expandTemplate({ template: 'run {{prompt}}', cwd: '/repo', prompt: text, templateVars });
+
+    expect(result.command).toBe(`run ${shellEscape(text)}`);
+  });
+
+  it.each(LOOKALIKES)('keeps a promptFilePath of %j literal', (text) => {
+    const result = expandTemplate({ template: 'run {{prompt}}', cwd: '/repo', promptFilePath: text, templateVars });
+
+    expect(result.command).toBe(`run "$(cat ${shellEscape(text)})"`);
+  });
+
+  it.each([
+    ['{{v}}', (text: string) => `run ${shellEscape(text)}`],
+    ['{{v:fallback}}', (text: string) => `run ${shellEscape(text)}`],
+    ['{{v:+--flag}}', (text: string) => `run --flag ${shellEscape(text)} `],
+  ])('keeps a value inserted through %s literal', (placeholder, expected) => {
+    for (const text of LOOKALIKES) {
+      const result = expandTemplate({
+        template: `run ${placeholder}`,
+        cwd: '/repo',
+        templateVars: { ...templateVars, v: text },
+      });
+
+      expect(result.command).toBe(expected(text));
+    }
+  });
+});
+
+describe('expandTemplate inserted values are literal in a real shell', () => {
+  const MARKER = '{{other:$(echo marker)}}';
+
+  const stdoutOf = (command: string) => Bun.spawnSync(['sh', '-c', command]).stdout.toString();
+
+  it.each([
+    ['a value through {{v:+--flag}}', (value: string) => ({ template: "printf '%s|' {{v:+--flag}}", cwd: '/repo', templateVars: { v: value } }), '--flag|'],
+    ['a direct prompt', (value: string) => ({ template: "printf '%s|' {{prompt}}", cwd: '/repo', prompt: value }), ''],
+    ['cwd', (value: string) => ({ template: "printf '%s|' {{cwd}}", cwd: value }), ''],
+  ])('prints %s unchanged', (_route, options, before) => {
+    for (const value of ['ordinary value', MARKER]) {
+      expect(stdoutOf(expandTemplate(options(value)).command)).toBe(`${before}${value}|`);
+    }
+  });
+});
+
+describe('expandTemplate values with control characters are refused', () => {
+  const BAD = 'a\nb';
+
+  const sources = [
+    ['cwd', 'cwd', (value: string) => ({ template: 'run {{cwd}}', cwd: value })],
+    ['promptFilePath', 'prompt', (value: string) => ({ template: 'run {{prompt}}', cwd: '/repo', promptFilePath: value })],
+    ['{{v}} value', 'v', (value: string) => ({ template: 'run {{v}}', cwd: '/repo', templateVars: { v: value } })],
+    ['{{v:default}} value', 'v', (value: string) => ({ template: 'run {{v:d}}', cwd: '/repo', templateVars: { v: value } })],
+    ['{{v:+p}} value', 'v', (value: string) => ({ template: 'run {{v:+-f}}', cwd: '/repo', templateVars: { v: value } })],
+    ['{{v:default}} default', 'v', (value: string) => ({ template: `run {{v:${value}}}`, cwd: '/repo' })],
+  ] as const;
+
+  describe.each(sources)('%s', (_label, name, options) => {
+    it('refuses a value with a control character, naming the placeholder only', () => {
+      let caught: unknown;
+      try {
+        expandTemplate(options('secret\nvalue'));
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(TemplateExpansionError);
+      expect((caught as Error).message).toBe(
+        `The value of ${name} contains a control character and cannot be used in the agent command.`,
+      );
+    });
+
+    it('accepts a value without a control character', () => {
+      expect(expandTemplate(options('plain value')).command).toContain('plain value');
+    });
+  });
+
+  it.each(['\u0000', '\t', '\r', '\n', '\u001b', '\u001f', '\u007f', '\u0080', '\u009f'])(
+    'refuses a value that is only the control character %j',
+    (value) => {
+      expect(() => expandTemplate({ template: 'run {{v}}', cwd: '/repo', templateVars: { v: value } })).toThrow(
+        TemplateExpansionError,
+      );
+    },
+  );
+
+  it('refuses a control character in the last position', () => {
+    expect(() => expandTemplate({ template: 'run {{v}}', cwd: '/repo', templateVars: { v: 'abc\n' } })).toThrow(
+      TemplateExpansionError,
+    );
+  });
+
+  it.each(['', 'back\\nslash', 'space ~ \u00a0 caf\u00e9'])('accepts %j unchanged', (value) => {
+    const result = expandTemplate({ template: 'run {{v}}', cwd: '/repo', templateVars: { v: value } });
+
+    expect(result.command).toBe(`run ${shellEscape(value)}`);
+  });
+
+  it('refuses a cwd nested in a prefix', () => {
+    expect(() =>
+      expandTemplate({ template: 'run {{v:+--dir {{cwd}}}}', cwd: BAD, templateVars: { v: 'x' } }),
+    ).toThrow(TemplateExpansionError);
+  });
+
+  it('does not check a value or default that is not inserted', () => {
+    const result = expandTemplate({
+      template: `run {{v:d\ne}} {{unset:+-f}}`,
+      cwd: BAD,
+      templateVars: { v: 'ok', unused: BAD },
+    });
+
+    expect(result.command).toBe("run 'ok' ");
+  });
+
+  it('accepts a multi-line direct prompt, including one nested in a default', () => {
+    const result = expandTemplate({ template: 'run {{prompt}} {{v:{{prompt}}}}', cwd: '/repo', prompt: BAD });
+
+    expect(result.command).toBe(`run ${shellEscape(BAD)} ${shellEscape(shellEscape(BAD))}`);
+  });
+});
+
+describe('expandTemplate reserved placeholders nested in template text', () => {
+  it('expands {{cwd}} inside a prefix', () => {
+    const result = expandTemplate({
+      template: 'run {{model:+--dir {{cwd}}}}',
+      cwd: '/repo',
+      templateVars: { model: 'm' },
+    });
+
+    expect(result.command).toBe("run --dir '/repo' 'm' ");
+  });
+
+  it('drops a prefix with a nested placeholder when the variable is unset', () => {
+    expect(expandTemplate({ template: 'run {{model:+--dir {{cwd}}}}', cwd: '/repo' }).command).toBe('run ');
+  });
+
+  it('expands {{cwd}} inside a default, then quotes the default as a whole', () => {
+    const result = expandTemplate({ template: 'run {{v:{{cwd}}}}', cwd: '/repo' });
+
+    expect(result.command).toBe(`run ${shellEscape(shellEscape('/repo'))}`);
+  });
+
+  it('expands {{prompt}} inside a prefix', () => {
+    const result = expandTemplate({
+      template: 'run {{v:+-p {{prompt}}}}',
+      cwd: '/repo',
+      prompt: 'hi',
+      templateVars: { v: 'x' },
+    });
+
+    expect(result.command).toBe("run -p 'hi' 'x' ");
+  });
+
+  it('expands a nested placeholder inside a reserved name form that stays literal', () => {
+    expect(expandTemplate({ template: '{{cwd:{{cwd}}}}', cwd: '/repo' }).command).toBe("{{cwd:'/repo'}}");
+  });
+
+  it('expands the inner placeholder of an unterminated default', () => {
+    expect(expandTemplate({ template: '{{v:{{cwd}}', cwd: '/repo' }).command).toBe("{{v:'/repo'");
   });
 });
 

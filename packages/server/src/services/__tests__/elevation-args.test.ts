@@ -19,6 +19,10 @@ describe('shellEscape', () => {
   it('handles empty string', () => {
     expect(shellEscape('')).toBe("''");
   });
+
+  it('keeps a line break inside the quotes', () => {
+    expect(shellEscape('line1\nline2')).toBe("'line1\nline2'");
+  });
 });
 
 describe('buildExportString', () => {

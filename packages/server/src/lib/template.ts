@@ -48,19 +48,48 @@ export function agentWorkerEnvVars(
   return { ...repositoryEnvVars, ...templateEnv };
 }
 
+// No byte of an inserted value is interpreted as a placeholder.
+// Only the TEMPLATE's own prefix/default text may nest a reserved placeholder.
+const RESERVED_PLACEHOLDER = String.raw`\{\{(?:cwd|prompt)\}\}`;
+const MODIFIER_TEXT = `(?:${RESERVED_PLACEHOLDER}|(?!${RESERVED_PLACEHOLDER})[^}])*`;
+// Groups: name, optional-argument prefix (`:+`, tried first), default (`:`).
+const PLACEHOLDER = new RegExp(
+  String.raw`\{\{(\w+)(?::\+(${MODIFIER_TEXT})|:(${MODIFIER_TEXT}))?\}\}`,
+  'g',
+);
+const RESERVED_VARS = new Set(['prompt', 'cwd']);
+
+function assertNoControlCharacter(name: string, value: string): void {
+  if (/\p{Cc}/u.test(value)) {
+    throw new TemplateExpansionError(
+      `The value of ${name} contains a control character and cannot be used in the agent command.`,
+    );
+  }
+}
+
+function quoteValue(name: string, value: string): string {
+  assertNoControlCharacter(name, value);
+  return shellEscape(value);
+}
+
 /**
  * Expand a command template by replacing placeholders
  *
  * Placeholders:
- * - {{prompt}} - Replaced with the shell-escaped prompt string (direct substitution)
+ * - {{prompt}} - Replaced with the shell-escaped prompt string (direct substitution),
+ *   or with `"$(cat '<path>')"` when promptFilePath is given
  * - {{cwd}} - Replaced with the shell-escaped working directory path (direct substitution)
  * - {{var}} / {{var:default}} - Custom template variable, optionally overridden via
  *   templateVars; expands to the shell-escaped value (or default, or empty string)
  * - {{var:+prefix}} - Optional-argument form (mirrors POSIX ${var:+word}). Expands to
  *   "<prefix> <shell-escaped value> " (with a trailing space) when templateVars
  *   supplies a non-empty value for var, or to the empty string when var is absent
- *   or empty. Pass-through only: the value itself is never validated or normalized.
- *   Reserved names (prompt, cwd) are not expandable through this form.
+ *   or empty. Reserved names (prompt, cwd) are not expandable through this form.
+ *   e.g. {{model:+--model}}
+ *
+ * Inserted values are literal. An inserted value or default that contains a
+ * control character is refused; the directly embedded `prompt` is exempt,
+ * since it may span several lines.
  *
  * @param options - Template expansion options
  * @returns The expanded command and environment variables
@@ -77,91 +106,44 @@ export function expandTemplate(options: ExpandTemplateOptions): ExpandTemplateRe
     throw new TemplateExpansionError('prompt and promptFilePath are mutually exclusive');
   }
 
-  let command = template;
   const env: Record<string, string> = {};
 
-  // Expand {{cwd}} - shell-escaped to handle paths with special characters safely
-  // Although cwd is validated by validateSessionPath before reaching here,
-  // we still escape it as defense-in-depth against shell metacharacter issues.
-  // Function-form replacer: see the {{prompt}} block below for why a plain
-  // string replacer is unsafe here too ($$/$&/$`/$' reinterpretation).
-  if (command.includes('{{cwd}}')) {
-    command = command.replace(/\{\{cwd\}\}/g, () => shellEscape(cwd));
-  }
+  // Direct shell-escaped embedding, not env-var indirection: under privilege
+  // elevation a `"$VAR"` reference is expanded against the wrong environment.
+  // An absent prompt expands to '' so agents can start interactively.
+  const expandReserved = (text: string): string =>
+    text.replace(/\{\{(cwd|prompt)\}\}/g, (_match, name: string) => {
+      if (name === 'cwd') return quoteValue('cwd', cwd);
+      if (promptFilePath !== undefined) return `"$(cat ${quoteValue('prompt', promptFilePath)})"`;
+      return shellEscape(prompt ?? '');
+    });
 
-  // Expand {{prompt}} - shell-escaped and embedded directly into the command,
-  // matching how {{cwd}} and custom {{varName}} placeholders are handled.
-  // The historical env-var indirection (via "$__AGENT_PROMPT__") is incompatible
-  // with the `sudo -u <user> -i` privilege-elevation path used by runAsUser:
-  // sudo wraps the inner command in double quotes when forwarding it to the
-  // login shell, which then expands `"$VAR"` against its own (empty)
-  // environment before the inner shell sees the command. Direct shell-escaped
-  // embedding is injection-safe (single-quote enclosed, embedded single quotes
-  // escaped) and works uniformly under elevation. When no prompt is provided,
-  // the placeholder is replaced with an empty shell-escaped string, which
-  // allows starting agents interactively without a pre-filled prompt.
-  if (command.includes('{{prompt}}')) {
-    // Function-form replacer: a string replacer interprets special patterns
-    // ($$, $&, $`, $', $<name>) in the replacement text, which would
-    // silently mangle the substituted value if it happened to contain one
-    // of those sequences (e.g. a prompt containing "cost is $$5" would
-    // become "cost is $5"). The function form inserts the value literally,
-    // matching the custom-template-var replacer below. Applied to both
-    // branches: the promptFilePath branch interpolates a filesystem path
-    // (derived from AGENT_CONSOLE_HOME / an OS user's homeDir), which is
-    // lower-risk than arbitrary prompt text but not immune to the same trap.
-    if (promptFilePath !== undefined) {
-      command = command.replace(/\{\{prompt\}\}/g, () => `"$(cat ${shellEscape(promptFilePath)})"`);
-    } else {
-      command = command.replace(/\{\{prompt\}\}/g, () => shellEscape(prompt ?? ''));
-    }
-  }
+  // Function-form replacers throughout: a string replacer would reinterpret
+  // $$, $&, $` and $' inside the inserted value.
+  const command = template.replace(
+    PLACEHOLDER,
+    (match, name: string, prefix: string | undefined, defaultValue: string | undefined) => {
+      // Covers {{cwd}} / {{prompt}}; their `:` and `:+` forms stay literal.
+      if (RESERVED_VARS.has(name)) return expandReserved(match);
 
-  // Expand custom template variables (after reserved variables are already expanded)
-  const RESERVED_VARS = new Set(['prompt', 'cwd']);
+      const value =
+        templateVars && Object.prototype.hasOwnProperty.call(templateVars, name)
+          ? templateVars[name]
+          : undefined;
 
-  // Expand the optional-argument form {{var:+prefix}} - e.g. {{model:+--model}}.
-  // This MUST run before the {{var:default}} pass below: the default-value
-  // regex `/\{\{(\w+)(?::([^}]*))?\}\}/g` would otherwise parse
-  // "{{model:+--model}}" as name "model" with default value "+--model" (the
-  // literal "+" included), silently producing the wrong expansion. Matching
-  // and consuming the ":+"-prefixed form here first prevents the default-value
-  // pass from ever seeing it.
-  //
-  // Semantics (mirrors POSIX ${var:+word}):
-  // - Provided and non-empty -> "<prefix> <shell-escaped value> ", including
-  //   a trailing space, so the placeholder can sit directly adjacent to the
-  //   next token in the template (e.g. `{{model:+--model}}{{prompt}}`).
-  // - Absent, or provided as an empty string -> expands to the empty string,
-  //   so `{{model:+--model}}{{prompt}}` collapses to exactly `{{prompt}}`'s
-  //   own expansion when the var is unset - byte-identical to a template
-  //   that never had the optional argument at all.
-  command = command.replace(/\{\{(\w+):\+([^}]*)\}\}/g, (match, varName: string, prefix: string) => {
-    if (RESERVED_VARS.has(varName)) {
-      return match; // Safety guard: reserved variables cannot use this form
-    }
-    const value =
-      templateVars && Object.prototype.hasOwnProperty.call(templateVars, varName)
-        ? templateVars[varName]
-        : undefined;
-    if (!value) {
+      if (prefix !== undefined) {
+        // The trailing space lets the placeholder sit directly against the next token.
+        return value ? `${expandReserved(prefix)} ${quoteValue(name, value)} ` : '';
+      }
+      if (value !== undefined) return quoteValue(name, value);
+      if (defaultValue !== undefined) {
+        // Checked before nesting is expanded, so a multi-line prompt stays allowed.
+        assertNoControlCharacter(name, defaultValue);
+        return shellEscape(expandReserved(defaultValue));
+      }
       return '';
-    }
-    return `${prefix} ${shellEscape(value)} `;
-  });
-
-  command = command.replace(/\{\{(\w+)(?::([^}]*))?\}\}/g, (match, varName: string, defaultValue: string | undefined) => {
-    if (RESERVED_VARS.has(varName)) {
-      return match; // Safety guard: reserved variables should already be expanded
-    }
-    if (templateVars && Object.prototype.hasOwnProperty.call(templateVars, varName)) {
-      return shellEscape(templateVars[varName]);
-    }
-    if (defaultValue !== undefined) {
-      return shellEscape(defaultValue);
-    }
-    return '';
-  });
+    },
+  );
 
   // Validate result is non-empty
   if (!command.trim()) {

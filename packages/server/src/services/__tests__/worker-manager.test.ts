@@ -404,6 +404,19 @@ describe('WorkerManager', () => {
       expect(commandWrite).toContain("--model 'claude-opus-4-6'");
     });
 
+    it('a whitespace-only initial prompt with a line break is not part of the typed command', async () => {
+      const worker = createTestAgentWorker('agent-blank-prompt');
+
+      await workerManager.activateAgentWorkerPty(worker, {
+        ...defaultAgentActivationParams,
+        initialPrompt: ' \n\t ',
+      });
+
+      const typed = ptyFactory.instances[0].writtenData.find((d) => d.endsWith('\r'))!;
+      expect(typed.slice(0, -1)).not.toMatch(/\p{Cc}/u);
+      expect(typed).toEndWith("''\r");
+    });
+
     it('does not add a --model flag when the worker has no override (Issue #1541)', async () => {
       const worker = createTestAgentWorker('agent-no-override');
 

@@ -185,6 +185,30 @@ describe('repository-description-generator', () => {
       expect(spawnCalls[0].args[2]).toContain('test-cli -p --format text');
     });
 
+    it('passes a placeholder form in the README to the command unchanged', async () => {
+      const text = 'Usage: {{other:x}} and {{cwd}}';
+      mockFileContents.set('/repo/README.md', text);
+      const { generateRepositoryDescription } = await getModule();
+
+      await generateRepositoryDescription({ repositoryPath: '/repo', agent: mockAgent, requestUser: null });
+
+      expect(extractPromptFromSpawnCommand(spawnCalls[0].args[2])).toContain(text);
+    });
+
+    it('returns an error without spawning when the cwd has a control character', async () => {
+      mockFileContents.set('/repo/x\ny/README.md', '# Title');
+      const { generateRepositoryDescription } = await getModule();
+
+      const result = await generateRepositoryDescription({
+        repositoryPath: '/repo/x\ny',
+        agent: { ...mockAgent, headlessTemplate: 'test-cli --dir {{cwd}} {{prompt}}' },
+        requestUser: null,
+      });
+
+      expect(result.error).toContain('The value of cwd contains a control character');
+      expect(spawnCalls).toHaveLength(0);
+    });
+
     it('should return error if agent does not support headless mode', async () => {
       const { generateRepositoryDescription } = await getModule();
 
