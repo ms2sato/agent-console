@@ -746,7 +746,7 @@ describe('MCP Server Tools', () => {
    * since S3(b) only rejects an UNSET `createdBy`, not an orphan UUID.
    * `parentWorkerId` must be the REAL id of an agent worker on the created
    * session (S3b resolves it against `parentSession.workers` and requires
-   * `canReceiveSessionMessages`) -- a fabricated placeholder string is no
+   * `canReceiveNotifications`) -- a fabricated placeholder string is no
    * longer accepted. Tests that specifically exercise parent-resolution
    * edge cases (missing session, no createdBy, orphan UUID, missing/wrong
    * worker) create their own parent session inline instead of using this
@@ -1904,6 +1904,33 @@ describe('MCP Server Tools', () => {
   // send_session_message
   // ===========================================================================
 
+  describe('a plain terminal worker is never a notification target', () => {
+    it.each([
+      ['create_timer', { intervalSeconds: 60, action: 'Check CI' }, 'cannot receive notifications'],
+      ['create_conditional_wakeup', { intervalSeconds: 60, conditionScript: 'true', onTrueMessage: 'met' }, 'cannot receive notifications'],
+      ['run_process', { command: 'echo hello' }, 'cannot receive notifications'],
+      ['send_session_message', { content: 'hello' }, 'cannot receive inbound messages'],
+    ])('%s refuses it', async (tool, args, refusal) => {
+      const session = await sessionManager.createSession({ type: 'quick', locationPath: os.tmpdir(), agentId: 'claude-code' });
+      const terminal = (await sessionManager.createWorker(session.id, { type: 'terminal', name: 'Shell' }))!;
+      const target = tool === 'send_session_message'
+        ? { toSessionId: session.id, toWorkerId: terminal.id, fromSessionId: 'test-sender' }
+        : { sessionId: session.id, workerId: terminal.id };
+
+      const response = await callTool(app, mcpSessionId, tool, { ...target, ...args }, nextId++);
+
+      expect(response.result?.isError).toBe(true);
+      expect((parseToolResult(response) as { error: string }).error).toBe(
+        `Worker ${terminal.id} in session ${session.id} ${refusal}: requires an agent or embedded-agent worker`,
+      );
+      expect(timerManager.listTimers(session.id)).toHaveLength(0);
+    });
+  });
+
+  // ===========================================================================
+  // send_session_message
+  // ===========================================================================
+
   describe('send_session_message', () => {
     it('should return error when target session does not exist', async () => {
       const response = await callTool(app, mcpSessionId, 'send_session_message', {
@@ -1956,7 +1983,7 @@ describe('MCP Server Tools', () => {
       const data = parseToolResult(response) as { error: string };
 
       expect(response.result?.isError).toBe(true);
-      expect(data.error).toContain('requires a PTY-backed worker (agent/terminal)');
+      expect(data.error).toContain('requires an agent or embedded-agent worker');
     });
 
     it('should return error when session has no agent workers', async () => {
@@ -4265,7 +4292,7 @@ describe('MCP Server Tools', () => {
         { createdBy: 'parent-user-wrong-worker-type' },
       );
       // Every quick session also gets a git-diff worker, which cannot
-      // receive send_session_message (canReceiveSessionMessages is
+      // receive send_session_message (canReceiveNotifications is
       // agent/embedded-agent only).
       const gitDiffWorker = parentSession.workers.find((w) => w.type === 'git-diff');
       expect(gitDiffWorker).toBeDefined();
@@ -4310,16 +4337,16 @@ describe('MCP Server Tools', () => {
 
     // Invariant-preservation, NOT new-mechanism: this does not flip against
     // pre-fix code (pre-fix had no parentWorkerId validation at all, so it
-    // passed then and passes now too). `canReceiveSessionMessages` already
+    // passed then and passes now too). `canReceiveNotifications` already
     // accepts `embedded-agent` by its own definition (worker.ts:47), so
     // nothing here can fail today. Its job is prospective: it is the test
-    // that would fail if `canReceiveSessionMessages` were ever narrowed to
+    // that would fail if `canReceiveNotifications` were ever narrowed to
     // agent-only, or if the S3b guard were rewritten to hardcode
     // `type === 'agent'` instead of consuming the shared predicate --
     // either mistake would break embedded-agent delegation silently while
     // every OTHER test in this file (which all use an 'agent'-type parent
     // worker) kept passing.
-    it('delegates successfully when parentWorkerId names an embedded-agent worker on the parent session (Issue #1293, canReceiveSessionMessages accept-side coverage)', async () => {
+    it('delegates successfully when parentWorkerId names an embedded-agent worker on the parent session (Issue #1293, canReceiveNotifications accept-side coverage)', async () => {
       await setupDelegateEnvironment('feat/embedded-parent-worker');
 
       const parentSession = await sessionManager.createSession(
@@ -6088,7 +6115,7 @@ describe('MCP Server Tools', () => {
 
         expect(response.result?.isError).toBe(true);
         expect(data.error).toContain('cannot receive notifications');
-        expect(data.error).toContain('requires an agent, terminal, or embedded-agent worker');
+        expect(data.error).toContain('requires an agent or embedded-agent worker');
       });
 
       it('should create a timer when workerId targets a deactivated embedded-agent worker (Issue #1574: notification-target parity)', async () => {
@@ -6715,7 +6742,7 @@ describe('MCP Server Tools', () => {
 
         expect(response.result?.isError).toBe(true);
         expect(data.error).toContain('cannot receive notifications');
-        expect(data.error).toContain('requires an agent, terminal, or embedded-agent worker');
+        expect(data.error).toContain('requires an agent or embedded-agent worker');
       });
     });
   });
@@ -7722,7 +7749,7 @@ describe('MCP Server Tools', () => {
 
         expect(response.result?.isError).toBe(true);
         expect(data.error).toContain('cannot receive notifications');
-        expect(data.error).toContain('requires an agent, terminal, or embedded-agent worker');
+        expect(data.error).toContain('requires an agent or embedded-agent worker');
       });
 
       it('should start a process when workerId targets an embedded-agent worker (Issue #1574: notification-target parity)', async () => {

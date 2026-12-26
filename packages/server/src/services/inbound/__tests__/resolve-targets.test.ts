@@ -234,7 +234,7 @@ describe('resolveTargets: designated-session fallback (#1661)', () => {
 
   // Embedded-agent worker fixture (Issue #1739): `canDeliverToAgentWorker`
   // now accepts an embedded-only session too (session.workers.some(
-  // canReceiveSessionMessages), which is true for `agent` AND
+  // canReceiveNotifications), which is true for `agent` AND
   // `embedded-agent`), so a session whose ONLY worker is embedded-agent
   // must count as live+deliverable for the fallback decision, same as an
   // AGENT_WORKER session.

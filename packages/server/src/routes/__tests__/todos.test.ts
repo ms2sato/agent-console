@@ -40,7 +40,9 @@ const worker = (id: string, type: 'agent' | 'terminal' | 'git-diff'): Worker => 
  * worker that can receive notifications" is distinguishable from "the first worker".
  */
 const LIVE_SESSIONS: Record<string, Pick<Session, 'createdBy' | 'workers'>> = {
-  'session-1': { createdBy: ALICE.id, workers: [worker('worker-1', 'agent'), worker('worker-t1', 'terminal')] },
+  'session-1': { createdBy: ALICE.id, workers: [worker('worker-1', 'agent'), worker('worker-1b', 'agent')] },
+  'session-shells': { createdBy: BOB.id, workers: [worker('shell-3', 'terminal'), worker('worker-3', 'agent')] },
+  'session-shell-only': { createdBy: BOB.id, workers: [worker('shell-only', 'terminal')] },
   'session-2': { createdBy: BOB.id, workers: [worker('git-2', 'git-diff'), worker('worker-2', 'agent')] },
   'session-bare': { createdBy: BOB.id, workers: [worker('git-bare', 'git-diff')] },
   'shared-s': { createdBy: SHARED_USER_ID, workers: [worker('worker-sh', 'agent')] },
@@ -933,10 +935,10 @@ describe('Todo routes', () => {
     it('uses body.workerId for an agent-created item when it belongs to the target and can receive notifications', async () => {
       const item = await seedAgentItem();
 
-      const res = await move(item.id, { sessionId: 'session-1', workerId: 'worker-t1' });
+      const res = await move(item.id, { sessionId: 'session-1', workerId: 'worker-1b' });
 
       expect(res.status).toBe(200);
-      expect(((await res.json()) as { todo: Todo }).todo.createdBy).toEqual({ workerId: 'worker-t1' });
+      expect(((await res.json()) as { todo: Todo }).todo.createdBy).toEqual({ workerId: 'worker-1b' });
     });
 
     it('moves an item that has no session (a global item) and records a move from null', async () => {
@@ -1028,13 +1030,42 @@ describe('Todo routes', () => {
       expect((await move(item.id, { sessionId: 'session-bare' })).status).toBe(200);
     });
 
+    it('an explicit terminal workerId is 409 with create_todo\'s text, and the item stays put', async () => {
+      const item = await seedAgentItem();
+
+      const res = await move(item.id, { sessionId: 'session-shells', workerId: 'shell-3' });
+
+      expect(res.status).toBe(409);
+      expect(JSON.stringify(await res.json())).toContain('Worker shell-3 in session session-shells cannot receive notifications: requires an agent or embedded-agent worker');
+      expect((await repository.findById(item.id))!.sessionId).toBe('session-1');
+    });
+
+    it('without a workerId a terminal listed first is skipped for the agent worker', async () => {
+      const item = await seedAgentItem();
+
+      const res = await move(item.id, { sessionId: 'session-shells' });
+
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { todo: Todo }).todo.createdBy).toEqual({ workerId: 'worker-3' });
+    });
+
+    it('an agent-created item cannot go to a terminal-only session (409), and stays put', async () => {
+      const item = await seedAgentItem();
+
+      const res = await move(item.id, { sessionId: 'session-shell-only' });
+
+      expect(res.status).toBe(409);
+      expect(JSON.stringify(await res.json())).toContain('Target session has no worker that can receive notifications');
+      expect((await repository.findById(item.id))!.sessionId).toBe('session-1');
+    });
+
     it('an explicit workerId that cannot receive notifications is 409 with create_todo\'s text', async () => {
       const item = await seedAgentItem();
 
       const res = await move(item.id, { sessionId: 'session-2', workerId: 'git-2' });
 
       expect(res.status).toBe(409);
-      expect(JSON.stringify(await res.json())).toContain('cannot receive notifications: requires an agent, terminal, or embedded-agent worker');
+      expect(JSON.stringify(await res.json())).toContain('cannot receive notifications: requires an agent or embedded-agent worker');
       expect((await repository.findById(item.id))!.sessionId).toBe('session-1');
     });
 
@@ -1097,10 +1128,10 @@ describe('Todo routes', () => {
         const item = await seedAgentItem();
         broadcasts.length = 0;
 
-        const res = await move(item.id, { sessionId: 'session-1', workerId: 'worker-t1' });
+        const res = await move(item.id, { sessionId: 'session-1', workerId: 'worker-1b' });
 
         expect(res.status).toBe(200);
-        expect(((await res.json()) as { todo: Todo }).todo).toMatchObject({ sessionId: 'session-1', createdBy: { workerId: 'worker-t1' } });
+        expect(((await res.json()) as { todo: Todo }).todo).toMatchObject({ sessionId: 'session-1', createdBy: { workerId: 'worker-1b' } });
         expect(await movesOf(item.id)).toEqual([]);
         expect(broadcasts).toEqual([{ type: 'todos-updated', sessionId: 'session-1' }]);
       });
@@ -1134,11 +1165,11 @@ describe('Todo routes', () => {
 
       const responses = await Promise.all([
         move(item.id, { sessionId: 'session-1', workerId: 'worker-1' }),
-        move(item.id, { sessionId: 'session-1', workerId: 'worker-t1' }),
+        move(item.id, { sessionId: 'session-1', workerId: 'worker-1b' }),
       ]);
 
       expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
-      const winner = responses.findIndex((r) => r.status === 200) === 0 ? 'worker-1' : 'worker-t1';
+      const winner = responses.findIndex((r) => r.status === 200) === 0 ? 'worker-1' : 'worker-1b';
       expect((await repository.findById(item.id))!.createdBy).toEqual({ workerId: winner });
       expect(JSON.stringify(await responses.find((r) => r.status === 409)!.json())).toContain('The item moved while you were moving it; reload');
       expect(broadcasts).toEqual([{ type: 'todos-updated', sessionId: 'session-1' }]);

@@ -114,8 +114,8 @@ describe('SessionManager: the notification outbox across a deletion', () => {
   const rowsOf = (sessionId: string): Promise<DeferredWorkerNotificationRecord[]> =>
     new SqliteDeferredWorkerNotificationRepository(getDatabase()).listBySession(sessionId);
 
-  /** A session with one terminal worker whose terminal can be taken away and re-attached. */
-  async function sessionWithTerminal(manager: SessionManager) {
+  /** A session with a started agent worker whose terminal can be taken away and re-attached. */
+  async function sessionWithPtyAgent(manager: SessionManager) {
     const session = await manager.createSession({
       type: 'worktree',
       locationPath: '/test/path',
@@ -123,14 +123,25 @@ describe('SessionManager: the notification outbox across a deletion', () => {
       worktreeId: `branch-${Math.random().toString(36).slice(2, 8)}`,
       agentId: 'claude-code',
     });
-    const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-    const internal = manager.getWorker(session.id, terminal.id);
-    if (!internal || !('pty' in internal)) throw new Error('not a PTY worker');
+    const agent = session.workers.find((w) => w.type === 'agent')!;
+    const internal = manager.getWorker(session.id, agent.id);
+    if (!internal || internal.type !== 'agent') throw new Error('not an agent worker');
+    // Enough output to pass the readiness floor, then quiet.
+    const start = async () => {
+      const pty = ptyFactory.instances.find((p) => p === internal.pty);
+      if (!pty) throw new Error('the worker has no terminal made by the fixture');
+      pty.simulateData('x'.repeat(200));
+      await manager.waitForWorkerReady(session.id, agent.id);
+    };
+    await start();
     return {
       session,
-      terminal,
+      agent,
       lose: () => { internal.pty = null; },
-      attach: async () => manager.restoreWorker(session.id, terminal.id),
+      attach: async () => {
+        await manager.restoreWorker(session.id, agent.id);
+        await start();
+      },
     };
   }
 
@@ -141,9 +152,9 @@ describe('SessionManager: the notification outbox across a deletion', () => {
 
   it('a deletion that fails restores the session, and a notice recorded for a terminal that was not attached is delivered once when it attaches', async () => {
     const { manager, sessionRepository, outbox } = await setup();
-    const { session, terminal, lose, attach } = await sessionWithTerminal(manager);
+    const { session, agent, lose, attach } = await sessionWithPtyAgent(manager);
     lose();
-    expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SURVIVES'))).toEqual({ ok: true, queued: true });
+    expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SURVIVES'))).toEqual({ ok: true, queued: true });
     expect(await rowsOf(session.id)).toHaveLength(1);
 
     sessionRepository.failDelete = true;
@@ -161,9 +172,9 @@ describe('SessionManager: the notification outbox across a deletion', () => {
 
   it('a deletion that succeeds ends the outbox ownership and the retry state; a later kick attempts nothing', async () => {
     const { manager, outbox } = await setup();
-    const { session, terminal, lose } = await sessionWithTerminal(manager);
+    const { session, agent, lose } = await sessionWithPtyAgent(manager);
     lose();
-    expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('GONE'))).toEqual({ ok: true, queued: true });
+    expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('GONE'))).toEqual({ ok: true, queued: true });
     expect(outbox.pendingRetryCount()).toBe(1);
     expect(ownedCount(outbox)).toBe(1);
     const writesBefore = allWrites();
@@ -174,7 +185,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     expect(ownedCount(outbox)).toBe(0);
     expect(await rowsOf(session.id)).toHaveLength(0);
 
-    outbox.kickSession(session.id, [terminal.id]);
+    outbox.kickSession(session.id, [agent.id]);
     await settle(50);
 
     expect(allWrites()).toBe(writesBefore);
@@ -183,7 +194,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
 
   it('a deletion that fails with no waiting row attempts nothing and the outbox logs no warning', async () => {
     const { manager, sessionRepository, outbox } = await setup();
-    const { session } = await sessionWithTerminal(manager);
+    const { session } = await sessionWithPtyAgent(manager);
     const writesBefore = allWrites();
     const warnSpy = spyOn(rootLogger, 'warn');
     try {
@@ -208,7 +219,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
 
   it('a force that replaces a failing delete kicks the workers once, after the force has settled and not in between', async () => {
     const { manager, sessionRepository, outbox } = await setup();
-    const { session, terminal } = await sessionWithTerminal(manager);
+    const { session, agent } = await sessionWithPtyAgent(manager);
     const kickSession = spyOn(outbox, 'kickSession');
     let release!: () => void;
     sessionRepository.gate = new Promise<void>((resolve) => { release = resolve; });
@@ -226,12 +237,12 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     expect(await force).toBe('row delete failed');
     expect(kickSession).toHaveBeenCalledTimes(1);
     expect(kickSession.mock.calls[0][0]).toBe(session.id);
-    expect(kickSession.mock.calls[0][1]).toContain(terminal.id);
+    expect(kickSession.mock.calls[0][1]).toContain(agent.id);
   });
 
   it('a notice that arrives while the deletion is in flight is not recorded and gets today\'s refusal', async () => {
     const { manager } = await setup();
-    const { session, terminal, lose } = await sessionWithTerminal(manager);
+    const { session, agent, lose } = await sessionWithPtyAgent(manager);
     lose();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -246,7 +257,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     expect(manager.isDeleting(session.id)).toBe(true);
     expect(manager.getSession(session.id)).toBeDefined();
 
-    const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('DURING'));
+    const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('DURING'));
 
     expect(result).toMatchObject({ ok: false, reason: 'pty-inactive' });
     expect(await rowsOf(session.id)).toHaveLength(0);

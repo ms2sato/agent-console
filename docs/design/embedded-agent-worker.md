@@ -649,7 +649,7 @@ Client side: `SessionPage.tsx` dispatch gains the `'embedded-agent'` case (`tab.
 
 The MCP server currently guards PTY-only tools with inline `worker.type === 'git-diff'` rejections at five sites (`mcp-server.ts:454-458`, `:461`, `:1041-1045`, `:~1138`, `:~1279-1283`). Those checks encode "not git-diff ⇒ PTY-backed" — an assumption every new non-PTY worker type would break, turning each addition into a five-site audit. **That is a pre-existing structural smell, and v1 must not double it.**
 
-**Preparatory refactor (pure, no behavior change, its own PR):** introduce single-writer capability predicates in `packages/shared/src/types/worker.ts`:
+**Preparatory refactor (pure, no behavior change, its own PR; historical, the current predicates are under "Current state" below):** introduce single-writer capability predicates in `packages/shared/src/types/worker.ts`:
 
 ```ts
 /** Workers backed by a PTY: can receive injected input / [internal:*] notifications. */
@@ -666,27 +666,42 @@ Replace the five inline checks with the matching predicate (positively phrased: 
 
 After the refactor, adding `embedded-agent` costs **zero changes at the guard sites**: the predicates already exclude it (v1 decision: embedded-agent workers reject PTY notifications, conditional wakeups, `run_process` attachment, and inbound `send_session_message` — the notification channels are PTY-injection-shaped and the message-injection path is PTY-shaped; routing these to loop workers as `user-message` events is a post-v1 item). When post-v1 extends a capability to embedded-agent, the change is one line in one predicate.
 
-**Update (Issue #1260 PR-2, post-v1): the `send_session_message` capability was extended to embedded-agent.** `canReceiveSessionMessages` is now:
+**Current state (Issues #1260, #1574, #2492).** Embedded-agent workers became valid `send_session_message`, timer, conditional-wakeup and `run_process` targets, and terminal workers stopped being targets of anything the server sends on its own. Two predicates remain in `packages/shared/src/utils/worker-predicates.ts`:
 
 ```ts
-export function canReceiveSessionMessages(w: Worker): w is AgentWorker | EmbeddedAgentWorker {
+/** A PTY-backed worker. This is about the delivery mechanism, not about who is a target. */
+export function isPtyBackedWorker(w: Worker): w is AgentWorker | TerminalWorker {
+  return w.type === 'agent' || w.type === 'terminal';
+}
+/** Who may receive a notification or a session message. A terminal worker runs a shell and may not. */
+export function canReceiveNotifications(w: Worker): w is AgentWorker | EmbeddedAgentWorker {
   return w.type === 'agent' || w.type === 'embedded-agent';
 }
 ```
 
-`isPtyBackedWorker` is unchanged (embedded-agent workers still have no PTY) — the two predicates have diverged, and callers must pick the one matching what they actually need: genuine PTY delivery (`isPtyBackedWorker`, used by `run_process`) vs. the `send_session_message` capability (`canReceiveSessionMessages`, used by `send_session_message`'s explicit-target and auto-select paths, combined as `isPtyBackedWorker(w) || canReceiveSessionMessages(w)` at the explicit-target guard so terminal workers — admitted only via `isPtyBackedWorker` — stay valid explicit targets without being folded into `canReceiveSessionMessages` itself). Delivery for the embedded branch routes through `SessionManager.sendMessage`'s and the MCP tool's own activate-on-delivery + `EmbeddedAgentWorkerService.sendUserMessage` call, not a PTY write — see [PTY-backed Worker in the glossary](../glossary.md#pty-backed-worker) for the up-to-date capability-grouping statement.
+`canReceiveSessionMessages` had the same body after #2492 and was removed. Delivery for the embedded branch is not a PTY write: see the seam below and [PTY-backed Worker in the glossary](../glossary.md#pty-backed-worker).
 
-**Update (Issue #1574 PR A): embedded-agent workers became valid `create_timer` / `create_conditional_wakeup` targets, via a third predicate and a single delivery seam.**
+### Surfaces: notification targets
 
-```ts
-export function canReceiveNotifications(w: Worker): w is AgentWorker | TerminalWorker | EmbeddedAgentWorker {
-  return w.type === 'agent' || w.type === 'terminal' || w.type === 'embedded-agent';
-}
-```
+Target is a `terminal` worker (Issue #2492, behaviour change owner-approved 2026-12-26).
 
-`create_timer` and `create_conditional_wakeup` now guard with `canReceiveNotifications` instead of `isPtyBackedWorker`. `isPtyBackedWorker` itself is unchanged and, after this PR, has two remaining production consumers outside its own definition: the PTY-vs-embedded branch inside the new delivery seam below, and `send_session_message`'s explicit-target guard in `mcp-server.ts` (which combines it with `canReceiveSessionMessages` so terminal workers stay valid explicit targets) (`run_process`'s guard was PR B's pending migration — see the Update below, now done).
+| Entry | Cell |
+|---|---|
+| `create_timer` / `create_conditional_wakeup` / `run_process` / `create_todo` / `adopt_todo` (MCP) | not here: refused at creation by the predicate |
+| `send_session_message` with explicit `toWorkerId` | not here: refused |
+| `reset_timer` / `write_process_response` | not here: no target argument; the seam refuses at delivery |
+| `POST /api/todos/:id/move` (explicit and first-capable) | not here: 409 / skipped by the predicate |
+| TODO resolve / comment to a stored creator worker | not here: the seam refuses, logged |
+| `POST /api/sessions` `parentWorkerId` | not here: the seam refuses at delivery (no route check) |
+| inbound webhook with a preset worker id | not here: the seam refuses, logged with the count |
+| interrupted-turn notice to a delegating parent | not here: the seam refuses at delivery |
+| review queue comment / status notice | not here: already `agent` workers only |
+| conversion message queue | not here: the recipient is a converted agent or embedded-agent worker |
+| bootstrap (restart prompt, parent link, timers) | do: agent / embedded-agent only |
+| `POST /api/sessions/:sessionId/messages` (composer, Run-command dialog) | do: a person's input to a terminal, not a notification |
+| client `TodoDetail` move-target filter | do: follows the predicate |
 
-The seam, `SessionManager.deliverWorkerNotification(sessionId, workerId, params, opts?)`, is now the single place that turns a structured notification (`PtyNotificationParams`, the same shape `writePtyNotification` already consumed) into either a PTY write (`isPtyBackedWorker(worker)` true) or an `EmbeddedAgentWorkerService.sendSystemNotification` call (`worker.type === 'embedded-agent'`), returning `{ ok: true } | { ok: false; error }`. Three callers were migrated onto it in this PR: `app-context.ts`'s timer and conditional-wakeup callbacks (previously composing `writePtyNotification` directly against a PTY-only assumption), and `send_session_message`'s two delivery branches in `mcp-server.ts` (previously a hand-rolled `if (worker.type === 'embedded-agent') {...} else {...}` pair that pre-dated the seam and is now one of the seam's callers instead of a parallel implementation). The interactive-process EXIT notification (`app-context.ts`, `internal-process` kind) and `process-output-router.ts`'s stdout-routing notification remained PR B's pending migration (`run_process` support) — see the Update below, now done.
+The seam, `SessionManager.deliverWorkerNotification(sessionId, workerId, params, opts?)`, is now the single place that turns a structured notification (`PtyNotificationParams`, the same shape `writePtyNotification` already consumed) into either a PTY write (`worker.type === 'agent'`) or an `EmbeddedAgentWorkerService.sendSystemNotification` call (`worker.type === 'embedded-agent'`), returning `{ ok: true } | { ok: false; error }`. Three callers were migrated onto it in this PR: `app-context.ts`'s timer and conditional-wakeup callbacks (previously composing `writePtyNotification` directly against a PTY-only assumption), and `send_session_message`'s two delivery branches in `mcp-server.ts` (previously a hand-rolled `if (worker.type === 'embedded-agent') {...} else {...}` pair that pre-dated the seam and is now one of the seam's callers instead of a parallel implementation). The interactive-process EXIT notification (`app-context.ts`, `internal-process` kind) and `process-output-router.ts`'s stdout-routing notification remained PR B's pending migration (`run_process` support) — see the Update below, now done.
 
 A mid-turn embedded-agent worker (a turn already in flight when a notification arrives) no longer rejects the notification outright: `EmbeddedAgentWorkerService` gained a per-worker FIFO queue (`Runtime.pendingNotifications`, capped at 32 entries with oldest-drop-on-overflow) so `sendSystemNotification` parks the notification instead of returning `TURN_IN_PROGRESS`, and delivers it as the next ordinary turn on the worker's next `state: idle` event — one queued entry per idle event, in arrival order. This applies ONLY to system notifications (timers, conditional wakeups, inter-session messages routed to an embedded target, and — since PR B — `run_process` chunks); a human's own `sendUserMessage` mid-turn is unaffected and still rejects with `TURN_IN_PROGRESS` exactly as before. See [Mid-turn notification queue](../glossary.md#mid-turn-notification-queue) in the glossary for the concept's canonical definition.
 
@@ -704,7 +719,7 @@ A mid-turn embedded-agent worker (a turn already in flight when a notification a
 
 **Note (inline result):** a `run_process` that finishes within 5 seconds returns its output and exit code in the tool result and queues no turn, so the notification path below applies only to a process that outlives that window.
 
-**Update (Issue #1574 PR B): `run_process` (both `outputMode`s) and the interactive-process exit notification joined the seam, completing the migration above.** `run_process`'s guard moved from `isPtyBackedWorker` to `canReceiveNotifications`, matching `create_timer`/`create_conditional_wakeup`'s error text. The two remaining direct `writePtyNotification` call sites this Issue's scope covered are now gone: `process-output-router.ts`'s `ProcessOutputRouterDeps.writeInput` dep was replaced with a `deliverNotification` dep bound to the seam (both `outputMode: 'pty'`'s full-content notification and `outputMode: 'message'`'s brief per-chunk notification go through it, fixture-pinned byte-identical to the pre-PR composed params), and `app-context.ts`'s interactive-process EXIT callback (a fourth producer this Issue's scope did not originally enumerate, found while reading the code for this PR) was migrated the same way as the timer/wakeup callbacks above. `writePtyNotification` now has exactly two direct callers outside its own definition and the seam's own PTY-backed branch: `inbound/handlers.ts` and `routes/review-queue.ts`, both hard-scoped to `agent`-type workers for unrelated notification kinds and permanently out of this Issue's scope (pinned as an exact-set assertion in `pty-notification-delivery-containment.test.ts`).
+**Update (Issue #1574 PR B): `run_process` (both `outputMode`s) and the interactive-process exit notification joined the seam, completing the migration above.** `run_process`'s guard moved from `isPtyBackedWorker` to `canReceiveNotifications`. The two remaining direct `writePtyNotification` call sites this Issue's scope covered are now gone: `process-output-router.ts`'s `ProcessOutputRouterDeps.writeInput` dep was replaced with a `deliverNotification` dep bound to the seam (both `outputMode: 'pty'`'s full-content notification and `outputMode: 'message'`'s brief per-chunk notification go through it, fixture-pinned byte-identical to the pre-PR composed params), and `app-context.ts`'s interactive-process EXIT callback (a fourth producer this Issue's scope did not originally enumerate, found while reading the code for this PR) was migrated the same way as the timer/wakeup callbacks above. `writePtyNotification` now has exactly two direct callers outside its own definition and the seam's own PTY-backed branch: `inbound/handlers.ts` and `routes/review-queue.ts`, both hard-scoped to `agent`-type workers for unrelated notification kinds and permanently out of this Issue's scope (pinned as an exact-set assertion in `pty-notification-delivery-containment.test.ts`).
 
 **Further update (Issue #1591):** stdout/response content routing and the exit notification for the same process now share a single per-process delivery tail in `process-output-router.ts` (`routeProcessContent` enqueues content, `routeProcessExit` enqueues the exit notification behind it), so the exit notification always delivers after any still-in-flight content notification for that process instead of racing ahead of it.
 
@@ -2028,7 +2043,7 @@ Each phase is a PR (or small PR series) with its own tests and green CI; later p
 
 1. **Transcript persistence / restart-resume** — **un-deferred (Issue #1123, owner directive 2026-07-15); specified in [Transcript Restore](#transcript-restore).** This section's spec (Stage a) is design-only; the implementation (Stage b) is a separate PR. [Compaction](#compaction)'s `context-compacted` marker event is deliberately persisted into the same NDJSON stream restore replays, so a compaction boundary within a worker's lifetime is already representable — it did not need its own retrofit, per the [Compaction boundary](#compaction-boundary) subsection.
 2. `asking` activity state (loop-side heuristics or model-declared).
-3. ~~Inbound `send_session_message` → `user-message` routing for embedded-agent workers (extend `canReceiveSessionMessages`).~~ **Done (Issue #1260 PR-2).** `canReceiveSessionMessages` now admits `EmbeddedAgentWorker`; both the MCP `send_session_message` tool and the REST `POST /api/sessions/:id/messages` route deliver to embedded-agent targets via activate-on-delivery + `EmbeddedAgentWorkerService.sendUserMessage`, instead of the PTY-injection path. See the updated predicate snippet and capability-predicate discussion above (§"MCP tool surface: capability predicates, not per-type branches").
+3. ~~Inbound `send_session_message` → `user-message` routing for embedded-agent workers (extend the session-message predicate).~~ **Done (Issue #1260 PR-2).** The session-message predicate (now `canReceiveNotifications`) admits `EmbeddedAgentWorker`; both the MCP `send_session_message` tool and the REST `POST /api/sessions/:id/messages` route deliver to embedded-agent targets via activate-on-delivery + `EmbeddedAgentWorkerService.sendUserMessage`, instead of the PTY-injection path. See the updated predicate snippet and capability-predicate discussion above (§"MCP tool surface: capability predicates, not per-type branches").
 4. Non-native tool-calling: text-parse fallback, constrained decoding (llama.cpp / vLLM structured output).
 5. Provider key management UI/API; per-user keys.
 6. Single-user `enforce` default (retiring `warn`) once tokenless callers no longer exist anywhere.

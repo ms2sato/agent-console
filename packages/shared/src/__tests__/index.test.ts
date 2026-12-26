@@ -39,7 +39,6 @@ describe('shared index exports', () => {
   it('should re-export the worker capability predicates and the entity schemas the derived types come from', async () => {
     const mod = await import('../index.js');
     expect(typeof mod.isPtyBackedWorker).toBe('function');
-    expect(typeof mod.canReceiveSessionMessages).toBe('function');
     expect(typeof mod.canReceiveNotifications).toBe('function');
     for (const name of [
       'WorkerBaseSchema',

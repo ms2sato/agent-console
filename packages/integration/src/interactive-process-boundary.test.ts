@@ -680,12 +680,21 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
     const worker = await sessionManager.createWorker(session.id, { type: 'terminal', name: 'Terminal' });
     const typed = () => ptyFactory.instances.map((pty) => pty.writtenData.join('')).join('');
 
-    const runResponse = await callTool(app, mcpSessionId, 'run_process', {
-      command: 'cat > /dev/null',
+    // `run_process` refuses a terminal target, so the process is started on the manager directly: the
+    // delivery seam must still type nothing for a process such a worker somehow owns.
+    const { id: processId } = await interactiveProcessManager.runProcess({
       sessionId: session.id,
       workerId: worker!.id,
-    }, nextId++);
-    const { processId } = parseToolResult(runResponse) as { processId: string };
+      command: 'cat > /dev/null',
+      cwd: os.tmpdir(),
+      context: {
+        callerKind: 'terminal-agent',
+        originSessionId: session.id,
+        isDesignatedOrchestrator: false,
+        sandboxConfig: null,
+        bashRules: null,
+      },
+    });
 
     const writeResponse = await callTool(app, mcpSessionId, 'write_process_response', {
       processId,

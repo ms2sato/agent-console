@@ -194,7 +194,7 @@ class AgentWorkerHandler implements InboundEventHandler {
     if (!target.workerId && !canDeliverToAgentWorker(session)) return 'not-applicable';
 
     // First agent-shaped worker in session.workers order (deterministic).
-    const workerId = target.workerId ?? session.workers.find(canReceiveSessionMessages)?.id;
+    const workerId = target.workerId ?? session.workers.find(canReceiveNotifications)?.id;
     if (!workerId) return 'not-applicable';
 
     // Format: structured tag + key/value fields for reliable parsing. The PTY
@@ -610,7 +610,7 @@ A Repository row holds a SET of designated Orchestrator sessions (`repository_or
 
 Targets are collected into a `Set` keyed by session id, so a session designated on two same-remote rows is delivered to once. There is no precedence among designated sessions and no ordering guarantee beyond the deduplication; each recipient decides for itself whether the event is its responsibility, and recipients coordinate through `send_session_message` when they act.
 
-**Delivery shape by worker kind.** `AgentWorkerHandler` (`services/inbound/handlers.ts`) resolves the target worker as the first worker in `session.workers` order that satisfies `canReceiveSessionMessages` (PTY `agent` or `embedded-agent`) and hands one structured params object — `kind: 'inbound-event'`, tag `inbound:<type>`, fields `type, source, repo, branch, url, summary`, `intent` — to `SessionManager.deliverWorkerNotification`, the same kind-aware seam timers, conditional wakeups, `send_session_message` and `run_process` output already use (Issue [#1739](https://github.com/ms2sato/agent-console/issues/1739)). The seam routes by kind:
+**Delivery shape by worker kind.** `AgentWorkerHandler` (`services/inbound/handlers.ts`) resolves the target worker as the first worker in `session.workers` order that satisfies `canReceiveNotifications` (PTY `agent` or `embedded-agent`) and hands one structured params object — `kind: 'inbound-event'`, tag `inbound:<type>`, fields `type, source, repo, branch, url, summary`, `intent` — to `SessionManager.deliverWorkerNotification`, the same kind-aware seam timers, conditional wakeups, `send_session_message` and `run_process` output already use (Issue [#1739](https://github.com/ms2sato/agent-console/issues/1739)). The seam routes by kind:
 
 - **PTY `agent`**: the `[inbound:<type>] timestamp=… type=… source=… repo=… branch=… url=… summary=… intent=…` PTY notification, rendered through the identical `writePtyNotification` (the exact bytes are pinned in `handlers.test.ts`).
 - **`embedded-agent`**: the SAME text (`buildPtyNotificationText` over the same params) delivered as a system-notification user turn persisted with `notification.kind = 'inbound-event'` (the client renders it as "Inbound Event"). If a turn is already active it is parked on the R3 mid-turn queue (one delivery per `idle`, cap 32, oldest dropped with a warning; see [embedded-agent-worker.md](./embedded-agent-worker.md)). A dormant or evicted worker is activated first: `sendSystemNotification` → `deliverUserTurn`, whose first statement is `ensureDeliverable`, which awaits any in-flight eviction and calls `activate` when `worker.subprocess === null` (`embedded-agent-worker-service.ts`, `sendSystemNotification` L1464 → `deliverUserTurn` L1580 → `ensureDeliverable` L1692–1726 at `a3ffc100`) — an inbound event wakes a dormant embedded Orchestrator exactly as a timer tick does.

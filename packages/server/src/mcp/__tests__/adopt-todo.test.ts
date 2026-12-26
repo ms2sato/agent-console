@@ -449,8 +449,8 @@ describe('adopt_todo', () => {
     it('two callers re-targeting one same-session item to DIFFERENT workers: exactly one wins, the other is told it moved, the row names the winner', async () => {
       const me = await createOwnedSession(9071, 'adopt-owner-cas-k');
       await seedAgentItem(me, 'same-session-race', 'session');
-      const t1 = await sessionManager.createWorker(me.sessionId, { type: 'terminal', name: 'Shell 1' });
-      const t2 = await sessionManager.createWorker(me.sessionId, { type: 'terminal', name: 'Shell 2' });
+      const t1 = await sessionManager.createWorker(me.sessionId, { type: 'agent', agentId: 'claude-code', name: 'Agent 1' });
+      const t2 = await sessionManager.createWorker(me.sessionId, { type: 'agent', agentId: 'claude-code', name: 'Agent 2' });
 
       const responses = await Promise.all([
         adoptViaTool({ id: 'same-session-race', sessionId: me.sessionId, workerId: t1!.id }),
@@ -505,23 +505,40 @@ describe('adopt_todo', () => {
       const error = await toolError(await adoptViaTool({ id: 'gated', sessionId: b.sessionId, workerId: diffWorker.id }));
 
       expect(error).toBe(
-        `Worker ${diffWorker.id} in session ${b.sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+        `Worker ${diffWorker.id} in session ${b.sessionId} cannot receive notifications: requires an agent or embedded-agent worker`,
       );
       expect(await todoRepository.findById('gated')).toEqual(before);
       expect(broadcast).not.toHaveBeenCalled();
     });
 
-    it('a terminal worker is admitted: it adopts, and the item now names that worker', async () => {
+    it('a terminal worker is refused with create_todo\'s text; the row and broadcast are untouched', async () => {
+      const a = await createOwnedSession(9055, 'adopt-owner-t');
+      const b = await createOwnedSession(9056, 'adopt-owner-tt');
+      const before = await seedAgentItem(a, 'no-shell', 'global');
+      const shell = await sessionManager.createWorker(b.sessionId, { type: 'terminal', name: 'Shell' });
+      const broadcast = mock((_msg: AppServerMessage) => {});
+      await mountMcpApp({ mcpAuthMode: 'off', broadcastToApp: broadcast });
+
+      const error = await toolError(await adoptViaTool({ id: 'no-shell', sessionId: b.sessionId, workerId: shell!.id }));
+
+      expect(error).toBe(
+        `Worker ${shell!.id} in session ${b.sessionId} cannot receive notifications: requires an agent or embedded-agent worker`,
+      );
+      expect(await todoRepository.findById('no-shell')).toEqual(before);
+      expect(broadcast).not.toHaveBeenCalled();
+    });
+
+    it('a second agent worker is admitted: it adopts, and the item now names that worker', async () => {
       const a = await createOwnedSession(9053, 'adopt-owner-z');
       const b = await createOwnedSession(9054, 'adopt-owner-zz');
-      await seedAgentItem(a, 'to-terminal', 'global');
-      const terminal = await sessionManager.createWorker(b.sessionId, { type: 'terminal', name: 'Shell' });
-      expect(terminal?.type).toBe('terminal');
+      await seedAgentItem(a, 'to-second', 'global');
+      const second = await sessionManager.createWorker(b.sessionId, { type: 'agent', agentId: 'claude-code', name: 'Second' });
+      expect(second?.type).toBe('agent');
 
-      const response = await adoptViaTool({ id: 'to-terminal', sessionId: b.sessionId, workerId: terminal!.id });
+      const response = await adoptViaTool({ id: 'to-second', sessionId: b.sessionId, workerId: second!.id });
 
       expect(response.result?.isError).toBeUndefined();
-      expect(await todoRepository.findById('to-terminal')).toMatchObject({ sessionId: b.sessionId, createdBy: { workerId: terminal!.id } });
+      expect(await todoRepository.findById('to-second')).toMatchObject({ sessionId: b.sessionId, createdBy: { workerId: second!.id } });
     });
   });
 
@@ -692,16 +709,16 @@ describe('adopt_todo', () => {
     it('same session with a DIFFERENT worker re-targets the delivery worker: the row updates, no activity, no statement needed, one broadcast', async () => {
       const me = await createOwnedSession(9121, 'same-owner-b');
       const before = await seedAgentItem(me, 'retarget', 'session');
-      const terminal = await sessionManager.createWorker(me.sessionId, { type: 'terminal', name: 'Shell' });
+      const second = await sessionManager.createWorker(me.sessionId, { type: 'agent', agentId: 'claude-code', name: 'Second' });
       await tick();
       const broadcast = mock((_msg: AppServerMessage) => {});
       await mountMcpApp({ mcpAuthMode: 'off', broadcastToApp: broadcast });
 
-      const response = await adoptViaTool({ id: 'retarget', sessionId: me.sessionId, workerId: terminal!.id });
+      const response = await adoptViaTool({ id: 'retarget', sessionId: me.sessionId, workerId: second!.id });
 
       expect(response.result?.isError).toBeUndefined();
       const stored = (await todoRepository.findById('retarget'))!;
-      expect(stored.createdBy).toEqual({ workerId: terminal!.id });
+      expect(stored.createdBy).toEqual({ workerId: second!.id });
       expect(stored.sessionId).toBe(me.sessionId);
       expect(stored.updatedAt > before.updatedAt).toBe(true);
       expect(await todoRepository.listActivities('retarget')).toEqual([]);

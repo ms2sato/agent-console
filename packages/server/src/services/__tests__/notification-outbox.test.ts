@@ -195,8 +195,30 @@ describe('notification outbox: the live path of the delivery seam', () => {
   const rowsOf = (sessionId: string): Promise<DeferredWorkerNotificationRecord[]> =>
     new SqliteDeferredWorkerNotificationRepository(getDatabase()).listBySession(sessionId);
 
-  /** A worktree session (it also holds a git-diff worker) with one terminal worker whose terminal can be taken away. */
-  async function sessionWithTerminal(manager: SessionManager) {
+  /** The agent started on its terminal: enough output to pass the readiness floor, then quiet. */
+  async function startAgentPty(manager: SessionManager, sessionId: string, workerId: string): Promise<void> {
+    const internal = manager.getWorker(sessionId, workerId);
+    const pty = ptyFactory.instances.find((p) => internal && 'pty' in internal && p === internal.pty);
+    if (!pty) throw new Error('the worker has no terminal made by the fixture');
+    pty.simulateData('x'.repeat(200));
+    await manager.waitForWorkerReady(sessionId, workerId);
+  }
+
+  /** A started agent worker whose terminal can be taken away; `attach()` brings one back with the agent started. */
+  async function startedAgentControl(manager: SessionManager, sessionId: string, workerId: string) {
+    await startAgentPty(manager, sessionId, workerId);
+    const control = terminalControl(manager, sessionId, workerId);
+    return {
+      ...control,
+      attach: async () => {
+        await control.attach();
+        await startAgentPty(manager, sessionId, workerId);
+      },
+    };
+  }
+
+  /** A worktree session (it also holds a git-diff worker) with a started agent worker. */
+  async function sessionWithPtyAgent(manager: SessionManager) {
     const session = await manager.createSession({
       type: 'worktree',
       locationPath: '/test/path',
@@ -204,8 +226,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
       worktreeId: `branch-${Math.random().toString(36).slice(2, 8)}`,
       agentId: 'claude-code',
     });
-    const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-    return { session, terminal, terminalControl: terminalControl(manager, session.id, terminal.id) };
+    const agent = session.workers.find((w) => w.type === 'agent')!;
+    return { session, agent, terminalControl: await startedAgentControl(manager, session.id, agent.id) };
   }
 
   /** `lose()` takes the terminal away (the shell exited); `giveBack()` puts the same one back without an attach. */
@@ -235,7 +257,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         deleteByIds: async (ids) => { events.push('delete'); return real.deleteByIds(ids); },
       };
       const { manager } = await setup({ repository: recording });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       const write = control.original.write.bind(control.original);
       control.original.write = (data: string) => {
         if (data.includes('action=ORDER')) events.push('write');
@@ -243,7 +265,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       };
       events.length = 0;
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('ORDER'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('ORDER'));
 
       expect(result).toEqual({ ok: true });
       expect(events).toEqual(['insert', 'write', 'delete']);
@@ -252,26 +274,26 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('live path: a refused delivery (pty-inactive) keeps one row and reports { ok: true, queued: true }', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('KEPT'), {
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('KEPT'), {
         sourceId: 'source-1',
       });
 
       expect(result).toEqual({ ok: true, queued: true });
       const rows = await rowsOf(session.id);
       expect(rows).toHaveLength(1);
-      expect(rows[0]).toMatchObject({ workerId: terminal.id, kind: 'internal-timer', sourceId: 'source-1' });
+      expect(rows[0]).toMatchObject({ workerId: agent.id, kind: 'internal-timer', sourceId: 'source-1' });
       expect(JSON.parse(rows[0].paramsJson)).toEqual(timerParams('KEPT'));
     });
 
     it('a kind that is not queued (REFUSAL_DISPOSITION fail) is refused with today\'s result and records no row', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, REVIEW_PARAMS);
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, REVIEW_PARAMS);
 
       expect(result).toMatchObject({ ok: false, reason: 'pty-inactive' });
       expect(await rowsOf(session.id)).toHaveLength(0);
@@ -281,7 +303,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       // Still worth having: the outbox must reject a git-diff worker BEFORE it inserts, otherwise a
       // row for a worker that can never take it would wait forever.
       const { manager } = await setup();
-      const { session } = await sessionWithTerminal(manager);
+      const { session } = await sessionWithPtyAgent(manager);
       const gitDiff = session.workers.find((w: Worker) => w.type === 'git-diff');
       expect(gitDiff).toBeDefined();
 
@@ -307,11 +329,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
         deleteByIds: (ids) => real.deleteByIds(ids),
       };
       ({ manager } = await setup({ repository: vanishing }));
-      const { session, terminal } = await sessionWithTerminal(manager);
+      const { session, agent } = await sessionWithPtyAgent(manager);
       sessionId = session.id;
-      workerId = terminal.id;
+      workerId = agent.id;
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('GONE'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('GONE'));
 
       expect(result).toMatchObject({ ok: false, reason: 'not-found' });
       expect(await rowsOf(session.id)).toHaveLength(0);
@@ -319,12 +341,12 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('cap: the 101st row of a session drops the oldest with the existing warn (kind and ids only, no params)', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       const warnSpy = spyOn(rootLogger, 'warn');
       try {
         for (let i = 0; i < 101; i++) {
-          await manager.deliverWorkerNotification(session.id, terminal.id, timerParams(`N${i}`), { sourceId: `s${i}` });
+          await manager.deliverWorkerNotification(session.id, agent.id, timerParams(`N${i}`), { sourceId: `s${i}` });
         }
         const rows = await rowsOf(session.id);
         expect(rows).toHaveLength(100);
@@ -342,11 +364,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
   describe('review follow-ups', () => {
     it('onSubmitted of a notice that waited is called when the retry that delivers it writes its Enter', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       let submitted = 0;
       expect(
-        await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SUBMITTED'), { onSubmitted: () => { submitted += 1; } }),
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SUBMITTED'), { onSubmitted: () => { submitted += 1; } }),
       ).toEqual({ ok: true, queued: true });
       expect(submitted).toBe(0);
 
@@ -373,14 +395,14 @@ describe('notification outbox: the live path of the delivery seam', () => {
         },
       };
       const { manager } = await setup({ repository: flaky });
-      const { session, terminal } = await sessionWithTerminal(manager);
+      const { session, agent } = await sessionWithPtyAgent(manager);
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('ACCEPTED_ONCE'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('ACCEPTED_ONCE'));
 
       // The worker took it: the caller is told so, and the row waits for its deletion.
       expect(result).toEqual({ ok: true });
       await until(async () => (await rowsOf(session.id)).length === 0);
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('NEXT'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEXT'));
       expect(countOf(allWrites(), 'action=ACCEPTED_ONCE')).toBe(1);
       expect(countOf(allWrites(), 'action=NEXT')).toBe(1);
     });
@@ -401,9 +423,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
         deleteByIds: (ids) => real.deleteByIds(ids),
       };
       const { manager } = await setup({ repository: flaky });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_READ_FAILURE'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_READ_FAILURE'));
       failNextList = true;
       // The armed timed check reads the table and fails; the terminal comes back without an attach.
       await until(() => !failNextList);
@@ -423,12 +445,12 @@ describe('notification outbox: the live path of the delivery seam', () => {
         deleteByIds: (ids) => real.deleteByIds(ids),
       };
       const { manager } = await setup({ repository: flaky });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('FIRST_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('FIRST_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
       failInserts = true;
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('SECOND_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SECOND_TICK'), { sourceId: 'timer:t1', replaceSourceId: true });
 
       expect(result).toMatchObject({ ok: false, reason: 'deferral-failed' });
       const rows = await rowsOf(session.id);
@@ -460,10 +482,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('a failed read right after the insert returns queued and a retry delivers it once', async () => {
       const { repository, flag } = failingRead();
       const { manager } = await setup({ repository });
-      const { session, terminal } = await sessionWithTerminal(manager);
+      const { session, agent } = await sessionWithPtyAgent(manager);
       flag.failNext = true;
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('READ_FAILED_ONCE'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('READ_FAILED_ONCE'));
 
       expect(result).toEqual({ ok: true, queued: true });
       await until(async () => (await rowsOf(session.id)).length === 0);
@@ -474,11 +496,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('a one-shot timer whose notice was recorded before the read failed ends as delivered, with one row and not two', async () => {
       const { repository, flag } = failingRead();
       const { manager } = await setup({ repository });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       flag.failNext = true;
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('ONE_SHOT'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('ONE_SHOT'));
 
       // The mapping the timer's tick applies to this result: anything but 'delivered' fires the timer again.
       expect(toOnceDeliveryOutcome(result)).toBe('delivered');
@@ -488,9 +510,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('a failed read during an attach kick re-arms the retry and the notice is delivered once', async () => {
       const { repository, flag } = failingRead();
       const { manager } = await setup({ repository });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('KICK_READ_FAILED'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('KICK_READ_FAILED'));
       flag.failNext = true;
 
       await control.attach();
@@ -505,7 +527,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('no waiting rows: an attach writes no notification (passes on main: the boundary of the drain)', async () => {
       // Still worth having: a drain that runs on every attach must be a silent no-op on an empty table.
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       const before = allWrites();
 
@@ -514,15 +536,15 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       expect(allWrites().slice(before.length)).not.toContain('[internal:');
       expect(await rowsOf(session.id)).toHaveLength(0);
-      expect(terminal.id).toBeDefined();
+      expect(agent.id).toBeDefined();
     });
 
     it('several rows for one worker are delivered oldest first by the attach kick, and the table is empty afterwards', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       for (const action of ['FIRST', 'SECOND', 'THIRD']) {
-        expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams(action))).toEqual({ ok: true, queued: true });
+        expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams(action))).toEqual({ ok: true, queued: true });
       }
 
       await control.attach();
@@ -537,13 +559,13 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('a row the outbox did not record (a conversion hold keeps its own, a restart leaves some) is never drained on its own', async () => {
       const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       await real.insert(
         {
           id: 'foreign-row',
           sessionId: session.id,
-          workerId: terminal.id,
+          workerId: agent.id,
           kind: 'internal-timer',
           sourceId: 'foreign',
           paramsJson: JSON.stringify(timerParams('FOREIGN')),
@@ -552,7 +574,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         },
         100,
       );
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('OWN'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('OWN'))).toEqual({ ok: true, queued: true });
 
       await control.attach();
       await until(async () => (await rowsOf(session.id)).length === 1);
@@ -565,16 +587,16 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('a refused head blocks later rows: nothing behind it is attempted, and order is kept once it clears', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       let failHead = true;
       const write = control.original.write.bind(control.original);
       control.original.write = (data: string) => {
         if (failHead && data.includes('action=HEAD')) throw new Error('write failed');
         return write(data);
       };
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('HEAD'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('HEAD'))).toEqual({ ok: true, queued: true });
 
-      const behind = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('BEHIND'));
+      const behind = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('BEHIND'));
 
       expect(behind).toEqual({ ok: true, queued: true });
       expect(control.original.writtenData.join('')).not.toContain('action=BEHIND');
@@ -588,16 +610,17 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('two workers of one session drain independently: a refusing worker does not hold back the other', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: first } = await sessionWithTerminal(manager);
-      const other = (await manager.createWorker(session.id, { type: 'terminal', name: 'Other' }))!;
+      const { session, agent, terminalControl: first } = await sessionWithPtyAgent(manager);
+      const other = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Other' }))!;
+      await startAgentPty(manager, session.id, other.id);
       first.lose();
 
       const toOther = await manager.deliverWorkerNotification(session.id, other.id, timerParams('OTHER'));
-      const toFirst = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('FIRST'));
+      const toFirst = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('FIRST'));
 
       expect(toOther).toEqual({ ok: true });
       expect(toFirst).toEqual({ ok: true, queued: true });
-      expect((await rowsOf(session.id)).map((r) => r.workerId)).toEqual([terminal.id]);
+      expect((await rowsOf(session.id)).map((r) => r.workerId)).toEqual([agent.id]);
 
       await first.attach();
       await until(async () => (await rowsOf(session.id)).length === 0);
@@ -608,10 +631,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
   describe('retry', () => {
     it('PTY retry: a terminal that is not there costs no write and no warn per tick, and the attach kick delivers at once', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       const writesBefore = control.original.writtenData.length;
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('WAIT'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('WAIT'))).toEqual({ ok: true, queued: true });
       const warnSpy = spyOn(rootLogger, 'warn');
       try {
         warnSpy.mockClear();
@@ -631,9 +654,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('the attach kick alone delivers: with the timed check an hour away, a re-attached terminal still receives the notice at once', async () => {
       const { manager } = await setup({ retry: { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] } });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('KICKED'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('KICKED'))).toEqual({ ok: true, queued: true });
       await settle(100);
       expect(await rowsOf(session.id)).toHaveLength(1);
 
@@ -645,9 +668,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('PTY retry: the timed check delivers once the terminal is back, with no attach', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('TICK'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('TICK'))).toEqual({ ok: true, queued: true });
 
       control.giveBack();
       await until(async () => (await rowsOf(session.id)).length === 0);
@@ -695,16 +718,16 @@ describe('notification outbox: the live path of the delivery seam', () => {
     // which would hide a missing explicit clear.
     async function refusedWorker(retry: { ptyMs: number; embeddedOffsetsMs: number[] } = { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] }) {
       const { manager } = await setup({ retry });
-      const fixture = await sessionWithTerminal(manager);
+      const fixture = await sessionWithPtyAgent(manager);
       fixture.terminalControl.lose();
-      expect(await manager.deliverWorkerNotification(fixture.session.id, fixture.terminal.id, timerParams('W'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(fixture.session.id, fixture.agent.id, timerParams('W'))).toEqual({ ok: true, queued: true });
       expect(pending(manager)).toBe(1);
       return { manager, ...fixture };
     }
 
     it('deleting the worker clears its retry state', async () => {
-      const { manager, session, terminal } = await refusedWorker();
-      await manager.deleteWorker(session.id, terminal.id);
+      const { manager, session, agent } = await refusedWorker();
+      await manager.deleteWorker(session.id, agent.id);
       expect(pending(manager)).toBe(0);
     });
 
@@ -748,11 +771,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
         },
       });
       dispose = () => manager.disposeNotificationOutbox();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       await settle(250);
       control.lose();
       for (const name of ['SHUT_ONE', 'SHUT_TWO', 'SHUT_THREE']) {
-        await manager.deliverWorkerNotification(session.id, terminal.id, timerParams(name));
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams(name));
       }
 
       await control.attach();
@@ -815,11 +838,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
   describe('options', () => {
     it('replaceSourceId keeps one waiting notice per source: the newer tick replaces the older, other sources stay', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       const tick = (action: string) =>
-        manager.deliverWorkerNotification(session.id, terminal.id, timerParams(action), { sourceId: 'timer:a', replaceSourceId: true });
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('OTHER-SOURCE'), { sourceId: 'timer:b', replaceSourceId: true });
+        manager.deliverWorkerNotification(session.id, agent.id, timerParams(action), { sourceId: 'timer:a', replaceSourceId: true });
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('OTHER-SOURCE'), { sourceId: 'timer:b', replaceSourceId: true });
 
       expect(await tick('OLD')).toEqual({ ok: true, queued: true });
       expect(await tick('NEW')).toEqual({ ok: true, queued: true });
@@ -832,10 +855,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('immediateOnly attempts once and records nothing: a refusal is today\'s result', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('NOW'), { immediateOnly: true });
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NOW'), { immediateOnly: true });
 
       expect(result).toMatchObject({ ok: false, reason: 'pty-inactive' });
       expect(await rowsOf(session.id)).toHaveLength(0);
@@ -935,18 +958,6 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(await rowsOf(session.id)).toHaveLength(1);
     });
 
-    it('a terminal worker keeps the immediate kick: a waiting row is written at attach, not after a readiness wait', async () => {
-      const { manager } = await setup({ readiness: SLOW_CAP });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
-      control.lose();
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('TERMINAL_B'))).toEqual({ ok: true, queued: true });
-
-      await control.attach();
-
-      await until(async () => (await rowsOf(session.id)).length === 0);
-      expect(countOf(allWrites(), 'action=TERMINAL_B')).toBe(1);
-    });
-
     it('a notice sent between attach and ready comes back queued, and is delivered once after ready', async () => {
       const { manager } = await setup({ readiness: SLOW_CAP });
       const { session, agent, startAgent } = await sessionWithAgent(manager);
@@ -997,11 +1008,15 @@ describe('notification outbox: the live path of the delivery seam', () => {
   describe('pause, resume and the digest', () => {
     const messageToQueue = () => messageParams('/messages/waiting.md');
 
+    // A resume spawns a new agent terminal; the flush waits for that agent to start, so the fixture's
+    // agent draws its first frame shortly after every spawn.
+    const agentStartsOnSpawn = (pty: MockPty) => { setTimeout(() => pty.simulateData('x'.repeat(200)), 30); };
+
     it('no drain while the session is paused or resuming: a waiting row arrives once, inside the digest, not also singly', async () => {
-      const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue())).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue())).toEqual({ ok: true, queued: true });
 
       await manager.pauseSession(session.id);
       expect(await rowsOf(session.id)).toHaveLength(1);
@@ -1019,10 +1034,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('the resume flush settles only after its digest text was written (the hold ends before the digests, not after the flush)', async () => {
-      const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
       await manager.pauseSession(session.id);
       const original = manager.flushDeferredNotifications.bind(manager);
       let digestWrittenWhenFlushSettled = null as boolean | null;
@@ -1038,15 +1053,15 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a notice sent while the resume flush is still running is delivered once as itself, ahead of the digest', async () => {
-      const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       await settle(250);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
       await manager.pauseSession(session.id);
 
       await manager.resumeSession(session.id);
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('DURING_FLUSH'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('DURING_FLUSH'));
 
       expect(result).toEqual({ ok: true, queued: true });
       await until(async () => allWrites().includes('action=DURING_FLUSH'));
@@ -1074,12 +1089,13 @@ describe('notification outbox: the live path of the delivery seam', () => {
           return real.deleteByIds(ids);
         },
       };
-      const { manager } = await setup({ repository: hooked });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
-      const other = (await manager.createWorker(session.id, { type: 'terminal', name: 'Other' }))!;
+      const { manager } = await setup({ repository: hooked, wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
+      const other = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Other' }))!;
+      await startAgentPty(manager, session.id, other.id);
       await settle(250);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
       await manager.pauseSession(session.id);
       let hookResult: unknown = null;
       duringFlush = async () => {
@@ -1095,11 +1111,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a pause whose save throws leaves the session live and its waiting row is still delivered once the worker is reachable', async () => {
-      const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       await settle(250);
       control.lose();
-      expect(await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('PAUSE_FAILED'))).toEqual({ ok: true, queued: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('PAUSE_FAILED'))).toEqual({ ok: true, queued: true });
       const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
       try {
         await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
@@ -1116,18 +1132,18 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a pause whose save throws re-arms the retry: a worker that becomes reachable without an attach still receives it', async () => {
-      const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       await settle(250);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('PAUSE_RETRY'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('PAUSE_RETRY'));
       const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
       try {
         await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
       } finally {
         save.mockRestore();
       }
-      const internal = manager.getWorker(session.id, terminal.id);
+      const internal = manager.getWorker(session.id, agent.id);
       if (!internal || !('pty' in internal)) throw new Error('not a PTY worker');
       await settle(SHORT_RETRY.ptyMs * 3);
       internal.pty = control.original as never;
@@ -1137,8 +1153,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a resume that fails after the session was saved does not keep the hold: a later notice is delivered', async () => {
-      const { manager } = await setup();
-      const { session, terminal } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent } = await sessionWithPtyAgent(manager);
       await settle(250);
       await manager.pauseSession(session.id);
       await manager.setBranchWatcherCallbacks({
@@ -1147,16 +1163,17 @@ describe('notification outbox: the live path of the delivery seam', () => {
       });
       await expect(manager.resumeSession(session.id)).rejects.toThrow('watcher failed');
       expect(manager.getSession(session.id)).toBeDefined();
+      await startAgentPty(manager, session.id, agent.id);
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_FAILED_RESUME'));
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_FAILED_RESUME'));
 
       expect(result).toEqual({ ok: true });
       expect(countOf(allWrites(), 'action=AFTER_FAILED_RESUME')).toBe(1);
     });
 
     it('a second resume that returns the already-live session does not release the first resume\'s hold', async () => {
-      const { manager } = await setup();
-      const { session, terminal } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session, agent } = await sessionWithPtyAgent(manager);
       await settle(250);
       await manager.pauseSession(session.id);
       let release: () => void = () => {};
@@ -1167,7 +1184,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         await until(() => manager.getSession(session.id) !== undefined);
 
         await manager.resumeSession(session.id);
-        const result = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('BEHIND_THE_HOLD'));
+        const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('BEHIND_THE_HOLD'));
 
         expect(result).toEqual({ ok: true, queued: true });
         await settle(60);
@@ -1181,8 +1198,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a resume of a session that is live and holds nothing releases nothing and kicks nobody', async () => {
-      const { manager } = await setup();
-      const { session } = await sessionWithTerminal(manager);
+      const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
+      const { session } = await sessionWithPtyAgent(manager);
       const kicks = spyOn(NotificationOutbox.prototype, 'kickSession');
       try {
         await manager.resumeSession(session.id);
@@ -1211,10 +1228,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       it('its rows stay, it gets no digest, the hold is released and a later live notice is delivered', async () => {
         let failing = new Set<string>();
-        const { manager } = await setup({ repository: failingDeletes(() => failing) });
-        const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+        const { manager } = await setup({ repository: failingDeletes(() => failing), wrapPty: agentStartsOnSpawn });
+        const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
         control.lose();
-        await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/stuck.md'));
+        await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/stuck.md'));
         await manager.pauseSession(session.id);
         failing = new Set((await rowsOf(session.id)).map((r) => r.id));
         const original = manager.flushDeferredNotifications.bind(manager);
@@ -1228,17 +1245,17 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
         expect(allWrites()).not.toContain('[internal:paused-digest]');
         expect(await rowsOf(session.id)).toHaveLength(1);
-        const live = await manager.deliverWorkerNotification(session.id, terminal.id, timerParams('AFTER_FAILED_DELETE'));
+        const live = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_FAILED_DELETE'));
         expect(live).toEqual({ ok: true });
         expect(countOf(allWrites(), 'action=AFTER_FAILED_DELETE')).toBe(1);
       });
 
       it('the first worker\'s failed delete does not stop the second worker\'s digest', async () => {
         let failing = new Set<string>();
-        const { manager } = await setup({ repository: failingDeletes(() => failing) });
-        const { session, terminal: first, terminalControl: firstControl } = await sessionWithTerminal(manager);
-        const second = (await manager.createWorker(session.id, { type: 'terminal', name: 'Second' }))!;
-        const secondControl = terminalControl(manager, session.id, second.id);
+        const { manager } = await setup({ repository: failingDeletes(() => failing), wrapPty: agentStartsOnSpawn });
+        const { session, agent: first, terminalControl: firstControl } = await sessionWithPtyAgent(manager);
+        const second = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
+        const secondControl = await startedAgentControl(manager, session.id, second.id);
         firstControl.lose();
         secondControl.lose();
         await manager.deliverWorkerNotification(session.id, first.id, messageParams('/messages/first.md'));
@@ -1269,6 +1286,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { manager } = await setup({
         repository: recording,
         wrapPty: (pty) => {
+          agentStartsOnSpawn(pty);
           const write = pty.write.bind(pty);
           pty.write = (data: string) => {
             if (failDigest && data.includes('[internal:paused-digest]')) throw new Error('write failed');
@@ -1276,9 +1294,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
           };
         },
       });
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, messageToQueue());
+      await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
       await manager.pauseSession(session.id);
       insertedKinds.length = 0;
 
@@ -1299,9 +1317,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
     async function waitingThenDelivered(waitedMs: number, params: PtyNotificationParams) {
       setSystemTime(new Date(T0));
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, params);
+      await manager.deliverWorkerNotification(session.id, agent.id, params);
       setSystemTime(new Date(T0 + waitedMs));
       await control.attach();
       await until(async () => (await rowsOf(session.id)).length === 0);
@@ -1333,10 +1351,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
   describe('reply instructions', () => {
     it('are written by the seam for a PTY target, after the text, exactly once per delivery', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       const sender = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
 
-      const result = await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/r.md'), {
+      const result = await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/r.md'), {
         replyToSessionId: sender.id,
       });
 
@@ -1349,10 +1367,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('arrive with a retried delivery too, once, and not with the refusal', async () => {
       const { manager } = await setup();
-      const { session, terminal, terminalControl: control } = await sessionWithTerminal(manager);
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       const sender = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
       control.lose();
-      await manager.deliverWorkerNotification(session.id, terminal.id, messageParams('/messages/r.md'), {
+      await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/r.md'), {
         replyToSessionId: sender.id,
       });
       expect(allWrites()).not.toContain('[Reply Instructions]');

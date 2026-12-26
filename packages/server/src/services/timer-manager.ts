@@ -33,8 +33,12 @@ export const ONCE_TIMER_RESET_REFUSED = 'A one-shot timer cannot be reset. Delet
 /** What saving a new timer's row came to: written, failed, or there is no repository to write to. */
 export type TimerSaveOutcome = 'saved' | 'failed' | 'volatile';
 
-/** How a one-shot's delivery attempt ended: removed (delivered), removed with a warning (gone), or tried again later (retry). */
-export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone';
+/**
+ * How a delivery attempt ended. A one-shot is removed on 'delivered', removed with a warning on 'gone'
+ * (no such worker) or 'unsupported' (the worker may not receive notifications), and tried again later on
+ * 'retry'. An interval timer is removed on 'unsupported' only; after any other outcome it keeps ticking.
+ */
+export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone' | 'unsupported';
 
 /** What `onTick` is told besides the timer: a one-shot reports whether it fired 60 s or more after `fireAt`. */
 export interface TimerFire {
@@ -149,9 +153,8 @@ export function computeEffectiveIntervalSeconds(
 }
 
 /**
- * The tick callback. An interval timer ignores the return value (a failed tick is only logged). A
- * one-shot awaits it as the outcome of its delivery attempt; a callback returning nothing counts as
- * delivered.
+ * The tick callback. It resolves to the outcome of the delivery attempt (see
+ * {@link OnceDeliveryOutcome}); a callback returning nothing counts as delivered.
  */
 export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<OnceDeliveryOutcome>;
 
@@ -647,8 +650,27 @@ export class TimerManager {
       );
       this.scheduleNext(stored);
       logger.debug({ timerId: info.id, fireCount: info.fireCount }, 'Timer fired');
-      this.onTick({ ...info }, { late: false });
+      this.onTick({ ...info }, { late: false })?.then(
+        (outcome) => this.settleInterval(info, outcome),
+        (err) => {
+          logger.warn({ timerId: info.id, err }, 'Interval timer tick rejected');
+        },
+      );
     }, delayMs);
+  }
+
+  /** Remove an interval timer whose target may not receive notifications, so it is never tried again. */
+  private settleInterval(info: IntervalTimerInfo, outcome: OnceDeliveryOutcome): void {
+    // A delete or disposeAll during the attempt wins; a suspend or a reset keeps the target, so the
+    // timer still goes.
+    if (outcome !== 'unsupported' || !this.timers.has(info.id)) {
+      return;
+    }
+    logger.warn(
+      { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
+      'Interval timer dropped: its worker cannot receive notifications',
+    );
+    this.deleteTimer(info.id);
   }
 
   /**
@@ -675,9 +697,9 @@ export class TimerManager {
 
   /**
    * One delivery attempt of a one-shot. The timer stays in memory and in the table while `onTick` runs and
-   * is removed only once the outcome says it was delivered (or can never be: 'gone'). 'retry' keeps it and
+   * is removed only once the outcome says it was delivered (or can never be: 'gone', 'unsupported'). 'retry' keeps it and
    * arms the next attempt `ONCE_RETRY_MS` later, without a cap. Every failure other than
-   * 'gone' maps to 'retry': the notice could not be recorded (`deferral-failed`, or the delivery call threw),
+   * those two maps to 'retry': the notice could not be recorded (`deferral-failed`, or the delivery call threw),
    * or it was refused while nothing is recorded (the session was being deleted when it fired). A worker that
    * refuses the notice (its PTY ended while its session stayed live, say) is not a reason to keep the timer,
    * because the notification outbox has recorded the notice and retries it. While an attempt is in flight the
@@ -731,10 +753,10 @@ export class TimerManager {
       return;
     }
     this.timers.delete(info.id);
-    if (outcome === 'gone') {
+    if (outcome === 'gone' || outcome === 'unsupported') {
       logger.warn(
         { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
-        'One-shot timer dropped: its worker no longer exists',
+        'One-shot timer dropped: its worker is missing or cannot receive notifications',
       );
     }
     if (this.repository) {

@@ -334,7 +334,7 @@ describe('AgentWorkerHandler: worker resolution order (Issue #1739)', () => {
     const session = buildWorktreeSession({
       ...mockSessionOverrides,
       // Agent worker listed FIRST, embedded-agent worker second -- pins
-      // that `session.workers.find(canReceiveSessionMessages)` resolves
+      // that `session.workers.find(canReceiveNotifications)` resolves
       // deterministically to the first match in array order, same as the
       // pre-#1739 `.find((worker) => worker.type === 'agent')` did.
       workers: [mockSessionOverrides.workers[0], EMBEDDED_WORKER],
