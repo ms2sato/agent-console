@@ -41,6 +41,7 @@ export type OutboxWorkerKind = 'pty' | 'embedded';
 
 export interface NotificationIdleGateOptions {
   maxWaitMs: number;
+  quietMs: number;
 }
 
 /** Whether a notice may be typed into an agent terminal now. */
@@ -69,10 +70,14 @@ export interface NotificationOutboxDeps {
   isPtyAttached: (sessionId: string, workerId: string) => boolean;
   /** Asked about a PTY worker whose terminal is attached. */
   typingGate: (sessionId: string, workerId: string) => TypingGate;
+  /** When the worker's terminal last printed; null when it has not. */
+  lastOutputAt: (sessionId: string, workerId: string) => number | null;
   /** The row's owner of a never-evicted sender (see the repository's `insert`). */
   neverEvictFrom?: string;
   retry?: NotificationRetryOptions;
   idleGate?: NotificationIdleGateOptions;
+  /** How long after a notice's Enter nothing more is typed: a text written sooner joins its turn. */
+  submitSettleMs: number;
 }
 
 export interface OutboxSubmit {
@@ -135,6 +140,14 @@ interface RetryState {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** Nothing is typed into the worker until `released` resolves. `release` ends the wait and its timer. */
+interface TypingHold {
+  sessionId: string;
+  workerId: string;
+  released: Promise<void>;
+  release: () => void;
+}
+
 const keyOf = (sessionId: string, workerId: string): string => `${sessionId}\u0000${workerId}`;
 
 export class NotificationOutbox {
@@ -147,8 +160,8 @@ export class NotificationOutbox {
    * nothing is owned, and what is left is delivered by the resume digest.
    */
   private readonly owned = new Map<string, OwnedRow>();
-  /** Per worker, the Enter still to be attempted for the last typed notice. Nothing is typed before it. */
-  private readonly pendingEnters = new Map<string, Promise<void>>();
+  /** Per worker, the wait after the last typed notice: its Enter, then the settle time. */
+  private readonly typingHolds = new Map<string, TypingHold>();
   private readonly retry: NotificationRetryOptions;
   private readonly idleGate: NotificationIdleGateOptions;
   private disposed = false;
@@ -253,6 +266,7 @@ export class NotificationOutbox {
 
   clearWorker(sessionId: string, workerId: string): void {
     this.clearState(keyOf(sessionId, workerId));
+    this.typingHolds.get(keyOf(sessionId, workerId))?.release();
     for (const [id, owner] of [...this.owned]) {
       if (owner.sessionId === sessionId && owner.workerId === workerId) this.owned.delete(id);
     }
@@ -270,6 +284,9 @@ export class NotificationOutbox {
 
   clearSession(sessionId: string): void {
     this.clearTimers(sessionId);
+    for (const hold of [...this.typingHolds.values()]) {
+      if (hold.sessionId === sessionId) hold.release();
+    }
     for (const [id, owner] of [...this.owned]) {
       if (owner.sessionId === sessionId) this.owned.delete(id);
     }
@@ -279,6 +296,7 @@ export class NotificationOutbox {
   dispose(): void {
     this.disposed = true;
     for (const key of [...this.retries.keys()]) this.clearState(key);
+    for (const hold of [...this.typingHolds.values()]) hold.release();
     this.owned.clear();
   }
 
@@ -298,10 +316,39 @@ export class NotificationOutbox {
     return run;
   }
 
-  private holdUntilEnter(key: string, attempted: Promise<void>): void {
-    this.pendingEnters.set(key, attempted);
-    void attempted.then(() => {
-      if (this.pendingEnters.get(key) === attempted) this.pendingEnters.delete(key);
+  /**
+   * When to ask the gate again: when the output will have been quiet long enough. Output that arrived
+   * meanwhile moves that time, and the drain at it arms the next one. A typing window can outlast the
+   * quiet time; nothing reports its end, so it is asked about again one quiet time later.
+   */
+  private nextGateCheckAt(sessionId: string, workerId: string, gate: 'busy' | 'human-typing'): number {
+    const lastOutputAt = this.deps.lastOutputAt(sessionId, workerId);
+    const quietAt = (lastOutputAt ?? Date.now()) + this.idleGate.quietMs;
+    return gate === 'human-typing' ? Math.max(quietAt, Date.now() + this.idleGate.quietMs) : quietAt;
+  }
+
+  private holdTyping(sessionId: string, workerId: string, enterAttempted: Promise<void>): void {
+    const key = keyOf(sessionId, workerId);
+    let resolve!: () => void;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const hold: TypingHold = {
+      sessionId,
+      workerId,
+      released: new Promise<void>((r) => { resolve = r; }),
+      release: () => {
+        done = true;
+        clearTimeout(timer);
+        if (this.typingHolds.get(key) === hold) this.typingHolds.delete(key);
+        resolve();
+      },
+    };
+    this.typingHolds.set(key, hold);
+    void enterAttempted.then(() => {
+      // Released before the Enter (the worker or the server went away): no timer is started.
+      if (done) return;
+      timer = setTimeout(hold.release, this.deps.submitSettleMs);
+      timer.unref?.();
     });
   }
 
@@ -339,9 +386,9 @@ export class NotificationOutbox {
         this.clearState(key);
         return { status: 'held', own: 'waiting' };
       }
-      const pendingEnter = this.pendingEnters.get(key);
-      if (pendingEnter && !this.owned.get(row.id)?.accepted) {
-        await pendingEnter;
+      const hold = this.typingHolds.get(key);
+      if (hold && !this.owned.get(row.id)?.accepted) {
+        await hold.released;
         // The table and the session may have changed while waiting.
         const stillStored = (await this.deps.repository.listBySession(sessionId)).some((r) => r.id === row.id);
         if (!stillStored) this.owned.delete(row.id);
@@ -374,7 +421,7 @@ export class NotificationOutbox {
             return { status: 'refused', own: 'waiting' };
           }
           if (gate !== 'go' && Date.now() < boundAt) {
-            this.armRetry(sessionId, workerId, boundAt);
+            this.armRetry(sessionId, workerId, Math.min(this.nextGateCheckAt(sessionId, workerId, gate), boundAt));
             return { status: 'refused', own: 'waiting' };
           }
         }
@@ -384,7 +431,7 @@ export class NotificationOutbox {
             replyToSessionId: row.replyToSessionId ?? undefined,
             sourceId: row.sourceId ?? undefined,
             onSubmitted: owner.onSubmitted,
-            onEnterPending: (attempted) => this.holdUntilEnter(key, attempted),
+            onEnterPending: (attempted) => this.holdTyping(sessionId, workerId, attempted),
           });
         } catch (err) {
           logger.warn({ sessionId, workerId, rowId: row.id, err }, 'A waiting notification attempt threw');

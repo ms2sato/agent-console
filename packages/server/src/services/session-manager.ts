@@ -73,7 +73,7 @@ import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
-import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
+import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 import {
   NotificationOutbox,
   newDeferredRow,
@@ -295,8 +295,8 @@ interface SessionManagerOptions {
   readiness?: Partial<WorkerReadinessConfig>;
   /** Overrides for the notification outbox's retry timing; production uses `NOTIFICATION_RETRY_DEFAULTS`. */
   notificationRetry?: NotificationRetryOptions;
-  /** Overrides the notification outbox's idle-gate bound; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
-  notificationIdleGate?: NotificationIdleGateOptions;
+  /** Overrides for the notification idle gate's timing; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
+  notificationIdleGate?: Partial<NotificationIdleGateOptions>;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
   /**
@@ -585,6 +585,9 @@ export class SessionManager {
   /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
   private readonly readyAgentPtys = new WeakSet<object>();
   private readonly waitingAgentPtys = new WeakSet<object>();
+  /** The agent workers whose terminal shows a question or a permission prompt. */
+  private readonly askingAgentWorkers = new WeakSet<object>();
+  private readonly idleGate: NotificationIdleGateOptions;
 
   /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
   private readonly resumeFlushStarted = new WeakSet<InternalSession>();
@@ -751,6 +754,8 @@ export class SessionManager {
         })
       : null;
 
+    this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
+    this.idleGate = { ...NOTIFICATION_IDLE_GATE_DEFAULTS, ...options.notificationIdleGate };
     this.notificationOutbox = this.deferredNotificationRepository
       ? new NotificationOutbox({
           repository: this.deferredNotificationRepository,
@@ -774,13 +779,23 @@ export class SessionManager {
           typingGate: (sessionId, workerId) => this.agentTypingGate(sessionId, workerId),
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
-          idleGate: options.notificationIdleGate,
+          idleGate: this.idleGate,
+          lastOutputAt: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return worker?.type === 'agent' ? worker.lastOutputAt : null;
+          },
+          submitSettleMs: this.submitSettleMs,
         })
       : null;
-    // Agent terminals only report here; embedded workers report to the external callback directly, so an
-    // idle embedded worker never resets its limited retries.
+    // Agent terminals only report here; embedded workers report to the external callback directly, so
+    // nothing here resets their limited retries.
     this.workerManager.setGlobalActivityCallback((sessionId, workerId, state) => {
-      if (state === 'idle') this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+      // Leaving `asking` is the one state change that can open the gate; the outbox's timer covers the rest.
+      const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+      if (worker) {
+        if (state === 'asking') this.askingAgentWorkers.add(worker);
+        else if (this.askingAgentWorkers.delete(worker)) this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+      }
       this.globalActivityCallback?.(sessionId, workerId, state);
     });
     // A terminal that attached may be able to take what waited for it.
@@ -832,7 +847,6 @@ export class SessionManager {
     // construct SessionManager directly do not need to thread through the
     // registry just to satisfy the converter dep.
     const sharedAccountLookup = options.sharedAccountLookup ?? { isSharedUserId: () => false };
-    this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.sharedAccountLookup = sharedAccountLookup;
 
     this.sessionConverterService = new SessionConverterService({
@@ -3165,7 +3179,9 @@ export class SessionManager {
     if (worker?.type !== 'agent') return 'go';
     if (worker.activityState === 'asking') return 'asking';
     if (worker.activityDetector?.isUserTyping()) return 'human-typing';
-    return worker.activityState === 'idle' ? 'go' : 'busy';
+    // The activity state reads `idle` through a slow stream of output, so quiet is measured on the output itself.
+    const quiet = worker.lastOutputAt === null || Date.now() - worker.lastOutputAt >= this.idleGate.quietMs;
+    return quiet ? 'go' : 'busy';
   }
 
   /**

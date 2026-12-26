@@ -538,15 +538,16 @@ The outbox asks `typingGate(sessionId, workerId)` where it asks whether the term
 
 | Answer | When | The head row |
 |---|---|---|
-| `go` | the terminal is ready, the activity state is `idle`, and no human keystroke is inside the typing window | typed |
-| `busy` | the state is anything but `idle` or `asking` | waits; typed anyway once it is 120 s old |
+| `go` | the terminal is ready, it has printed nothing for 2 s, the activity state is not `asking`, and no human keystroke is inside the typing window | typed |
+| `busy` | the terminal printed within the last 2 s | waits; typed anyway once it is 120 s old |
 | `human-typing` | a human keystroke is inside the activity detector's typing window | waits; typed anyway once it is 120 s old |
 | `asking` | the state is `asking` | waits, with no bound |
 
-- **Triggers.** A change of an agent worker's state to `idle` kicks the outbox. The 60 s check is the fallback, and it is brought forward to the head row's 120 s mark when that comes first. A waiting notice is `queued` to its caller and keeps its `late` mark as above.
-- **One notice at a time.** The next row's text is not written before the previous notice's Enter has been attempted, so two waiting notices are written text, Enter, text, Enter. Without this they arrive as one turn.
+- **Quiet is measured on the output, not the activity state.** The state reads `idle` whenever fewer than 20 chunks arrived in 2 s, so a slowly printed answer is `idle` throughout. The state is used only for `asking`.
+- **Triggers.** A worker with a waiting row has one timer: for `busy` it is due 2 s after the last output, and output that arrived meanwhile moves it when it fires; for `human-typing` it is due no sooner than 2 s ahead; in both cases never later than the head row's 120 s mark. A worker that leaves `asking` is kicked. The 60 s check is the fallback. A waiting notice is `queued` to its caller and keeps its `late` mark as above.
+- **One notice at a time.** The next row's text is not written before the previous notice's Enter has been attempted and the submit settle time has passed after it (`SUBMIT_SETTLE_MS`, shared with the conversion trust hold), so two waiting notices are written text, Enter, pause, text, Enter. A text written right after an Enter still joins that turn. The gate is asked again for the next row after the pause. The first notice's caller is not held by the wait, and a dispose, a worker deletion or a session deletion ends it.
 - **Agents without prompt patterns** are never `asking`, so only `busy` and `human-typing` hold their notices, and never for more than 120 s.
-- **Not covered.** A trust screen at start is not recognised as `asking` (#2445).
+- **Not covered** (the activity detector's limits, #2445). A trust screen at start is not recognised as `asking`. Neither is a second question in the same dialog: after the answer to the first one the state no longer reads `asking`, so a waiting notice is typed into the second once the terminal is quiet.
 - **Constants** sit next to `NOTIFICATION_RETRY_DEFAULTS`. No DDL and no wire change; `API_SCHEMA_VERSION` does not move.
 
 | Write to an agent terminal | Idle gate and one-at-a-time |

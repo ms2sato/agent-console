@@ -658,6 +658,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       const replayed = [...notices(pty)];
       expect(await rowsOf(session.id)).toHaveLength(0);
       expect(readLive).not.toHaveBeenCalled();
+      // The stubbed pauses did not wait out the last replay's Enter; until it is written the terminal looks typed into.
+      await until(() => pty.writtenData.at(-1) === '\r');
       for (const params of [timerParams('ONE'), message('TWO'), timerParams('THREE')]) {
         await h.manager.deliverWorkerNotification(session.id, workerId, params);
       }

@@ -78,8 +78,8 @@ describe('REFUSAL_DISPOSITION', () => {
 });
 
 describe('NOTIFICATION_IDLE_GATE_DEFAULTS', () => {
-  it('types a held notice to a busy agent 120 s after it was recorded', () => {
-    expect(NOTIFICATION_IDLE_GATE_DEFAULTS).toEqual({ maxWaitMs: 120_000 });
+  it('wants 2 s without output, and types a held notice to a busy agent 120 s after it was recorded', () => {
+    expect(NOTIFICATION_IDLE_GATE_DEFAULTS).toEqual({ maxWaitMs: 120_000, quietMs: 2_000 });
   });
 });
 
