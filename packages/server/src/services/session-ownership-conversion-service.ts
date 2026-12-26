@@ -1020,6 +1020,10 @@ export class SessionOwnershipConversionService {
           .execute();
       }
 
+      // Their `request_username` is the previous owner: none may outlive the commit, even across a
+      // restart before the post-commit cancellation.
+      await trx.deleteFrom('conditional_wakeups').where('session_id', '=', sessionId).execute();
+
       // The session has one initial prompt: only its new recipient may take it.
       if (freshRecipient !== null) {
         for (const worker of snapshot.workers) {

@@ -664,7 +664,7 @@ describe('AppContext', () => {
       );
       expect(await sessionManager.resumeSession('sched-session')).not.toBeNull();
       timerManager.createTimer({ sessionId: 'sched-session', workerId: 'w1', intervalSeconds: 60, action: 'x' });
-      conditionalWakeupManager.createWakeup({
+      await conditionalWakeupManager.createWakeup({
         sessionId: 'sched-session',
         workerId: 'w1',
         intervalSeconds: 30,
@@ -785,13 +785,14 @@ describe('AppContext', () => {
       try {
         try {
           jest.useFakeTimers();
-          conditionalWakeupManager.createWakeup({
+          await conditionalWakeupManager.createWakeup({
             sessionId: 'blocked-wakeup-session',
             workerId: 'w1',
             intervalSeconds: 30,
             conditionScript: 'exit 0',
             onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
             requestUsername: unresolvableUsername,
+            ownerUserId: sessionManager.getSession('blocked-wakeup-session')?.createdBy,
           });
 
           // The interval callback fires synchronously inside

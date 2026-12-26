@@ -208,7 +208,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
   async function mountMcpApp(): Promise<void> {
     registry = new McpTokenRegistry();
     timerManager = new TimerManager(() => {});
-    conditionalWakeupManager = new ConditionalWakeupManager(() => {});
+    conditionalWakeupManager = new ConditionalWakeupManager(async () => 'delivered');
     interactiveProcessManager = new InteractiveProcessManager(() => {}, () => {});
     interSessionMessageService = new InterSessionMessageService();
     const mcpApp = createMcpApp({
