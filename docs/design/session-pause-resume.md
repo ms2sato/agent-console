@@ -530,6 +530,35 @@ Issue #2516. Producers (timers, conditional wakeups, `send_session_message`, inb
 - B5: review nudges (`internal-review-comment`, `internal-reviewed`) stay as today (not kept): `PAUSE_DISPOSITION` already rules them live-only.
 - B6: "delivered" stays as today: the PTY text was accepted, or the embedded worker accepted it, including its in-memory mid-turn queue. Known gap, not fixed here: that queue is lost on a server restart or an unexpected exit, and a subprocess that starts and then crashes reports success. Issue #2517.
 
+#### Idle gate for agent terminals
+
+Issue #2244. A notice is typed only while the agent is idle; a busy agent waits at most 120 s. A notice typed into a permission prompt or a question is read as the answer to it.
+
+The outbox asks `typingGate(sessionId, workerId)` where it asks whether the terminal is attached, for a PTY worker's head row:
+
+| Answer | When | The head row |
+|---|---|---|
+| `go` | the terminal is ready, the activity state is `idle`, and no human keystroke is inside the typing window | typed |
+| `busy` | the state is anything but `idle` or `asking` | waits; typed anyway once it is 120 s old |
+| `human-typing` | a human keystroke is inside the activity detector's typing window | waits; typed anyway once it is 120 s old |
+| `asking` | the state is `asking` | waits, with no bound |
+
+- **Triggers.** A change of an agent worker's state to `idle` kicks the outbox. The 60 s check is the fallback, and it is brought forward to the head row's 120 s mark when that comes first. A waiting notice is `queued` to its caller and keeps its `late` mark as above.
+- **One notice at a time.** The next row's text is not written before the previous notice's Enter has been attempted, so two waiting notices are written text, Enter, text, Enter. Without this they arrive as one turn.
+- **Agents without prompt patterns** are never `asking`, so only `busy` and `human-typing` hold their notices, and never for more than 120 s.
+- **Not covered.** A trust screen at start is not recognised as `asking` (#2445).
+- **Constants** sit next to `NOTIFICATION_RETRY_DEFAULTS`. No DDL and no wire change; `API_SCHEMA_VERSION` does not move.
+
+| Write to an agent terminal | Idle gate and one-at-a-time |
+|---|---|
+| Outbox drain (submit, kick, timed retry, the drain after a resume) | do: `typingGate` in `NotificationOutbox.drain` |
+| Resume digest | do: it is delivered through the outbox |
+| Single-attempt path (`immediateOnly`, kinds that are not kept, pausing or deleting session) | not here: its callers need the result of one attempt at once |
+| Embedded-agent worker | not here: it has its own turn queue |
+| Terminal worker | not here: nothing the server sends is typed into a shell |
+| Conversion trust hold (`conversion-trust-hold.ts`) | not here: it writes under its own hold, which the outbox already respects |
+| A human's message from the message panel or REST | not here: the human chooses when to send |
+
 **User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
 
 **Owned rows.** The drain delivers only the rows this outbox recorded in the current server run (it remembers their ids in memory), and the resume flush leaves those rows alone: it builds the digest, its `count` and the read-more file from the other rows only, so a notice has exactly one deliverer. Other rows in the table belong to someone else: a conversion hold stores what it keeps back, and a pause or a restart leaves rows for the resume digest; typing them early would defeat that owner. After a server restart nothing is owned, so what is left is delivered by the resume digest (T2). This is the reason a not-found worker deletes only the rows the outbox owns. The ownership entry also carries the submitter's `onSubmitted` callback, so the retry that finally delivers a queued notice calls it, and an `accepted` mark set the moment the worker took the notice: if deleting the row then fails, only the deletion is retried (the notice is never sent again in this run; after a restart the row rides the resume digest, at-least-once). A drain whose read of the table fails re-arms the retry like a refusal, within the same bounds.
