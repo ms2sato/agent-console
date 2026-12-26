@@ -55,6 +55,27 @@ export interface BootstrapSessionPortsSource {
   now?: () => Date;
 }
 
+/** The restart notice port: it needs the session manager's notification delivery and nothing else. */
+export function createRestartNotices(
+  sessionManager: Pick<SessionManager, 'deliverWorkerNotification'>,
+): BootstrapSessionDeps['notices'] {
+  return {
+    deliverRestartNotice: (sessionId, workerId, sessionKey, prompt) =>
+      sessionManager.deliverWorkerNotification(
+        sessionId,
+        workerId,
+        {
+          kind: 'internal-restart-prompt',
+          tag: 'internal:restart-prompt',
+          fields: { source: 'bootstrap', summary: RESTART_PROMPT_SUMMARY, prompt },
+          intent: 'inform',
+        },
+        // A prompt still waiting from an earlier start is replaced by this one.
+        { sourceId: `bootstrap:onRestart:${sessionKey}`, replaceSourceId: true },
+      ),
+  };
+}
+
 export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource): BootstrapSessionDeps {
   const { sessionRepository, sessionManager, worktreeService } = source;
 
@@ -75,21 +96,7 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
       activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
     },
-    notices: {
-      deliverRestartNotice: (sessionId, workerId, sessionKey, prompt) =>
-        sessionManager.deliverWorkerNotification(
-          sessionId,
-          workerId,
-          {
-            kind: 'internal-restart-prompt',
-            tag: 'internal:restart-prompt',
-            fields: { source: 'bootstrap', summary: RESTART_PROMPT_SUMMARY, prompt },
-            intent: 'inform',
-          },
-          // A prompt still waiting from an earlier start is replaced by this one.
-          { sourceId: `bootstrap:onRestart:${sessionKey}`, replaceSourceId: true },
-        ),
-    },
+    notices: createRestartNotices(sessionManager),
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
     locateOldWork: async (repository, branch) => {
       // Registered worktrees only (agent-console's worktree table) plus the main one, with the branch git

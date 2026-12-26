@@ -2,7 +2,7 @@
  * Client-Server Boundary Test: the bootstrap's restart prompt (kind `internal-restart-prompt`) reaching an
  * embedded-agent worker.
  *
- * The real session port (`createBootstrapSessionDeps(...).notices.deliverRestartNotice`) -> real
+ * The real session port (`createRestartNotices(...).deliverRestartNotice`) -> real
  * `SessionManager` -> `EmbeddedAgentWorkerService` -> the command written to the loop's stdin, parsed with
  * the command schema the child uses, and the persisted `user-message` row. A fake subprocess stands in for
  * the loop (same setup as embedded-agent-worker-interrupted-notification-boundary.test.ts).
@@ -21,7 +21,7 @@ import { JobQueue } from '@agent-console/server/src/jobs/job-queue';
 import { registerJobHandlers } from '@agent-console/server/src/jobs/handlers';
 import { WorkerOutputFileManager } from '@agent-console/server/src/lib/worker-output-file';
 import { SessionManager } from '@agent-console/server/src/services/session-manager';
-import { createBootstrapSessionDeps, type BootstrapSessionPortsSource } from '@agent-console/server/src/services/bootstrap/session-ports';
+import { createRestartNotices } from '@agent-console/server/src/services/bootstrap/session-ports';
 import { SingleUserMode } from '@agent-console/server/src/services/user-mode';
 import { AgentManager } from '@agent-console/server/src/services/agent-manager';
 import { SqliteAgentRepository } from '@agent-console/server/src/repositories/sqlite-agent-repository';
@@ -134,8 +134,7 @@ describe('Client-Server Boundary: deliverWorkerNotification, embedded-agent targ
     const session = await sessionManager.createSession({ type: 'quick', locationPath: '/test/path' }, { createdBy: owner.id });
     const worker = await sessionManager.createWorker(session.id, { type: 'embedded-agent', embeddedAgentId: definition.id });
     expect(worker).not.toBeNull();
-    // Only the delivery port is exercised; it uses the session manager and nothing else.
-    const { notices } = createBootstrapSessionDeps({ sessionManager } as unknown as BootstrapSessionPortsSource);
+    const notices = createRestartNotices(sessionManager);
 
     const result = await notices.deliverRestartNotice(session.id, worker!.id, 'watch', 'RESTART-MARKER step one\nstep two');
     expect(result).toEqual({ ok: true });
