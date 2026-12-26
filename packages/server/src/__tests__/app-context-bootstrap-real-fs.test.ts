@@ -288,6 +288,8 @@ describe('conditional wakeup restore (createAppContext)', () => {
 
       expect(await rows()).toEqual([]);
       expect(delivery).toHaveBeenCalledTimes(1);
+      // The completion, not the notice for a row that could not be restored, which is refused the same way.
+      expect(delivery.mock.calls[0]![2].fields).toMatchObject({ wakeupId: 'terminal-wakeup', status: 'completed_true' });
       const result = await delivery.mock.results[0]!.value;
       expect(write).not.toHaveBeenCalled();
       expect(result).toMatchObject({ ok: false, reason: 'unsupported-worker' });
