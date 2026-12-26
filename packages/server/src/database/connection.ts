@@ -246,7 +246,7 @@ export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH):
  * migration function's own `PRAGMA user_version = N` and the dispatch guards
  * stay literal: they ARE the migrations.
  */
-export const LATEST_SCHEMA_VERSION = 59;
+export const LATEST_SCHEMA_VERSION = 60;
 
 /**
  * Run database migrations based on PRAGMA user_version.
@@ -499,6 +499,10 @@ async function runMigrations(database: Kysely<Database>, dbPath: string): Promis
 
   if (currentVersion < 59) {
     await migrateToV59(database);
+  }
+
+  if (currentVersion < 60) {
+    await migrateToV60(database);
   }
 }
 
@@ -4133,4 +4137,46 @@ export async function migrateToV59(database: Kysely<Database>): Promise<void> {
   });
 
   logger.info('Migration to v59 completed');
+}
+
+/**
+ * Migration v60: Create `conditional_wakeups`, so a conditional wakeup survives
+ * a server restart.
+ *
+ * Additive only. Rollback (manual):
+ * ```
+ * DROP TABLE conditional_wakeups;
+ * PRAGMA user_version = 59;
+ * ```
+ *
+ * @internal Exported for testing.
+ */
+export async function migrateToV60(database: Kysely<Database>): Promise<void> {
+  logger.info('Running migration to v60: Creating conditional_wakeups');
+
+  // One transaction: the table, its index and the version stamp commit together.
+  await database.transaction().execute(async (trx) => {
+    await sql`
+      CREATE TABLE conditional_wakeups (
+        id                   TEXT PRIMARY KEY,
+        session_id           TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        worker_id            TEXT NOT NULL,
+        interval_seconds     INTEGER NOT NULL,
+        condition_script     TEXT NOT NULL,
+        on_true_message      TEXT NOT NULL,
+        timeout_seconds      INTEGER,
+        on_timeout_message   TEXT,
+        timeout_deadline_at  TEXT,
+        timeout_remaining_ms INTEGER,
+        request_username     TEXT,
+        created_at           TEXT NOT NULL
+      )
+    `.execute(trx);
+    await sql`
+      CREATE INDEX idx_conditional_wakeups_session_id ON conditional_wakeups(session_id)
+    `.execute(trx);
+    await sql`PRAGMA user_version = 60`.execute(trx);
+  });
+
+  logger.info('Migration to v60 completed');
 }

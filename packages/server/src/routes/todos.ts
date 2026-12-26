@@ -15,6 +15,7 @@ import { createLogger } from '../lib/logger.js';
 import { serverConfig } from '../lib/server-config.js';
 import { sessionVisibleToUser } from '../lib/session-access.js';
 import { deliverTodoComment, deliverTodoResolution, emitTodosUpdated } from '../lib/todo-triggers.js';
+import { notificationTargetRefusal } from '../lib/worker-refusal-messages.js';
 import { vQueryValidator, vValidator } from '../middleware/validation.js';
 import type { UpdateTodoParams } from '../repositories/todo-repository.js';
 import {
@@ -305,7 +306,7 @@ const todos = new Hono<AppBindings>()
         }
         if (!canReceiveNotifications(worker)) {
           throw new ConflictError(
-            `Worker ${body.workerId} in session ${body.sessionId} cannot receive notifications: requires an agent, terminal, or embedded-agent worker`,
+            notificationTargetRefusal(body.workerId, body.sessionId),
           );
         }
         workerId = worker.id;

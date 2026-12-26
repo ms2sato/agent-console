@@ -997,7 +997,7 @@ describe('SessionDeletionService delete transaction (real DB, real JobQueue)', (
     it('succeeds for a session with no timers, wakeups, processes or message directory', async () => {
       await seedSession('o-empty', { inMemory: false });
       const timerManager = new TimerManager(() => {}, new SqliteTimerRepository(db));
-      const wakeupManager = new ConditionalWakeupManager(() => {});
+      const wakeupManager = new ConditionalWakeupManager(async () => 'delivered' as const);
       const processManager = new InteractiveProcessManager(() => {}, () => {});
       const warnSpy = spyOn(rootLogger, 'warn');
       warnSpy.mockClear();

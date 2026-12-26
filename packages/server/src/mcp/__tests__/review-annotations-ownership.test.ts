@@ -126,7 +126,7 @@ describe('review annotations ownership (write_review_annotations / clear_review_
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService,
       // Reused across remounts (never re-created here) so pre-seeded

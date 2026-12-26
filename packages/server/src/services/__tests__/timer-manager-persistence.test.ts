@@ -39,6 +39,114 @@ describe('TimerManager with persistence', () => {
   /** Let fire-and-forget persistence promises settle. */
   const flush = () => new Promise((r) => setTimeout(r, 10));
 
+  describe('a target that may not receive notifications', () => {
+    const base = { sessionId: 'session-1', workerId: 'shell-1', action: 'check' };
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    /** Fire the interval once, then let the tick's outcome and the row delete run on real time. */
+    const fireOnce = async () => {
+      jest.advanceTimersByTime(60_000);
+      jest.useRealTimers();
+      await flush();
+    };
+
+    it('an interval timer is deleted, row included, after the first tick that reports unsupported', async () => {
+      jest.useFakeTimers();
+      onTick.mockImplementation(() => Promise.resolve('unsupported'));
+      const timer = manager.createTimer({ ...base, intervalSeconds: 60 });
+
+      await fireOnce();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(await repository.findAll()).toHaveLength(0);
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['gone', 'retry', 'delivered'])('an interval timer keeps ticking and keeps its row on %s', async (outcome) => {
+      jest.useFakeTimers();
+      onTick.mockImplementation(() => Promise.resolve(outcome));
+      const timer = manager.createTimer({ ...base, intervalSeconds: 60 });
+
+      await fireOnce();
+
+      expect(manager.getTimer(timer.id)).toBeDefined();
+      expect(await repository.findAll()).toHaveLength(1);
+    });
+
+    it('a one-shot is deleted, row included, on unsupported', async () => {
+      jest.useFakeTimers();
+      setSystemTime(new Date('2026-12-19T00:00:00.000Z'));
+      onTick.mockImplementation(() => Promise.resolve('unsupported'));
+      const timer = manager.createTimer({ ...base, fireAt: '2026-12-19T00:01:00.000Z' });
+
+      await fireOnce();
+      setSystemTime();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(await repository.findAll()).toHaveLength(0);
+      expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    /** An interval tick whose outcome is reported only when `report` is called. */
+    function heldTick() {
+      let report: () => void = () => {};
+      onTick.mockImplementation(() => new Promise((resolve) => { report = () => resolve('unsupported'); }));
+      return () => report();
+    }
+
+    // These two pin the guard of the late outcome: both fail when the outcome handler deletes the row
+    // without checking that the timer is still registered.
+    it('a delete made during the attempt wins: the late outcome deletes nothing twice', async () => {
+      jest.useFakeTimers();
+      const report = heldTick();
+      const timer = manager.createTimer({ ...base, intervalSeconds: 60 });
+      jest.advanceTimersByTime(60_000);
+      manager.deleteTimer(timer.id);
+      const deletes = jest.spyOn(repository, 'delete');
+
+      report();
+      jest.useRealTimers();
+      await flush();
+
+      expect(deletes).not.toHaveBeenCalled();
+    });
+
+    it('an outcome arriving after disposeAll leaves the row for the next server run', async () => {
+      jest.useFakeTimers();
+      const report = heldTick();
+      manager.createTimer({ ...base, intervalSeconds: 60 });
+      jest.advanceTimersByTime(60_000);
+      manager.disposeAll();
+
+      report();
+      jest.useRealTimers();
+      await flush();
+
+      expect(await repository.findAll()).toHaveLength(1);
+    });
+
+    it.each([
+      ['suspended', (id: string) => { manager.suspendTimer(id); }],
+      ['reset', (id: string) => { manager.resetTimer(id); }],
+    ])('a timer %s during the attempt is still deleted', async (_label, change) => {
+      jest.useFakeTimers();
+      const report = heldTick();
+      const timer = manager.createTimer({ ...base, intervalSeconds: 60 });
+      jest.advanceTimersByTime(60_000);
+      change(timer.id);
+
+      report();
+      jest.useRealTimers();
+      await flush();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(await repository.findAll()).toHaveLength(0);
+    });
+  });
+
   describe('create persists to database', () => {
     it('should persist timer to database on create', async () => {
       const timer = manager.createTimer({

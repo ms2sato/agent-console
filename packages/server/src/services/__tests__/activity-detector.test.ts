@@ -275,7 +275,7 @@ describe('ActivityDetector', () => {
       });
     });
 
-    it('should transition from asking to idle when user responds', () => {
+    it('should transition from asking to idle when user responds, keeping the buffer', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
         // First enter asking state
         detector.processOutput('Do you want to proceed?');
@@ -286,6 +286,12 @@ describe('ActivityDetector', () => {
         detector.clearUserTyping(false);
 
         expect(detector.getState()).toBe('idle');
+
+        // The question is still in the buffer, so a partial repaint that does
+        // not include it again reads as asking
+        detector.processOutput('next');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+        expect(detector.getState()).toBe('asking');
       });
     });
 

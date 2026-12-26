@@ -152,7 +152,7 @@ describe('Boundary: an agent reply on a Todo (real comment_todo) appears in GET 
         agentManager,
         agentDirectory: new AgentDirectory({ terminal: agentManager, embedded: createEmptyEmbeddedAgentSurface() }),
         timerManager: new TimerManager(() => {}),
-        conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+        conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
         interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
         worktreeService: new WorktreeService({ db }),
         annotationService: new AnnotationService(),

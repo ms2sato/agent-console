@@ -1140,6 +1140,7 @@ const NOTIFICATION_KIND_LABELS = {
   'internal-todo-resolved': 'Todo Resolved',
   'internal-todo-comment': 'Todo Comment',
   'internal-paused-digest': 'Paused Digest',
+  'internal-restart-prompt': 'Restart Prompt',
 } satisfies Record<PtyNotificationKind, string>;
 
 /** Cap (in characters) for the fallback preview derived from a notification's raw text -- see notificationPreviewText. */

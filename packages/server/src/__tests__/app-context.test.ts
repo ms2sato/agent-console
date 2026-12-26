@@ -664,7 +664,7 @@ describe('AppContext', () => {
       );
       expect(await sessionManager.resumeSession('sched-session')).not.toBeNull();
       timerManager.createTimer({ sessionId: 'sched-session', workerId: 'w1', intervalSeconds: 60, action: 'x' });
-      conditionalWakeupManager.createWakeup({
+      await conditionalWakeupManager.createWakeup({
         sessionId: 'sched-session',
         workerId: 'w1',
         intervalSeconds: 30,
@@ -785,13 +785,14 @@ describe('AppContext', () => {
       try {
         try {
           jest.useFakeTimers();
-          conditionalWakeupManager.createWakeup({
+          await conditionalWakeupManager.createWakeup({
             sessionId: 'blocked-wakeup-session',
             workerId: 'w1',
             intervalSeconds: 30,
             conditionScript: 'exit 0',
             onTrueMessage: 'SHOULD_NEVER_BE_DELIVERED',
             requestUsername: unresolvableUsername,
+            ownerUserId: sessionManager.getSession('blocked-wakeup-session')?.createdBy,
           });
 
           // The interval callback fires synchronously inside
@@ -1279,6 +1280,9 @@ describe('AppContext', () => {
       };
     }
 
+    // Above the 5 s default: the first boot writes every migration to a real file (1.0 to 2.3 s measured alone, 5.4 s once in a loaded run).
+    const FILE_BOOT_TIMEOUT_MS = 30_000;
+
     it('a second context booted with the same dbPath loads a row the first context persisted', async () => {
       // Mutation measured: reverting `createDatabaseForTest` to always pass
       // ':memory:' to `new BunDatabase(...)` (ignoring the `dbPath`
@@ -1315,7 +1319,7 @@ describe('AppContext', () => {
       } finally {
         removeTmpDbPath(dbPath);
       }
-    });
+    }, FILE_BOOT_TIMEOUT_MS);
 
     it('two contexts without dbPath do not share data -- the polarity of the option above', async () => {
       const ctx1 = await createTestContext();

@@ -93,9 +93,11 @@ describe('SessionManager: the conversion hold', () => {
   describe('while a worker is held', () => {
     it('leaves other workers, user keystrokes, and the same worker after release as before', async () => {
       const { session, workerId, pty, from } = await held();
-      const other = (await h.manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
+      const other = (await h.manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Other' }))!;
       const otherWorker = h.manager.getWorker(session.id, other.id)!;
       const otherPty = (otherWorker as unknown as { pty: MockPty }).pty;
+      ready(otherPty);
+      await h.manager.waitForWorkerReady(session.id, other.id);
 
       expect(await h.manager.deliverWorkerNotification(session.id, other.id, timerParams('OTHER'))).toEqual({ ok: true });
       expect(otherPty.writtenData.join('')).toContain('OTHER');

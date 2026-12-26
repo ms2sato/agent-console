@@ -20,7 +20,11 @@ describe('toOnceDeliveryOutcome', () => {
     expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason: 'not-found' })).toBe('gone');
   });
 
-  it.each(['pty-inactive', 'pty-write-failed', 'embedded-delivery-failed', 'unsupported-worker', 'deferral-failed'] as const)(
+  it('maps unsupported-worker (a worker that may not receive notifications) to unsupported', () => {
+    expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason: 'unsupported-worker' })).toBe('unsupported');
+  });
+
+  it.each(['pty-inactive', 'pty-write-failed', 'embedded-delivery-failed', 'deferral-failed'] as const)(
     'maps %s to retry',
     (reason) => {
       expect(toOnceDeliveryOutcome({ ok: false, error: 'x', reason })).toBe('retry');

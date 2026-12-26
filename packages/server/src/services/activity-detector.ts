@@ -302,7 +302,11 @@ export class ActivityDetector {
 
   /**
    * Called when user presses Enter (submit) or ESC (cancel)
-   * Clears userTyping flag immediately and checks for state transition
+   * Clears userTyping flag immediately and moves to idle.
+   *
+   * In 'asking' state, ESC clears the buffer and Enter keeps it. Because Enter
+   * keeps it, an answered question can read as 'asking' again when less than
+   * the analyzed window of new output follows it and then nothing.
    * @param fromEsc - true if triggered by ESC key (cancel), false for Enter (submit)
    */
   clearUserTyping(fromEsc: boolean = false): void {
@@ -326,12 +330,11 @@ export class ActivityDetector {
       // Don't return early - let it transition to idle below
     }
 
-    // When Enter is pressed while in 'asking' state, clear the buffer
-    // so old asking patterns don't trigger detection after user responds
-    // Also re-enable rate detection since user has responded
+    // Enter in 'asking': keep the buffer, because the next question of a dialog
+    // may repaint only partly and the footer then comes from the earlier output.
+    // Re-enable rate detection since user has responded
     if (!fromEsc && this.currentState === 'asking') {
-      logger.debug('Clearing buffer and re-enabling rate detection (Enter in asking state)');
-      this.buffer = '';
+      logger.debug('Re-enabling rate detection (Enter in asking state)');
       this.suppressRateDetection = false;
     }
 

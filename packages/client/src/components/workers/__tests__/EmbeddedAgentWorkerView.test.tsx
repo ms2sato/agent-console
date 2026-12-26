@@ -621,6 +621,28 @@ describe('EmbeddedAgentWorkerView', () => {
 
       expect(screen.getByText('Paused Digest')).toBeTruthy();
     });
+
+    it('renders the "Restart Prompt" label for a notification kind of internal-restart-prompt', async () => {
+      renderView({ sessionId: 's-notif-8', workerId: 'w-notif-8' });
+      const ws = MockWebSocket.getLastInstance();
+      act(() => {
+        ws?.simulateOpen();
+      });
+
+      const data = ndjson({
+        v: 1,
+        type: 'user-message',
+        id: 'u1',
+        text: '[internal:restart-prompt] timestamp=2026-12-26T00:00:00.000Z intent=triage',
+        notification: { kind: 'internal-restart-prompt' },
+      });
+      act(() => {
+        ws?.simulateMessage(JSON.stringify({ type: 'history', data, offset: data.length, startOffset: 0, epoch: 1 }));
+      });
+      await flush();
+
+      expect(screen.getByText('Restart Prompt')).toBeTruthy();
+    });
   });
 
   it('renders an ACTIVATION_FAILED error with a Retry action instead of Dismiss', async () => {

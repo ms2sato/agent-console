@@ -211,6 +211,24 @@ describe('loadBootstrapConfig: sessions', () => {
     ).toBe('sessions[0].prompts.onResume: unknown field');
   });
 
+  const restartYaml = (text: string): string =>
+    HEAD + `sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onRestart: ${JSON.stringify(text)}\n`;
+
+  it.each([
+    ['empty', ''],
+    ['whitespace only', ' \n '],
+    ['4000 characters', 'a'.repeat(4000)],
+  ])('accepts a prompts.onRestart that is %s', async (_name, text) => {
+    const result = await load(restartYaml(text));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.config.sessions[0]!.prompts?.onRestart).toBe(text);
+  });
+
+  it('rejects a prompts.onRestart of 4001 characters, naming the field and not echoing the text', async () => {
+    expect(await rejection(restartYaml('a'.repeat(4001)))).toBe('sessions[0].prompts.onRestart: invalid (max_length)');
+  });
+
   it('rejects a prompts.onRestart that is not a string', async () => {
     expect(
       await rejection(HEAD + 'sessions:\n  - key: s\n    repository: app\n    branch: b\n    prompts:\n      onRestart: 5\n'),

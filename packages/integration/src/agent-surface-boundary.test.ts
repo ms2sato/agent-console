@@ -177,7 +177,7 @@ describe('Agent surface boundary: list_agents wire-level shape (Issue #1160 PR-A
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService: new WorktreeService({ db }),
       annotationService: new AnnotationService(),

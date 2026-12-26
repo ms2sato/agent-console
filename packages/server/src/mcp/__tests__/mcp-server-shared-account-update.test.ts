@@ -87,7 +87,7 @@ describe('update_html_artifact -- shared-account scope boundary', () => {
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService,
       annotationService: new AnnotationService(),

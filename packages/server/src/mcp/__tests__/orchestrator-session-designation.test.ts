@@ -70,7 +70,7 @@ describe('set_orchestrator_session / clear_orchestrator_session', () => {
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService,
       annotationService: new AnnotationService(),

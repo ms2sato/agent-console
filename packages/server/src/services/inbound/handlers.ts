@@ -6,7 +6,7 @@ import type {
   Session,
 } from '@agent-console/shared';
 import type { InboundEventPtyNotification } from '../../lib/pty-notification.js';
-import { canReceiveSessionMessages } from '@agent-console/shared';
+import { canReceiveNotifications } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
 import { triggerRefresh } from '../git-diff-service.js';
 import { createLogger } from '../../lib/logger.js';
@@ -67,7 +67,7 @@ export interface EventTarget {
  * check.
  */
 export function canDeliverToAgentWorker(session: Session): boolean {
-  return session.workers.some(canReceiveSessionMessages);
+  return session.workers.some(canReceiveNotifications);
 }
 
 /**
@@ -77,7 +77,7 @@ export function canDeliverToAgentWorker(session: Session): boolean {
  * (the per-target delivery files) both call this.
  */
 export function findDeliverableWorkerId(session: Session): string | undefined {
-  return session.workers.find(canReceiveSessionMessages)?.id;
+  return session.workers.find(canReceiveNotifications)?.id;
 }
 
 /**

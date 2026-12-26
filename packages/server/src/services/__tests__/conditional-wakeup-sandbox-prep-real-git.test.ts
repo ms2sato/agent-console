@@ -43,7 +43,12 @@ function fakePolicyManagers(opts: {
   const sessions = opts.sessions ?? {};
   const repositories = opts.repositories ?? {};
   return {
-    sessionManager: { getSession: (id) => sessions[id] },
+    sessionManager: {
+      getSession: (id) => sessions[id],
+      isDeleting: () => false,
+      isPausing: () => false,
+      isConverting: () => false,
+    },
     repositoryManager: { getRepository: (id) => repositories[id] },
   };
 }
@@ -80,7 +85,7 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
       await assertRealFs('conditional-wakeup-sandbox-prep-real-git');
 
       let onWakeup: ReturnType<typeof mock>;
-      onWakeup = mock(() => {});
+      onWakeup = mock(async () => 'delivered' as const);
       let elevatedManager: ConditionalWakeupManager | undefined;
       try {
         // Same real, unmocked `gitImpl` as this file's whole premise --
@@ -121,7 +126,7 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
           resolveEmbeddedAgentSandboxConfigFn,
         );
 
-        const wakeup = elevatedManager.createWakeup({
+        const wakeup = await elevatedManager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: 30,

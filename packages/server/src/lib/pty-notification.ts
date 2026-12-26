@@ -268,6 +268,18 @@ export interface InternalPausedDigestPtyNotification extends BasePtyNotification
   intent: PtyNotificationIntent;
 }
 
+/** The operator's `prompts.onRestart` text from the bootstrap config, delivered inline after a server restart. */
+export interface InternalRestartPromptPtyNotification extends BasePtyNotificationParams {
+  kind: Extract<PtyNotificationKind, 'internal-restart-prompt'>;
+  tag: 'internal:restart-prompt';
+  fields: {
+    source: 'bootstrap';
+    summary: string;
+    prompt: string;
+  };
+  intent: PtyNotificationIntent;
+}
+
 export type WritePtyNotificationParams =
   | InboundEventPtyNotification
   | InternalMessagePtyNotification
@@ -280,7 +292,8 @@ export type WritePtyNotificationParams =
   | InternalWorkerInterruptedPtyNotification
   | InternalTodoResolvedPtyNotification
   | InternalTodoCommentPtyNotification
-  | InternalPausedDigestPtyNotification;
+  | InternalPausedDigestPtyNotification
+  | InternalRestartPromptPtyNotification;
 
 /**
  * Structured PTY-notification params, without the PTY-only `writeInput`

@@ -57,10 +57,13 @@ const TimerEntrySchema = v.strictObject(
   }),
 );
 
+const MAX_ON_RESTART_LENGTH = 4000;
+
 const SessionPromptsSchema = v.strictObject(
   ownEntries({
     onCreate: v.optional(v.string()),
-    onRestart: v.optional(v.string()),
+    // Delivered inline on one line of the agent's input, so it is bounded.
+    onRestart: v.optional(v.pipe(v.string(), v.maxLength(MAX_ON_RESTART_LENGTH))),
   }),
 );
 

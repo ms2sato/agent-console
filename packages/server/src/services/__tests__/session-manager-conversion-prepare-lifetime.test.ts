@@ -32,6 +32,7 @@ import { CONVERSION_PREPARE_MESSAGE, CONVERSION_REMINDER_MESSAGE } from '../conv
 import { InterSessionMessageService } from '../inter-session-message-service.js';
 import type { EmbeddedAgentWorkerService } from '../embedded-agent-worker-service.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
+import { NOTIFICATION_ENTER_DELAY_MS } from '../../lib/pty-notification.js';
 import { rootLogger } from '../../lib/logger.js';
 import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { ConversionPrepareService } from '../conversion-prepare-service.js';
@@ -468,9 +469,11 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
       '\r',
     ]);
     expect(sent).toEqual([CONVERSION_REMINDER_MESSAGE]);
-    const [, digestEnter, reminder] = writtenAt.slice(-writes.length);
-    // The harness's settle pause; a timer may fire a fraction of a millisecond early.
-    expect(reminder! - digestEnter!).toBeGreaterThanOrEqual(SUBMIT_SETTLE_IN_TESTS_MS - 2);
+    const [digestText, , reminder] = writtenAt.slice(-writes.length);
+    // Measured from the digest's text: the pause is counted from there, while its Enter has its own
+    // timer, so the gap after the Enter shrinks by however late that timer fires. A timer may fire a
+    // fraction of a millisecond early.
+    expect(reminder! - digestText!).toBeGreaterThanOrEqual(NOTIFICATION_ENTER_DELAY_MS + SUBMIT_SETTLE_IN_TESTS_MS - 2);
   });
 
   it('types it in a conversion\'s resume while the conversion holds the lifecycle lock', async () => {

@@ -50,6 +50,7 @@ const FIELD_NAMES: {
   'internal-todo-resolved': { todoId: true, todoKind: true, title: true, resolution: true },
   'internal-todo-comment': { todoId: true, todoKind: true, title: true, author: true, text: true },
   'internal-paused-digest': { pausedAt: true, resumedAt: true, count: true, omitted: true, path: true, summary: true },
+  'internal-restart-prompt': { source: true, summary: true, prompt: true },
 };
 
 const TAGS: { [K in Kind]: Extract<WritePtyNotificationParams, { kind: K }>['tag'] } = {
@@ -65,6 +66,7 @@ const TAGS: { [K in Kind]: Extract<WritePtyNotificationParams, { kind: K }>['tag
   'internal-todo-resolved': 'internal:todo-resolved',
   'internal-todo-comment': 'internal:todo-comment',
   'internal-paused-digest': 'internal:paused-digest',
+  'internal-restart-prompt': 'internal:restart-prompt',
 };
 
 const KINDS = Object.keys(FIELD_NAMES) as Kind[];

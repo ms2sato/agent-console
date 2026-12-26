@@ -13,8 +13,13 @@ export const CLAUDE_CODE_AGENT_ID = 'claude-code-builtin';
  */
 const ASKING_PATTERNS: string[] = [
   // Selection menu footer (most reliable - appears on all permission prompts)
-  // Matches both "Enter to select · ↑/↓ to navigate" and "Enter to select, Tab to navigate"
+  // Both footer orders are matched.
+  // Older versions: "Enter to select · ↑/↓ to navigate · Esc to cancel"
+  // (or "Enter to select, Tab to navigate, Esc to cancel")
   'Enter to select.*to navigate.*Esc to cancel',
+  // Current versions: "↑/↓ to navigate · enter to select · esc to cancel"
+  // (with several questions, "←/→ to switch" comes before "enter to select")
+  'to navigate.*enter to select.*esc to cancel',
 
   // Bash command confirmation footer (different format from general prompts)
   // Matches "Esc to cancel · Tab to add additional instructions"

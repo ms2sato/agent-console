@@ -33,6 +33,7 @@ export interface Database {
   inbound_webhook_deliveries: InboundWebhookDeliveriesTable;
   inbound_webhook_replies: InboundWebhookRepliesTable;
   bootstrap_bindings: BootstrapBindingsTable;
+  conditional_wakeups: ConditionalWakeupsTable;
 }
 
 /**
@@ -543,6 +544,32 @@ export interface TimersTable {
 export type TimerRow = Selectable<TimersTable>;
 /** Timer data for INSERT queries */
 export type NewTimer = Insertable<TimersTable>;
+
+/**
+ * Conditional wakeups table schema (v60). Rows are deleted with their session
+ * (`ON DELETE CASCADE`); `condition_script` may contain a secret and is never logged.
+ */
+export interface ConditionalWakeupsTable {
+  id: string;
+  session_id: string;
+  worker_id: string;
+  interval_seconds: number;
+  condition_script: string;
+  on_true_message: string;
+  /** NULL: no timeout */
+  timeout_seconds: number | null;
+  on_timeout_message: string | null;
+  /** ISO 8601 UTC; set while running */
+  timeout_deadline_at: string | null;
+  /** Set while the session is paused */
+  timeout_remaining_ms: number | null;
+  /** OS user frozen at creation; NULL: no elevation */
+  request_username: string | null;
+  created_at: string;
+}
+
+/** Conditional wakeup row as returned from SELECT queries */
+export type ConditionalWakeupRow = Selectable<ConditionalWakeupsTable>;
 
 /**
  * Message Templates table schema.

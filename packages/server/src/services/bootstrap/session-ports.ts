@@ -1,16 +1,15 @@
 /**
  * The real implementations of the ports the bootstrap's session pass uses (`BootstrapSessionDeps`):
- * the thin glue between the pass's rules and the server's session, repository, worktree, message and
+ * the thin glue between the pass's rules and the server's session, repository, worktree, notification and
  * timer services. It holds no rule of its own.
  */
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import { rm, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { canonicalPath } from '../../lib/canonical-path.js';
 import { gitRefExists } from '../../lib/git.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
 import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { AgentDirectory } from '../agent-directory.js';
-import type { InterSessionMessageService } from '../inter-session-message-service.js';
 import type { RepositoryManager } from '../repository-manager.js';
 import type { SessionManager } from '../session-manager.js';
 import type { UserMode } from '../user-mode.js';
@@ -36,6 +35,10 @@ async function sessionExistsAtPath(sessionManager: SessionManager, path: string)
   return false;
 }
 
+/** The summary of a restart prompt notice; the operator's text is its `prompt` field. */
+const RESTART_PROMPT_SUMMARY =
+  'Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt.';
+
 /** The base branch used when neither the entry nor the repository names one (as `delegate_to_worktree`). */
 const FALLBACK_BASE_BRANCH = 'main';
 
@@ -43,7 +46,6 @@ export interface BootstrapSessionPortsSource {
   bindings: BootstrapBindingRepository;
   sessionRepository: Pick<SessionRepository, 'findAllSessionRefs' | 'findSessionRefsByRepositoryId'>;
   sessionManager: SessionManager;
-  interSessionMessageService: Pick<InterSessionMessageService, 'sendMessage'>;
   repositoryManager: Pick<RepositoryManager, 'getRepository' | 'addOrchestratorSession'>;
   agentDirectory: Pick<AgentDirectory, 'resolve'>;
   worktreeService: WorktreeService;
@@ -51,6 +53,27 @@ export interface BootstrapSessionPortsSource {
   timerManager: BootstrapSessionDeps['timers'];
   createWorktreeWithSession: CreateWorktreeWithSessionFn;
   now?: () => Date;
+}
+
+/** The restart notice port: it needs the session manager's notification delivery and nothing else. */
+export function createRestartNotices(
+  sessionManager: Pick<SessionManager, 'deliverWorkerNotification'>,
+): BootstrapSessionDeps['notices'] {
+  return {
+    deliverRestartNotice: (sessionId, workerId, sessionKey, prompt) =>
+      sessionManager.deliverWorkerNotification(
+        sessionId,
+        workerId,
+        {
+          kind: 'internal-restart-prompt',
+          tag: 'internal:restart-prompt',
+          fields: { source: 'bootstrap', summary: RESTART_PROMPT_SUMMARY, prompt },
+          intent: 'inform',
+        },
+        // A prompt still waiting from an earlier start is replaced by this one.
+        { sourceId: `bootstrap:onRestart:${sessionKey}`, replaceSourceId: true },
+      ),
+  };
 }
 
 export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource): BootstrapSessionDeps {
@@ -73,40 +96,7 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
       activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
     },
-    messages: {
-      // The session is its own sender: no other session wrote this text, and none is to be replied to.
-      writeMessageFile: async (sessionId, workerId, content) => {
-        const resolver = sessionManager.getPathResolverForSessionId(sessionId);
-        if (resolver === null) return null;
-        const sent = await source.interSessionMessageService.sendMessage({
-          toSessionId: sessionId,
-          toWorkerId: workerId,
-          fromSessionId: sessionId,
-          content,
-          resolver,
-        });
-        return sent.path;
-      },
-      deliverRestartNotice: (sessionId, workerId, path) =>
-        sessionManager.deliverWorkerNotification(
-          sessionId,
-          workerId,
-          {
-            kind: 'internal-message',
-            tag: 'internal:message',
-            fields: {
-              source: 'system',
-              from: sessionId,
-              summary: 'Restart prompt from the bootstrap config. Read the file at path.',
-              path,
-            },
-            intent: 'triage',
-          },
-          // The file identifies this notice.
-          { sourceId: path },
-        ),
-      removeMessageFile: (path) => rm(path, { force: true }),
-    },
+    notices: createRestartNotices(sessionManager),
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
     locateOldWork: async (repository, branch) => {
       // Registered worktrees only (agent-console's worktree table) plus the main one, with the branch git

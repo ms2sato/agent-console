@@ -74,6 +74,9 @@ async function insertUnreadableSessionRow(ctx: AppContext, id: string, createdBy
     .execute();
 }
 
+// Above the 5 s default: full boots on a real disk plus child processes (one case measured 1.4 to 3.3 s under ordinary load).
+const BOOT_TIMEOUT_MS = 30_000;
+
 describe('recordSessionsNeedingAttention boot wiring, real disk', () => {
   let appContext: AppContext | null = null;
   let configDir: string | null = null;
@@ -169,7 +172,7 @@ describe('recordSessionsNeedingAttention boot wiring, real disk', () => {
         process.env.AGENT_CONSOLE_HOME = originalAgentConsoleHome;
       }
     }
-  });
+  }, BOOT_TIMEOUT_MS);
 
   /**
    * M6 polarity coverage ("the boot-time `recordSessionsNeedingAttention`
@@ -219,5 +222,5 @@ describe('recordSessionsNeedingAttention boot wiring, real disk', () => {
         process.env.AGENT_CONSOLE_HOME = originalAgentConsoleHome;
       }
     }
-  });
+  }, BOOT_TIMEOUT_MS);
 });

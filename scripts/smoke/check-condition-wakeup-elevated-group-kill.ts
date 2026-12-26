@@ -248,16 +248,19 @@ async function runNaturalExitScenario(targetUsername: string, degenerate: boolea
   };
 
   let deleteElapsedMs: number | undefined;
-  let deleteResult: boolean | undefined;
+  let deletedCount: number | undefined;
   let completionStatus: string | undefined;
   const manager = new ConditionalWakeupManager(
-    (info) => {
+    async (info) => {
       completionStatus = info.status;
       const startedAt = Date.now();
-      void manager.deleteWakeup(info.id).then((deleted) => {
-        deleteResult = deleted;
+      // The completed wakeup has already left the map, so the delete that can
+      // still wait on its process tree is the session's.
+      void manager.deleteWakeupsBySession(info.sessionId).then((count) => {
+        deletedCount = count;
         deleteElapsedMs = Date.now() - startedAt;
       });
+      return 'delivered';
     },
     spawnAsUser,
     undefined,
@@ -270,7 +273,7 @@ async function runNaturalExitScenario(targetUsername: string, degenerate: boolea
 
   try {
     console.log(`==> ${mode} natural exit: conditional wakeup check 'exit 0' as '${targetUsername}'`);
-    const wakeup = manager.createWakeup({
+    const wakeup = await manager.createWakeup({
       sessionId: 'smoke-session',
       workerId: 'smoke-worker',
       intervalSeconds: WAKEUP_INTERVAL_SECONDS,
@@ -287,7 +290,7 @@ async function runNaturalExitScenario(targetUsername: string, degenerate: boolea
       'the condition reporting true and deleteWakeup returning',
       PHASE_TIMEOUT_MS + PROCESS_TREE_TERMINATION_BOUND_MS,
     );
-    console.log(`  ${mode} deleteWakeup took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
+    console.log(`  ${mode} session delete took ${elapsed}ms; elevated calls: ${elevatedCalls}`);
     // A blocked completion reaches the same callback without the script running.
     expect(
       completionStatus === 'completed_true',
@@ -296,13 +299,13 @@ async function runNaturalExitScenario(targetUsername: string, degenerate: boolea
     );
     expect(elevatedCalls === 0, `${mode} natural exit makes no elevated call`, `calls=${elevatedCalls}`);
     expect(
-      deleteResult === true,
-      `${mode} deleteWakeup reports the wakeup was found and removed`,
-      `result=${deleteResult}`,
+      deletedCount === 0,
+      `${mode} the completed wakeup is no longer held when it reports`,
+      `count=${deletedCount}`,
     );
     expect(
       elapsed < NATURAL_EXIT_DELETE_DEADLINE_MS,
-      `${mode} deleteWakeup right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
+      `${mode} a session delete right after a natural exit returns in under ${NATURAL_EXIT_DELETE_DEADLINE_MS}ms`,
       `took ${elapsed}ms`,
     );
   } finally {
@@ -362,7 +365,7 @@ async function main(): Promise<void> {
     return result;
   };
 
-  const manager = new ConditionalWakeupManager(() => {}, captureSpawn);
+  const manager = new ConditionalWakeupManager(async () => 'delivered', captureSpawn);
 
   let grandchildPid: number | undefined;
   let shellPid: number | undefined;
@@ -385,7 +388,7 @@ async function main(): Promise<void> {
       `==> conditional wakeup check as '${targetUsername}': shell that backgrounds a grandchild ` +
         `(elevated: ${!degenerate}, expect-leak: ${expectLeak})`,
     );
-    const wakeup = manager.createWakeup({
+    const wakeup = await manager.createWakeup({
       sessionId: 'smoke-session',
       workerId: 'smoke-worker',
       intervalSeconds: WAKEUP_INTERVAL_SECONDS,

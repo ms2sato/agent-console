@@ -11,7 +11,7 @@
  * Every reason in a report is a fixed phrase naming keys at most (R9): a prompt, an action or the
  * details of a git error never reach a log line from here.
  */
-import { canReceiveSessionMessages } from '@agent-console/shared';
+import { canReceiveNotifications } from '@agent-console/shared';
 import type { Repository, Session } from '@agent-console/shared';
 import { createLogger } from '../../lib/logger.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
@@ -115,17 +115,18 @@ export interface BootstrapSessionDeps {
     /** Starts the embedded agent of a new session (the entry point `delegate_to_worktree` uses). */
     activateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void>;
   };
-  /** The carrier of a restart prompt: a message file and the notice that names it. */
-  messages: {
-    /** Writes `content` for the worker; null when the session has no place to keep messages. */
-    writeMessageFile(sessionId: string, workerId: string, content: string): Promise<string | null>;
-    /** Notifies the worker of the restart prompt at `path`; `ok: false` when the notice is refused. */
+  /** The carrier of a restart prompt: a notice to the worker that holds the text itself. */
+  notices: {
+    /**
+     * Notifies the worker of the restart prompt, replacing one of the same session key that is still
+     * waiting; `ok: false` when the notice is refused.
+     */
     deliverRestartNotice(
       sessionId: string,
       workerId: string,
-      path: string,
+      sessionKey: string,
+      prompt: string,
     ): Promise<{ ok: boolean; queued?: true; deferred?: true }>;
-    removeMessageFile(path: string): Promise<void>;
   };
   /** Whether a local branch of that name exists in the repository (a read). */
   branchExists(repoPath: string, branch: string): Promise<boolean>;
@@ -259,7 +260,7 @@ type RestartPromptFlags = Pick<
  * a failure is logged by a fixed reason or an error name only (R9), and is not retried.
  */
 async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: PassContext): Promise<RestartPromptFlags> {
-  const { sessions, messages } = ctx.deps;
+  const { sessions, notices } = ctx.deps;
   const content = node.entry.prompts?.onRestart;
   if (content === undefined || content.trim() === '') return {};
   const fields = { kind: 'session', key: node.key, resourceId: sessionId };
@@ -274,16 +275,10 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
       ctx.logger.info(fields, 'Bootstrap: restart prompt skipped, session is not running');
       return { restartPromptSkipped: true };
     }
-    const worker = live.workers.find(canReceiveSessionMessages);
+    const worker = live.workers.find(canReceiveNotifications);
     if (worker === undefined) return failed({ reason: 'session has no agent worker' });
-    const path = await messages.writeMessageFile(sessionId, worker.id, content);
-    if (path === null) return failed({ reason: 'session has no place for messages' });
-    const delivered = await messages.deliverRestartNotice(sessionId, worker.id, path);
-    if (!delivered.ok) {
-      // Nothing will ever name the file, so it does not stay behind.
-      await messages.removeMessageFile(path);
-      return failed({ reason: 'the notice was refused' });
-    }
+    const delivered = await notices.deliverRestartNotice(sessionId, worker.id, node.key, content);
+    if (!delivered.ok) return failed({ reason: 'the notice was refused' });
     // Recorded and delivered later: not yet something the worker took.
     return delivered.queued === true || delivered.deferred === true
       ? { restartPromptQueued: true }
@@ -375,7 +370,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     if (live === undefined) {
       return sessionResult(key, 'deferred', { reason: 'parent session is not running' });
     }
-    const agentWorker = live.workers.find(canReceiveSessionMessages);
+    const agentWorker = live.workers.find(canReceiveNotifications);
     if (agentWorker === undefined) {
       return sessionResult(key, 'failed', { reason: 'parent session has no agent worker' });
     }
@@ -503,7 +498,7 @@ async function applyTimer(
   if (live === undefined) {
     return result('timer', key, 'deferred', { reason: 'session is not running' });
   }
-  const agentWorker = live.workers.find(canReceiveSessionMessages);
+  const agentWorker = live.workers.find(canReceiveNotifications);
   if (agentWorker === undefined) {
     return result('timer', key, 'failed', { reason: 'session has no agent worker' });
   }

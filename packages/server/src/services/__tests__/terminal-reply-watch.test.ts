@@ -213,9 +213,46 @@ describe('a terminal agent worker replying to the prepare message', () => {
     // Still nothing until there is output again.
     advance(QUIET);
     expect(ready()).toBe(false);
+    // Long enough to push the answered question out of what the detector reads
+    pty.simulateData('Ready for the conversion. '.repeat(30));
+    advance(QUIET);
+
+    expect(ready()).toBe(true);
+  });
+
+  // Known cost: the detector keeps its buffer on Enter, so a short output after
+  // an answer still has the old question in view and reads as asking again
+  it('is not ready after only a short output following an answered question', async () => {
+    const { manager, pty, sessionId, workerId, prepare, ready } = await setup();
+    await prepare();
+    pty.simulateData('Do you want to proceed?');
+    advance(QUIET);
+    manager.writeWorkerInput(sessionId, workerId, '\r');
+
     pty.simulateData('Ready for the conversion.');
     advance(QUIET);
 
+    expect(manager.getWorkerActivityState(sessionId, workerId)).toBe('asking');
+    expect(ready()).toBe(false);
+  });
+
+  // The reminder itself does not clear what the detector reads: the recovery is the output that follows it
+  it('a reminder after a short answered question recovers once enough output has followed the question', async () => {
+    const { manager, service, pty, sessionId, workerId, prepare, ready } = await setup();
+    await prepare();
+    pty.simulateData('Do you want to proceed?');
+    advance(QUIET);
+    manager.writeWorkerInput(sessionId, workerId, '\r');
+    pty.simulateData('Ready for the conversion.');
+    advance(QUIET);
+    expect(ready()).toBe(false);
+
+    await service.remind(sessionId, CALLER);
+    advance(ENTER_DELAY_MS);
+    pty.simulateData('Ready for the conversion. '.repeat(30));
+    advance(QUIET);
+
+    expect(manager.getWorkerActivityState(sessionId, workerId)).not.toBe('asking');
     expect(ready()).toBe(true);
   });
 

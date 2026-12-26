@@ -228,12 +228,13 @@ describe('Client-Server Boundary: prepare for conversion', () => {
   it('a count change reaches the client', async () => {
     await call('POST');
 
-    const wakeup = ctx.conditionalWakeupManager.createWakeup({
+    const wakeup = await ctx.conditionalWakeupManager.createWakeup({
       sessionId,
       workerId: 'w',
       intervalSeconds: 600,
       conditionScript: 'false',
       onTrueMessage: 'done',
+      ownerUserId: ctx.sessionManager.getSession(sessionId)?.createdBy,
     });
     expect(prepareOf()?.wakeupCount).toBe(1);
     await ctx.conditionalWakeupManager.deleteWakeup(wakeup.id);

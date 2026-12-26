@@ -6,11 +6,10 @@
  * route accepts a request signed with the file's secret and refuses one signed with another secret.
  *
  * And a restart prompt reaches the shipping delivery seam: the session pass over a real `SessionManager`
- * with a running bound session, the real ports and message store, and a mock PTY.
+ * with a running bound session, the real ports and notification outbox, and a mock PTY.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { createHmac } from 'node:crypto';
-import * as fs from 'node:fs/promises';
 import { Hono } from 'hono';
 
 import { setupTestEnvironment, cleanupTestEnvironment, getTestConfigDir } from '@agent-console/server/src/__tests__/test-utils';
@@ -134,7 +133,8 @@ describe('Bootstrap config: the created endpoint on the real receive route', () 
 
 describe('Bootstrap config: the restart prompt on the real delivery seam', () => {
   const RESTART = 'RESTART-PROMPT-BOUNDARY-TEXT';
-  const SUMMARY = 'Restart prompt from the bootstrap config. Read the file at path.';
+  const SUMMARY =
+    'Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt.';
   const ptyFactory = createMockPtyFactory();
   let ctx: AppContext;
 
@@ -153,7 +153,8 @@ describe('Bootstrap config: the restart prompt on the real delivery seam', () =>
     await cleanupTestEnvironment();
   });
 
-  it('a running bound session gets exactly one system internal-message whose file holds the text', async () => {
+  /** A running session bound under `watch`, and a way to run the session pass over it with a given prompt. */
+  async function boundSession() {
     const owner = ctx.userMode.authenticate(() => undefined)!;
     const session = await ctx.sessionManager.createSession(
       { type: 'quick', locationPath: TEST_REPO_PATH, agentId: 'claude-code' },
@@ -161,48 +162,83 @@ describe('Bootstrap config: the restart prompt on the real delivery seam', () =>
     );
     const bindings = new SqliteBootstrapBindingRepository(ctx.db);
     await bindings.create({ kind: 'session', key: 'watch', resourceId: session.id, now: new Date().toISOString() });
-    const loaded = await loadBootstrapConfig('/cfg.yaml', async () =>
-      JSON.stringify({
-        version: 1,
-        repositories: [{ key: 'app', path: TEST_REPO_PATH }],
-        sessions: [{ key: 'watch', repository: 'app', branch: 'ops/watch', prompts: { onRestart: RESTART } }],
-      }),
-    );
-    if (!loaded.ok) throw new Error(`fixture rejected: ${loaded.reason}`);
-    const logs: Array<{ obj: object; msg: string }> = [];
-    const record = (obj: object, msg: string) => void logs.push({ obj, msg });
 
-    await runBootstrapSessions({
-      handoff: {
-        config: loaded.config,
-        dryRun: false,
-        repositories: new Map([['app', { decision: 'exists', resourceId: 'unused-for-an-existing-session' }]]),
-      },
-      multiUser: false,
-      deps: createBootstrapSessionDeps({
-        bindings,
-        sessionRepository: ctx.sessionRepository,
-        sessionManager: ctx.sessionManager,
-        interSessionMessageService: ctx.interSessionMessageService,
-        repositoryManager: ctx.repositoryManager,
-        agentDirectory: ctx.agentDirectory,
-        worktreeService: ctx.worktreeService,
-        userMode: ctx.userMode,
-        timerManager: ctx.timerManager,
-        createWorktreeWithSession,
-      }),
-      logger: { info: record, warn: record, error: record },
-    });
+    return async (prompt: string) => {
+      const loaded = await loadBootstrapConfig('/cfg.yaml', async () =>
+        JSON.stringify({
+          version: 1,
+          repositories: [{ key: 'app', path: TEST_REPO_PATH }],
+          sessions: [{ key: 'watch', repository: 'app', branch: 'ops/watch', prompts: { onRestart: prompt } }],
+        }),
+      );
+      if (!loaded.ok) throw new Error(`fixture rejected: ${loaded.reason}`);
+      const logs: Array<{ obj: object; msg: string }> = [];
+      const record = (obj: object, msg: string) => void logs.push({ obj, msg });
 
-    expect(logs.find((l) => l.msg === 'Bootstrap: exists')?.obj).toMatchObject({ restartPromptQueued: true });
-    const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
-    const typed = ptyFactory.instances.flatMap((pty) => pty.writtenData).filter((data) => data.includes('[internal:message]'));
+      await runBootstrapSessions({
+        handoff: {
+          config: loaded.config,
+          dryRun: false,
+          repositories: new Map([['app', { decision: 'exists', resourceId: 'unused-for-an-existing-session' }]]),
+        },
+        multiUser: false,
+        deps: createBootstrapSessionDeps({
+          bindings,
+          sessionRepository: ctx.sessionRepository,
+          sessionManager: ctx.sessionManager,
+          repositoryManager: ctx.repositoryManager,
+          agentDirectory: ctx.agentDirectory,
+          worktreeService: ctx.worktreeService,
+          userMode: ctx.userMode,
+          timerManager: ctx.timerManager,
+          createWorktreeWithSession,
+        }),
+        logger: { info: record, warn: record, error: record },
+      });
+      return logs.find((l) => l.msg === 'Bootstrap: exists')?.obj;
+    };
+  }
+
+  const storedRows = () => ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+  const typedNotices = () =>
+    ptyFactory.instances.flatMap((pty) => pty.writtenData).filter((data) => data.includes('[internal:'));
+
+  // Mutation (M1): sending `internal-message` with a path instead of the new kind (session-ports.ts) fails
+  // this test, "a prompt still waiting from an earlier start is replaced, not sent twice", and, in
+  // embedded-agent-restart-prompt-notification-boundary.test.ts, "a restart prompt sent through the bootstrap
+  // port reaches the worker as a user message holding the text".
+  it('a running bound session gets exactly one internal-restart-prompt notification holding the text', async () => {
+    const pass = await boundSession();
+
+    expect(await pass(RESTART)).toMatchObject({ restartPromptQueued: true });
+
+    const rows = await storedRows();
+    const typed = typedNotices();
     expect(rows.length + typed.length).toBe(1);
-    const notice = typed[0] ?? JSON.stringify(rows[0]);
-    expect(notice).toContain('system');
+    const notice = typed[0] ?? rows[0]!.params_json;
+    expect(notice).toContain('internal:restart-prompt');
+    expect(notice).toContain('bootstrap');
     expect(notice).toContain(SUMMARY);
-    const messagePath = /[^\s"=\\]+\/messages\/[^\s"\\]+\.md/.exec(notice)?.[0];
-    expect(messagePath).toBeDefined();
-    expect(await fs.readFile(messagePath!, 'utf-8')).toBe(RESTART);
+    expect(notice).toContain(RESTART);
+    expect(notice).not.toContain('/messages/');
+  });
+
+  // Mutation (M2): dropping `replaceSourceId` from the notice in session-ports.ts fails this test, "a prompt
+  // still waiting from an earlier start is replaced, not sent twice".
+  it('a prompt still waiting from an earlier start is replaced, not sent twice', async () => {
+    const pass = await boundSession();
+    await pass('EARLIER-START-PROMPT');
+    // Presence control: the earlier notice is waiting, not typed, so there is something to replace.
+    expect(await storedRows()).toHaveLength(1);
+    expect(typedNotices()).toEqual([]);
+
+    await pass(RESTART);
+
+    const rows = await storedRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.kind).toBe('internal-restart-prompt');
+    expect(rows[0]!.source_id).toBe('bootstrap:onRestart:watch');
+    expect(rows[0]!.params_json).toContain(RESTART);
+    expect(typedNotices()).toEqual([]);
   });
 });

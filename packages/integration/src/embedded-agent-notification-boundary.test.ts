@@ -430,7 +430,7 @@ describe('Client-Server Boundary: create_timer targeting an embedded-agent worke
       agentManager,
       agentDirectory: new AgentDirectory({ terminal: agentManager, embedded: createEmptyEmbeddedAgentSurface() }),
       timerManager,
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService: new WorktreeService({ db }),
       annotationService: new AnnotationService(),

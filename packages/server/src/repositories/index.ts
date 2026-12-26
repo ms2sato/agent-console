@@ -10,3 +10,6 @@ export { SqliteAgentRepository } from './sqlite-agent-repository.js';
 
 export type { TimerRepository, TimerRecord } from './timer-repository.js';
 export { SqliteTimerRepository } from './sqlite-timer-repository.js';
+
+export type { ConditionalWakeupRepository, ConditionalWakeupRecord } from './conditional-wakeup-repository.js';
+export { SqliteConditionalWakeupRepository } from './sqlite-conditional-wakeup-repository.js';
