@@ -115,13 +115,18 @@ function readClaudeCodeVersion(path: string, cwd: string, timeoutMs: number): Pr
  * read, or it is older than {@link DECLARED_CLAUDE_CODE_VERSION}.
  */
 export async function resolveClaudeCode(
-  options: ClaudeCodeLookup & { versionTimeoutMs?: number } = {},
+  options: ClaudeCodeLookup & {
+    versionTimeoutMs?: number;
+    /** Called once the version has been read, before it is checked against the floor. */
+    onVersionRead?: (version: string) => void;
+  } = {},
 ): Promise<ResolvedClaudeCode> {
   const { homeDir = homedir(), versionTimeoutMs = VERSION_TIMEOUT_MS } = options;
   const path = findClaudeCode({ ...options, homeDir });
   if (path === null) throw new ClaudeCodeRefusalError(REFUSAL_TEXT.notInstalled);
   const version = await readClaudeCodeVersion(path, homeDir, versionTimeoutMs);
   if (version === null) throw new ClaudeCodeRefusalError(REFUSAL_TEXT.unreadable);
+  options.onVersionRead?.(version);
   if (isOlderVersion(version, DECLARED_CLAUDE_CODE_VERSION)) {
     throw new ClaudeCodeRefusalError(REFUSAL_TEXT.tooOld(version, DECLARED_CLAUDE_CODE_VERSION));
   }

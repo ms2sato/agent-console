@@ -259,6 +259,7 @@ describe('Subprocess system-prompt composition: .claude/rules layer reaches both
       },
       writeEvent: () => {},
       logError: () => {},
+      writeStderrLine: () => {},
     };
   }
 
@@ -453,6 +454,7 @@ describe('Subprocess tool-call composition: scoped .claude/rules activation reac
         if (event.type !== 'credential-source') events.push(event);
       },
       logError: () => {},
+      writeStderrLine: () => {},
     };
     return { io, events };
   }

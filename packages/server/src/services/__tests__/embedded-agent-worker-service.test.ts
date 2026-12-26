@@ -7325,6 +7325,111 @@ describe('EmbeddedAgentWorkerService window-declaration drift feed', () => {
   });
 });
 
+describe('Claude Code version log line', () => {
+  const MESSAGE = 'Embedded-agent Claude Code version';
+  const LINE = 'Claude Code version: declared=2.1.238 found=2.1.358';
+
+  let infoSpy: Mock<typeof rootLogger.info>;
+  let debugSpy: Mock<typeof rootLogger.debug>;
+  beforeEach(() => {
+    infoSpy = spyOn(rootLogger, 'info');
+    debugSpy = spyOn(rootLogger, 'debug');
+  });
+  afterEach(() => {
+    infoSpy.mockRestore();
+    debugSpy.mockRestore();
+  });
+
+  const logged = () => infoSpy.mock.calls.filter((call) => call[1] === MESSAGE).map((call) => call[0]);
+  const forwarded = () =>
+    debugSpy.mock.calls
+      .filter((call) => (call[1] as unknown) === 'Embedded-agent stderr')
+      .map((call) => (call[0] as unknown as { stderr: string }).stderr);
+
+  /** Pushes each chunk as its own read and returns once all have been forwarded. */
+  async function feed(h: ReturnType<typeof setup>, ...chunks: string[]): Promise<void> {
+    const before = forwarded().length;
+    for (const chunk of chunks) h.fake.pushStderr(chunk);
+    await waitFor(() => forwarded().length === before + chunks.length);
+  }
+
+  async function activated(): Promise<ReturnType<typeof setup>> {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    return h;
+  }
+
+  it('reports the two versions at info, without the raw line, and still forwards the chunk at debug', async () => {
+    const h = await activated();
+
+    await feed(h, `${LINE}\n`);
+
+    expect(logged()).toStrictEqual([
+      { sessionId: h.sessionId, workerId: h.workerId, declared: '2.1.238', found: '2.1.358' },
+    ]);
+    expect(forwarded()).toEqual([`${LINE}\n`]);
+  });
+
+  it('finds the line among other lines of one chunk', async () => {
+    const h = await activated();
+
+    await feed(h, `warming up\n${LINE}\nready\n`);
+
+    expect(logged()).toHaveLength(1);
+  });
+
+  it('finds a line split across two chunks', async () => {
+    const h = await activated();
+
+    await feed(h, LINE.slice(0, 20), `${LINE.slice(20)}\n`);
+
+    expect(logged()).toHaveLength(1);
+  });
+
+  it.each([
+    ['in one chunk', [`${LINE}\n${LINE}\n`]],
+    ['in two chunks', [`${LINE}\n`, `${LINE}\n`]],
+  ])('reports it once when written twice %s', async (_case, chunks) => {
+    const h = await activated();
+
+    await feed(h, ...chunks);
+
+    expect(logged()).toHaveLength(1);
+  });
+
+  it.each([
+    ['text before it', [`note: ${LINE}\n`]],
+    ['a longer line containing it', [`${LINE} and more\n`]],
+    ['a version with letters', ['Claude Code version: declared=2.1.238 found=2.1.x\n']],
+    ['no newline yet', [LINE]],
+    ['the end of an over-long line', ['x'.repeat(200), `${LINE}\n`]],
+  ])('leaves %s at debug only', async (_case, chunks) => {
+    const h = await activated();
+
+    await feed(h, ...chunks);
+
+    expect(logged()).toEqual([]);
+    expect(forwarded()).toEqual(chunks);
+  });
+
+  it('reports it again for the next activation', async () => {
+    const multi = makeMultiChildFakeSpawn();
+    const h = setup({ spawnAsUserFnOverride: multi.fn });
+
+    await h.service.activate(h.sessionId, h.workerId);
+    multi.children[0].pushStderr(`${LINE}\n`);
+    multi.children[0].simulateExit(1);
+    await waitFor(() => h.worker.subprocess === null);
+
+    await h.service.activate(h.sessionId, h.workerId);
+    multi.children[1].pushStderr(`${LINE}\n`);
+    multi.children[1].simulateExit(1);
+    await waitFor(() => h.worker.subprocess === null);
+
+    expect(logged()).toHaveLength(2);
+  });
+});
+
 describe('credential-source log line', () => {
   const MESSAGE = 'Embedded-agent credential source';
   const REPORTED = {

@@ -164,6 +164,30 @@ describe('resolveClaudeCode', () => {
     expect(await refusalOf(resolveWith(body))).toBe(UNREADABLE);
   });
 
+  it.each([
+    ['accepted', '2.1.300'],
+    ['refused as older', '2.1.99'],
+  ])('reports a read version once when it is %s', async (_case, version) => {
+    const read: string[] = [];
+    writeScript(homeCandidate(), printing(version));
+
+    await resolveClaudeCode({ homeDir: home, pathEnv: '', onVersionRead: (v) => read.push(v) }).catch(() => {});
+
+    expect(read).toEqual([version]);
+  });
+
+  it.each([
+    ['none is installed', null],
+    ['the version is unreadable', `${printing('2.1.300')}; exit 1`],
+  ])('reports no version when %s', async (_case, body) => {
+    const read: string[] = [];
+    if (body !== null) writeScript(homeCandidate(), body);
+
+    await refusalOf(resolveClaudeCode({ homeDir: home, pathEnv: '', onVersionRead: (v) => read.push(v) }));
+
+    expect(read).toEqual([]);
+  });
+
   it('reports the version unreadable when the file cannot be started', async () => {
     writeScript(homeCandidate(), 'exit 0');
     writeFileSync(homeCandidate(), '#!/nonexistent/interpreter\n');

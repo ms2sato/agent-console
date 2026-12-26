@@ -33,6 +33,7 @@ import {
   EmbeddedAgentServerOnlyEventSchema,
   EFFORT_LEVELS,
   matchSlashCommand,
+  parseClaudeCodeVersionLine,
   type EmbeddedAgentDefinition,
   type EmbeddedAgentCommand,
   type EmbeddedAgentEvent,
@@ -234,6 +235,13 @@ const SERVER_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(
 const CREDENTIAL_SOURCE_LOG_MESSAGE = 'Embedded-agent credential source';
 /** Cap on the per-chunk stderr text forwarded to the debug logger. */
 const STDERR_LOG_CAP = 2048;
+/** Message of the log line that records which Claude Code an incarnation found. */
+const CLAUDE_CODE_VERSION_LOG_MESSAGE = 'Embedded-agent Claude Code version';
+/**
+ * Cap on the unfinished stderr line held while looking for the version line.
+ * Longer than any version line, so a line cut to it cannot match.
+ */
+const VERSION_LINE_BUFFER_CAP = 128;
 /**
  * Cap on the retained stderr TAIL attached to an unexpected `exited` row, in
  * UTF-16 code units (String.prototype.slice's unit) -- NOT bytes, and NOT an
@@ -2914,12 +2922,26 @@ export class EmbeddedAgentWorkerService {
     const { ctx } = runtime;
     const decoder = new TextDecoder();
     const reader = subprocess.stderr.getReader();
+    let unfinishedLine = '';
+    let versionLogged = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         const text = decoder.decode(value, { stream: true });
         if (!text) continue;
+        if (!versionLogged) {
+          const lines = (unfinishedLine + text).split('\n');
+          unfinishedLine = (lines.pop() ?? '').slice(0, VERSION_LINE_BUFFER_CAP);
+          const versions = lines.map(parseClaudeCodeVersionLine).find((parsed) => parsed !== null);
+          if (versions) {
+            versionLogged = true;
+            logger.info(
+              { sessionId: ctx.sessionId, workerId: ctx.workerId, ...versions },
+              CLAUDE_CODE_VERSION_LOG_MESSAGE,
+            );
+          }
+        }
         runtime.stderrTail = (runtime.stderrTail + text).slice(-STDERR_TAIL_CAP);
         logger.debug(
           { sessionId: ctx.sessionId, workerId: ctx.workerId, stderr: text.slice(0, STDERR_LOG_CAP) },
