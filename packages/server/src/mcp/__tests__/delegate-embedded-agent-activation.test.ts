@@ -270,7 +270,7 @@ describe('delegate_to_worktree: embedded-agent auto-activation (Issue #1260 PR-1
       agentManager,
       agentDirectory,
       timerManager: new TimerManager(() => {}),
-      conditionalWakeupManager: new ConditionalWakeupManager(() => {}),
+      conditionalWakeupManager: new ConditionalWakeupManager(async () => 'delivered'),
       interactiveProcessManager: new InteractiveProcessManager(() => {}, () => {}),
       worktreeService,
       annotationService: new AnnotationService(),

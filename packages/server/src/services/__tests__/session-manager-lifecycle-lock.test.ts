@@ -166,6 +166,23 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
     },
   );
 
+  it('isConverting is true only while a conversion holds the lock', async () => {
+    const manager = await getSessionManager();
+    const sessionId = 'session-is-converting';
+
+    expect(manager.isConverting(sessionId)).toBe(false);
+    for (const holder of ['prepare', 'parameters'] as const) {
+      expect(manager.acquireSessionLifecycleLock(sessionId, holder)).toBe(true);
+      expect(manager.isConverting(sessionId)).toBe(false);
+      manager.releaseSessionLifecycleLock(sessionId);
+    }
+
+    expect(manager.acquireSessionLifecycleLock(sessionId, 'conversion')).toBe(true);
+    expect(manager.isConverting(sessionId)).toBe(true);
+    manager.releaseSessionLifecycleLock(sessionId);
+    expect(manager.isConverting(sessionId)).toBe(false);
+  });
+
   it('releaseLifecycleLock lets a subsequent acquireSessionLifecycleLock (and ordinary resumeSession) succeed again', async () => {
     const manager = await getSessionManager();
     const session = await manager.createSession({

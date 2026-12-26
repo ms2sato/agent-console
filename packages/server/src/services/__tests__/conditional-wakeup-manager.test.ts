@@ -8,6 +8,7 @@ import {
   MAX_WAKEUPS_PER_SESSION,
   type ConditionalWakeupSession,
   type ConditionalWakeupSessionManager,
+  type ConditionalWakeupNotice,
 } from '../conditional-wakeup-manager.js';
 import type {
   SpawnAsUserFn,
@@ -21,7 +22,7 @@ import type {
   EmbeddedToolPolicyRepository,
 } from '../../mcp/mcp-tool-policy.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
-import type { AuthUser, ConditionalWakeupInfo } from '@agent-console/shared';
+import type { AuthUser } from '@agent-console/shared';
 import { sandboxSettingsFinding, SandboxSettingsError, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 import { getConfigDir } from '../../lib/config.js';
 
@@ -32,7 +33,12 @@ function fakePolicyManagers(opts: {
   const sessions = opts.sessions ?? {};
   const repositories = opts.repositories ?? {};
   return {
-    sessionManager: { getSession: (id) => sessions[id] },
+    sessionManager: {
+      getSession: (id) => sessions[id],
+      isDeleting: () => false,
+      isPausing: () => false,
+      isConverting: () => false,
+    },
     repositoryManager: { getRepository: (id) => repositories[id] },
   };
 }
@@ -120,7 +126,7 @@ describe('ConditionalWakeupManager', () => {
   let onWakeup: ReturnType<typeof mock>;
 
   beforeEach(() => {
-    onWakeup = mock(() => {});
+    onWakeup = mock(async () => 'delivered' as const);
     manager = new ConditionalWakeupManager(onWakeup);
   });
 
@@ -129,8 +135,8 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('createWakeup', () => {
-    it('should return ConditionalWakeupInfo with correct fields', () => {
-      const wakeup = manager.createWakeup({
+    it('should return ConditionalWakeupInfo with correct fields', async () => {
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -155,8 +161,8 @@ describe('ConditionalWakeupManager', () => {
       expect(wakeup.status).toBe('running');
     });
 
-    it('should accept optional timeout parameters', () => {
-      const wakeup = manager.createWakeup({
+    it('should accept optional timeout parameters', async () => {
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -168,32 +174,28 @@ describe('ConditionalWakeupManager', () => {
       expect(wakeup.onTimeoutMessage).toBeUndefined();
     });
 
-    it('should throw when interval is below minimum', () => {
-      expect(() =>
-        manager.createWakeup({
+    it('should throw when interval is below minimum', async () => {
+      await expect(manager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: MIN_INTERVAL_SECONDS - 1,
           conditionScript: 'echo "test"',
           onTrueMessage: 'Too fast!',
-        }),
-      ).toThrow();
+        })).rejects.toThrow();
     });
 
-    it('should throw when interval exceeds maximum', () => {
-      expect(() =>
-        manager.createWakeup({
+    it('should throw when interval exceeds maximum', async () => {
+      await expect(manager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: MAX_INTERVAL_SECONDS + 1,
           conditionScript: 'echo "test"',
           onTrueMessage: 'Too slow!',
-        }),
-      ).toThrow();
+        })).rejects.toThrow();
     });
 
-    it('should accept the exact minimum interval', () => {
-      const wakeup = manager.createWakeup({
+    it('should accept the exact minimum interval', async () => {
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: MIN_INTERVAL_SECONDS,
@@ -203,9 +205,9 @@ describe('ConditionalWakeupManager', () => {
       expect(wakeup.intervalSeconds).toBe(MIN_INTERVAL_SECONDS);
     });
 
-    it('should throw when session reaches the per-session wakeup limit', () => {
+    it('should throw when session reaches the per-session wakeup limit', async () => {
       for (let i = 0; i < MAX_WAKEUPS_PER_SESSION; i++) {
-        manager.createWakeup({
+        await manager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: 30,
@@ -214,21 +216,19 @@ describe('ConditionalWakeupManager', () => {
         });
       }
 
-      expect(() =>
-        manager.createWakeup({
+      await expect(manager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: 30,
           conditionScript: 'echo "overflow"',
           onTrueMessage: 'One too many',
-        }),
-      ).toThrow();
+        })).rejects.toThrow();
     });
   });
 
   describe('deleteWakeup', () => {
     it('should return true and remove an existing wakeup', async () => {
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -247,7 +247,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should cancel running wakeup', async () => {
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -262,8 +262,8 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('getWakeup', () => {
-    it('should return ConditionalWakeupInfo for an existing wakeup', () => {
-      const created = manager.createWakeup({
+    it('should return ConditionalWakeupInfo for an existing wakeup', async () => {
+      const created = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -283,15 +283,15 @@ describe('ConditionalWakeupManager', () => {
   });
 
   describe('listWakeups', () => {
-    it('should list all wakeups when no sessionId filter is provided', () => {
-      manager.createWakeup({
+    it('should list all wakeups when no sessionId filter is provided', async () => {
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "a"',
         onTrueMessage: 'Message A',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-2',
         workerId: 'worker-2',
         intervalSeconds: 30,
@@ -303,15 +303,15 @@ describe('ConditionalWakeupManager', () => {
       expect(all).toHaveLength(2);
     });
 
-    it('should filter by sessionId when provided', () => {
-      manager.createWakeup({
+    it('should filter by sessionId when provided', async () => {
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "a"',
         onTrueMessage: 'Message A',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-2',
         workerId: 'worker-2',
         intervalSeconds: 30,
@@ -327,21 +327,21 @@ describe('ConditionalWakeupManager', () => {
 
   describe('deleteWakeupsBySession', () => {
     it('should delete all wakeups for a session and return the count', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "a"',
         onTrueMessage: 'Message A',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "b"',
         onTrueMessage: 'Message B',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-2',
         workerId: 'worker-2',
         intervalSeconds: 30,
@@ -355,14 +355,14 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should not affect other sessions', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "a"',
         onTrueMessage: 'Message A',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-2',
         workerId: 'worker-2',
         intervalSeconds: 30,
@@ -380,14 +380,14 @@ describe('ConditionalWakeupManager', () => {
 
   describe('disposeAll', () => {
     it('should clear all wakeups', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
         conditionScript: 'echo "a"',
         onTrueMessage: 'Message A',
       });
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-2',
         workerId: 'worker-2',
         intervalSeconds: 30,
@@ -411,8 +411,8 @@ describe('ConditionalWakeupManager', () => {
       jest.useRealTimers();
     });
 
-    it('should not immediately call onWakeup when created', () => {
-      manager.createWakeup({
+    it('should not immediately call onWakeup when created', async () => {
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -424,7 +424,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should call onWakeup when condition becomes true (exit 0)', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -465,7 +465,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should not call onWakeup when condition is false (non-zero exit)', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -503,7 +503,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should call onWakeup with timeout message when timeout is reached', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -546,7 +546,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should stop checking after condition becomes true', async () => {
-      manager.createWakeup({
+      await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -589,7 +589,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should stop checking after deletion', async () => {
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -634,7 +634,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('should increment checkCount on each check', async () => {
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -678,7 +678,7 @@ describe('ConditionalWakeupManager', () => {
 
     it('should prevent race condition by skipping concurrent checks', async () => {
       // Create a wakeup with minimum allowed interval
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -834,8 +834,8 @@ describe('ConditionalWakeupManager', () => {
       await suspendManager.disposeAll();
     });
 
-    const create = (overrides: Partial<Parameters<ConditionalWakeupManager['createWakeup']>[0]> = {}) =>
-      suspendManager.createWakeup({
+    const create = async (overrides: Partial<Parameters<ConditionalWakeupManager['createWakeup']>[0]> = {}) =>
+      await suspendManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -845,7 +845,7 @@ describe('ConditionalWakeupManager', () => {
       });
 
     it('stops spawning checks while suspended', async () => {
-      create();
+      await create();
       jest.advanceTimersByTime(30000);
       await settle();
       fake.spawns[0]?.exit(1);
@@ -859,8 +859,8 @@ describe('ConditionalWakeupManager', () => {
       expect(fake.spawns).toHaveLength(1);
     });
 
-    it('reports status suspended with suspendedAt, and clears both on resume', () => {
-      const wakeup = create();
+    it('reports status suspended with suspendedAt, and clears both on resume', async () => {
+      const wakeup = await create();
 
       suspendManager.suspendWakeupsBySession('session-1');
       expect(suspendManager.getWakeup(wakeup.id)?.status).toBe('suspended');
@@ -875,7 +875,7 @@ describe('ConditionalWakeupManager', () => {
       const racing = makeControllableSpawn(0);
       await suspendManager.disposeAll();
       suspendManager = new ConditionalWakeupManager(onWakeup, racing.fn);
-      create();
+      await create();
       jest.advanceTimersByTime(30000);
       await settle();
       expect(racing.spawns).toHaveLength(1);
@@ -915,7 +915,7 @@ describe('ConditionalWakeupManager', () => {
         {},
         { sigtermGraceMs: 10, terminationBoundMs: 30 },
       );
-      create();
+      await create();
       jest.advanceTimersByTime(30000);
       await settle();
       expect(hanging.spawns).toHaveLength(1);
@@ -935,7 +935,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('freezes the timeout: 100 s timeout, suspend at 30 s, resume at 1000 s -> times out at resume + 70 s', async () => {
-      create({ timeoutSeconds: 100, intervalSeconds: 3600, onTimeoutMessage: 'timed out' });
+      await create({ timeoutSeconds: 100, intervalSeconds: 3600, onTimeoutMessage: 'timed out' });
       jest.advanceTimersByTime(30000);
       suspendManager.suspendWakeupsBySession('session-1');
 
@@ -954,20 +954,23 @@ describe('ConditionalWakeupManager', () => {
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
     });
 
-    it('times out on the next tick when no timeout wait remained', () => {
-      create({ timeoutSeconds: 100, intervalSeconds: 3600 });
+    it('checks once before timing out when no timeout wait remained', async () => {
+      await create({ timeoutSeconds: 100, intervalSeconds: 3600 });
       jest.setSystemTime(Date.now() + 200000);
       suspendManager.suspendWakeupsBySession('session-1');
 
       suspendManager.resumeWakeupsBySession('session-1');
+      await settle();
+      expect(fake.spawns).toHaveLength(1);
       expect(onWakeup).not.toHaveBeenCalled();
-      jest.advanceTimersByTime(1);
+      fake.spawns[0]!.exit(1);
+      await settle();
 
       expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
     });
 
     it('runs one check immediately on resume, then at the interval', async () => {
-      create();
+      await create();
       suspendManager.suspendWakeupsBySession('session-1');
       jest.advanceTimersByTime(5 * 30000);
 
@@ -986,7 +989,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('reports a condition that became true during the pause on the immediate check', async () => {
-      create();
+      await create();
       suspendManager.suspendWakeupsBySession('session-1');
       jest.advanceTimersByTime(5 * 30000);
 
@@ -1000,7 +1003,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('does not report a condition that is still false on the immediate check', async () => {
-      create();
+      await create();
       suspendManager.suspendWakeupsBySession('session-1');
 
       suspendManager.resumeWakeupsBySession('session-1');
@@ -1012,17 +1015,17 @@ describe('ConditionalWakeupManager', () => {
       expect(suspendManager.listWakeups('session-1')[0]?.status).toBe('running');
     });
 
-    it('counts suspended wakeups toward the per-session cap', () => {
+    it('counts suspended wakeups toward the per-session cap', async () => {
       for (let i = 0; i < MAX_WAKEUPS_PER_SESSION; i++) {
-        create({ conditionScript: `check-${i}` });
+        await create({ conditionScript: `check-${i}` });
       }
       suspendManager.suspendWakeupsBySession('session-1');
 
-      expect(() => create({ conditionScript: 'overflow' })).toThrow();
+      await expect(create({ conditionScript: 'overflow' })).rejects.toThrow();
     });
 
     it('is idempotent: suspending twice keeps the first timeout measurement; resuming a running wakeup is a no-op', async () => {
-      create({ timeoutSeconds: 100, intervalSeconds: 3600 });
+      await create({ timeoutSeconds: 100, intervalSeconds: 3600 });
       jest.advanceTimersByTime(30000);
       suspendManager.suspendWakeupsBySession('session-1');
       jest.advanceTimersByTime(50000);
@@ -1041,8 +1044,8 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('leaves other sessions untouched', async () => {
-      create({ sessionId: 'session-2' });
-      create();
+      await create({ sessionId: 'session-2' });
+      await create();
 
       suspendManager.suspendWakeupsBySession('session-1');
       jest.advanceTimersByTime(30000);
@@ -1053,7 +1056,7 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('deleteWakeupsBySession removes suspended wakeups', async () => {
-      create();
+      await create();
       suspendManager.suspendWakeupsBySession('session-1');
 
       expect(await suspendManager.deleteWakeupsBySession('session-1')).toBe(1);
@@ -1133,7 +1136,7 @@ describe('ConditionalWakeupManager', () => {
           {},
           { sigtermGraceMs: 10, terminationBoundMs: 2000 },
         );
-        const wakeup = manager.createWakeup({
+        const wakeup = await manager.createWakeup({
           sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
         });
         void manager['checkCondition'](wakeup.id);
@@ -1193,7 +1196,7 @@ describe('ConditionalWakeupManager', () => {
         {},
         { sigtermGraceMs: 10, terminationBoundMs: 2000, runAsUserImpl: runFn },
       );
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x', requestUsername: 'alice',
       });
       void manager['checkCondition'](wakeup.id);
@@ -1227,7 +1230,7 @@ describe('ConditionalWakeupManager', () => {
           { sigtermGraceMs: 5, terminationBoundMs: 60 },
         );
         try {
-          const wakeup = manager.createWakeup({
+          const wakeup = await manager.createWakeup({
             sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x',
           });
           void manager['checkCondition'](wakeup.id);
@@ -1286,7 +1289,7 @@ describe('ConditionalWakeupManager', () => {
           { sigtermGraceMs: 10, terminationBoundMs: 2000 },
         );
         try {
-          const wakeup = manager.createWakeup({
+          const wakeup = await manager.createWakeup({
             sessionId: 's1', workerId: 'w1', intervalSeconds: 30,
             conditionScript: 'echo $$; sleep 300 & exit 1', onTrueMessage: 'x',
           });
@@ -1376,7 +1379,7 @@ describe('ConditionalWakeupManager', () => {
         onWakeup, fn, undefined, undefined, null, undefined, {},
         { sigtermGraceMs: 10, terminationBoundMs: TERMINATION_BOUND_MS, runAsUserImpl: runFn },
       );
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'sleep 300', onTrueMessage: 'x', requestUsername: 'alice',
       });
       void manager['checkCondition'](wakeup.id);
@@ -1410,7 +1413,7 @@ describe('ConditionalWakeupManager', () => {
        * check itself pending after that exit, as a background child holding
        * the pipe does.
        */
-      function setup(opts: { stdoutHeldOpen?: boolean } = {}) {
+      async function setup(opts: { stdoutHeldOpen?: boolean } = {}) {
         const runCalls: string[] = [];
         const killSignals: unknown[] = [];
         const runFn = (async (o: { command: string }) => {
@@ -1441,7 +1444,7 @@ describe('ConditionalWakeupManager', () => {
           onWakeup, fn, undefined, undefined, null, undefined, {},
           { sigtermGraceMs: 10, terminationBoundMs: BOUND_MS, runAsUserImpl: runFn },
         );
-        const wakeup = manager.createWakeup({
+        const wakeup = await manager.createWakeup({
           sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 1', onTrueMessage: 'x', requestUsername: 'alice',
         });
         const teardown = async () => {
@@ -1471,7 +1474,7 @@ describe('ConditionalWakeupManager', () => {
       // removed (the check falls into the leader-gone fallback and signals
       // the exited wrapper), with or without the discovery loop's exited check.
       it('natural exit: makes no discovery call and settles pendingTermination without any time passing', async () => {
-        const t = setup();
+        const t = await setup();
         try {
           void t.manager['checkCondition'](t.wakeup.id);
           await flushMicrotasks();
@@ -1497,7 +1500,7 @@ describe('ConditionalWakeupManager', () => {
       // Measured: fails only when both the natural-exit skip and the loop's
       // exited check are removed; either one alone keeps this delete prompt.
       it('delete right after a natural exit completes without any time passing', async () => {
-        const t = setup();
+        const t = await setup();
         try {
           void t.manager['checkCondition'](t.wakeup.id);
           await flushMicrotasks();
@@ -1519,7 +1522,7 @@ describe('ConditionalWakeupManager', () => {
       // Measured: fails when the `wrapperExited` check is removed from the
       // discovery loop.
       it('delete racing the exit: discovery retries stop within one retry interval of the wrapper exiting', async () => {
-        const t = setup();
+        const t = await setup();
         try {
           void t.manager['checkCondition'](t.wakeup.id);
           await flushMicrotasks();
@@ -1548,7 +1551,7 @@ describe('ConditionalWakeupManager', () => {
       // discovery loop or moved after the first probe, and when the exit is
       // recorded only after the output drains finish.
       it('delete after the wrapper exited but before the drains finished: no discovery call, then the leader-gone fallback', async () => {
-        const t = setup({ stdoutHeldOpen: true });
+        const t = await setup({ stdoutHeldOpen: true });
         try {
           void t.manager['checkCondition'](t.wakeup.id);
           await flushMicrotasks();
@@ -1597,7 +1600,7 @@ describe('ConditionalWakeupManager', () => {
      * held on its gate: resolving reports the group gone, rejecting makes
      * that termination reject.
      */
-    function setup(branch: 'elevated' | 'direct') {
+    async function setup(branch: 'elevated' | 'direct') {
       const gates: Record<number, ReturnType<typeof deferred>> = { [FIRST_PID]: deferred(), [SECOND_PID]: deferred() };
       const exits: Array<(code: number) => void> = [];
       let spawned = 0;
@@ -1635,7 +1638,7 @@ describe('ConditionalWakeupManager', () => {
         onWakeup, fn, undefined, undefined, null, undefined, {},
         { sigtermGraceMs: 10, terminationBoundMs: 2000, runAsUserImpl: runFn },
       );
-      const wakeup = manager.createWakeup({
+      const wakeup = await manager.createWakeup({
         sessionId: 's1', workerId: 'w1', intervalSeconds: 30, conditionScript: 'exit 1', onTrueMessage: 'x', requestUsername: 'alice',
       });
       const stored = () => manager['wakeups'].get(wakeup.id)!;
@@ -1669,7 +1672,7 @@ describe('ConditionalWakeupManager', () => {
     // Measured: fails under a plain assignment at the elevated natural-exit
     // site, and when `trackTermination` ignores the earlier termination.
     it('elevated: a delete still waits for a suspended check\'s kill after the next check exits naturally', async () => {
-      const t = setup('elevated');
+      const t = await setup('elevated');
       try {
         await t.startFirstCheck();
         await t.suspendAndResume();
@@ -1699,7 +1702,7 @@ describe('ConditionalWakeupManager', () => {
         return true;
       });
       try {
-        const t = setup('direct');
+        const t = await setup('direct');
         try {
           await t.startFirstCheck();
           await t.suspendAndResume();
@@ -1734,7 +1737,7 @@ describe('ConditionalWakeupManager', () => {
       ['the later termination rejects -> the delete still waits for the earlier one', SECOND_PID, FIRST_PID],
     ] as const) {
       it(label, async () => {
-        const t = setup('elevated');
+        const t = await setup('elevated');
         try {
           await t.startFirstCheck();
           await t.suspendAndResume();
@@ -1761,7 +1764,7 @@ describe('ConditionalWakeupManager', () => {
     // wakeup, so the settled `false` is replaced by the next `true`, and under
     // a plain assignment at the elevated natural-exit site.
     it('a settled unconfirmed termination stays unconfirmed after a natural exit, and the delete adds no wait', async () => {
-      const t = setup('elevated');
+      const t = await setup('elevated');
       try {
         await t.startFirstCheck();
         t.manager.suspendWakeupsBySession('s1');
@@ -1788,7 +1791,7 @@ describe('ConditionalWakeupManager', () => {
     // Measured: fails when every settled termination marks the wakeup
     // unconfirmed. Keeping the settled value in the chain is not observable.
     it('boundary: a settled confirmed earlier termination leaves the result confirmed, and the delete adds no wait', async () => {
-      const t = setup('elevated');
+      const t = await setup('elevated');
       try {
         await t.startFirstCheck();
         t.manager.suspendWakeupsBySession('s1');
@@ -1813,7 +1816,7 @@ describe('ConditionalWakeupManager', () => {
     // Measured: fails when a wakeup with no recorded outcome counts as
     // unconfirmed.
     it('boundary: with no earlier termination the delete adds no wait', async () => {
-      const t = setup('elevated');
+      const t = await setup('elevated');
       try {
         await t.startFirstCheck();
         t.exits[0]!(1);
@@ -1907,7 +1910,7 @@ describe('ConditionalWakeupManager', () => {
       const fake = makeFakeSpawnAsUser(captured, 1);
       elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -1931,7 +1934,7 @@ describe('ConditionalWakeupManager', () => {
       const fake = makeFakeSpawnAsUser(captured, 1);
       elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -1954,7 +1957,7 @@ describe('ConditionalWakeupManager', () => {
       const fake = makeFakeSpawnAsUser(captured, 1);
       elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -1978,7 +1981,7 @@ describe('ConditionalWakeupManager', () => {
       const fake = makeFakeSpawnAsUser(captured, 1);
       elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -2018,7 +2021,7 @@ describe('ConditionalWakeupManager', () => {
       const fake = makeFakeSpawnAsUser(captured, 1);
       elevatedManager = new ConditionalWakeupManager(onWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -2057,13 +2060,14 @@ describe('ConditionalWakeupManager', () => {
       const onWakeupFired = new Promise<void>((resolve) => {
         resolveOnWakeupFired = resolve;
       });
-      const trackingOnWakeup = mock((wakeup: ConditionalWakeupInfo) => {
+      const trackingOnWakeup = mock(async (wakeup: ConditionalWakeupNotice) => {
         onWakeup(wakeup);
         resolveOnWakeupFired();
+        return 'delivered' as const;
       });
       elevatedManager = new ConditionalWakeupManager(trackingOnWakeup, fake.fn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -2159,19 +2163,22 @@ describe('ConditionalWakeupManager', () => {
       m: ConditionalWakeupManager,
       sessionId: string,
       workerId: string,
-      opts: { requestUsername?: string } = {},
+      opts: { requestUsername?: string; ownerUserId?: string; afterCreate?: () => void } = {},
     ): Promise<void> {
-      m.createWakeup({
+      await m.createWakeup({
         sessionId,
         workerId,
         intervalSeconds: 30,
         conditionScript: 'exit 0',
         onTrueMessage: 'Done',
         ...(opts.requestUsername !== undefined ? { requestUsername: opts.requestUsername } : {}),
+        ...(opts.ownerUserId !== undefined ? { ownerUserId: opts.ownerUserId } : {}),
       });
+      opts.afterCreate?.();
       const delivered = new Promise<void>((resolve) => {
-        onWakeup.mockImplementationOnce(() => {
+        onWakeup.mockImplementationOnce(async () => {
           resolve();
+          return 'delivered' as const;
         });
       });
       jest.advanceTimersByTime(30000);
@@ -2259,7 +2266,7 @@ describe('ConditionalWakeupManager', () => {
             resolveEmbeddedAgentSandboxConfigFn,
           );
 
-          await runOneCheck(elevatedManager, 'session-1', 'worker-1', { requestUsername: 'alice' });
+          await runOneCheck(elevatedManager, 'session-1', 'worker-1', { requestUsername: 'alice', ownerUserId: 'user-1' });
 
           expect(captured).toHaveLength(1);
           expect(captured[0].opts.username).toBe('alice');
@@ -2484,7 +2491,10 @@ describe('ConditionalWakeupManager', () => {
     });
 
     it('resolves bashRules: "unresolved" (fail-closed) and completes as completed_blocked when the session cannot be resolved (unknown session, Issue #2376)', async () => {
-      const { sessionManager, repositoryManager } = fakePolicyManagers({});
+      const sessions: Record<string, ConditionalWakeupSession> = {
+        'unknown-session': { type: 'quick', locationPath: '/tmp/gone', workers: [] },
+      };
+      const { sessionManager, repositoryManager } = fakePolicyManagers({ sessions });
       const captured: Array<{ opts: SpawnAsUserOpts }> = [];
       const fn: SpawnAsUserFn = (opts) => {
         captured.push({ opts });
@@ -2495,7 +2505,9 @@ describe('ConditionalWakeupManager', () => {
       };
       elevatedManager = new ConditionalWakeupManager(onWakeup, fn, sessionManager, repositoryManager);
 
-      await runOneCheck(elevatedManager, 'unknown-session', 'unknown-worker');
+      await runOneCheck(elevatedManager, 'unknown-session', 'unknown-worker', {
+        afterCreate: () => delete sessions['unknown-session'],
+      });
 
       // The Bash-permission gate refuses the call BEFORE `spawnAsUserImpl`
       // is ever invoked -- an unresolvable session is fail-closed, never
@@ -2573,12 +2585,13 @@ describe('ConditionalWakeupManager', () => {
         // not a production shape.
       }) as unknown as SpawnAsUserFn;
 
-      const trackingOnWakeup = mock(() => {
+      const trackingOnWakeup = mock(async () => {
         order.push('wakeup-called');
+        return 'delivered' as const;
       });
       const elevatedManager = new ConditionalWakeupManager(trackingOnWakeup, slowSpawnAsUserFn);
 
-      elevatedManager.createWakeup({
+      await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -2610,9 +2623,10 @@ describe('ConditionalWakeupManager', () => {
       // `describe('caller-context resolution (Issue #2333 / #2376)', ...)`'s
       // `runOneCheck` helper).
       const delivered = new Promise<void>((resolve) => {
-        trackingOnWakeup.mockImplementationOnce(() => {
+        trackingOnWakeup.mockImplementationOnce(async () => {
           order.push('wakeup-called');
           resolve();
+          return 'delivered' as const;
         });
       });
       jest.advanceTimersByTime(0);
@@ -2672,7 +2686,7 @@ describe('ConditionalWakeupManager', () => {
       workerId: string,
       conditionScript = 'exit 0',
     ): Promise<void> {
-      const wakeup = m.createWakeup({
+      const wakeup = await m.createWakeup({
         sessionId,
         workerId,
         intervalSeconds: 30,
@@ -2986,7 +3000,7 @@ describe('ConditionalWakeupManager', () => {
         resolveEmbeddedAgentSandboxConfigFn,
       );
 
-      const wakeup = elevatedManager.createWakeup({
+      const wakeup = await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -3074,7 +3088,7 @@ describe('ConditionalWakeupManager', () => {
           resolveEmbeddedAgentSandboxConfigFn,
         );
 
-        const wakeup = elevatedManager.createWakeup({
+        const wakeup = await elevatedManager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: 30,
@@ -3142,7 +3156,7 @@ describe('ConditionalWakeupManager', () => {
           resolveEmbeddedAgentSandboxConfigFn,
         );
 
-        const wakeup = elevatedManager.createWakeup({
+        const wakeup = await elevatedManager.createWakeup({
           sessionId: 'session-1',
           workerId: 'worker-1',
           intervalSeconds: 30,
@@ -3251,7 +3265,7 @@ describe('ConditionalWakeupManager', () => {
             spawnCallerCommandDeps,
           );
 
-          const wakeup = elevatedManager.createWakeup({
+          const wakeup = await elevatedManager.createWakeup({
             sessionId: 'session-1',
             workerId: 'worker-1',
             intervalSeconds: 30,
@@ -3388,7 +3402,7 @@ describe('ConditionalWakeupManager', () => {
 
       elevatedManager = new ConditionalWakeupManager(onWakeup, fn);
 
-      const wakeup = elevatedManager.createWakeup({
+      const wakeup = await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -3421,7 +3435,7 @@ describe('ConditionalWakeupManager', () => {
         for (let i = 0; i < 5; i++) await Promise.resolve();
         expect(onWakeup).toHaveBeenCalledTimes(1);
         expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
-        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
 
         // The condition script's own natural exit (code 0) arrives late, on
         // the SAME epoch -- only suspend bumps epoch, and nothing suspended
@@ -3430,7 +3444,7 @@ describe('ConditionalWakeupManager', () => {
         for (let i = 0; i < 20; i++) await Promise.resolve();
 
         expect(onWakeup).toHaveBeenCalledTimes(1);
-        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
       } finally {
         resolveDecoyExited(0);
         for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -3483,7 +3497,7 @@ describe('ConditionalWakeupManager', () => {
         spawnCallerCommandDeps,
       );
 
-      const wakeup = elevatedManager.createWakeup({
+      const wakeup = await elevatedManager.createWakeup({
         sessionId: 'session-1',
         workerId: 'worker-1',
         intervalSeconds: 30,
@@ -3517,7 +3531,7 @@ describe('ConditionalWakeupManager', () => {
         for (let i = 0; i < 5; i++) await Promise.resolve();
         expect(onWakeup).toHaveBeenCalledTimes(1);
         expect(onWakeup.mock.calls[0]?.[0].status).toBe('completed_timeout');
-        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
 
         // Now let the ASRT-wrap preparation fail, on the SAME epoch (nothing
         // suspended here -- only suspend bumps epoch).
@@ -3529,7 +3543,7 @@ describe('ConditionalWakeupManager', () => {
         // its own termination is paused) still reads 'completed_timeout', not
         // 'completed_blocked'.
         expect(onWakeup).toHaveBeenCalledTimes(1);
-        expect(elevatedManager.getWakeup(wakeup.id)?.status).toBe('completed_timeout');
+        expect(elevatedManager.getWakeup(wakeup.id)).toBeUndefined();
       } finally {
         resolveDecoyExited(0);
         for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -3553,8 +3567,8 @@ describe('ConditionalWakeupManager', () => {
         throw new Error('listener broke');
       });
 
-      const first = manager.createWakeup(params);
-      manager.createWakeup(params);
+      const first = await manager.createWakeup(params);
+      await manager.createWakeup(params);
       await manager.deleteWakeup(first.id);
       await manager.deleteWakeupsBySession('session-1');
 

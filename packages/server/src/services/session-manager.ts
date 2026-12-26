@@ -2817,6 +2817,11 @@ export class SessionManager {
     return this.pausing.has(id);
   }
 
+  /** Whether an ownership conversion holds the session's lifecycle lock. */
+  isConverting(id: string): boolean {
+    return this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'conversion';
+  }
+
   private assertNotPausingOrDeleting(sessionId: string): void {
     if (this.isDeleting(sessionId)) {
       throw new SessionDeletingError(sessionId);

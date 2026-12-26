@@ -150,7 +150,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
     // empty/absent via the default fixture (no deny/ask rule matches
     // `'true'`), so this wiring does not change their outcome.
     conditionalWakeupManager = new ConditionalWakeupManager(
-      () => {},
+      async () => 'delivered',
       undefined,
       sessionManager,
       repositoryManager,

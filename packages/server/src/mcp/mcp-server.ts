@@ -2443,6 +2443,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'The worker can be an agent or embedded-agent worker. ' +
       'Returns a wakeup ID for cancellation. The wakeup auto-stops after sending one notification. ' +
       'Suspended while the session is paused; resumed with the remaining wait. ' +
+      'It survives a server restart. ' +
       "Creation is refused immediately if the condition script's Bash permission policy or OS-level sandbox preparation denies/fails it. " +
       'If a later periodic recheck hits the same refusal (e.g. the policy changed after creation), the wakeup stops and the worker receives a cancellation notice instead of the normal true/timeout notification.',
     {
@@ -2526,8 +2527,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
         // single-user behaviour preserved. Resolution shared with
         // `run_process` / `delegate_to_worktree` via `resolveRequestUsername`
         // (see `.claude/rules/elevation-helpers.md`).
+        // Captured before the lookup: a conversion can complete during that
+        // await, and the create must notice the owner changed.
+        const ownerUserId = session.createdBy;
         const requestUsername = await resolveRequestUsername(
-          session.createdBy,
+          ownerUserId,
           userRepository,
           { toolName: 'create_conditional_wakeup', sessionId },
         );
@@ -2580,13 +2584,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
           throw err;
         }
 
-        // Checked after the await and with nothing awaited before the create:
-        // a pause can start or complete during the username lookup, and a
-        // wakeup created afterwards would never be suspended or removed.
+        // Checked after the awaits: a pause can start or complete during the
+        // username lookup. `createWakeup` checks again after its own await
+        // (the row insert), before it arms anything.
         const unschedulable = unschedulableSessionError(sessionId);
         if (unschedulable) return errorResult(unschedulable);
 
-        const wakeup = conditionalWakeupManager.createWakeup({
+        const wakeup = await conditionalWakeupManager.createWakeup({
           sessionId,
           workerId,
           intervalSeconds,
@@ -2595,6 +2599,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           timeoutSeconds,
           onTimeoutMessage,
           requestUsername,
+          ownerUserId,
         });
 
         return textResult({

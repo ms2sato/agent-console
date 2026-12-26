@@ -102,9 +102,9 @@ describe('ConditionalWakeupManager: real-process group termination (Issue #2393)
       return result;
     };
 
-    const manager = new ConditionalWakeupManager(() => {}, spawnFn);
+    const manager = new ConditionalWakeupManager(async () => 'delivered' as const, spawnFn);
 
-    const wakeup = manager.createWakeup({
+    const wakeup = await manager.createWakeup({
       sessionId: 'real-process-session',
       workerId: 'real-process-worker',
       intervalSeconds: 30,

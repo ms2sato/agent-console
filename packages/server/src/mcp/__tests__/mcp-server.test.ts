@@ -649,7 +649,7 @@ describe('MCP Server Tools', () => {
     timerManager = new TimerManager(() => {});
 
     // Create ConditionalWakeupManager (no-op callback for tests)
-    conditionalWakeupManager = new ConditionalWakeupManager(() => {});
+    conditionalWakeupManager = new ConditionalWakeupManager(async () => 'delivered');
 
     // Create InteractiveProcessManager (no-op callbacks for tests)
     interactiveProcessManager = new InteractiveProcessManager(

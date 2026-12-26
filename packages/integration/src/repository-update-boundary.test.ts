@@ -193,7 +193,7 @@ describe('update_repository MCP boundary: SQLite round-trip', () => {
     });
 
     timerManager = new TimerManager(() => {});
-    conditionalWakeupManager = new ConditionalWakeupManager(() => {});
+    conditionalWakeupManager = new ConditionalWakeupManager(async () => 'delivered');
     interactiveProcessManager = new InteractiveProcessManager(() => {}, () => {});
 
     const deps: McpDependencies = {
