@@ -180,6 +180,36 @@ describe('session-metadata-suggester', () => {
       expect(spawnCalls[0].args[2]).toContain('test-cli -p --format text');
     });
 
+    it('passes a placeholder form in the task prompt to the command unchanged', async () => {
+      const { suggestSessionMetadata } = await getModule();
+      const text = 'Explain {{other:x}} and {{cwd}}';
+
+      await suggestSessionMetadata({
+        prompt: text,
+        repositoryPath: '/repo',
+        existingBranches: [],
+        agent: mockAgent,
+        requestUser: null,
+      });
+
+      expect(extractPromptFromSpawnCommand(spawnCalls[0].args[2])).toContain(text);
+    });
+
+    it('returns an error without spawning when the cwd has a control character', async () => {
+      const { suggestSessionMetadata } = await getModule();
+
+      const result = await suggestSessionMetadata({
+        prompt: 'Some task',
+        repositoryPath: '/repo\nx',
+        existingBranches: [],
+        agent: { ...mockAgent, headlessTemplate: 'test-cli --dir {{cwd}} {{prompt}}' },
+        requestUser: null,
+      });
+
+      expect(result.error).toContain('The value of cwd contains a control character');
+      expect(spawnCalls).toHaveLength(0);
+    });
+
     it('should return error if agent does not support headless mode', async () => {
       const { suggestSessionMetadata } = await getModule();
 
