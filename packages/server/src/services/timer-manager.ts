@@ -661,9 +661,20 @@ export class TimerManager {
 
   /** Remove an interval timer whose target may not receive notifications, so it is never tried again. */
   private settleInterval(info: IntervalTimerInfo, outcome: OnceDeliveryOutcome): void {
+    switch (outcome) {
+      case 'delivered':
+      case 'retry':
+      case 'gone':
+        return;
+      case 'unsupported':
+        break;
+      default:
+        outcome satisfies never;
+        return;
+    }
     // A delete or disposeAll during the attempt wins; a suspend or a reset keeps the target, so the
     // timer still goes.
-    if (outcome !== 'unsupported' || !this.timers.has(info.id)) {
+    if (!this.timers.has(info.id)) {
       return;
     }
     logger.warn(
@@ -745,20 +756,26 @@ export class TimerManager {
     if (this.timers.get(info.id) !== stored) {
       return;
     }
-    if (outcome === 'retry') {
-      // A timer paused during the attempt stays suspended; resume recomputes its wait from fireAt.
-      if (!stored.suspended) {
-        stored.handle = setTimeout(() => this.attemptOnce(stored), ONCE_RETRY_MS);
-      }
-      return;
+    switch (outcome) {
+      case 'retry':
+        // A timer paused during the attempt stays suspended; resume recomputes its wait from fireAt.
+        if (!stored.suspended) {
+          stored.handle = setTimeout(() => this.attemptOnce(stored), ONCE_RETRY_MS);
+        }
+        return;
+      case 'delivered':
+        break;
+      case 'gone':
+      case 'unsupported':
+        logger.warn(
+          { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
+          'One-shot timer dropped: its worker is missing or cannot receive notifications',
+        );
+        break;
+      default:
+        outcome satisfies never;
     }
     this.timers.delete(info.id);
-    if (outcome === 'gone' || outcome === 'unsupported') {
-      logger.warn(
-        { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
-        'One-shot timer dropped: its worker is missing or cannot receive notifications',
-      );
-    }
     if (this.repository) {
       this.repository.delete(info.id).catch((err) => {
         logger.warn({ timerId: info.id, err }, 'Failed to delete persisted one-shot timer');
