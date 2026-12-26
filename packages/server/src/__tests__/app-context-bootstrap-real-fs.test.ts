@@ -170,5 +170,5 @@ describe('conditional wakeup restore (createAppContext)', () => {
     ]);
     const rows = await new SqliteConditionalWakeupRepository(appContext.db).findAll();
     expect(rows.map((row) => row.id)).toEqual(['kept']);
-  });
+  }, BOOT_TIMEOUT_MS);
 });
