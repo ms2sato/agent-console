@@ -24,7 +24,7 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | Ensure a session (and children) | do: `sessions[]` | not here: `delegate_to_worktree` unchanged | not here | not here |
 | Mark a session as designated Orchestrator | do: `orchestrator: true`, at creation only | do: existing `set_orchestrator_session` | not here | not here |
 | Ensure a timer | do: `sessions[].timers[]` | do: existing `create_timer` (unmanaged timers) | not here: timers have no UI | not here |
-| Send a prompt after a server restart | do: `prompts.onRestart` | not here | not here | not here |
+| Send a prompt after a server restart | do: `prompts.onRestart`, delivered inline (newlines become spaces, at most 4000 characters) | not here | not here | not here |
 | See or remove a binding | not here: the start report in the log lists every key and decision; removal is R5 | not here | not here | not here |
 | Update an existing resource from the config | not here: R2 | not here: R2 | not here: R2 | not here: R2 |
 
