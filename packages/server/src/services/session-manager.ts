@@ -74,7 +74,14 @@ import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from './pause-disposition.js';
-import { NotificationOutbox, newDeferredRow, type NotificationRetryOptions } from './notification-outbox.js';
+import {
+  NotificationOutbox,
+  newDeferredRow,
+  type NotificationIdleGateOptions,
+  type NotificationRetryOptions,
+  type OutboxAttemptOptions,
+  type TypingGate,
+} from './notification-outbox.js';
 import type { DeferredWorkerNotificationRecord, DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
@@ -288,6 +295,8 @@ interface SessionManagerOptions {
   readiness?: Partial<WorkerReadinessConfig>;
   /** Overrides for the notification outbox's retry timing; production uses `NOTIFICATION_RETRY_DEFAULTS`. */
   notificationRetry?: NotificationRetryOptions;
+  /** Overrides the notification outbox's idle-gate bound; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
+  notificationIdleGate?: NotificationIdleGateOptions;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
   /**
@@ -762,10 +771,18 @@ export class SessionManager {
             // the shell, not the agent.
             return this.isAgentPtyReady(sessionId, worker);
           },
+          typingGate: (sessionId, workerId) => this.agentTypingGate(sessionId, workerId),
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
+          idleGate: options.notificationIdleGate,
         })
       : null;
+    // Agent terminals only report here; embedded workers report to the external callback directly, so an
+    // idle embedded worker never resets its limited retries.
+    this.workerManager.setGlobalActivityCallback((sessionId, workerId, state) => {
+      if (state === 'idle') this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+      this.globalActivityCallback?.(sessionId, workerId, state);
+    });
     // A terminal that attached may be able to take what waited for it.
     this.workerManager.setOnPtyAttached((sessionId, workerId) => this.onPtyAttached(sessionId, workerId));
 
@@ -1074,7 +1091,6 @@ export class SessionManager {
     // Store then forward: PTY workers observe it via WorkerManager; embedded-agent
     // workers observe it via EmbeddedAgentWorkerService's getGlobalActivityCallback.
     this.globalActivityCallback = callback;
-    this.workerManager.setGlobalActivityCallback(callback);
   }
 
   /**
@@ -1460,7 +1476,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string; onSubmitted?: () => void },
+    opts: OutboxAttemptOptions,
   ): Promise<WorkerNotificationResult> {
     const session = this.getSession(sessionId);
     const worker = session?.workers.find((w) => w.id === workerId);
@@ -1485,13 +1501,16 @@ export class SessionManager {
         // from PtyNotificationParams + writeInput -- the cast is safe
         // because `params` is already a valid member of the union and
         // `writeInput` is the only field Omit removed.
+        let markEnterAttempted!: () => void;
+        const enterAttempted = new Promise<void>((resolve) => { markEnterAttempted = resolve; });
         const { written } = writePtyNotification({
           ...params,
           writeInput,
-        } as WritePtyNotificationParams, opts.onSubmitted);
+        } as WritePtyNotificationParams, opts.onSubmitted, markEnterAttempted);
         if (!written) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
+        opts.onEnterPending?.(enterAttempted);
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
@@ -3134,6 +3153,19 @@ export class SessionManager {
         });
     }
     return false;
+  }
+
+  /**
+   * Whether a notice may be typed into an agent terminal that is ready (the outbox asks only after
+   * {@link isAgentPtyReady} said so).
+   */
+  private agentTypingGate(sessionId: string, workerId: string): TypingGate {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    // Not an agent worker: nothing to hold, the delivery attempt reports what is wrong.
+    if (worker?.type !== 'agent') return 'go';
+    if (worker.activityState === 'asking') return 'asking';
+    if (worker.activityDetector?.isUserTyping()) return 'human-typing';
+    return worker.activityState === 'idle' ? 'go' : 'busy';
   }
 
   /**

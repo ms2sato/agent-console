@@ -255,6 +255,11 @@ export class ActivityDetector {
     }
   }
 
+  /** Whether a keystroke arrived inside the typing window (see {@link setUserTyping}). */
+  isUserTyping(): boolean {
+    return this.userTyping;
+  }
+
   /**
    * Get current detected state
    */

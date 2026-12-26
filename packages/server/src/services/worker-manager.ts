@@ -1521,6 +1521,7 @@ export class WorkerManager {
     }
 
     // Handle activity detection for agent workers
+    let typed = false;
     if (worker.type === 'agent' && worker.activityDetector) {
       if (data.includes('\r')) {
         worker.activityDetector.clearUserTyping(false);
@@ -1529,11 +1530,13 @@ export class WorkerManager {
       } else if (data === '\x1b[I' || data === '\x1b[O') {
         // Ignore focus events
       } else {
-        worker.activityDetector.setUserTyping();
+        typed = true;
       }
     }
 
     worker.pty.write(data);
+    // Marked only once written: text that never reached the terminal is not typing, and no Enter would end it.
+    if (typed && worker.type === 'agent') worker.activityDetector?.setUserTyping();
     return true;
   }
 
