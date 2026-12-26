@@ -1280,6 +1280,9 @@ describe('AppContext', () => {
       };
     }
 
+    // Above the 5 s default: the first boot writes every migration to a real file (1.0 to 2.3 s measured alone, 5.4 s once in a loaded run).
+    const FILE_BOOT_TIMEOUT_MS = 30_000;
+
     it('a second context booted with the same dbPath loads a row the first context persisted', async () => {
       // Mutation measured: reverting `createDatabaseForTest` to always pass
       // ':memory:' to `new BunDatabase(...)` (ignoring the `dbPath`
@@ -1316,7 +1319,7 @@ describe('AppContext', () => {
       } finally {
         removeTmpDbPath(dbPath);
       }
-    });
+    }, FILE_BOOT_TIMEOUT_MS);
 
     it('two contexts without dbPath do not share data -- the polarity of the option above', async () => {
       const ctx1 = await createTestContext();
