@@ -909,6 +909,30 @@ describe('SqliteSessionRepository', () => {
         .execute();
     }
 
+    async function seedWakeup(sessionId: string, workerId: string, id: string): Promise<void> {
+      await realDb
+        .insertInto('conditional_wakeups')
+        .values({
+          id,
+          session_id: sessionId,
+          worker_id: workerId,
+          interval_seconds: 30,
+          condition_script: 'exit 1',
+          on_true_message: 'done',
+          timeout_seconds: null,
+          on_timeout_message: null,
+          timeout_deadline_at: null,
+          timeout_remaining_ms: null,
+          request_username: null,
+          created_at: new Date().toISOString(),
+        })
+        .execute();
+    }
+
+    function findWakeup(id: string) {
+      return realDb.selectFrom('conditional_wakeups').where('id', '=', id).select('id').executeTakeFirst();
+    }
+
     it('case (a) full preservation: an in-set session keeps its worker, designation, and notification across saveAll', async () => {
       const session = buildPersistedQuickSession({
         id: 'session-a',
@@ -917,6 +941,7 @@ describe('SqliteSessionRepository', () => {
       await realRepository.save(session);
       await seedDependents('repo-a', 'session-a', 'notif-a');
       await seedDeferred('session-a', 'worker-a', 'deferred-a');
+      await seedWakeup('session-a', 'worker-a', 'wakeup-a');
 
       const beforeSessionRow = await realDb
         .selectFrom('sessions')
@@ -969,6 +994,7 @@ describe('SqliteSessionRepository', () => {
         .selectAll()
         .executeTakeFirst();
       expect(deferred?.reply_to_session_id).toBe('session-a');
+      expect(await findWakeup('wakeup-a')).toBeDefined();
     });
 
     it("case (b) absent session's dependents are cleaned up (intended cascade), while the in-set sibling keeps everything", async () => {
@@ -1023,6 +1049,7 @@ describe('SqliteSessionRepository', () => {
       const session = buildPersistedQuickSession({ id: 'session-c' });
       await realRepository.save(session);
       await seedDependents('repo-c', 'session-c', 'notif-c');
+      await seedWakeup('session-c', 'worker-c', 'wakeup-c');
 
       // Polarity: identical outcome under the pre-fix DELETE-all saveAll()
       // -- an empty input set was always fully destructive for the session
@@ -1043,6 +1070,7 @@ describe('SqliteSessionRepository', () => {
         .selectAll()
         .executeTakeFirst();
       expect(notification).toBeUndefined();
+      expect(await findWakeup('wakeup-c')).toBeUndefined();
     });
 
     it("case (d) a worker dropped from the session's array is deleted, and the kept worker keeps its created_at", async () => {
@@ -1102,7 +1130,13 @@ describe('SqliteSessionRepository', () => {
       // reference sessions(id), which put `repositories` in this set. It
       // was dropped by migration v42 (Issue #1725), shrinking the set to 3.
       expect(dependentTableNames).toEqual(
-        new Set(['workers', 'inbound_event_notifications', 'repository_orchestrator_sessions', 'deferred_worker_notifications'])
+        new Set([
+          'workers',
+          'inbound_event_notifications',
+          'repository_orchestrator_sessions',
+          'deferred_worker_notifications',
+          'conditional_wakeups',
+        ])
       );
 
       // Detection half: the set-equality check above only proves the SCHEMA
@@ -1124,6 +1158,7 @@ describe('SqliteSessionRepository', () => {
       await realRepository.save(session);
       await seedDependents('repo-gate', 'session-gate', 'notif-gate');
       await seedDeferred('session-gate', 'worker-gate', 'deferred-gate');
+      await seedWakeup('session-gate', 'worker-gate', 'wakeup-gate');
 
       for (const { table, column } of dependentFks) {
         const row = await sql`SELECT 1 FROM ${sql.raw(table)} WHERE ${sql.raw(column)} = ${'session-gate'} LIMIT 1`.execute(
