@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'bun:test';
 import {
   composePausedDigest,
+  toPausedDigestEntry,
   composeDeferredReadMore,
   type PausedDigestEntry,
   type PausedDigestOptions,
@@ -251,6 +252,34 @@ describe('composePausedDigest', () => {
     const digest = composePausedDigest([message('a', at(1))], { ...OPTIONS, maxChars: 50 })!;
     expect(digest.fields.omitted).toBe('1');
     expect(entryLines(digest.body)).toHaveLength(0);
+  });
+});
+
+describe('a stored restart prompt row', () => {
+  it('renders with its prompt field in the digest and the read-more file', () => {
+    const entry = toPausedDigestEntry({
+      id: 'r1',
+      sessionId: 's',
+      workerId: 'w',
+      kind: 'internal-restart-prompt',
+      paramsJson: JSON.stringify({
+        kind: 'internal-restart-prompt',
+        tag: 'internal:restart-prompt',
+        fields: { source: 'bootstrap', summary: 'Operator instruction', prompt: 'check the queue\nthen report' },
+        intent: 'inform',
+      }),
+      sourceId: 'bootstrap:onRestart:watch',
+      replyToSessionId: null,
+      createdAt: at(1),
+    });
+    expect(entry).not.toBeNull();
+
+    const line = "[internal:restart-prompt] ";
+    const body = composePausedDigest([entry!], OPTIONS)!.body;
+    expect(body).toContain(line);
+    // One line: the newline in the stored text became a space.
+    expect(body).toContain("prompt='check the queue then report'");
+    expect(composeDeferredReadMore([entry!], OPTIONS)).toContain("prompt='check the queue then report'");
   });
 });
 

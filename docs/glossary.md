@@ -140,9 +140,14 @@ One reply an agent sends, through the server, to the sender of an inbound delive
 - **Aliases:** `inbound_webhook_replies`, reply id, `reply_to_inbound_webhook`, delivery id, `delivery_id`
 
 ### Bootstrap config
-The YAML file named by the optional server setting `AGENT_CONSOLE_BOOTSTRAP_FILE`: it lists the repositories, inbound webhook endpoints, sessions (with their child sessions, first prompt, restart prompt and optional Orchestrator mark) and timers that must exist. Sessions and timers apply only when `AUTH_MODE` is not `multi-user`, and run after the server is listening. At each start the server creates the missing ones and changes nothing that already exists (a running session that existed before the start is sent its restart prompt, `prompts.onRestart`, once); a broken file applies nothing and logs one error line. `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1` logs the same decisions without writing anything. Unset means the feature is off.
+The YAML file named by the optional server setting `AGENT_CONSOLE_BOOTSTRAP_FILE`: it lists the repositories, inbound webhook endpoints, sessions (with their child sessions, first prompt, restart prompt and optional Orchestrator mark) and timers that must exist. Sessions and timers apply only when `AUTH_MODE` is not `multi-user`, and run after the server is listening. At each start the server creates the missing ones and changes nothing that already exists (a running session that existed before the start is sent its restart prompt, `prompts.onRestart`, once, inline as operator text under a notification of kind `internal-restart-prompt`, tag `[internal:restart-prompt]`); a broken file applies nothing and logs one error line. `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1` logs the same decisions without writing anything. Unset means the feature is off.
 - **Aliases:** bootstrap file, declarative bootstrap
 - **See:** [bootstrap-config.md](design/bootstrap-config.md)
+
+### Restart prompt notification
+The notification of kind `internal-restart-prompt` (tag `[internal:restart-prompt]`) that carries a managed session's `prompts.onRestart` text inline after a server restart, as operator text under a fixed summary (fields `source: bootstrap`, `summary`, `prompt`). Stored across a pause and retried on refusal like an inter-session message; a new one for the same config session replaces one still waiting.
+- **Aliases:** `internal-restart-prompt`, `internal:restart-prompt`, restart prompt
+- **See:** [bootstrap-config.md](design/bootstrap-config.md), [Bootstrap config](#bootstrap-config), [Deferred Worker Notification](#deferred-worker-notification)
 
 ### Bootstrap binding
 A row of `bootstrap_bindings` (`kind`, `key`, `resource_id`, `created_at`; primary key `(kind, key)`) that ties a key in the [Bootstrap config](#bootstrap-config) to the id of the resource the server created or adopted for it, so the next start matches by key and never by name. A binding whose resource is gone is repointed when the resource is created again; a key removed from the config keeps its binding.

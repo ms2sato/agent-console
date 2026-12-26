@@ -112,6 +112,7 @@ export const PTY_NOTIFICATION_KINDS = [
   'internal-todo-resolved',
   'internal-todo-comment',
   'internal-paused-digest',
+  'internal-restart-prompt',
 ] as const;
 export type PtyNotificationKind = (typeof PTY_NOTIFICATION_KINDS)[number];
 

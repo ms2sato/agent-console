@@ -1,6 +1,6 @@
 # Bootstrap Config: declare what must exist at server start
 
-Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 merged (sessions, children, the Orchestrator mark, timers; single-user only); PR 3 (restart prompts); PR 4 (multi-user) follows. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The restart prompt rules (section 4) and its README sentence were owner-approved 2026-12-22.
+Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 merged (sessions, children, the Orchestrator mark, timers; single-user only); PR 3 (restart prompts) and its follow-ups (paused-digest fix, inline delivery); PR 4 (multi-user) follows. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The restart prompt rules (section 4) and its README sentence were owner-approved 2026-12-22. The inline delivery, its fixed summary, the 4000 character limit and the `API_SCHEMA_VERSION` move it needs were owner-approved 2026-12-26.
 
 ## 1. Problem
 
@@ -57,19 +57,20 @@ Owner-approved 2026-12-22:
 1. Sent only to a session that already existed at this start (the entry's decision is `exists`) and is live. A session created or recreated at this start gets `onCreate` only; an adopted one gets neither.
 2. A paused (or orphaned) session is not resumed and gets no restart prompt: nothing is written, the entry carries `restartPromptSkipped: true` and one info line is logged.
 3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself. Readiness is judged from terminal output and has a time cap, so it does not cover an agent that waits at a dialog (see Known limits, section 9).
-4. The notice summary is "Restart prompt from the bootstrap config. Read the file at path."
+4. The prompt text is delivered inline, as operator text, under a fixed summary (owner-approved 2026-12-26, replacing the earlier file reference): "Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt."
 5. `prompts.onRestart` is sent to a managed session after each server restart.
 
-How it is carried: the text is written as a message file (the same message store as inter-session messages, with the session itself as the sender), and an `internal-message` notification with `source: system`, `intent: triage` and no reply instructions is delivered to the session's first worker that can receive messages. There is no new notification kind, no schema change and no migration.
+How it is carried: a notification of kind `internal-restart-prompt` (tag `internal:restart-prompt`, fields `source: bootstrap`, `summary`, `prompt`, `intent: inform`, the same intent as `internal-timer`), with no reply instructions, delivered to the session's first worker that can receive messages. No message file is written and no migration is needed; the new kind moves `API_SCHEMA_VERSION` (owner-approved). Like every notification field, the prompt is typed on one line: newlines and other runs of whitespace become single spaces, control characters are dropped, and quotes and backslashes are escaped. A file reference was tried first and terminal agents treated the file as data and did not act on it, which is why the text travels inline.
 
-- Valid on parents and children. Empty or whitespace-only text is the same as absent: no file, no notice, no flag.
+- Valid on parents and children. Empty or whitespace-only text is the same as absent: no notice, no flag. Text longer than 4000 characters is a config validation error (B2).
+- A prompt still waiting from an earlier start is replaced by this start's one (the notice carries `sourceId` `bootstrap:onRestart:<session key>` and replaces waiting notices with that id), not sent twice.
 - At most one per session per server start; the bootstrap never retries it.
 - Order inside an entry: after the R2 check and the Orchestrator mark note, before the entry's timers and children. The mark and the embedded activation are not touched for an `exists` entry.
-- The report says what happened to the notice. A notice the worker took is `restartPromptSent: true`. A notice that is recorded but not delivered yet is `restartPromptQueued: true`. When the live worker has not taken it (the result carries `queued`, for example because the session is still resuming at server start), the outbox delivers it later as its own `internal-message`, not inside the paused-session digest. When it was stored for a pausing or paused session (the result carries `deferred`), it arrives in that session's paused-session digest. No worker that can receive messages, no path for the message, a failed file write, a refused notice or a thrown error leaves the decision `exists` with `restartPromptFailed: true` and one warn line (the error name or reason only); the timers and children are still processed. When the notice is refused after the file was written, the file is removed.
-- A dry run writes no file and sends no notice; its report is unchanged.
-- The prompt text never reaches a log (R9).
+- The report says what happened to the notice. A notice the worker took is `restartPromptSent: true`. A notice that is recorded but not delivered yet is `restartPromptQueued: true`. When the live worker has not taken it (the result carries `queued`, for example because the session is still resuming at server start), the outbox delivers it later as its own `internal-restart-prompt`, not inside the paused-session digest. When it was stored for a pausing or paused session (the result carries `deferred`), it arrives in that session's paused-session digest. No worker that can receive messages, a refused notice or a thrown error leaves the decision `exists` with `restartPromptFailed: true` and one warn line (the error name or reason only); the timers and children are still processed.
+- A dry run sends no notice; its report is unchanged.
+- The prompt text never reaches a log (R9): logs carry the kind, ids and flags only.
 
-Known and accepted: delivery is at least once across restarts. A restart prompt still waiting in the outbox when the server stops goes out in the next start's resume digest, and that start sends its own as well.
+Known and accepted: delivery is at least once across restarts. A restart prompt still waiting in the outbox when the server stops is normally replaced by the next start's one. If the resume digest reads the stored rows before the bootstrap has sent the new prompt (possible for a worker that needs no readiness wait, such as an embedded agent), the old one also arrives in that digest.
 
 ## 5. Config shape
 
@@ -100,7 +101,7 @@ sessions:
     prompts:
       onCreate: |                   # the session's first prompt, delivered once
         ...
-      onRestart: |                  # sent after each server restart to the running session
+      onRestart: |                  # sent after each server restart to the running session; at most 4000 characters, newlines become spaces
         ...
     timers:
       - key: hourly
@@ -138,7 +139,7 @@ CREATE UNIQUE INDEX idx_bootstrap_bindings_resource ON bootstrap_bindings(kind, 
 
 There is no foreign key: `resource_id` points at three tables. A binding whose resource is gone is handled by R4. PR 1 wrote `kind = 'repository'` rows; PR 2 adds `session` and `timer` rows. The kinds were in the CHECK constraint from the start, so PR 2 has no DDL.
 
-`API_SCHEMA_VERSION` does not move in PR 1 or PR 2: no shared schema or type is touched, and the config schema lives in `packages/server`.
+`API_SCHEMA_VERSION` does not move in PR 1, PR 2 or PR 3: no shared schema or type is touched, and the config schema lives in `packages/server`. The inline delivery of the restart prompt moves it once, by the new notification kind (section 4).
 
 ## 7. Where it runs
 
