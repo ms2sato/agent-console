@@ -42,6 +42,7 @@ export type OutboxWorkerKind = 'pty' | 'embedded';
 export interface NotificationIdleGateOptions {
   maxWaitMs: number;
   quietMs: number;
+  answerQuietMs: number;
 }
 
 /** Whether a notice may be typed into an agent terminal now. */
@@ -72,6 +73,10 @@ export interface NotificationOutboxDeps {
   typingGate: (sessionId: string, workerId: string) => TypingGate;
   /** When the worker's terminal last printed or a person last wrote to it; null when neither happened. */
   lastActivityAt: (sessionId: string, workerId: string) => number | null;
+  /** When the worker last left `asking`; null when it never did. */
+  lastLeftAskingAt: (sessionId: string, workerId: string) => number | null;
+  /** Until when a person who answered a prompt is waited for; null when no answer started that window. */
+  answerQuietUntil: (sessionId: string, workerId: string) => number | null;
   /** The row's owner of a never-evicted sender (see the repository's `insert`). */
   neverEvictFrom?: string;
   retry?: NotificationRetryOptions;
@@ -317,13 +322,17 @@ export class NotificationOutbox {
   }
 
   /**
-   * When to ask the gate again: when the terminal will have been quiet long enough. Output or input that
+   * When to ask the gate again: when the terminal will have been quiet long enough and the wait after an
+   * answered prompt is over. Output or input that
    * arrived meanwhile moves that time, and the drain at it arms the next one. A typing window can outlast the
    * quiet time; nothing reports its end, so it is asked about again one quiet time later.
    */
   private nextGateCheckAt(sessionId: string, workerId: string, gate: 'busy' | 'human-typing'): number {
     const lastActivityAt = this.deps.lastActivityAt(sessionId, workerId);
-    const quietAt = (lastActivityAt ?? Date.now()) + this.idleGate.quietMs;
+    const quietAt = Math.max(
+      (lastActivityAt ?? Date.now()) + this.idleGate.quietMs,
+      this.deps.answerQuietUntil(sessionId, workerId) ?? 0,
+    );
     return gate === 'human-typing' ? Math.max(quietAt, Date.now() + this.idleGate.quietMs) : quietAt;
   }
 
@@ -415,7 +424,10 @@ export class NotificationOutbox {
             return { status: 'refused', own: 'waiting' };
           }
           const gate = this.deps.typingGate(sessionId, workerId);
-          const boundAt = Date.parse(row.createdAt) + this.idleGate.maxWaitMs;
+          // The bound counts waiting on a busy agent, not on a question.
+          const boundAt =
+            Math.max(Date.parse(row.createdAt), this.deps.lastLeftAskingAt(sessionId, workerId) ?? 0) +
+            this.idleGate.maxWaitMs;
           if (gate === 'asking') {
             this.armRetry(sessionId, workerId);
             return { status: 'refused', own: 'waiting' };

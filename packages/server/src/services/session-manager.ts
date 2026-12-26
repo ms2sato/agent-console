@@ -597,7 +597,7 @@ export class SessionManager {
   private readonly waitingAgentPtys = new WeakSet<object>();
   /** The agent workers whose terminal shows a question or a permission prompt. */
   private readonly askingAgentWorkers = new WeakSet<object>();
-  /** When each agent worker last left `asking`; read only to log a notice typed soon after. */
+  /** When each agent worker last left `asking`: the bound of a held notice counts from it, and a notice typed soon after is logged. */
   private readonly leftAskingAt = new WeakMap<object, number>();
   private readonly idleGate: NotificationIdleGateOptions;
 
@@ -796,11 +796,20 @@ export class SessionManager {
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
             return worker?.type === 'agent' ? lastTerminalActivityAt(worker) : null;
           },
+          lastLeftAskingAt: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return (worker && this.leftAskingAt.get(worker)) ?? null;
+          },
+          answerQuietUntil: (sessionId, workerId) => {
+            const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+            return worker?.type === 'agent' ? worker.answerQuietUntil : null;
+          },
           submitSettleMs: this.submitSettleMs,
         })
       : null;
     // Agent terminals only report here; embedded workers report to the external callback directly, so
     // nothing here resets their limited retries.
+    this.workerManager.setAnswerQuietMs(this.idleGate.answerQuietMs);
     this.workerManager.setGlobalActivityCallback((sessionId, workerId, state) => {
       // Leaving `asking` is the one state change that can open the gate; the outbox's timer covers the rest.
       const worker = this.sessions.get(sessionId)?.workers.get(workerId);
@@ -3198,7 +3207,8 @@ export class SessionManager {
     // The activity state reads `idle` through a slow stream of output, so quiet is measured on the output itself.
     // A person's input counts too: Enter or Esc on a prompt leaves `asking` before the next screen is painted.
     const lastActivityAt = lastTerminalActivityAt(worker);
-    const quiet = lastActivityAt === null || Date.now() - lastActivityAt >= this.idleGate.quietMs;
+    const answering = worker.answerQuietUntil !== null && Date.now() < worker.answerQuietUntil;
+    const quiet = !answering && (lastActivityAt === null || Date.now() - lastActivityAt >= this.idleGate.quietMs);
     return quiet ? 'go' : 'busy';
   }
 

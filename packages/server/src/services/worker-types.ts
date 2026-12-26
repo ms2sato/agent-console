@@ -189,6 +189,11 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
   lastOutputAt: number | null;
   /** `Date.now()` of the latest input a person wrote (keystroke or panel message); null until one arrives. */
   lastHumanInputAt: number | null;
+  /**
+   * Set when a person writes to a terminal that is `asking`, and renewed by each further key while it lasts;
+   * no notice is typed before it. Null until then.
+   */
+  answerQuietUntil: number | null;
   /** Called after each post-injection chunk and when the PTY exits; fed to readiness waiters. */
   postInjectionOutputWaiters: Set<() => void>;
   /**

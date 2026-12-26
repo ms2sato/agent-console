@@ -78,6 +78,7 @@ import { toPublicTerminalAgentModelParams } from './terminal-agent-model-params.
 import { createLogger } from '../lib/logger.js';
 import { getConfigDir } from '../lib/config.js';
 import * as path from 'node:path';
+import { NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 
 const logger = createLogger('worker-manager');
 
@@ -343,6 +344,13 @@ export class WorkerManager {
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
 
+  private answerQuietMs: number = NOTIFICATION_IDLE_GATE_DEFAULTS.answerQuietMs;
+
+  /** How long after a person answers a prompt their keys are waited for before a notice is typed. */
+  setAnswerQuietMs(ms: number): void {
+    this.answerQuietMs = ms;
+  }
+
   constructor(
     userMode: UserMode,
     agentManager: AgentManager,
@@ -450,6 +458,7 @@ export class WorkerManager {
       commandInjected: false,
       lastOutputAt: null,
       lastHumanInputAt: null,
+      answerQuietUntil: null,
       postInjectionOutputWaiters: new Set(),
       connectionCallbacks: new Map(),
       mcpToken: null,
@@ -971,6 +980,7 @@ export class WorkerManager {
       worker.commandInjected = false;
       worker.lastOutputAt = null;
       worker.lastHumanInputAt = null;
+      worker.answerQuietUntil = null;
 
       // Set initial activity state to match ActivityDetector's initial state ('idle').
       // The onStateChange callback only fires on state *changes*, not on initialization,
@@ -1529,6 +1539,8 @@ export class WorkerManager {
     // Handle activity detection for agent workers
     const isFocusEvent = data === '\x1b[I' || data === '\x1b[O';
     let typed = false;
+    // Read before the detector is told: an Enter or Esc leaves `asking` at once.
+    const wasAsking = worker.type === 'agent' && worker.activityState === 'asking';
     if (worker.type === 'agent' && worker.activityDetector) {
       if (data.includes('\r')) {
         worker.activityDetector.clearUserTyping(false);
@@ -1544,7 +1556,14 @@ export class WorkerManager {
     worker.pty.write(data);
     // Marked only once written: text that never reached the terminal is not typing, and no Enter would end it.
     if (typed && worker.type === 'agent') worker.activityDetector?.setUserTyping();
-    if (worker.type === 'agent' && origin === 'human' && !isFocusEvent) worker.lastHumanInputAt = Date.now();
+    if (worker.type === 'agent' && origin === 'human' && !isFocusEvent) {
+      const now = Date.now();
+      worker.lastHumanInputAt = now;
+      // Answering a prompt starts the window; every further key renews it.
+      if (wasAsking || (worker.answerQuietUntil !== null && now < worker.answerQuietUntil)) {
+        worker.answerQuietUntil = now + this.answerQuietMs;
+      }
+    }
     return true;
   }
 
@@ -1601,6 +1620,7 @@ export class WorkerManager {
             commandInjected: false,
             lastOutputAt: null,
             lastHumanInputAt: null,
+            answerQuietUntil: null,
             postInjectionOutputWaiters: new Set(),
             mcpToken: null,
             promptFile: null,
