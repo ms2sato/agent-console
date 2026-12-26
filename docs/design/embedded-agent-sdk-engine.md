@@ -91,6 +91,36 @@ Shutdown mirrors the same shape: `dispose()` is called iff `kind === 'claude-sdk
 
 No wire change accompanies this split: `engine` literals are unchanged, no schema is touched.
 
+### 3.4 Which Claude Code binary runs
+
+The SDK is a library that starts a separate Claude Code program. This engine runs **the Claude Code that the executing account already has installed** (owner decision, 2026-12-26, Issue [#2535](https://github.com/ms2sato/agent-console/issues/2535)), the same program its terminal agent runs. The server ships no copy of it, and nothing is fetched at run time: the loop process is started with `bun --no-install`.
+
+**Resolver.** One function in `packages/embedded-agent/src/`, run by the loop, which already runs as the executing user. No shell. In order:
+
+1. `<home>/.local/bin/claude`, if after following links it is an executable regular file;
+2. else the first `claude` in `PATH` that is one, looking at **absolute** `PATH` entries only. Relative and empty entries are skipped: they would be resolved against the working directory.
+
+The resolved path is always passed as `Options.pathToClaudeCodeExecutable`. The SDK's own lookup is never used.
+
+**Version floor.** At every engine construction (first start and resume) the loop runs `<path> --version` with no shell, a 5 second limit and the home directory as working directory, parses the leading `major.minor.patch`, and compares it, as three numbers, with the SDK's declared `claudeCodeVersion`. Older is refused; equal or newer runs. The declared version is a constant in the source (a bundle has no `package.json` at run time), pinned by a test against the installed SDK's `package.json`. One log line per activation carries the declared and the found version, and nothing else.
+
+**No ceiling, no fallback, no override.** A newer version is not refused because an upper bound would break every account whose installation updates itself, on a day no one chose. There is no setting that selects the path: a selectable path is a way to run an arbitrary binary. No operation is added on any surface: which Claude Code the SDK engine runs is decided only in the loop's resolver; no UI, MCP tool, REST route or agent-definition field selects it.
+
+**Refusals.** Shown as the text alone on the worker's error surface (every other construction failure keeps its `SDK engine construction failed:` prefix). None of them carries a path or an account name.
+
+| Case | Text |
+|---|---|
+| None found | `Claude Code is not installed for this account. Install it, then start the agent again.` |
+| Older than the floor | `The installed Claude Code (<found>) is older than this server supports (<needed> or newer). Update it, then start the agent again.` |
+| Version unreadable (non-zero exit, timeout, no parse) | `The version of the installed Claude Code could not be read. Update or reinstall it, then start the agent again.` |
+
+The `openai-api` engine does not call the resolver.
+
+**Known risks.**
+
+- A Claude Code update can change or break this engine for one account without a deploy. The premises in §5 record the version each was measured with.
+- "The same one its terminal agent runs" holds in the usual setup, with two exceptions. The loop's `PATH` differs from an interactive terminal's: under elevation it comes from a non-interactive login shell (an entry added only in `.bashrc`, as some version managers do, is not seen), and in single-user mode it is the server's `PATH`. And `<home>/.local/bin/claude` wins over a different `claude` earlier in `PATH`.
+
 ## 4. Compatibility matrix — subsystem × engine
 
 The recorded #1 bug source in this codebase is the partially-transplanted mechanism. The SDK owns the loop, tools, session persistence, and context compaction — colliding with subsystems the native engine built its own machinery for. Every row below is a decision; none is inherited. Values: **mapped** (same contract, different mechanism), **reimplemented** (same outcome, new mechanism), **accepted-divergence** (differs visibly; owner-accepted), **disabled** (off in this engine, with the consequence stated).
@@ -453,6 +483,33 @@ Per the premise-naming discipline; each entry names what the design cannot survi
 - **PS16 — `${VAR}` in an MCP server config expands at connection time for `env`, `headers` and `url`, and does NOT expand for `args` — identically on the explicit-option path and the `.mcp.json` path. VERIFIED on both paths** (2026-09-20, #1781 arms G (twice, both paths, `args` literal), G2 (explicit path) and G3 (`.mcp.json` path): `env` value returned by the fixture, `headers` captured by the stand-in, `url` connected to the real port, same-run control held in each; SDK `0.3.238`). This contradicts the Claude Code docs' unqualified "expanded at connection time" for `args`. §4.5's D-F rests on it: tokens go in `env`/`headers`; an `args` placeholder needs our substitution or a rule against it. Re-verify on every SDK bump — a build that starts expanding `args` changes nothing for correctness but makes the substitution rule redundant; a build that stops expanding `env`/`headers` breaks D-F.
 - **H1 (hazard) — memory cost** is §1.1's measured trade; any future claim of SDK-mode memory *savings* is false until re-measured.
 - **H2 (hazard) — transport settle race**: calling `getContextUsage()` immediately after a turn's `result` intermittently broke the transport (`ProcessTransport is not ready for writing`); ~300–500 ms of settle fixed it reliably. Encode as **retry-with-settle, not a bare sleep**, and re-verify on every SDK upgrade — this is an empirical workaround for observed 2.1.233 behavior, not a documented contract (see the version-naming correction in §5).
+
+**CLI version of each premise (Issue [#2535](https://github.com/ms2sato/agent-console/issues/2535)).** The engine now runs the account's installed Claude Code (§3.4), so a premise holds for the version it was measured with, not for whatever an account has. Until then the SDK's own binary ran unless a path was given, so where an entry above names only an SDK version, the CLI is that SDK's (`0.3.226` carried `2.1.226`-line binaries, `0.3.233` carried `2.1.233`, `0.3.238` carries `2.1.238`) — inferred from the pin, not recorded at measurement time.
+
+| Premise | Measured with (CLI) |
+|---|---|
+| PS1, PS2, H2 | 2.1.233, re-probed on the SDK `0.3.238` binary (2.1.238) |
+| PS3 | 2.1.233, re-probed on 2.1.238 |
+| PS4–PS8, PS10–PS16 | 2.1.238 (SDK `0.3.238`) |
+| PS9 | recorded as 2.1.260 |
+| §5.2 (type surface vs catalog) | 2.1.238 |
+
+**Measurement against an installed 2.1.358 (2026-12-26, SDK `0.3.238`, `claude-haiku-4-5`, aarch64, single user).** A = the SDK's own binary (2.1.238), B = the installed CLI passed by `pathToClaudeCodeExecutable`.
+
+| Item | A | B |
+|---|---|---|
+| Tool call | pass | pass |
+| This project's MCP servers and a tool call on them | pass | pass |
+| `canUseTool` (allow and deny) | pass | pass |
+| Production `PreToolUse` Bash gate, stub probe P1–P5 | pass | pass |
+| Interrupt mid-turn | pass (2/2) | pass (2/2) |
+| Resume, same version | pass | pass |
+| Resume, across versions | A→B pass | B→A pass |
+| Compaction | pass | pass |
+| Protocol (unknown message types, non-JSON lines, SDK error replies) | none | none |
+| Sandbox | see below | B denies more by default |
+
+With the sandbox enabled and no rule of ours, B already denies reading a file under `$HOME/.ssh` and writing a linked worktree's `.git` redirect file from a subdirectory; A allows both. With this project's sandbox configuration both deny the same things. **Not measured:** the elevated multi-user spawn, and any CLI version other than these two.
 
 **Correction trail — H2 (Issue #1338 SDK bump re-verification, 2026-08-28):** re-probing this hazard surfaced a methodology gap, not (necessarily) a version-specific behavior change. A probe that ends its `for await` loop on the turn's `result` message (via `break`) — which does NOT match production's `consumeLoop` (`sdk-engine.ts`), which never breaks and keeps iterating for the life of the session — reproduces "ProcessTransport is not ready for writing" on every attempt, indefinitely (12 retries over 3.3s, still failing), on BOTH `0.3.226` and `0.3.238` alike. Breaking a `for await` early on an async generator invokes the generator's `return()`, and `Query extends AsyncGenerator`; this is a plausible mechanism for why an early-breaking probe would observe a permanently-wedged transport regardless of SDK version. A second probe, corrected to match production's exact sequential await chain (poll `getContextUsage()` from a call awaited *inside* the still-live `for await` body, exactly as `handleResult` does), reproduced the race ZERO times: 5/5 trials on `0.3.238` with a plain-text turn (attempt 1 succeeded at t+0-1ms), 10/10 trials on `0.3.238` with a Bash-tool-call-bearing turn (attempt 1 succeeded at t+238-282ms), and 5/5 trials on `0.3.226` run as a same-methodology control (attempt 1 succeeded at t+0ms). **Epistemic status change, not a design change:** the original 2026-08-17 probe script is not preserved in this repository, so whether it shared the early-break artifact discovered here cannot be determined — this downgrades H2 from "an observed intermittent race, reliably fixed by ~300-500ms settle" to "an observation whose reproduction conditions are no longer known with confidence." This downgrade is itself the record a future re-prober needs — a probe that terminates iteration early on `result` is a plausible false-positive generator for this exact hazard, independent of the SDK version under test. **This finding does not change the code.** The retry-with-settle mechanism remains in place as a cheap, harmless defensive measure — exactly the "an SDK upgrade that removes the race makes the retry a no-op" outcome §7's verification floor already anticipated. `CONTEXT_USAGE_SETTLE_DELAY_MS`/`CONTEXT_USAGE_MAX_ATTEMPTS` are unchanged. Both probes that produced this finding are preserved and re-runnable: `scripts/smoke/probe-sdk-h2-transport-settle.ts` (production-faithful) and `scripts/smoke/probe-sdk-h2-transport-settle-negative-control.ts` (the early-break artifact demonstration) — a future re-prober should not repeat this PR's mistake of describing findings without preserving what produced them.
 

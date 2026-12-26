@@ -67,6 +67,10 @@ The diagram shows the two terminal-based worker types; git-diff and embedded-age
 
   `scripts/check-bun-version.mjs` is wired as a `preinstall` hook and hard-fails on older Bun, so the requirement is enforced rather than advisory. The floor is set by two features: `Bun.Terminal` (used by the server, 1.3.5+) and `minimumReleaseAge` (the supply-chain age gate, 1.3.0+); the higher of the two wins. See [Supply Chain Security](#supply-chain-security) for the age gate details.
 
+- [Claude Code](https://claude.ai/code), for the experimental embedded agent's Claude engine
+
+  The engine runs the Claude Code installed for the account the agent runs as (the shared account included, for a shared session): `~/.local/bin/claude`, or the first `claude` on an absolute `PATH` entry. No copy ships with Agent Console and none is fetched at run time. A version older than the one the bundled Claude Agent SDK declares is refused with a message on the worker. See [docs/design/embedded-agent-sdk-engine.md](docs/design/embedded-agent-sdk-engine.md#34-which-claude-code-binary-runs).
+
 ## Development
 
 ### Setup
