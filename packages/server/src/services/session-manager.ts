@@ -33,7 +33,7 @@ import type {
   RestoreInfo,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import { WorkerManager } from './worker-manager.js';
+import { WorkerManager, type InputOrigin } from './worker-manager.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
@@ -186,6 +186,16 @@ export interface WebSocketCallbacks {
 }
 
 const logger = createLogger('session-manager');
+
+/** A notice typed this soon after its worker left `asking` is logged. */
+const NOTICE_AFTER_ASKING_LOG_WINDOW_MS = 10_000;
+
+/** When the terminal last printed or a person last wrote to it; null when neither happened. */
+function lastTerminalActivityAt(worker: InternalAgentWorker): number | null {
+  const { lastOutputAt, lastHumanInputAt } = worker;
+  if (lastOutputAt === null) return lastHumanInputAt;
+  return lastHumanInputAt === null ? lastOutputAt : Math.max(lastOutputAt, lastHumanInputAt);
+}
 
 const BARE_SOURCE_REPOSITORY_MESSAGE =
   'a bare source repository has no working tree; open a session on a worktree';
@@ -587,6 +597,8 @@ export class SessionManager {
   private readonly waitingAgentPtys = new WeakSet<object>();
   /** The agent workers whose terminal shows a question or a permission prompt. */
   private readonly askingAgentWorkers = new WeakSet<object>();
+  /** When each agent worker last left `asking`; read only to log a notice typed soon after. */
+  private readonly leftAskingAt = new WeakMap<object, number>();
   private readonly idleGate: NotificationIdleGateOptions;
 
   /** The live session objects whose resume flush has begun (it releases that session's resume hold itself). */
@@ -749,7 +761,7 @@ export class SessionManager {
           spawnPty: (request) => userMode.spawnPty(request),
           getPathResolver: (session) => this.getPathResolverForSession(session),
           waitForWorkerReady: (sessionId, workerId) => this.waitForWorkerReady(sessionId, workerId),
-          writeInput: (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data),
+          writeInput: (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data, 'server'),
           broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
         })
       : null;
@@ -780,9 +792,9 @@ export class SessionManager {
           neverEvictFrom: CONVERSION_SENDER,
           retry: options.notificationRetry,
           idleGate: this.idleGate,
-          lastOutputAt: (sessionId, workerId) => {
+          lastActivityAt: (sessionId, workerId) => {
             const worker = this.sessions.get(sessionId)?.workers.get(workerId);
-            return worker?.type === 'agent' ? worker.lastOutputAt : null;
+            return worker?.type === 'agent' ? lastTerminalActivityAt(worker) : null;
           },
           submitSettleMs: this.submitSettleMs,
         })
@@ -794,7 +806,10 @@ export class SessionManager {
       const worker = this.sessions.get(sessionId)?.workers.get(workerId);
       if (worker) {
         if (state === 'asking') this.askingAgentWorkers.add(worker);
-        else if (this.askingAgentWorkers.delete(worker)) this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+        else if (this.askingAgentWorkers.delete(worker)) {
+          this.leftAskingAt.set(worker, Date.now());
+          this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+        }
       }
       this.globalActivityCallback?.(sessionId, workerId, state);
     });
@@ -1505,7 +1520,7 @@ export class SessionManager {
         const current = this.getWorker(sessionId, workerId);
         const pty = current && 'pty' in current ? current.pty : null;
         if (tookText !== null && pty !== tookText) return false;
-        const written = this.writeWorkerInput(sessionId, workerId, data);
+        const written = this.writeWorkerInput(sessionId, workerId, data, 'server');
         if (written) tookText ??= pty;
         return written;
       };
@@ -1525,10 +1540,11 @@ export class SessionManager {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
         opts.onEnterPending?.(enterAttempted);
+        this.logNoticeSoonAfterAsking(sessionId, workerId);
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
-            this.writeWorkerInput(sessionId, workerId, buildReplyInstructions(opts.replyToSessionId));
+            this.writeWorkerInput(sessionId, workerId, buildReplyInstructions(opts.replyToSessionId), 'server');
           } catch (notifyErr) {
             logger.warn({ sessionId, workerId, err: notifyErr }, 'Reply instructions write failed');
           }
@@ -3058,8 +3074,8 @@ export class SessionManager {
   }
 
   /** Write input data to a worker's PTY. */
-  writeWorkerInput(sessionId: string, workerId: string, data: string): boolean {
-    return this.workerLifecycleManager.writeWorkerInput(sessionId, workerId, data);
+  writeWorkerInput(sessionId: string, workerId: string, data: string, origin?: InputOrigin): boolean {
+    return this.workerLifecycleManager.writeWorkerInput(sessionId, workerId, data, origin);
   }
 
   /** Whether a server notification for the worker is stored instead of typed. */
@@ -3180,8 +3196,19 @@ export class SessionManager {
     if (worker.activityState === 'asking') return 'asking';
     if (worker.activityDetector?.isUserTyping()) return 'human-typing';
     // The activity state reads `idle` through a slow stream of output, so quiet is measured on the output itself.
-    const quiet = worker.lastOutputAt === null || Date.now() - worker.lastOutputAt >= this.idleGate.quietMs;
+    // A person's input counts too: Enter or Esc on a prompt leaves `asking` before the next screen is painted.
+    const lastActivityAt = lastTerminalActivityAt(worker);
+    const quiet = lastActivityAt === null || Date.now() - lastActivityAt >= this.idleGate.quietMs;
     return quiet ? 'go' : 'busy';
+  }
+
+  private logNoticeSoonAfterAsking(sessionId: string, workerId: string): void {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    const leftAt = worker ? this.leftAskingAt.get(worker) : undefined;
+    if (leftAt === undefined) return;
+    const msSinceAsking = Date.now() - leftAt;
+    if (msSinceAsking > NOTICE_AFTER_ASKING_LOG_WINDOW_MS) return;
+    logger.info({ sessionId, workerId, msSinceAsking }, 'Typed a notice soon after the worker left asking');
   }
 
   /**

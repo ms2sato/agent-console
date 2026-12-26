@@ -75,7 +75,7 @@ export const NOTIFICATION_RETRY_DEFAULTS = {
 
 /**
  * The idle gate for notices typed into an agent terminal. The terminal is quiet, and takes a notice, once
- * it has printed nothing for `quietMs`. A notice held because the agent is busy or a human is typing is
+ * it has printed nothing, and no person has written to it, for `quietMs`. A notice held because the agent is busy or a human is typing is
  * typed anyway once it was recorded `maxWaitMs` ago; one held because the agent is asking has no bound.
  * See docs/design/session-pause-resume.md, "Idle gate for agent terminals".
  */

@@ -320,6 +320,9 @@ export type GlobalWorkerExitCallback = (
  */
 export type OnInitialPromptInjectedCallback = (sessionId: string, workerId: string) => void;
 
+/** Who wrote the input: a person, or the server on its own. */
+export type InputOrigin = 'human' | 'server';
+
 /**
  * Session info for notification events.
  * Minimal interface to avoid circular dependency with InternalSession.
@@ -446,6 +449,7 @@ export class WorkerManager {
       postInjectionOutputBytes: 0,
       commandInjected: false,
       lastOutputAt: null,
+      lastHumanInputAt: null,
       postInjectionOutputWaiters: new Set(),
       connectionCallbacks: new Map(),
       mcpToken: null,
@@ -966,6 +970,7 @@ export class WorkerManager {
       worker.postInjectionOutputBytes = 0;
       worker.commandInjected = false;
       worker.lastOutputAt = null;
+      worker.lastHumanInputAt = null;
 
       // Set initial activity state to match ActivityDetector's initial state ('idle').
       // The onStateChange callback only fires on state *changes*, not on initialization,
@@ -1512,22 +1517,24 @@ export class WorkerManager {
   }
 
   /**
-   * Write input data to a worker's PTY.
+   * Write input data to a worker's PTY. `origin` is `server` for text the server types on its own
+   * (notices), which does not count as a person's input.
    */
-  writeInput(worker: InternalPtyWorker, data: string): boolean {
+  writeInput(worker: InternalPtyWorker, data: string, origin: InputOrigin = 'human'): boolean {
     if (!worker.pty) {
       logger.warn({ workerId: worker.id }, 'Cannot write input: worker PTY is not active');
       return false;
     }
 
     // Handle activity detection for agent workers
+    const isFocusEvent = data === '\x1b[I' || data === '\x1b[O';
     let typed = false;
     if (worker.type === 'agent' && worker.activityDetector) {
       if (data.includes('\r')) {
         worker.activityDetector.clearUserTyping(false);
       } else if (data === '\x1b') {
         worker.activityDetector.clearUserTyping(true);
-      } else if (data === '\x1b[I' || data === '\x1b[O') {
+      } else if (isFocusEvent) {
         // Ignore focus events
       } else {
         typed = true;
@@ -1537,6 +1544,7 @@ export class WorkerManager {
     worker.pty.write(data);
     // Marked only once written: text that never reached the terminal is not typing, and no Enter would end it.
     if (typed && worker.type === 'agent') worker.activityDetector?.setUserTyping();
+    if (worker.type === 'agent' && origin === 'human' && !isFocusEvent) worker.lastHumanInputAt = Date.now();
     return true;
   }
 
@@ -1592,6 +1600,7 @@ export class WorkerManager {
             postInjectionOutputBytes: 0,
             commandInjected: false,
             lastOutputAt: null,
+            lastHumanInputAt: null,
             postInjectionOutputWaiters: new Set(),
             mcpToken: null,
             promptFile: null,

@@ -634,6 +634,11 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         // Decided: what a person sends is typed again.
         expect(await h.manager.sendMessage(session.id, null, workerId, 'typed after the decision')).not.toBeNull();
         expect(pty.writtenData.join('')).toContain('typed after the decision');
+        // Once that message's Enter is out, forget it: what follows is typed by the server alone.
+        await until(() => pty.writtenData.at(-1) === '\r');
+        const worker = h.manager.getWorker(session.id, workerId);
+        if (worker?.type !== 'agent') throw new Error('not an agent worker');
+        worker.lastHumanInputAt = null;
 
         ready(pty);
         await until(() => pauses.waiting.length === 1);
@@ -660,6 +665,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(readLive).not.toHaveBeenCalled();
       // The stubbed pauses did not wait out the last replay's Enter; until it is written the terminal looks typed into.
       await until(() => pty.writtenData.at(-1) === '\r');
+      const replayedInto = h.manager.getWorker(session.id, workerId);
+      expect(replayedInto?.type === 'agent' && replayedInto.lastHumanInputAt).toBeNull();
       for (const params of [timerParams('ONE'), message('TWO'), timerParams('THREE')]) {
         await h.manager.deliverWorkerNotification(session.id, workerId, params);
       }

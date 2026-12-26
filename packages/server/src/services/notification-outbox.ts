@@ -70,8 +70,8 @@ export interface NotificationOutboxDeps {
   isPtyAttached: (sessionId: string, workerId: string) => boolean;
   /** Asked about a PTY worker whose terminal is attached. */
   typingGate: (sessionId: string, workerId: string) => TypingGate;
-  /** When the worker's terminal last printed; null when it has not. */
-  lastOutputAt: (sessionId: string, workerId: string) => number | null;
+  /** When the worker's terminal last printed or a person last wrote to it; null when neither happened. */
+  lastActivityAt: (sessionId: string, workerId: string) => number | null;
   /** The row's owner of a never-evicted sender (see the repository's `insert`). */
   neverEvictFrom?: string;
   retry?: NotificationRetryOptions;
@@ -317,13 +317,13 @@ export class NotificationOutbox {
   }
 
   /**
-   * When to ask the gate again: when the output will have been quiet long enough. Output that arrived
-   * meanwhile moves that time, and the drain at it arms the next one. A typing window can outlast the
+   * When to ask the gate again: when the terminal will have been quiet long enough. Output or input that
+   * arrived meanwhile moves that time, and the drain at it arms the next one. A typing window can outlast the
    * quiet time; nothing reports its end, so it is asked about again one quiet time later.
    */
   private nextGateCheckAt(sessionId: string, workerId: string, gate: 'busy' | 'human-typing'): number {
-    const lastOutputAt = this.deps.lastOutputAt(sessionId, workerId);
-    const quietAt = (lastOutputAt ?? Date.now()) + this.idleGate.quietMs;
+    const lastActivityAt = this.deps.lastActivityAt(sessionId, workerId);
+    const quietAt = (lastActivityAt ?? Date.now()) + this.idleGate.quietMs;
     return gate === 'human-typing' ? Math.max(quietAt, Date.now() + this.idleGate.quietMs) : quietAt;
   }
 

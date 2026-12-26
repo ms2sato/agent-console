@@ -182,6 +182,7 @@ export function buildInternalAgentWorker(
     postInjectionOutputBytes: 0,
     commandInjected: false,
     lastOutputAt: null,
+    lastHumanInputAt: null,
     postInjectionOutputWaiters: new Set(),
     mcpToken: null,
     promptFile: null,

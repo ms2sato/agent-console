@@ -24,7 +24,7 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
-import { NotificationOutbox } from '../notification-outbox.js';
+import { NotificationOutbox, type NotificationOutboxDeps } from '../notification-outbox.js';
 import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
 import { toOnceDeliveryOutcome } from '../../lib/timer-delivery-outcome.js';
 
@@ -875,7 +875,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         workerKind: () => 'pty',
         isPtyAttached: () => true,
         typingGate: () => 'go',
-        lastOutputAt: () => null,
+        lastActivityAt: () => null,
         submitSettleMs: 0,
       });
       const submit = () => outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams('OWNS') });
@@ -1589,6 +1589,119 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(await rowsOf(session.id)).toHaveLength(1);
     });
 
+    const humanInputAtOf = (manager: SessionManager, sessionId: string, workerId: string) => {
+      const worker = manager.getWorker(sessionId, workerId);
+      if (worker?.type !== 'agent') throw new Error('not an agent worker');
+      return worker.lastHumanInputAt;
+    };
+
+    // Both keys clear the typing flag and leave `asking` at once, before the next screen is painted.
+    it.each([['Enter', '\r'], ['Esc', '\x1b']])(
+      '%s in asking with old output types nothing in the same tick, and the notice goes out 2 s later',
+      async (_name, key) => {
+        const { manager, session, agent, pty } = await started({ idleGate: 'production' });
+        await makeAsking(manager, session.id, agent.id, pty);
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_KEY'));
+        await settle(2_100);
+
+        const deps = (outboxOf(manager) as unknown as { deps: NotificationOutboxDeps }).deps;
+        const gateSpy = spyOn(deps, 'typingGate');
+        const pressedAt = Date.now();
+        manager.writeWorkerInput(session.id, agent.id, key);
+        expect(stateOf(manager, session.id, agent.id)).toBe('idle');
+        expect(allWrites()).not.toContain('action=AFTER_KEY');
+        await settle(1_500);
+        expect(allWrites()).not.toContain('action=AFTER_KEY');
+
+        // The timed retry of this fixture is far beyond the test: the outbox re-checks on its own.
+        await until(() => allWrites().includes('action=AFTER_KEY'), 300);
+        expect(Date.now() - pressedAt).toBeGreaterThanOrEqual(2_000);
+        // One check at the kick and one when the timer is due (a timer may fire a moment early): no spinning.
+        expect(gateSpy.mock.calls.length).toBeLessThanOrEqual(4);
+      },
+      15_000,
+    );
+
+    // These keys do not leave `asking`, so that rule is what holds the notice. What the key adds is the
+    // record of a person's input, which Enter or Esc alone would not show for them.
+    it.each([['an arrow key', '\x1b[B'], ['a typed character', 'y']])(
+      '%s in asking is recorded as a person\'s input, and nothing is typed',
+      async (_name, key) => {
+        const { manager, session, agent, pty } = await started();
+        await makeAsking(manager, session.id, agent.id, pty);
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('MENU'));
+        expect(humanInputAtOf(manager, session.id, agent.id)).toBeNull();
+
+        manager.writeWorkerInput(session.id, agent.id, key);
+        outboxOf(manager).kick(session.id, agent.id);
+        await settle(100);
+
+        expect(humanInputAtOf(manager, session.id, agent.id)).not.toBeNull();
+        expect(stateOf(manager, session.id, agent.id)).toBe('asking');
+        expect(allWrites()).not.toContain('action=MENU');
+      },
+    );
+
+    it('a person\'s Enter holds a busy-bound notice only until 120 s', async () => {
+      setSystemTime(new Date(T0));
+      const { manager, session, agent, control, pty } = await started({ idleGate: { quietMs: 600_000 } });
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('BOUND_INPUT'));
+      control.giveBack();
+
+      setSystemTime(new Date(T0 + 120_000));
+      manager.writeWorkerInput(session.id, agent.id, '\r');
+      outboxOf(manager).kick(session.id, agent.id);
+
+      await until(() => pty.writtenData.join('').includes('action=BOUND_INPUT'));
+    });
+
+    it('what the server types is not a person\'s input; a keystroke and a panel message are, a focus event is not', async () => {
+      const { manager, session, agent } = await started();
+
+      await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/a.md'), { replyToSessionId: session.id });
+      await settle(200);
+      manager.writeWorkerInput(session.id, agent.id, '\x1b[I');
+      manager.writeWorkerInput(session.id, agent.id, '\x1b[O');
+      expect(humanInputAtOf(manager, session.id, agent.id)).toBeNull();
+
+      await manager.sendMessage(session.id, null, agent.id, 'from the panel');
+      const afterPanel = humanInputAtOf(manager, session.id, agent.id);
+      expect(afterPanel).not.toBeNull();
+      // Its delayed Enter is a person's input too.
+      await until(() => humanInputAtOf(manager, session.id, agent.id)! > afterPanel!);
+    });
+
+    it('logs one line for a notice typed within 10 s after the worker left asking, and none later', async () => {
+      const { manager, session, agent, pty } = await started();
+      const infoSpy = spyOn(rootLogger, 'info');
+      const lines = () =>
+        infoSpy.mock.calls.filter((c) => String(c[1]) === 'Typed a notice soon after the worker left asking');
+      try {
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEVER_ASKED'));
+        expect(lines()).toHaveLength(0);
+
+        await makeAsking(manager, session.id, agent.id, pty);
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SOON'));
+        manager.writeWorkerInput(session.id, agent.id, '\r');
+        await until(() => allWrites().includes('action=SOON'));
+
+        expect(lines()).toHaveLength(1);
+        const fields = lines()[0][0] as unknown as Record<string, unknown>;
+        expect(Object.keys(fields).sort()).toEqual(['msSinceAsking', 'sessionId', 'workerId']);
+        expect(fields).toMatchObject({ sessionId: session.id, workerId: agent.id });
+        expect(fields.msSinceAsking).toBeLessThanOrEqual(10_000);
+
+        await settle(200);
+        setSystemTime(new Date(Date.now() + 10_001));
+        await manager.deliverWorkerNotification(session.id, agent.id, timerParams('LATER'));
+        await until(() => allWrites().includes('action=LATER'));
+        expect(lines()).toHaveLength(1);
+      } finally {
+        infoSpy.mockRestore();
+      }
+    });
+
     it('no retry state outlives dispose, worker deletion or session deletion for a held notice', async () => {
       for (const end of ['dispose', 'worker', 'session'] as const) {
         const { manager, session, agent, pty } = await started({ idleGate: { quietMs: 600_000 } });
@@ -1713,6 +1826,17 @@ describe('notification outbox: the live path of the delivery seam', () => {
           clearSpy.mockRestore();
         }
       }
+    });
+
+    it('the Enter of a notice is not a person\'s input: the next notice is not held for the quiet time', async () => {
+      const { manager, session, agent, fromA } = await twoWaitingRows({ submitSettleMs: 20, quietMs: 600 });
+      const enteredAt = Date.now();
+
+      await until(() => fromA().includes('B'));
+
+      expect(Date.now() - enteredAt).toBeLessThan(500);
+      const worker = manager.getWorker(session.id, agent.id);
+      expect(worker?.type === 'agent' && worker.lastHumanInputAt).toBeNull();
     });
 
     it('two waiting rows are written text, Enter, text, Enter', async () => {

@@ -187,6 +187,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
   commandInjected: boolean;
   /** `Date.now()` of the latest post-injection output chunk; null until one arrives. */
   lastOutputAt: number | null;
+  /** `Date.now()` of the latest input a person wrote (keystroke or panel message); null until one arrives. */
+  lastHumanInputAt: number | null;
   /** Called after each post-injection chunk and when the PTY exits; fed to readiness waiters. */
   postInjectionOutputWaiters: Set<() => void>;
   /**
