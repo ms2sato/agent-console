@@ -16,8 +16,8 @@
  * first screen was measured once by hand on 2026-12-27: 1850 bytes at 120x30.
  * No prompt is sent; nothing is billed.
  *
- * Exit: 0 the floor was reached when the terminal became ready, 1 it was not
- * (the quiet path or the cap decided), 2 it could not run or the CLI did not
+ * Exit: 0 the floor was reached and the terminal settled, 1 the quiet path or
+ * the cap decided, 2 it could not run or the CLI did not
  * rest at its prompt (onboarding, a dialog).
  */
 import './_env.js';
@@ -93,13 +93,16 @@ async function main(): Promise<number> {
     const workerId = session.workers.find((w) => w.type === 'agent')?.id;
     if (!workerId) throw new Error('the session has no agent worker');
 
+    const waitStartedAt = Date.now();
     await ctx.sessionManager.waitForWorkerReady(session.id, workerId);
+    // The wait does not say how it ended. Its cap counts from the start of the wait; a timer may fire a little early.
+    const capped = Date.now() - waitStartedAt >= WORKER_READY_CAP_MS - 100;
     const worker = ctx.sessionManager.getWorker(session.id, workerId);
     if (worker?.type !== 'agent' || worker.commandInjectedAt === null) throw new Error('the agent command was not typed');
     const bytes = worker.postInjectionOutputBytes;
     const afterTypedMs = Date.now() - worker.commandInjectedAt;
     const overFloor = bytes >= WORKER_READY_MIN_OUTPUT_BYTES;
-    const path_ = overFloor ? 'fast (output floor, then settle time)' : afterTypedMs >= WORKER_READY_CAP_MS ? 'cap' : 'quiet (under the floor)';
+    const path_ = capped ? 'cap (never quiet for long enough)' : overFloor ? 'fast (output floor, then settle time)' : 'quiet (under the floor)';
     console.log(`ready ${afterTypedMs} ms after the command was typed, with ${bytes} bytes (floor ${WORKER_READY_MIN_OUTPUT_BYTES})`);
     console.log(`deciding path: ${path_}`);
     const screen = startupScreen(worker.outputBuffer);
@@ -108,7 +111,7 @@ async function main(): Promise<number> {
       return 2;
     }
     console.log('This is a logged-out CLI. A logged-in first screen was measured once by hand on 2026-12-27: 1850 bytes.');
-    return overFloor ? 0 : 1;
+    return overFloor && !capped ? 0 : 1;
   } catch (err) {
     console.error('cannot run:', err);
     return 2;
