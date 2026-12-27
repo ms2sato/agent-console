@@ -618,7 +618,7 @@ describe('MCP Server Tools', () => {
       deferredNotificationRepository: deferredRepository,
       // Resolve the agent-worker output-quiet gate immediately so the resume
       // digest does not wait on real output/settle timers.
-      readiness: { minOutputBytes: 0, settleMs: 1, capMs: 50 },
+      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 50 },
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       sessionRepository,

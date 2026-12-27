@@ -73,6 +73,7 @@ import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
+import { msUntilReady, underFloor, type ReadinessRule } from './worker-readiness.js';
 import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 import {
   NotificationOutbox,
@@ -265,18 +266,19 @@ async function defaultPathExists(path: string): Promise<boolean> {
 }
 
 /**
- * Agent-worker readiness gate constants (see {@link SessionManager.waitForWorkerReady}).
- * The floor must stay well above the shell's echo of the typed command and below the
- * agent's first frame; the settle window must exceed the longest silent pause a
- * starting TUI makes. Revisit together with a shared "TUI at prompt" detector.
+ * Agent-worker readiness gate constants (the rule is {@link msUntilReady}).
+ * The floor is only a fast path, between the shell's echo of the typed command and an
+ * agent's first screen. Measured on 2026-12-27 at 120x30: 217 bytes for the echo alone;
+ * 1850 for a logged-in Claude Code at its prompt, 1952 and 1962 logged out, 1363 for its
+ * folder-trust question. An agent under the floor is ready after the longer quiet time.
+ * Revisit together with a shared "TUI at prompt" detector.
  */
-export const WORKER_READY_MIN_OUTPUT_BYTES = 2048;
+export const WORKER_READY_MIN_OUTPUT_BYTES = 1024;
 export const WORKER_READY_SETTLE_MS = 3000;
+export const WORKER_READY_QUIET_UNDER_FLOOR_MS = 10_000;
 export const WORKER_READY_CAP_MS = 60_000;
 
-export interface WorkerReadinessConfig {
-  minOutputBytes: number;
-  settleMs: number;
+export interface WorkerReadinessConfig extends ReadinessRule {
   capMs: number;
 }
 
@@ -592,6 +594,8 @@ export class SessionManager {
   /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
   private readonly readyAgentPtys = new WeakSet<object>();
   private readonly waitingAgentPtys = new WeakSet<object>();
+  /** Terminals already logged as ready under the output floor. */
+  private readonly underFloorLoggedPtys = new WeakSet<object>();
   /** The agent workers whose terminal shows a question or a permission prompt. */
   private readonly askingAgentWorkers = new WeakSet<object>();
   /** When each agent worker last left `asking`: the bound of a held notice counts from it. */
@@ -741,6 +745,7 @@ export class SessionManager {
     this.readiness = {
       minOutputBytes: options.readiness?.minOutputBytes ?? WORKER_READY_MIN_OUTPUT_BYTES,
       settleMs: options.readiness?.settleMs ?? WORKER_READY_SETTLE_MS,
+      quietUnderFloorMs: options.readiness?.quietUnderFloorMs ?? WORKER_READY_QUIET_UNDER_FLOOR_MS,
       capMs: options.readiness?.capMs ?? WORKER_READY_CAP_MS,
     };
     this.todoRepository = options.todoRepository ?? null;
@@ -1134,20 +1139,20 @@ export class SessionManager {
    *
    * - `terminal`, `embedded-agent` and any other non-`agent` type: immediately (a
    *   shell has no prompt to wait for; an embedded agent queues input).
-   * - `agent` (PTY): output-quiet readiness, agent-agnostic. Resolves when ALL hold:
-   *   (a) the command was typed into the login shell (`commandInjection`);
-   *   (b) at least `minOutputBytes` of output arrived after that; (c) `settleMs`
-   *   have passed since the last output chunk. Or the cap (`capMs`) elapsed: a warn
+   * - `agent` (PTY): output-quiet readiness, agent-agnostic. Resolves once the command
+   *   was typed into the login shell (`commandInjection`) and {@link msUntilReady} says
+   *   the terminal has been quiet long enough. Or the cap (`capMs`) elapsed: a warn
    *   is logged and the promise resolves. If the PTY is gone after the injection it
-   *   resolves at once (the digest write then fails pty-inactive and is logged).
+   *   resolves at once (a deferred digest write then fails pty-inactive and is
+   *   logged; a waiting notification is not typed into the gone PTY).
    *
-   * Basis. The first post-injection chunk is the shell's echo of the typed command
-   * (tens to a few hundred bytes); the agent's own first frame comes one process
-   * startup later (box drawing and colours, kilobytes). The byte floor separates
-   * the two, so a quiet gap between the echo and the first frame cannot pass the
-   * gate. The settle window separates a frame still being drawn, or a spinner
-   * (a chunk every few tens of ms), from a prompt at rest. The activity detector
-   * is not involved: its rate threshold does not fire on a TUI's few large redraws.
+   * Basis. The fast path's byte floor keeps the short quiet time from passing in a gap
+   * between the shell's echo of the typed command and the agent's first screen (see the
+   * measured numbers at {@link WORKER_READY_MIN_OUTPUT_BYTES}); the longer quiet time
+   * covers a screen under the floor, or none. The settle window separates a frame still
+   * being drawn, or a spinner (a chunk every few tens of ms), from a prompt at rest. The
+   * activity detector is not involved: its rate threshold does not fire on a TUI's few
+   * large redraws.
    */
   async waitForWorkerReady(sessionId: string, workerId: string): Promise<void> {
     const worker = this.getWorker(sessionId, workerId);
@@ -1162,7 +1167,7 @@ export class SessionManager {
     if (this.disposed) return new Promise<'settled' | 'cap'>(() => {});
 
     const workerId = worker.id;
-    const { minOutputBytes, settleMs, capMs } = this.readiness;
+    const { capMs } = this.readiness;
 
     return new Promise<'settled' | 'cap'>((resolve) => {
       let finished = false;
@@ -1187,14 +1192,17 @@ export class SessionManager {
           finish();
           return;
         }
-        if (worker.postInjectionOutputBytes < minOutputBytes) return;
-        const quietFor = Date.now() - (worker.lastOutputAt ?? Date.now());
-        settleTimer = setTimeout(() => finish(), Math.max(0, settleMs - quietFor));
+        const waitMs = this.msUntilAgentReady(worker);
+        if (waitMs === null) return;
+        settleTimer = setTimeout(() => {
+          this.logReadyUnderFloor(sessionId, worker);
+          finish();
+        }, waitMs);
       };
       const capTimer = setTimeout(() => {
         logger.warn(
-          { sessionId, workerId, capMs, minOutputBytes, settleMs, outputBytes: worker.postInjectionOutputBytes },
-          'Agent worker was not ready before the deferred digest; proceeding',
+          { sessionId, workerId, ...this.readiness, outputBytes: worker.postInjectionOutputBytes },
+          'Agent worker was not ready before a waiting notification or the deferred digest; proceeding',
         );
         finish('cap');
       }, capMs);
@@ -1207,6 +1215,35 @@ export class SessionManager {
         evaluate();
       });
     });
+  }
+
+  /** {@link msUntilReady} for a worker's current terminal. */
+  private msUntilAgentReady(worker: InternalAgentWorker): number | null {
+    return msUntilReady({
+      injectedAt: worker.commandInjectedAt,
+      lastOutputAt: worker.lastOutputAt,
+      outputBytes: worker.postInjectionOutputBytes,
+      now: Date.now(),
+      config: this.readiness,
+    });
+  }
+
+  /** Called when a terminal is found ready: records, once per terminal, that the quiet path decided it. */
+  private logReadyUnderFloor(sessionId: string, worker: InternalAgentWorker): void {
+    const { pty, commandInjectedAt } = worker;
+    const counts = underFloor(worker.postInjectionOutputBytes, this.readiness);
+    if (pty === null || commandInjectedAt === null || counts === null) return;
+    if (this.underFloorLoggedPtys.has(pty)) return;
+    this.underFloorLoggedPtys.add(pty);
+    logger.info(
+      {
+        sessionId,
+        workerId: worker.id,
+        ...counts,
+        quietMs: Date.now() - (worker.lastOutputAt ?? commandInjectedAt),
+      },
+      'Agent terminal became ready under the output floor',
+    );
   }
 
   /**
@@ -3164,10 +3201,8 @@ export class SessionManager {
     const pty = worker.pty;
     if (pty === null) return false;
     if (this.readyAgentPtys.has(pty)) return true;
-    const { minOutputBytes, settleMs } = this.readiness;
-    // No output at all is quiet for ever; only a zero floor lets that pass.
-    const quietFor = worker.lastOutputAt === null ? Infinity : Date.now() - worker.lastOutputAt;
-    if (worker.postInjectionOutputBytes >= minOutputBytes && quietFor >= settleMs) {
+    if (this.msUntilAgentReady(worker) === 0) {
+      this.logReadyUnderFloor(sessionId, worker);
       this.readyAgentPtys.add(pty);
       return true;
     }

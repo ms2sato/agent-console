@@ -23,7 +23,7 @@ import { JobQueue } from '../../jobs/index.js';
 import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
-import type { SessionManager } from '../session-manager.js';
+import type { SessionManager, WorkerReadinessConfig } from '../session-manager.js';
 import { NotificationOutbox } from '../notification-outbox.js';
 import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
 import { toOnceDeliveryOutcome } from '../../lib/timer-delivery-outcome.js';
@@ -162,7 +162,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
 
   async function setup(
-    opts: { submitSettleMs?: number; idleGate?: { maxWaitMs?: number; quietMs?: number; answerQuietMs?: number } | 'production'; repository?: DeferredWorkerNotificationRepository; readiness?: { minOutputBytes: number; settleMs: number; capMs: number }; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
+    opts: { submitSettleMs?: number; idleGate?: { maxWaitMs?: number; quietMs?: number; answerQuietMs?: number } | 'production'; repository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
   ) {
     const loops = opts.loops ?? fakeLoops({ failSpawn: false });
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
@@ -1099,6 +1099,71 @@ describe('notification outbox: the live path of the delivery seam', () => {
       startAgent();
       await until(async () => (await rowsOf(session.id)).length === 0);
       expect(countOf(allWrites(), 'action=AGENT_C')).toBe(1);
+    });
+
+    // The quiet path: the floor is far above what these terminals print and the cap far beyond the test.
+    const QUIET = { minOutputBytes: 1000, settleMs: 5, quietUnderFloorMs: 200, capMs: 600_000 };
+
+    it('output under the floor then quiet: the notice is typed at the quiet time', async () => {
+      const { manager } = await setup({ readiness: QUIET });
+      const { session, agent } = await sessionWithAgent(manager);
+      agentPty(manager, session.id, agent.id).simulateData('x'.repeat(200));
+      const lastChunkAt = Date.now();
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('UNDER_FLOOR'))).toEqual({ ok: true, queued: true });
+      await settle(40);
+      expect(allWrites()).not.toContain('action=UNDER_FLOOR');
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=UNDER_FLOOR')).toBe(1);
+      const typed = writeLog.find((w) => w.data.includes('action=UNDER_FLOOR'))!;
+      expect(typed.at - lastChunkAt).toBeGreaterThanOrEqual(QUIET.quietUnderFloorMs - 5);
+    });
+
+    it('no output at all after the injection: the notice is typed at the quiet time', async () => {
+      const { manager } = await setup({ readiness: QUIET });
+      const startedAt = Date.now();
+      const { session, agent } = await sessionWithAgent(manager);
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('SILENT'))).toEqual({ ok: true, queued: true });
+      await settle(40);
+      expect(allWrites()).not.toContain('action=SILENT');
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(allWrites(), 'action=SILENT')).toBe(1);
+      const typed = writeLog.find((w) => w.data.includes('action=SILENT'))!;
+      expect(typed.at - startedAt).toBeGreaterThanOrEqual(QUIET.quietUnderFloorMs - 5);
+    });
+
+    it('under the floor with a chunk before the quiet time ends: the quiet time starts again', async () => {
+      const { manager } = await setup({ readiness: { ...QUIET, quietUnderFloorMs: 400 } });
+      const { session, agent } = await sessionWithAgent(manager);
+      const pty = agentPty(manager, session.id, agent.id);
+      pty.simulateData('x'.repeat(100));
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('RESTARTED'))).toEqual({ ok: true, queued: true });
+
+      await settle(250);
+      pty.simulateData('x'.repeat(100));
+      const lastChunkAt = Date.now();
+      await settle(250); // past the first quiet time, inside the second
+      expect(allWrites()).not.toContain('action=RESTARTED');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      const typed = writeLog.find((w) => w.data.includes('action=RESTARTED'))!;
+      expect(typed.at - lastChunkAt).toBeGreaterThanOrEqual(400 - 5);
+    });
+
+    it('a command that was never typed is not opened by the quiet time', async () => {
+      ptyFactory.setAutoEmitSentinel(false);
+      const { manager } = await setup({ readiness: { ...QUIET, quietUnderFloorMs: 20 } });
+      const { session, agent } = await sessionWithAgent(manager);
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NOT_TYPED'))).toEqual({ ok: true, queued: true });
+      await settle(200);
+
+      expect(allWrites()).not.toContain('action=NOT_TYPED');
+      expect(await rowsOf(session.id)).toHaveLength(1);
     });
 
     it('a terminal that was replaced while the wait ran does not open the newer one', async () => {
