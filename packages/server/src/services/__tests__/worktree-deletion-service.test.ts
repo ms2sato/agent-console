@@ -8,12 +8,14 @@ import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 // own `~/.claude` / `/etc/claude-code` state.
 import * as os from 'node:os';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { mockGit, resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import type { HookCommandResult, Worktree, Session } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 import { SessionPausingError } from '../../lib/errors.js';
+import { serverConfig } from '../../lib/server-config.js';
 import {
   hookCallerContextFromOriginSession,
   assertBashPermissionAllowed,
@@ -70,10 +72,6 @@ const mockWorktreeService = {
 // avoiding a process-global `mock.module()` of a module other test files
 // import for real (`.claude/rules/testing.md` Anti-Pattern #2).
 
-// Note: The Bun shell ($) tagged template literal cannot be reliably mocked
-// via mock.module('bun', ...). The gitStatus capture path runs a real `git -C`
-// command which will fail in test environments (directories don't exist),
-// exercising the catch branch that leaves gitStatus undefined.
 
 // Import after mocks are set up
 const {
@@ -1533,5 +1531,92 @@ describe('deleteWorktree session deletion locks', () => {
 
     expect(deps.sessionManager.killSessionWorkers.mock.calls).toEqual([['sess-1']]);
     expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+  });
+});
+
+describe('deleteWorktree: status diagnostic after a failed removal', () => {
+  let home: string;
+  let worktreePath: string;
+  let originalHome: string | undefined;
+  let originalAuthMode: typeof serverConfig.AUTH_MODE;
+
+  function setAuthMode(mode: typeof serverConfig.AUTH_MODE): void {
+    (serverConfig as { AUTH_MODE: string }).AUTH_MODE = mode;
+  }
+
+  beforeEach(() => {
+    setupMemfs();
+    resetGitMocks();
+    _getDeletionsInProgress().clear();
+    originalHome = process.env.AGENT_CONSOLE_HOME;
+    originalAuthMode = serverConfig.AUTH_MODE;
+
+    // A real repository on disk (created by a subprocess, so memfs does not
+    // apply), so that a status read of this path would succeed.
+    home = `${os.tmpdir()}/deletion-status-${crypto.randomUUID()}`;
+    process.env.AGENT_CONSOLE_HOME = home;
+    worktreePath = `${getRepositoriesDir()}/my-repo/worktrees/wt-1`;
+    const init = Bun.spawnSync(['git', 'init', '--quiet', worktreePath], {
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    expect(init.exitCode).toBe(0);
+
+    mockIsWorktreeOf.mockReset();
+    mockIsWorktreeOf.mockImplementation(() => Promise.resolve(true));
+    mockRemoveWorktree.mockReset();
+    mockRemoveWorktree.mockImplementation(() => Promise.resolve({ success: false, error: 'Permission denied' }));
+    mockGit.git.mockImplementation(() => Promise.resolve('status output'));
+  });
+
+  afterEach(() => {
+    setAuthMode(originalAuthMode);
+    if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+    else process.env.AGENT_CONSOLE_HOME = originalHome;
+    Bun.spawnSync(['rm', '-rf', home]);
+    cleanupMemfs();
+  });
+
+  function remove(requestUsername: string | null) {
+    return deleteWorktree({ repoId: 'repo-1', worktreePath, force: true, requestUsername }, createMockDeps());
+  }
+
+  it("reads the status as the requester's account", async () => {
+    setAuthMode('multi-user');
+
+    const result = await remove('alice');
+
+    expect(mockGit.git.mock.calls).toEqual([[['status'], worktreePath, undefined, 'alice']]);
+    expect(result.gitStatus).toBe('status output');
+  });
+
+  it('skips the status read in multi-user mode when there is no requester', async () => {
+    setAuthMode('multi-user');
+
+    const result = await remove(null);
+
+    expect(mockGit.git).not.toHaveBeenCalled();
+    expect(result.gitStatus).toBeUndefined();
+    expect(result.error).toBe('Permission denied');
+  });
+
+  it('reads the status directly in single-user mode when there is no requester', async () => {
+    setAuthMode('none');
+
+    const result = await remove(null);
+
+    expect(mockGit.git.mock.calls).toEqual([[['status'], worktreePath, undefined, null]]);
+    expect(result.gitStatus).toBe('status output');
+  });
+
+  it('keeps the removal error when the status read fails', async () => {
+    setAuthMode('multi-user');
+    mockGit.git.mockImplementation(() => Promise.reject(new Error('status failed')));
+
+    const result = await remove('alice');
+
+    expect(mockGit.git).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Permission denied');
+    expect(result.gitStatus).toBeUndefined();
   });
 });

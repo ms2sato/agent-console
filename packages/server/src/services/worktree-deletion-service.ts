@@ -1,7 +1,8 @@
 import { resolve as resolvePath, sep as pathSep } from 'node:path';
-import { $ } from 'bun';
 import type { HookCommandResult, Session } from '@agent-console/shared';
 import { getRepositoriesDir } from '../lib/config.js';
+import { git } from '../lib/git.js';
+import { serverConfig } from '../lib/server-config.js';
 import { SessionPausingError } from '../lib/errors.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
@@ -538,13 +539,15 @@ export async function deleteWorktree(
     const result = await worktreeService.removeWorktree(repo.path, worktreePath, force, requestUsername);
 
     if (!result.success) {
-      // Capture git status for diagnostics
+      // Capture git status for diagnostics, as the requester. In multi-user
+      // mode with no requester there is no account to read it as, so skip it.
       let gitStatus: string | undefined;
-      try {
-        const gitStatusResult = await $`git -C ${worktreePath} status`.quiet();
-        gitStatus = gitStatusResult.stdout.toString();
-      } catch {
-        // If git status fails, just omit the field
+      if (requestUsername != null || serverConfig.AUTH_MODE !== 'multi-user') {
+        try {
+          gitStatus = await git(['status'], worktreePath, undefined, requestUsername);
+        } catch {
+          // If git status fails, just omit the field
+        }
       }
 
       logger.error({ repoId, worktreePath, error: result.error }, 'Worktree removal failed');
