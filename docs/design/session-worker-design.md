@@ -289,6 +289,59 @@ interface CreateWorkerResponse {
 }
 ```
 
+## Session validation (Maintenance page)
+
+`GET /api/sessions/validate` (`SessionValidationService`) checks every persisted
+session and reports findings. The Maintenance page lists them.
+
+### The three checks
+
+| Finding | Applies to | Condition |
+|---------|------------|-----------|
+| `directory_not_found` | every session | `stat` of `locationPath` fails with `ENOENT` / `ENOTDIR`, or the path is not a directory |
+| `not_git_repository` | worktree sessions | access to `locationPath/.git` fails with `ENOENT` / `ENOTDIR` |
+| `branch_not_found` | worktree sessions | the session's branch (`worktreeId`) is not among the local branches of the session's repository |
+
+A finding of the first two ends the checks for that session.
+
+**Where the branch is read.** In the source repository (`repository.path`),
+never in the session's worktree. The local branches are read once per
+repository per run, with a read that throws on failure.
+
+**A check that could not run gives no finding.** This covers: a failed branch
+read, a repository that is not registered (no `branch_not_found`), and a
+directory or `.git` check failing with any error other than `ENOENT` /
+`ENOTDIR` (for example `EACCES`; the remaining directory-dependent checks are
+skipped, the branch check still runs). The server writes one warn log per
+repository per run for the branch check, and a warn log with the session id and
+error code for the file system checks.
+
+### Which findings allow force-delete
+
+`allowsForceDelete(issues)` (`packages/shared/src/utils/session-validation.ts`,
+used by the server and the client) is true only when the findings contain
+`directory_not_found` or `not_git_repository`. A branch finding is information
+only: the normal delete is the way to remove such a session.
+
+`DELETE /api/sessions/:id/invalid` validates that session again and answers
+409 "This session is not invalid. Use the normal delete." when
+`allowsForceDelete` is false, including when a check could not run or the
+persisted row cannot be read. The session is not touched. The normal
+`DELETE /api/sessions/:id` also handles an unreadable row.
+
+### Surfaces
+
+| Operation | Maintenance page | REST | MCP |
+|---|---|---|---|
+| List findings | do: all findings | do: `GET /api/sessions/validate` | not here: no tool |
+| Force-delete a session with a directory finding | do: per row and bulk | do: `DELETE /:id/invalid`, re-checked | not here: `close_session` / `remove_worktree` are the tools |
+| Force-delete on a branch finding only | not here: information only; the normal delete is the way | not here: 409 | not here: no tool |
+| Report a check that could not run | not here: no finding | not here: a new wire value is not needed now | not here: no tool |
+
+"Directory finding" means `directory_not_found` or `not_git_repository`.
+Maintenance page column: owner-confirmed 2026-12-28. A change to it needs the
+owner's confirmation first.
+
 ## Session Memo
 
 Each session has at most one Markdown memo, stored server-side as a single

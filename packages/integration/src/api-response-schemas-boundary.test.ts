@@ -74,6 +74,7 @@ import {
   getRemoteBranchStatus,
   fetchCloneJobStatus,
   validateSessions,
+  deleteInvalidSession,
   fetchSessionMemo,
   updateSessionMemo,
   fetchRepositorySlackIntegration,
@@ -486,6 +487,24 @@ describe('Client-Server Boundary: strict response schemas on the pass-1 to pass-
     expect(invalid?.issues.map((i) => i.type)).toEqual(['directory_not_found']);
     expect(result.hasIssues).toBe(true);
     expectStrictControl(SessionsValidationResponseSchema, body);
+  });
+
+  it('deleteInvalidSession: the server refuses a working session and deletes one whose directory is gone', async () => {
+    const directory = '/test/session-dir-for-force-delete';
+    await mkdir(directory, { recursive: true });
+    const session = await ctx.sessionManager.createSession(
+      { type: 'quick', locationPath: directory, agentId: 'claude-code-builtin' },
+      { createdBy: authUserId },
+    );
+
+    await expect(deleteInvalidSession(session.id)).rejects.toThrow(
+      'This session is not invalid. Use the normal delete.',
+    );
+    expect(await ctx.sessionManager.getSessionRepository().findById(session.id)).not.toBeNull();
+
+    await rmdir(directory);
+    await deleteInvalidSession(session.id);
+    expect(await ctx.sessionManager.getSessionRepository().findById(session.id)).toBeNull();
   });
 
   it('fetchSessionMemo: the real body parses (no memo, then a stored memo), and an extra field is rejected', async () => {

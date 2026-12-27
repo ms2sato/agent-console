@@ -6,13 +6,13 @@ import { formatPath } from '../lib/path';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { CheckIcon, WarningIcon, CloseIcon } from '../components/Icons';
 import { useState } from 'react';
-import type { SessionValidationResult } from '@agent-console/shared';
+import { allowsForceDelete, type SessionValidationResult } from '@agent-console/shared';
 
 export const Route = createFileRoute('/maintenance')({
   component: MaintenancePage,
 });
 
-function MaintenancePage() {
+export function MaintenancePage() {
   const queryClient = useQueryClient();
   const [sessionToDelete, setSessionToDelete] = useState<SessionValidationResult | null>(null);
   const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
@@ -45,6 +45,7 @@ function MaintenancePage() {
   });
 
   const invalidSessions = data?.results.filter(r => !r.valid) ?? [];
+  const deletableSessions = invalidSessions.filter(r => allowsForceDelete(r.issues));
 
   return (
     <div className="py-6 px-6 max-w-4xl mx-auto">
@@ -92,7 +93,7 @@ function MaintenancePage() {
               {invalidSessions.length} invalid session{invalidSessions.length > 1 ? 's' : ''} found
             </div>
 
-            {invalidSessions.length > 1 && (
+            {deletableSessions.length > 1 && (
               <div className="mb-4">
                 <button
                   onClick={() => setShowDeleteAllConfirm(true)}
@@ -135,10 +136,10 @@ function MaintenancePage() {
         open={showDeleteAllConfirm}
         onOpenChange={setShowDeleteAllConfirm}
         title="Delete All Invalid Sessions"
-        description={`Delete all ${invalidSessions.length} invalid sessions? This cannot be undone.`}
+        description={`Delete all ${deletableSessions.length} invalid sessions? This cannot be undone.`}
         confirmLabel="Delete All"
         variant="danger"
-        onConfirm={() => deleteAllMutation.mutate(invalidSessions.map(r => r.sessionId))}
+        onConfirm={() => deleteAllMutation.mutate(deletableSessions.map(r => r.sessionId))}
         isLoading={deleteAllMutation.isPending}
       />
     </div>
@@ -184,13 +185,15 @@ function InvalidSessionCard({ result, onDelete, isDeleting }: InvalidSessionCard
             ))}
           </div>
         </div>
-        <button
-          onClick={onDelete}
-          disabled={isDeleting}
-          className="btn btn-danger text-xs shrink-0"
-        >
-          {isDeleting ? 'Deleting...' : 'Delete'}
-        </button>
+        {allowsForceDelete(issues) && (
+          <button
+            onClick={onDelete}
+            disabled={isDeleting}
+            className="btn btn-danger text-xs shrink-0"
+          >
+            {isDeleting ? 'Deleting...' : 'Delete'}
+          </button>
+        )}
       </div>
     </div>
   );
