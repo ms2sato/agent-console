@@ -231,6 +231,8 @@ async function main(): Promise<number> {
       return { sessionId: session.id, workerId };
     };
 
+    // Each call has its own request id, as the protocol asks of a client.
+    let requestId = 0;
     const mcp = async (method: string, params: unknown, mcpSessionId?: string) =>
       fetch(`${baseUrl}/mcp`, {
         method: 'POST',
@@ -239,7 +241,7 @@ async function main(): Promise<number> {
           Accept: 'application/json, text/event-stream',
           ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
         },
-        body: JSON.stringify({ jsonrpc: '2.0', method, params, id: 1 }),
+        body: JSON.stringify({ jsonrpc: '2.0', method, params, id: ++requestId }),
       });
     const initialized = await mcp('initialize', {
       protocolVersion: '2025-03-26',
