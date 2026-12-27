@@ -241,7 +241,8 @@ async function main(): Promise<number> {
           Accept: 'application/json, text/event-stream',
           ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
         },
-        body: JSON.stringify({ jsonrpc: '2.0', method, params, id: ++requestId }),
+        // A notification carries no id; only a request does.
+        body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(method.startsWith('notifications/') ? {} : { id: ++requestId }) }),
       });
     const initialized = await mcp('initialize', {
       protocolVersion: '2025-03-26',
