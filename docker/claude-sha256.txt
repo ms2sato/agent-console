@@ -1,7 +1,7 @@
 # Expected SHA256 of the Claude Code release binary, per version and
 # architecture, for the verification image only (docker/Dockerfile). Its
-# smokes drive this CLI in the accounts' terminals; the embedded-agent engine
-# keeps the CLI bundled with the Agent SDK.
+# smokes drive this CLI in the accounts' terminals, and in the embedded-agent
+# engine of an account that has it on its search path.
 #
 # The version is the one the production host's terminals run. docker/fetch-claude.sh
 # downloads ONLY the version listed here, from

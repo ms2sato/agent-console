@@ -422,6 +422,9 @@ function errorMessage(err: unknown): string {
 
 export interface SdkEngineDeps {
   cwd: string;
+  /** The Claude Code binary to run (`claude-code-resolver.ts`). Always given to
+   * the SDK, so that the SDK's own lookup is never used. */
+  claudeCodePath: string;
   model: string;
   /**
    * agent-surface.md Ruling 3 (#1554): the resolved worker-override, or
@@ -1117,6 +1120,7 @@ export class SdkEngine implements ClaudeSdkEngine {
         ],
       },
       spawnClaudeCodeProcess,
+      pathToClaudeCodeExecutable: this.deps.claudeCodePath,
       // Transcript Restore, R1: present iff the deps carried one. The
       // re-scoped Phase 1 pin (Appendix A's init row) is exactly this
       // biconditional -- `resume` appears in the options when it came from

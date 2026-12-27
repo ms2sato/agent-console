@@ -33,6 +33,7 @@ import {
   type CopyProcessesLeft,
 } from './process-group-handshake.js';
 import { shellEscape } from './elevation-args.js';
+import { buildEmbeddedAgentLoopCommand } from './embedded-agent-loop-command.js';
 import { FRESH_START_SDK_SESSION_ID, isFreshStartSdkSessionId } from './startup-intent.js';
 import {
   SCRIPT_END_MARKER,
@@ -1212,7 +1213,7 @@ export class ConversationCarryOver {
     cwd: string,
   ): Promise<SdkSessionProbe> {
     const { bunPath, entryPath } = this.deps.getEmbeddedProbeCommand();
-    const command = [bunPath, entryPath, SDK_SESSION_PROBE_ARG, sdkSessionId, cwd].map(shellEscape).join(' ');
+    const command = buildEmbeddedAgentLoopCommand(bunPath, entryPath, [SDK_SESSION_PROBE_ARG, sdkSessionId, cwd]);
     const run = this.deps.runAsUserImpl ?? runAsUser;
     // From `/`, so that bun does not pick up configuration files from the worktree.
     const timeoutMs = this.deps.timeouts?.probeMs ?? PROBE_TIMEOUT_MS;

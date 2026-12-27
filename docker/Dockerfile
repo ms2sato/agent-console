@@ -37,7 +37,9 @@ RUN sh /tmp/fetch-bun.sh /tmp/bun-sha256.txt /out
 
 # ===== Stage 0b: download and verify the Claude Code CLI (verification only) =====
 # The CLI the production host's terminals run, pinned in docker/claude-sha256.txt
-# the same way bun is. The embedded-agent engine keeps the SDK's bundled CLI.
+# the same way bun is. The embedded-agent engine runs the account's installed
+# Claude Code (~/.local/bin/claude, else its search path), so in this image it
+# finds this one only for an account that is given /opt/claude-cli.
 FROM ${DEBIAN_BASE} AS claude-fetch
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \

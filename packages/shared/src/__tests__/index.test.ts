@@ -8,6 +8,14 @@ describe('shared index exports', () => {
     expect(mod.SDK_SESSION_PROBE_ARG).toBe('--probe-session');
   });
 
+  it('should re-export the Claude Code version line format', async () => {
+    const mod = await import('../index.js');
+    expect(mod.parseClaudeCodeVersionLine(mod.formatClaudeCodeVersionLine('1.2.3', '4.5.6'))).toEqual({
+      declared: '1.2.3',
+      found: '4.5.6',
+    });
+  });
+
   it('should re-export API_SCHEMA_VERSION as a 16-hex-char content hash', async () => {
     const mod = await import('../index.js');
     expect(typeof mod.API_SCHEMA_VERSION).toBe('string');

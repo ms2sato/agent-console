@@ -13,6 +13,7 @@ import {
   DEFAULT_EMBEDDED_AGENT_ENABLED_TOOLS,
   NdjsonLineSplitter,
   SDK_SESSION_PROBE_ARG,
+  formatClaudeCodeVersionLine,
   type EmbeddedAgentEvent,
   type EmbeddedAgentServerOnlyEvent,
   type EmbeddedAgentSandboxConfig,
@@ -22,6 +23,12 @@ import { EmbeddedAgentCommandSchema } from '@agent-console/shared';
 import { discoverProjectAgents } from './agents-discovery.js';
 import { AgentLoop } from './agent-loop.js';
 import { buildUserMessageContent } from './attachment-content.js';
+import {
+  ClaudeCodeRefusalError,
+  DECLARED_CLAUDE_CODE_VERSION,
+  resolveClaudeCode,
+  type ResolvedClaudeCode,
+} from './claude-code-resolver.js';
 import { COMPACT_TOOL_NAME, COMPACT_TOOL_UNSUPPORTED_RESULT } from './compact-tool.js';
 import type { AnyEngine, ClaudeSdkEngine } from './engine-types.js';
 import { loadCompactionPrompt } from './compaction-prompt.js';
@@ -114,6 +121,8 @@ export interface LoopIO {
   readCommands(): AsyncIterable<string>;
   writeEvent(event: EmbeddedAgentEvent | EmbeddedAgentServerOnlyEvent): void;
   logError(message: string): void;
+  /** Writes `line` to stderr as it is, for a line the server parses. */
+  writeStderrLine(line: string): void;
 }
 
 /** MCP client surface: connection plus the executor the loop consumes. */
@@ -137,6 +146,10 @@ export interface LoopFactories {
    * factory that throws without needing to reach through to `SdkEngine`'s
    * own `queryFn` seam. Defaults to `(deps) => new SdkEngine(deps)`. */
   createSdkEngine(deps: SdkEngineDeps): ClaudeSdkEngine;
+  /** DI seam for the claude-sdk engine's binary lookup and version check,
+   * which otherwise read the real account's installation. Defaults to
+   * `resolveClaudeCode` (claude-code-resolver.ts). */
+  resolveClaudeCode(options: { onVersionRead: (version: string) => void }): Promise<ResolvedClaudeCode>;
   /** DI seam for the R1 resume pre-flight, which otherwise reads the real
    * `~/.claude` of whoever is running. Defaults to `probeSdkSession`. */
   probeSdkSession(sdkSessionId: string, cwd: string): Promise<SdkSessionProbe>;
@@ -674,6 +687,12 @@ async function initializeLoop(
   // already-loaded content is passed in as a plain string rather than a file
   // list for the engine to read itself.
   try {
+    // First, so that a refusal comes before any event of a session that will
+    // not start.
+    const claudeCode = await factories.resolveClaudeCode({
+      onVersionRead: (found) => io.writeStderrLine(formatClaudeCodeVersionLine(DECLARED_CLAUDE_CODE_VERSION, found)),
+    });
+
     const instructions = await factories.loadInstructions({
       cwd: init.context.cwd,
       instructionsList: init.instructions,
@@ -847,6 +866,7 @@ async function initializeLoop(
 
     return factories.createSdkEngine({
       cwd: init.context.cwd,
+      claudeCodePath: claudeCode.path,
       model: init.provider.model,
       sandboxOptions,
       // This agent's own Bash permission rules, enforced against the SDK's
@@ -880,7 +900,10 @@ async function initializeLoop(
       ...(init.provider.effort !== undefined ? { effort: init.provider.effort } : {}),
     });
   } catch (err) {
-    const message = `SDK engine construction failed: ${err instanceof Error ? err.message : String(err)}`;
+    const message =
+      err instanceof ClaudeCodeRefusalError
+        ? err.message
+        : `SDK engine construction failed: ${err instanceof Error ? err.message : String(err)}`;
     io.writeEvent({ v: 1, type: 'fatal', message });
     io.logError(message);
     return null;
@@ -975,6 +998,7 @@ if (import.meta.main && process.argv[2] === SDK_SESSION_PROBE_ARG) {
     readCommands: readStdinLines,
     writeEvent,
     logError: (message) => console.error(message),
+    writeStderrLine: (line) => process.stderr.write(`${line}\n`),
   };
   const factories: LoopFactories = {
     createMcpClient: () => new McpToolClient(),
@@ -982,6 +1006,7 @@ if (import.meta.main && process.argv[2] === SDK_SESSION_PROBE_ARG) {
     loadInstructions,
     loadCompactionPrompt,
     createSdkEngine: (deps) => new SdkEngine(deps),
+    resolveClaudeCode,
     probeSdkSession,
     discoverProjectMcpServers,
     readUserLocalMcpNames,

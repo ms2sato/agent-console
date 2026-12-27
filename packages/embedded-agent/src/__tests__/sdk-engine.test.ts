@@ -384,6 +384,7 @@ type BaseDepsOverrides = Partial<Omit<SdkEngineDeps, 'emit'>> & {
 
 const baseDeps = ({ emit, emitServerOnly, ...overrides }: BaseDepsOverrides = {}): SdkEngineDeps => ({
   cwd: '/tmp/work',
+  claudeCodePath: '/opt/test/claude',
   model: 'claude-sonnet-5',
   mcp: { baseUrl: 'http://mcp.local', token: 'tok-123' },
   emit: (event) => {
@@ -653,6 +654,13 @@ describe('SdkEngine — kind (Phase 4, #1683 decision 5)', () => {
 // ---------------------------------------------------------------------------
 
 describe('SdkEngine — construction seam: the query() Options battery (Pin 1(a))', () => {
+  it('always names the Claude Code binary, so the SDK never looks for one', () => {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn }));
+
+    expect(captured.options!.pathToClaudeCodeExecutable).toBe('/opt/test/claude');
+  });
+
   it('constructs the required security/isolation/DI shape', () => {
     const { queryFn, captured } = makeFakeQuery([]);
     new SdkEngine(baseDeps({ queryFn }));

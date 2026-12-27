@@ -117,6 +117,7 @@ async function engineLinesAtFirstInit(): Promise<string[]> {
 
   const engine = new SdkEngine({
     cwd: LOCATION_PATH,
+    claudeCodePath: '/opt/test/claude',
     model: 'claude-sonnet-5',
     mcp: { baseUrl: 'http://mcp.local', token: 'token' },
     emit: (event) => lines.push(JSON.stringify(event)),

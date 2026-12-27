@@ -8,7 +8,7 @@ import './_env.js';
  * cases -- sandbox OFF and sandbox ON -- each with a same-run positive
  * control, all through the real `EmbeddedAgentWorkerService.activate`: the
  * real spawn, the real `sh -> bun -> claude` tree, the real installed
- * `@anthropic-ai/claude-agent-sdk` and its bundled `claude` CLI.
+ * `@anthropic-ai/claude-agent-sdk` and the account's installed `claude` CLI.
  *
  * WHAT IS REAL: a real `AppContext` (real SQLite via `createTestContext`), a
  * real `/mcp` on a real port, two real `claude-sdk` embedded-agent workers
@@ -119,9 +119,21 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { shq } from './probe-sdk-sandbox-settings-interaction.js';
 import { seedIsolatedClaudeConfig, assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS } from './isolated-claude-config.js';
+import { findClaudeCode } from '../../packages/embedded-agent/src/claude-code-resolver.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 
 const FAKE_ANTHROPIC_API_KEY = 'sk-ant-stub-not-a-real-key';
+
+/**
+ * Links `claudePath` at `<homeDir>/.local/bin/claude`, where the resolver looks
+ * first, so that a worker whose `HOME` is `homeDir` runs that same binary.
+ */
+export function linkClaudeIntoHome(homeDir: string, claudePath: string | null): void {
+  if (claudePath === null) return;
+  const binDir = path.join(homeDir, '.local', 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.symlinkSync(claudePath, path.join(binDir, 'claude'));
+}
 
 const failures: string[] = [];
 let passes = 0;
@@ -304,6 +316,8 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------
     const fakeHomeDir = path.join(fixtureRoot, 'fake-home');
     fs.mkdirSync(fakeHomeDir, { recursive: true });
+    // Looked up before HOME is replaced; with none found the workers refuse to start.
+    linkClaudeIntoHome(fakeHomeDir, findClaudeCode());
     process.env.HOME = fakeHomeDir;
     const fakeHomeSettingsDir = path.join(fakeHomeDir, '.claude');
     fs.mkdirSync(fakeHomeSettingsDir, { recursive: true });

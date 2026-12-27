@@ -21,8 +21,8 @@
  * Q3 section (`.probe2336/q3-claude.ts`, a throwaway script this probe
  * promotes into a registered one, extending its single-scope coverage to
  * the full settingSources matrix Q3 left "Open, not measured"). What is
- * REAL: the `@anthropic-ai/claude-agent-sdk` package, the bundled `claude`
- * CLI binary it spawns, that CLI's own `Bash` tool, and its sandbox
+ * REAL: the `@anthropic-ai/claude-agent-sdk` package, the installed `claude`
+ * CLI it is pointed at, that CLI's own `Bash` tool, and its sandbox
  * (`bwrap` on this host). Every run uses disposable, per-case `HOME` and
  * `CLAUDE_CONFIG_DIR` directories -- the real operator `~/.claude` is never
  * read or written.
@@ -61,6 +61,7 @@ import { query, type Options } from '../../packages/embedded-agent/node_modules/
 import { buildSandboxOptions } from '../../packages/embedded-agent/src/sandbox-options-builder.ts';
 import { resolveSrtConfigScratchDir } from '../../packages/embedded-agent/src/sandbox-srt-wrap.ts';
 import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.ts';
+import { probeClaudeCodePath } from './probe-sdk-session-harness.ts';
 
 export const PROBE_EXIT = { MEASURED: 0, INCONCLUSIVE: 1, HARNESS: 2 } as const;
 
@@ -376,6 +377,7 @@ async function runCase(baseUrl: string, opts: CaseOpts): Promise<CaseResult> {
         cwd,
         model: 'claude-sonnet-5',
         executable: 'bun',
+        pathToClaudeCodeExecutable: probeClaudeCodePath(),
         tools: opts.tools ?? ['Bash'],
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
@@ -2156,6 +2158,8 @@ async function main(): Promise<number> {
   const server = startStubServer();
   const baseUrl = `http://127.0.0.1:${server.port}`;
   try {
+    // Resolved here so that a missing CLI is a harness failure, not a case's query error.
+    probeClaudeCodePath();
     if (parsed.groups.includes('m1')) {
       await runM1Matrix(baseUrl);
       await runM1Override(baseUrl);
