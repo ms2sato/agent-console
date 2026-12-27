@@ -45,6 +45,7 @@ import type { ChatMessage, ProviderAdapter, ToolDefinition } from './providers/t
 import { SdkEngine, type SdkEngineDeps } from './sdk-engine.js';
 import { buildSandboxOptions } from './sandbox-options-builder.js';
 import { probeSdkSession, runProbeSessionMode, type SdkSessionProbe } from './sdk-session-preflight.js';
+import { findSessionDirectoryProblem } from './session-directory.js';
 import {
   assembleSystemPrompt,
   composeSdkSystemPromptAppend,
@@ -239,6 +240,13 @@ export async function runLoop(io: LoopIO, factories: LoopFactories): Promise<num
       if (!result.success || result.output.type !== 'init') {
         io.logError('First stdin message must be a valid init command; exiting');
         return EXIT_PROTOCOL;
+      }
+      // Before anything reads the session directory or an engine starts.
+      const directoryProblem = await findSessionDirectoryProblem(result.output.context.cwd);
+      if (directoryProblem !== null) {
+        io.writeEvent({ v: 1, type: 'fatal', message: directoryProblem });
+        io.logError(directoryProblem);
+        return EXIT_FATAL;
       }
       const init = await initializeLoop(io, factories, result.output);
       if (init === null) {
