@@ -22,6 +22,9 @@ import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.
 import { SessionManager, type ExecuteHookCommand, type RestartAllAgentWorkersResult } from '../../services/session-manager.js';
 import type { RestartAllAgentsResponse } from '@agent-console/shared';
 import * as v from 'valibot';
+import * as fsPromises from 'fs/promises';
+import * as gitModule from '../../lib/git.js';
+import { DataIntegrityError } from '../../database/mappers.js';
 import { PauseSessionResponseSchema, SessionResponseSchema } from '@agent-console/shared';
 import { JsonSessionRepository } from '../../repositories/index.js';
 import { TEST_AUTH_USER } from '../../__tests__/test-utils.js';
@@ -409,6 +412,134 @@ describe('Sessions API - Pause/Resume', () => {
 
     it('should return 404 when no live or persisted session exists', async () => {
       const res = await app.request('/api/sessions/non-existent-id', { method: 'DELETE' });
+
+      expect(res.status).toBe(404);
+    });
+  });
+
+  describe('DELETE /api/sessions/:id/invalid', () => {
+    const DIR = '/test/path';
+    let restores: Array<() => void>;
+
+    beforeEach(() => {
+      restores = [];
+      app = buildInvalidApp();
+      const branches = spyOn(gitModule, 'listLocalBranchesOrThrow').mockResolvedValue(['main', 'feature']);
+      restores.push(() => branches.mockRestore());
+    });
+
+    afterEach(() => {
+      for (const restore of restores) restore();
+    });
+
+    function buildInvalidApp(): Hono<AppBindings> {
+      const hono = new Hono<AppBindings>();
+      hono.use('*', async (c, next) => {
+        c.set(
+          'appContext',
+          asAppContext({
+            sessionManager,
+            repositoryManager: {
+              getRepository: () => ({ path: '/test/repo' }),
+            } as unknown as RepositoryManager,
+          }),
+        );
+        await next();
+      });
+      hono.onError(onApiError);
+      hono.route('/api', api);
+      return hono;
+    }
+
+    async function seed(locationPath: string, branch: string): Promise<string> {
+      const id = `invalid-${branch}`;
+      await sessionManager.getSessionRepository().save({
+        id,
+        type: 'worktree',
+        locationPath,
+        repositoryId: 'repo-1',
+        worktreeId: branch,
+        workers: [],
+        serverPid: process.pid,
+        createdAt: '2024-01-01T00:00:00.000Z',
+      });
+      return id;
+    }
+
+    function failFs(method: 'stat' | 'access', failingPath: string): void {
+      const original = fsPromises[method].bind(fsPromises) as (...args: unknown[]) => Promise<never>;
+      const spy = spyOn(fsPromises, method).mockImplementation((async (...args: unknown[]) => {
+        if (args[0] === failingPath) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return original(...args);
+      }) as never);
+      restores.push(() => spy.mockRestore());
+    }
+
+    async function expectRefused(id: string): Promise<void> {
+      const res = await app.request(`/api/sessions/${id}/invalid`, { method: 'DELETE' });
+
+      expect(res.status).toBe(409);
+      expect(await res.text()).toContain('This session is not invalid. Use the normal delete.');
+    }
+
+    async function expectStillThere(id: string): Promise<void> {
+      expect(await sessionManager.getSessionRepository().findById(id)).not.toBeNull();
+    }
+
+    beforeEach(async () => {
+      await fsPromises.mkdir(`${DIR}/.git`, { recursive: true });
+    });
+
+    it('answers 409 for a valid session and keeps it', async () => {
+      const id = await seed(DIR, 'feature');
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 for a branch-only finding and keeps the session', async () => {
+      const id = await seed(DIR, 'gone');
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 when the directory check could not run', async () => {
+      const id = await seed(DIR, 'feature');
+      failFs('stat', DIR);
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 when the .git check could not run', async () => {
+      const id = await seed(DIR, 'feature');
+      failFs('access', `${DIR}/.git`);
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 for a row that cannot be read', async () => {
+      const find = spyOn(sessionManager.getSessionRepository(), 'findById').mockRejectedValue(
+        new DataIntegrityError('session', 'unreadable', 'type'),
+      );
+      restores.push(() => find.mockRestore());
+
+      await expectRefused('unreadable');
+    });
+
+    it('deletes a session whose directory is gone', async () => {
+      const id = await seed('/test/removed', 'feature');
+
+      const res = await app.request(`/api/sessions/${id}/invalid`, { method: 'DELETE' });
+
+      expect(res.status).toBe(200);
+      expect(await sessionManager.getSessionRepository().findById(id)).toBeNull();
+    });
+
+    it('answers 404 for an unknown id', async () => {
+      const res = await app.request('/api/sessions/non-existent-id/invalid', { method: 'DELETE' });
 
       expect(res.status).toBe(404);
     });

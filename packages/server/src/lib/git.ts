@@ -366,6 +366,16 @@ export async function listLocalBranches(
 }
 
 /**
+ * List local branches, throwing when they cannot be read, so that a failed read
+ * is not mistaken for a repository without branches. `lstrip=2` keeps the branch
+ * name even when a tag has the same name.
+ */
+export async function listLocalBranchesOrThrow(cwd: string): Promise<string[]> {
+  const output = await git(['branch', '--format=%(refname:lstrip=2)'], cwd);
+  return output.split('\n').filter(Boolean);
+}
+
+/**
  * List remote branches.
  *
  * @param requestUser - See {@link listLocalBranches}.

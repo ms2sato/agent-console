@@ -917,3 +917,35 @@ describe('advancing the local default branch on a bare clone', () => {
     expect(countBranchLines(after)).toBe(1);
   });
 });
+
+describe('listLocalBranchesOrThrow on real repositories', () => {
+  let root: string;
+
+  beforeAll(async () => {
+    await assertRealFs('git-bare-repository.test.ts listLocalBranchesOrThrow setup');
+    root = await mkdtemp(join(tmpdir(), 'git-local-branches-'));
+    scratch = await createScratchGitRepo({ parentDir: root, name: 'repo-' });
+    await scratch.git(['branch', 'same-name']);
+    await scratch.git(['tag', 'same-name']);
+  });
+
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('names a branch by its branch name when a tag has the same name', async () => {
+    const branches = await inChild<string[]>(scratch.dir, 'return lib.listLocalBranchesOrThrow(dir);');
+
+    expect(branches).toContain('same-name');
+    expect(branches).not.toContain('heads/same-name');
+  });
+
+  it('throws for a directory that is not a repository', async () => {
+    const outcome = await inChild<string>(
+      root,
+      "return lib.listLocalBranchesOrThrow(dir).then(() => 'resolved', () => 'threw');",
+    );
+
+    expect(outcome).toBe('threw');
+  });
+});
