@@ -55,7 +55,7 @@ Git in a session's directory runs as the account the session runs as. For a shar
 | Repository name for the pull request link | The session's account; the requester when the session has no resolvable account | Not exposed |
 | Worktree removal | The session's account; the requester when the session has no resolvable account, or no session owns the path | The session's account. In multi-user mode the tool refuses a session with no resolvable account and points to the web UI |
 
-A session has no resolvable account when its `createdBy` is missing or does not match a user. Whether the requester may then read or remove the directory is decided by the operating system; a refusal is reported as an error.
+A session has no resolvable account when its `createdBy` is missing or does not match a user. Whether the requester may then read or remove the directory is decided by the operating system. A refused pull or removal is reported as an error. A refused commit list is returned empty, and a refused repository name is returned as none.
 
 Inbound webhook routing also reads a repository's remote name. No person starts that read, so the server process runs it.
 
