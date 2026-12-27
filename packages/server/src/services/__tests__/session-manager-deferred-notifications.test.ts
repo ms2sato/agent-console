@@ -32,7 +32,12 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { ExecuteHookCommand, SessionManager, WorkerReadinessConfig } from '../session-manager.js';
-import { WORKER_READY_CAP_MS, WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_SETTLE_MS } from '../session-manager.js';
+import {
+  WORKER_READY_CAP_MS,
+  WORKER_READY_MIN_OUTPUT_BYTES,
+  WORKER_READY_QUIET_UNDER_FLOOR_MS,
+  WORKER_READY_SETTLE_MS,
+} from '../session-manager.js';
 import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
@@ -95,7 +100,7 @@ const REVIEW_COMMENT_PARAMS: PtyNotificationParams = {
 };
 
 /** Short floor/settle so the output-quiet rule can run on real timers; the production constants are pinned in their own test. */
-const TEST_READINESS: WorkerReadinessConfig = { minOutputBytes: 100, settleMs: 60, capMs: 10_000 };
+const TEST_READINESS: WorkerReadinessConfig = { minOutputBytes: 100, settleMs: 60, quietUnderFloorMs: 60_000, capMs: 10_000 };
 
 const ptyFactory = createMockPtyFactory(10000);
 let importCounter = 0;
@@ -203,8 +208,14 @@ describe('SessionManager: notifications deferred while a session is paused or pa
     const internal = manager.getWorker(session.id, agent.id);
     if (!internal || internal.type !== 'agent') throw new Error('no internal agent worker');
     let inject: () => void = () => {};
-    const promise = new Promise<void>((resolve) => { inject = resolve; });
-    internal.commandInjection = { promise, resolve: inject };
+    const promise = new Promise<void>((resolve) => {
+      inject = () => {
+        internal.commandInjected = true;
+        internal.commandInjectedAt = Date.now();
+        resolve();
+      };
+    });
+    internal.commandInjection = { promise, resolve: () => inject() };
     const output = (bytes: number): void => {
       internal.postInjectionOutputBytes += bytes;
       internal.lastOutputAt = Date.now();
@@ -678,8 +689,43 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       await manager.waitForWorkerReady(embeddedSession.id, embedded.id);
     });
 
-    it('production defaults: 2048 bytes, 3 s settle, 60 s cap', () => {
-      expect([WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_SETTLE_MS, WORKER_READY_CAP_MS]).toEqual([2048, 3000, 60_000]);
+    it('production defaults: 1024 bytes, 3 s settle, 10 s under the floor, 60 s cap', () => {
+      expect([
+        WORKER_READY_MIN_OUTPUT_BYTES,
+        WORKER_READY_SETTLE_MS,
+        WORKER_READY_QUIET_UNDER_FLOOR_MS,
+        WORKER_READY_CAP_MS,
+      ]).toEqual([1024, 3000, 10_000, 60_000]);
+    });
+
+    it('the resume flush wait under the floor resolves at the quiet time, not at the cap, and logs that once', async () => {
+      const { manager } = await setup({ readiness: { quietUnderFloorMs: 150 } });
+      const { session, agent, inject, output, isReady, track } = await pendingInjectionAgent(manager);
+      const infos = spyOn(rootLogger, 'info');
+      const warns = spyOn(rootLogger, 'warn');
+      infos.mockClear();
+      warns.mockClear();
+      try {
+        const waiting = track(manager.waitForWorkerReady(session.id, agent.id));
+        inject();
+        output(FLOOR - 1);
+        const lastChunkAt = Date.now();
+        await wait(SETTLE + 20);
+        expect(isReady()).toBe(false); // the short quiet time does not apply under the floor
+
+        await waiting;
+        await manager.waitForWorkerReady(session.id, agent.id);
+
+        expect(Date.now() - lastChunkAt).toBeGreaterThanOrEqual(150 - 5);
+        expect(warns.mock.calls.some((c) => String(c[1]).startsWith('Agent worker was not ready'))).toBe(false);
+        const logged = infos.mock.calls.filter((c) => String(c[1]) === 'Agent terminal became ready under the output floor');
+        expect(logged.map((c) => c[0])).toEqual([
+          expect.objectContaining({ sessionId: session.id, workerId: agent.id, outputBytes: FLOOR - 1, minOutputBytes: FLOOR }),
+        ]);
+      } finally {
+        infos.mockRestore();
+        warns.mockRestore();
+      }
     });
   });
 

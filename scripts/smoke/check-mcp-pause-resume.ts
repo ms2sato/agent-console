@@ -923,7 +923,7 @@ async function main(): Promise<void> {
       scenario5DigestFailed = true;
       const stdoutSinceScenario5 = stdoutBuf.slice(stdoutLenBeforeScenario5);
       const markers: Array<{ name: string; text: string }> = [
-        { name: 'readiness gate capped out', text: 'Agent worker was not ready before the deferred digest; proceeding' },
+        { name: 'readiness gate capped out', text: 'Agent worker was not ready before a waiting notification or the deferred digest; proceeding' },
         { name: 'flush completed', text: 'Flushed deferred notifications' },
         { name: 'digest delivery failed', text: 'Failed to deliver the paused-session digest' },
         { name: 'read-more file write failed (flush aborted)', text: 'Failed to write the deferred read-more file' },

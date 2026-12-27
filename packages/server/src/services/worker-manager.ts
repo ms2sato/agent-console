@@ -456,6 +456,7 @@ export class WorkerManager {
       activityDetector: null,
       postInjectionOutputBytes: 0,
       commandInjected: false,
+      commandInjectedAt: null,
       lastOutputAt: null,
       lastHumanInputAt: null,
       answerQuietUntil: null,
@@ -978,6 +979,7 @@ export class WorkerManager {
       worker.commandInjection = { promise: injected, resolve: resolveInjection };
       worker.postInjectionOutputBytes = 0;
       worker.commandInjected = false;
+      worker.commandInjectedAt = null;
       worker.lastOutputAt = null;
       worker.lastHumanInputAt = null;
       worker.answerQuietUntil = null;
@@ -1183,6 +1185,7 @@ export class WorkerManager {
           worker.pty.write(worker.pendingCommand + '\r');
           worker.pendingCommand = undefined;
           worker.commandInjected = true;
+          worker.commandInjectedAt = Date.now();
           worker.commandInjection?.resolve();
           // "Delivered" for a terminal-agent worker means this injection write
           // occurred while a prompt file was attached to the command. This is
@@ -1197,6 +1200,7 @@ export class WorkerManager {
         } else {
           // Nothing to type (empty command or no PTY): the injection step is trivially done.
           worker.commandInjected = true;
+          worker.commandInjectedAt = Date.now();
           worker.commandInjection?.resolve();
         }
         const afterSentinel = haystack.slice(idx + sentinel.length).replace(/^[\r\n]+/, '');
@@ -1618,6 +1622,7 @@ export class WorkerManager {
             activityDetector: null,
             postInjectionOutputBytes: 0,
             commandInjected: false,
+            commandInjectedAt: null,
             lastOutputAt: null,
             lastHumanInputAt: null,
             answerQuietUntil: null,

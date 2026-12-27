@@ -370,9 +370,8 @@ async function main(): Promise<number> {
     await ctx.sessionManager.waitForWorkerReady(cli.session.id, cli.workerId);
     const readyMs = Date.now() - readyAt;
     check(
-      // A timer may fire a few milliseconds early.
-      readyMs >= WORKER_READY_CAP_MS - 100 && startupScreen(cli.output()) === 'dialog',
-      'M4: waitForWorkerReady resolves only at its cap, with the dialog still shown',
+      readyMs < WORKER_READY_CAP_MS / 2 && startupScreen(cli.output()) === 'dialog',
+      'M4: waitForWorkerReady resolves well before its cap, with the dialog still shown',
       { ms: readyMs, outputBytes: cli.worker().postInjectionOutputBytes, floor: WORKER_READY_MIN_OUTPUT_BYTES },
     );
 

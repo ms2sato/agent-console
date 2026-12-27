@@ -98,7 +98,7 @@ describe('SessionManager.dispose / cancelReadinessWaits', () => {
 
       await settle(OBSERVE_MS);
 
-      expect(warnsFor(warnSpy, wait.sessionId)).toEqual(['Agent worker was not ready before the deferred digest; proceeding']);
+      expect(warnsFor(warnSpy, wait.sessionId)).toEqual(['Agent worker was not ready before a waiting notification or the deferred digest; proceeding']);
       expect(wait.isSettled()).toBe(true);
     } finally {
       warnSpy.mockRestore();

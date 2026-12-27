@@ -185,6 +185,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * ended at its cap before the agent started from one that ended with the agent running.
    */
   commandInjected: boolean;
+  /** `Date.now()` when `commandInjected` became true; null while it is false. */
+  commandInjectedAt: number | null;
   /** `Date.now()` of the latest post-injection output chunk; null until one arrives. */
   lastOutputAt: number | null;
   /** `Date.now()` of the latest input a person wrote (keystroke or panel message); null until one arrives. */
