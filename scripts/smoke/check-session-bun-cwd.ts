@@ -24,7 +24,13 @@ import './_env.js';
  *
  * USAGE
  *   bun scripts/smoke/check-session-bun-cwd.ts [--keep] [--scratch <dir>]
- *     [--bundle <embedded-agent.js>] [--only loop,gateway]
+ *     [--bundle <embedded-agent.js>] [--only loop,gateway] [--rows all|ci]
+ *
+ * `--rows ci` runs what needs no Claude Code, `bwrap`, `socat` or `rg`: the
+ * `openai-api` loop with the files present at checkout, its HOME and
+ * XDG_CONFIG_HOME cells and its missing-directory cell, for both entries. In
+ * it, as in a full run, a `bunfig.toml`, `tsconfig.json` or `jsconfig.json`
+ * cell whose control counts 0 fails the run.
  *
  * `--keep` leaves the scratch directory. The bundle defaults to
  * `dist/embedded-agent.js` (`bun run build`).
@@ -61,6 +67,7 @@ const ENGINES = ['claude-sdk', 'openai-api'] as const;
 type Engine = (typeof ENGINES)[number];
 type Timing = 'checkout' | 'written';
 type Form = 'after' | 'control';
+type RowSet = 'all' | 'ci';
 
 interface Row {
   site: string;
@@ -290,14 +297,22 @@ function cwdOfProcess(root: number, matches: (argv: string[]) => boolean): strin
 
 type Event = Record<string, unknown> & { type: string };
 
-async function runLoopArm(root: string, entry: 'source' | 'bundle'): Promise<void> {
-  const home = path.join(root, 'h');
+/** Puts the account's Claude Code where a worker whose HOME is `home` looks for it. */
+function linkClaude(claudePath: string, home: string): void {
   fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
-  const found = findClaudeCode();
-  if (found === null) throw new Error('Claude Code is not installed for this account');
-  const claudePath: string = found;
-  process.env.HOME = home;
   fs.symlinkSync(claudePath, path.join(home, '.local', 'bin', 'claude'));
+}
+
+async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet): Promise<void> {
+  const home = path.join(root, 'h');
+  fs.mkdirSync(home, { recursive: true });
+  const engines: readonly Engine[] = rows === 'ci' ? ['openai-api'] : ENGINES;
+  const claudePath = engines.includes('claude-sdk') ? findClaudeCode() : null;
+  if (engines.includes('claude-sdk') && claudePath === null) {
+    throw new Error('Claude Code is not installed for this account');
+  }
+  process.env.HOME = home;
+  if (claudePath !== null) linkClaude(claudePath, home);
   const claudeConfigDir = path.join(root, 'claude-config');
   // HOME is already the scratch one, so nothing of the account's is copied.
   seedIsolatedClaudeConfig(claudeConfigDir, []);
@@ -385,12 +400,15 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle'): Promise<voi
     },
     owner.id,
   );
-  const sdkDefinition = await ctx.embeddedAgentManager.createEmbeddedAgent(
-    { name: 'cwd-smoke-sdk', engine: 'claude-sdk', provider: { model: 'claude-sonnet-5' } },
-    owner.id,
-  );
-  await ctx.embeddedAgentManager.updateEmbeddedAgent(sdkDefinition.id, { enabledTools: ['Bash'] });
-  const definitions: Record<Engine, string> = { 'openai-api': openaiDefinition.id, 'claude-sdk': sdkDefinition.id };
+  const definitions: Record<Engine, string> = { 'openai-api': openaiDefinition.id, 'claude-sdk': '' };
+  if (engines.includes('claude-sdk')) {
+    const sdkDefinition = await ctx.embeddedAgentManager.createEmbeddedAgent(
+      { name: 'cwd-smoke-sdk', engine: 'claude-sdk', provider: { model: 'claude-sonnet-5' } },
+      owner.id,
+    );
+    await ctx.embeddedAgentManager.updateEmbeddedAgent(sdkDefinition.id, { enabledTools: ['Bash'] });
+    definitions['claude-sdk'] = sdkDefinition.id;
+  }
 
   let cellCount = 0;
   async function openCell(engine: Engine) {
@@ -533,8 +551,8 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle'): Promise<voi
     sandbox = sandboxConfig(false);
     const cell = await openCell(engine);
     const dir = path.join(path.dirname(cell.logPath), 'global-config');
-    fs.mkdirSync(path.join(dir, '.local', 'bin'), { recursive: true });
-    fs.symlinkSync(claudePath, path.join(dir, '.local', 'bin', 'claude'));
+    fs.mkdirSync(dir, { recursive: true });
+    if (claudePath !== null) linkClaude(claudePath, dir);
     const marker = path.join(dir, 'marker.mjs');
     fs.writeFileSync(marker, payload(cell.logPath));
     fs.writeFileSync(path.join(dir, '.bunfig.toml'), `preload = [${JSON.stringify(marker)}]\n`);
@@ -588,13 +606,16 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle'): Promise<voi
   try {
     for (const form of ['after', 'control'] as const) {
       for (const file of CONFIG_FILES) {
-        for (const timing of ['checkout', 'written'] as const) {
-          for (const engine of ENGINES) await workerCell(`loop ${engine}`, engine, file, timing, form);
-          if (form === 'after') await workerCell(WRAP_THROUGH_LOOP, 'openai-api', file, timing, form);
+        // A command writes the files only under the sandbox, which the CI set does without.
+        for (const timing of rows === 'ci' ? (['checkout'] as const) : (['checkout', 'written'] as const)) {
+          for (const engine of engines) await workerCell(`loop ${engine}`, engine, file, timing, form);
+          if (form === 'after' && rows === 'all') {
+            await workerCell(WRAP_THROUGH_LOOP, 'openai-api', file, timing, form);
+          }
         }
       }
     }
-    for (const engine of ENGINES) {
+    for (const engine of engines) {
       for (const place of ['HOME', 'XDG_CONFIG_HOME'] as const) {
         for (const form of ['after', 'control'] as const) await homeCell(engine, place, form);
       }
@@ -903,6 +924,7 @@ interface Options {
   scratch: string;
   bundle: string;
   only: Set<string>;
+  rows: RowSet;
 }
 
 /** @internal Exported for testing. */
@@ -913,6 +935,7 @@ export function parseArgs(argv: string[]): Options {
     scratch: os.tmpdir(),
     bundle: path.join(REPO_ROOT, 'dist/embedded-agent.js'),
     only: new Set(['loop', 'gateway']),
+    rows: 'all',
   };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
@@ -925,8 +948,14 @@ export function parseArgs(argv: string[]): Options {
     else if (flag === '--scratch') options.scratch = path.resolve(value());
     else if (flag === '--bundle') options.bundle = path.resolve(value());
     else if (flag === '--only') options.only = new Set(value().split(','));
+    else if (flag === '--rows') {
+      const rows = value();
+      if (rows !== 'all' && rows !== 'ci') throw new Error(`--rows takes all or ci, not ${rows}`);
+      options.rows = rows;
+    }
     else throw new Error(`unknown flag: ${flag}`);
   }
+  if (options.rows === 'ci') options.only = new Set(['loop']);
   return options;
 }
 
@@ -935,6 +964,7 @@ interface Arm {
   root: string;
   kind: 'loop' | 'gateway';
   entry: 'source' | 'bundle';
+  rows: RowSet;
 }
 
 async function runArm(arm: Arm, bundle: string, rows: Row[]): Promise<void> {
@@ -943,7 +973,7 @@ async function runArm(arm: Arm, bundle: string, rows: Row[]): Promise<void> {
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
     AGENT_CONSOLE_HOME: path.join(arm.root, 'data'),
-    AGENT_CONSOLE_OS_SANDBOX: 'on',
+    AGENT_CONSOLE_OS_SANDBOX: arm.rows === 'ci' ? 'off' : 'on',
     TMPDIR: path.join(arm.root, 't'),
     XDG_CONFIG_HOME: path.join(arm.root, 'xdg'),
     LOG_LEVEL: 'silent',
@@ -985,8 +1015,14 @@ function describe(row: Row): string {
   return `  ${status} ${rowKey(row)} marker=${row.marker}${by}${detail}${note}`;
 }
 
+/** Files whose earlier start form is known to read them, so a control that counts 0 is a broken run. */
+const CONTROL_MUST_COUNT = /^(bunfig\.toml|(tsconfig|jsconfig)\.json( \(higher directory only\))?)$/;
+
 /** @internal Exported for testing. */
-export function summarize(rows: Row[]): { failed: string[]; measured: number; notMeasurable: string[] } {
+export function summarize(
+  rows: Row[],
+  selected: RowSet,
+): { failed: string[]; measured: number; notMeasurable: string[] } {
   const controls = new Map(rows.filter((row) => row.form === 'control').map((row) => [rowKey(row), row]));
   const failed: string[] = [];
   const notMeasurable: string[] = [];
@@ -1005,7 +1041,9 @@ export function summarize(rows: Row[]): { failed: string[]; measured: number; no
       row.site === WRAP_THROUGH_LOOP ? rowKey({ ...row, site: 'embedded Bash wrap', entry: 'source' }) : rowKey(row);
     const control = controls.get(controlKey);
     if (control && control.marker > 0) measured += 1;
-    else notMeasurable.push(rowKey(row));
+    else if (CONTROL_MUST_COUNT.test(row.file) && (control !== undefined || selected === 'ci')) {
+      failed.push(`${rowKey(row)} (the control did not count)`);
+    } else notMeasurable.push(rowKey(row));
   }
   return { failed, measured, notMeasurable };
 }
@@ -1014,7 +1052,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === ARM_FLAG) {
     const arm = JSON.parse(argv[1]!) as Arm;
-    if (arm.kind === 'loop') await runLoopArm(arm.root, arm.entry);
+    if (arm.kind === 'loop') await runLoopArm(arm.root, arm.entry, arm.rows);
     else await runGatewayArm(arm.root);
     process.exit(0);
   }
@@ -1030,17 +1068,18 @@ async function main(): Promise<void> {
   try {
     const arms: Arm[] = [];
     if (options.only.has('loop')) {
-      arms.push({ name: 'loop-source', root: path.join(root, 'ls'), kind: 'loop', entry: 'source' });
-      arms.push({ name: 'loop-bundle', root: path.join(root, 'lb'), kind: 'loop', entry: 'bundle' });
+      for (const entry of ['source', 'bundle'] as const) {
+        arms.push({ name: `loop-${entry}`, root: path.join(root, `l${entry[0]}`), kind: 'loop', entry, rows: options.rows });
+      }
     }
-    if (options.only.has('gateway')) arms.push({ name: 'gateway', root: path.join(root, 'g'), kind: 'gateway', entry: 'source' });
+    if (options.only.has('gateway')) arms.push({ name: 'gateway', root: path.join(root, 'g'), kind: 'gateway', entry: 'source', rows: 'all' });
     for (const arm of arms) await runArm(arm, options.bundle, rows);
   } finally {
     if (options.keep) console.log(`==> kept ${root}`);
     else fs.rmSync(root, { recursive: true, force: true });
   }
 
-  const { failed, measured, notMeasurable } = summarize(rows);
+  const { failed, measured, notMeasurable } = summarize(rows, options.rows);
   console.log(`\n==> ${rows.filter((row) => row.form === 'after').length} after cells, ${failed.length} failed`);
   console.log(`==> ${measured} cells passed with a control that counted; ${notMeasurable.length} not measurable:`);
   for (const key of notMeasurable) console.log(`  not measurable: ${key}`);

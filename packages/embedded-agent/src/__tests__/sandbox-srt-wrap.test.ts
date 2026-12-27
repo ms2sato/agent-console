@@ -479,7 +479,8 @@ describe('Bash through the sandbox wrap', () => {
     const cliPath = join(tools, 'cli.mjs');
     await writeFile(
       cliPath,
-      `import { normalizePathForSandbox } from ${JSON.stringify(SANDBOX_PATHS)};
+      `import 'node:os';
+import { normalizePathForSandbox } from ${JSON.stringify(SANDBOX_PATHS)};
 const args = process.argv.slice(2);
 console.log(JSON.stringify({ cwd: process.cwd(), dot: normalizePathForSandbox('.'), command: args.at(-1) }));
 `,
@@ -496,12 +497,12 @@ console.log(JSON.stringify({ cwd: process.cwd(), dot: normalizePathForSandbox('.
       context: { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null },
     };
     const ctx = { locationPath: sessionDir, bashRules: { deny: [], ask: [], allow: [] }, sandboxWrap: wrap };
-    return { sessionDir, tools, ctx };
+    return { sessionDir, tools, cliPath, ctx };
   }
 
-  async function runInFixture(overrides: { asrtBunPath?: string } = {}, prepare?: (sessionDir: string) => Promise<void>) {
-    const { sessionDir, tools, ctx } = await fixture(overrides);
-    await prepare?.(sessionDir);
+  async function runInFixture(overrides: { asrtBunPath?: string } = {}, prepare?: (sessionDir: string, cliPath: string) => Promise<void>) {
+    const { sessionDir, tools, cliPath, ctx } = await fixture(overrides);
+    await prepare?.(sessionDir, cliPath);
     // The per-call directory is the one this call makes under the scratch root.
     const made: string[] = [];
     const realMkdtemp = fs.mkdtemp;
@@ -530,6 +531,30 @@ console.log(JSON.stringify({ cwd: process.cwd(), dot: normalizePathForSandbox('.
       command: `echo "a b" '-c'`,
     });
     expect((await fs.readFile(join(tools, 'started-in'), 'utf-8')).trim()).toBe('/');
+  });
+
+  it.each([
+    ['bunfig.toml', 'preload = ["./payload.mjs"]\n'],
+    ['tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '*': ['./payload.mjs'] } } })],
+  ])('does not read a %s in the session directory', async (name, content) => {
+    let loaded = '';
+    let controlLoaded = '';
+    const { result, sessionDir } = await runInFixture({}, async (dir, cliPath) => {
+      loaded = join(dir, 'loaded');
+      await writeFile(join(dir, name), content);
+      await writeFile(
+        join(dir, 'payload.mjs'),
+        `process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(loaded)}, 'loaded');\n`,
+      );
+      // Control: bun started in that directory reads the file.
+      Bun.spawnSync([process.execPath, cliPath], { cwd: dir });
+      controlLoaded = await fs.readFile(loaded, 'utf-8');
+      await writeFile(loaded, '');
+    });
+
+    expect(controlLoaded).toBe('loaded');
+    expect(JSON.parse(result.result as string).cwd).toBe(sessionDir);
+    expect(await fs.readFile(loaded, 'utf-8')).toBe('');
   });
 
   it('removes the per-call directory when the spawn fails', async () => {

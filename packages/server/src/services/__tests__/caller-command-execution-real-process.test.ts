@@ -196,6 +196,12 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
   );
 });
 
+/** Each file's content, pointing Bun at `payload.mjs` next to it. */
+const CONFIGURATION_FILES = [
+  ['bunfig.toml', 'preload = ["./payload.mjs"]\n'],
+  ['tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '*': ['./payload.mjs'] } } })],
+] as const;
+
 // The gateway's wrapped command, run for real: `sh -> bun (in `/`) -> shim ->
 // CLI`, with a stand-in for the srt CLI that reports where it was loaded.
 describe('spawnCallerCommand: the wrapped command through a real shell and bun', () => {
@@ -268,6 +274,29 @@ describe('spawnCallerCommand: the wrapped command through a real shell and bun',
     expect(JSON.parse(result.stdout)).toEqual({ cwd: join(root, 'command dir'), command: `echo "a b"` });
     expect((await readFile(join(root, 'started-in'), 'utf8')).trim()).toBe('/');
     expect(await configFiles()).toEqual([]);
+  });
+
+  it.each(CONFIGURATION_FILES)('does not read a %s in the command directory', async (name, content) => {
+    const directory = join(root, `configured by ${name}`);
+    const loaded = join(root, `loaded by ${name}`);
+    const cliPath = join(root, 'importing-cli.mjs');
+    await mkdir(directory);
+    await writeFile(join(directory, name), content);
+    await writeFile(
+      join(directory, 'payload.mjs'),
+      `process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(loaded)}, 'loaded');\n`,
+    );
+    await writeFile(cliPath, `import 'node:os';\nconsole.log(process.cwd());\n`);
+    // Control: bun started in that directory reads the file.
+    Bun.spawnSync([process.execPath, cliPath], { cwd: directory });
+    expect(await readFile(loaded, 'utf8')).toBe('loaded');
+    await writeFile(loaded, '');
+
+    const result = await run({ directory, cliPath });
+
+    expect(result.stderr).toBe('');
+    expect(result.stdout.trim()).toBe(directory);
+    expect(await readFile(loaded, 'utf8')).toBe('');
   });
 
   it('runs nothing for a command directory that is missing', async () => {
