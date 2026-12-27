@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { Hono } from 'hono';
+import type { Todo } from '@agent-console/shared';
 import { createMcpApp, type McpDependencies } from '../mcp-server.js';
 import { McpTokenRegistry, getMcpCallerIdentity, type McpCallerIdentity } from '../mcp-auth.js';
 import { MCP_SERVER_INSTRUCTIONS } from '../server-instructions.js';
@@ -67,27 +68,62 @@ interface RpcResponse {
   error?: { code: number; message: string };
 }
 
+const CREATED_AT = '2026-01-01T00:00:00.000Z';
+
+function todoOf(sessionId: string): Todo {
+  return {
+    id: `todo-of-${sessionId}`,
+    kind: 'action',
+    scope: 'session',
+    title: 'title',
+    body: '',
+    sessionId,
+    createdBy: { workerId: 'worker' },
+    assigneeUserId: null,
+    status: 'open',
+    resolutionText: null,
+    resolvedByUserId: null,
+    resolvedByWorkerId: null,
+    resolvedAt: null,
+    commentCount: 0,
+    createdAt: CREATED_AT,
+    updatedAt: CREATED_AT,
+  };
+}
+
 function setup() {
   const registry = new McpTokenRegistry();
   const gates = new Map<string, Gate>();
   const seen: SeenCall[] = [];
   const owners = new Map<string, string>();
 
-  const sessionManager = {
-    getSession: (sessionId: string) => ({ id: sessionId, createdBy: owners.get(sessionId), workers: [] }),
-  } as unknown;
-  const todoRepository = {
-    list: async (filter: { sessionId?: string }) => {
+  const sessionManager: Pick<McpDependencies['sessionManager'], 'getSession'> = {
+    getSession: (sessionId) => ({
+      type: 'quick',
+      id: sessionId,
+      locationPath: '/tmp',
+      status: 'active',
+      activationState: 'running',
+      createdAt: CREATED_AT,
+      createdBy: owners.get(sessionId),
+      workers: [],
+      isShared: false,
+      recoveryState: 'healthy',
+      prepareForConversion: null,
+    }),
+  };
+  const todoRepository: Pick<NonNullable<McpDependencies['todoRepository']>, 'list' | 'listActivitiesForTodos'> = {
+    list: async (filter) => {
       const gate = gates.get(filter.sessionId ?? '');
       if (gate) {
         gate.markEntered();
         await gate.released;
       }
       seen.push({ requestedSessionId: filter.sessionId, identity: getMcpCallerIdentity() });
-      return [{ id: `todo-of-${filter.sessionId}` }];
+      return [todoOf(filter.sessionId ?? '')];
     },
     listActivitiesForTodos: async () => new Map(),
-  } as unknown;
+  };
 
   const app: Hono = createMcpApp({
     sessionManager,

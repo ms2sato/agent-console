@@ -89,7 +89,7 @@ Each `POST /mcp` creates its own `McpServer`, with all tools registered, and its
 
 - The authentication gate and the caller identity wrap the whole handling, so a newly registered tool is covered without further wiring.
 - State that must outlive one request is held outside the function that builds the server. Anything declared inside it is recreated for every request.
-- There is no session. The route answers every method but `POST` with `405` (`Allow: POST`) without building a server: a stream opened on a per-request server would end at once or leak.
+- There is no session. The route answers every method but `POST` that passes the authentication gate with `405` (`Allow: POST`), without building a server: a stream opened on a per-request server would end at once or leak.
 - **A call cannot be cancelled.** A cancellation notice arrives at a new server that knows no other call, so it does nothing; the running tool finishes. No tool reads the abort signal or sends progress.
 - A request whose `mcp-protocol-version` the SDK does not support is answered with `400`, as the MCP specification requires.
 
