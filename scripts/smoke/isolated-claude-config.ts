@@ -97,8 +97,15 @@ function stripApiKeyFields(config: Record<string, unknown>): Record<string, unkn
  * `apikey`, case-insensitive -- e.g. `primaryApiKey`) stripped before the
  * copy is written. `claudeConfigDir` is created (mode 0700) if it does not
  * already exist; the written `.claude.json` is mode 0600.
+ *
+ * With `{ base: 'minimal' }` no person's file is read: the config starts from
+ * a completed onboarding and the trusted folders only.
  */
-export function seedIsolatedClaudeConfig(claudeConfigDir: string, trustedProjectDirs: string[]): void {
+export function seedIsolatedClaudeConfig(
+  claudeConfigDir: string,
+  trustedProjectDirs: string[],
+  options: { base?: 'user-copy' | 'minimal' } = {},
+): void {
   mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
 
   const realClaudeConfigPath = path.join(
@@ -106,10 +113,14 @@ export function seedIsolatedClaudeConfig(claudeConfigDir: string, trustedProject
     '.claude.json',
   );
   let baseClaudeConfig: Record<string, unknown> = {};
-  try {
-    baseClaudeConfig = JSON.parse(readFileSync(realClaudeConfigPath, 'utf-8')) as Record<string, unknown>;
-  } catch {
-    // No real ~/.claude.json (or it is unreadable) -- proceed with an empty base.
+  if (options.base === 'minimal') {
+    baseClaudeConfig = { hasCompletedOnboarding: true, theme: 'dark' };
+  } else {
+    try {
+      baseClaudeConfig = JSON.parse(readFileSync(realClaudeConfigPath, 'utf-8')) as Record<string, unknown>;
+    } catch {
+      // No real ~/.claude.json (or it is unreadable) -- proceed with an empty base.
+    }
   }
 
   const projectsBase = (baseClaudeConfig.projects ?? {}) as Record<string, unknown>;

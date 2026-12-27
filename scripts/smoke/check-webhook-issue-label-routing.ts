@@ -274,6 +274,20 @@ function signWebhookPayload(payload: string, secret: string): string {
   return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
 }
 
+/**
+ * Whether a terminal output delta holds the `issue:labeled` notice of this one issue. A tag alone could be an
+ * older notice that was still waiting. Escape sequences and whitespace are removed first: the CLI places words
+ * with cursor moves and wraps the line.
+ */
+function hasIssueNotice(delta: string, issueNumber: number): boolean {
+  const text = delta
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b./g, '')
+    .replace(/\s/g, '');
+  return text.includes('[inbound:issue:labeled]') && text.includes(`summary='Issue#${issueNumber}labeled`);
+}
+
 async function postWebhook(baseUrl: string, githubEvent: string, bodyObj: unknown, secret: string): Promise<Response> {
   const bodyString = JSON.stringify(bodyObj);
   return fetch(`${baseUrl}/webhooks/github`, {
@@ -481,6 +495,8 @@ async function main(): Promise<void> {
       ...baseClaudeConfig,
       projects: {
         ...(baseClaudeConfig.projects as Record<string, unknown> | undefined),
+        // The repository root too: the CLI can ask about the repository of a worktree it was opened in.
+        [repoDir]: { hasTrustDialogAccepted: true },
         [worktreeDDir]: { hasTrustDialogAccepted: true },
         [worktreeD2Dir]: { hasTrustDialogAccepted: true },
         [worktreeTDir]: { hasTrustDialogAccepted: true },
@@ -875,13 +891,13 @@ async function main(): Promise<void> {
     // environment.
     const scenario3TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD3.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD3.length), 1003);
     }, 45_000, "D's output file to contain [inbound:issue:labeled]");
     expect(scenario3TagFound, 'SCENARIO 3: D received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD3.length).slice(-500));
 
     const scenario3D2TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD2);
-      return content.slice(beforeD23.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD23.length), 1003);
     }, 45_000, "D2's output file to contain [inbound:issue:labeled]");
     expect(scenario3D2TagFound, 'SCENARIO 3: D2 (second designated session) ALSO received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD2).slice(beforeD23.length).slice(-500));
 
@@ -927,13 +943,13 @@ async function main(): Promise<void> {
 
     const scenario4TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4.length), 1004);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4)");
     expect(scenario4TagFound, 'SCENARIO 4: D received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4.length).slice(-500));
 
     const scenario4D2TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD2);
-      return content.slice(beforeD24.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD24.length), 1004);
     }, 45_000, "D2's output file to contain [inbound:issue:labeled] (scenario 4)");
     expect(scenario4D2TagFound, 'SCENARIO 4: D2 (second designated session) ALSO received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD2).slice(beforeD24.length).slice(-500));
 
@@ -982,7 +998,7 @@ async function main(): Promise<void> {
 
     const scenario4bTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4b.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4b.length), 1005);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4b)");
     expect(scenario4bTagFound, 'SCENARIO 4b: D (the live designated session) received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4b.length).slice(-500));
 
@@ -1001,8 +1017,8 @@ async function main(): Promise<void> {
     );
     const afterD24b = readOutputFileSafe(outputPathD2);
     expect(
-      !afterD24b.slice(beforeD24b.length).includes('[inbound:'),
-      'SCENARIO 4b: the paused D2 got NO PTY write of the notification (no [inbound:...] text appended to its worker output file; deferred, not delivered)',
+      !hasIssueNotice(afterD24b.slice(beforeD24b.length), 1005),
+      'SCENARIO 4b: the paused D2 got NO PTY write of the notification (no issue:labeled notice for this issue appended to its worker output file; deferred, not delivered)',
       afterD24b.slice(beforeD24b.length).slice(-500),
     );
     // Not a byte-equality check: a paused session has no PTY or TUI (pause kills
@@ -1011,7 +1027,8 @@ async function main(): Promise<void> {
     // and killWorker does not flush before it returns, so the TUI's exit-time output
     // (the window-title reset it prints on SIGTERM) lands after the byte-length
     // baseline. That failed a strict "unchanged" assertion on a real run. The
-    // notification's own tag is the signal.
+    // exit-time output can also repaint an earlier notice, so the signal is this
+    // scenario's own notice (its issue number), not any `[inbound:` tag.
     const afterT4b = readOutputFileSafe(outputPathT);
     expect(
       !afterT4b.slice(beforeT4b.length).includes('[inbound:issue:labeled]'),
@@ -1251,7 +1268,7 @@ async function main(): Promise<void> {
 
     const scenario4cDTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4c.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4c.length), 1006);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4c)");
     expect(scenario4cDTagFound, 'SCENARIO 4c: D (PTY designated session) received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4c.length).slice(-500));
 

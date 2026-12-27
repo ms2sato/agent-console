@@ -1,0 +1,121 @@
+#!/usr/bin/env bun
+/**
+ * Counts the bytes the installed `claude` CLI prints before it rests at its
+ * first screen, started the way the server starts the built-in agent
+ * (`SessionManager`, login shell, the default terminal size), and says which
+ * readiness path would decide for it (`WORKER_READY_MIN_OUTPUT_BYTES`; see
+ * docs/design/session-pause-resume.md "Readiness gate"). Run it again after a
+ * CLI upgrade on the host.
+ *
+ * Invocation: bun scripts/smoke/probe-agent-first-frame.ts
+ *
+ * WHAT IT MEASURES IS A LOGGED-OUT CLI. The config directory is built from a
+ * minimal base that reads no person's file, so there is no account. A logged-in
+ * first screen was measured once by hand on 2026-12-27: 1850 bytes at 120x30.
+ * No prompt is sent; nothing is billed.
+ *
+ * Exit: 0 the count reaches the floor, 1 it is under the floor, 2 it could not
+ * run, or the CLI did not rest at its prompt (onboarding, a dialog).
+ */
+import './_env.js';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS, seedIsolatedClaudeConfig } from './isolated-claude-config.js';
+import { squash, startupScreen } from './probe-claude-folder-trust.js';
+import type { AppContext } from '../../packages/server/src/app-context.js';
+
+const WATCH_MS = 20_000;
+
+async function main(): Promise<number> {
+  const claude = Bun.which('claude');
+  if (!claude) {
+    console.error('cannot run: no `claude` on PATH');
+    return 2;
+  }
+  const claudeBinary = realpathSync(claude);
+
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'ac-first-frame-')));
+  const home = path.join(root, 'home');
+  const binDir = path.join(root, 'bin');
+  const folder = path.join(root, 'folder');
+  const configDir = path.join(root, 'claude-config');
+  for (const dir of [home, binDir, folder, path.join(root, 'ac-home')]) mkdirSync(dir, { recursive: true });
+  symlinkSync(claudeBinary, path.join(binDir, 'claude'));
+
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('CLAUDE') || (CLAUDE_AUTH_ENV_VARS as readonly string[]).includes(name)) delete process.env[name];
+  }
+  for (const name of ['SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN']) delete process.env[name];
+  Object.assign(process.env, {
+    HOME: home,
+    AGENT_CONSOLE_HOME: path.join(root, 'ac-home'),
+    PATH: `${binDir}:${process.env.PATH}`,
+    LOG_LEVEL: 'error',
+    CLAUDE_CONFIG_DIR: configDir,
+  });
+  // `CLAUDE_CODE_*` is removed from a PTY's environment, so it is set by the login shell.
+  writeFileSync(
+    path.join(home, '.profile'),
+    `export PATH='${binDir}':"$PATH"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexport DISABLE_AUTOUPDATER=1\n`,
+  );
+
+  let context: AppContext | undefined;
+  let shutdown: ((c: AppContext) => Promise<void>) | undefined;
+  let sessionId: string | undefined;
+  try {
+    seedIsolatedClaudeConfig(configDir, [folder], { base: 'minimal' });
+    assertNoClaudeAuth(configDir, process.env);
+
+    const { createTestContext, shutdownAppContext } = await import('../../packages/server/src/app-context.js');
+    const { SingleUserMode } = await import('../../packages/server/src/services/user-mode.js');
+    const { bunPtyProvider } = await import('../../packages/server/src/lib/pty-provider.js');
+    const { createDatabaseForTest } = await import('../../packages/server/src/database/connection.js');
+    const { SqliteUserRepository } = await import('../../packages/server/src/repositories/sqlite-user-repository.js');
+    const { WORKER_READY_MIN_OUTPUT_BYTES } = await import('../../packages/server/src/services/session-manager.js');
+    shutdown = shutdownAppContext;
+
+    const ctx = await createTestContext({
+      userMode: await SingleUserMode.create(bunPtyProvider, new SqliteUserRepository(await createDatabaseForTest())),
+    });
+    context = ctx;
+    const me = os.userInfo();
+    const user = await ctx.userRepository.upsertByOsUid(me.uid, me.username, home);
+
+    console.log(`CLI: ${Bun.spawnSync([claudeBinary, '--version']).stdout.toString().trim()} (logged out)`);
+    const session = await ctx.sessionManager.createSession(
+      { type: 'quick', locationPath: folder, agentId: 'claude-code-builtin' },
+      { createdBy: user.id },
+    );
+    sessionId = session.id;
+    const workerId = session.workers.find((w) => w.type === 'agent')?.id;
+    if (!workerId) throw new Error('the session has no agent worker');
+
+    await new Promise((resolve) => setTimeout(resolve, WATCH_MS));
+    const worker = ctx.sessionManager.getWorker(session.id, workerId);
+    if (worker?.type !== 'agent') throw new Error('the agent worker is gone');
+    const screen = startupScreen(worker.outputBuffer);
+    const bytes = worker.postInjectionOutputBytes;
+    if (screen !== 'ready') {
+      console.error(`cannot measure: the CLI is not at its prompt (${screen}): ${squash(worker.outputBuffer).slice(-600)}`);
+      return 2;
+    }
+    const overFloor = bytes >= WORKER_READY_MIN_OUTPUT_BYTES;
+    console.log(`bytes after the command was typed, over ${WATCH_MS / 1000} s: ${bytes} (floor ${WORKER_READY_MIN_OUTPUT_BYTES})`);
+    console.log(`deciding path: ${overFloor ? 'fast (output floor, then settle time)' : 'quiet (under the floor)'}`);
+    console.log('This is a logged-out CLI. A logged-in first screen was measured once by hand on 2026-12-27: 1850 bytes.');
+    return overFloor ? 0 : 1;
+  } catch (err) {
+    console.error('cannot run:', err);
+    return 2;
+  } finally {
+    if (context && sessionId) await context.sessionManager.deleteSession(sessionId);
+    if (context && shutdown) await shutdown(context);
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  main().then((code) => process.exit(code));
+}

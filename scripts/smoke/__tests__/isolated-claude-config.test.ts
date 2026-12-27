@@ -153,4 +153,22 @@ describe('seedIsolatedClaudeConfig', () => {
     expect(written.projects['/a']).toEqual({ hasTrustDialogAccepted: true });
     expect(written.projects['/b']).toEqual({ hasTrustDialogAccepted: true });
   });
+
+  it('with the minimal base, carries nothing from the invoking user config', () => {
+    const realHome = freshDir();
+    const claudeConfigDir = freshDir();
+    writeFileSync(path.join(realHome, '.claude.json'), JSON.stringify({ fromThePerson: 'marker', projects: { '/theirs': {} } }));
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = realHome;
+    try {
+      seedIsolatedClaudeConfig(claudeConfigDir, ['/a'], { base: 'minimal' });
+    } finally {
+      process.env.HOME = prevHome;
+    }
+
+    const written = JSON.parse(readFileSync(path.join(claudeConfigDir, '.claude.json'), 'utf-8'));
+    expect(written).toEqual({ hasCompletedOnboarding: true, theme: 'dark', projects: { '/a': { hasTrustDialogAccepted: true } } });
+    expect(() => assertNoClaudeAuth(claudeConfigDir, {})).not.toThrow();
+  });
 });
