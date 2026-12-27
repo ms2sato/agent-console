@@ -298,6 +298,12 @@ The state of a builtin Claude Code terminal [AgentWorker](#agentworker) after a 
 - **Key code:** `ConversionTrustHolds` ([conversion-trust-hold.ts](../packages/server/src/services/conversion-trust-hold.ts))
 - **See:** [Holding the completion message in shared-orchestrator-session.md](design/shared-orchestrator-session.md#holding-the-completion-message)
 
+### Start-up question
+The question an agent's CLI shows before it starts a conversation and waits on: today Claude Code's "do you trust this folder / repository". The session shows as `asking`, so notices are not typed into it, and after a minute without an answer a [TodoItem](#todoitem) (id `startup-question:<sessionId>:<workerId>:<uuid>`) says which session waits. AgentConsole never answers it.
+- **Key code:** `startupQuestionPatternsFor` ([startup-question-patterns.ts](../packages/server/src/services/agents/startup-question-patterns.ts)), `StartupQuestionTodos` ([startup-question-todo.ts](../packages/server/src/services/startup-question-todo.ts))
+- **See:** [Start-up question in session-pause-resume.md](design/session-pause-resume.md#start-up-question)
+- **Contrast:** [Completion Message Hold](#completion-message-hold) (a converted session's terminal, decided from the CLI's own record)
+
 ### WorktreeSession
 A session tied to a repository and worktree, with branch management features.
 - **Contrast:** [QuickSession](#quicksession)

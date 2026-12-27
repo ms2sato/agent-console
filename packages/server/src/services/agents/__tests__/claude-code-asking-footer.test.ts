@@ -13,6 +13,7 @@ import type { AgentActivityState } from '@agent-console/shared';
 import { ActivityDetector } from '../../activity-detector.js';
 import { travel, type TimeController } from '../../../test/time-travel.js';
 import { claudeCodeAgent } from '../claude-code.js';
+import { startupQuestionPatternsFor } from '../startup-question-patterns.js';
 
 const DEBOUNCE_MS = 20;
 // Longer than the debounce and the detector's default no-output idle check
@@ -37,6 +38,7 @@ describe('Claude Code asking footer', () => {
     stateChanges = [];
     detector = new ActivityDetector({
       activityPatterns: claudeCodeAgent.activityPatterns,
+      startupQuestionPatterns: startupQuestionPatternsFor(claudeCodeAgent),
       debounceMs: DEBOUNCE_MS,
       onStateChange: (state) => stateChanges.push(state),
     });
@@ -144,6 +146,55 @@ describe('Claude Code asking footer', () => {
         feed(time, after);
 
         expect(detector.getState()).toBe('idle');
+      });
+    });
+  });
+
+  describe('the start-up question', () => {
+    it.each(['folder', 'repository'])('the %s trust dialog reads as asking its start-up question', async (kind) => {
+      const question = await loadChunks(`startup-trust-${kind}`);
+
+      withTime((time) => {
+        feed(time, question);
+
+        expect(detector.getState()).toBe('asking');
+        expect(detector.isStartupQuestion()).toBe(true);
+      });
+    });
+
+    it('a permission prompt is not the start-up question', async () => {
+      const question = await loadChunks('dialog-approve');
+
+      withTime((time) => {
+        feed(time, question);
+
+        expect(detector.getState()).toBe('asking');
+        expect(detector.isStartupQuestion()).toBe(false);
+      });
+    });
+
+    // The output after "No" is shorter than the analysed window, so text left in the buffer would be re-read.
+    it.each([
+      ['folder', 'Enter', false],
+      ['repository', 'Enter', false],
+      ['folder', 'Esc', true],
+      ['repository', 'Esc', true],
+    ] as const)('the %s dialog answered with %s reads as idle and stays idle', async (kind, _key, fromEsc) => {
+      const question = await loadChunks(`startup-trust-${kind}`);
+      const after = await loadChunks(`startup-trust-${kind}-no`);
+      expect(after.join('').length).toBeLessThan(500);
+
+      withTime((time) => {
+        feed(time, question);
+        expect(detector.getState()).toBe('asking');
+
+        detector.clearUserTyping(fromEsc);
+        expect(detector.isStartupQuestion()).toBe(false);
+        feed(time, after);
+        time.tick(SETTLE_MS);
+
+        expect(detector.getState()).toBe('idle');
+        expect(detector.isStartupQuestion()).toBe(false);
       });
     });
   });

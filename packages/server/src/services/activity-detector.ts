@@ -23,11 +23,32 @@ export interface ActivityDetectorOptions {
   debounceMs?: number;        // Debounce time (default: 300ms)
   onStateChange?: (state: AgentActivityState) => void;
   activityPatterns?: AgentActivityPatterns; // Optional patterns from agent definition
+  startupQuestionPatterns?: string[]; // Those of the asking patterns that mean the start-up question
   // Configurable timeouts for testing
   rateWindowMs?: number;      // Time window for rate calculation (default: 2000ms)
   activeCountThreshold?: number; // Threshold outputs to consider "active" (default: 20)
   noOutputIdleMs?: number;    // Time with no output to transition to idle (default: 2000ms)
   userTypingTimeoutMs?: number; // User typing timeout (default: 5000ms)
+}
+
+interface CompiledPatterns {
+  plain: RegExp[];
+  // TUI renders text via ANSI cursor positioning, so after ANSI stripping the spaces between words are
+  // lost (e.g., "Do you want" -> "Doyouwant"); these have their literal spaces removed to match it.
+  spaceless: RegExp[];
+}
+
+function compilePatterns(patterns: string[]): CompiledPatterns {
+  return {
+    plain: patterns.map(pattern => new RegExp(pattern, 'i')),
+    spaceless: patterns.map(pattern => new RegExp(pattern.replace(/ /g, ''), 'i')),
+  };
+}
+
+function matchesAny({ plain, spaceless }: CompiledPatterns, text: string): boolean {
+  if (plain.some(pattern => pattern.test(text))) return true;
+  const spacelessText = text.replace(/ /g, '');
+  return spaceless.some(pattern => pattern.test(spacelessText));
 }
 
 export class ActivityDetector {
@@ -63,6 +84,10 @@ export class ActivityDetector {
   // Spaceless variants for TUI cursor-positioned text (ANSI stripping loses spaces)
   private spacelessAskingPatterns: RegExp[] = [];
 
+  private readonly startupQuestion: CompiledPatterns;
+  /** Whether the latest asking analysis matched a start-up question pattern (read through {@link isStartupQuestion}). */
+  private matchedStartupQuestion: boolean = false;
+
   constructor(options: ActivityDetectorOptions = {}) {
     this.bufferSize = options.bufferSize ?? 1000;
     this.debounceMs = options.debounceMs ?? 300;
@@ -72,18 +97,10 @@ export class ActivityDetector {
     this.noOutputIdleMs = options.noOutputIdleMs ?? 2000;
     this.userTypingTimeoutMs = options.userTypingTimeoutMs ?? 5000;
 
-    // Compile asking patterns if provided
-    if (options.activityPatterns?.askingPatterns) {
-      this.askingPatterns = options.activityPatterns.askingPatterns.map(
-        pattern => new RegExp(pattern, 'i')
-      );
-      // Also compile spaceless variants: TUI renders text via ANSI cursor positioning,
-      // so after ANSI stripping, spaces between words are lost (e.g., "Do you want" → "Doyouwant").
-      // Remove literal spaces from patterns to match this concatenated text.
-      this.spacelessAskingPatterns = options.activityPatterns.askingPatterns.map(
-        pattern => new RegExp(pattern.replace(/ /g, ''), 'i')
-      );
-    }
+    const asking = compilePatterns(options.activityPatterns?.askingPatterns ?? []);
+    this.askingPatterns = asking.plain;
+    this.spacelessAskingPatterns = asking.spaceless;
+    this.startupQuestion = compilePatterns(options.startupQuestionPatterns ?? []);
   }
 
   /**
@@ -184,28 +201,7 @@ export class ActivityDetector {
    * also be tested without spaces.
    */
   private hasAskingPattern(text: string): boolean {
-    // Skip pattern-based detection if no patterns configured
-    if (this.askingPatterns.length === 0) {
-      return false;
-    }
-
-    // Test original patterns against original text
-    for (const pattern of this.askingPatterns) {
-      if (pattern.test(text)) {
-        return true;
-      }
-    }
-
-    // Test spaceless patterns against spaceless text
-    // TUI cursor positioning causes spaces to be lost after ANSI stripping
-    const spacelessText = text.replace(/ /g, '');
-    for (const pattern of this.spacelessAskingPatterns) {
-      if (pattern.test(spacelessText)) {
-        return true;
-      }
-    }
-
-    return false;
+    return matchesAny({ plain: this.askingPatterns, spaceless: this.spacelessAskingPatterns }, text);
   }
 
 
@@ -220,6 +216,8 @@ export class ActivityDetector {
 
     // Check for asking patterns (permission prompts)
     if (this.hasAskingPattern(lastPart)) {
+      // Before setState: the state change callbacks read it.
+      this.matchedStartupQuestion = matchesAny(this.startupQuestion, lastPart);
       this.setState('asking');
       return;
     }
@@ -267,6 +265,11 @@ export class ActivityDetector {
     return this.currentState;
   }
 
+  /** Whether the agent is `asking` its start-up question. */
+  isStartupQuestion(): boolean {
+    return this.currentState === 'asking' && this.matchedStartupQuestion;
+  }
+
   /**
    * Called when user input is received (not Enter)
    * Sets userTyping flag and resets timeout
@@ -309,8 +312,9 @@ export class ActivityDetector {
    * Called when user presses Enter (submit) or ESC (cancel)
    * Clears userTyping flag immediately and moves to idle.
    *
-   * In 'asking' state, ESC clears the buffer and Enter keeps it. Because Enter
-   * keeps it, an answered question can read as 'asking' again when less than
+   * In 'asking' state, ESC clears the buffer, and so does Enter on a start-up
+   * question. Enter on any other question keeps it. Because Enter keeps it, an
+   * answered question can read as 'asking' again when less than
    * the analyzed window of new output follows it and then nothing.
    * @param fromEsc - true if triggered by ESC key (cancel), false for Enter (submit)
    */
@@ -324,12 +328,13 @@ export class ActivityDetector {
       this.userTypingTimer = null;
     }
 
-    // When ESC is pressed while in 'asking' state:
+    // When ESC (or Enter on a start-up question, which must not read as asking again)
+    // is pressed while in 'asking' state:
     // - Clear buffer so old asking patterns don't persist
     // - Re-enable rate detection
     // - Transition to idle (Claude will trigger active if it starts working)
-    if (fromEsc && this.currentState === 'asking') {
-      logger.debug('Clearing buffer and re-enabling rate detection (ESC in asking state)');
+    if (this.currentState === 'asking' && (fromEsc || this.isStartupQuestion())) {
+      logger.debug('Clearing buffer and re-enabling rate detection (answered or dismissed)');
       this.buffer = '';
       this.suppressRateDetection = false;
       // Don't return early - let it transition to idle below
@@ -362,6 +367,7 @@ export class ActivityDetector {
   reset(): void {
     this.buffer = '';
     this.currentState = 'idle';
+    this.matchedStartupQuestion = false;
     this.lastOutputTime = 0;
     this.outputHistory = [];
     this.userTyping = false;

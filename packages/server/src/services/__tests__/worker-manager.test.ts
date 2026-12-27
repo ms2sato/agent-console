@@ -906,6 +906,38 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('setOnPtyDetached', () => {
+    it.each(['agent', 'terminal'] as const)('is called with the %s worker id when its terminal exits unexpectedly', async (type) => {
+      const calls: string[] = [];
+      workerManager.setOnPtyDetached((workerId) => calls.push(workerId));
+      if (type === 'agent') {
+        await workerManager.activateAgentWorkerPty(createTestAgentWorker('gone'), defaultAgentActivationParams);
+      } else {
+        await workerManager.activateTerminalWorkerPty(createTestTerminalWorker('gone'), defaultTerminalActivationParams);
+      }
+      expect(calls).toEqual([]);
+
+      await ptyFactory.instances[0].simulateExit(1);
+
+      expect(calls).toEqual(['gone']);
+    });
+
+    it('is called by a managed kill, and a throwing callback does not fail the kill', async () => {
+      const calls: string[] = [];
+      workerManager.setOnPtyDetached((workerId) => {
+        calls.push(workerId);
+        throw new Error('callback failed');
+      });
+      const worker = createTestAgentWorker('killed');
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      await workerManager.killWorker(worker, 'session-1');
+
+      expect(calls).toEqual(['killed']);
+      expect(worker.pty).toBeNull();
+    });
+  });
+
   // ========== Worker I/O ==========
 
   describe('writeInput', () => {

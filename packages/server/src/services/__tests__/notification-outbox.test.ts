@@ -1838,6 +1838,33 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(() => allWrites().includes('action=PROMPTED'));
     });
 
+    it('a notice to an agent at its start-up question is held past the readiness time and the 120 s bound, and typed once it is answered', async () => {
+      const { manager } = await setup({ retry: NO_TIMED_RETRY, readiness: { minOutputBytes: 100, settleMs: 450, capMs: 500 } });
+      const session = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
+      const agent = session.workers.find((w) => w.type === 'agent')!;
+      const pty = ptyFactory.instances.at(-1)!;
+      const { chunks }: { chunks: string[] } = await Bun.file(
+        `${import.meta.dir}/../agents/__tests__/fixtures/startup-trust-folder.json`,
+      ).json();
+      for (const chunk of chunks) pty.simulateData(chunk);
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('TRUST'))).toEqual({ ok: true, queued: true });
+      await manager.waitForWorkerReady(session.id, agent.id);
+      await settle(200);
+      expect(stateOf(manager, session.id, agent.id)).toBe('asking');
+
+      setSystemTime(new Date(Date.now() + 130_000));
+      outboxOf(manager).kick(session.id, agent.id);
+      await settle();
+      expect(allWrites()).not.toContain('action=TRUST');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+      setSystemTime();
+
+      manager.writeWorkerInput(session.id, agent.id, '\r');
+
+      await until(() => allWrites().includes('action=TRUST'));
+    });
+
     it('a prompt shown at start is already asking when the first notice could be typed', async () => {
       // The settle window is longer than the detector's pattern analysis, as in production.
       const { manager } = await setup({ retry: NO_TIMED_RETRY, readiness: { minOutputBytes: 100, settleMs: 450, capMs: 5000 } });

@@ -8,6 +8,15 @@ import { type AgentDefinition, computeCapabilities } from '@agent-console/shared
 export const CLAUDE_CODE_AGENT_ID = 'claude-code-builtin';
 
 /**
+ * The option texts of the CLI's start-up question (trust this folder or repository), where "No, exit" is
+ * preselected, so a typed Enter exits the CLI.
+ */
+export const STARTUP_QUESTION_PATTERNS: string[] = [
+  'Yes, I trust this folder',
+  'Yes, I trust this repository',
+];
+
+/**
  * Claude Code specific asking patterns for activity detection
  * These patterns indicate when Claude is waiting for user input
  */
@@ -40,6 +49,9 @@ const ASKING_PATTERNS: string[] = [
 
   // Selection box with prompt
   '╰─+╯\\s*>\\s*$', // Box bottom + prompt
+
+  // Start-up question
+  ...STARTUP_QUESTION_PATTERNS,
 ];
 
 /**
