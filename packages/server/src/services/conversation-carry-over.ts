@@ -1215,7 +1215,7 @@ export class ConversationCarryOver {
     const { bunPath, entryPath } = this.deps.getEmbeddedProbeCommand();
     const command = buildEmbeddedAgentLoopCommand(bunPath, entryPath, [SDK_SESSION_PROBE_ARG, sdkSessionId, cwd]);
     const run = this.deps.runAsUserImpl ?? runAsUser;
-    // From `/`, so that bun does not pick up configuration files from the worktree.
+    // From `/`, as for the loop itself.
     const timeoutMs = this.deps.timeouts?.probeMs ?? PROBE_TIMEOUT_MS;
     const result = await run({ username, command, cwd: '/', env: { CLAUDE_CONFIG_DIR: configDir }, timeoutMs });
     if (result.timedOut || result.exitCode !== 0) {

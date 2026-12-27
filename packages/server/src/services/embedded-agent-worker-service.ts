@@ -1614,7 +1614,9 @@ export class EmbeddedAgentWorkerService {
       const { subprocess, stdin } = this.spawnAsUserFn({
         username,
         command: buildEmbeddedAgentLoopCommand(this.bunPath, this.entryPath),
-        cwd: session.locationPath,
+        // The loop starts outside the session directory and stays there; the
+        // session directory reaches it in the `init` line.
+        cwd: '/',
         baseEnv: getCleanChildProcessEnv(),
         // Loop-only runtime config (the outbound TLS CA file path) rides the
         // same env channel; never the `init` line (a schema boundary).

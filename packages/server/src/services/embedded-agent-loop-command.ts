@@ -1,10 +1,5 @@
+import { SESSION_BUN_FLAGS } from '@agent-console/shared';
 import { shellEscape } from './elevation-args.js';
-
-/**
- * Runtime flags for the Bun we start for a session.
- * `--no-install`: Bun does not fetch a missing package while running.
- */
-export const SESSION_BUN_FLAGS = ['--no-install'] as const;
 
 /** The shell command that runs the embedded-agent loop entry. */
 export function buildEmbeddedAgentLoopCommand(
