@@ -12,6 +12,7 @@ import { vValidator, vQueryValidator } from '../middleware/validation.js';
 import { getOrgRepoFromPath } from '../lib/git.js';
 import { resolveSpawnUsername } from '../services/resolve-spawn-username.js';
 import { serverConfig } from '../lib/server-config.js';
+import { resolveSessionGitUsername } from './session-git-account.js';
 import { assertCanOperateSession } from '../lib/session-access.js';
 import type { AppBindings } from '../app-context.js';
 
@@ -316,14 +317,16 @@ const sessions = new Hono<AppBindings>()
     const sessionId = c.req.param('sessionId');
     const { base: baseRef } = c.req.valid('query');
 
-    const { sessionManager } = c.get('appContext');
+    const { sessionManager, userRepository } = c.get('appContext');
+    const authUser = c.get('authUser');
     const session = sessionManager.getSession(sessionId);
     if (!session) {
       throw new NotFoundError('Session');
     }
 
+    const gitUsername = await resolveSessionGitUsername(session, userRepository, authUser.username, 'session-commits');
     const { getBranchCommits } = await import('../lib/git.js');
-    const commits = await getBranchCommits(baseRef, session.locationPath);
+    const commits = await getBranchCommits(baseRef, session.locationPath, gitUsername);
     return c.json({ commits });
   })
   // Add this session to its repository's designated-Orchestrator SET
@@ -399,9 +402,10 @@ const sessions = new Hono<AppBindings>()
     }
 
     const branchName = session.worktreeId;
-    const orgRepo = await getOrgRepoFromPath(session.locationPath);
+    const { fetchPullRequestUrl, userRepository } = c.get('appContext');
+    const gitUsername = await resolveSessionGitUsername(session, userRepository, authUser.username, 'session-pr-link');
+    const orgRepo = await getOrgRepoFromPath(session.locationPath, gitUsername);
 
-    const { fetchPullRequestUrl } = c.get('appContext');
     // Thread the authenticated OS username so multi-user mode runs
     // `gh pr view` as the requesting user (with that user's per-user gh auth
     // token). In single-user mode `runAsUser` bypasses elevation.

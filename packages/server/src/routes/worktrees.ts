@@ -304,8 +304,10 @@ const worktrees = new Hono<AppBindings>()
     // and the pull itself below. resolveWorktreeOwnerUsername checks live
     // sessions, then paused (persisted-but-not-in-memory) sessions, so a
     // PAUSED shared worktree is resolved the same way as an active one.
-    // Falls back to the requester when no session (live or paused) owns
-    // this path (e.g. the repository's primary worktree).
+    // Falls back to the requester when the resolver returns null: no session
+    // (live or paused) owns this path (e.g. the repository's primary
+    // worktree), the owning session has no `createdBy`, or its `createdBy`
+    // does not match a user.
     const pullIdentity =
       (await sessionManager.resolveWorktreeOwnerUsername(worktreePath)) ?? authUser.username;
 
@@ -328,7 +330,7 @@ const worktrees = new Hono<AppBindings>()
     (async () => {
       try {
         // Check working directory is clean
-        const clean = await isWorkingDirectoryClean(worktreePath);
+        const clean = await isWorkingDirectoryClean(worktreePath, pullIdentity);
         if (!clean) {
           broadcastToApp({
             type: 'worktree-pull-failed',

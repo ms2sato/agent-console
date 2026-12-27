@@ -5560,6 +5560,55 @@ describe('MCP Server Tools', () => {
       });
     });
 
+    describe('session with no owner account in multi-user mode', () => {
+      let originalAuthMode: typeof serverConfig.AUTH_MODE;
+
+      beforeEach(() => {
+        originalAuthMode = serverConfig.AUTH_MODE;
+      });
+
+      afterEach(() => {
+        (serverConfig as { AUTH_MODE: string }).AUTH_MODE = originalAuthMode;
+      });
+
+      it.each([
+        ['has no createdBy', undefined],
+        ['has a createdBy that matches no user', 'orphan-uuid-not-in-users-table'],
+      ])('refuses removal when the session %s, without any git or deletion call', async (_label, createdBy) => {
+        await setupForDeletion();
+        const session = await sessionManager.createSession(
+          {
+            type: 'worktree',
+            locationPath: WT_WORKTREE_PATH,
+            repositoryId: 'test-repo',
+            worktreeId: 'feature-branch',
+            agentId: 'claude-code',
+          },
+          { createdBy },
+        );
+        const deleteWorktreeSpy = mock((...args: Parameters<typeof deleteWorktree>) => deleteWorktree(...args));
+        (serverConfig as { AUTH_MODE: string }).AUTH_MODE = 'multi-user';
+        await remountMcpApp({ deleteWorktree: deleteWorktreeSpy });
+        mockGit.git.mockClear();
+        mockGit.getCurrentBranch.mockClear();
+        mockGit.removeWorktree.mockClear();
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', {
+          sessionId: session.id,
+        }, nextId++);
+        const data = parseToolResult(response) as { error: string };
+
+        expect(response.result?.isError).toBe(true);
+        expect(data.error).toBe('This session has no owner account. Remove the worktree from the web UI.');
+        expect(deleteWorktreeSpy).not.toHaveBeenCalled();
+        expect(mockFindOpenPullRequest).not.toHaveBeenCalled();
+        expect(mockGit.git).not.toHaveBeenCalled();
+        expect(mockGit.getCurrentBranch).not.toHaveBeenCalled();
+        expect(mockGit.removeWorktree).not.toHaveBeenCalled();
+        expect(sessionManager.getSession(session.id)).toBeDefined();
+      });
+    });
+
     // -----------------------------------------------------------------------
     // Issue #1295: no caller-identity fallback for the precheck
     // -----------------------------------------------------------------------

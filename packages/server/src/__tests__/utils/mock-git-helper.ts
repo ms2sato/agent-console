@@ -154,7 +154,10 @@ export const mockGit = {
   getCommitsAhead: mock(() => Promise.resolve(0)) as Mock<(branch: string, cwd: string) => Promise<number>>,
 
   // Working directory operations
-  isWorkingDirectoryClean: mock(() => Promise.resolve(true)) as Mock<(cwd: string) => Promise<boolean>>,
+  isWorkingDirectoryClean: mock(() => Promise.resolve(true)) as Mock<(cwd: string, requestUser?: string | null) => Promise<boolean>>,
+  getBranchCommits: mock(() => Promise.resolve([])) as Mock<
+    (baseRef: string, cwd: string, requestUser?: string | null) => Promise<[]>
+  >,
   pullFastForward: mock(() => Promise.resolve(0)) as Mock<
     (cwd: string, requestUser?: string | null) => Promise<number>
   >,
@@ -207,6 +210,7 @@ export function resetGitMocks(): void {
   mockGit.getCommitsBehind.mockReset();
   mockGit.getCommitsAhead.mockReset();
   mockGit.isWorkingDirectoryClean.mockReset();
+  mockGit.getBranchCommits.mockReset();
   mockGit.pullFastForward.mockReset();
   mockGit.getMergeBaseSafe.mockReset();
   mockGit.getDiff.mockReset();
@@ -250,6 +254,7 @@ export function resetGitMocks(): void {
   mockGit.getCommitsBehind.mockImplementation(() => Promise.resolve(0));
   mockGit.getCommitsAhead.mockImplementation(() => Promise.resolve(0));
   mockGit.isWorkingDirectoryClean.mockImplementation(() => Promise.resolve(true));
+  mockGit.getBranchCommits.mockImplementation(() => Promise.resolve([]));
   mockGit.pullFastForward.mockImplementation(() => Promise.resolve(0));
   mockGit.getMergeBaseSafe.mockImplementation(() => Promise.resolve('abc1234'));
   mockGit.getDiff.mockImplementation(() => Promise.resolve(''));
