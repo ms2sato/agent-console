@@ -55,6 +55,7 @@ import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
 import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
+import { startupQuestionPatternsFor } from './agents/startup-question-patterns.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import { agentWorkerEnvVars, expandTemplate } from '../lib/template.js';
@@ -343,6 +344,7 @@ export class WorkerManager {
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
+  private onPtyDetachedCallback?: (workerId: string) => void;
 
   private answerQuietMs: number = NOTIFICATION_IDLE_GATE_DEFAULTS.answerQuietMs;
 
@@ -410,6 +412,11 @@ export class WorkerManager {
   /** Called after an agent or terminal worker got a terminal (first activation, restore, restart). */
   setOnPtyAttached(callback: (sessionId: string, workerId: string) => void): void {
     this.onPtyAttachedCallback = callback;
+  }
+
+  /** Called when an agent or terminal worker's terminal ended (unexpected exit or managed kill). */
+  setOnPtyDetached(callback: (workerId: string) => void): void {
+    this.onPtyDetachedCallback = callback;
   }
 
   private notifyPtyAttached(sessionId: string, workerId: string): void {
@@ -964,6 +971,7 @@ export class WorkerManager {
           this.globalActivityCallback?.(sessionId, worker.id, state);
         },
         activityPatterns: agent.activityPatterns,
+        startupQuestionPatterns: startupQuestionPatternsFor(agent),
       });
 
       worker.pty = ptyProcess;
@@ -1835,6 +1843,11 @@ export class WorkerManager {
   detachPty(worker: InternalPtyWorker): void {
     worker.pty?.dispose?.();
     worker.pty = null;
+    try {
+      this.onPtyDetachedCallback?.(worker.id);
+    } catch (err) {
+      logger.warn({ workerId: worker.id, err }, 'The PTY detach callback threw');
+    }
   }
 
   /**
