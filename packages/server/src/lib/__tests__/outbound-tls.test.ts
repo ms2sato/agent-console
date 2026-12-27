@@ -1,10 +1,12 @@
 import { describe, it, expect, mock } from 'bun:test';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   BUNDLED_CA_SENTINEL,
   OS_DEFAULT_CA_FILE,
   OutboundTlsConfigError,
   createOutboundFetch,
+  getOutboundCa,
+  resetOutboundTlsCacheForTest,
   initOutboundTls,
   resolveOutboundCa,
   type OutboundTlsIo,
@@ -56,6 +58,18 @@ describe('resolveOutboundCa', () => {
     expect(resolved).toEqual({ ca: 'CUSTOM', path: '/etc/custom.crt', source: 'configured' });
   });
 
+  it('a relative configured path is read and handed on as an absolute path', () => {
+    const absolute = resolve('certs/custom.crt');
+    const resolved = resolveOutboundCa({ OUTBOUND_TLS_CA_FILE: 'certs/custom.crt' }, fakeIo({ [absolute]: 'CUSTOM' }));
+    expect(resolved).toEqual({ ca: 'CUSTOM', path: absolute, source: 'configured' });
+  });
+
+  it('a relative configured path that is missing refuses, naming the absolute path', () => {
+    expect(() => resolveOutboundCa({ OUTBOUND_TLS_CA_FILE: 'nope/ca.crt' }, fakeIo({}))).toThrow(
+      resolve('nope/ca.crt'),
+    );
+  });
+
   it('a configured path that is missing refuses, naming the path (no fallback to the OS bundle)', () => {
     // The OS bundle exists here on purpose: a silent fallback would return it.
     const io = fakeIo({ [OS_DEFAULT_CA_FILE]: 'OS-PEM' });
@@ -104,6 +118,18 @@ describe('initOutboundTls (boot entry)', () => {
     initOutboundTls({}, fakeIo({ [OS_DEFAULT_CA_FILE]: 'OS-PEM' }), logger);
     expect(logger.info).toHaveBeenCalledTimes(1);
     expect((logger.info.mock.calls[0] as unknown[])[0]).toEqual({ path: OS_DEFAULT_CA_FILE, source: 'os-default' });
+  });
+
+  it('the cached path handed to other readers is absolute for a relative configured path', () => {
+    const absolute = resolve('certs/custom.crt');
+    try {
+      initOutboundTls({ OUTBOUND_TLS_CA_FILE: 'certs/custom.crt' }, fakeIo({ [absolute]: 'CUSTOM' }), {
+        info: () => {},
+      });
+      expect(getOutboundCa()?.path).toBe(absolute);
+    } finally {
+      resetOutboundTlsCacheForTest();
+    }
   });
 
   it('a configured-but-missing file throws (boot refuses) instead of logging a warning', () => {
