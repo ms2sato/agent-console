@@ -189,15 +189,25 @@ export function isInsiderWorkflowRunPayload(payload: unknown): boolean {
   });
 }
 
+/** `login` is the title's author, not whoever performed the action. */
+function titleWithheld(login: string | null | undefined): string {
+  return `(title withheld: author ${safeLogin(login)} is not a repository member)`;
+}
+
 function issueSummary(
-  issue: { number: number; title: string; author_association?: string | null; user?: { type?: string | null } | null },
+  issue: {
+    number: number;
+    title: string;
+    author_association?: string | null;
+    user?: { login?: string | null; type?: string | null } | null;
+  },
   repository: { private?: boolean | null },
   insiderHead: string,
   outsiderHead: string,
 ): string {
   return isInsiderAuthor(issue, repository)
     ? `Issue #${issue.number} ${insiderHead}: ${issue.title}`
-    : `Issue #${issue.number} ${outsiderHead} (title withheld: ${NOT_A_MEMBER})`;
+    : `Issue #${issue.number} ${outsiderHead} ${titleWithheld(issue.user?.login)}`;
 }
 
 export class GitHubServiceParser implements ServiceParser {
@@ -432,7 +442,7 @@ export class GitHubServiceParser implements ServiceParser {
       payload: body,
       summary: isInsiderAuthor(pr, repository)
         ? `PR #${pr.number} merged: ${pr.title}`
-        : `PR #${pr.number} merged (title withheld: ${NOT_A_MEMBER})`,
+        : `PR #${pr.number} merged ${titleWithheld(pr.user?.login)}`,
     };
   }
 

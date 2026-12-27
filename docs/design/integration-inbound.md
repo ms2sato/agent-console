@@ -844,10 +844,10 @@ The fixed set of workflow conclusions is `success`, `failure`, `neutral`, `cance
 | `ci:completed` / `ci:failed` | workflow name | the run | do: shown | not here: summary is `CI run <conclusion>` |
 | same | conclusion | n/a | do: shown when in GitHub's fixed set, else `unknown` | do: same |
 | same, aggregated success | workflow names fetched via `gh` | the run | do: `All CI workflows passed (<names>)` | not here: `All CI workflows passed (<count>)` |
-| `issue:labeled` (opened or labeled) | issue title | `issue.author_association` + `issue.user` (the title's author, not the person who labeled) | do: shown | not here: `Issue #N labeled '<label>' (title withheld: author is not a repository member)` |
+| `issue:labeled` (opened or labeled) | issue title | `issue.author_association` + `issue.user` (the title's author, not the person who labeled) | do: shown | not here: `Issue #N labeled '<label>' (title withheld: author <login> is not a repository member)` |
 | same | label name | n/a (labels are defined by people with triage access) | do: shown, cut at 100 | do: same |
 | `issue:closed` (UI only) | issue title | same as above | do: shown | not here: withheld, same suffix |
-| `pr:merged` | PR title | `pull_request.author_association` + `pull_request.user` | do: shown | not here: `PR #N merged (title withheld: author is not a repository member)` |
+| `pr:merged` | PR title | `pull_request.author_association` + `pull_request.user` | do: shown | not here: `PR #N merged (title withheld: author <login> is not a repository member)` |
 | `pr:review_comment` | comment body | `comment.author_association` + `comment.user` | do: shown, cut at 200 | not here: `Review comment on PR #N by <login> (body withheld: author is not a repository member)` |
 | same | file path and line | `pull_request.author_association` + `pull_request.user` | do: shown | not here: omitted |
 | `pr:changes_requested` | none (the review body is never included) | `review.author_association` + `review.user` | do: unchanged | do: same line plus ` (author is not a repository member)` |
@@ -872,6 +872,7 @@ The fixed set of workflow conclusions is `success`, `failure`, `neutral`, `cance
 - A bot's text may repeat or derive from an outsider's. An issue or pull request opened by a bot is the bot's.
 - An outsider's branch name is shown, because routing reads the branch unchanged.
 - In a public organization repository, members who hide their membership are treated as outsiders.
+- Check and workflow names come from the repository's workflow files and apps; a name that such a workflow builds from event data can carry an outsider's text.
 
 ## Generic Signed Webhook Endpoints
 

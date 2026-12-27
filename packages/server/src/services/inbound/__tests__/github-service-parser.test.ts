@@ -166,6 +166,7 @@ describe('GitHubServiceParser: issues event dispatch', () => {
 const TEXT = 'INVENTED FREE TEXT';
 const PATH_TEXT = 'invented/path.ts';
 const WITHHELD = 'author is not a repository member';
+const TITLE_WITHHELD = 'title withheld: author <login> is not a repository member';
 
 type Fields = Record<string, unknown>;
 type Author = { author_association?: unknown; user?: { login?: string; type?: string } };
@@ -202,7 +203,7 @@ const AUTHORED_CASES: AuthoredCase[] = [
     githubEvent: 'issues',
     payload: (author, repository) => ({ action: 'closed', issue: { number: 1, title: TEXT, ...author }, repository }),
     insider: `Issue #1 closed: ${TEXT}`,
-    outsider: `Issue #1 closed (title withheld: ${WITHHELD})`,
+    outsider: `Issue #1 closed (${TITLE_WITHHELD})`,
   },
   {
     name: 'issue opened with a label',
@@ -213,7 +214,7 @@ const AUTHORED_CASES: AuthoredCase[] = [
       repository,
     }),
     insider: `Issue #2 opened with label 'triage': ${TEXT}`,
-    outsider: `Issue #2 labeled 'triage' (title withheld: ${WITHHELD})`,
+    outsider: `Issue #2 labeled 'triage' (${TITLE_WITHHELD})`,
   },
   {
     name: 'issue labeled',
@@ -227,7 +228,7 @@ const AUTHORED_CASES: AuthoredCase[] = [
       repository,
     }),
     insider: `Issue #3 labeled 'triage': ${TEXT}`,
-    outsider: `Issue #3 labeled 'triage' (title withheld: ${WITHHELD})`,
+    outsider: `Issue #3 labeled 'triage' (${TITLE_WITHHELD})`,
   },
   {
     name: 'pr merged',
@@ -238,7 +239,7 @@ const AUTHORED_CASES: AuthoredCase[] = [
       repository,
     }),
     insider: `PR #4 merged: ${TEXT}`,
-    outsider: `PR #4 merged (title withheld: ${WITHHELD})`,
+    outsider: `PR #4 merged (${TITLE_WITHHELD})`,
   },
   {
     name: 'pr comment',
@@ -291,6 +292,17 @@ describe.each(AUTHORED_CASES)('GitHubServiceParser author relation: $name', (tes
     expect(summary).not.toContain(TEXT);
   });
 });
+
+describe.each(AUTHORED_CASES.filter((testCase) => testCase.outsider.includes(TITLE_WITHHELD)))(
+  'GitHubServiceParser withheld title: $name',
+  ({ githubEvent, payload, outsider }) => {
+    it('reads unknown for an outsider payload without a user', async () => {
+      const summary = await summaryOf(githubEvent, payload({ author_association: 'NONE' }, publicRepo));
+      expect(summary).toBe(outsider.replace('<login>', 'unknown'));
+      expect(summary).toContain('author unknown is not a repository member');
+    });
+  },
+);
 
 describe('GitHubServiceParser author relation: review comment', () => {
   function reviewComment(commentAuthor: Author, prAuthor: Author, repository: Fields = publicRepo): Fields {
