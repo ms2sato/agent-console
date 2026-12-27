@@ -44,6 +44,23 @@ This is intentional within the existing trust boundary. The strategic question o
 
 **The same team-trust boundary applies at the MCP tool layer (owner decision, 2026-12-04; Issue [#2368](https://github.com/ms2sato/agent-console/issues/2368)).** One Linux host is one team's boundary. Team members may operate each other's processes and sessions through MCP tools (`list_processes` / `write_process_response` / `kill_process`, and the session-management tools generally) the same way they may already operate each other's files at the OS layer above. No "caller's own processes only" restriction is added — mirroring the application layer's existing stance that cross-user operations are expected, not exceptional. The enforced boundaries that DO apply to any one MCP tool call are the OS user it runs as, the sandbox (when enabled), and `bashRules` / `permissions` (when the sandbox is off) — never "which session started the target process". One call path outside this scope runs with neither boundary today: a repository hook (setup/cleanup/pause/resume; tracked separately, [#2356](https://github.com/ms2sato/agent-console/issues/2356)) — a conditional-wakeup recheck command closed this gap (Issue [#2376](https://github.com/ms2sato/agent-console/issues/2376)); see the final-state table in [`embedded-agent-os-sandbox.md`](embedded-agent-os-sandbox.md#final-state-table) for the full accounting of which call paths are closed and which stay open.
 
+### Who Runs git in a Session's Directory
+
+Git in a session's directory runs as the account the session runs as. For a shared session that is the shared account.
+
+| Operation | Web (REST) | MCP |
+|---|---|---|
+| Clean check, branch read and fetch of a worktree pull | The session's account; the requester when the session has no resolvable account, or no session owns the path | No pull tool |
+| Commit list of a session | The session's account; the requester when the session has no resolvable account | Not exposed |
+| Repository name for the pull request link | The session's account; the requester when the session has no resolvable account | Not exposed |
+| Worktree removal | The session's account; the requester when the session has no resolvable account, or no session owns the path | The session's account. In multi-user mode the tool refuses a session with no resolvable account and points to the web UI |
+
+A session has no resolvable account when its `createdBy` is missing or does not match a user. Whether the requester may then read or remove the directory is decided by the operating system; a refusal is reported as an error.
+
+Inbound webhook routing also reads a repository's remote name. No person starts that read, so the server process runs it.
+
+In single-user mode there is one account, and git runs directly as it.
+
 ### Why This Approach (PTY User Isolation)
 
 | Approach | Pros | Cons |
