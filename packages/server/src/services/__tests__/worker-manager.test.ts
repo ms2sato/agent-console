@@ -6,7 +6,7 @@
  *
  * Uses mock PTY provider via dependency injection (no mock.module needed).
  */
-import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn, setSystemTime } from 'bun:test';
 import { rootLogger } from '../../lib/logger.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
@@ -1216,6 +1216,71 @@ describe('WorkerManager', () => {
 
       expect(worker.commandInjection).not.toBe(first);
       expect(await settled(worker.commandInjection!.promise)).toBe(false);
+    });
+  });
+
+  describe('command injection time (commandInjectedAt)', () => {
+    afterEach(() => {
+      setSystemTime();
+      ptyFactory.setAutoEmitSentinel(true);
+    });
+
+    async function activatedBeforeSentinel() {
+      ptyFactory.setAutoEmitSentinel(false);
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, mockPty: ptyFactory.instances[ptyFactory.instances.length - 1] };
+    }
+
+    it('is null on a worker that was never activated', () => {
+      expect(createTestAgentWorker().commandInjectedAt).toBeNull();
+    });
+
+    it('is null on a worker restored from persistence', () => {
+      const worker = workerManager
+        .restoreWorkersFromPersistence([
+          {
+            id: 'restored-1', type: 'agent', name: 'Agent', createdAt: new Date().toISOString(), agentId: 'claude-code', pid: null,
+            deliverInitialPromptOnActivation: false, model: null, reasoningEffort: null, sdkSessionId: null,
+          },
+        ])
+        .get('restored-1');
+
+      expect(worker?.type === 'agent' && worker.commandInjectedAt).toBeNull();
+    });
+
+    it('is null before the sentinel and the time of the write once the command is typed', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      expect(worker.commandInjectedAt).toBeNull();
+
+      setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+
+      expect(mockPty.writtenData.some((d) => d.endsWith('\r'))).toBe(true);
+      expect(worker.commandInjectedAt).toBe(Date.parse('2030-01-01T00:00:00.000Z'));
+    });
+
+    it('is set at the sentinel when there is nothing to type', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      worker.pendingCommand = undefined;
+
+      setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+
+      expect(mockPty.writtenData.some((d) => d.endsWith('\r'))).toBe(false);
+      expect(worker.commandInjected).toBe(true);
+      expect(worker.commandInjectedAt).toBe(Date.parse('2030-01-01T00:00:00.000Z'));
+    });
+
+    it('is null again after a re-activation', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+      expect(worker.commandInjectedAt).not.toBeNull();
+      mockPty.simulateExit(0);
+
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      expect(worker.commandInjectedAt).toBeNull();
     });
   });
 
