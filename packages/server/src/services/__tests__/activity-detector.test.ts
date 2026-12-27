@@ -426,6 +426,73 @@ describe('ActivityDetector', () => {
     });
   });
 
+  describe('start-up question', () => {
+    let startup: ActivityDetector;
+
+    beforeEach(() => {
+      startup = new ActivityDetector({
+        activityPatterns: { askingPatterns: ['Trust it now', 'Continue anyway'] },
+        startupQuestionPatterns: ['Trust it now'],
+        ...TEST_TIMEOUTS,
+      });
+    });
+
+    afterEach(() => {
+      startup.dispose();
+    });
+
+    function show(tick: (ms: number) => void, text: string): void {
+      startup.processOutput(text);
+      tick(TEST_TIMEOUTS.debounceMs + 1);
+    }
+
+    it('tells the start-up question apart from another question', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), 'Continue anyway');
+        expect(startup.getState()).toBe('asking');
+        expect(startup.isStartupQuestion()).toBe(false);
+
+        // A screen positioned by cursor moves loses the spaces between words.
+        startup.reset();
+        show((ms) => c.tick(ms), 'Trustitnow');
+        expect(startup.getState()).toBe('asking');
+        expect(startup.isStartupQuestion()).toBe(true);
+      });
+    });
+
+    it('is false once the question is left or the detector is reset', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), 'Trust it now');
+        startup.clearUserTyping(false);
+        expect(startup.isStartupQuestion()).toBe(false);
+
+        show((ms) => c.tick(ms), 'Trust it now');
+        startup.reset();
+        expect(startup.isStartupQuestion()).toBe(false);
+      });
+    });
+
+    it('forgets the question on Enter, so a short tail does not read as asking again', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), 'Trust it now');
+        startup.clearUserTyping(false);
+        show((ms) => c.tick(ms), '\r\n$ ');
+
+        expect(startup.getState()).toBe('idle');
+      });
+    });
+
+    it('keeps another question in the buffer on Enter, as a multi-question dialog needs', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), 'Continue anyway');
+        startup.clearUserTyping(false);
+        show((ms) => c.tick(ms), '\r\n$ ');
+
+        expect(startup.getState()).toBe('asking');
+      });
+    });
+  });
+
   describe('getTimeSinceLastOutput', () => {
     it('should return time since last output', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {

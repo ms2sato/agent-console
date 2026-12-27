@@ -1,0 +1,359 @@
+#!/usr/bin/env bun
+/**
+ * Shipping-path E2E for Claude Code's start-up trust question (Issue #2561):
+ * the REAL `claude` CLI, in a real PTY spawned by a real disposable server,
+ * driven over the server's own WebSocket, MCP and REST endpoints.
+ *
+ * Invocation: NODE_ENV=development bun scripts/smoke/check-startup-question.ts
+ *
+ * Needs `claude` on PATH. Nothing is billed: the model is a stub on loopback
+ * (`stub-anthropic-api.ts`) and the CLI is given a made-up API key, so it is
+ * "logged in" only against the stub. The config directory is a fresh minimal
+ * one that trusts nothing but the sender's folder, checked to carry no
+ * credential. Host-wide managed settings still apply to the CLI.
+ *
+ * For an untrusted plain folder and an untrusted git worktree it checks:
+ *   1. the session shows `asking` within 3 s of the question being drawn;
+ *   2. a notice sent then is not typed for 15 s and the question stays;
+ *   3. there is no TODO shortly before a minute and exactly one after it;
+ *   4. after "yes" the session is `idle`; when the notice is typed and whether
+ *      the CLI took it (it reaches the stub) is recorded;
+ *   5. after "no" (Enter, and Esc) the session is `idle`; what happens to the
+ *      notice is recorded. That records a known limit, it is not a pass
+ *      condition.
+ *
+ * The scratch directory is left in place; its path is printed.
+ *
+ * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
+ */
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
+import { assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS, seedIsolatedClaudeConfig } from './isolated-claude-config.js';
+import { startStubAnthropicApi } from './stub-anthropic-api.js';
+
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const STUB_API_KEY = 'sk-ant-stub-not-a-key';
+const DOWN = '\x1b[B';
+const ESC = '\x1b';
+const ENTER = '\r';
+const NOTICE_TAG = 'internal:message';
+
+class SetupError extends Error {}
+
+let failures = 0;
+function check(ok: boolean, what: string, detail?: unknown): void {
+  if (!ok) failures += 1;
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}: ${what}${detail === undefined ? '' : ` -- ${JSON.stringify(detail)}`}`);
+}
+const observe = (what: string, value: unknown) => console.log(`  OBSERVED: ${what} -- ${JSON.stringify(value)}`);
+
+/** Screen text without escape sequences and whitespace (the TUI positions words with cursor moves). */
+function squash(output: string): string {
+  // eslint-disable-next-line no-control-regex
+  return output.replace(/\x1b\][^\x07]*\x07/g, '').replace(/\x1b\[[0-9;?<>]*[a-zA-Z]/g, '').replace(/\s+/g, '');
+}
+
+async function waitFor<T>(what: string, read: () => T | Promise<T>, timeoutMs: number): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await read();
+    if (value) return value as NonNullable<T>;
+    if (Date.now() > deadline) throw new SetupError(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    await Bun.sleep(100);
+  }
+}
+
+/** Like {@link waitFor}, but a timeout is an answer, not an error. */
+async function within(read: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!read()) {
+    if (Date.now() > deadline) return false;
+    await Bun.sleep(100);
+  }
+  return true;
+}
+
+function getFreePort(): number {
+  const server = Bun.serve({ port: 0, fetch: () => new Response('') });
+  const { port } = server;
+  server.stop(true);
+  if (port === undefined) throw new SetupError('no free port');
+  return port;
+}
+
+/** One agent worker's WebSocket: its output, its activity changes, and input to it. */
+async function attachWorker(baseUrl: string, sessionId: string, workerId: string) {
+  const url = `${baseUrl.replace(/^http/, 'ws')}/ws/session/${sessionId}/worker/${workerId}`;
+  // Bun takes request headers here; the DOM type of the constructor does not know them.
+  const HeaderedWebSocket = WebSocket as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new HeaderedWebSocket(url, { headers: { Origin: baseUrl } });
+  let history = '';
+  let live = '';
+  const states: Array<{ at: number; state: string }> = [];
+  let dialogAt: number | undefined;
+  const output = () => history + live;
+  socket.onmessage = (event) => {
+    const message = JSON.parse(String(event.data)) as { type: string; data?: string; state?: string };
+    if (message.type === 'output') live += message.data ?? '';
+    if (message.type === 'history') history = message.data ?? '';
+    if (message.type === 'activity' && message.state) states.push({ at: Date.now(), state: message.state });
+    if (dialogAt === undefined && squash(output()).includes('Yes,Itrustthis')) dialogAt = Date.now();
+  };
+  await new Promise<void>((resolve, reject) => {
+    socket.onopen = () => resolve();
+    socket.onerror = () => reject(new SetupError(`cannot open ${url}`));
+  });
+  socket.send(JSON.stringify({ type: 'request-history' }));
+  return {
+    output,
+    states,
+    state: () => states.at(-1)?.state ?? 'idle',
+    dialogAt: () => dialogAt,
+    write: (data: string) => socket.send(JSON.stringify({ type: 'input', data })),
+    close: () => socket.close(),
+  };
+}
+
+async function main(): Promise<number> {
+  if (!process.env.NODE_ENV) {
+    console.error('NODE_ENV must be set explicitly (production|development|test): this smoke boots the real server.');
+    return 2;
+  }
+  const claude = Bun.which('claude');
+  if (!claude) {
+    console.error('cannot run: no `claude` on PATH');
+    return 2;
+  }
+
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'ac-startup-question-')));
+  console.log(`==> scratch root (left in place): ${root}`);
+  const home = path.join(root, 'home');
+  const binDir = path.join(root, 'bin');
+  const acHome = path.join(root, 'ac-home');
+  const configDir = path.join(root, 'claude-config');
+  const folders = path.join(root, 'folders');
+  const senderDir = path.join(folders, 'sender');
+  for (const dir of [home, binDir, acHome, senderDir]) mkdirSync(dir, { recursive: true });
+  symlinkSync(realpathSync(claude), path.join(binDir, 'claude'));
+  writeFileSync(
+    path.join(home, '.profile'),
+    `export PATH='${binDir}':"$PATH"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexport DISABLE_AUTOUPDATER=1\n`,
+  );
+
+  const childEnv: Record<string, string | undefined> = { ...process.env };
+  for (const name of Object.keys(childEnv)) {
+    if (name.startsWith('CLAUDE') || name.startsWith('AGENT_CONSOLE')) delete childEnv[name];
+  }
+  for (const name of [...CLAUDE_AUTH_ENV_VARS, 'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN']) delete childEnv[name];
+  const port = getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  Object.assign(childEnv, {
+    HOME: home,
+    PATH: `${binDir}:${childEnv.PATH}`,
+    AGENT_CONSOLE_HOME: acHome,
+    AGENT_CONSOLE_MCP_AUTH: 'warn',
+    AUTH_MODE: 'none',
+    HOST: '127.0.0.1',
+    PORT: String(port),
+    LOG_LEVEL: 'warn',
+    CLAUDE_CONFIG_DIR: configDir,
+    GIT_SSH_COMMAND: 'false',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  });
+
+  seedIsolatedClaudeConfig(configDir, [senderDir], { base: 'minimal' });
+  assertNoClaudeAuth(configDir, childEnv);
+  // Written after the assertion, which takes any field with "ApiKey" in its name for a credential.
+  const configFile = path.join(configDir, '.claude.json');
+  const config = JSON.parse(readFileSync(configFile, 'utf-8')) as Record<string, unknown>;
+  config.customApiKeyResponses = { approved: [STUB_API_KEY.slice(-20)], rejected: [] };
+  writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+
+  const stub = startStubAnthropicApi();
+  childEnv.ANTHROPIC_BASE_URL = stub.baseUrl;
+  childEnv.ANTHROPIC_API_KEY = STUB_API_KEY;
+
+  let server: ReturnType<typeof Bun.spawn> | undefined;
+  const sessionIds: string[] = [];
+  try {
+    const plain = (name: string) => {
+      const dir = path.join(folders, name);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    // Trust is recorded per main repository, so every worktree gets its own.
+    const worktree = async (name: string) => {
+      const repo = await createScratchGitRepo({ parentDir: plain(`${name}-repo`), name: 'main-' });
+      const tree = path.join(folders, name);
+      const added = Bun.spawnSync(['git', '-C', repo.dir, 'worktree', 'add', tree, '-b', 'smoke'], { env: repo.env });
+      if (added.exitCode !== 0) throw new SetupError(`git worktree add: ${added.stderr.toString()}`);
+      return tree;
+    };
+    const runs = [
+      { name: 'folder, yes', dir: plain('folder-yes'), answer: 'yes' as const },
+      { name: 'worktree, yes', dir: await worktree('tree-yes'), answer: 'yes' as const },
+      { name: 'folder, no by Enter', dir: plain('folder-no'), answer: ENTER },
+      { name: 'worktree, no by Enter', dir: await worktree('tree-no'), answer: ENTER },
+      { name: 'folder, no by Esc', dir: plain('folder-esc'), answer: ESC },
+    ];
+
+    const version = Bun.spawnSync([realpathSync(claude), '--version']).stdout.toString().trim();
+    observe('CLI (API key accepted by the stub, no account login)', version);
+
+    server = Bun.spawn({
+      cmd: ['bun', 'packages/server/src/index.ts'],
+      cwd: REPO_ROOT,
+      env: childEnv,
+      stdout: Bun.file(path.join(root, 'server.log')),
+      stderr: Bun.file(path.join(root, 'server.err.log')),
+    });
+    await waitFor(
+      'the server',
+      () => fetch(`${baseUrl}/health`).then((r) => r.ok, () => false),
+      30_000,
+    );
+
+    const createSession = async (locationPath: string) => {
+      const res = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'quick', locationPath, agentId: 'claude-code-builtin' }),
+      });
+      if (!res.ok) throw new SetupError(`session creation failed: ${res.status} ${await res.text()}`);
+      const { session } = (await res.json()) as { session: { id: string; workers: { id: string; type: string }[] } };
+      sessionIds.push(session.id);
+      const workerId = session.workers.find((w) => w.type === 'agent')?.id;
+      if (!workerId) throw new SetupError('the session has no agent worker');
+      return { sessionId: session.id, workerId };
+    };
+
+    // Each call has its own request id, as the protocol asks of a client.
+    let requestId = 0;
+    const mcp = async (method: string, params: unknown, mcpSessionId?: string) =>
+      fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
+        },
+        // A notification carries no id; only a request does.
+        body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(method.startsWith('notifications/') ? {} : { id: ++requestId }) }),
+      });
+    const initialized = await mcp('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'startup-question-smoke', version: '1.0.0' },
+    });
+    const mcpSessionId = initialized.headers.get('mcp-session-id') ?? '';
+    await mcp('notifications/initialized', {}, mcpSessionId);
+
+    const sender = await createSession(senderDir);
+    const sendNotice = async (to: { sessionId: string; workerId: string }) => {
+      const res = await mcp(
+        'tools/call',
+        {
+          name: 'send_session_message',
+          arguments: { toSessionId: to.sessionId, toWorkerId: to.workerId, fromSessionId: sender.sessionId, content: 'smoke notice' },
+        },
+        mcpSessionId,
+      );
+      const body = (await res.json()) as { result?: { isError?: boolean } };
+      if (!body.result || body.result.isError) throw new SetupError(`send_session_message failed: ${JSON.stringify(body)}`);
+    };
+
+    const todosFor = async (target: { sessionId: string; workerId: string }) => {
+      const res = await fetch(`${baseUrl}/api/todos`);
+      if (!res.ok) throw new SetupError(`GET /api/todos: ${res.status}`);
+      const { todos } = (await res.json()) as { todos: { id: string; title: string; body: string }[] };
+      return todos.filter((t) => t.id.startsWith(`startup-question:${target.sessionId}:${target.workerId}:`));
+    };
+
+    await Promise.all(
+      runs.map(async (run) => {
+        const label = (what: string) => `[${run.name}] ${what}`;
+        const target = await createSession(run.dir);
+        const worker = await attachWorker(baseUrl, target.sessionId, target.workerId);
+        try {
+          const drawnAt = await waitFor(label('the question'), () => worker.dialogAt(), 60_000);
+          await within(() => worker.state() === 'asking', 10_000);
+          const askingAt = worker.states.find((s) => s.state === 'asking')?.at;
+          check(askingAt !== undefined && askingAt - drawnAt < 3000, label('1: asking within 3 s of the question'), {
+            ms: askingAt === undefined ? null : askingAt - drawnAt,
+          });
+          if (askingAt === undefined) return;
+
+          await sendNotice(target);
+          await Bun.sleep(15_000);
+          check(
+            !worker.output().includes(NOTICE_TAG) && worker.state() === 'asking' && !squash(worker.output()).includes("didn'tstart"),
+            label('2: the notice is not typed for 15 s and the CLI still asks'),
+          );
+
+          await Bun.sleep(Math.max(0, askingAt + 50_000 - Date.now()));
+          check((await todosFor(target)).length === 0, label('3: no TODO 50 s after asking'));
+          await Bun.sleep(Math.max(0, askingAt + 65_000 - Date.now()));
+          const todos = await todosFor(target);
+          check(todos.length === 1, label('3: exactly one TODO after a minute'), todos.map((t) => t.title));
+          if (todos[0]) observe(label('TODO body'), todos[0].body);
+
+          const mark = worker.output().length;
+          if (run.answer === 'yes') {
+            worker.write(DOWN);
+            await Bun.sleep(500);
+          }
+          const answeredAt = Date.now();
+          worker.write(run.answer === 'yes' ? ENTER : run.answer);
+          check(await within(() => worker.state() === 'idle', 5000), label('idle after the answer'), worker.state());
+
+          const typed = await within(() => worker.output().slice(mark).includes(NOTICE_TAG), 60_000);
+          observe(label(`${run.answer === 'yes' ? 4 : 5}: notice typed, ms after the answer`), typed ? Date.now() - answeredAt : 'not within 60 s');
+          if (run.answer === 'yes') {
+            // The CLI submitted it if the notice reaches the model, here the stub.
+            const taken = await within(
+              () => stub.requests.some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId)),
+              20_000,
+            );
+            observe(label('4: the CLI took the notice (it reached the stub)'), taken);
+          } else {
+            await Bun.sleep(3000);
+            observe(label('5: screen after "no" (tail)'), squash(worker.output().slice(mark)).slice(-400));
+          }
+          observe(label('activity after the answer'), worker.states.filter((s) => s.at >= answeredAt).map((s) => ({ ms: s.at - answeredAt, state: s.state })));
+          check(worker.state() !== 'asking', label('does not stay asking'), worker.state());
+          check((await todosFor(target)).length === 1, label('the TODO stays open until it is closed by hand'));
+        } finally {
+          worker.close();
+        }
+      }),
+    );
+
+    console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
+    return failures === 0 ? 0 : 1;
+  } catch (err) {
+    console.error(`cannot run: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+    return 2;
+  } finally {
+    if (server) {
+      for (const id of sessionIds) {
+        await fetch(`${baseUrl}/api/sessions/${id}`, { method: 'DELETE' }).catch(() => {});
+      }
+      server.kill('SIGTERM');
+      await server.exited;
+    }
+    await stub.stop();
+  }
+}
+
+if (import.meta.main) {
+  try {
+    process.exit(await main());
+  } catch (err) {
+    console.error(err);
+    process.exit(2);
+  }
+}

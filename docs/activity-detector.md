@@ -42,6 +42,10 @@ Agent activity state machine that monitors terminal output to detect whether an 
 | idle    | asking  | Asking pattern detected in output                          |
 | asking  | idle    | User presses Enter (submit) or ESC (cancel)                |
 
+## Start-up question
+
+Some of an agent's asking patterns can be marked as its start-up question (`startupQuestionPatterns`; today only the built-in Claude Code trust question). `isStartupQuestion()` is true while `asking` was set by one of them. On such a question Enter clears the pattern buffer as ESC does, so the answered question cannot read as `asking` again. On any other question Enter keeps the buffer, because a multi-question dialog may repaint only part of itself. What else happens during the question is in [session-pause-resume.md](design/session-pause-resume.md#start-up-question).
+
 ## Timers
 
 - **debounceTimer**: Delays pattern analysis until output stream settles (debounceMs)
