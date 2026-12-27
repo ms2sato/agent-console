@@ -323,7 +323,7 @@ async function main(): Promise<number> {
     await delay(12_000);
     observe('detector state changes during a turn the model answers after 6 s', cli.statesSince(turnStarted));
     await cli.exitCli();
-    // The detector must be able to say something else than idle here, or its idle during the dialog says nothing.
+    // The detector must be able to say asking for something here, so that the dialog is not its first chance.
     const printed = Date.now();
     await cli.type('echo "Do you want to proceed?"');
     await delay(2000);
@@ -362,8 +362,8 @@ async function main(): Promise<number> {
     check((await cli.readLive()).kind === 'none', 'M1: the production reader answers none during the dialog');
     const dialogStates = cli.statesSince(resumedAt).map((s) => s.state);
     check(
-      dialogStates.every((s) => s === 'idle') && ctx.sessionManager.getWorkerActivityState(cli.session.id, cli.workerId) === 'idle',
-      'M4: the detector reports idle while the dialog is shown, never asking',
+      dialogStates.includes('asking') && ctx.sessionManager.getWorkerActivityState(cli.session.id, cli.workerId) === 'asking',
+      'M4: the detector reports asking while the dialog is shown',
       dialogStates,
     );
     const readyAt = Date.now();
@@ -392,7 +392,12 @@ async function main(): Promise<number> {
     check(timeline.at(-1)?.status === 'idle', 'M2: the record ends at status idle', timeline.at(-1));
     const sequence = cli.statesSince(resumedAt);
     observe('M2: detector states from spawn (ms, state)', sequence);
-    check(sequence.length > 0 && sequence.every((s) => s.state === 'idle'), 'M2: the detector reports nothing but idle from spawn to after the answer');
+    const sinceAnswer = cli.statesSince(answeredAt);
+    check(
+      sinceAnswer.length > 0 && sinceAnswer.every((s) => s.state === 'idle'),
+      'M2: the detector reports idle from the Enter that answers yes, never asking again',
+      sinceAnswer,
+    );
     check((await cli.screen()) === 'ready', 'M2: the CLI starts after the answer');
     check(squash(cli.output()).split(SLOW_TURN).length > 1, 'M2: the earlier conversation is on screen');
     check(trustedKeys(resumeConfig).includes(resumeDir), 'M2: the CLI itself recorded the trust', trustedKeys(resumeConfig));
