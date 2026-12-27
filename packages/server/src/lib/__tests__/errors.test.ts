@@ -7,6 +7,7 @@ import {
   InternalError,
   SessionDeletingError,
   SessionLifecycleBusyError,
+  SessionResumeInProgressError,
   SessionPausingError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
@@ -182,6 +183,20 @@ describe('Error Classes', () => {
       expect(error.name).toBe('SessionLifecycleBusyError');
       expect(error.message).toBe(
         'Session s-1 is being resumed or converted; retry the deletion once that finishes',
+      );
+    });
+  });
+
+  describe('SessionResumeInProgressError', () => {
+    it('is a 409 that names the resume and asks to try again', () => {
+      const error = new SessionResumeInProgressError('s-1');
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(409);
+      expect(error.code).toBe('session_lifecycle_busy');
+      expect(error.name).toBe('SessionResumeInProgressError');
+      expect(error.message).toBe(
+        'Session s-1 is busy with another request: a resume is in progress. Try again once it finishes.',
       );
     });
   });

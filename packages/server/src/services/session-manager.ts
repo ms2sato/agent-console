@@ -936,6 +936,7 @@ export class SessionManager {
 
     this.sessionMetadataService = new SessionMetadataService({
       getSession: (id) => this.sessions.get(id),
+      isResumeInProgress: (id) => this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'resume',
       sessionRepository: this.sessionRepository,
       persistSession: (session) => this.persistSession(session),
       toPublicSession: (session) => this.toPublicSession(session),

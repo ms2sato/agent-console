@@ -53,7 +53,7 @@ function presentResult(result: ConversionResult, account: string): Presentation 
     const retry = `Check the session and try again. (${result.message})`;
     return {
       tone: 'warning',
-      title: 'Another request changed this session at the same time.',
+      title: 'This request could not run because of another request.',
       // Once the session has been paused, "nothing was changed" is no longer true to say.
       detail: result.runningAsPreviousOwner === undefined ? `Nothing was changed by this request. ${retry}` : retry,
       note: result.runningAsPreviousOwner === false ? PAUSED_NOTE : undefined,

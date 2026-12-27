@@ -9,7 +9,8 @@
  * Supports two code paths:
  * - Active sessions: modifies in-memory InternalSession and persists
  * - Inactive sessions: writes the one edited column to SessionRepository, then
- *   applies the edit as for an active session if it has entered memory meanwhile
+ *   applies the edit as for an active session if it has entered memory meanwhile.
+ *   Refused, with nothing written, while a resume of the session is in progress
  *
  * Also provides syncBranchFromGit, which updates worktreeId after an
  * external branch change detected by fs.watch. This does NOT call git
@@ -21,7 +22,7 @@ import type { InternalSession } from './internal-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import type { SessionLifecycleCallbacks } from './session-lifecycle-types.js';
 import { createLogger } from '../lib/logger.js';
-import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError, SessionResumeInProgressError } from '../lib/errors.js';
 
 const logger = createLogger('session-metadata');
 
@@ -38,6 +39,8 @@ export type SessionMetadataUpdateResult = {
  */
 export interface SessionMetadataDeps {
   getSession: (id: string) => InternalSession | undefined;
+  /** Whether a resume holds the session's lifecycle lock right now. */
+  isResumeInProgress: (id: string) => boolean;
   sessionRepository: SessionRepository;
   persistSession: (session: InternalSession) => Promise<void>;
   toPublicSession: (session: InternalSession) => Session;
@@ -144,6 +147,13 @@ export class SessionMetadataService {
     // Git-diff workers persist a branch-agnostic base *spec* that re-resolves on
     // every diff, so a branch sync does NOT require recomputing or freezing a
     // base hash here. Leave each worker's spec unchanged.
+    // No `await` between this check and the `update()`: a resume starting in
+    // that gap would read the row before the write.
+    if (this.deps.isResumeInProgress(sessionId)) {
+      logger.info({ sessionId, newBranch }, 'Branch not synced: a resume of the session is in progress');
+      return { success: false, error: 'session_lifecycle_busy' };
+    }
+
     // One column only: writing back the row read above would undo whatever a
     // resume or a deletion did to it since.
     if (!(await this.deps.sessionRepository.update(sessionId, { worktreeId: newBranch }))) {
@@ -167,6 +177,12 @@ export class SessionMetadataService {
 
     if (updates.title === undefined) {
       return { success: true };
+    }
+
+    // No `await` between this check and the `update()`: a resume starting in
+    // that gap would read the row before the write.
+    if (this.deps.isResumeInProgress(sessionId)) {
+      throw new SessionResumeInProgressError(sessionId);
     }
 
     if (!(await this.deps.sessionRepository.update(sessionId, { title: updates.title }))) {
