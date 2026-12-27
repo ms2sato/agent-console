@@ -45,7 +45,7 @@ afterEach(() => {
 
 async function renderPage() {
   await renderWithRouter(<MaintenancePage />);
-  await waitFor(() => expect(screen.getByText(results[0].session.title)).toBeTruthy());
+  await screen.findByText(results[0].session.title);
   return userEvent.setup();
 }
 

@@ -4,9 +4,10 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { mockGit, resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
-import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { SessionValidationResult } from '@agent-console/shared';
 
+const FS_ORIGINALS = { stat: fsPromises.stat, access: fsPromises.access };
+const SESSIONS_FILE = '/test/config/sessions.json';
 const REPO_PATH = '/repos/app';
 const PRIMARY = REPO_PATH;
 const WT_A = '/worktrees/a';
@@ -45,7 +46,7 @@ const issueTypes = (result: SessionValidationResult) => result.issues.map((i) =>
 
 describe('SessionValidationService', () => {
   let importCounter = 0;
-  let warnings: Array<{ fields: Record<string, unknown>; message: string }>;
+  let warnSpy: ReturnType<typeof spyOn>;
   let childSpy: ReturnType<typeof spyOn>;
   let restores: Array<() => void>;
 
@@ -59,15 +60,12 @@ describe('SessionValidationService', () => {
       [`${WT_A}/.git`]: 'gitdir: ...',
       [`${WT_B}/.git`]: 'gitdir: ...',
       '/quick/one': null,
+      '/test/config': null,
     });
-    warnings = [];
     restores = [];
-    childSpy = spyOn(rootLogger, 'child').mockImplementation((() => ({
-      warn: (fields: Record<string, unknown>, message: string) => warnings.push({ fields, message }),
-      info: () => {},
-      debug: () => {},
-      error: () => {},
-    })) as unknown as typeof rootLogger.child);
+    const child = rootLogger.child<string>({ service: 'session-validation-test' });
+    warnSpy = spyOn(child, 'warn');
+    childSpy = spyOn(rootLogger, 'child').mockReturnValue(child);
   });
 
   afterEach(() => {
@@ -83,20 +81,28 @@ describe('SessionValidationService', () => {
     const { SessionValidationService } = await import(
       `../session-validation-service.js?v=${++importCounter}`
     );
-    const sessionRepository = { findAll: async () => sessions } as unknown as SessionRepository;
+    const { JsonSessionRepository } = await import('../../repositories/json-session-repository.js');
+    await fsPromises.writeFile(SESSIONS_FILE, JSON.stringify(sessions));
+    const sessionRepository = new JsonSessionRepository(SESSIONS_FILE);
     return new SessionValidationService(sessionRepository, {
       getRepository: (id: string) => repositories[id],
     });
   }
 
+  const warnedFields = () => warnSpy.mock.calls.map((call: unknown[]) => call[0]);
+
   /** Make one fs call on one path fail with `code`, leaving every other path as is. */
   function failFs(method: 'stat' | 'access', failingPath: string, code: string): void {
-    const original = fsPromises[method].bind(fsPromises) as (...args: unknown[]) => Promise<never>;
+    expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+    const original = FS_ORIGINALS[method] as (...args: unknown[]) => Promise<never>;
     const spy = spyOn(fsPromises, method).mockImplementation((async (...args: unknown[]) => {
       if (args[0] === failingPath) throw Object.assign(new Error(code), { code });
       return original(...args);
     }) as never);
-    restores.push(() => spy.mockRestore());
+    restores.push(() => {
+      spy.mockRestore();
+      expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+    });
   }
 
   it('returns no results when there are no sessions', async () => {
@@ -174,7 +180,7 @@ describe('SessionValidationService', () => {
 
     expect(response.hasIssues).toBe(false);
     expect(mockGit.listLocalBranchesOrThrow).toHaveBeenCalledTimes(1);
-    expect(warnings.map((w) => w.fields)).toEqual([{ repositoryId: 'repo-1', sessionCount: 2 }]);
+    expect(warnedFields()).toEqual([{ repositoryId: 'repo-1', sessionCount: 2 }]);
   });
 
   it('gives no finding when the repository is not registered, and warns once', async () => {
@@ -189,7 +195,7 @@ describe('SessionValidationService', () => {
 
     expect(response.hasIssues).toBe(false);
     expect(mockGit.listLocalBranchesOrThrow).not.toHaveBeenCalled();
-    expect(warnings.map((w) => w.fields)).toEqual([{ repositoryId: 'repo-gone', sessionCount: 2 }]);
+    expect(warnedFields()).toEqual([{ repositoryId: 'repo-gone', sessionCount: 2 }]);
   });
 
   it('does no branch check for a quick session', async () => {
@@ -209,7 +215,7 @@ describe('SessionValidationService', () => {
   });
 
   it('reports directory_not_found when the path is a file', async () => {
-    setupMemfs({ '/quick/file': 'x' });
+    setupMemfs({ '/quick/file': 'x', '/test/config': null });
     const service = await createService([quickSession('q', '/quick/file')]);
     const response = await service.validateAllSessions();
 
@@ -217,7 +223,7 @@ describe('SessionValidationService', () => {
   });
 
   it('reports not_git_repository when .git is gone', async () => {
-    setupMemfs({ [`${WT_A}/README.md`]: 'x' });
+    setupMemfs({ [`${WT_A}/README.md`]: 'x', '/test/config': null });
     const service = await createService([worktreeSession('a', WT_A, 'feature/a')]);
     const response = await service.validateAllSessions();
 
@@ -240,7 +246,7 @@ describe('SessionValidationService', () => {
     const response = await service.validateAllSessions();
 
     expect(response.hasIssues).toBe(false);
-    expect(warnings.map((w) => w.fields)).toEqual([{ sessionId: 'a', code: 'EACCES' }]);
+    expect(warnedFields()).toEqual([{ sessionId: 'a', code: 'EACCES' }]);
   });
 
   it('gives no finding when the .git check fails with EACCES, and warns with id and code only', async () => {
@@ -249,7 +255,7 @@ describe('SessionValidationService', () => {
     const response = await service.validateAllSessions();
 
     expect(response.hasIssues).toBe(false);
-    expect(warnings.map((w) => w.fields)).toEqual([{ sessionId: 'a', code: 'EACCES' }]);
+    expect(warnedFields()).toEqual([{ sessionId: 'a', code: 'EACCES' }]);
   });
 
   it('still checks the branch when the directory check could not run', async () => {

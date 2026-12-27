@@ -46,6 +46,8 @@ export type _RestartAllAgentsResponseMatchesServerResult = Assert<
   Equals<RestartAllAgentsResponse, RestartAllAgentWorkersResult>
 >;
 
+const FS_ORIGINALS = { stat: fsPromises.stat, access: fsPromises.access };
+
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
 
 // Test config directory
@@ -419,10 +421,21 @@ describe('Sessions API - Pause/Resume', () => {
 
   describe('DELETE /api/sessions/:id/invalid', () => {
     const DIR = '/test/path';
+    let registered: RepositoryManager;
     let restores: Array<() => void>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       restores = [];
+      const repositoryRepository = new SqliteRepositoryRepository(getDatabase());
+      await repositoryRepository.save({
+        id: 'repo-1',
+        name: 'test-repo',
+        path: '/test/repo',
+        createdAt: '2024-01-01T00:00:00.000Z',
+        orchestratorSessionIds: [],
+        clonedSourceRepoPath: null,
+      });
+      registered = await RepositoryManager.create({ repository: repositoryRepository, jobQueue: testJobQueue });
       app = buildInvalidApp();
       const branches = spyOn(gitModule, 'listLocalBranchesOrThrow').mockResolvedValue(['main', 'feature']);
       restores.push(() => branches.mockRestore());
@@ -435,15 +448,7 @@ describe('Sessions API - Pause/Resume', () => {
     function buildInvalidApp(): Hono<AppBindings> {
       const hono = new Hono<AppBindings>();
       hono.use('*', async (c, next) => {
-        c.set(
-          'appContext',
-          asAppContext({
-            sessionManager,
-            repositoryManager: {
-              getRepository: () => ({ path: '/test/repo' }),
-            } as unknown as RepositoryManager,
-          }),
-        );
+        c.set('appContext', asAppContext({ sessionManager, repositoryManager: registered }));
         await next();
       });
       hono.onError(onApiError);
@@ -467,12 +472,16 @@ describe('Sessions API - Pause/Resume', () => {
     }
 
     function failFs(method: 'stat' | 'access', failingPath: string): void {
-      const original = fsPromises[method].bind(fsPromises) as (...args: unknown[]) => Promise<never>;
+      expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+      const original = FS_ORIGINALS[method] as (...args: unknown[]) => Promise<never>;
       const spy = spyOn(fsPromises, method).mockImplementation((async (...args: unknown[]) => {
         if (args[0] === failingPath) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
         return original(...args);
       }) as never);
-      restores.push(() => spy.mockRestore());
+      restores.push(() => {
+        spy.mockRestore();
+        expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+      });
     }
 
     async function expectRefused(id: string): Promise<void> {
