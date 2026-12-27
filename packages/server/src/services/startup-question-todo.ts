@@ -1,6 +1,6 @@
 /**
- * Tells a person by one TODO that an agent has waited at its start-up question (trust this folder or
- * repository) for a minute. It never answers the question, and it never closes the TODO.
+ * Tells a person by one TODO that an agent has waited for a minute at a question it asks on start-up
+ * (for example, whether to trust the folder). It never answers the question, and it never closes the TODO.
  *
  * One timer per worker, from entering `asking` on a start-up question until the worker leaves `asking`, its
  * terminal ends, or the server shuts down.
@@ -22,7 +22,7 @@ export const STARTUP_QUESTION_TODO_DELAY_MS = 60_000;
 const TODO_TITLE = 'Answer the start-up question in the terminal';
 const todoIdPrefix = (sessionId: string, workerId: string) => `startup-question:${sessionId}:${workerId}:`;
 const todoBody = (at: string, session: string, worker: string) =>
-  `At ${at} the agent of session ${session} (worker ${worker}) had been waiting for more than a minute at its start-up question: whether to trust this folder or repository. Notices to the agent are not typed while the question is on screen. Answer in the session's terminal; AgentConsole does not answer for you. Close this TODO when it is answered.`;
+  `At ${at} the agent of session ${session} (worker ${worker}) had been waiting for more than a minute at a question it asks on start-up (for example, whether to trust the folder). Notices to the agent wait while the question is on screen. Give the answer in the session's terminal; AgentConsole does not answer for you. Close this TODO when it is answered.`;
 
 export interface StartupQuestionTodoDeps {
   todoRepository: TodoRepository | null;

@@ -581,7 +581,7 @@ Issue #2561. When Claude Code starts in a folder or repository it does not trust
 - **Leaving `asking`.** Enter on a start-up question clears the detector's buffer, as Esc does, so the answered question cannot read as `asking` again. Enter on any other question keeps the buffer.
 - **The TODO.** `services/startup-question-todo.ts` runs one timer per agent worker. It starts when the worker enters `asking` on a start-up question and ends when the worker leaves `asking`, when its terminal ends (exit, restart, worker delete, pause, session delete) and on server shutdown. After 60 s it creates one session TODO (kind `action`, id `startup-question:<sessionId>:<workerId>:<uuid>`), unless an open one with that prefix exists or a conversion hold covers the worker (the conversion's own TODO speaks for that dialog). It is closed by hand.
 
-**Surfaces** (owner-confirmed 2026-12-27).
+**Surfaces** (owner-confirmed 2026-12-27). The TODO starts with the Claude Code texts only, on the condition that this part is replaceable per agent: another agent is added in `startupQuestionPatternsFor` (later, as a definition field), without a change to the detector or the TODO.
 
 | Operation | Terminal | UI (session state, TODO list) | Server (outbox, timers) | MCP |
 |---|---|---|---|---|
@@ -593,7 +593,7 @@ Issue #2561. When Claude Code starts in a folder or repository it does not trust
 | Keep notices after "no" | not here: the CLI has exited | not here: no control | not here: later work; today they are typed into the shell and lost | not here: no control |
 | Set start-up patterns for a custom agent | not here: not a terminal action | not here: later work (a field in the agent definition) | not here: later work | not here: later work |
 
-**Known limits.** After "no" the CLI exits and the shell is back: a held notice is typed into the shell, runs nothing there and is lost. A key press that the CLI drops because the question was only just drawn still leaves `asking`, and a notice can then be typed into the question once the person's 30 s window ends. Only the start-up question gets a TODO. An agent's output that quotes an option text reads as `asking` until it prints more.
+**Known limits.** After "no" the CLI exits and the shell is back: a held notice is typed into the shell, runs nothing there and is lost. A key press that the CLI drops because the question was only just drawn still leaves `asking`, and a notice can then be typed into the question once the person's 30 s window ends. Only the start-up question gets a TODO. An agent's output that quotes an option text reads as `asking` until it prints more. If that output is followed by a minute of silence, a TODO follows.
 
 ## Future Considerations
 
