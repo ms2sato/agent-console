@@ -174,11 +174,13 @@ describe('GitHubServiceParser', () => {
           html_url: 'https://github.com/owner/repo/pull/7#discussion_r123',
           created_at: '2024-01-01T00:00:00Z',
           user: { login: 'reviewer' },
+          author_association: 'MEMBER',
           ...overrides.comment,
         },
         pull_request: {
           number: 7,
           head: { ref: 'feature-branch' },
+          author_association: 'MEMBER',
           ...overrides.pull_request,
         },
         repository: {
@@ -225,7 +227,7 @@ describe('GitHubServiceParser', () => {
     it('falls back to original_line when line is absent', async () => {
       const payload = createReviewCommentPayload({
         comment: { path: 'src/utils.ts', line: undefined, original_line: 99, body: 'Outdated line comment' },
-        pull_request: { number: 5, head: { ref: 'fix-branch' } },
+        pull_request: { number: 5, head: { ref: 'fix-branch' }, author_association: 'MEMBER' },
       });
 
       const event = await parser.parse(payload, reviewCommentHeaders);
@@ -241,7 +243,7 @@ describe('GitHubServiceParser', () => {
 
       const event = await parser.parse(payload, reviewCommentHeaders);
       expect(event).not.toBeNull();
-      expect(event!.summary).not.toContain('by ');
+      expect(event!.summary).toContain('by unknown');
       expect(event!.summary).toContain('#3');
       expect(event!.summary).toContain('Anonymous comment');
     });
@@ -293,14 +295,14 @@ describe('GitHubServiceParser', () => {
       expect(event!.summary).toContain(longPath.slice(0, 200) + '...');
     });
 
-    it('truncates long userLogin in summary', async () => {
+    it('shows unknown for an overlong userLogin in summary', async () => {
       const longLogin = 'u'.repeat(150);
       const payload = createReviewCommentPayload({ comment: { user: { login: longLogin } } });
 
       const event = await parser.parse(payload, reviewCommentHeaders);
       expect(event).not.toBeNull();
-      expect(event!.summary).not.toContain(longLogin);
-      expect(event!.summary).toContain(longLogin.slice(0, 100) + '...');
+      expect(event!.summary).not.toContain(longLogin.slice(0, 40));
+      expect(event!.summary).toContain('by unknown');
     });
 
     it('truncates long comment bodies in summary', async () => {
@@ -328,12 +330,14 @@ describe('GitHubServiceParser', () => {
         review: {
           state: 'changes_requested',
           user: { login: 'reviewer' },
+          author_association: 'MEMBER',
           html_url: 'https://github.com/owner/repo/pull/7#pullrequestreview-100',
           ...overrides.review,
         },
         pull_request: {
           number: 7,
           head: { ref: 'feature-branch' },
+          author_association: 'MEMBER',
           ...overrides.pull_request,
         },
         repository: {
@@ -401,7 +405,7 @@ describe('GitHubServiceParser', () => {
       expect(event!.metadata.branch).toBeUndefined();
     });
 
-    it('truncates long userLogin in summary', async () => {
+    it('shows unknown for an overlong userLogin in summary', async () => {
       const longLogin = 'u'.repeat(150);
       const payload = createReviewPayload({
         review: { state: 'changes_requested', user: { login: longLogin } },
@@ -409,8 +413,8 @@ describe('GitHubServiceParser', () => {
 
       const event = await parser.parse(payload, reviewHeaders);
       expect(event).not.toBeNull();
-      expect(event!.summary).not.toContain(longLogin);
-      expect(event!.summary).toContain(longLogin.slice(0, 100) + '...');
+      expect(event!.summary).not.toContain(longLogin.slice(0, 40));
+      expect(event!.summary).toContain('by unknown');
     });
   });
 
@@ -436,6 +440,7 @@ describe('GitHubServiceParser', () => {
           html_url: 'https://github.com/owner/repo/pull/7#issuecomment-456',
           created_at: '2024-02-01T10:00:00Z',
           user: { login: 'commenter' },
+          author_association: 'MEMBER',
           ...overrides.comment,
         },
         repository: {

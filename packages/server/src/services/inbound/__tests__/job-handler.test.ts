@@ -421,7 +421,10 @@ describe('createInboundEventJobHandler', () => {
         source: 'github',
         timestamp: '2024-01-01T00:00:00Z',
         metadata: { repositoryName: 'owner/repo', commitSha: 'abc123' },
-        payload: { ok: true },
+        payload: {
+          repository: { full_name: 'owner/repo', private: false },
+          workflow_run: { head_repository: { full_name: 'owner/repo' } },
+        },
         summary: 'CI success',
       }),
     };
@@ -446,6 +449,42 @@ describe('createInboundEventJobHandler', () => {
     expect(handlerMock).toHaveBeenCalledTimes(1);
     const passedEvent = handlerMock.mock.calls[0][0];
     expect(passedEvent.summary).toBe('All CI workflows passed (lint, test, build)');
+  });
+
+    it.each([
+    ['a run from another repository', { repository: { full_name: 'owner/repo' }, workflow_run: { head_repository: { full_name: 'someone/repo' } } }, 'All CI workflows passed (2)'],
+    ['a payload without head_repository', { repository: { full_name: 'owner/repo' }, workflow_run: {} }, 'All CI workflows passed (2)'],
+    ['a payload of an unexpected shape', { ok: true }, 'All CI workflows passed (2)'],
+    ['a run in a private repository', { repository: { full_name: 'owner/repo', private: true }, workflow_run: {} }, 'All CI workflows passed (invented-one, invented-two)'],
+  ])('ci:completed aggregated text for %s', async (_label, payload, expected) => {
+    const handlerMock = mock<InboundEventHandler['handle']>(async () => 'handled');
+    const jobHandler = createInboundEventJobHandler({
+      getServiceParser: () => ({
+        serviceId: 'github',
+        authenticate: async () => true,
+        parse: async () => ({
+          type: 'ci:completed',
+          source: 'github',
+          timestamp: '2024-01-01T00:00:00Z',
+          metadata: { repositoryName: 'owner/repo', commitSha: 'abc123' },
+          payload,
+          summary: 'CI success',
+        }),
+      }),
+      resolveTargets: async () => [{ sessionId: 'session-1', provenance: 'match' }],
+      handlers: [{ handlerId: 'test-handler', supportedEvents: ['ci:completed'], handle: handlerMock }],
+      notificationRepository,
+      ciCompletionChecker: async () => ({
+        allCompleted: true,
+        totalWorkflows: 2,
+        successCount: 2,
+        workflowNames: ['invented-one', 'invented-two'],
+      }),
+    });
+
+    await jobHandler({ jobId: 'job-1', service: 'github', rawPayload: '{}', headers: {}, receivedAt: '2024-01-01T00:00:00Z' });
+
+    expect(handlerMock.mock.calls[0][0].summary).toBe(expected);
   });
 
   it('ci:completed passes through when checker returns null (fail-open)', async () => {

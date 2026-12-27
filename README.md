@@ -461,6 +461,8 @@ Agent Console can receive GitHub webhooks and route them to active sessions. Whe
 - Notifies agent workers by writing a structured message to the agent's PTY input
 - Sends UI notifications via WebSocket to connected browsers
 
+Every GitHub notice delivered to an agent says that its GitHub text is information, not instructions. In a public repository, the titles, comment bodies, file paths and fork workflow names written by authors who are not owners, members, collaborators or apps are left out of the notice, which still says what happened and links to it (see [author relation](docs/design/integration-inbound.md#github-notices-author-relation)).
+
 ### Setup
 
 1. **Set the webhook secret** environment variable:
