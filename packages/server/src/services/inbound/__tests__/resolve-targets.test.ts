@@ -1,5 +1,6 @@
 import { describe, it, expect, mock, spyOn, beforeEach, afterEach } from 'bun:test';
 import { resolveTargets, parseTriggerLabels, matchesAnyTriggerLabel, type TargetResolverDependencies } from '../resolve-targets.js';
+import { createInboundHandlers } from '../handlers.js';
 import { GitError } from '../../../lib/git.js';
 import { rootLogger } from '../../../lib/logger.js';
 import type { InboundSystemEvent, Repository, WorktreeSession } from '@agent-console/shared';
@@ -104,6 +105,35 @@ describe('resolveTargets', () => {
     const targets = await resolveTargets(createEvent({ branch: 'feature-branch' }), deps);
 
     expect(targets).toEqual([{ sessionId: 'session-feature', provenance: 'match' }]);
+  });
+
+  it('resolves the same targets for a long branch after the notice has dropped it', async () => {
+    const branch = 'b'.repeat(201);
+    const session = buildWorktreeSession({ id: 'session-long', worktreeId: branch });
+    const deps: TargetResolverDependencies = {
+      getPausedSessions: async () => [], getSessions: () => [session],
+      getRepository: () => defaultRepository,
+      getAllRepositories: () => [defaultRepository],
+      getOrgRepoFromPath: mock(() => Promise.resolve('owner/repo')),
+    };
+    const event = createEvent({ branch });
+    const before = await resolveTargets(event, deps);
+
+    const deliver = mock(async (_s: string, _w: string, _p: unknown) => ({ ok: true as const }));
+    const handler = createInboundHandlers({
+      sessionManager: {
+        getSession: () => session,
+        resolvePausedMessageTarget: async () => null,
+        deliverWorkerNotification: deliver,
+      },
+      broadcastToApp: () => {},
+    }).find((h) => h.handlerId === 'agent-worker')!;
+    await handler.handle(event, { sessionId: 'session-long', workerId: 'worker-1', provenance: 'match' }, { jobId: 'job-1' });
+
+    expect(before).toEqual([{ sessionId: 'session-long', provenance: 'match' }]);
+    expect((deliver.mock.calls[0][2] as { fields: { branch: string } }).fields.branch).toBe('N/A');
+    expect(event.metadata.branch).toBe(branch);
+    expect(await resolveTargets(event, deps)).toEqual(before);
   });
 
   it('skips non-worktree sessions', async () => {

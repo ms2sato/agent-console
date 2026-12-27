@@ -126,7 +126,7 @@ function buildBody(shown: readonly PausedDigestEntry[], omitted: number, path: s
  * strict: if even the newest entry does not fit, none is shown. Pinned entries
  * come first and are outside both budgets' dropping.
  *
- * The char budget is the binding limit at typical entry sizes (measured ~175 chars per rendered entry on 2026-10-24, so about 34 entries fit); the entry cap is a backstop for short entries.
+ * The char budget is the binding limit at typical entry sizes (a GitHub entry also carries the fixed `next_step` sentence: a sample CI entry renders at about 390 chars, so about 14 such entries fit; entries without it are shorter); the entry cap is a backstop for short entries.
  * If more inline content is wanted, raise the char budget, never the entry cap.
  */
 export function composePausedDigest(

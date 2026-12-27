@@ -4,7 +4,7 @@ import { createInboundHandlers, findDeliverableWorkerId } from '../handlers.js';
 import type { InboundEventHandler, InboundHandlerDependencies } from '../handlers.js';
 import { buildPtyNotificationText, type PtyNotificationParams } from '../../../lib/pty-notification.js';
 import { SessionDataPathResolver } from '../../../lib/session-data-path-resolver.js';
-import { INSTRUCTION_EXCERPT_MAX_CHARS } from '../../../lib/inbound-instruction-excerpt.js';
+import { GITHUB_NOTICE_NEXT_STEP, INSTRUCTION_EXCERPT_MAX_CHARS } from '../../../lib/inbound-instruction-excerpt.js';
 import { composeDeferredReadMore } from '../../../lib/paused-digest.js';
 import { buildWorktreeSession } from '../../../__tests__/utils/build-test-data.js';
 
@@ -256,15 +256,15 @@ describe('AgentWorkerHandler: external:message notification', () => {
     expect(buildPtyNotificationText(h.delivered[1]!)).not.toContain('delivery_id');
   });
 
-  it('next_step is absent for an event of another type (control: the external:message event carries it)', async () => {
+  it('a GitHub event of another type carries the GitHub next_step, never the external:message one', async () => {
     const h = harness({ session: session() });
     const external = createEvent();
     const other: InboundSystemEvent = { ...external, type: 'ci:failed', source: 'github', metadata: { ...external.metadata, branch: 'main' } };
     await h.handler.handle(external, { sessionId: 'session-1', provenance: 'match' }, { jobId: 'job-1' });
     await h.handler.handle(other, { sessionId: 'session-1', provenance: 'match' }, { jobId: 'job-2' });
     expect(Object.keys(h.delivered[0]!.fields)).toContain('next_step');
-    expect(Object.keys(h.delivered[1]!.fields)).not.toContain('next_step');
-    expect(buildPtyNotificationText(h.delivered[1]!)).not.toContain('next_step');
+    expect(h.delivered[1]!.fields).toMatchObject({ next_step: GITHUB_NOTICE_NEXT_STEP });
+    expect(buildPtyNotificationText(h.delivered[1]!)).not.toContain('instruction_path');
   });
 
   it('an embedded target receives the same fields through the same seam', async () => {

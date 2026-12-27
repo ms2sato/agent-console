@@ -11,10 +11,13 @@ import type { SessionManager } from '../session-manager.js';
 import { triggerRefresh } from '../git-diff-service.js';
 import { createLogger } from '../../lib/logger.js';
 import type { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
-import { EXTERNAL_MESSAGE_NEXT_STEP, toInstructionExcerpt } from '../../lib/inbound-instruction-excerpt.js';
+import { EXTERNAL_MESSAGE_NEXT_STEP, GITHUB_NOTICE_NEXT_STEP, toInstructionExcerpt } from '../../lib/inbound-instruction-excerpt.js';
 
 /** Event types that AgentWorkerHandler actually handles */
 type AgentWorkerEventType = 'ci:completed' | 'ci:failed' | 'issue:labeled' | 'pr:merged' | 'pr:review_comment' | 'pr:changes_requested' | 'pr:comment' | 'external:message';
+
+/** Longest branch name shown in a notice's `branch` field. */
+const MAX_NOTICE_BRANCH_LENGTH = 200;
 
 /** Set of valid AgentWorkerEventType values for runtime validation */
 const AGENT_WORKER_EVENT_TYPES: ReadonlySet<string> = new Set<AgentWorkerEventType>([
@@ -196,13 +199,16 @@ class AgentWorkerHandler implements InboundEventHandler {
       if (!built) return 'delivery-failed';
       fields = built;
     } else {
+      const branch = event.metadata.branch ?? 'unknown';
       fields = {
         type: event.type,
         source: event.source,
         repo: event.metadata.repositoryName ?? 'unknown',
-        branch: event.metadata.branch ?? 'unknown',
+        // Only the shown value is bounded; routing reads metadata.branch.
+        branch: branch.length <= MAX_NOTICE_BRANCH_LENGTH ? branch : 'N/A',
         url: event.metadata.url ?? 'N/A',
         summary: event.summary,
+        ...(event.source === 'github' ? { next_step: GITHUB_NOTICE_NEXT_STEP } : {}),
       };
     }
 
