@@ -9,8 +9,8 @@
  * AsyncContextFrame is current) -- zero bytes ever reach JS. Non-terminal
  * (pipe) spawns are unaffected, and `als.exit()` does NOT avoid the bug.
  * The server's MCP tool handlers run inside
- * `mcpCallerStorage.run(caller, () => transport.handleRequest(c))` (see
- * `packages/server/src/mcp/mcp-server.ts`), so agent-worker PTYs spawned
+ * `mcpCallerStorage.run(caller, () => next())` (see
+ * `packages/server/src/mcp/mcp-auth.ts`), so agent-worker PTYs spawned
  * during MCP `delegate_to_worktree`'s create path hit this directly: the
  * login-shell sentinel watchdog recorded `fireCount: 0` -- the native side
  * never called back into JS at all -- while the same worker restarted via

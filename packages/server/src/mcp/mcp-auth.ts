@@ -339,8 +339,9 @@ export function evaluateMcpAuthGate(
  * Hono middleware factory implementing the transport-level authN gate
  * (Ruling 1). Mounted via `mcpApp.use('/mcp', ...)` in
  * `mcp-server.ts`, this runs for EVERY request to `/mcp` before the sole
- * `.all('/mcp', ...)` dispatch handler -- including `initialize` and
- * `tools/list` -- which is what structurally guarantees a newly-registered
+ * `.all('/mcp', ...)` dispatch handler (which builds a server and a transport
+ * for each POST) -- including `initialize` and `tools/list` -- which is what
+ * structurally guarantees a newly-registered
  * `mcpServer.tool(...)` call is covered with zero per-tool wiring: tools are
  * JSON-RPC methods dispatched INSIDE `transport.handleRequest`, not
  * separate Hono routes, so there is exactly one place to gate.

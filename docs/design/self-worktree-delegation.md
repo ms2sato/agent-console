@@ -79,6 +79,20 @@ AgentConsole server exposes an MCP-compatible endpoint directly at `/mcp`, using
 - **Single endpoint**: Streamable HTTP uses one endpoint for all communication (POST requests with JSON-RPC, responses as JSON or SSE stream)
 - **Stateless-friendly**: No long-lived connections required; fits naturally into Hono's request-response model
 
+#### Request handling: one server and one transport per HTTP request
+
+Each `POST /mcp` creates its own `McpServer`, with all tools registered, and its own `WebStandardStreamableHTTPServerTransport` from the SDK (no session id generator, JSON responses). Both are closed when the request has been handled, also when handling throws.
+
+**Why.** Request ids are chosen by each client, and both the SDK's server and its transport track pending requests by id. A server or transport shared between clients can therefore answer concurrent calls with the same id wrongly or not at all. The SDK's transport refuses to be reused in this mode.
+
+**What follows from it:**
+
+- The authentication gate and the caller identity wrap the whole handling, so a newly registered tool is covered without further wiring.
+- State that must outlive one request is held outside the function that builds the server. Anything declared inside it is recreated for every request.
+- There is no session. The route answers every method but `POST` that passes the authentication gate with `405` (`Allow: POST`), without building a server: a stream opened on a per-request server would end at once or leak.
+- **A call cannot be cancelled.** A cancellation notice arrives at a new server that knows no other call, so it does nothing; the running tool finishes. No tool reads the abort signal or sends progress.
+- A request whose `mcp-protocol-version` the SDK does not support is answered with `400`, as the MCP specification requires.
+
 ### Decision 3: Environment variables for agent self-awareness
 
 Inject context into agent PTY processes via environment variables so the agent knows where it is running.
