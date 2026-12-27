@@ -391,6 +391,7 @@ It checks that the session's Bun processes read no configuration from the workin
 
 - **CI** (`scripts/smoke/__tests__/check-session-bun-cwd.run.test.ts`, under `test:scripts`): `--rows ci`, which is the `openai-api` loop with the files present at checkout, its HOME and XDG_CONFIG_HOME rows and the missing-directory row, for both entries. It needs only bun, `git` and `sh`. It fails when the control of a `bunfig.toml`, `tsconfig.json` or `jsconfig.json` row does not count. The wrapper builds its own bundle. The two wrap call sites are covered in CI by their real-process tests (`sandbox-srt-wrap.test.ts`, `caller-command-execution-real-process.test.ts`).
 - **Manual** (a full run): the `claude-sdk` loop rows, which need an installed Claude Code; every row whose files are written by a sandboxed command, every `embedded Bash wrap`, `run_process` and `repository hook` row and the sandbox refusals, which need `bwrap` able to create an unprivileged user namespace, `socat` and `rg`; the refusals also need `curl`. A full run does not skip when one is missing.
+- **Manual, elevated** (`--as <user>`): the CI set's loop rows, without the HOME and XDG_CONFIG_HOME ones, with another account as the session owner. It needs `AUTH_MODE=multi-user` and an account allowed to elevate, so run it only in a throwaway container of the verification image (`docker run --rm --network none`), with the sources to check copied over `/workspace` and the bundle built there.
 
 Re-running:
 

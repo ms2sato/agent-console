@@ -24,13 +24,20 @@ import './_env.js';
  *
  * USAGE
  *   bun scripts/smoke/check-session-bun-cwd.ts [--keep] [--scratch <dir>]
- *     [--bundle <embedded-agent.js>] [--only loop,gateway] [--rows all|ci]
+ *     [--bundle <embedded-agent.js>] [--only loop,gateway] [--rows all|ci] [--as <user>]
  *
  * `--rows ci` runs what needs no Claude Code, `bwrap`, `socat` or `rg`: the
  * `openai-api` loop with the files present at checkout, its HOME and
  * XDG_CONFIG_HOME cells and its missing-directory cell, for both entries. In
  * it, as in a full run, a `bunfig.toml`, `tsconfig.json` or `jsconfig.json`
  * cell whose control counts 0 fails the run.
+ *
+ * `--as <user>` runs the CI set's loop cells with another account as the
+ * session owner, so that the loop is started through elevation. It needs
+ * `AUTH_MODE=multi-user` and an account allowed to elevate, so it is for the
+ * disposable verification container only. The HOME and XDG_CONFIG_HOME cells are
+ * left out, and the loop's working directory is read by the tool command, a
+ * child of the loop.
  *
  * `--keep` leaves the scratch directory. The bundle defaults to
  * `dist/embedded-agent.js` (`bun run build`).
@@ -297,13 +304,33 @@ function cwdOfProcess(root: number, matches: (argv: string[]) => boolean): strin
 
 type Event = Record<string, unknown> & { type: string };
 
+interface Account {
+  username: string;
+  uid: number;
+  home: string;
+}
+
+function accountOf(username: string): Account {
+  const fields = Bun.spawnSync(['getent', 'passwd', username]).stdout.toString().trim().split(':');
+  if (fields.length < 7) throw new Error(`no such account: ${username}`);
+  return { username, uid: Number(fields[2]), home: fields[5]! };
+}
+
 /** Puts the account's Claude Code where a worker whose HOME is `home` looks for it. */
 function linkClaude(claudePath: string, home: string): void {
   fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
   fs.symlinkSync(claudePath, path.join(home, '.local', 'bin', 'claude'));
 }
 
-async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet): Promise<void> {
+async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet, as?: string): Promise<void> {
+  const other = as === undefined ? null : accountOf(as);
+  if (other !== null) {
+    fs.chmodSync(root, 0o755);
+    // The multi-user data root's mode, which activation verifies. The `chmod`
+    // binary: Bun's `fs.chmod` drops the setgid bit.
+    Bun.spawnSync(['chmod', '2775', process.env.AGENT_CONSOLE_HOME!]);
+    process.umask(0o002);
+  }
   const home = path.join(root, 'h');
   fs.mkdirSync(home, { recursive: true });
   const engines: readonly Engine[] = rows === 'ci' ? ['openai-api'] : ENGINES;
@@ -385,7 +412,9 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
   const appServer = Bun.serve({ fetch: app.fetch, port: 0 });
   mcpBaseUrl = `http://localhost:${appServer.port}/mcp`;
 
-  const owner = await ctx.userRepository.upsertByOsUid(process.getuid!(), os.userInfo().username, home);
+  const owner = other
+    ? await ctx.userRepository.upsertByOsUid(other.uid, other.username, other.home)
+    : await ctx.userRepository.upsertByOsUid(process.getuid!(), os.userInfo().username, home);
   fs.writeFileSync(
     path.join(process.env.AGENT_CONSOLE_HOME!, 'provider-keys.json'),
     JSON.stringify({ stub: 'stub-key' }),
@@ -415,6 +444,11 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
     cellCount += 1;
     const base = path.join(root, `c${cellCount}`);
     const repo = await createScratchGitRepo({ parentDir: base, name: 'wt-', allowRoot: root });
+    if (other !== null) {
+      // The other account reads the repository and appends to the log beside it.
+      fs.chmodSync(base, 0o777);
+      fs.chmodSync(repo.dir, 0o755);
+    }
     const session = await ctx.sessionManager.createSession(
       { type: 'quick', locationPath: repo.dir, embeddedAgentId: definitions[engine] },
       { createdBy: owner.id },
@@ -488,6 +522,14 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
   }
 
   type Cell = Awaited<ReturnType<typeof openCell>>;
+  /** Run after the first turn's command; under `--as` it also says who and where the loop is. */
+  const toolTurn = (cell: Cell): Promise<string | null> =>
+    other === null
+      ? cell.turn('echo TOOL-RAN-$((6*7))', 'TOOL-RAN-42')
+      : cell.turn(
+          'echo "TOOL-RAN-$((6*7)) $(id -un) loop-cwd=$(readlink /proc/$PPID/cwd);"',
+          `TOOL-RAN-42 ${other.username} loop-cwd=/;`,
+        );
   const loopCwd = (cell: Cell): string | null => {
     const pid = cell.pid();
     return pid === null ? null : cwdOfProcess(pid, (argv) => argv.includes(lastEntryPath));
@@ -516,7 +558,8 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
     };
     const run = async (): Promise<void> => {
       if (!step('ready', await cell.activate(readyTimeout))) return;
-      if (form === 'after' && !wrapCell) {
+      // Another account's process cannot be read from here; `toolTurn` covers it.
+      if (form === 'after' && !wrapCell && other === null) {
         const at = loopCwd(cell);
         step('loop cwd at ready', at === '/' ? null : String(at));
       }
@@ -529,8 +572,8 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
           if (!step('ready after restart', await cell.activate(readyTimeout))) return;
         }
       }
-      if (!step('tool turn', await cell.turn('echo TOOL-RAN-$((6*7))', 'TOOL-RAN-42'))) return;
-      if (form === 'after' && !wrapCell) {
+      if (!step('tool turn', await toolTurn(cell))) return;
+      if (form === 'after' && !wrapCell && other === null) {
         const at = loopCwd(cell);
         step('loop cwd after the tool turn', at === '/' ? null : String(at));
         if (engine === 'claude-sdk') {
@@ -543,6 +586,8 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
     await run();
     await cell.stop();
     const by = readLog(cell.logPath);
+    if (other !== null && by.length > 0) notes.push(`log written by uid ${fs.statSync(cell.logPath).uid}`);
+    if (other !== null && form === 'after' && problems.length === 0) notes.push(`tool ran as ${other.username}, loop cwd /`);
     emit({ site, file, timing, entry, form, marker: by.length, by, problems, note: notes.join('; ') || undefined });
   }
 
@@ -616,7 +661,8 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
       }
     }
     for (const engine of engines) {
-      for (const place of ['HOME', 'XDG_CONFIG_HOME'] as const) {
+      // Another account's home directory is not planted in.
+      for (const place of other === null ? (['HOME', 'XDG_CONFIG_HOME'] as const) : []) {
         for (const form of ['after', 'control'] as const) await homeCell(engine, place, form);
       }
       await missingDirectoryCell(engine);
@@ -925,6 +971,7 @@ interface Options {
   bundle: string;
   only: Set<string>;
   rows: RowSet;
+  as?: string;
 }
 
 /** @internal Exported for testing. */
@@ -948,6 +995,7 @@ export function parseArgs(argv: string[]): Options {
     else if (flag === '--scratch') options.scratch = path.resolve(value());
     else if (flag === '--bundle') options.bundle = path.resolve(value());
     else if (flag === '--only') options.only = new Set(value().split(','));
+    else if (flag === '--as') options.as = value();
     else if (flag === '--rows') {
       const rows = value();
       if (rows !== 'all' && rows !== 'ci') throw new Error(`--rows takes all or ci, not ${rows}`);
@@ -955,6 +1003,7 @@ export function parseArgs(argv: string[]): Options {
     }
     else throw new Error(`unknown flag: ${flag}`);
   }
+  if (options.as !== undefined) options.rows = 'ci';
   if (options.rows === 'ci') options.only = new Set(['loop']);
   return options;
 }
@@ -965,6 +1014,7 @@ interface Arm {
   kind: 'loop' | 'gateway';
   entry: 'source' | 'bundle';
   rows: RowSet;
+  as?: string;
 }
 
 async function runArm(arm: Arm, bundle: string, rows: Row[]): Promise<void> {
@@ -1052,7 +1102,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === ARM_FLAG) {
     const arm = JSON.parse(argv[1]!) as Arm;
-    if (arm.kind === 'loop') await runLoopArm(arm.root, arm.entry, arm.rows);
+    if (arm.kind === 'loop') await runLoopArm(arm.root, arm.entry, arm.rows, arm.as);
     else await runGatewayArm(arm.root);
     process.exit(0);
   }
@@ -1063,13 +1113,14 @@ async function main(): Promise<void> {
   }
   fs.mkdirSync(options.scratch, { recursive: true });
   const root = fs.realpathSync(fs.mkdtempSync(path.join(options.scratch, 'cwd-')));
+  if (options.as !== undefined) fs.chmodSync(root, 0o755);
   console.log(`==> scratch ${root}`);
   const rows: Row[] = [];
   try {
     const arms: Arm[] = [];
     if (options.only.has('loop')) {
       for (const entry of ['source', 'bundle'] as const) {
-        arms.push({ name: `loop-${entry}`, root: path.join(root, `l${entry[0]}`), kind: 'loop', entry, rows: options.rows });
+        arms.push({ name: `loop-${entry}`, root: path.join(root, `l${entry[0]}`), kind: 'loop', entry, rows: options.rows, as: options.as });
       }
     }
     if (options.only.has('gateway')) arms.push({ name: 'gateway', root: path.join(root, 'g'), kind: 'gateway', entry: 'source', rows: 'all' });
