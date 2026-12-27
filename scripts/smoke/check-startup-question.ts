@@ -87,7 +87,9 @@ function getFreePort(): number {
 /** One agent worker's WebSocket: its output, its activity changes, and input to it. */
 async function attachWorker(baseUrl: string, sessionId: string, workerId: string) {
   const url = `${baseUrl.replace(/^http/, 'ws')}/ws/session/${sessionId}/worker/${workerId}`;
-  const socket = new WebSocket(url, { headers: { Origin: baseUrl } } as unknown as string[]);
+  // Bun takes request headers here; the DOM type of the constructor does not know them.
+  const HeaderedWebSocket = WebSocket as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new HeaderedWebSocket(url, { headers: { Origin: baseUrl } });
   let history = '';
   let live = '';
   const states: Array<{ at: number; state: string }> = [];
@@ -345,11 +347,10 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  main().then(
-    (code) => process.exit(code),
-    (err: unknown) => {
-      console.error(err);
-      process.exit(2);
-    },
-  );
+  try {
+    process.exit(await main());
+  } catch (err) {
+    console.error(err);
+    process.exit(2);
+  }
 }
