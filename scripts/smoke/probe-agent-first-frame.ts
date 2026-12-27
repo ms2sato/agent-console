@@ -3,9 +3,11 @@
  * Counts the bytes the installed `claude` CLI prints before it rests at its
  * first screen, started the way the server starts the built-in agent
  * (`SessionManager`, login shell, the default terminal size), and says which
- * readiness path would decide for it (`WORKER_READY_MIN_OUTPUT_BYTES`; see
- * docs/design/session-pause-resume.md "Readiness gate"). Run it again after a
- * CLI upgrade on the host.
+ * readiness path decides for it: the bytes printed and the time passed at the
+ * moment the server's own wait (`waitForWorkerReady`; see
+ * docs/design/session-pause-resume.md "Readiness gate") calls the terminal
+ * ready. Output that arrives after that moment does not change the answer. Run
+ * it again after a CLI upgrade on the host.
  *
  * Invocation: bun scripts/smoke/probe-agent-first-frame.ts
  *
@@ -14,8 +16,9 @@
  * first screen was measured once by hand on 2026-12-27: 1850 bytes at 120x30.
  * No prompt is sent; nothing is billed.
  *
- * Exit: 0 the count reaches the floor, 1 it is under the floor, 2 it could not
- * run, or the CLI did not rest at its prompt (onboarding, a dialog).
+ * Exit: 0 the floor was reached when the terminal became ready, 1 it was not
+ * (the quiet path or the cap decided), 2 it could not run or the CLI did not
+ * rest at its prompt (onboarding, a dialog).
  */
 import './_env.js';
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -25,8 +28,6 @@ import * as path from 'node:path';
 import { assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS, seedIsolatedClaudeConfig } from './isolated-claude-config.js';
 import { squash, startupScreen } from './probe-claude-folder-trust.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
-
-const WATCH_MS = 20_000;
 
 async function main(): Promise<number> {
   const claude = Bun.which('claude');
@@ -73,7 +74,7 @@ async function main(): Promise<number> {
     const { bunPtyProvider } = await import('../../packages/server/src/lib/pty-provider.js');
     const { createDatabaseForTest } = await import('../../packages/server/src/database/connection.js');
     const { SqliteUserRepository } = await import('../../packages/server/src/repositories/sqlite-user-repository.js');
-    const { WORKER_READY_MIN_OUTPUT_BYTES } = await import('../../packages/server/src/services/session-manager.js');
+    const { WORKER_READY_MIN_OUTPUT_BYTES, WORKER_READY_CAP_MS } = await import('../../packages/server/src/services/session-manager.js');
     shutdown = shutdownAppContext;
 
     const ctx = await createTestContext({
@@ -92,18 +93,20 @@ async function main(): Promise<number> {
     const workerId = session.workers.find((w) => w.type === 'agent')?.id;
     if (!workerId) throw new Error('the session has no agent worker');
 
-    await new Promise((resolve) => setTimeout(resolve, WATCH_MS));
+    await ctx.sessionManager.waitForWorkerReady(session.id, workerId);
     const worker = ctx.sessionManager.getWorker(session.id, workerId);
-    if (worker?.type !== 'agent') throw new Error('the agent worker is gone');
-    const screen = startupScreen(worker.outputBuffer);
+    if (worker?.type !== 'agent' || worker.commandInjectedAt === null) throw new Error('the agent command was not typed');
     const bytes = worker.postInjectionOutputBytes;
+    const afterTypedMs = Date.now() - worker.commandInjectedAt;
+    const overFloor = bytes >= WORKER_READY_MIN_OUTPUT_BYTES;
+    const path_ = overFloor ? 'fast (output floor, then settle time)' : afterTypedMs >= WORKER_READY_CAP_MS ? 'cap' : 'quiet (under the floor)';
+    console.log(`ready ${afterTypedMs} ms after the command was typed, with ${bytes} bytes (floor ${WORKER_READY_MIN_OUTPUT_BYTES})`);
+    console.log(`deciding path: ${path_}`);
+    const screen = startupScreen(worker.outputBuffer);
     if (screen !== 'ready') {
       console.error(`cannot measure: the CLI is not at its prompt (${screen}): ${squash(worker.outputBuffer).slice(-600)}`);
       return 2;
     }
-    const overFloor = bytes >= WORKER_READY_MIN_OUTPUT_BYTES;
-    console.log(`bytes after the command was typed, over ${WATCH_MS / 1000} s: ${bytes} (floor ${WORKER_READY_MIN_OUTPUT_BYTES})`);
-    console.log(`deciding path: ${overFloor ? 'fast (output floor, then settle time)' : 'quiet (under the floor)'}`);
     console.log('This is a logged-out CLI. A logged-in first screen was measured once by hand on 2026-12-27: 1850 bytes.');
     return overFloor ? 0 : 1;
   } catch (err) {
