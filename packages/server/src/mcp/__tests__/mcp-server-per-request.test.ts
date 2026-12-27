@@ -325,6 +325,12 @@ describe('MCP request handling: one server and transport per request', () => {
       expect(res.status).toBe(200);
       const answers = (await bounded(res.json(), 'batch body')) as RpcResponse[];
       expect(answers.map((answer) => answer.id).sort()).toEqual([1, 2]);
+      const called = answers.find((answer) => answer.id === 1)!;
+      const listed = answers.find((answer) => answer.id === 2)!;
+      expect(called.error).toBeUndefined();
+      expect(todoIdsOf(called)).toEqual([`todo-of-${caller.identity.sessionId}`]);
+      expect(listed.error).toBeUndefined();
+      expect(listed.result?.tools?.map((tool) => tool.name)).toContain('list_todos');
     });
 
     it('answers a notification-only body with 202', async () => {
