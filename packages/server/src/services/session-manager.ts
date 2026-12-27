@@ -2840,8 +2840,8 @@ export class SessionManager {
    * for any PAUSED shared worktree, reintroducing the same
    * dubious-ownership class of bug fixed for live sessions.
    *
-   * Single source of this lookup so callers (the pull route today;
-   * potentially the delete route too) never duplicate the live-then-paused
+   * Single source of this lookup so callers (the pull and delete routes)
+   * never duplicate the live-then-paused
    * resolution order.
    */
   async resolveWorktreeOwnerUsername(locationPath: string): Promise<string | null> {
