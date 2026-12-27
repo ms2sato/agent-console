@@ -99,6 +99,11 @@ export class SessionAlreadySharedError extends ApiError {
   }
 }
 
+/** The one wording of the "another request holds this session" conflicts. */
+function sessionBusyMessage(sessionId: string, detail?: string): string {
+  return `Session ${sessionId} is busy with another request${detail ? `: ${detail}` : ''}`;
+}
+
 /**
  * 409 Conflict - Another conversion of the same session is in flight or won
  * the compare-and-set on `sessions.created_by`; this request changed nothing.
@@ -112,11 +117,7 @@ export class SessionConversionConflictError extends ApiError {
   runningAsPreviousOwner?: boolean;
 
   constructor(sessionId: string, detail?: string) {
-    super(
-      `Session ${sessionId} is busy with another request${detail ? `: ${detail}` : ''}`,
-      409,
-      'session_conversion_conflict',
-    );
+    super(sessionBusyMessage(sessionId, detail), 409, 'session_conversion_conflict');
     this.name = 'SessionConversionConflictError';
   }
 }
@@ -189,6 +190,22 @@ export class SessionLifecycleBusyError extends ApiError {
       'session_lifecycle_busy',
     );
     this.name = 'SessionLifecycleBusyError';
+  }
+}
+
+/**
+ * 409 Conflict - An edit of a session that is not in memory was requested while
+ * a resume holds its lifecycle lock. Nothing was written: the resume has its
+ * own copy of the row and would save the old value back over the edit.
+ */
+export class SessionResumeInProgressError extends ApiError {
+  constructor(sessionId: string) {
+    super(
+      sessionBusyMessage(sessionId, 'a resume is in progress. Try again once it finishes.'),
+      409,
+      'session_lifecycle_busy',
+    );
+    this.name = 'SessionResumeInProgressError';
   }
 }
 

@@ -29,6 +29,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import type { Session } from '@agent-console/shared';
+import { SessionResumeInProgressError } from '../../lib/errors.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
@@ -42,6 +43,7 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
+import type { ExecuteHookCommand } from '../session-manager.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const ptyFactory = createMockPtyFactory(30000);
@@ -72,7 +74,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function createPausedSession() {
+  async function createPausedSession(hooks: { executeHookCommand?: ExecuteHookCommand; resumeCommand?: string } = {}) {
     const module = (await import(`../session-manager.js?v=inactive-metadata-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       sessionRepository,
@@ -81,10 +83,11 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
+      executeHookCommand: hooks.executeHookCommand,
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: makeRepositoryEnvLookup({
-        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        mapping: () => ({ name: 'test-repo', path: '/test/repo', resumeCommand: hooks.resumeCommand }),
         getWorktreeIndexNumber: async () => 5,
       }),
     });
@@ -94,6 +97,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       repositoryId: 'repo-1',
       worktreeId: 'feature',
       agentId: 'claude-code',
+      title: 'old title',
     });
     expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
     return { manager, sessionId: session.id };
@@ -279,6 +283,94 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       expect(await sessionRow(sessionId)).toBeUndefined();
       expect(await workerRows(sessionId)).toEqual([]);
       expect(result).toEqual({ success: false, error: 'session_not_found' });
+    });
+  }
+
+  /** A paused session whose resume stays inside its resume command until released. */
+  async function startHeldResume() {
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let reached!: () => void;
+    const running = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const { manager, sessionId } = await createPausedSession({
+      resumeCommand: 'docker compose start',
+      executeHookCommand: async () => {
+        reached();
+        await finished;
+        return { success: true };
+      },
+    });
+    const resuming = manager.resumeSession(sessionId);
+    await running;
+    return { manager, sessionId, resuming, finish };
+  }
+
+  it('refuses a title edit while the resume command runs, and accepts it after the resume', async () => {
+    const { manager, sessionId, resuming, finish } = await startHeldResume();
+    const before = await sessionRow(sessionId);
+
+    const refusal = await manager.updateSessionMetadata(sessionId, { title: 'new title' }).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+
+    expect(refusal).toBeInstanceOf(SessionResumeInProgressError);
+    expect(refusal).toMatchObject({
+      statusCode: 409,
+      code: 'session_lifecycle_busy',
+      message: `Session ${sessionId} is busy with another request: a resume is in progress. Try again once it finishes.`,
+    });
+    expect(await sessionRow(sessionId)).toEqual(before);
+
+    finish();
+    expect(await resuming).not.toBeNull();
+    expect(manager.getSession(sessionId)?.title).toBe('old title');
+    expect((await sessionRow(sessionId))?.title).toBe('old title');
+
+    expect((await manager.updateSessionMetadata(sessionId, { title: 'new title' })).success).toBe(true);
+    expect(manager.getSession(sessionId)?.title).toBe('new title');
+    expect((await sessionRow(sessionId))?.title).toBe('new title');
+  });
+
+  it('fails a branch sync while the resume command runs, and accepts it after the resume', async () => {
+    const { manager, sessionId, resuming, finish } = await startHeldResume();
+    const before = await sessionRow(sessionId);
+
+    expect(await manager.syncBranchFromGit(sessionId, 'other-branch')).toEqual({
+      success: false,
+      error: 'session_lifecycle_busy',
+    });
+    expect(await sessionRow(sessionId)).toEqual(before);
+
+    finish();
+    expect(await resuming).not.toBeNull();
+    expect(publicValue(manager.getSession(sessionId), 'worktreeId')).toBe('feature');
+    expect((await sessionRow(sessionId))?.worktree_id).toBe('feature');
+
+    expect((await manager.syncBranchFromGit(sessionId, 'other-branch')).success).toBe(true);
+    expect(publicValue(manager.getSession(sessionId), 'worktreeId')).toBe('other-branch');
+    expect((await sessionRow(sessionId))?.worktree_id).toBe('other-branch');
+  });
+
+  for (const holder of ['conversion', 'prepare', 'parameters', 'deletion'] as const) {
+    it(`does not refuse either edit while '${holder}' holds the lifecycle lock`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      if (holder === 'deletion') {
+        expect(manager.acquireSessionDeletionLock(sessionId)).toBe(true);
+      } else {
+        expect(manager.acquireSessionLifecycleLock(sessionId, holder)).toBe(true);
+      }
+
+      expect((await manager.updateSessionMetadata(sessionId, { title: 'new title' })).success).toBe(true);
+      expect((await manager.syncBranchFromGit(sessionId, 'other-branch')).success).toBe(true);
+
+      const row = await sessionRow(sessionId);
+      expect(row?.title).toBe('new title');
+      expect(row?.worktree_id).toBe('other-branch');
     });
   }
 

@@ -418,6 +418,52 @@ describe('Sessions API - Pause/Resume', () => {
   // POST /api/sessions/:id/resume
   // ===========================================================================
 
+  describe('PATCH /api/sessions/:id while a resume command is still running', () => {
+    it('answers 409 with the busy text', async () => {
+      let finish!: (result: HookResult) => void;
+      const executeHookCommand = mock<ExecuteHookCommand>(
+        () =>
+          new Promise<HookResult>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const heldManager = await buildSessionManager({
+        repositoryEnvLookup: {
+          getRepositoryInfo: () => ({ name: 'test-repo', path: '/test/repo', resumeCommand: 'docker compose start' }),
+          getWorktreeIndexNumber: async () => 0,
+        },
+        executeHookCommand,
+      });
+      const heldApp = buildApp(heldManager);
+      const session = await heldManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      await heldManager.pauseSession(session.id);
+      const resuming = heldApp.request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
+      for (let i = 0; i < 400 && executeHookCommand.mock.calls.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(executeHookCommand).toHaveBeenCalledTimes(1);
+
+      const res = await heldApp.request(`/api/sessions/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'new title' }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: `Session ${session.id} is busy with another request: a resume is in progress. Try again once it finishes.`,
+      });
+      finish({ success: true });
+      expect((await resuming).status).toBe(200);
+    });
+  });
+
   describe('POST /api/sessions/:id/resume', () => {
     it('should return 404 for non-existent session', async () => {
       const res = await app.request('/api/sessions/non-existent-id/resume', {

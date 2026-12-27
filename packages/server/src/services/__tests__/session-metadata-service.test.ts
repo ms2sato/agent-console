@@ -31,6 +31,7 @@ function createMockSessionRepository(overrides?: Partial<SessionRepository>): Se
 function createMockDeps(overrides?: Partial<SessionMetadataDeps>): SessionMetadataDeps {
   return {
     getSession: mock(() => undefined),
+    isResumeInProgress: mock(() => false),
     sessionRepository: createMockSessionRepository(),
     persistSession: mock(() => Promise.resolve()),
     toPublicSession: mock((session: InternalSession) => ({ id: session.id }) as Session),
@@ -93,6 +94,58 @@ describe('SessionMetadataService', () => {
       expect(result).toEqual({ success: true, title: 'Updated Title' });
       expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-3', { title: 'Updated Title' });
       expect(deps.sessionRepository.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('while a resume of an inactive session is in progress', () => {
+    function depsOfPersistedSession(overrides?: Partial<SessionMetadataDeps>) {
+      const persisted = buildPersistedWorktreeSession({ id: 'session-3', worktreeId: 'old-branch' });
+      return createMockDeps({
+        sessionRepository: createMockSessionRepository({
+          findById: mock(() => Promise.resolve(persisted)),
+        }),
+        ...overrides,
+      });
+    }
+
+    it('refuses a title edit without writing', async () => {
+      deps = depsOfPersistedSession({ isResumeInProgress: mock(() => true) });
+      service = new SessionMetadataService(deps);
+
+      await expect(service.updateSessionMetadata('session-3', { title: 'New Title' })).rejects.toThrow(
+        'Session session-3 is busy with another request: a resume is in progress. Try again once it finishes.',
+      );
+      expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('fails a branch sync without writing', async () => {
+      deps = depsOfPersistedSession({ isResumeInProgress: mock(() => true) });
+      service = new SessionMetadataService(deps);
+
+      const result = await service.syncBranchFromGit('session-3', 'new-branch');
+
+      expect(result).toEqual({ success: false, error: 'session_lifecycle_busy' });
+      expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses a title edit when the resume starts during the row read', async () => {
+      let resuming = false;
+      const persisted = buildPersistedWorktreeSession({ id: 'session-3', worktreeId: 'old-branch' });
+      deps = createMockDeps({
+        isResumeInProgress: mock(() => resuming),
+        sessionRepository: createMockSessionRepository({
+          findById: mock(async () => {
+            resuming = true;
+            return persisted;
+          }),
+        }),
+      });
+      service = new SessionMetadataService(deps);
+
+      await expect(service.updateSessionMetadata('session-3', { title: 'New Title' })).rejects.toThrow(
+        'a resume is in progress',
+      );
+      expect(deps.sessionRepository.update).not.toHaveBeenCalled();
     });
   });
 
