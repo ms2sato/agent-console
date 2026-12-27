@@ -33,6 +33,17 @@ describe('bashTool', () => {
     expect(result.result).toContain('hello');
   });
 
+  it('starts a spawn override in its own working directory, not the session directory', async () => {
+    const result = await runBash('ignored', {
+      cwd: locationPath,
+      timeoutMs: 5000,
+      env: { PATH: process.env.PATH ?? '' },
+      spawnOverride: { bin: 'sh', args: ['-c', 'pwd -P'], cwd: '/' },
+    });
+
+    expect(result.stdout).toBe('/\n');
+  });
+
   it('rejects a missing command argument', async () => {
     const result = await bashTool.execute({}, { locationPath });
 

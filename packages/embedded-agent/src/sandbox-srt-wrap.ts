@@ -20,7 +20,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import {
+  buildSandboxShimArgs,
+  SANDBOX_SHIM_CWD,
+  type EmbeddedAgentSandboxConfig,
+} from '@agent-console/shared';
 import {
   resolveSandboxContext,
   type SandboxContext,
@@ -182,7 +186,7 @@ export function resolveSrtConfigScratchDir(): string {
 
 /** What `bash.ts` needs to spawn the wrapped command, plus how to release the per-call config directory afterward. */
 export interface PreparedSrtInvocation {
-  spawnOverride: { bin: string; args: string[] };
+  spawnOverride: { bin: string; args: string[]; cwd: string };
   /** Best-effort delete of the per-call config directory (recursive). Never throws. */
   cleanup(): Promise<void>;
 }
@@ -243,8 +247,9 @@ export async function ensureScratchDirIntegrity(dir: string): Promise<void> {
 /**
  * Builds the per-`Bash`-call `SandboxRuntimeConfig`, writes it to a fresh
  * file inside a freshly `fs.mkdtemp`'d (mode `0o700`) subdirectory of the
- * FIXED {@link resolveSrtConfigScratchDir}, and returns the argv to spawn
- * `srt` with plus a cleanup callback that removes that whole subdirectory.
+ * FIXED {@link resolveSrtConfigScratchDir}, and returns the argv and working
+ * directory that start `srt` in `directory` (see `buildSandboxShimArgs`) plus a
+ * cleanup callback that removes that whole subdirectory.
  *
  * Two layers of protection, not one (Finding 3):
  * - PRIMARY, same-OS-user cross-worker case: the FIXED parent directory is
@@ -274,6 +279,7 @@ export async function ensureScratchDirIntegrity(dir: string): Promise<void> {
 export async function prepareSrtInvocation(
   wrap: Extract<BashSandboxWrapContext, { status: 'enabled' }>,
   command: string,
+  directory: string,
   deps: {
     env?: NodeJS.ProcessEnv;
     /**
@@ -316,7 +322,14 @@ export async function prepareSrtInvocation(
     return {
       spawnOverride: {
         bin: wrap.asrtBunPath,
-        args: [wrap.asrtCliPath, '--settings', configFilePath, '-c', command],
+        args: [
+          ...buildSandboxShimArgs({ directory, cliPath: wrap.asrtCliPath }),
+          '--settings',
+          configFilePath,
+          '-c',
+          command,
+        ],
+        cwd: SANDBOX_SHIM_CWD,
       },
       cleanup: async () => {
         try {

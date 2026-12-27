@@ -24,6 +24,7 @@ import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from '../emb
 import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
 import * as osUserLookup from '../os-user-lookup.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
+import { SANDBOX_SHIM_SOURCE, SANDBOX_SHIM_START } from '@agent-console/shared';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
 /** The type of `lib/git.ts`'s exported `git` function, via a type-only module query (no runtime import needed). */
@@ -477,6 +478,13 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
 
     const configFilePath = extractSettingsPath(wrappedCommand);
     expect(configFilePath.startsWith(`${CONFIG_DIR_ROOT}/sandbox-configs/`)).toBe(true);
+    // Started in `/` with the session bun flags; the command's directory is the shim's argument.
+    expect(spawnCalls[0]!.cwd).toBe('/');
+    expect(wrappedCommand).toStartWith(
+      `exec '${serverConfig.ASRT_BUN_PATH}' '--config=/dev/null' '--no-env-file' '--no-install' ` +
+        `'-e' '${SANDBOX_SHIM_SOURCE}' '${SANDBOX_SHIM_START}' '/some/worktree' '`,
+    );
+    expect(wrappedCommand).not.toContain('cd ');
     const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
     // username is null (no elevation ever engages) -- the home-directory
     // AND uid anchors are this process's OWN identity, matching the
@@ -1666,6 +1674,8 @@ describe('runCallerHookCommand (Issue #2333)', () => {
           expect(match).not.toBeNull();
           const configFilePath = match![1]!;
           expect(fs.existsSync(configFilePath)).toBe(false);
+          expect(spawnCalls[0]!.options?.cwd).toBe('/');
+          expect(spawnedCommand).toContain(`'-e' '${SANDBOX_SHIM_SOURCE}' '${SANDBOX_SHIM_START}' '/some/worktree' '`);
         } finally {
           restoreBunSpawn();
         }
@@ -2031,6 +2041,8 @@ describe('runCallerHookCommand (Issue #2333)', () => {
         expect(match).not.toBeNull();
         const configFilePath = match![1]!;
         expect(fs.existsSync(configFilePath)).toBe(false);
+        expect(calls[0]!.cwd).toBe('/');
+        expect(wrappedCommand).toContain(`'-e' '${SANDBOX_SHIM_SOURCE}' '${SANDBOX_SHIM_START}' '/some/worktree' '`);
       });
     });
   });

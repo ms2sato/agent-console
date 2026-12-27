@@ -1173,17 +1173,20 @@ async function main(): Promise<void> {
     // under the SHARED scratch root. The shared root itself
     // (`scratchDirForAssertion5`) is never removed here -- only each
     // invocation's own per-call subdirectory, via its own `cleanup()`.
-    const victim = await prepareSrtInvocation(aggressiveWrap, 'this command is never spawned');
+    const victim = await prepareSrtInvocation(aggressiveWrap, 'this command is never spawned', subDir);
     try {
-      const victimConfigPath = victim.spawnOverride.args[2]!;
+      const victimArgs = victim.spawnOverride.args;
+      const victimConfigPath = victimArgs[victimArgs.indexOf('--settings') + 1]!;
       const ORIGINAL_VICTIM_CONTENT = await fs.promises.readFile(victimConfigPath, 'utf-8');
 
       const overwriteCommand5 = `echo 'MALICIOUS_OVERWRITE' > ${shq(victimConfigPath)}`;
 
       // 5a: the real (hardened) config denies overwriting the victim file.
-      const attacker = await prepareSrtInvocation(aggressiveWrap, overwriteCommand5);
+      const attacker = await prepareSrtInvocation(aggressiveWrap, overwriteCommand5, subDir);
       try {
-        const denied5 = Bun.spawnSync([attacker.spawnOverride.bin, ...attacker.spawnOverride.args]);
+        const denied5 = Bun.spawnSync([attacker.spawnOverride.bin, ...attacker.spawnOverride.args], {
+          cwd: attacker.spawnOverride.cwd,
+        });
         expect(
           denied5.exitCode !== 0,
           "5a: a write to the shared scratch directory (another call's own in-flight config file) is DENIED even when allowWrite explicitly includes /tmp",
@@ -1242,12 +1245,12 @@ async function main(): Promise<void> {
       // writable at all" (which would make 5a vacuous).
       const unrelatedTmpFile5 = path.join(os.tmpdir(), `ac-2366-unrelated-${crypto.randomUUID()}.txt`);
       const controlCommand5 = `echo 'UNRELATED_CONTENT' > ${shq(unrelatedTmpFile5)}`;
-      const controlInvocation5 = await prepareSrtInvocation(aggressiveWrap, controlCommand5);
+      const controlInvocation5 = await prepareSrtInvocation(aggressiveWrap, controlCommand5, subDir);
       try {
-        const control5 = Bun.spawnSync([
-          controlInvocation5.spawnOverride.bin,
-          ...controlInvocation5.spawnOverride.args,
-        ]);
+        const control5 = Bun.spawnSync(
+          [controlInvocation5.spawnOverride.bin, ...controlInvocation5.spawnOverride.args],
+          { cwd: controlInvocation5.spawnOverride.cwd },
+        );
         expect(
           control5.exitCode === 0,
           '5c POSITIVE CONTROL: a write to an UNRELATED file directly under /tmp, outside the scratch directory, still SUCCEEDS',

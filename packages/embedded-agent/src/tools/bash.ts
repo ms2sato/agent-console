@@ -53,7 +53,7 @@ export interface RunBashOptions {
    * `child.stderr`/`child.on(...)` generically, agnostic to what binary is
    * running.
    */
-  spawnOverride?: { bin: string; args: string[] };
+  spawnOverride?: { bin: string; args: string[]; cwd: string };
 }
 
 export interface RunBashResult {
@@ -94,9 +94,9 @@ function parseArgs(args: unknown): { ok: true; value: BashArgs } | { ok: false; 
  */
 export function runBash(command: string, opts: RunBashOptions): Promise<RunBashResult> {
   return new Promise((resolve) => {
-    const { bin, args } = opts.spawnOverride ?? { bin: 'sh', args: ['-c', command] };
+    const { bin, args, cwd } = opts.spawnOverride ?? { bin: 'sh', args: ['-c', command], cwd: opts.cwd };
     const child = spawn(bin, args, {
-      cwd: opts.cwd,
+      cwd,
       env: opts.env,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -292,7 +292,7 @@ async function execute(args: unknown, ctx: BuiltinToolContext, signal?: AbortSig
   if (wrap?.status === 'enabled') {
     let prepared;
     try {
-      prepared = await prepareSrtInvocation(wrap, command);
+      prepared = await prepareSrtInvocation(wrap, command, ctx.locationPath);
     } catch (err) {
       if (err instanceof SandboxScratchDirIntegrityError) {
         return {

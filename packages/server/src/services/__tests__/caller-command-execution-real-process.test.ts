@@ -26,11 +26,12 @@
  * "the shell that would have run the next command is gone".
  */
 import { describe, it, expect, beforeAll, afterEach, afterAll } from 'bun:test';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
-import { runCallerHookCommand, type CallerCommandContext } from '../caller-command-execution.js';
+import { runCallerHookCommand, spawnCallerCommand, type CallerCommandContext } from '../caller-command-execution.js';
+import { serverConfig } from '../../lib/server-config.js';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
 
 /** The type of `lib/git.ts`'s exported `git` function, via a type-only module query (no runtime import needed). */
@@ -193,4 +194,104 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
     },
     15_000,
   );
+});
+
+// The gateway's wrapped command, run for real: `sh -> bun (in `/`) -> shim ->
+// CLI`, with a stand-in for the srt CLI that reports where it was loaded.
+describe('spawnCallerCommand: the wrapped command through a real shell and bun', () => {
+  let root: string;
+  let originalHome: string | undefined;
+  let originalBunPath: string;
+
+  const context: CallerCommandContext = {
+    callerKind: 'terminal-agent',
+    originSessionId: 'session-1',
+    isDesignatedOrchestrator: false,
+    sandboxConfig: resolvedSandboxConfig({ enabled: true }),
+    bashRules: null,
+  };
+  const configFiles = () => readdir(join(root, 'home', 'sandbox-configs'));
+
+  beforeAll(async () => {
+    await assertRealFs('caller-command-execution-real-process: wrapped command');
+    root = await realpath(await mkdtemp(join(tmpdir(), 'agent-console-wrap-test-')));
+    originalHome = process.env.AGENT_CONSOLE_HOME;
+    originalBunPath = serverConfig.ASRT_BUN_PATH;
+    process.env.AGENT_CONSOLE_HOME = join(root, 'home');
+    await mkdir(join(root, 'home'));
+    await mkdir(join(root, 'command dir'));
+    await writeFile(
+      join(root, 'cli.mjs'),
+      `console.log(JSON.stringify({ cwd: process.cwd(), command: process.argv.at(-1) }));\n`,
+    );
+    // Records the directory bun is started in, then is bun.
+    await writeFile(join(root, 'bun'), `#!/bin/sh\npwd -P > "${root}/started-in"\nexec "${process.execPath}" "$@"\n`);
+    await chmod(join(root, 'bun'), 0o755);
+  });
+
+  afterEach(() => {
+    (serverConfig as { ASRT_BUN_PATH: string }).ASRT_BUN_PATH = originalBunPath;
+  });
+
+  afterAll(async () => {
+    if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+    else process.env.AGENT_CONSOLE_HOME = originalHome;
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  async function run(paths: { directory?: string; cliPath?: string; bunPath?: string } = {}) {
+    const directory = paths.directory ?? join(root, 'command dir');
+    (serverConfig as { ASRT_BUN_PATH: string }).ASRT_BUN_PATH = paths.bunPath ?? join(root, 'bun');
+    const { subprocess, stdin } = await spawnCallerCommand(
+      { username: null, command: `echo "a b"`, cwd: directory },
+      context,
+      undefined,
+      {
+        gitImpl: plainCloneGitImpl(directory),
+        resolveAsrtCliPathImpl: () => ({ path: paths.cliPath ?? join(root, 'cli.mjs'), source: 'env' as const }),
+      },
+    );
+    stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(subprocess.stdout as ReadableStream).text(),
+      new Response(subprocess.stderr as ReadableStream).text(),
+      subprocess.exited,
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { stdout, stderr, exitCode };
+  }
+
+  it('starts bun in `/`, loads the CLI in the command directory and removes the config file', async () => {
+    const result = await run();
+
+    expect(result.stderr).toBe('');
+    expect(JSON.parse(result.stdout)).toEqual({ cwd: join(root, 'command dir'), command: `echo "a b"` });
+    expect((await readFile(join(root, 'started-in'), 'utf8')).trim()).toBe('/');
+    expect(await configFiles()).toEqual([]);
+  });
+
+  it('runs nothing for a command directory that is missing', async () => {
+    const result = await run({ directory: join(root, 'absent') });
+
+    expect(result.exitCode).toBe(125);
+    expect(result.stderr).toContain('sandbox start failed: cannot enter');
+    expect(result.stdout).toBe('');
+    expect(await configFiles()).toEqual([]);
+  });
+
+  it('refuses a relative CLI path', async () => {
+    const result = await run({ directory: root, cliPath: 'cli.mjs' });
+
+    expect(result.exitCode).toBe(125);
+    expect(result.stderr).toContain('not an absolute path');
+    expect(result.stdout).toBe('');
+  });
+
+  it('does not run a relative bun path from the command directory', async () => {
+    const result = await run({ directory: root, bunPath: './bun' });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toBe('');
+    expect(await configFiles()).toEqual([]);
+  });
 });

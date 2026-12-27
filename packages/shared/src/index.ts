@@ -24,6 +24,7 @@ export * from './types/inbound-webhook-endpoint.js';
 export * from './utils/ndjson-lines.js';
 export * from './utils/sdk-session-probe.js';
 export * from './utils/session-bun-flags.js';
+export * from './utils/sandbox-shim.js';
 export * from './utils/claude-code-version-line.js';
 export * from './utils/agent-capabilities.js';
 export * from './utils/worker-predicates.js';

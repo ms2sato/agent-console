@@ -40,6 +40,8 @@ import {
   type EmbeddedAgentSandboxResolution,
   type HookCommandResult,
   buildSandboxRefusalText,
+  buildSandboxShimArgs,
+  SANDBOX_SHIM_CWD,
   type SandboxSettingsFinding,
   unresolvedSandboxResolution,
 } from '@agent-console/shared';
@@ -469,7 +471,7 @@ export async function resolveAsrtWrapMaterials(
   opts: Pick<SpawnAsUserOpts, 'username' | 'cwd'>,
   context: Pick<CallerCommandContext, 'sandboxConfig'>,
   deps: SpawnCallerCommandDeps = {},
-): Promise<{ asrtConfig: SandboxRuntimeConfig; asrtBunPath: string; asrtCliPath: string } | null> {
+): Promise<{ asrtConfig: SandboxRuntimeConfig; asrtBunPath: string; asrtCliPath: string; directory: string } | null> {
   if (!(context.sandboxConfig?.status === 'resolved' && context.sandboxConfig.config.enabled)) {
     return null;
   }
@@ -480,10 +482,10 @@ export async function resolveAsrtWrapMaterials(
   } = deps;
 
   try {
-    const cwd = opts.cwd ?? process.cwd();
+    const directory = opts.cwd ?? process.cwd();
     const [identity, gitDirs] = await Promise.all([
       resolveSandboxIdentity(opts.username, lookupOsUserImpl),
-      resolveSandboxGitDirs(cwd, opts.username, gitImpl),
+      resolveSandboxGitDirs(directory, opts.username, gitImpl),
     ]);
     const asrtConfig = buildAsrtSandboxConfig(context.sandboxConfig.config, {
       homeDir: identity.homeDir,
@@ -506,11 +508,18 @@ export async function resolveAsrtWrapMaterials(
     });
     const asrtBunPath = serverConfig.ASRT_BUN_PATH;
     const asrtCliPath = resolveAsrtCliPathImpl().path;
-    return { asrtConfig, asrtBunPath, asrtCliPath };
+    return { asrtConfig, asrtBunPath, asrtCliPath, directory };
   } catch (error) {
     logger.warn({ err: error }, 'ASRT sandbox wrap preparation failed');
     throw new SandboxPreparationError();
   }
+}
+
+/** A wrapped command: what to run, where to start it, and the file to delete afterwards. */
+interface PreparedAsrtCommand {
+  wrappedCommand: string;
+  configFilePath: string;
+  cwd: string;
 }
 
 /**
@@ -549,10 +558,10 @@ async function prepareAsrtWrappedCommand(
   opts: Pick<SpawnAsUserOpts, 'username' | 'cwd'> & { command: string },
   context: Pick<CallerCommandContext, 'sandboxConfig'>,
   deps: SpawnCallerCommandDeps = {},
-): Promise<{ wrappedCommand: string; configFilePath: string } | null> {
+): Promise<PreparedAsrtCommand | null> {
   const materials = await resolveAsrtWrapMaterials(opts, context, deps);
   if (!materials) return null;
-  const { asrtConfig, asrtBunPath, asrtCliPath } = materials;
+  const { asrtConfig, asrtBunPath, asrtCliPath, directory } = materials;
   const { writeSandboxConfigFileImpl = writeSandboxConfigFile } = deps;
   let configFilePath: string;
   try {
@@ -561,8 +570,10 @@ async function prepareAsrtWrappedCommand(
     logger.warn({ err: error }, 'ASRT sandbox config-file write failed');
     throw new SandboxPreparationError();
   }
-  const wrappedCommand = `exec ${shellEscape(asrtBunPath)} ${shellEscape(asrtCliPath)} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
-  return { wrappedCommand, configFilePath };
+  const shimArgs = buildSandboxShimArgs({ directory, cliPath: asrtCliPath });
+  const launch = [asrtBunPath, ...shimArgs].map(shellEscape).join(' ');
+  const wrappedCommand = `exec ${launch} --settings ${shellEscape(configFilePath)} -c ${shellEscape(opts.command)}`;
+  return { wrappedCommand, configFilePath, cwd: SANDBOX_SHIM_CWD };
 }
 
 /**
@@ -610,10 +621,10 @@ export async function spawnCallerCommand(
 
   const prepared = await prepareAsrtWrappedCommand(opts, context, deps);
   if (prepared) {
-    const { wrappedCommand, configFilePath } = prepared;
+    const { wrappedCommand, configFilePath, cwd } = prepared;
     let result: SpawnAsUserResult;
     try {
-      result = await spawnAsUserImpl({ ...opts, command: wrappedCommand });
+      result = await spawnAsUserImpl({ ...opts, command: wrappedCommand, cwd });
     } catch (err) {
       await deleteSandboxConfigFileSafely(configFilePath);
       throw err;
@@ -723,7 +734,7 @@ export async function runCallerHookCommand(opts: {
     throw error;
   }
 
-  let prepared: { wrappedCommand: string; configFilePath: string } | null;
+  let prepared: PreparedAsrtCommand | null;
   try {
     prepared = await prepareAsrtWrappedCommand(
       { username: requestUsername, cwd: worktreePath, command: substitutedCommand },
@@ -737,6 +748,8 @@ export async function runCallerHookCommand(opts: {
     throw error;
   }
   const commandToRun = prepared ? prepared.wrappedCommand : substitutedCommand;
+  // A wrapped command enters `worktreePath` itself, in the shim.
+  const spawnCwd = prepared ? prepared.cwd : worktreePath;
 
   try {
     return await runHookShape();
@@ -752,7 +765,7 @@ export async function runCallerHookCommand(opts: {
       const elevated = runAsUserImpl({
         username: requestUsername!,
         command: commandToRun,
-        cwd: worktreePath,
+        cwd: spawnCwd,
         env: hookEnv,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
@@ -857,7 +870,7 @@ export async function runCallerHookCommand(opts: {
   try {
     // Execute command using Bun.spawn with shell
     const proc = Bun.spawn(['sh', '-c', commandToRun], {
-      cwd: worktreePath,
+      cwd: spawnCwd,
       stdout: 'pipe',
       stderr: 'pipe',
       env: {

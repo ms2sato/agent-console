@@ -31,6 +31,8 @@ import {
   type ConditionalWakeupSession,
   type ConditionalWakeupSessionManager,
 } from '../conditional-wakeup-manager.js';
+import { InteractiveProcessManager } from '../interactive-process-manager.js';
+import { SandboxPreparationError } from '../caller-command-execution.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { EmbeddedToolPolicyRepositoryManager, EmbeddedToolPolicyRepository } from '../../mcp/mcp-tool-policy.js';
@@ -142,6 +144,15 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
         expect(onWakeup).toHaveBeenCalledTimes(1);
         const call = onWakeup.mock.calls[0]?.[0];
         expect(call.status).toBe('completed_blocked');
+        // The notice goes to the worker that owns the wakeup.
+        expect({ sessionId: call.sessionId, workerId: call.workerId }).toEqual({
+          sessionId: 'session-1',
+          workerId: 'worker-1',
+        });
+        expect(call.notificationMessage).toBe(
+          "Conditional wakeup cancelled: This agent's OS-level sandbox could not be prepared; refusing to run this " +
+            "command. Fix this agent's OS-level sandbox configuration, then create a new conditional wakeup.",
+        );
         expect(call.notificationMessage).toContain("This agent's OS-level sandbox could not be prepared");
         // The follow-up guidance sentence for this error category must
         // point at the sandbox configuration -- not the Bash permission
@@ -164,4 +175,45 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
       }
     },
   );
+});
+
+describe('InteractiveProcessManager.runProcess: a command directory that is missing, sandbox enabled', () => {
+  it('rejects with SandboxPreparationError and starts nothing', async () => {
+    await assertRealFs('conditional-wakeup-sandbox-prep-real-git: runProcess');
+    const spawned: SpawnAsUserOpts[] = [];
+    const spawnAsUserFn: SpawnAsUserFn = (opts) => {
+      spawned.push(opts);
+      return toSpawnAsUserResult({
+        subprocess: fakeImmediateExitSubprocess(0),
+        stdin: { write: () => 0, end: () => 0, flush: () => Promise.resolve(0) },
+      });
+    };
+    const manager = new InteractiveProcessManager(
+      () => {},
+      () => {},
+      undefined,
+      spawnAsUserFn,
+    );
+
+    const attempt = manager.runProcess({
+      sessionId: 'session-1',
+      workerId: 'worker-1',
+      command: 'echo hi',
+      cwd: `${os.tmpdir()}/agent-console-nonexistent-cwd-${Math.random().toString(36).slice(2)}`,
+      context: {
+        callerKind: 'terminal-agent',
+        originSessionId: 'session-1',
+        isDesignatedOrchestrator: false,
+        sandboxConfig: { status: 'resolved', config: fakeSandboxConfig({ enabled: true }) },
+        bashRules: null,
+      },
+    });
+
+    await expect(attempt).rejects.toBeInstanceOf(SandboxPreparationError);
+    await expect(attempt).rejects.toThrow(
+      "This agent's OS-level sandbox could not be prepared; refusing to run this command.",
+    );
+    expect(spawned).toHaveLength(0);
+    expect(manager.listProcesses('session-1')).toHaveLength(0);
+  });
 });
