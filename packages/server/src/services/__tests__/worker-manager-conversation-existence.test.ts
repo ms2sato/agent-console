@@ -3,8 +3,8 @@
  * conversation does with the answer to "does it exist on the agent's side".
  */
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
-import { rootLogger } from '../../lib/logger.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { rootLogger } from '../../lib/logger.js';
 import { resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { buildInternalQuickSession } from '../../__tests__/utils/build-test-data.js';
@@ -146,6 +146,17 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
     await activate('conv-1', 'fresh');
 
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('gives the exit listener no agent exit details for a terminal that ends during the server shutdown', async () => {
+    const { manager } = await activate('conv-1', 'fresh');
+    const onExit = mock(() => {});
+    manager.setGlobalPtyExitCallback(onExit);
+    manager.markServerShuttingDown();
+
+    await ptyFactory.instances.at(-1)!.simulateExit(0);
+
+    expect(onExit).toHaveBeenCalledWith('session-1', 'w1', 'unexpected', undefined);
   });
 
   it('asks nothing and starts nothing when the terminal is already there', async () => {

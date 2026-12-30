@@ -2041,6 +2041,34 @@ describe('SessionPauseResumeService', () => {
         expect(freshFlagByWorker).toEqual({ 'w-converted': true, 'w-ordinary': false });
       });
 
+      it.each([true, false])(
+        'gives the marker what the activation reports (%p) for a worker with an ordinary conversation id',
+        async (startedNewConversation) => {
+          const worker = buildInternalAgentWorker({ id: 'w1', sdkSessionId: 'conversation-1' });
+          const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
+          const appendRestoreBoundaryMarker = mock(async (_worker: InternalWorker, _s: string, _r: SessionDataPathResolver, _d: Date, _fresh?: boolean) => {});
+          const deps = createMockDeps({
+            sessionRepository: {
+              ...createMockDeps().sessionRepository,
+              findById: mock(async () => persisted),
+              update: mock(async () => true),
+            },
+            appendRestoreBoundaryMarker,
+            workerManager: {
+              killWorker: mock(async () => {}),
+              restoreWorkersFromPersistence: mock(() => new Map<string, InternalWorker>([['w1', worker]])),
+              activateAgentWorkerPty: mock(async () => ({ startedNewConversation })),
+              activateTerminalWorkerPty: mock(async () => {}),
+            } satisfies SessionPauseResumeDeps['workerManager'],
+          });
+
+          await new SessionPauseResumeService(deps).resumeSession('session-1');
+
+          expect(appendRestoreBoundaryMarker.mock.calls.map((call) => call[4])).toEqual([startedNewConversation]);
+          expect(worker.sdkSessionId).toBe('conversation-1');
+        },
+      );
+
       it('calls appendRestoreBoundaryMarker before sessionRepository.save', async () => {
         const agentWorker = buildInternalAgentWorker({ id: 'w1' });
         const restoredWorkers = new Map<string, InternalWorker>([['w1', agentWorker]]);

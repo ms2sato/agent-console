@@ -561,8 +561,9 @@ activation of the worker waits for it.
 
 **Known limits.**
 
-1. When the server ends before it notices the agent's exit, the flag stays
-   "delivered": the next start begins a new conversation without the prompt.
+1. When the server ends before it notices the agent's exit, or the session is
+   paused while the exit is being read, the flag stays "delivered": the next
+   start begins a new conversation without the prompt, with the warn line.
 2. Claude Code writes its record after it sends the first message (measured with
    2.1.358 and a stand-in model: no record when the request arrives, 103 to
    147 ms later it is there). A CLI that ends by itself with a code of 128 or

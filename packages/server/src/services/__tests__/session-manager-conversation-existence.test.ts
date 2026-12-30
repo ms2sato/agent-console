@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
-import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { mockGit, resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import { createMockPtyFactory, type MockPty } from '../../__tests__/utils/mock-pty.js';
 import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
@@ -130,11 +130,6 @@ describe('SessionManager: an agent that ended before its conversation began', ()
     (await getDatabase().selectFrom('workers').select('deliver_initial_prompt_on_activation').where('id', '=', workerId).executeTakeFirstOrThrow())
       .deliver_initial_prompt_on_activation;
 
-  const output = (manager: Manager, sessionId: string, workerId: string) => {
-    const worker = manager['sessions'].get(sessionId)!.workers.get(workerId)!;
-    return worker.type === 'agent' ? worker.outputBuffer : '';
-  };
-
   it('(1) prompt typed, agent ends, absent: the next start delivers it once, and a start after a conversation exists does not', async () => {
     const { manager, sessionId, workerId, first } = await setup();
     expect(carriesPrompt(first)).toBe(true);
@@ -146,7 +141,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
     const second = await open(manager, sessionId, workerId);
     expect(typedInto(second)).toContain(`--session-id '${conversationIdOf(first)}'`);
     expect(carriesPrompt(second)).toBe(true);
-    expect(output(manager, sessionId, workerId)).toContain('new process, new conversation');
+    expect(manager.getWorkerOutputBuffer(sessionId, workerId)).toContain('new process, new conversation');
     expect(await delivered(sessionId)).toBe(1);
 
     answer = 'exists';
@@ -185,7 +180,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
 
       expect(typedInto(next)).toContain(`--session-id '${conversationIdOf(first)}'`);
       expect(carriesPrompt(next)).toBe(false);
-      expect(output(manager, sessionId, workerId)).toContain('new process, new conversation');
+      expect(manager.getWorkerOutputBuffer(sessionId, workerId)).toContain('new process, new conversation');
       const lines = warnSpy.mock.calls.filter((call) => (call[0] as { event?: string }).event === WARN_EVENT);
       expect(lines.map((call) => call[0] as object)).toEqual([
         { event: WARN_EVENT, sessionId, workerId, reason: 'conversation_absent' },
@@ -206,7 +201,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
     const next = await open(manager, sessionId, workerId);
     expect(typedInto(next)).toContain('--resume');
     expect(carriesPrompt(next)).toBe(false);
-    expect(output(manager, sessionId, workerId)).toContain('conversation continued');
+    expect(manager.getWorkerOutputBuffer(sessionId, workerId)).toContain('conversation continued');
   });
 
   it.each([
@@ -254,11 +249,11 @@ describe('SessionManager: an agent that ended before its conversation began', ()
   });
 
   it('asks nothing for a terminal that ends during the server shutdown', async () => {
-    const { manager, workerId } = await setup();
-    manager['workerManager'].markServerShuttingDown();
+    const { manager } = await setup();
+    manager.dispose();
 
     await lastPty().simulateExit(0);
-    await manager['workerManager'].pendingExitWork(workerId);
+    await Bun.sleep(20);
 
     expect(asked).toBe(0);
   });
@@ -279,6 +274,26 @@ describe('SessionManager: an agent that ended before its conversation began', ()
 
     expect(carriesPrompt(lastPty())).toBe(true);
   });
+
+  it.each(['fresh', 'system'] as const)(
+    'a %s restart reads the flag after an exit noticed during its branch rename',
+    async (preference) => {
+      const { manager, sessionId, workerId } = await setup();
+      const held = Promise.withResolvers<ConversationExistence>();
+      answer = held.promise;
+      mockGit.renameBranch.mockImplementation(async () => {
+        await lastPty().simulateExit(0);
+        // The answer comes only after the rename has returned.
+        setTimeout(() => held.resolve('absent'), 30);
+      });
+
+      await manager.restartAgentWorker(sessionId, workerId, preference, undefined, 'renamed');
+      await settled(manager, sessionId);
+
+      expect(carriesPrompt(lastPty())).toBe(true);
+      expect(await pendingMark(workerId)).toBe(1);
+    },
+  );
 
   it('opening the worker waits for the exit to be decided', async () => {
     const { manager, sessionId, workerId } = await setup();

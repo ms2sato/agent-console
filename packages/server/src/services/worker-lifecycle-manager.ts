@@ -779,17 +779,6 @@ export class WorkerLifecycleManager {
 
     if (existingWorker.type !== 'agent') return null;
 
-    // Resolve the startup intent once, from the still-live
-    // existingWorker/session state, BEFORE the worker is killed/recreated
-    // below (preserving the pre-refactor shouldRedeliverInitialPrompt gate's
-    // TOCTOU position). The resolved value is threaded to every downstream
-    // consumer of this restart flow; nothing re-derives it.
-    const startupIntent = resolveStartupIntent(startupPreference, {
-      deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
-      initialPrompt: session.initialPrompt,
-      initialPromptDelivered: session.initialPromptDelivered,
-    });
-
     // Resolve agent ID: use provided agentId or fall back to existing
     const workerAgentId = agentId ?? existingWorker.agentId;
 
@@ -820,6 +809,20 @@ export class WorkerLifecycleManager {
     // can throw for an orphaned session (its own JSDoc), so this fallible
     // prerequisite must be resolved before the destructive kill below.
     const resolver = this.deps.getPathResolver(session);
+
+    // The old agent can end by itself during the awaits above, and its exit may still be deciding
+    // whether the initial prompt is owed again.
+    const lateExitWork = this.deps.workerManager.pendingExitWork(workerId);
+    if (lateExitWork) await lateExitWork;
+
+    // Resolve the startup intent once, after the last await before the kill, from the
+    // existingWorker/session state. The resolved value is threaded to every downstream
+    // consumer of this restart flow; nothing re-derives it.
+    const startupIntent = resolveStartupIntent(startupPreference, {
+      deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
+      initialPrompt: session.initialPrompt,
+      initialPromptDelivered: session.initialPromptDelivered,
+    });
 
     // Kill existing worker. Nothing may be awaited between the hook and the kill.
     beforeKill?.(session, existingWorker);
