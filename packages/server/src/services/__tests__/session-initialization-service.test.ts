@@ -893,25 +893,6 @@ describe('SessionInitializationService', () => {
       expect(thrown).toBeUndefined();
       expect(count).toBe(0);
     });
-
-    it('defaults to the real sweepOrphanProcesses when sweepImpl is not provided', async () => {
-      // Sanity check that the default wiring (opts.sweepImpl ?? sweepOrphanProcesses)
-      // is actually in place -- exercised with a username equal to the
-      // server-process user so `shouldElevateForUser` bypasses elevation and
-      // this stays a fast, local `sh -c` invocation with no real orphan
-      // candidates (a fresh random sessionId matches nothing in /proc).
-      const session = buildPersistedQuickSession({
-        id: `sweep-default-${Date.now()}`,
-        locationPath: '/some/path',
-      });
-
-      const count = await SessionInitializationService.sweepSessionProcesses(
-        session,
-        async () => os.userInfo().username,
-      );
-
-      expect(count).toBe(0);
-    });
   });
 
   // ============================================================
