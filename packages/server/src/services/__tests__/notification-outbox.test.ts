@@ -1966,8 +1966,11 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(() => humanInputAtOf(manager, session.id, agent.id)! > afterPanel!);
     });
 
-    it('no retry state outlives dispose, worker deletion or session deletion for a held notice', async () => {
-      for (const end of ['dispose', 'worker', 'session'] as const) {
+    // One case per end, so each starts from a fresh database: a manager restores every session stored in it, and
+    // another case's waiting notice would be counted here.
+    it.each(['dispose', 'worker', 'session'] as const)(
+      'no retry state outlives %s for a held notice',
+      async (end) => {
         const { manager, session, agent, pty } = await started({ idleGate: { quietMs: 600_000 } });
         print(pty);
         await manager.deliverWorkerNotification(session.id, agent.id, timerParams('GATED'));
@@ -1977,9 +1980,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
         else if (end === 'worker') await manager.deleteWorker(session.id, agent.id);
         else await manager.deleteSession(session.id);
 
-        expect(outboxOf(manager).pendingRetryCount()).toBe(0);
-      }
-    });
+        expect({ end, pending: outboxOf(manager).pendingRetryCount() }).toEqual({ end, pending: 0 });
+      },
+    );
   });
 
   describe('one notice at a time', () => {
@@ -2081,9 +2084,10 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(manager.getWorkerActivityState(session.id, agent.id)).toBe('idle');
     });
 
-    it('the settle timer does not survive dispose, worker deletion or session deletion', async () => {
-      const SETTLE = 54_321;
-      for (const end of ['dispose', 'worker', 'session'] as const) {
+    it.each(['dispose', 'worker', 'session'] as const)(
+      'the settle timer does not survive %s',
+      async (end) => {
+        const SETTLE = 54_321;
         const setSpy = spyOn(globalThis, 'setTimeout');
         const clearSpy = spyOn(globalThis, 'clearTimeout');
         try {
@@ -2104,8 +2108,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
           setSpy.mockRestore();
           clearSpy.mockRestore();
         }
-      }
-    });
+      },
+    );
 
     it('the Enter of a notice is not a person\'s input: the next notice is not held for the quiet time', async () => {
       const answers: string[] = [];
