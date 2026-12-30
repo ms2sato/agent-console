@@ -258,17 +258,20 @@ async function main(): Promise<number> {
     await mcp('notifications/initialized', {}, mcpSessionId);
 
     const sender = await createSession(senderDir);
-    const sendNotice = async (to: { sessionId: string; workerId: string }) => {
+    /** Returns the message file's name: the notice carries the file's path, not the content. */
+    const sendNotice = async (to: { sessionId: string; workerId: string }, content = 'smoke notice') => {
       const res = await mcp(
         'tools/call',
         {
           name: 'send_session_message',
-          arguments: { toSessionId: to.sessionId, toWorkerId: to.workerId, fromSessionId: sender.sessionId, content: 'smoke notice' },
+          arguments: { toSessionId: to.sessionId, toWorkerId: to.workerId, fromSessionId: sender.sessionId, content },
         },
         mcpSessionId,
       );
-      const body = (await res.json()) as { result?: { isError?: boolean } };
-      if (!body.result || body.result.isError) throw new SetupError(`send_session_message failed: ${JSON.stringify(body)}`);
+      const body = (await res.json()) as { result?: { isError?: boolean; content?: { text: string }[] } };
+      const text = body.result?.content?.[0]?.text;
+      if (!text || body.result?.isError) throw new SetupError(`send_session_message failed: ${JSON.stringify(body)}`);
+      return (JSON.parse(text) as { messageId: string }).messageId;
     };
 
     const todosFor = async (target: { sessionId: string; workerId: string }) => {
@@ -323,8 +326,10 @@ async function main(): Promise<number> {
           const activity = () =>
             worker.states.filter((s) => s.at >= answeredAt).map((s) => ({ ms: s.at - answeredAt, state: s.state }));
           // The CLI submitted the notice if it reaches the model, here the stub.
-          const noticeAtStub = (from = 0) =>
-            stub.requests.slice(from).some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId));
+          const noticeAtStub = (from = 0, messageId = '') =>
+            stub.requests
+              .slice(from)
+              .some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId) && r.body.includes(messageId));
           if (run.answer === 'yes') {
             check(await within(() => worker.state() === 'idle', 5000), label('idle after the answer'), worker.state());
             const typed = await within(() => worker.output().slice(mark).includes(NOTICE_TAG), 60_000);
@@ -386,6 +391,14 @@ async function main(): Promise<number> {
             }
           }
 
+          // The continue attempt's terminal may have taken the first notice, which removes it from the
+          // queue: queue another for the next activation to deliver.
+          let secondNotice: string | undefined;
+          if (run.observeContinue) {
+            check((await isActivated(target)) === false, label('5: the worker is not activated after continuing'));
+            secondNotice = await sendNotice(target, 'second smoke notice');
+          }
+
           // Only requests made from here on count, not the continue attempt's.
           const requestsBefore = stub.requests.length;
           const again = await activate(false);
@@ -395,7 +408,7 @@ async function main(): Promise<number> {
               check(await answerYes(again, 60_000), label('5: the question is shown again'), squash(again.output()).slice(-400));
             }
             check(
-              await within(() => noticeAtStub(requestsBefore), 90_000),
+              await within(() => noticeAtStub(requestsBefore, secondNotice), 90_000),
               label('5: the notice reaches the CLI after the next activation'),
               { screen: squash(again.output()).slice(-400), exitCode: again.exitCode() ?? null },
             );
