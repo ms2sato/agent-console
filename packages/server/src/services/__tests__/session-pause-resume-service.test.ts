@@ -1529,6 +1529,92 @@ describe('SessionPauseResumeService', () => {
       });
     });
 
+    // Both rollback paths restore the row through the save gate. `failingStep`
+    // makes the resume take one path or the other.
+    describe.each([
+      { failingStep: 'PTY activation' as const },
+      { failingStep: 'the resumed-state save' as const },
+    ])('rollback after $failingStep fails: the save gate', ({ failingStep }) => {
+      function setupFailingResume() {
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          workers: [buildPersistedAgentWorker({ id: 'w1' })],
+          serverPid: null,
+          pausedAt: '2024-01-01T00:00:00.000Z',
+        });
+        const writes: string[] = [];
+        const saveGate = new SessionSaveGate();
+        const deps = createMockDeps({
+          saveGate,
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+            save: mock(async () => {
+              if (failingStep === 'the resumed-state save') throw new Error('DB write failed');
+            }),
+            update: mock(async () => {
+              writes.push('paused state');
+              return true;
+            }),
+          },
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(
+              () => new Map<string, InternalWorker>([['w1', buildInternalAgentWorker({ id: 'w1' })]]),
+            ),
+            activateAgentWorkerPty: mock(async () => {
+              if (failingStep === 'PTY activation') throw new Error('PTY activation failed');
+            }),
+            activateTerminalWorkerPty: mock(async () => {}),
+          },
+        });
+        const resumedObject = () => (deps.setSession as ReturnType<typeof mock>).mock.calls[0]![1] as InternalSession;
+        return { service: new SessionPauseResumeService(deps), deps, saveGate, writes, resumedObject };
+      }
+
+      it('writes the paused state only after a save in flight has settled', async () => {
+        const { service, deps, saveGate, writes, resumedObject } = setupFailingResume();
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let exitSave: Promise<void> | undefined;
+        (deps.setSession as ReturnType<typeof mock>).mockImplementation((_id: string, session: InternalSession) => {
+          exitSave = saveGate.track(session, async () => {
+            await released;
+            writes.push('exit save');
+          });
+        });
+
+        const resuming = service.resumeSession('session-1');
+        await Bun.sleep(20);
+        release();
+
+        expect(await resuming).toBeNull();
+        await exitSave;
+        expect(resumedObject().id).toBe('session-1');
+        expect(writes).toEqual(['exit save', 'paused state']);
+      });
+
+      it('refuses a save requested after the rollback', async () => {
+        const { service, saveGate, resumedObject } = setupFailingResume();
+
+        expect(await service.resumeSession('session-1')).toBeNull();
+
+        const run = mock(async () => {});
+        await expect(saveGate.track(resumedObject(), run)).rejects.toBeInstanceOf(SessionPausingError);
+        expect(run).not.toHaveBeenCalled();
+      });
+
+      it('completes and restores the paused state when no save is in flight', async () => {
+        const { service, writes } = setupFailingResume();
+
+        expect(await service.resumeSession('session-1')).toBeNull();
+
+        expect(writes).toEqual(['paused state']);
+      });
+    });
+
     // Issue #769: paused-session resume is a "revived" PTY activation path,
     // so the worker's outputOffset must be seeded from the persisted output
     // file size. The contract is enforced by passing `revived: true` to the

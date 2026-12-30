@@ -64,7 +64,7 @@ import { serverConfig } from '../lib/server-config.js';
 import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
 import { buildPtyNotificationText } from '../lib/pty-notification.js';
 import { extractCommandToken } from '../lib/command-token.js';
-import { buildDirectSentinelShellCommand, buildElevatedSentinelCommand } from './sentinel-spawn-command.js';
+import { buildDirectSentinelShellCommand, buildElevatedSentinelCommand, withExitAfterAgent } from './sentinel-spawn-command.js';
 import { getUnsetEnvPrefix } from './env-filter.js';
 import type { McpTokenRegistry } from '../mcp/mcp-auth.js';
 import { CWD_FAILED_EXIT_CODE, isMultiUserAuthMode, writeUserOwnedSecretFile, rmRecursiveAsUser, shouldElevateForUser, type runAsUser } from './privilege-elevation.js';
@@ -82,6 +82,9 @@ import * as path from 'node:path';
 import { NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 
 const logger = createLogger('worker-manager');
+
+/** Bounds each delete of a worker's token or prompt file; an activation can be waiting for it. */
+const WORKER_FILE_DELETE_TIMEOUT_MS = 30_000;
 
 /** Name of the env var carrying the MCP token FILE PATH (never the raw token). */
 const MCP_TOKEN_FILE_ENV_VAR = 'AGENT_CONSOLE_MCP_TOKEN_FILE';
@@ -342,6 +345,14 @@ export class WorkerManager {
   private globalActivityCallback?: GlobalActivityCallback;
   private globalPtyExitCallback?: PtyExitCallback;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
+  private serverShuttingDown = false;
+  /**
+   * Deletions of the MCP token and prompt files that an unexpected exit started
+   * and that have not settled, by worker id. The paths derive from the id, so the
+   * next activation of the same id, also on a new worker object, waits for them
+   * before it writes. No entry ever rejects.
+   */
+  private readonly exitFileCleanups = new Map<string, Promise<void>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
   private onPtyDetachedCallback?: (workerId: string) => void;
@@ -400,6 +411,11 @@ export class WorkerManager {
    */
   setGlobalPtyExitCallback(callback: PtyExitCallback): void {
     this.globalPtyExitCallback = callback;
+  }
+
+  /** A PTY that ends from here on is part of the server's own shutdown, not an unexpected agent exit. */
+  markServerShuttingDown(): void {
+    this.serverShuttingDown = true;
   }
 
   /**
@@ -580,6 +596,10 @@ export class WorkerManager {
     worker: InternalAgentWorker,
     params: AgentActivationParams
   ): Promise<void> {
+    // Before the check below, so that no await separates it from what follows.
+    const exitCleanup = this.exitFileCleanups.get(worker.id);
+    if (exitCleanup) await exitCleanup;
+
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
       logger.debug(
@@ -979,7 +999,14 @@ export class WorkerManager {
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
-      worker.pendingCommand = command;
+      const typedLine = withExitAfterAgent(command);
+      if (typedLine === command) {
+        logger.info(
+          { workerId: worker.id, sessionId },
+          'Agent command is not a plain single line; the terminal stays open after the agent ends',
+        );
+      }
+      worker.pendingCommand = typedLine;
       // A re-activation replaces the deferred; settle the old one so no waiter is stranded.
       worker.commandInjection?.resolve();
       let resolveInjection: () => void = () => {};
@@ -1256,6 +1283,22 @@ export class WorkerManager {
       const signalStr = signal !== undefined ? String(signal) : null;
       logger.info({ workerId: worker.id, pid: pty.pid, exitCode, signal: signalStr }, 'Worker exited');
 
+      // Managed stops (killWorker) dispose this listener before killing, so only a
+      // server shutdown is left to tell apart from an unexpected exit.
+      if (worker.type === 'agent' && !this.serverShuttingDown) {
+        logger.warn(
+          {
+            event: 'agent_worker_exited',
+            sessionId,
+            workerId: worker.id,
+            agentId: worker.agentId,
+            exitCode,
+            signal: signalStr,
+          },
+          'Agent worker exited',
+        );
+      }
+
       // Sentinel watchdog: the worker exited (naturally, e.g.
       // the agent binary failed to start) before the sentinel was ever
       // detected -- no point logging a stuck-sentinel ERROR for a worker
@@ -1263,13 +1306,11 @@ export class WorkerManager {
       // already cleared.
       clearSentinelWatchdog();
 
-      // Exit 127 ("command not found") on an agent worker is usually the
-      // spawn-shell chain itself failing to start, not the agent's own
-      // command -- the agent command is TYPED into an already-alive
-      // interactive shell (see sentinel-spawn-command.ts), and an
-      // interactive shell survives its own "command not found" rather
-      // than exiting. Surface this as a synthesized diagnostic message
-      // naming both suspects, hedged (see appendSpawnFailureNotification).
+      // Exit 127 ("command not found") on an agent worker: the typed command
+      // line ends the shell with the agent's status, so a missing agent
+      // command ends the terminal with 127. The spawn-shell chain failing to
+      // start gives the same code. Surface this as a synthesized diagnostic
+      // message naming both suspects, hedged (see appendSpawnFailureNotification).
       // Must be awaited BEFORE the rest of teardown: the delegate path
       // never has a WebSocket client attached to trigger a flush, so the
       // bytes must be forced to disk here or they are lost with the
@@ -1335,11 +1376,9 @@ export class WorkerManager {
         worker.loginShellSentinel = undefined;
         worker.pendingCommand = undefined;
         this.settleReadinessInputs(worker);
-        // Fire-and-forget: this callback is a synchronous PTY event listener
-        // and cannot be awaited by its caller. Failures are logged inside
-        // revokeAndDeleteMcpToken itself.
-        void this.revokeAndDeleteMcpToken(worker);
-        void this.deletePromptFile(worker);
+        // This callback is a synchronous PTY event listener and cannot be
+        // awaited by its caller; the next activation of this id waits instead.
+        this.startExitFileCleanup(worker);
       }
 
       const callbacksSnapshot = Array.from(worker.connectionCallbacks.values());
@@ -1424,7 +1463,7 @@ export class WorkerManager {
         command: commandToken,
         username,
         exitCode: String(exitCode),
-        diagnosis: `usually means a required program is missing for user '${username}': the spawn shell itself, or the agent command '${commandToken}', is not installed or not on PATH`,
+        diagnosis: `usually means a required program is missing for user '${username}': the agent command '${commandToken}', or the spawn shell itself, is not installed or not on PATH`,
         remedy: `install and authenticate the agent CLI for user '${username}', or adjust this agent's command template -- check the server log's wrapperCommand field for this event to see which one was actually attempted`,
       },
       intent: 'triage',
@@ -1868,6 +1907,7 @@ export class WorkerManager {
     this.mcpTokenRegistry?.revokeByWorker(worker.id);
     try {
       await rmRecursiveAsUser(token.filePath, token.username, {
+        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
     } catch (err) {
@@ -1876,6 +1916,16 @@ export class WorkerManager {
         'Failed to delete MCP token file',
       );
     }
+  }
+
+  private startExitFileCleanup(worker: InternalAgentWorker): void {
+    const cleanup = Promise.allSettled([
+      this.revokeAndDeleteMcpToken(worker),
+      this.deletePromptFile(worker),
+    ]).then(() => {
+      if (this.exitFileCleanups.get(worker.id) === cleanup) this.exitFileCleanups.delete(worker.id);
+    });
+    this.exitFileCleanups.set(worker.id, cleanup);
   }
 
   /**
@@ -1893,6 +1943,7 @@ export class WorkerManager {
     worker.promptFile = null;
     try {
       await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
+        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
     } catch (err) {

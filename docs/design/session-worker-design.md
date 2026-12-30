@@ -452,20 +452,74 @@ The agent's command is **never** passed as that shell's argv. Once the
 `WorkerManager` types it into the already-alive shell:
 `worker.pty.write(worker.pendingCommand + '\r')` (`worker-manager.ts` L984).
 
-**Consequence:** an interactive shell survives its own "command not found"
-rather than exiting, so no `commandTemplate` content can cause an
-immediate PTY exit 127. An immediate, pre-sentinel exit 127 is the wrapper
-/ login-shell chain itself failing to start -- a different binary, and a
-different remedy, than a bad agent command. By shape: a **pre-sentinel**
-127 points at `$SHELL`, the login-shell init, or the elevation path; a
-**post-sentinel** "command not found" points at the `commandTemplate`
-itself or `PATH` inside the user's own shell.
+**The shell ends with the agent.** `withExitAfterAgent`
+(`sentinel-spawn-command.ts`) types `<command>; exit`, so the shell ends with
+the status of the agent's command and the PTY exits. The form needs no
+knowledge of which shell it is. It is applied only to a plain single line: not
+empty after trimming, no newline, no `#` anywhere, and the trimmed text does
+not end with `;`, `&`, `|` or a backslash. Any other command is typed exactly
+as it is, one info line says so (`sessionId`, `workerId`, no command text), and
+that agent's exit is not noticed. The suffix never keeps an agent from
+starting.
+
+**Consequence for exit 127.** A missing agent command now ends the terminal
+with 127 too, when the command gets the suffix. The synthesized
+`internal-agent-spawn-failed` message therefore names both suspects, the
+agent's own command first and the spawn shell second. A 127 before the sentinel
+can only be the spawn chain itself (`$SHELL`, the login-shell init, or the
+elevation path).
 
 See also: [Login-Shell Sentinel](../glossary.md#login-shell-sentinel),
-`scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294 -- which
-established this by three experiments and a source read, disproving that
-same Issue's own original AC premise ("a bad `commandTemplate` causes an
-immediate PTY exit 127").
+`scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294.
+
+### Noticing that the agent ended
+
+`pty.onExit` is the only signal. On an exit of an agent worker that no managed
+stop caused (pause, delete, restart, worker removal and server shutdown are
+managed):
+
+- One warn line, `Agent worker exited`, is logged. It is a contract for log
+  watchers: fields `event: 'agent_worker_exited'`, `sessionId`, `workerId`,
+  `agentId`, `exitCode`, `signal`, and no path, title or command. The `Worker
+  exited` line stays. A person typing `exit` in the terminal produces the same
+  line.
+- The session is persisted, so `workers.pid` is NULL for that worker.
+- Clients get `activated: false` through the session-updated broadcast, and the
+  MCP tools `get_session_status` and `list_sessions` return `activated`.
+  `activityState` keeps its last value after the exit; `activated` is what tells
+  whether the process runs.
+- Nothing is typed into a worker without a terminal. A notice is kept by the
+  [notification outbox](./session-pause-resume.md#notification-outbox) and
+  delivered after the next activation and the readiness gate.
+
+The agent is not started again by the server. A person opens the worker or uses
+Restart, which starts it with the continue template.
+
+| Operation | Session UI | REST / WebSocket | MCP | Server log |
+|---|---|---|---|---|
+| See that the agent ended | do: the existing display of a worker whose terminal exited | do: existing `activated: false` in session-updated | do: `get_session_status` and `list_sessions` return `activated` | do: `agent_worker_exited` line |
+| Start the agent again, continuing the conversation | do: existing (open the worker, or Restart) | do: existing restart route | not here: automatic relaunch is later work (Issue #2571) | not here: nothing to start from a log |
+| Hold notifications while the agent is gone | not here: automatic, no control | not here: automatic, no control | not here: `send_session_message` answers as for any stored notice | not here: nothing to control |
+
+User-facing column: owner-confirmed 2026-12-30.
+
+**Known limits.**
+
+1. A command that is not a plain single line gets no suffix; its agent's exit
+   is not noticed.
+2. Ctrl+Z on the agent: the shell reports stopped jobs and stays; not noticed.
+3. SIGINT to the typed line, or a child that dies of SIGINT, abandons the rest
+   of the line; the shell stays; not noticed.
+4. An agent that is alive but cannot proceed is not noticed.
+5. Notification kinds whose refusal disposition is `fail`, and `immediateOnly`
+   deliveries, are refused as before, not stored.
+6. A browser tab whose worker connection was down when the agent ended starts
+   the agent again when it reconnects, because connecting to a worker without a
+   terminal activates it (a reload does the same). A tab that received the exit
+   does not (Issue #2572).
+7. An agent that ended before its conversation began cannot be continued: the
+   continue template finds no conversation and the terminal ends again. Restart
+   with a new session works (Issue #2576).
 
 ### Delivery of `run_process` notices
 
@@ -540,7 +594,7 @@ The comparison is made once per start:
 | different, or no record | ignored: the session is prepared for resume (paused and orphaned rows keep their handling) | none | unchanged |
 | unknown identity | as before | sent, except to the server's own pid | unchanged |
 
-**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed. The exception is a host that hides other users' processes (`hidepid`). Where PID 1 is hidden too, the identity is unknown and stored pids are treated as on an unsupported platform. Where the identity is readable, another account's status is not, so no pid signal is sent to its process, and a live `server_pid` keeps its sessions; the marker sweep still ends the agent processes.
+**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed. The exception is a host that hides other users' processes (`hidepid`). Where PID 1 is hidden too, the identity is unknown and stored pids are treated as on an unsupported platform. Where the identity is readable, another account's status is not, so no pid signal is sent to its process. For a session selected for resume or cleanup the marker sweep still tries to end the agent processes (a failed sweep is logged and the start goes on); a live `server_pid` keeps its sessions, and neither startup pass touches them.
 
 **Logs.** When stored pids are ignored, one info line per start gives `ignoredServerPids`, `ignoredWorkerPids` and `reason` (`run-identity-changed` or `no-run-record`). With the same identity, each skipped signal gets a line with `sessionId`, `workerId`, `pid` and `reason`.
 
@@ -548,7 +602,7 @@ The comparison is made once per start:
 
 - Within the same boot and pid namespace, a pid reused while the server was down for a long time can still match another process. Closing this needs the process start time stored beside each pid, which is a schema change.
 - Outside Linux the identity is unknown: stored pids are trusted as before, except that the server's own pid is never signalled.
-- On a start with no run record (the first start after this change, or a data directory restored without `server-run.json`), `server_pid` is ignored even when another server is still running on the same data directory: its sessions are taken over and the marker sweep ends their agent processes. Stop the other server before such a start. The same holds when the two servers run in different containers or boots.
+- On a start with no run record (the first start after this change, or a data directory restored without `server-run.json`), `server_pid` is ignored even when another server is still running on the same data directory: its sessions are taken over and the marker sweep tries to end their agent processes. Stop the other server before such a start. The same holds when the two servers run in different containers or boots.
 
 ### Key Behaviors
 

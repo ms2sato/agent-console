@@ -13,6 +13,7 @@ A web application for managing multiple AI coding agent instances running in dif
 - **Unified Dashboard**: View and manage all repositories, worktrees, and agent sessions in one place
 - **Browser-based Terminal**: Full terminal access via [xterm.js](https://xtermjs.org) - no need for separate terminal windows
 - **Session Persistence**: Sessions continue running even when you close the browser tab (tmux-like behavior)
+- **Agent Exit Detection**: When the agent of a terminal agent worker ends, its terminal ends too and the tab shows "Process exited"; open the worker or use Restart to continue ([known limits](docs/design/session-worker-design.md#noticing-that-the-agent-ended))
 - **Multiple Workers per Session**: Run agent, terminal, git-diff, file-viewer and (experimental) embedded-agent workers side-by-side within a single session
 - **Change a Terminal Agent's Model**: For an agent whose command template takes a model, the session settings menu's "Model..." item (below Restart) stores a model for the worker, applied the next time it starts (resume or restart) without touching the running process; the status bar shows the stored value of such an agent's worker
 - **Inter-worker Messaging**: Send messages between workers in the same session via an embedded message panel

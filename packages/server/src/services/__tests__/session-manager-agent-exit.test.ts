@@ -1,0 +1,296 @@
+/**
+ * Topic-split test for `SessionManager`: what an unexpected exit of a terminal
+ * agent worker leaves in the database (Issue #2571). Uses the SQLite session
+ * repository, because the stored row is the thing under test.
+ */
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+import type { Session } from '@agent-console/shared';
+import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
+import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
+import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
+import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
+import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
+import { JobQueue } from '../../jobs/index.js';
+import { AgentManager } from '../agent-manager.js';
+import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
+import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { SingleUserMode } from '../user-mode.js';
+import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
+import { rootLogger } from '../../lib/logger.js';
+import type { PersistedSession } from '../../repositories/persisted-types.js';
+
+const TEST_CONFIG_DIR = '/test/config';
+const SAVE_FAILURE_MESSAGE = 'Failed to save the session after an agent worker exit';
+const ptyFactory = createMockPtyFactory(30000);
+let agentManager: AgentManager;
+let sessionRepository: SqliteSessionRepository;
+let jobQueue: JobQueue;
+let importCounter = 0;
+
+describe('SessionManager: unexpected exit of an agent worker', () => {
+  beforeEach(async () => {
+    await closeDatabase();
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
+    process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    await initializeDatabase(':memory:');
+    resetProcessMock();
+    mockProcess.markAlive(process.pid);
+    ptyFactory.reset();
+    resetGitMocks();
+    agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
+    sessionRepository = new SqliteSessionRepository(getDatabase());
+    jobQueue = new JobQueue(getDatabase());
+  });
+
+  afterEach(async () => {
+    await jobQueue.stop();
+    await closeDatabase();
+    cleanupMemfs();
+    delete process.env.AGENT_CONSOLE_HOME;
+  });
+
+  async function setup() {
+    const module = (await import(`../session-manager.js?v=agent-exit-${++importCounter}`)) as typeof import('../session-manager.js');
+    const manager = await module.SessionManager.create({
+      sessionRepository,
+      db: getDatabase(),
+      jobQueue,
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      agentManager,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      // Short waits, so that a delivery after the next activation happens within the test.
+      readiness: { minOutputBytes: 100, settleMs: 60, quietUnderFloorMs: 60_000, capMs: 10_000 },
+      notificationRetry: { ptyMs: 50, embeddedOffsetsMs: [50] },
+      notificationIdleGate: { quietMs: 50 },
+      repositoryLookup: defaultRepositoryLookup,
+      repositoryEnvLookup: makeRepositoryEnvLookup({
+        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        getWorktreeIndexNumber: async () => 5,
+      }),
+      sweepOrphanProcessesImpl: async () => ({
+        killedCount: 0,
+        raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
+      }),
+    });
+    manager.setupPtyExitCallback();
+    const onSessionUpdated = mock((_session: Session) => {});
+    manager.setSessionLifecycleCallbacks({ onSessionUpdated });
+
+    const session = await manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'feature',
+      agentId: 'claude-code',
+    });
+    const worker = session.workers.find((w) => w.type === 'agent')!;
+    const pty = ptyFactory.instances[ptyFactory.instances.length - 1]!;
+    return { manager, session, worker, pty, onSessionUpdated };
+  }
+
+  const sessionRow = (sessionId: string) =>
+    getDatabase().selectFrom('sessions').selectAll().where('id', '=', sessionId).executeTakeFirst();
+
+  const storedPid = async (workerId: string) =>
+    (await getDatabase().selectFrom('workers').select('pid').where('id', '=', workerId).executeTakeFirstOrThrow()).pid;
+
+  async function savesSettled(manager: Awaited<ReturnType<typeof setup>>['manager'], sessionId: string) {
+    while (manager.hasSessionSaveEntry(sessionId)) await Bun.sleep(1);
+  }
+
+  /** Holds back the first save that matches until released, so it commits after whatever is saved meanwhile. */
+  function holdSave(match: (persisted: PersistedSession) => boolean) {
+    const save = sessionRepository.save.bind(sessionRepository);
+    let open!: () => void;
+    const released = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let used = false;
+    sessionRepository.save = async (persisted, executor) => {
+      if (!used && match(persisted)) {
+        used = true;
+        await released;
+      }
+      return save(persisted, executor);
+    };
+    return { release: open, wasHeld: () => used };
+  }
+
+  const exitSave = (persisted: PersistedSession) =>
+    !persisted.pausedAt && persisted.workers.some((w) => w.type === 'agent' && w.pid === null);
+
+  it('stores a NULL pid and broadcasts the worker as not activated', async () => {
+    const { manager, session, worker, pty, onSessionUpdated } = await setup();
+    expect(await storedPid(worker.id)).toBe(pty.pid);
+
+    await pty.simulateExit(137, 'SIGKILL');
+    await savesSettled(manager, session.id);
+
+    expect(await storedPid(worker.id)).toBeNull();
+    const broadcast = onSessionUpdated.mock.calls[onSessionUpdated.mock.calls.length - 1]![0];
+    expect(broadcast.workers.find((w) => w.id === worker.id)).toMatchObject({ activated: false });
+  });
+
+  it('stores a notification sent while the agent is gone, types nothing, and delivers it after the next activation', async () => {
+    const { manager, session, worker, pty } = await setup();
+    const deferred = () =>
+      getDatabase().selectFrom('deferred_worker_notifications').select('id').where('session_id', '=', session.id).execute();
+    await pty.simulateExit(1);
+    await savesSettled(manager, session.id);
+    const writtenBefore = pty.writtenData.length;
+    const spawnedBefore = ptyFactory.instances.length;
+
+    const result = await manager.deliverWorkerNotification(session.id, worker.id, {
+      kind: 'internal-timer',
+      tag: 'internal:timer',
+      fields: {
+        timerId: 't1',
+        action: 'check the build',
+        fireCount: '1',
+        nextIntervalSeconds: '60',
+        nextFireAt: '2026-01-01T00:01:00.000Z',
+      },
+      intent: 'inform',
+    });
+
+    expect(result).toEqual({ ok: true, queued: true });
+    await Bun.sleep(150);
+    expect(await deferred()).toHaveLength(1);
+    expect(pty.writtenData).toHaveLength(writtenBefore);
+    expect(ptyFactory.instances).toHaveLength(spawnedBefore);
+
+    await manager.restartAgentWorker(session.id, worker.id, 'continue');
+    const next = ptyFactory.instances[spawnedBefore]!;
+    next.simulateData('x'.repeat(200));
+
+    const typed = () => next.writtenData.join('').includes('[internal:timer]');
+    for (let i = 0; i < 600 && !(typed() && (await deferred()).length === 0); i++) await Bun.sleep(5);
+    expect(typed()).toBe(true);
+    expect(await deferred()).toHaveLength(0);
+  });
+
+  it('logs no exit line for a pause', async () => {
+    const { manager, session } = await setup();
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      expect((await manager.pauseSession(session.id)).paused).toBe(true);
+
+      expect(warnSpy.mock.calls.filter((call) => call[1] === 'Agent worker exited')).toHaveLength(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('writes no line and no save for an exit after the manager was disposed', async () => {
+    const { manager, session, worker, pty } = await setup();
+    const warnSpy = spyOn(rootLogger, 'warn');
+    try {
+      manager.dispose();
+      await pty.simulateExit(0);
+      await savesSettled(manager, session.id);
+
+      expect(await storedPid(worker.id)).toBe(pty.pid);
+      expect(warnSpy.mock.calls.filter((call) => call[1] === 'Agent worker exited')).toHaveLength(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a pause that overtakes the exit save leaves the row paused', async () => {
+    const { manager, session, pty } = await setup();
+    const held = holdSave(exitSave);
+
+    await pty.simulateExit(1);
+    const pausing = manager.pauseSession(session.id);
+    await Bun.sleep(20);
+    held.release();
+    expect((await pausing).paused).toBe(true);
+    await savesSettled(manager, session.id);
+
+    expect(held.wasHeld()).toBe(true);
+    const row = await sessionRow(session.id);
+    expect(row?.paused_at).not.toBeNull();
+    expect(row?.server_pid).toBeNull();
+  });
+
+  // The agent exits while the resume is still bringing workers up, and its save
+  // is still in flight when the resume is rolled back.
+  it.each([
+    { failingStep: 'activation of a later worker' as const },
+    { failingStep: 'the resumed-state save' as const },
+  ])('a resume rolled back after $failingStep leaves the row paused despite a slow exit save', async ({ failingStep }) => {
+    const { manager, session } = await setup();
+    await manager.createWorker(session.id, { type: 'terminal', name: 'shell' });
+    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    const held = holdSave(exitSave);
+    const spawnedBefore = ptyFactory.instances.length;
+    const agentExits = () => ptyFactory.instances[spawnedBefore]!.simulateExit(1);
+
+    if (failingStep === 'activation of a later worker') {
+      const spawn = ptyFactory.provider.spawn;
+      const spawnSpy = spyOn(ptyFactory.provider, 'spawn').mockImplementation((command, args, options) => {
+        if (ptyFactory.instances.length === spawnedBefore) return spawn.call(ptyFactory.provider, command, args, options);
+        spawnSpy.mockRestore();
+        void agentExits();
+        throw new Error('terminal spawn failed');
+      });
+    } else {
+      const save = sessionRepository.save;
+      let exited = false;
+      sessionRepository.save = async (persisted, executor) => {
+        if (!exited && persisted.serverPid === process.pid && persisted.workers.every((w) => w.type !== 'agent' || w.pid !== null)) {
+          exited = true;
+          void agentExits();
+          throw new Error('disk full');
+        }
+        return save(persisted, executor);
+      };
+    }
+
+    const resuming = manager.resumeSession(session.id);
+    await Bun.sleep(50);
+    held.release();
+    expect(await resuming).toBeNull();
+    await savesSettled(manager, session.id);
+
+    expect(held.wasHeld()).toBe(true);
+    const row = await sessionRow(session.id);
+    expect(row?.paused_at).not.toBeNull();
+    expect(row?.server_pid).toBeNull();
+  });
+
+  it('a deletion that overtakes the exit save does not get its row back', async () => {
+    const { manager, session, pty } = await setup();
+    const held = holdSave(exitSave);
+
+    await pty.simulateExit(1);
+    const deleting = manager.deleteSession(session.id);
+    await Bun.sleep(20);
+    held.release();
+    expect(await deleting).toBe(true);
+    await savesSettled(manager, session.id);
+
+    expect(held.wasHeld()).toBe(true);
+    expect(await sessionRow(session.id)).toBeUndefined();
+  });
+
+  it('logs a failed save instead of rejecting', async () => {
+    const { manager, session, pty } = await setup();
+    const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      sessionRepository.save = async () => {
+        throw new Error('disk full');
+      };
+
+      await pty.simulateExit(1);
+      await savesSettled(manager, session.id);
+      await Bun.sleep(1);
+
+      expect(errorSpy.mock.calls.filter((call) => call[1] === SAVE_FAILURE_MESSAGE)).toHaveLength(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
