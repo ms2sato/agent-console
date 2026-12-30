@@ -557,19 +557,52 @@ notices oldest first, so a later notice never overtakes a waiting one.
 
 When the server starts, it performs the following steps in order:
 
-1. **Initialize Sessions** (`initializeSessions`)
-   - Load all sessions from the `sessions` table (`SqliteSessionRepository.findAll`)
-   - For each session:
-     - If `serverPid` is alive (another server instance is running): Skip (don't inherit)
-     - If `serverPid` is dead or missing: Inherit the session
-   - For inherited sessions:
-     - Kill any orphan worker processes that are still alive
-     - Update `serverPid` to the current server's PID
-     - Save the updated session to persistence
+1. **Decide the run world** (see [Stored process ids and run identity](#stored-process-ids-and-run-identity))
 
-2. **Cleanup Orphan Processes** (`cleanupOrphanProcesses`)
-   - After `initializeSessions`, all sessions that should be inherited have been claimed
-   - This step handles any remaining edge cases (e.g., sessions from other dead servers that weren't inherited)
+2. **Initialize Sessions** (`initializeSessions`)
+   - Load all sessions from the `sessions` table (`SqliteSessionRepository.findAll`)
+   - Orphaned and paused sessions are kept as they are
+   - For each other session:
+     - If `serverPid` belongs to another running server: skip (don't inherit), with an info line carrying the ids
+     - If `serverPid` is dead, missing or ignored: inherit the session
+   - For inherited sessions:
+     - Terminate any orphan worker processes that are still alive, subject to the run world and the guards
+     - Sweep processes marked with the session id
+     - Save the session with `serverPid` cleared, so that it is auto-resumed; when the stored pids are ignored, its worker pids are cleared too, so that no later start acts on the old numbers
+
+3. **Cleanup Orphan Processes** (`cleanupOrphanProcesses`)
+   - Handles sessions that carry a dead `serverPid` and were not inherited
+   - Never deletes an orphaned or paused session and never signals its worker pids; the marker sweep still runs for it
+   - When the stored pids are ignored, deletes nothing and sends no pid signal (the marker sweep still runs)
+   - Sessions inherited in step 2 are not yet in memory at this point; they are passed over because their `serverPid` is already cleared
+
+4. **Write the run record**
+
+### Stored process ids and run identity
+
+A stored pid (`server_pid`, a worker's `pid`) names the same process only within one boot and one pid namespace. After a host reboot or a container recreation with the database kept, the number can belong to anything, including the new server or one of its threads (on Linux a signal sent to a thread id reaches the whole process).
+
+**Run identity** (`packages/server/src/lib/run-identity.ts`). On Linux it is three values: the content of `/proc/sys/kernel/random/boot_id`, the link target of `/proc/self/ns/pid`, and the start time of PID 1 (`/proc/1/stat` field 22). The third is needed because a namespace number is reused once its container is gone: it repeated in 5 of 6 measured container recreations. On other platforms, or when a source cannot be read, the identity is unknown.
+
+**Run record.** `<AGENT_CONSOLE_HOME>/server-run.json` holds `{ identity }` (`null` when unknown). It is written atomically (temporary file, then rename) on every start, after the pid decisions, and is read only by the next start. A missing, corrupt or unreadable record counts as no record. A failed write is logged and does not stop the start.
+
+The comparison is made once per start:
+
+| Recorded vs current | `server_pid` check | Signal to a stored worker pid | Marker sweep |
+|---|---|---|---|
+| same identity | as before, and a pid whose thread group is this server counts as this server | sent, subject to the two guards | unchanged |
+| different, or no record | ignored: the session is prepared for resume (paused and orphaned rows keep their handling) | none | unchanged |
+| unknown identity | as before | sent, except to the server's own pid | unchanged |
+
+**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed. The exception is a host that hides other users' processes (`hidepid`). Where PID 1 is hidden too, the identity is unknown and stored pids are treated as on an unsupported platform. Where the identity is readable, another account's status is not, so no pid signal is sent to its process, and a live `server_pid` keeps its sessions; the marker sweep still ends the agent processes.
+
+**Logs.** When stored pids are ignored, one info line per start gives `ignoredServerPids`, `ignoredWorkerPids` and `reason` (`run-identity-changed` or `no-run-record`). With the same identity, each skipped signal gets a line with `sessionId`, `workerId`, `pid` and `reason`.
+
+**Known limits.**
+
+- Within the same boot and pid namespace, a pid reused while the server was down for a long time can still match another process. Closing this needs the process start time stored beside each pid, which is a schema change.
+- Outside Linux the identity is unknown: stored pids are trusted as before, except that the server's own pid is never signalled.
+- On a start with no run record (the first start after this change, or a data directory restored without `server-run.json`), `server_pid` is ignored even when another server is still running on the same data directory: its sessions are taken over and the marker sweep ends their agent processes. Stop the other server before such a start. The same holds when the two servers run in different containers or boots.
 
 ### Key Behaviors
 
@@ -579,12 +612,14 @@ When the server starts, it performs the following steps in order:
 | Server A dies, Server C starts | Inherited by Server C | Not touched |
 | Both servers die, Server D starts | Inherited by Server D | Inherited by Server D |
 
+"Not touched" needs a `server_pid` that is checked: servers sharing a data directory from different containers or boots see each other's run record as a different identity.
+
 ### serverPid Field
 
 The `server_pid` column on the `sessions` rows (`serverPid` on the persisted record) tracks which server instance owns each session:
 
 - When a session is created: `serverPid` = current server's PID
-- When a session is inherited on restart: `serverPid` is updated to the new server's PID
+- When a session is inherited on restart: `serverPid` is cleared, then set to the new server's PID when the session is resumed
 - Used to determine if a session should be inherited (dead PID) or left alone (alive PID)
 
 This design supports:

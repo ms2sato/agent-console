@@ -1088,7 +1088,11 @@ describe('InteractiveProcessManager', () => {
       throw new Error('grandchild pid file never appeared');
     }
 
-    function isAlive(pid: number): boolean {
+    function isAlive(
+      pid: number,
+      readStat: (path: string) => string = (path) =>
+        (require('node:fs') as typeof import('node:fs')).readFileSync(path, 'utf8'),
+    ): boolean {
       try {
         process.kill(pid, 0);
       } catch {
@@ -1102,12 +1106,14 @@ describe('InteractiveProcessManager', () => {
       }
       // A killed grandchild may linger as a zombie until reaped; treat as gone.
       try {
-        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const stat = readStat(`/proc/${pid}/stat`);
         return !stat.includes(') Z ');
       } catch (err) {
-        // Vanished between the liveness probe and the read: gone. Anything
-        // else (e.g. EACCES) is inconclusive and must not pass the test.
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        // Vanished between the liveness probe and the read: gone (ENOENT when
+        // the open fails, ESRCH when the process is reaped after the open).
+        // Anything else (e.g. EACCES) is inconclusive and must not pass the test.
+        const { code } = err as NodeJS.ErrnoException;
+        if (code === 'ENOENT' || code === 'ESRCH') return false;
         throw err;
       }
     }
@@ -1124,6 +1130,28 @@ describe('InteractiveProcessManager', () => {
     function pidFilePath(): string {
       return `${require('node:os').tmpdir()}/ipm-grandchild-${crypto.randomUUID()}.pid`;
     }
+
+    it('counts a process reaped between the open and the read of its stat file as gone', async () => {
+      const fs = require('node:fs') as typeof import('node:fs');
+      const child = Bun.spawn(['sleep', '30']);
+      const fd = fs.openSync(`/proc/${child.pid}/stat`, 'r');
+      try {
+        child.kill();
+        await child.exited;
+        // Reading the descriptor of the reaped process is the kernel's own ESRCH.
+        const readReaped = () => fs.readFileSync(fd, 'utf8');
+        expect(readReaped).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        // This process stands in for the one the liveness probe still saw.
+        expect(isAlive(process.pid, readReaped)).toBe(false);
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it('does not count a stat file it may not read as gone', () => {
+      const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+      expect(() => isAlive(process.pid, () => { throw denied; })).toThrow(denied);
+    });
 
     it('killProcess takes the grandchild down with the shell', async () => {
       const pidFile = pidFilePath();
