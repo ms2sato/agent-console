@@ -86,6 +86,19 @@ async function seedUnreadableSession(db: Kysely<Database>, sessionId: string): P
     .execute();
 }
 
+/**
+ * `ownerPid` is alive until the start-up pass saves the session it left
+ * untouched, so it is dead by the time the orphan cleanup checks it.
+ */
+function killOwnerAfterFirstCheck(repository: SessionRepository, ownerPid: number): void {
+  mockProcess.markAlive(ownerPid);
+  const realSave = repository.save.bind(repository);
+  spyOn(repository, 'save').mockImplementation(async (session, executor) => {
+    mockProcess.markDead(ownerPid);
+    await realSave(session, executor);
+  });
+}
+
 function createMockSessionRepository(sessions: PersistedSession[]): SessionRepository {
   let storedSessions = [...sessions];
   return {
@@ -1080,11 +1093,10 @@ describe('SessionInitializationService', () => {
   });
 
   describe('cleanupOrphanProcesses (via initialize)', () => {
-    // cleanupOrphanProcesses only removes paused worktree sessions whose
-    // serverPid is still set to a dead pid (initializeSessions preserves
-    // sessions with pausedAt set, so they survive into cleanupOrphanProcesses).
+    // cleanupOrphanProcesses removes a session that initializeSessions left
+    // untouched (another live server owned it) and whose owner has died since.
     it('should delete orphan session without enqueueing cleanup job when dataScope is missing', async () => {
-      // An orphaned paused worktree session owned by a dead server, missing
+      // A worktree session whose owning server died, missing
       // dataScope (legacy/unbackfilled row). `cleanupOrphanProcesses` must
       // delete the DB row but must NOT enqueue a CLEANUP_SESSION_OUTPUTS
       // job — falling back to _quick/ would risk cross-scope deletion.
@@ -1094,8 +1106,7 @@ describe('SessionInitializationService', () => {
         locationPath: '/some/path',
         repositoryId: 'repo-1',
         worktreeId: 'main',
-        serverPid: 88888, // dead pid (not marked alive)
-        pausedAt: '2024-01-01T01:00:00.000Z', // paused → preserved by initializeSessions
+        serverPid: 88888, // dies between the two liveness checks
         createdAt: '2026-01-01T00:00:00.000Z',
         workers: [],
         // dataScope intentionally undefined → orphan with no scope
@@ -1104,6 +1115,8 @@ describe('SessionInitializationService', () => {
       const { service, sessionRepository, jobQueue } = createService({
         sessions: [orphanWorktreeNoScope],
       });
+
+      killOwnerAfterFirstCheck(sessionRepository, 88888);
 
       // Sanity check — the session exists before initialize.
       expect(await sessionRepository.findById('orphan-worktree-no-scope')).not.toBeNull();
@@ -1127,8 +1140,7 @@ describe('SessionInitializationService', () => {
         locationPath: '/some/path',
         repositoryId: 'repo-1',
         worktreeId: 'main',
-        serverPid: 77777, // dead pid
-        pausedAt: '2024-01-01T01:00:00.000Z', // paused → preserved by initializeSessions
+        serverPid: 77777, // dies between the two liveness checks
         createdAt: '2026-01-01T00:00:00.000Z',
         workers: [],
         dataScope: 'repository',
@@ -1138,6 +1150,7 @@ describe('SessionInitializationService', () => {
       const { service, sessionRepository, jobQueue } = createService({
         sessions: [orphanWithScope],
       });
+      killOwnerAfterFirstCheck(sessionRepository, 77777);
 
       await service.initialize();
 
@@ -1146,6 +1159,37 @@ describe('SessionInitializationService', () => {
       // Cleanup enqueued with the scope payload.
       expect(jobQueue!.enqueue).toHaveBeenCalledTimes(1);
     });
+
+    for (const [label, state] of [
+      ['orphaned', { recoveryState: 'orphaned', orphanedAt: 1, orphanedReason: 'path_resolution_failed' }],
+      ['paused', { pausedAt: '2024-01-01T01:00:00.000Z' }],
+    ] as const) {
+      it(`keeps a ${label} session with a dead serverPid: no delete, no pid signal, marker sweep still runs`, async () => {
+        const session = buildPersistedQuickSession({
+          id: `${label}-kept`,
+          locationPath: '/some/path',
+          serverPid: 88888, // dead
+          workers: [buildPersistedAgentWorker({ id: 'w1', name: 'Agent', agentId: 'claude-code', pid: 1001 })],
+          ...state,
+        });
+        mockProcess.markAlive(1001);
+        const swept: string[] = [];
+        const { service, sessionRepository, jobQueue } = createService({
+          sessions: [session],
+          sweepOrphanProcessesImpl: async (sessionId) => {
+            swept.push(sessionId);
+            return { killedCount: 0, raw: okResult() };
+          },
+        });
+
+        await service.initialize();
+
+        expect(await sessionRepository.findById(`${label}-kept`)).not.toBeNull();
+        expect(mockProcess.getKilledPids()).toEqual([]);
+        expect(jobQueue!.enqueue).not.toHaveBeenCalled();
+        expect(swept).toEqual([`${label}-kept`]);
+      });
+    }
   });
 });
 
@@ -1550,15 +1594,15 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
     });
   }
 
-  // A paused quick session owned by a dead server: preserved by
-  // initializeSessions, removed by cleanupOrphanProcesses.
+  // A quick session whose owning server is alive for initializeSessions (left
+  // untouched) and dead for cleanupOrphanProcesses (removed).
   async function seedOrphan(id: string): Promise<void> {
     await sessionRepository.save(buildPersistedQuickSession({
       id,
       locationPath: '/some/path',
       serverPid: 88888,
-      pausedAt: '2024-01-01T01:00:00.000Z',
     }));
+    killOwnerAfterFirstCheck(sessionRepository, 88888);
   }
 
   async function cleanupJobTypes(): Promise<string[]> {

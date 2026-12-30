@@ -81,6 +81,7 @@ import { SqliteConditionalWakeupRepository } from './repositories/sqlite-conditi
 import { SqliteUserRepository } from './repositories/sqlite-user-repository.js';
 import { SystemCapabilitiesService as SystemCapabilitiesServiceClass } from './services/system-capabilities-service.js';
 import { readDeployedSha } from './lib/deployed-sha.js';
+import { createRunEnvironment } from './lib/run-identity.js';
 import { SingleUserMode, MultiUserMode } from './services/user-mode.js';
 import { SharedAccountRegistry } from './services/shared-account-registry.js';
 import { UsernameLookupService } from './services/username-lookup.js';
@@ -650,6 +651,7 @@ export async function createAppContext(
   const sessionManager = await SessionManagerClass.create({
     sandboxSettingsCheck,
     userMode,
+    runEnvironment: createRunEnvironment(),
     userRepository,
     sessionRepository,
     todoRepository,
