@@ -582,7 +582,12 @@ activation of the worker waits for it.
 
 Activations of one agent worker object run one after another. A second caller (an attach, a resume, a lazy activation) waits for the first to settle and then decides for itself: with a terminal already there it starts nothing, writes no token or prompt file, revokes nothing, and announces nothing; if the first failed, it runs as a first activation does, with the same refusals. The files have to be written by one activation at a time because their paths come from the worker id. The queue is keyed by the object, so a restart, which activates a new object, never waits.
 
-**Known limit.** Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it; restart is the way out. Terminal (shell) workers are not queued.
+A caller that waited starts nothing when a restart has replaced its worker object, or a restart of the worker is in flight.
+
+**Known limits.**
+- A restart that overlaps the first (not waiting) activation of a resume or a lazy start is not covered: two terminals can result, and the new agent's prompt and token files are written again (#2592).
+- Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it; restart is the way out (#2591 for the file writes).
+- Terminal (shell) workers are not queued (#2591).
 
 ### Delivery of `run_process` notices
 
