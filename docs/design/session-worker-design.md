@@ -486,6 +486,8 @@ managed):
 - The session is persisted, so `workers.pid` is NULL for that worker.
 - Clients get `activated: false` through the session-updated broadcast, and the
   MCP tools `get_session_status` and `list_sessions` return `activated`.
+  `activityState` keeps its last value after the exit; `activated` is what tells
+  whether the process runs.
 - Nothing is typed into a worker without a terminal. A notice is kept by the
   [notification outbox](./session-pause-resume.md#notification-outbox) and
   delivered after the next activation and the readiness gate.
