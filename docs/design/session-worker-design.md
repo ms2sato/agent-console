@@ -548,9 +548,10 @@ restart or resume marker says so.
 **Rule 2: the initial prompt.** Whether the prompt goes with such a start is
 decided only by `initial_prompt_delivered`. A missing record is not evidence
 that nobody received the prompt: the agent may have deleted an old record, and
-the task of an old session must not run a second time. A start without the
-prompt for this reason logs one warn line,
-`agent_started_fresh_without_prompt`.
+the task of an old session must not run a second time. When a worker that was
+meant to get the prompt starts this way without it, one warn line,
+`agent_started_fresh_without_prompt`, is logged; a worker that was never meant
+to get it logs the info line `agent_started_new_conversation`.
 
 The flag goes back to "not delivered" in one place only, when an agent's exit
 is noticed and all of these hold: this activation typed the prompt, the answer
@@ -566,10 +567,15 @@ activation of the worker waits for it.
    2.1.358 and a stand-in model: no record when the request arrives, 103 to
    147 ms later it is there). A CLI that ends by itself with a code of 128 or
    less inside that interval would get the prompt a second time.
+3. When the stored id has no record and the conversation went on under another
+   id, that conversation cannot be continued; the restart or resume marker shows
+   when a new one starts.
+4. When the ended activation had typed the prompt, the save that clears the
+   stored pid waits for the read, at most for its timeout.
 
 | Operation | Session UI | REST / WebSocket | MCP | Server log |
 |---|---|---|---|---|
-| Start an agent whose conversation does not exist | do: open the worker, or Restart | do: existing restart route | do: existing `resume_session` / `restart_all_agents` | do: `agent_started_fresh_without_prompt` when the prompt does not go along |
+| Start an agent whose conversation does not exist | do: open the worker, or Restart | do: existing restart route | do: existing `resume_session` / `restart_all_agents` | do: `agent_started_fresh_without_prompt` or `agent_started_new_conversation` when the prompt does not go along |
 
 ### Delivery of `run_process` notices
 

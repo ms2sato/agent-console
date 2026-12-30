@@ -1085,15 +1085,18 @@ export class WorkerManager {
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
       this.notifyPtyAttached(sessionId, worker.id);
       if (conversationAbsent && startupIntent !== 'deliver-initial-prompt' && params.session.initialPrompt?.trim()) {
-        logger.warn(
-          {
-            event: 'agent_started_fresh_without_prompt',
-            sessionId,
-            workerId: worker.id,
-            reason: params.session.initialPromptDelivered === true ? 'prompt_already_delivered' : 'worker_not_eligible',
-          },
-          'Agent started a new conversation without the initial prompt',
-        );
+        // Only a worker that was meant to get the prompt is worth a warning.
+        if (worker.deliverInitialPromptOnActivation) {
+          logger.warn(
+            { event: 'agent_started_fresh_without_prompt', sessionId, workerId: worker.id, reason: 'conversation_absent' },
+            'Agent started a new conversation without the initial prompt',
+          );
+        } else {
+          logger.info(
+            { event: 'agent_started_new_conversation', sessionId, workerId: worker.id },
+            'Agent started a new conversation',
+          );
+        }
       }
       return { startedNewConversation: conversationAbsent || freshStartMarked };
     } catch (err) {

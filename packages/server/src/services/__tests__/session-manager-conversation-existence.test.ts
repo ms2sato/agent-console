@@ -188,7 +188,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
       expect(output(manager, sessionId, workerId)).toContain('new process, new conversation');
       const lines = warnSpy.mock.calls.filter((call) => (call[0] as { event?: string }).event === WARN_EVENT);
       expect(lines.map((call) => call[0] as object)).toEqual([
-        { event: WARN_EVENT, sessionId, workerId, reason: 'prompt_already_delivered' },
+        { event: WARN_EVENT, sessionId, workerId, reason: 'conversation_absent' },
       ]);
     } finally {
       warnSpy.mockRestore();

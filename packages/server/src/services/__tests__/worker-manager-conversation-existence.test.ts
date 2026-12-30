@@ -2,7 +2,8 @@
  * Topic-split test for `WorkerManager`: what an activation that would continue a
  * conversation does with the answer to "does it exist on the agent's side".
  */
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+import { rootLogger } from '../../lib/logger.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
@@ -44,7 +45,11 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function activate(sdkSessionId: string | null, startupIntent: StartupIntent = 'continue') {
+  async function activate(
+    sdkSessionId: string | null,
+    startupIntent: StartupIntent = 'continue',
+    session = buildInternalQuickSession(),
+  ) {
     const manager = new WorkerManager(
       new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       agentManager,
@@ -62,7 +67,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
       sdkSessionId,
     });
     const params: AgentActivationParams = {
-      session: buildInternalQuickSession(),
+      session,
       sessionId: 'session-1',
       locationPath: '/test/path',
       agentId: CLAUDE_CODE_AGENT_ID,
@@ -92,6 +97,24 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
       cwd: '/test/path',
       repositoryEnvVars: {},
     });
+  });
+
+  it('writes one info line and no warning for a worker that was never meant to get the session prompt', async () => {
+    const warnSpy = spyOn(rootLogger, 'warn');
+    const infoSpy = spyOn(rootLogger, 'info');
+    try {
+      await activate('conv-1', 'continue', buildInternalQuickSession([], { initialPrompt: 'Do the task' }));
+
+      const events = (spy: typeof warnSpy) =>
+        spy.mock.calls.map((call) => call[0] as { event?: string }).filter((fields) => fields.event?.startsWith('agent_started_'));
+      expect(events(warnSpy)).toEqual([]);
+      expect(events(infoSpy)).toEqual([
+        { event: 'agent_started_new_conversation', sessionId: 'session-1', workerId: 'w1' } as { event?: string },
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
   });
 
   it.each(['exists', 'unknown'] as const)('continues when the answer is %s', async (value) => {
