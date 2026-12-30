@@ -47,7 +47,6 @@ import { McpTokenRegistry, type McpAuthMode } from '../mcp-auth.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
 import { createWorktreeWithSession } from '../../services/worktree-creation-service.js';
 import { deleteWorktree } from '../../services/worktree-deletion-service.js';
-import type { FolderCheck } from '../../lib/folder-check.js';
 import { initializeMcp, callTool, parseToolResult } from './mcp-protocol-test-helpers.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 
@@ -74,8 +73,6 @@ describe('pause_session / resume_session (MCP tools)', () => {
   let nextId: number;
   let worktreeService: WorktreeService;
   let agentDirectory: AgentDirectory;
-
-  let folderCheck: FolderCheck;
 
   async function mountMcpApp(authOpts?: {
     mcpAuthMode?: McpAuthMode;
@@ -122,7 +119,6 @@ describe('pause_session / resume_session (MCP tools)', () => {
 
   beforeEach(async () => {
     await closeDatabase();
-    folderCheck = { outcome: 'ok' };
     setupMemfs({
       [`${TEST_REPO_PATH}/.git/HEAD`]: 'ref: refs/heads/main',
       [`${TEST_REPO_PATH_2}/.git/HEAD`]: 'ref: refs/heads/main',
@@ -157,7 +153,6 @@ describe('pause_session / resume_session (MCP tools)', () => {
     sessionManager = await SessionManager.create({
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
-      checkFolder: async () => folderCheck,
       sessionRepository,
       jobQueue: testJobQueue,
       agentManager,
@@ -668,35 +663,6 @@ describe('pause_session / resume_session (MCP tools)', () => {
   // directly (via spyOn) rather than driven through a real concurrent
   // pause, since the real pausing window is a momentary in-flight state
   // with no stable point to assert against.
-
-  describe('resume_session: the folder of the paused target is not available', () => {
-    for (const [folder, message] of [
-      [{ outcome: 'missing' }, "This session's folder was not found. Put it back, then resume again."],
-      [
-        { outcome: 'unknown', code: 'EIO' },
-        "This session's folder could not be read (EIO). Fix the access, then resume again.",
-      ],
-    ] as const) {
-      it(`answers an error result with the ${folder.outcome} sentence`, async () => {
-        const parent = await createWorktreeSession(9301, 'parent-resumer', 'main');
-        const child = await createWorktreeSession(9302, 'child-resumee', 'feature', { parentSessionId: parent.sessionId });
-        await sessionManager.pauseSession(child.sessionId);
-        folderCheck = folder;
-
-        const response = await callTool(
-          app,
-          mcpSessionId,
-          'resume_session',
-          { sessionId: child.sessionId, fromSessionId: parent.sessionId },
-          nextId++,
-        );
-
-        expect(response.result?.isError).toBe(true);
-        expect((parseToolResult(response) as { error: string }).error).toBe(message);
-        expect(sessionManager.getSession(child.sessionId)).toBeUndefined();
-      });
-    }
-  });
 
   describe('R2: resume_session refuses an isPausing target, checked after authorization', () => {
     it('the parent is refused with the SessionPausingError message, and resumeSession is NOT called (M6)', async () => {
