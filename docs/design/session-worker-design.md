@@ -540,7 +540,7 @@ The comparison is made once per start:
 | different, or no record | ignored: the session is prepared for resume (paused and orphaned rows keep their handling) | none | unchanged |
 | unknown identity | as before | sent, except to the server's own pid | unchanged |
 
-**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed.
+**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed. The exception is a host that hides other users' processes (`hidepid`): the status cannot be read there, so no pid signal is sent to another account's process; the marker sweep still ends the agent processes.
 
 **Logs.** When stored pids are ignored, one info line per start gives `ignoredServerPids`, `ignoredWorkerPids` and `reason` (`run-identity-changed` or `no-run-record`). With the same identity, each skipped signal gets a line with `sessionId`, `workerId`, `pid` and `reason`.
 
@@ -548,6 +548,7 @@ The comparison is made once per start:
 
 - Within the same boot and pid namespace, a pid reused while the server was down for a long time can still match another process. Closing this needs the process start time stored beside each pid, which is a schema change.
 - Outside Linux the identity is unknown: stored pids are trusted as before, except that the server's own pid is never signalled.
+- On a start with no run record (the first start after this change, or a data directory restored without `server-run.json`), `server_pid` is ignored even when another server is still running on the same data directory: its sessions are taken over and the marker sweep ends their agent processes. Stop the other server before such a start. The same holds when the two servers run in different containers or boots.
 
 ### Key Behaviors
 
