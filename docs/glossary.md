@@ -194,7 +194,7 @@ A work session tied to a directory location, containing one or more workers.
 - **See:** [Core concepts in session-worker-design.md](design/session-worker-design.md#key-concepts)
 
 ### Run identity
-What tells whether process ids stored by an earlier server run still refer to the same world: on Linux the boot id, the pid namespace and the start time of PID 1; unknown elsewhere. The **run record** (`<AGENT_CONSOLE_HOME>/server-run.json`) keeps the identity of the last start for the next one to compare. When they differ, or there is no record, stored pids are ignored and nothing is signalled.
+What tells whether process ids stored by an earlier server run still refer to the same world: on Linux the boot id, the pid namespace and the start time of PID 1; unknown elsewhere. The **run record** (`<AGENT_CONSOLE_HOME>/server-run.json`) keeps the identity of the last start for the next one to compare. When they differ, or there is no record, stored pids are ignored and not used for signalling; the session-marker sweep still runs.
 - **Aliases:** run record, `server-run.json`
 - **See:** [Stored process ids and run identity in session-worker-design.md](design/session-worker-design.md#stored-process-ids-and-run-identity)
 

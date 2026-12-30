@@ -54,13 +54,18 @@ function session(overrides: { serverPid?: number; workers?: PersistedWorker[] } 
   });
 }
 
-async function start(sessions: PersistedSession[], files: Files, platform: NodeJS.Platform = 'linux') {
+async function start(
+  sessions: PersistedSession[],
+  files: Files,
+  platform: NodeJS.Platform = 'linux',
+  save?: SessionRepository['save'],
+) {
   const stored = new Map(sessions.map((s) => [s.id, s]));
   const swept: string[] = [];
   const service = new SessionInitializationService({
     sessionRepository: {
       findAll: async () => [...stored.values()],
-      save: async (s: PersistedSession) => void stored.set(s.id, s),
+      save: save ?? (async (s: PersistedSession) => void stored.set(s.id, s)),
       delete: async (id: string) => void stored.delete(id),
     } as Partial<SessionRepository> as SessionRepository,
     pathExists: async () => true,
@@ -175,18 +180,106 @@ describe('same run record', () => {
     expect(logged(LEFT)).toEqual([]);
   });
 
-  for (const [label, code, expected] of [
-    ['is gone from /proc', 'ENOENT', ['s1']],
-    ['cannot be read', 'EACCES', []],
+  it('leaves a session untouched when the live server_pid has no /proc entry', async () => {
+    // With hidepid, another user's live process has no readable entry.
+    const files = sameWorld();
+    files.proc.delete(`/proc/${OWNER_PID}/status`);
+    mockProcess.markAlive(OWNER_PID);
+
+    const { resumed, stored } = await start([session()], files);
+
+    expect(resumed).toEqual([]);
+    expect(stored.get('s1')!.serverPid).toBe(OWNER_PID);
+  });
+
+  it('resumes the session when the server_pid exits before its /proc entry is read', async () => {
+    const files = sameWorld();
+    mockProcess.markAlive(OWNER_PID);
+    const readFile = files.procFiles.readFile;
+    files.procFiles.readFile = async (filePath) => {
+      if (filePath !== `/proc/${OWNER_PID}/status`) return readFile(filePath);
+      mockProcess.markDead(OWNER_PID);
+      throw errnoError('ENOENT');
+    };
+
+    const { resumed } = await start([session()], files);
+
+    expect(resumed).toEqual(['s1']);
+  });
+
+  it("leaves a session untouched when the live server_pid's status cannot be read", async () => {
+    const files = sameWorld();
+    files.proc.set(`/proc/${OWNER_PID}/status`, errnoError('EACCES'));
+    mockProcess.markAlive(OWNER_PID);
+
+    const { resumed } = await start([session()], files);
+
+    expect(resumed).toEqual([]);
+  });
+});
+
+describe('worker pids of sessions saved for resume', () => {
+  const persistedPids = (stored: Map<string, PersistedSession>) =>
+    stored.get('s1')!.workers.map((w) => ('pid' in w ? w.pid : undefined));
+
+  for (const [label, record] of [
+    ['a different run record', { ...FAKE_IDENTITY, bootId: 'earlier-boot' }],
+    ['no run record', undefined],
   ] as const) {
-    it(`resumes ${expected.length} session(s) when the live server_pid's status ${label}`, async () => {
-      const files = sameWorld();
-      files.proc.set(`/proc/${OWNER_PID}/status`, errnoError(code));
+    it(`clears them on a start with ${label}, so a following same-world start signals nothing`, async () => {
+      const files = liveFiles();
+      if (record) files.writeRecorded(record);
+
+      const first = await start([session()], files);
+      expect(persistedPids(first.stored)).toEqual([null]);
+      expect(files.readRecorded()).toEqual({ identity: FAKE_IDENTITY });
+
+      // The server stopped before auto-resume stored new pids; the old number
+      // belongs to an unrelated process older than the next server.
+      await start([...first.stored.values()], files);
+
+      expect(mockProcess.getKilledPids()).toEqual([]);
+    });
+  }
+
+  it('keeps them on a same-world start', async () => {
+    const files = liveFiles();
+    files.writeRecorded(FAKE_IDENTITY);
+
+    const { stored } = await start([session()], files);
+
+    expect(persistedPids(stored)).toEqual([WORKER_PID]);
+  });
+
+  it('keeps them on an unsupported platform', async () => {
+    const { stored } = await start([session()], liveFiles(), 'darwin');
+
+    expect(persistedPids(stored)).toEqual([WORKER_PID]);
+  });
+
+  it('writes no run record when saving the sessions fails', async () => {
+    const files = liveFiles();
+
+    await expect(
+      start([session()], files, 'linux', async () => Promise.reject(new Error('injected save failure'))),
+    ).rejects.toThrow('injected save failure');
+
+    expect(files.readRecorded()).toBeUndefined();
+  });
+
+  for (const [label, row] of [
+    ['a paused session', { ...session(), pausedAt: '2024-01-01T01:00:00.000Z' }],
+    ['an orphaned session', { ...session(), recoveryState: 'orphaned' as const }],
+    ['a session of another live server', session()],
+  ] as const) {
+    it(`keeps them for ${label}`, async () => {
+      const files = liveFiles();
+      files.writeRecorded(FAKE_IDENTITY);
       mockProcess.markAlive(OWNER_PID);
 
-      const { resumed } = await start([session()], files);
+      const { stored } = await start([row], files);
 
-      expect(resumed).toEqual([...expected]);
+      expect(persistedPids(stored)).toEqual([WORKER_PID]);
     });
   }
 });

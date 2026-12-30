@@ -2,7 +2,7 @@ import * as fsPromises from 'fs/promises';
 import * as path from 'path';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
-import type { PersistedSession } from '../repositories/persisted-types.js';
+import type { PersistedSession, PersistedWorker } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
@@ -67,6 +67,10 @@ interface SignalGuard {
 /** True when stored pids say nothing about processes in this run. */
 function storedPidsAreStale(world: RunWorld): boolean {
   return world === 'different' || world === 'no-record';
+}
+
+function withoutPid(worker: PersistedWorker): PersistedWorker {
+  return worker.type === 'git-diff' || worker.type === 'file-viewer' ? worker : { ...worker, pid: null };
 }
 
 interface SessionInitializationDeps {
@@ -192,7 +196,8 @@ export class SessionInitializationService {
     if (!isProcessAlive(serverPid)) return false;
     if (run.world !== 'same' || !this.deps.runEnvironment) return true;
     const threadGroup = await this.deps.runEnvironment.readThreadGroupId(serverPid);
-    if (threadGroup.kind === 'gone') return false;
+    // No /proc entry also describes a live process hidden by hidepid.
+    if (threadGroup.kind === 'gone') return isProcessAlive(serverPid);
     // Unreadable: nothing is known, so the session stays with its recorded owner.
     return !(threadGroup.kind === 'value' && threadGroup.value === this.deps.getServerPid());
   }
@@ -419,6 +424,10 @@ export class SessionInitializationService {
       sessionsToSave.push({
         ...sessionWithoutPausedAt,
         serverPid: null,
+        // Stale pids must not outlive this run's record: if the server stops
+        // before the resume stores new ones, the next start would read them as
+        // this world's. In the same world they stay, for a later signal.
+        ...(stalePids && { workers: session.workers.map(withoutPid) }),
       });
       autoResumeSessionIds.push(session.id);
     }
