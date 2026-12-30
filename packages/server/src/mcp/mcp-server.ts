@@ -40,7 +40,12 @@ import type { InterSessionMessageService } from '../services/inter-session-messa
 import { stripControlChars } from '../lib/pty-notification.js';
 import { getRemoteUrl, GitError } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
-import { SessionPausingError, SessionDeletingError, SessionOrphanedError } from '../lib/errors.js';
+import {
+  SessionPausingError,
+  SessionDeletingError,
+  SessionOrphanedError,
+  SessionFolderUnavailableError,
+} from '../lib/errors.js';
 import { checkPauseResumeRelationship, type PauseResumeTarget } from './pause-resume-authorization.js';
 import { PROCESS_WAKES_ITSELF, TIMER_REFUSED_PROCESS_RUNNING } from '../services/process-output-router.js';
 import {
@@ -2049,7 +2054,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
             };
             return textResult(result);
           } catch (err) {
-            if (err instanceof SessionOrphanedError) return errorResult(err.message);
+            if (err instanceof SessionOrphanedError || err instanceof SessionFolderUnavailableError) {
+              return errorResult(err.message);
+            }
             throw err;
           }
         } catch (err) {

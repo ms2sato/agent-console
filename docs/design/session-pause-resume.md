@@ -45,10 +45,9 @@ Current UI uses inconsistent terminology:
 
 **In scope:** Worktree Sessions only
 
-**Out of scope (for now):** Quick Sessions
-- Quick Sessions continue to use Stop = Delete behavior
-- Paused Quick Sessions would have no natural display location in the current UI
-- This can be revisited in the future if needed
+**Out of scope (for now):** pausing Quick Sessions
+- Quick Sessions continue to use Stop = Delete behavior; no operation pauses one
+- The one exception is a server start that cannot see the session's folder (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)): the session is saved as paused, listed in the sidebar with the other paused sessions, and resumed from there
 
 ### Session States (Worktree Sessions)
 
@@ -307,13 +306,37 @@ After deployment, existing sessions that were "stopped" (deleted) cannot be reco
 
 ### Server Restart Handling
 
-On server restart:
-1. Load all sessions from database
-2. Sessions with `serverPid = null` remain Paused
-3. Sessions with `serverPid = old PID` are treated as Paused (orphaned)
-4. No sessions are Active until explicitly resumed or opened via WebSocket
+On server start, a session that was running when the server stopped is prepared for resume and resumed automatically. A paused or `orphaned` row, and a row that belongs to another running server, is left as it is.
 
-This is consistent with existing behavior where sessions need to be restored after server restart.
+### Server start when the folder is not visible
+
+A server start never deletes a session because its folder is not visible: an unmounted disk, a database restored before its folders, or a permission error must not destroy history. `checkFolder` (`packages/server/src/lib/folder-check.ts`) is the only place that maps a filesystem error for this: `ENOENT`, `ENOTDIR` and a file at the path are `missing`; every other error is `unknown` with its code.
+
+| Folder check at start | Row and output files | Processes | State after start |
+|---|---|---|---|
+| `ok` | kept (unchanged) | swept (unchanged) | resumed automatically (unchanged) |
+| `missing` | kept | swept, same calls | paused; resume by hand |
+| `unknown` (permission, I/O) | kept | swept, same calls | paused; resume by hand; code in the warning |
+| already paused / orphaned / other live server | unchanged | unchanged | unchanged |
+
+The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. The pause command does not run and no notification is sent.
+
+### Resume while the folder is not visible
+
+Resume is refused and the session stays paused, unchanged, also for a session that a person paused. The sentences:
+
+- `missing`: "This session's folder was not found. Put it back, then resume again."
+- `unknown`: "This session's folder could not be read (<code>). Fix the access, then resume again."
+
+| Operation | REST | UI | MCP |
+|---|---|---|---|
+| Resume, folder `missing` | `POST .../resume` answers 409, code `session_folder_missing`, the sentence | worktree and quick show the sentence in the resume-failed dialog | `resume_session` returns an error result with the sentence |
+| Resume, folder `unknown` | 409, code `session_folder_unreadable`, the sentence with the code | same dialog | same |
+| Resume, folder `ok` | unchanged | unchanged | unchanged |
+| Resume, no row in the database | unchanged (404) | unchanged | unchanged |
+| Delete / End of a paused session without a folder | unchanged ("End" works) | not here: the message of the worktree "Delete" action is Issue #2585 | unchanged |
+
+**Maintenance page.** A session paused at start is listed there as invalid and can be deleted there, also by the bulk button. Removing paused sessions from the bulk delete is Issue #2586.
 
 ## Implementation Notes
 

@@ -46,6 +46,8 @@ export type _RestartAllAgentsResponseMatchesServerResult = Assert<
   Equals<RestartAllAgentsResponse, RestartAllAgentWorkersResult>
 >;
 
+import type { FolderCheck } from '../../lib/folder-check.js';
+
 const FS_ORIGINALS = { stat: fsPromises.stat, access: fsPromises.access };
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
@@ -668,6 +670,41 @@ describe('Sessions API - Pause/Resume', () => {
       const body = (await res.json()) as { session: { id: string } };
       expect(body.session.id).toBe(session.id);
     });
+
+    for (const [folder, code, message] of [
+      [
+        { outcome: 'missing' },
+        'session_folder_missing',
+        "This session's folder was not found. Put it back, then resume again.",
+      ],
+      [
+        { outcome: 'unknown', code: 'EACCES' },
+        'session_folder_unreadable',
+        "This session's folder could not be read (EACCES). Fix the access, then resume again.",
+      ],
+    ] as const) {
+      it(`should return 409 with code=${code} and leave the session paused`, async () => {
+        let current: FolderCheck = { outcome: 'ok' };
+        const manager = await buildSessionManager({ checkFolder: async () => current });
+        const session = await manager.createSession({
+          type: 'worktree',
+          locationPath: '/test/path',
+          repositoryId: 'repo-1',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        });
+        await manager.pauseSession(session.id);
+        const before = await manager.getSessionRepository().findById(session.id);
+        current = folder;
+
+        const res = await buildApp(manager).request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
+
+        expect(res.status).toBe(409);
+        expect(await res.json()).toEqual({ error: message, code });
+        expect(await manager.getSessionRepository().findById(session.id)).toEqual(before);
+        expect(manager.getSession(session.id)).toBeUndefined();
+      });
+    }
 
     it('should return 409 with code=session_orphaned when session is orphaned', async () => {
       // Seed an orphaned persisted session directly — no in-memory entry.

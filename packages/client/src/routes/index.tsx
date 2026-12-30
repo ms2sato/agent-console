@@ -178,10 +178,13 @@ function SessionStopResultItem({ task }: { task: SessionStopTask }) {
   const name = task.sessionTitle || 'this session';
 
   // One auto-dismiss timer per result line (a timer subscription, cleared on unmount).
+  // Held while a resume is pending or its error is shown: the dialog lives in this line.
+  const isHeld = resumeMutation.isPending || errorDialogProps.open;
   useEffect(() => {
+    if (isHeld) return;
     const timeoutId = setTimeout(() => removeTask(task.sessionId), RESULT_AUTO_DISMISS_MS);
     return () => clearTimeout(timeoutId);
-  }, [task, removeTask]);
+  }, [task, removeTask, isHeld]);
 
   return (
     <div

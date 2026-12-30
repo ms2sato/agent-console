@@ -9,7 +9,8 @@ import type { NotificationManager } from '../notifications/notification-manager.
 import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
-import { SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
+import { SessionFolderUnavailableError, SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
+import type { FolderCheck } from '../../lib/folder-check.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
   buildInternalAgentWorker,
@@ -128,7 +129,7 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
     saveGate: new SessionSaveGate(),
     deactivateEmbeddedAgentWorker: mock(async () => {}),
     activateEmbeddedAgentWorker: mock(async () => {}),
-    pathExists: mock(async () => true),
+    checkFolder: mock(async (): Promise<FolderCheck> => ({ outcome: 'ok' })),
     getRepositoryEnvVars: mock(async () => ({})),
     getPathResolverForSession: mock((_session: InternalSession) => new SessionDataPathResolver('/dummy', '/')),
     toPublicSession: mock((session: InternalSession): Session => {
@@ -819,10 +820,10 @@ describe('SessionPauseResumeService', () => {
     });
 
     it('does not run the resume command when the resume is refused', async () => {
-      const deps = buildResumeDeps({ pathExists: mock(async () => false) });
+      const deps = buildResumeDeps({ checkFolder: mock(async (): Promise<FolderCheck> => ({ outcome: 'missing' })) });
       const service = new SessionPauseResumeService(deps);
 
-      expect(await service.resumeSession('session-1')).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toThrow(SessionFolderUnavailableError);
       expect(deps.runSessionHookCommand).not.toHaveBeenCalled();
     });
 
@@ -892,7 +893,7 @@ describe('SessionPauseResumeService', () => {
         SessionOrphanedError
       );
       // Path existence must not even be checked for orphaned sessions.
-      expect(deps.pathExists).not.toHaveBeenCalled();
+      expect(deps.checkFolder).not.toHaveBeenCalled();
       // No session-mutating side effects must occur for orphaned sessions.
       expect(deps.workerManager.restoreWorkersFromPersistence).not.toHaveBeenCalled();
       expect(deps.setSession).not.toHaveBeenCalled();
@@ -900,21 +901,67 @@ describe('SessionPauseResumeService', () => {
       expect(deps.sessionRepository.save).not.toHaveBeenCalled();
     });
 
-    it('should return null if path no longer exists', async () => {
-      const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
-      const deps = createMockDeps({
-        sessionRepository: {
-          ...createMockDeps().sessionRepository,
-          findById: mock(async () => persisted),
-        },
-        pathExists: mock(async () => false),
+    const unavailable = [
+      {
+        folder: { outcome: 'missing' } as FolderCheck,
+        apiCode: 'session_folder_missing',
+        message: "This session's folder was not found. Put it back, then resume again.",
+      },
+      {
+        folder: { outcome: 'unknown', code: 'EACCES' } as FolderCheck,
+        apiCode: 'session_folder_unreadable',
+        message: "This session's folder could not be read (EACCES). Fix the access, then resume again.",
+      },
+    ];
+    // Both kinds of paused row have the same shape: a person's pause and the start-up one.
+    const pausedRows = [
+      { pausedBy: 'a person', pid: null },
+      { pausedBy: 'the server start', pid: undefined },
+    ];
+    for (const { folder, apiCode, message } of unavailable) {
+      for (const { pausedBy, pid } of pausedRows) {
+        it(`refuses a session paused by ${pausedBy} when the folder is ${folder.outcome}, changing nothing`, async () => {
+          const persisted = buildPersistedWorktreeSession({
+            id: 'session-1',
+            serverPid: pid,
+            pausedAt: '2026-01-01T00:00:00.000Z',
+            workers: [buildPersistedAgentWorker({ id: 'w1', pid: null })],
+          });
+          const deps = createMockDeps({
+            sessionRepository: {
+              ...createMockDeps().sessionRepository,
+              findById: mock(async () => persisted),
+            },
+            checkFolder: mock(async () => folder),
+          });
+          const service = new SessionPauseResumeService(deps);
+
+          const error = await service.resumeSession('session-1').catch((e: unknown) => e);
+
+          expect(error).toBeInstanceOf(SessionFolderUnavailableError);
+          expect(error).toMatchObject({ statusCode: 409, code: apiCode, message, outcome: folder.outcome });
+          expect(deps.workerManager.restoreWorkersFromPersistence).not.toHaveBeenCalled();
+          expect(deps.setSession).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.save).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+          expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+        });
+      }
+
+      it(`answers null to the conversion's resume when the folder is ${folder.outcome}`, async () => {
+        const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+          },
+          checkFolder: mock(async () => folder),
+        });
+        const service = new SessionPauseResumeService(deps);
+
+        expect(await service.resumeAsLifecycleLockHolder('session-1')).toBeNull();
       });
-      const service = new SessionPauseResumeService(deps);
-
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
-    });
+    }
 
     it('should activate the agent worker on resume without carrying any templateVars', async () => {
       const agentWorker = buildInternalAgentWorker({ id: 'w1' });

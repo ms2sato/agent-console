@@ -27,7 +27,8 @@ import type { MessageService } from './message-service.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
-import { SessionOrphanedError } from '../lib/errors.js';
+import { SessionFolderUnavailableError, SessionOrphanedError } from '../lib/errors.js';
+import type { FolderChecker } from '../lib/folder-check.js';
 import { createLogger } from '../lib/logger.js';
 import { hasUndeliveredInitialPrompt } from './embedded-agent-worker-service.js';
 import { resolveStartupIntent } from './startup-intent.js';
@@ -79,7 +80,7 @@ export interface SessionPauseResumeDeps {
    * auto-activate workers with an undelivered initial-prompt obligation.
    */
   activateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
-  pathExists: (path: string) => Promise<boolean>;
+  checkFolder: FolderChecker;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
   getPathResolverForSession: (session: InternalSession) => SessionDataPathResolver;
   toPublicSession: (session: InternalSession) => Session;
@@ -327,6 +328,7 @@ export class SessionPauseResumeService {
    *   start, where no pause command ran and a restart leaves the containers up.
    * @returns The resumed session (with the resume command's result when one ran),
    *   or null if not found in database or activation fails
+   * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
    */
   async resumeSession(
     id: string,
@@ -384,7 +386,13 @@ export class SessionPauseResumeService {
     if (existingSession) {
       return { session: this.deps.toPublicSession(existingSession) };
     }
-    return await this.resumeSessionInternal(id, true, undefined);
+    try {
+      return await this.resumeSessionInternal(id, true, undefined);
+    } catch (error) {
+      // The conversion reports every resume that did not happen in its own words.
+      if (error instanceof SessionFolderUnavailableError) return null;
+      throw error;
+    }
   }
 
   /**
@@ -414,12 +422,12 @@ export class SessionPauseResumeService {
       throw new SessionOrphanedError(id);
     }
 
-    // Validate that locationPath still exists
-    const pathExistsResult = await this.deps.pathExists(persisted.locationPath);
-    if (!pathExistsResult) {
-      logger.warn({ sessionId: id, locationPath: persisted.locationPath },
-        'Cannot resume session: path no longer exists');
-      return null;
+    // Refused before anything is written or created in memory.
+    const folder = await this.deps.checkFolder(persisted.locationPath);
+    if (folder.outcome !== 'ok') {
+      logger.warn({ sessionId: id, outcome: folder.outcome, code: folder.code },
+        'Cannot resume session: folder is not available');
+      throw new SessionFolderUnavailableError(folder.outcome, folder.code);
     }
 
     // Create in-memory InternalSession from persisted data
