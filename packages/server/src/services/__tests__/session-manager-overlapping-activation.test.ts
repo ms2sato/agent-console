@@ -145,6 +145,65 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     expect(updated).toHaveBeenCalledTimes(1);
   });
 
+  /** An attach parked before its spawn, so that the next caller of the same worker object waits for it. */
+  async function parkAttach(sessionId: string, workerId: string) {
+    const hold = holdNextSpawnCwdCheck();
+    const attach = h.manager.restoreWorker(sessionId, workerId);
+    await hold.reached;
+    return { attach, release: hold.release };
+  }
+
+  it('resumes when a restart replaces the worker it was waiting for', async () => {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await h.manager.pauseSession(sessionId);
+    const { markers } = observe();
+    const manager = workerManager();
+    const original = manager.activateAgentWorkerPty.bind(manager);
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    spyOn(manager, 'activateAgentWorkerPty').mockImplementationOnce(async (worker, params) => {
+      reached.resolve();
+      await gate.promise;
+      return original(worker, params);
+    });
+    const resume = h.manager.resumeSession(sessionId);
+    await reached.promise;
+    const parked = await parkAttach(sessionId, workerId);
+    gate.resolve();
+    await sleep(20);
+    await h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
+    const replacement = internalAgent(sessionId, workerId);
+    const spawnsBefore = spawnCount();
+    const killed = spyOn(manager, 'killWorker');
+    parked.release();
+
+    expect(await resume).not.toBeNull();
+    await parked.attach;
+
+    expect(internalAgent(sessionId, workerId)).toBe(replacement);
+    expect(replacement.pty).not.toBeNull();
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(killed).not.toHaveBeenCalled();
+    expect(markers).not.toHaveBeenCalled();
+  });
+
+  it('hands a lazy activation the replacement when a restart replaces the worker it was waiting for', async () => {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await stopTerminal(sessionId, workerId);
+    const parked = await parkAttach(sessionId, workerId);
+    const lazy = h.manager.getAvailableWorker(sessionId, workerId).catch((error: unknown) => error);
+    await sleep(20);
+    await h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
+    const replacement = internalAgent(sessionId, workerId);
+    const spawnsBefore = spawnCount();
+    parked.release();
+
+    expect(await lazy).toBe(replacement);
+    await parked.attach;
+    expect(spawnCount()).toBe(spawnsBefore);
+  });
+
   it('restarts while an attach of the old worker object hangs, and the waiting attaches get the new one', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
     await stopTerminal(sessionId, workerId);

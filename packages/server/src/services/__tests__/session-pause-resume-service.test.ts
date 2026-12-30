@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, mock, spyOn } from 'bun:test';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
 import { SessionSaveGate } from '../session-save-gate.js';
+import { ActivationSupersededError } from '../worker-manager.js';
 import type { InternalSession } from '../internal-types.js';
 import type { InternalWorker, InternalAgentWorker, InternalTerminalWorker } from '../worker-types.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
@@ -1528,6 +1529,37 @@ describe('SessionPauseResumeService', () => {
         serverPid: null,
         pausedAt: '2026-01-01T00:00:00.000Z',
       });
+    });
+
+    it('leaves a worker that a restart replaced out of the rollback, and goes on with the others', async () => {
+      const replaced = buildInternalAgentWorker({ id: 'w1' });
+      const other = buildInternalAgentWorker({ id: 'w2' });
+      const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
+      const killWorker = mock(async () => {});
+      const appendRestoreBoundaryMarker = mock(async () => {});
+      const deps = createMockDeps({
+        appendRestoreBoundaryMarker,
+        sessionRepository: {
+          ...createMockDeps().sessionRepository,
+          findById: mock(async () => persisted),
+          update: mock(async () => true),
+          save: mock(async () => { throw new Error('DB write failed'); }),
+        },
+        workerManager: {
+          killWorker,
+          restoreWorkersFromPersistence: mock(() => new Map([['w1', replaced], ['w2', other]])),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            if (worker === replaced) throw new ActivationSupersededError();
+            return { spawned: true, startedNewConversation: false };
+          }),
+          activateTerminalWorkerPty: mock(async () => {}),
+        } satisfies SessionPauseResumeDeps['workerManager'],
+      });
+
+      await new SessionPauseResumeService(deps).resumeSession('session-1');
+
+      expect(appendRestoreBoundaryMarker.mock.calls).toHaveLength(1);
+      expect(killWorker.mock.calls as unknown[][]).toEqual([[other, 'session-1']]);
     });
 
     // Both rollback paths restore the row through the save gate. `failingStep`

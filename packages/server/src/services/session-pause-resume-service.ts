@@ -19,7 +19,7 @@ import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { InternalSession } from './internal-types.js';
 import type { InternalPtyWorker } from './worker-types.js';
 import type { SessionRepository } from '../repositories/index.js';
-import type { WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, type AgentActivationResult, type WorkerManager } from './worker-manager.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import type { SessionLifecycleCallbacks, PauseParticipant } from './session-lifecycle-types.js';
 import type { WebSocketCallbacks } from './session-manager.js';
@@ -494,23 +494,32 @@ export class SessionPauseResumeService {
             initialPrompt: internalSession.initialPrompt,
             initialPromptDelivered: internalSession.initialPromptDelivered,
           });
-          const { spawned, startedNewConversation } = await this.deps.workerManager.activateAgentWorkerPty(worker, {
-            session: internalSession,
-            sessionId: id,
-            locationPath: persisted.locationPath,
-            repositoryEnvVars,
-            username,
-            resolver,
-            agentId: worker.agentId,
-            startupIntent,
-            repositoryId,
-            context: {
-              parentSessionId: internalSession.parentSessionId,
-              parentWorkerId: internalSession.parentWorkerId,
-            },
-            revived: true,
-            createdByUserId: internalSession.createdBy,
-          });
+          let activation: AgentActivationResult;
+          try {
+            activation = await this.deps.workerManager.activateAgentWorkerPty(worker, {
+              session: internalSession,
+              sessionId: id,
+              locationPath: persisted.locationPath,
+              repositoryEnvVars,
+              username,
+              resolver,
+              agentId: worker.agentId,
+              startupIntent,
+              repositoryId,
+              context: {
+                parentSessionId: internalSession.parentSessionId,
+                parentWorkerId: internalSession.parentWorkerId,
+              },
+              revived: true,
+              createdByUserId: internalSession.createdBy,
+            });
+          } catch (err) {
+            // A restart replaced the worker while this waited: the replacement is complete, and
+            // this object is neither marked nor killed with the resume's own terminals.
+            if (err instanceof ActivationSupersededError) continue;
+            throw err;
+          }
+          const { spawned, startedNewConversation } = activation;
           activatedWorkers.push(worker);
           // An attach that started the terminal first has marked it.
           if (spawned) {

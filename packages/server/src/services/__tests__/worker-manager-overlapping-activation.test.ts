@@ -180,6 +180,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       resolver: new SessionDataPathResolver(`${TEST_CONFIG_DIR}/_quick`, TEST_CONFIG_DIR),
       revived: true,
     };
+    params.session.workers.set(worker.id, worker);
 
     /** One activation's worth of files and token, all still in place. */
     const expectOneActivationsFiles = () => {
@@ -261,6 +262,8 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     const parked: ReturnType<typeof Promise.withResolvers<void>>[] = [];
     let refusal: Error | null = null;
     let written = 0;
+    let tokenInFile: string | undefined;
+    let promptWrites = 0;
     const registry = new McpTokenRegistry();
     const manager = new WorkerManager(
       new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
@@ -268,8 +271,12 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       new WorkerOutputFileManager(),
       registry,
       async (username) => ({ uid: 1001, gid: 1001, homeDir: `/home/${username}` }),
-      async () => {
+      async (opts) => {
         written += 1;
+        if (opts.command.includes('cat >')) {
+          if (opts.command.includes('.prompt')) promptWrites += 1;
+          else tokenInFile = String(opts.stdin);
+        }
         return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
       },
       undefined,
@@ -282,15 +289,20 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       },
       () => refusal,
     );
-    const newWorker = () =>
-      manager.initializeAgentWorker({
+    const session = buildInternalQuickSession();
+    /** A new worker object of the one id, in the session in place of the one before, as a restart leaves it. */
+    const newWorker = () => {
+      const worker = manager.initializeAgentWorker({
         id: 'w1',
         name: 'agent',
         createdAt: new Date().toISOString(),
         agentId: CLAUDE_CODE_AGENT_ID,
       });
+      session.workers.set(worker.id, worker);
+      return worker;
+    };
     const params: AgentActivationParams = {
-      session: buildInternalQuickSession(),
+      session,
       sessionId: 'session-1',
       locationPath: '/test/path',
       agentId: CLAUDE_CODE_AGENT_ID,
@@ -310,6 +322,9 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
         refusal = error;
       },
       writes: () => written,
+      promptWrites: () => promptWrites,
+      tokenInFile: () => tokenInFile,
+      registry,
     };
   }
 
@@ -339,14 +354,15 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
   });
 
   it.each([new SessionPausingError('session-1'), new SessionDeletingError('session-1')])(
-    'starts nothing for a caller that waited while the session ended: %s',
+    'starts and writes nothing for a caller that waited while the session ended: %s',
     async (refusal) => {
-      const { manager, newWorker, params, parked, refuse } = arrangeQueue();
+      const { manager, newWorker, params, parked, refuse, writes } = arrangeQueue();
       const worker = newWorker();
 
       const first = outcome(manager.activateAgentWorkerPty(worker, params));
       const second = outcome(manager.activateAgentWorkerPty(worker, params));
       await pause();
+      const writesOfFirst = writes();
       refuse(refusal);
       parked[0]!.resolve();
       await pause();
@@ -354,6 +370,8 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
 
       expect(await Promise.all([first, second])).toEqual([refusal.message, refusal.message]);
       expect(ptyFactory.instances).toHaveLength(0);
+      // The one write more is the delete of the first one's token file.
+      expect(writes()).toBe(writesOfFirst + 1);
     },
   );
 
@@ -379,6 +397,118 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     expect(await rejected).toBeInstanceOf(ActivationSupersededError);
     // The one write more is the delete of the first one's token file.
     expect(writes()).toBe(writesOfFirst + 1);
+  });
+
+  it('spawns and writes nothing for a caller whose worker object was replaced while it waited', async () => {
+    const { manager, newWorker, params, parked, writes, promptWrites, tokenInFile, registry } = arrangeQueue();
+    const old = newWorker();
+    const delivering: AgentActivationParams = { ...params, startupIntent: 'deliver-initial-prompt', initialPrompt: 'Do the task' };
+    let overtaken = false;
+
+    const first = outcome(manager.activateAgentWorkerPty(old, { ...delivering, isSuperseded: () => overtaken }));
+    const waiter = manager.activateAgentWorkerPty(old, delivering).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await pause();
+    const replacement = newWorker();
+    const replacing = manager.activateAgentWorkerPty(replacement, delivering);
+    await pause();
+    parked[1]!.resolve();
+    await replacing;
+    const writesBefore = writes();
+    const token = tokenInFile()!;
+    overtaken = true;
+    parked[0]!.resolve();
+    await first;
+    await pause();
+    parked[2]?.resolve();
+
+    expect(await waiter).toBeInstanceOf(ActivationSupersededError);
+    expect(ptyFactory.instances).toHaveLength(1);
+    expect(writes()).toBe(writesBefore);
+    expect(promptWrites()).toBe(2);
+    expect(tokenInFile()).toBe(token);
+    expect(registry.verify(token)?.workerId).toBe('w1');
+  });
+
+  it('types the initial prompt once when the first one failed before its spawn', async () => {
+    const { manager, newWorker, params, parked } = arrangeQueue();
+    const worker = newWorker();
+    const delivering: AgentActivationParams = { ...params, startupIntent: 'deliver-initial-prompt', initialPrompt: 'Do the task' };
+
+    const first = outcome(manager.activateAgentWorkerPty(worker, delivering));
+    const second = outcome(manager.activateAgentWorkerPty(worker, delivering));
+    await pause();
+    parked[0]!.reject(new Error('first failed'));
+    await pause();
+    parked[1]!.resolve();
+
+    expect(await Promise.all([first, second])).toEqual(['first failed', 'spawned']);
+    const typed = ptyFactory.instances.map((pty) => pty.writtenData.join(''));
+    expect(typed).toHaveLength(1);
+    expect(typed[0]!.match(/w1\.prompt/g)).toHaveLength(1);
+  });
+
+  it('reads at its turn whether the initial prompt was delivered, not when it was called', async () => {
+    const hold = createGate();
+    const manager = new WorkerManager(
+      new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      agentManager,
+      new WorkerOutputFileManager(),
+      undefined,
+      async (username) => ({ uid: 1001, gid: 1001, homeDir: `/home/${username}` }),
+      async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false }),
+      undefined,
+      undefined,
+      undefined,
+      async () => {
+        await hold.arrive();
+      },
+      undefined,
+      async () => 'absent',
+    );
+    const worker = manager.initializeAgentWorker({
+      id: 'w1',
+      name: 'agent',
+      createdAt: new Date().toISOString(),
+      agentId: CLAUDE_CODE_AGENT_ID,
+      deliverInitialPromptOnActivation: true,
+    });
+    const session = buildInternalQuickSession([worker], { initialPrompt: 'Do the task' });
+    // The first one's agent gets the prompt and ends before the waiting caller has its turn.
+    manager.setOnPtyAttached(() => {
+      if (ptyFactory.instances.length !== 1) return;
+      session.initialPromptDelivered = true;
+      void ptyFactory.instances[0]!.simulateExit(0);
+    });
+    const params: AgentActivationParams = {
+      session,
+      sessionId: 'session-1',
+      locationPath: '/test/path',
+      agentId: CLAUDE_CODE_AGENT_ID,
+      startupIntent: 'deliver-initial-prompt',
+      initialPrompt: 'Do the task',
+      repositoryEnvVars: {},
+      username: OTHER_USER,
+      resolver: new SessionDataPathResolver(`${TEST_CONFIG_DIR}/_quick`, TEST_CONFIG_DIR),
+      revived: false,
+    };
+
+    const first = manager.activateAgentWorkerPty(worker, params);
+    const second = manager.activateAgentWorkerPty(worker, {
+      ...params,
+      startupIntent: 'continue',
+      initialPrompt: undefined,
+    });
+    hold.release();
+    await Promise.all([first, second]);
+
+    const typed = ptyFactory.instances.map((pty) => pty.writtenData.join(''));
+    expect(typed).toHaveLength(2);
+    expect(typed[0]).toContain('w1.prompt');
+    expect(typed[1]).toContain('--session-id');
+    expect(typed[1]).not.toContain('w1.prompt');
   });
 
   it('keeps no entry after an activation settles, however it ends', async () => {

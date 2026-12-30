@@ -645,8 +645,13 @@ export class WorkerManager {
       do {
         await running;
       } while ((running = this.agentActivations.get(worker)));
-      // Overtaken while waiting: write nothing, the file paths belong to the new worker.
+      // What changed during the wait ends it before anything is written: the file paths derive from
+      // the id, so they may now belong to another worker object.
       if (params.isSuperseded?.()) throw new ActivationSupersededError();
+      const spawnRefusal = this.getSpawnRefusal?.(params.sessionId, params.session);
+      if (spawnRefusal) throw spawnRefusal;
+      // Only after a wait: a first activation's worker may not have joined the session yet.
+      if (params.session.workers.get(worker.id) !== worker) throw new ActivationSupersededError();
     }
     // Nothing may be awaited between the empty lookup above and this entry.
     const activation = this.runAgentActivation(worker, params);
