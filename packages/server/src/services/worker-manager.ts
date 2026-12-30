@@ -141,6 +141,12 @@ export interface WorkerContext {
    * A restart's own activation never passes it.
    */
   isSuperseded?: () => boolean;
+  /**
+   * Whether a restart of the worker is in flight. Read only by a call that waited for another
+   * activation: a restart puts its new object into the session only after that object's own
+   * activation, so membership cannot show it yet. True rejects with `ActivationSupersededError`.
+   */
+  isRestarting?: () => boolean;
 }
 
 /** An activation gave way to a restart of its worker and spawned nothing. */
@@ -349,6 +355,15 @@ export type OnInitialPromptInjectedCallback = (sessionId: string, workerId: stri
 
 /** Who wrote the input: a person, or the server on its own. */
 export type InputOrigin = 'human' | 'server';
+
+/**
+ * Whether another worker object has taken the id over: the session holds a different one, or a
+ * restart of it is in flight, whose new object joins the session only after its own activation.
+ * Not for a first activation of a new worker, which may not have joined the session yet.
+ */
+function isReplacedWorker(worker: InternalAgentWorker, params: AgentActivationParams): boolean {
+  return params.session.workers.get(worker.id) !== worker || params.isRestarting?.() === true;
+}
 
 /**
  * Session info for notification events.
@@ -651,7 +666,7 @@ export class WorkerManager {
       const spawnRefusal = this.getSpawnRefusal?.(params.sessionId, params.session);
       if (spawnRefusal) throw spawnRefusal;
       // Only after a wait: a first activation's worker may not have joined the session yet.
-      if (params.session.workers.get(worker.id) !== worker) throw new ActivationSupersededError();
+      if (isReplacedWorker(worker, params)) throw new ActivationSupersededError();
     }
     // Nothing may be awaited between the empty lookup above and this entry.
     const activation = this.runAgentActivation(worker, params);

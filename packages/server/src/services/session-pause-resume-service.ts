@@ -79,6 +79,8 @@ export interface SessionPauseResumeDeps {
    * auto-activate workers with an undelivered initial-prompt obligation.
    */
   activateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
+  /** Whether a restart of the worker is in flight, as the restart path records it. */
+  isWorkerRestarting: (sessionId: string, workerId: string) => boolean;
   pathExists: (path: string) => Promise<boolean>;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
   getPathResolverForSession: (session: InternalSession) => SessionDataPathResolver;
@@ -512,10 +514,12 @@ export class SessionPauseResumeService {
               },
               revived: true,
               createdByUserId: internalSession.createdBy,
+              isRestarting: () => this.deps.isWorkerRestarting(id, worker.id),
             });
           } catch (err) {
-            // A restart replaced the worker while this waited: the replacement is complete, and
-            // this object is neither marked nor killed with the resume's own terminals.
+            // A restart took the worker over while this waited. It may still be running, or may
+            // fail and leave this object without a terminal for a later attach or restart. Either
+            // way the resume neither marks it nor kills it with its own terminals.
             if (err instanceof ActivationSupersededError) continue;
             throw err;
           }

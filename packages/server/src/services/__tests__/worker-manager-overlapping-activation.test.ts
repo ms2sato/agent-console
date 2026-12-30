@@ -432,6 +432,30 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     expect(registry.verify(token)?.workerId).toBe('w1');
   });
 
+  it('writes nothing for a caller that waited into a restart whose new worker has not joined yet', async () => {
+    const { manager, newWorker, params, parked, writes } = arrangeQueue();
+    const old = newWorker();
+    let restarting = false;
+
+    const first = outcome(manager.activateAgentWorkerPty(old, params));
+    const waiter = manager.activateAgentWorkerPty(old, { ...params, isRestarting: () => restarting }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await pause();
+    const writesOfFirst = writes();
+    restarting = true;
+    parked[0]!.reject(new Error('first failed'));
+    await first;
+    await pause();
+    parked[1]?.resolve();
+
+    expect(await waiter).toBeInstanceOf(ActivationSupersededError);
+    expect(ptyFactory.instances).toHaveLength(0);
+    // The one write more is the delete of the first one's token file.
+    expect(writes()).toBe(writesOfFirst + 1);
+  });
+
   it('types the initial prompt once when the first one failed before its spawn', async () => {
     const { manager, newWorker, params, parked } = arrangeQueue();
     const worker = newWorker();

@@ -47,7 +47,7 @@ function holdNextSpawnCwdCheck() {
     }
     return original(...args);
   };
-  return { reached: reached.promise, release: () => gate.resolve() };
+  return { reached: reached.promise, release: () => gate.resolve(), fail: (error: Error) => gate.reject(error) };
 }
 
 async function stopTerminal(sessionId: string, workerId: string) {
@@ -202,6 +202,89 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     expect(await lazy).toBe(replacement);
     await parked.attach;
     expect(spawnCount()).toBe(spawnsBefore);
+  });
+
+  /** A resume parked behind an attach of the worker it starts, and a restart held in its own activation. */
+  async function resumeBehindAttachDuringRestart() {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await h.manager.pauseSession(sessionId);
+    const manager = workerManager();
+    const original = manager.activateAgentWorkerPty.bind(manager);
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    spyOn(manager, 'activateAgentWorkerPty').mockImplementationOnce(async (worker, params) => {
+      reached.resolve();
+      await gate.promise;
+      return original(worker, params);
+    });
+    const resume = h.manager.resumeSession(sessionId);
+    await reached.promise;
+    const parked = await parkAttach(sessionId, workerId);
+    gate.resolve();
+    await sleep(20);
+    const restartHold = holdNextSpawnCwdCheck();
+    const restart = h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
+    await restartHold.reached;
+    return { sessionId, workerId, resume, parked, restart, restartHold };
+  }
+
+  it('starts nothing for a resume that wakes while a restart of the worker is in flight', async () => {
+    const { sessionId, workerId, resume, parked, restart, restartHold } = await resumeBehindAttachDuringRestart();
+    const old = internalAgent(sessionId, workerId);
+    const spawnsBefore = spawnCount();
+    parked.release();
+
+    expect(await resume).not.toBeNull();
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(old.pty).toBeNull();
+
+    restartHold.release();
+    await restart;
+    await parked.attach;
+    expect(internalAgent(sessionId, workerId).pty).not.toBeNull();
+    expect(spawnCount()).toBe(spawnsBefore + 1);
+  });
+
+  it('leaves a resumed session an attach and a restart can still start, when that restart fails', async () => {
+    const { sessionId, workerId, resume, parked, restart, restartHold } = await resumeBehindAttachDuringRestart();
+    const failure = restart.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const old = internalAgent(sessionId, workerId);
+    parked.release();
+    await resume;
+    restartHold.fail(new Error('restart failed'));
+    expect(await failure).toMatchObject({ message: 'restart failed' });
+    await parked.attach;
+
+    // The attach that was waiting for the restart started the worker the session still holds.
+    expect(internalAgent(sessionId, workerId)).toBe(old);
+    expect(old.pty).not.toBeNull();
+    expect(await h.manager.restartAgentWorker(sessionId, workerId, 'fresh')).not.toBeNull();
+    expect(internalAgent(sessionId, workerId).pty).not.toBeNull();
+  });
+
+  it('hands a lazy activation the replacement of a restart that is still in flight when it wakes', async () => {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await stopTerminal(sessionId, workerId);
+    const parked = await parkAttach(sessionId, workerId);
+    const lazy = h.manager.getAvailableWorker(sessionId, workerId);
+    await sleep(20);
+    const restartHold = holdNextSpawnCwdCheck();
+    const restart = h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
+    await restartHold.reached;
+    const spawnsBefore = spawnCount();
+    parked.release();
+    await sleep(20);
+    expect(spawnCount()).toBe(spawnsBefore);
+    restartHold.release();
+    await restart;
+
+    expect(await lazy).toBe(internalAgent(sessionId, workerId));
+    expect(spawnCount()).toBe(spawnsBefore + 1);
+    await parked.attach;
   });
 
   it('restarts while an attach of the old worker object hangs, and the waiting attaches get the new one', async () => {

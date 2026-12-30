@@ -215,6 +215,11 @@ export class WorkerLifecycleManager {
 
   constructor(private deps: WorkerLifecycleDeps) {}
 
+  /** Whether a restart of the worker is in flight. */
+  isRestartInFlight(sessionId: string, workerId: string): boolean {
+    return this.restartsInFlight.has(restartKey(sessionId, workerId));
+  }
+
   /**
    * Run a restart of one worker, or throw `WorkerRestartInProgressError` while
    * another restart of it is running. The check and the claim are made before
@@ -556,12 +561,15 @@ export class WorkerLifecycleManager {
           },
           revived: true,
           createdByUserId: session.createdBy,
+          isRestarting: () => this.isRestartInFlight(sessionId, workerId),
         });
       } catch (err) {
         if (!(err instanceof ActivationSupersededError)) throw err;
-        // Replaced while this waited: hand out what the session holds now, activating nothing.
+        // A restart took the worker over: let it settle and hand out what runs then, activating nothing.
+        let running: RestartInFlight | undefined;
+        while ((running = this.restartsInFlight.get(restartKey(sessionId, workerId)))) await running.settled;
         const current = this.deps.getSession(sessionId)?.workers.get(workerId);
-        return current && isInternalPtyWorker(current) ? current : null;
+        return current && isInternalPtyWorker(current) && current.pty ? current : null;
       }
       // Whoever started the terminal saves and announces it.
       if (!activation.spawned) return worker;
@@ -1828,7 +1836,7 @@ export class WorkerLifecycleManager {
     // A restart may begin, and even finish, during any await from here to the spawn.
     // A replaced session object is the spawn refusal's business, not this one's.
     const isSuperseded = () => {
-      if (this.restartsInFlight.has(restartKey(sessionId, workerId))) return true;
+      if (this.isRestartInFlight(sessionId, workerId)) return true;
       const current = this.deps.getSession(sessionId);
       return current === session && current.workers.get(workerId) !== existingWorker;
     };
