@@ -2931,7 +2931,8 @@ describe('WorkerManager', () => {
       const mockPty = ptyFactory.instances[0];
       mockPty.simulateExit(0);
 
-      expect(globalExitCallback).toHaveBeenCalledWith('sess-exit', 'term-exit', 'unexpected');
+      // No agent exit details for a terminal worker.
+      expect(globalExitCallback).toHaveBeenCalledWith('sess-exit', 'term-exit', 'unexpected', undefined);
     });
 
     it('should fire global worker exit callback', async () => {

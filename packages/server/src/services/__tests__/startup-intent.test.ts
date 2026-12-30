@@ -9,6 +9,7 @@ import { describe, it, expect } from 'bun:test';
 import {
   FRESH_START_SDK_SESSION_ID,
   isFreshStartSdkSessionId,
+  isInitialPromptUnreceived,
   resolveStartupIntent,
   type StartupIntentInput,
 } from '../startup-intent.js';
@@ -135,5 +136,29 @@ describe('fresh-start sentinel (#2384)', () => {
     const snapshot = { ...input };
     expect(resolveStartupIntent('fresh', input)).toBe(resolveStartupIntent('fresh', input));
     expect(input).toEqual(snapshot);
+  });
+});
+
+describe('isInitialPromptUnreceived', () => {
+  const unreceived = { typedInitialPrompt: true, existence: 'absent', exitCode: 0, signal: null } as const;
+
+  it.each([0, 1, 127, 128])('is true for a typed prompt, no conversation and exit code %i', (exitCode) => {
+    expect(isInitialPromptUnreceived({ ...unreceived, exitCode })).toBe(true);
+  });
+
+  it.each([129, 137, 143, -1])('is false for exit code %i', (exitCode) => {
+    expect(isInitialPromptUnreceived({ ...unreceived, exitCode })).toBe(false);
+  });
+
+  it.each([0, 128, 129])('is false for an exit with a signal, whatever the code (%i)', (exitCode) => {
+    expect(isInitialPromptUnreceived({ ...unreceived, exitCode, signal: 'SIGHUP' })).toBe(false);
+  });
+
+  it.each(['exists', 'unknown'] as const)('is false when the answer is %s', (existence) => {
+    expect(isInitialPromptUnreceived({ ...unreceived, existence })).toBe(false);
+  });
+
+  it('is false when the activation did not type the prompt', () => {
+    expect(isInitialPromptUnreceived({ ...unreceived, typedInitialPrompt: false })).toBe(false);
   });
 });

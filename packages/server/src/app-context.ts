@@ -105,6 +105,7 @@ import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
 import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
+import { createConversationExistenceReader } from './services/agents/conversation-existence.js';
 import {
   queueConversionMessage,
   sendConversionMessage,
@@ -651,6 +652,9 @@ export async function createAppContext(
   const sessionManager = await SessionManagerClass.create({
     sandboxSettingsCheck,
     userMode,
+    askConversationExistence: createConversationExistenceReader({
+      spawnPty: (request) => userMode.spawnPty(request),
+    }),
     runEnvironment: createRunEnvironment(),
     userRepository,
     sessionRepository,

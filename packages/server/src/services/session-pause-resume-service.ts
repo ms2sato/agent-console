@@ -30,7 +30,7 @@ import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.
 import { SessionOrphanedError } from '../lib/errors.js';
 import { createLogger } from '../lib/logger.js';
 import { hasUndeliveredInitialPrompt } from './embedded-agent-worker-service.js';
-import { isFreshStartSdkSessionId, resolveStartupIntent } from './startup-intent.js';
+import { resolveStartupIntent } from './startup-intent.js';
 
 const logger = createLogger('session-pause-resume');
 
@@ -489,14 +489,12 @@ export class SessionPauseResumeService {
         if (worker.type === 'agent') {
           // Reviving an already-existing worker (not a fresh start): the
           // conversation always continues, same as getAvailableWorker / restoreWorker.
-          // Read before the activation, which replaces the sentinel with a real id.
-          const freshConversation = isFreshStartSdkSessionId(worker.sdkSessionId);
           const startupIntent = resolveStartupIntent('continue', {
             deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
             initialPrompt: internalSession.initialPrompt,
             initialPromptDelivered: internalSession.initialPromptDelivered,
           });
-          await this.deps.workerManager.activateAgentWorkerPty(worker, {
+          const { startedNewConversation } = await this.deps.workerManager.activateAgentWorkerPty(worker, {
             session: internalSession,
             sessionId: id,
             locationPath: persisted.locationPath,
@@ -514,7 +512,7 @@ export class SessionPauseResumeService {
             createdByUserId: internalSession.createdBy,
           });
           activatedWorkers.push(worker);
-          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, freshConversation);
+          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, startedNewConversation);
         } else if (worker.type === 'terminal') {
           await this.deps.workerManager.activateTerminalWorkerPty(worker, {
             session: internalSession,

@@ -11,6 +11,8 @@ import type { InternalProcessPtyNotification, PtyNotificationParams } from '../l
 import { rootLogger } from '../lib/logger.js';
 import { SessionManager } from '../services/session-manager.js';
 import { InterSessionMessageService } from '../services/inter-session-message-service.js';
+import { CLAUDE_CODE_AGENT_ID } from '../services/agents/claude-code.js';
+import { isConfigDirProbe } from '../services/claude-config-dir.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
@@ -405,6 +407,31 @@ describe('AppContext', () => {
         if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
         else process.env.AGENT_CONSOLE_HOME = originalHome;
         await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it('gives the session manager a reader that asks through the user mode\'s PTY spawn', async () => {
+      const context = await createAppContext({ dbPath: ':memory:' });
+      // No real process: the refused spawn is enough to see what the reader asked for.
+      const spawnPty = spyOn(context.userMode, 'spawnPty').mockImplementation(() => {
+        throw new Error('no terminal in this test');
+      });
+      try {
+        const answer = await context.sessionManager['askConversationExistence']({
+          agentId: CLAUDE_CODE_AGENT_ID,
+          sessionId: 'session-1',
+          conversationId: 'conversation-1',
+          username: 'someone',
+          cwd: '/worktree',
+          repositoryEnvVars: {},
+        });
+
+        expect(answer).toBe('unknown');
+        expect(spawnPty).toHaveBeenCalledTimes(1);
+        expect(isConfigDirProbe(spawnPty.mock.calls[0]![0])).toBe(true);
+      } finally {
+        spawnPty.mockRestore();
+        await shutdownAppContext(context);
       }
     });
 

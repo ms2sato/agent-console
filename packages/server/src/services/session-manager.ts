@@ -33,7 +33,8 @@ import type {
   RestoreInfo,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import { WorkerManager, type InputOrigin } from './worker-manager.js';
+import { WorkerManager, type AgentExit, type InputOrigin } from './worker-manager.js';
+import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
@@ -137,7 +138,11 @@ import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-set
 import { SessionConverterService, type SharedAccountLookup } from './session-converter-service.js';
 import { NULL_USERNAME_LOOKUP, type UsernameLookup, UsernameLookupService } from './username-lookup.js';
 import type { RepositoryLookup, RepositoryEnvLookup } from './repository-lookup-types.js';
-import type { StartupIntentPreference } from './startup-intent.js';
+import {
+  isFreshStartSdkSessionId,
+  isInitialPromptUnreceived,
+  type StartupIntentPreference,
+} from './startup-intent.js';
 import {
   resolveEffectiveModelParams,
   validateEmbeddedAgentParameterOverride,
@@ -424,6 +429,12 @@ interface SessionManagerOptions {
    */
   assertSpawnCwdFn?: typeof assertSpawnCwdExists;
   /**
+   * Answers "does this worker's conversation exist on the agent's side". `createAppContext` passes
+   * the real reader, which spawns a PTY and reads the agent's own record; absent, the answer is
+   * always unknown.
+   */
+  askConversationExistence?: AskConversationExistence;
+  /**
    * Test seam for the SESSION_ID marker orphan-process sweep. Defaults to
    * the real `sweepOrphanProcesses`. Threaded through
    * to `SessionInitializationService`, mirroring `spawnAsUserFn` above --
@@ -586,6 +597,7 @@ export class SessionManager {
   private readonly submitSettleMs: number;
   private globalWorkerExitCallback?: (sessionId: string, workerId: string, exitCode: number, reason: ExitReason) => void;
   private messageService = new MessageService();
+  private readonly askConversationExistence: AskConversationExistence;
   private pathExists: (path: string) => Promise<boolean>;
   private sessionRepository: SessionRepository;
   private userRepository: UserRepository | null = null;
@@ -697,6 +709,7 @@ export class SessionManager {
         throw new Error('SessionManager: mcpServerPermissionRepository not configured');
       },
     };
+    this.askConversationExistence = options.askConversationExistence ?? unknownConversationExistence;
     this.workerManager = new WorkerManager(
       userMode,
       agentManager,
@@ -721,6 +734,7 @@ export class SessionManager {
         if (current !== session) return new SessionPausingError(id);
         return null;
       },
+      this.askConversationExistence,
     );
     this.workerManager.setOnInitialPromptInjected((sessionId, workerId) => {
       // Fire-and-forget: this callback is invoked synchronously from a PTY
@@ -1277,22 +1291,64 @@ export class SessionManager {
    * This broadcasts session-updated events to keep clients in sync.
    */
   setupPtyExitCallback(): void {
-    this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason) => {
+    this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason, agentExit) => {
       const session = this.sessions.get(sessionId);
       if (session) {
         // Broadcast session update with new activation state
         this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
         // A managed stop saves the session itself; nothing else records an unexpected exit.
         if (reason === 'unexpected' && !this.disposed && session.workers.get(workerId)?.type === 'agent') {
-          this.persistAfterAgentExit(session, workerId);
+          this.persistAfterAgentExit(session, workerId, agentExit);
         }
       }
     });
   }
 
-  /** Save the session so the exited worker's stored pid is cleared. Never rejects. */
-  private persistAfterAgentExit(session: InternalSession, workerId: string): void {
-    this.persistSession(session).catch((err: unknown) => {
+  /**
+   * Save the session so the exited worker's stored pid is cleared. When the ended activation typed the
+   * initial prompt, the same save also records whether the prompt is still to be delivered, and the next
+   * activation of the worker waits for it.
+   */
+  private persistAfterAgentExit(session: InternalSession, workerId: string, agentExit?: AgentExit): void {
+    if (!agentExit?.typedInitialPrompt || this.isPausing(session.id) || this.isDeleting(session.id)) {
+      void this.saveAgentExit(session, workerId);
+      return;
+    }
+    this.workerManager.addExitWork(
+      workerId,
+      this.recordUnreceivedInitialPrompt(session, workerId, agentExit)
+        .catch((err: unknown) => {
+          logger.error({ sessionId: session.id, workerId, err }, 'Failed to check whether the initial prompt was received');
+        })
+        .then(() => (this.disposed ? undefined : this.saveAgentExit(session, workerId))),
+    );
+  }
+
+  /** Put `initialPromptDelivered` back to false when the ended agent shows that nobody received the prompt. */
+  private async recordUnreceivedInitialPrompt(
+    session: InternalSession,
+    workerId: string,
+    agentExit: AgentExit,
+  ): Promise<void> {
+    const worker = session.workers.get(workerId);
+    if (worker?.type !== 'agent' || worker.sdkSessionId === null || isFreshStartSdkSessionId(worker.sdkSessionId)) return;
+    const { sdkSessionId: conversationId, agentId } = worker;
+    const existence = await this.askConversationExistence({
+      agentId,
+      sessionId: session.id,
+      conversationId,
+      username: await resolveSpawnUsername(session.createdBy, this.userRepository),
+      cwd: session.locationPath,
+      repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
+    });
+    if (isInitialPromptUnreceived({ ...agentExit, existence })) {
+      session.initialPromptDelivered = false;
+    }
+  }
+
+  /** Never rejects. */
+  private saveAgentExit(session: InternalSession, workerId: string): Promise<void> {
+    return this.persistSession(session).catch((err: unknown) => {
       const context = { sessionId: session.id, workerId, err };
       // A pause or a deletion has taken over the row; it must not be written again.
       if (err instanceof SessionPausingError || err instanceof SessionDeletingError) {

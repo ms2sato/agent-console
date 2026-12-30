@@ -85,12 +85,13 @@ function holdActivation(when: 'before' | 'after' = 'before', count = 1) {
       if (calls === count) reached.resolve();
       await gate.promise;
     }
-    await original(worker, params);
+    const result = await original(worker, params);
     spawned.push(worker.pty as MockPty);
     if (held && when === 'after') {
       if (calls === count) reached.resolve();
       await gate.promise;
     }
+    return result;
   });
   beforeClose.push(async () => gate.resolve());
   return { spy, spawned, reached: reached.promise, release: () => gate.resolve(), fail: (e: Error) => gate.reject(e) };
@@ -300,7 +301,7 @@ function holdRestartActivation() {
       reached.resolve();
       await gate.promise;
     }
-    await original(worker, params);
+    return original(worker, params);
   });
   beforeClose.push(async () => gate.resolve());
   return { reached: reached.promise, release: () => gate.resolve(), fail: (e: Error) => gate.reject(e) };
