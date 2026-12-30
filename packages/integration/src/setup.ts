@@ -18,3 +18,6 @@ GlobalRegistrator.register();
 // side effects scoped to the one module this race affects -- it does not
 // change which tests get the pty-provider mock.
 import '@agent-console/server/src/__tests__/utils/mock-open-helper';
+
+// The orphan sweep does nothing in tests; see the preload's header.
+import '@agent-console/server/src/__tests__/utils/noop-orphan-sweep-preload';

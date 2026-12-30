@@ -517,9 +517,66 @@ User-facing column: owner-confirmed 2026-12-30.
    the agent again when it reconnects, because connecting to a worker without a
    terminal activates it (a reload does the same). A tab that received the exit
    does not (Issue #2572).
-7. An agent that ended before its conversation began cannot be continued: the
-   continue template finds no conversation and the terminal ends again. Restart
-   with a new session works (Issue #2576).
+7. After a server ends before it noticed the agent's exit, a prompt that was
+   typed but that nobody received is not delivered again (see the next
+   section).
+
+The `agent_worker_exited` line reports an agent that a signal ended with
+`signal: null` and an `exitCode` of 128 plus the signal number (137 for
+SIGKILL, 143 for SIGTERM), because the shell stands between.
+
+### Continuing a conversation that does not exist
+
+A terminal agent can end before its conversation has begun, for example on "no"
+at the folder trust question. The server has already stored a conversation id,
+and the agent refuses to resume an id it has no record of.
+
+**The question.** "Does this worker's conversation exist on the agent's side"
+has three answers, `exists`, `absent` and `unknown`
+(`services/agents/conversation-existence.ts`). The built-in Claude Code answers
+from its own record of the conversation id, read as the session's user. Every
+other agent, including a custom one based on it, answers `unknown`. The read is
+bounded at 5 seconds and a failure or a timeout is `unknown`.
+
+**Rule 1: the template.** An activation that would use the continue template
+asks first. Only `absent` changes anything: it uses the start template with the
+same conversation id. `unknown` and `exists` continue as before. A worker with
+no conversation id and the fresh-start mark of a converted session are not
+asked about. The activation reports that it started a new conversation, and the
+restart or resume marker says so.
+
+**Rule 2: the initial prompt.** Whether the prompt goes with such a start is
+decided only by `initial_prompt_delivered`. A missing record is not evidence
+that nobody received the prompt: the agent may have deleted an old record, and
+the task of an old session must not run a second time. When a worker that was
+meant to get the prompt starts this way without it, one warn line,
+`agent_started_fresh_without_prompt`, is logged; a worker that was never meant
+to get it logs the info line `agent_started_new_conversation`.
+
+The flag goes back to "not delivered" in one place only, when an agent's exit
+is noticed and all of these hold: this activation typed the prompt, the answer
+at that moment is `absent`, the exit notice carries no signal, and the exit code
+is 0 to 128. The write is the same save that records the exit. The next
+activation of the worker waits for it.
+
+**Known limits.**
+
+1. When the server ends before it notices the agent's exit, or the session is
+   paused while the exit is being read, the flag stays "delivered": the next
+   start begins a new conversation without the prompt, with the warn line.
+2. Claude Code writes its record after it sends the first message (measured with
+   2.1.358 and a stand-in model: no record when the request arrives, 103 to
+   147 ms later it is there). A CLI that ends by itself with a code of 128 or
+   less inside that interval would get the prompt a second time.
+3. When the stored id has no record and the conversation went on under another
+   id, that conversation cannot be continued; the restart or resume marker shows
+   when a new one starts.
+4. When the ended activation had typed the prompt, the save that clears the
+   stored pid waits for the read, at most for its timeout.
+
+| Operation | Session UI | REST / WebSocket | MCP | Server log |
+|---|---|---|---|---|
+| Start an agent whose conversation does not exist | do: open the worker, or Restart | do: existing restart route | do: existing `resume_session` / `restart_all_agents` | do: `agent_started_fresh_without_prompt` or `agent_started_new_conversation` when the prompt does not go along |
 
 ### Delivery of `run_process` notices
 
