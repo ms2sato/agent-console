@@ -560,15 +560,20 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
   it('does not make a new worker object of the same id wait for one that hangs', async () => {
     const { manager, newWorker, params, parked } = arrangeQueue();
 
-    void manager.activateAgentWorkerPty(newWorker(), params);
-    await pause();
-    const replacement = newWorker();
-    const activation = manager.activateAgentWorkerPty(replacement, params);
-    await pause();
-    expect(parked).toHaveLength(2);
-    parked[1]!.resolve();
+    const hanging = outcome(manager.activateAgentWorkerPty(newWorker(), params));
+    try {
+      await pause();
+      const replacement = newWorker();
+      const activation = manager.activateAgentWorkerPty(replacement, params);
+      await pause();
+      expect(parked).toHaveLength(2);
+      parked[1]!.resolve();
 
-    expect((await activation).spawned).toBe(true);
-    expect(replacement.pty).not.toBeNull();
+      expect((await activation).spawned).toBe(true);
+      expect(replacement.pty).not.toBeNull();
+    } finally {
+      parked[0]!.reject(new Error('released'));
+      await hanging;
+    }
   });
 });

@@ -586,7 +586,7 @@ A caller that waited starts nothing when a restart has replaced its worker objec
 
 **Known limits.**
 - A restart that overlaps the first (not waiting) activation of a resume or a lazy start is not covered: two terminals can result, and the new agent's prompt and token files are written again (#2592).
-- Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it; restart is the way out (#2591 for the file writes).
+- Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it. Restart is the way out, except for the exit work: it belongs to the worker id and a restart waits for it too (#2591 for the file writes).
 - Terminal (shell) workers are not queued (#2591).
 
 ### Delivery of `run_process` notices
