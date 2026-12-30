@@ -323,8 +323,8 @@ async function main(): Promise<number> {
           const activity = () =>
             worker.states.filter((s) => s.at >= answeredAt).map((s) => ({ ms: s.at - answeredAt, state: s.state }));
           // The CLI submitted the notice if it reaches the model, here the stub.
-          const noticeAtStub = () =>
-            stub.requests.some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId));
+          const noticeAtStub = (from = 0) =>
+            stub.requests.slice(from).some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId));
           if (run.answer === 'yes') {
             check(await within(() => worker.state() === 'idle', 5000), label('idle after the answer'), worker.state());
             const typed = await within(() => worker.output().slice(mark).includes(NOTICE_TAG), 60_000);
@@ -358,23 +358,25 @@ async function main(): Promise<number> {
             check(restarted.status === 200, label('5: the worker is activated again'), restarted.status);
             return attachWorker(baseUrl, target.sessionId, target.workerId);
           };
-          const answerYes = async (again: Awaited<ReturnType<typeof attachWorker>>) => {
-            const shown = await within(() => again.dialogAt() !== undefined, 60_000);
-            check(shown, label('5: the question is shown again'), squash(again.output()).slice(-400));
-            if (!shown) return;
+          /** Answers the question if it is shown; false when it is not. */
+          const answerYes = async (again: Awaited<ReturnType<typeof attachWorker>>, timeoutMs: number) => {
+            if (!(await within(() => again.dialogAt() !== undefined, timeoutMs))) return false;
             await within(() => again.state() === 'asking', 10_000);
             again.write(DOWN);
             await Bun.sleep(500);
             again.write(ENTER);
+            return true;
           };
 
+          let trustAnswered = false;
           if (run.observeContinue) {
             // The CLI never started a conversation, so there is none to continue.
             const continued = await activate(true);
             try {
-              await answerYes(continued);
+              trustAnswered = await answerYes(continued, 30_000);
               await within(() => continued.exitCode() !== undefined, 30_000);
               observe(label('5: continuing after "no"'), {
+                questionShown: trustAnswered,
                 exitCode: continued.exitCode() ?? null,
                 noConversation: squash(continued.output()).includes('Noconversationfound'),
                 noticeAtStub: noticeAtStub(),
@@ -384,14 +386,19 @@ async function main(): Promise<number> {
             }
           }
 
+          // Only requests made from here on count, not the continue attempt's.
+          const requestsBefore = stub.requests.length;
           const again = await activate(false);
           try {
             // Trust is already recorded when the continue attempt answered the question.
-            if (!run.observeContinue) await answerYes(again);
-            check(await within(noticeAtStub, 90_000), label('5: the notice reaches the CLI after the next activation'), {
-              screen: squash(again.output()).slice(-400),
-              exitCode: again.exitCode() ?? null,
-            });
+            if (!trustAnswered) {
+              check(await answerYes(again, 60_000), label('5: the question is shown again'), squash(again.output()).slice(-400));
+            }
+            check(
+              await within(() => noticeAtStub(requestsBefore), 90_000),
+              label('5: the notice reaches the CLI after the next activation'),
+              { screen: squash(again.output()).slice(-400), exitCode: again.exitCode() ?? null },
+            );
           } finally {
             again.close();
           }

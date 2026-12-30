@@ -4127,6 +4127,66 @@ describe('WorkerManager', () => {
       expect(argv!.join(' ')).not.toContain('fake-mcp-token-value');
     });
 
+    it.each([
+      ['another OS user (elevated path)', 'alice'],
+      ['the server process user (direct path)', os.userInfo().username],
+    ])(
+      'keeps the new token and prompt files when %s activates again while the exit deletion is held back (Issue #2571)',
+      async (_label, username) => {
+        process.env.AUTH_MODE = 'multi-user';
+        // The files on disk, as the fake commands leave them.
+        const files = new Set<string>();
+        const deletions: RunAsUserOpts[] = [];
+        let releaseDeletions!: () => void;
+        const released = new Promise<void>((resolve) => { releaseDeletions = resolve; });
+        const runAsUserImpl: typeof runAsUser = async (callOpts) => {
+          const filePath = /'([^']+\.(?:token|prompt))'/.exec(callOpts.command)![1];
+          if (callOpts.command.includes('cat >')) {
+            files.add(filePath);
+          } else {
+            deletions.push(callOpts);
+            await released;
+            files.delete(filePath);
+          }
+          return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        };
+        const wm = buildManagerWithSeams({
+          mcpTokenRegistry: createFakeMcpTokenRegistry(),
+          lookupOsUserFn: defaultLookupOsUserFn,
+          runAsUserImpl,
+        });
+        const params = {
+          ...defaultAgentActivationParams,
+          username,
+          createdByUserId: 'user-uuid-1',
+          initialPrompt: 'do the task',
+        };
+        // As a restart does: a new worker object with the same id.
+        const newWorker = () =>
+          wm.initializeAgentWorker({
+            id: 'mcp-agent-reopen',
+            name: 'Agent',
+            createdAt: new Date().toISOString(),
+            agentId: CLAUDE_CODE_AGENT_ID,
+          });
+
+        await wm.activateAgentWorkerPty(newWorker(), params);
+        expect(files.size).toBe(2);
+        await ptyFactory.instances.at(-1)!.simulateExit(0);
+
+        const second = newWorker();
+        const activation = wm.activateAgentWorkerPty(second, params);
+        await Bun.sleep(20);
+        releaseDeletions();
+        await activation;
+        await Bun.sleep(1);
+
+        expect([...files].sort()).toEqual([second.mcpToken!.filePath, second.promptFile!.filePath].sort());
+        // What bounds the wait: each deletion has a timeout.
+        expect(deletions.map((call) => call.timeoutMs)).toEqual([30_000, 30_000]);
+      },
+    );
+
     it('single-user mode: does not mint a token or inject the env var (polarity: fails if the AUTH_MODE gate is removed)', async () => {
       delete process.env.AUTH_MODE;
       expect(isMultiUserAuthMode()).toBe(false);

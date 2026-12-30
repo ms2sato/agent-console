@@ -215,6 +215,52 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     expect(row?.server_pid).toBeNull();
   });
 
+  // The agent exits while the resume is still bringing workers up, and its save
+  // is still in flight when the resume is rolled back.
+  it.each([
+    { failingStep: 'activation of a later worker' as const },
+    { failingStep: 'the resumed-state save' as const },
+  ])('a resume rolled back after $failingStep leaves the row paused despite a slow exit save', async ({ failingStep }) => {
+    const { manager, session } = await setup();
+    await manager.createWorker(session.id, { type: 'terminal', name: 'shell' });
+    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    const held = holdSave(exitSave);
+    const spawnedBefore = ptyFactory.instances.length;
+    const agentExits = () => ptyFactory.instances[spawnedBefore]!.simulateExit(1);
+
+    if (failingStep === 'activation of a later worker') {
+      const spawn = ptyFactory.provider.spawn;
+      const spawnSpy = spyOn(ptyFactory.provider, 'spawn').mockImplementation((command, args, options) => {
+        if (ptyFactory.instances.length === spawnedBefore) return spawn.call(ptyFactory.provider, command, args, options);
+        spawnSpy.mockRestore();
+        void agentExits();
+        throw new Error('terminal spawn failed');
+      });
+    } else {
+      const save = sessionRepository.save;
+      let exited = false;
+      sessionRepository.save = async (persisted, executor) => {
+        if (!exited && persisted.serverPid === process.pid && persisted.workers.every((w) => w.type !== 'agent' || w.pid !== null)) {
+          exited = true;
+          void agentExits();
+          throw new Error('disk full');
+        }
+        return save(persisted, executor);
+      };
+    }
+
+    const resuming = manager.resumeSession(session.id);
+    await Bun.sleep(50);
+    held.release();
+    expect(await resuming).toBeNull();
+    await savesSettled(manager, session.id);
+
+    expect(held.wasHeld()).toBe(true);
+    const row = await sessionRow(session.id);
+    expect(row?.paused_at).not.toBeNull();
+    expect(row?.server_pid).toBeNull();
+  });
+
   it('a deletion that overtakes the exit save does not get its row back', async () => {
     const { manager, session, pty } = await setup();
     const held = holdSave(exitSave);

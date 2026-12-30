@@ -563,15 +563,11 @@ export class SessionPauseResumeService {
       // Remove session from memory
       this.deps.deleteSession(id);
 
-      // Restore paused state in DB to allow future resume attempts
-      try {
-        await this.deps.sessionRepository.update(id, {
-          serverPid: null,
-          pausedAt: persisted.pausedAt ?? new Date().toISOString(),
-        });
-      } catch (updateErr) {
-        logger.error({ sessionId: id, err: updateErr }, 'Failed to restore paused state after resume failure');
-      }
+      await this.restorePausedState(
+        internalSession,
+        persisted.pausedAt,
+        'Failed to restore paused state after resume failure',
+      );
 
       return null;
     }
@@ -599,15 +595,11 @@ export class SessionPauseResumeService {
       // Remove session from memory
       this.deps.deleteSession(id);
 
-      // Restore paused state in DB to allow future resume attempts
-      try {
-        await this.deps.sessionRepository.update(id, {
-          serverPid: null,
-          pausedAt: persisted.pausedAt ?? new Date().toISOString(),
-        });
-      } catch (rollbackErr) {
-        logger.error({ sessionId: id, err: rollbackErr }, 'Failed to persist rollback after resume persistence failure');
-      }
+      await this.restorePausedState(
+        internalSession,
+        persisted.pausedAt,
+        'Failed to persist rollback after resume persistence failure',
+      );
 
       return null;
     }
@@ -657,6 +649,28 @@ export class SessionPauseResumeService {
     return resumeCommandResult
       ? { session: publicSession, resumeCommandResult }
       : { session: publicSession };
+  }
+
+  /**
+   * Write the row of a session whose resume is being rolled back as paused
+   * again, so it can be resumed later. Never throws.
+   */
+  private async restorePausedState(
+    session: InternalSession,
+    pausedAt: string | null | undefined,
+    failureMessage: string,
+  ): Promise<void> {
+    // An agent that exited during the resume may still be saving the live shape.
+    // Wait for it and refuse later saves, so none lands over the paused state.
+    await this.deps.saveGate.sealWhenIdle(session, () => undefined, 'pause');
+    try {
+      await this.deps.sessionRepository.update(session.id, {
+        serverPid: null,
+        pausedAt: pausedAt ?? new Date().toISOString(),
+      });
+    } catch (err) {
+      logger.error({ sessionId: session.id, err }, failureMessage);
+    }
   }
 
   /**

@@ -83,6 +83,9 @@ import { NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 
 const logger = createLogger('worker-manager');
 
+/** Bounds each delete of a worker's token or prompt file; an activation can be waiting for it. */
+const WORKER_FILE_DELETE_TIMEOUT_MS = 30_000;
+
 /** Name of the env var carrying the MCP token FILE PATH (never the raw token). */
 const MCP_TOKEN_FILE_ENV_VAR = 'AGENT_CONSOLE_MCP_TOKEN_FILE';
 
@@ -343,6 +346,13 @@ export class WorkerManager {
   private globalPtyExitCallback?: PtyExitCallback;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private serverShuttingDown = false;
+  /**
+   * Deletions of the MCP token and prompt files that an unexpected exit started
+   * and that have not settled, by worker id. The paths derive from the id, so the
+   * next activation of the same id, also on a new worker object, waits for them
+   * before it writes. No entry ever rejects.
+   */
+  private readonly exitFileCleanups = new Map<string, Promise<void>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
   private onPtyDetachedCallback?: (workerId: string) => void;
@@ -586,6 +596,10 @@ export class WorkerManager {
     worker: InternalAgentWorker,
     params: AgentActivationParams
   ): Promise<void> {
+    // Before the check below, so that no await separates it from what follows.
+    const exitCleanup = this.exitFileCleanups.get(worker.id);
+    if (exitCleanup) await exitCleanup;
+
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
       logger.debug(
@@ -1362,11 +1376,9 @@ export class WorkerManager {
         worker.loginShellSentinel = undefined;
         worker.pendingCommand = undefined;
         this.settleReadinessInputs(worker);
-        // Fire-and-forget: this callback is a synchronous PTY event listener
-        // and cannot be awaited by its caller. Failures are logged inside
-        // revokeAndDeleteMcpToken itself.
-        void this.revokeAndDeleteMcpToken(worker);
-        void this.deletePromptFile(worker);
+        // This callback is a synchronous PTY event listener and cannot be
+        // awaited by its caller; the next activation of this id waits instead.
+        this.startExitFileCleanup(worker);
       }
 
       const callbacksSnapshot = Array.from(worker.connectionCallbacks.values());
@@ -1895,6 +1907,7 @@ export class WorkerManager {
     this.mcpTokenRegistry?.revokeByWorker(worker.id);
     try {
       await rmRecursiveAsUser(token.filePath, token.username, {
+        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
     } catch (err) {
@@ -1903,6 +1916,16 @@ export class WorkerManager {
         'Failed to delete MCP token file',
       );
     }
+  }
+
+  private startExitFileCleanup(worker: InternalAgentWorker): void {
+    const cleanup = Promise.allSettled([
+      this.revokeAndDeleteMcpToken(worker),
+      this.deletePromptFile(worker),
+    ]).then(() => {
+      if (this.exitFileCleanups.get(worker.id) === cleanup) this.exitFileCleanups.delete(worker.id);
+    });
+    this.exitFileCleanups.set(worker.id, cleanup);
   }
 
   /**
@@ -1920,6 +1943,7 @@ export class WorkerManager {
     worker.promptFile = null;
     try {
       await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
+        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
     } catch (err) {
