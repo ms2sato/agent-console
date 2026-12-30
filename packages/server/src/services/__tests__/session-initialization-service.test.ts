@@ -17,6 +17,7 @@ import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-proces
 import { SessionInitializationService } from '../session-initialization-service.js';
 import { isMultiUserAuthMode, type killAsUser, type RunAsUserResult } from '../privilege-elevation.js';
 import type { sweepOrphanProcesses } from '../orphan-process-sweeper.js';
+import { useRealOrphanSweep } from '../../__tests__/utils/real-orphan-sweep.js';
 import {
   buildPersistedQuickSession,
   buildPersistedAgentWorker,
@@ -895,22 +896,29 @@ describe('SessionInitializationService', () => {
     });
 
     it('defaults to the real sweepOrphanProcesses when sweepImpl is not provided', async () => {
-      // Sanity check that the default wiring (opts.sweepImpl ?? sweepOrphanProcesses)
-      // is actually in place -- exercised with a username equal to the
-      // server-process user so `shouldElevateForUser` bypasses elevation and
-      // this stays a fast, local `sh -c` invocation with no real orphan
-      // candidates (a fresh random sessionId matches nothing in /proc).
+      // The default wiring (opts.sweepImpl ?? sweepOrphanProcesses): only the real sweep can end a
+      // process that carries the session's marker. The username equals the server-process user, so
+      // `shouldElevateForUser` bypasses elevation.
+      useRealOrphanSweep();
       const session = buildPersistedQuickSession({
-        id: `sweep-default-${Date.now()}`,
+        id: `sweep-default-${crypto.randomUUID()}`,
         locationPath: '/some/path',
       });
+      const marked = Bun.spawn(['sleep', '60'], {
+        env: { ...process.env, AGENT_CONSOLE_SESSION_ID: session.id },
+      });
 
-      const count = await SessionInitializationService.sweepSessionProcesses(
-        session,
-        async () => os.userInfo().username,
-      );
+      try {
+        const count = await SessionInitializationService.sweepSessionProcesses(
+          session,
+          async () => os.userInfo().username,
+        );
 
-      expect(count).toBe(0);
+        expect(count).toBe(1);
+      } finally {
+        marked.kill('SIGKILL');
+        await marked.exited;
+      }
     });
   });
 
