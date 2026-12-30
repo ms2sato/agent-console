@@ -394,6 +394,16 @@ SQLite does not create an index on the child side of a foreign key. Without one,
 
 Every datetime column created through `addDatetime` (`packages/server/src/database/schema-helpers.ts`) is TEXT with `CHECK (col IS NULL OR col GLOB ISO8601_GLOB_PATTERN)`. The pattern uses a `[0-9]` digit class in every numeric position, because SQLite GLOB `?` would accept any character (for example `2024-XX-01T00:00:00Z`). Existing tables keep the looser CHECK they were created with until their next rebuild; fresh databases and the v43 pre-flight query (`connection.ts`, same constant) use the tight one.
 
+## Locks Held by Other Processes
+
+Every connection to the database is opened by one helper in `packages/server/src/database/connection.ts`, which sets `PRAGMA busy_timeout` to `DATABASE_BUSY_TIMEOUT_MS` (2000, not configurable) before any other statement. `packages/server/src/database/sqlite-lock-handling.ts` wraps the Kysely driver around it.
+
+- **Wait.** A statement blocked by another process's lock waits for up to 2 seconds, then fails with an `SQLITE_BUSY*` code and a message saying that another process holds the database.
+- **The server stands still while it waits.** `bun:sqlite` is synchronous, so nothing else runs for up to 2 seconds per blocked statement. A statement of 200 ms or more logs one warning with its duration and first keyword, never its SQL text or parameters.
+- **Reads and writes.** Another process that only reads does not block the server's reads; it blocks writes. Another process that writes can block both.
+- **Transactions** begin with `BEGIN IMMEDIATE`. A deferred transaction that reads and then writes fails at once against another writer, without waiting.
+- **Backups.** The wait does not make writes succeed during a long lock, such as a copy of a large database. Take such a backup with the server stopped.
+
 ## Challenges and Considerations
 
 ### 1. Async Conversion

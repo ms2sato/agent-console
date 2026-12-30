@@ -1386,7 +1386,8 @@ WHERE (created_at IS NOT NULL AND created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9
 ```
 
 Run it against the data directory's `data.db` with the `sqlite3` CLI (or
-any SQLite client). A pre-flight backup of `data.db` is taken automatically
+any SQLite client; see [Reading or Backing Up `data.db` While the Server
+Runs](#reading-or-backing-up-datadb-while-the-server-runs)). A pre-flight backup of `data.db` is taken automatically
 before this check runs (the same convention every table-rebuild migration
 in this codebase follows), so the pre-upgrade database is preserved even
 though the upgrade itself did not proceed.
@@ -1407,6 +1408,26 @@ UPDATE sessions SET updated_at = '2024-01-01T00:00:00.000Z' WHERE id = '<session
 
 Re-run the query above until it returns zero rows, then restart the
 server -- migration v43 will proceed on the next startup.
+
+## Reading or Backing Up `data.db` While the Server Runs
+
+Another process that opens `data.db` (a backup, the `sqlite3` CLI, any SQL tool)
+takes a lock on it. While that lock is held, the server waits for up to 2
+seconds for each blocked statement, then fails that statement with
+`database is locked`.
+
+- The whole server stands still while it waits: terminals and every request stop
+  for up to 2 seconds per blocked write.
+- A process that only reads `data.db` blocks the server's writes, not its reads.
+  A process that writes to it can block both.
+- A statement that took 200 ms or more is logged as `Slow database statement`,
+  with its duration and first keyword.
+- The wait does not make writes succeed during a long lock. **Back up a large
+  database with the server stopped.**
+
+If another process still holds the database when the server starts, and the wait
+runs out, the server exits and says so. Close that process and start the server
+again. Do not delete `data.db`: it holds every session.
 
 ## Embedded-Agent Credentials (provider keys, MCP tokens)
 
