@@ -1268,12 +1268,29 @@ export class SessionManager {
    * This broadcasts session-updated events to keep clients in sync.
    */
   setupPtyExitCallback(): void {
-    this.workerManager.setGlobalPtyExitCallback((sessionId, _workerId, _reason) => {
+    this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason) => {
       const session = this.sessions.get(sessionId);
       if (session) {
         // Broadcast session update with new activation state
         this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
+        // A managed stop saves the session itself; nothing else records an unexpected exit.
+        if (reason === 'unexpected' && !this.disposed && session.workers.get(workerId)?.type === 'agent') {
+          this.persistAfterAgentExit(session, workerId);
+        }
       }
+    });
+  }
+
+  /** Save the session so the exited worker's stored pid is cleared. Never rejects. */
+  private persistAfterAgentExit(session: InternalSession, workerId: string): void {
+    this.persistSession(session).catch((err: unknown) => {
+      const context = { sessionId: session.id, workerId, err };
+      // A pause or a deletion has taken over the row; it must not be written again.
+      if (err instanceof SessionPausingError || err instanceof SessionDeletingError) {
+        logger.debug(context, 'Skipped saving an agent worker exit');
+        return;
+      }
+      logger.error(context, 'Failed to save the session after an agent worker exit');
     });
   }
 
@@ -3157,6 +3174,7 @@ export class SessionManager {
    */
   dispose(): void {
     this.disposed = true;
+    this.workerManager.markServerShuttingDown();
     this.startupQuestionTodo.dispose();
     this.disposeConversionHolds();
     this.disposeNotificationOutbox();

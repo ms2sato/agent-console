@@ -1872,6 +1872,36 @@ describe('MCP Server Tools', () => {
       expect('mcpServers' in agentWorker!).toBe(false);
     });
 
+    it('reports activated per worker, false for an agent worker after an unexpected exit', async () => {
+      const session = await sessionManager.createSession({
+        type: 'quick',
+        locationPath: '/test/path',
+        agentId: 'claude-code',
+      });
+      type Listed = Array<{ type: string; activated?: boolean }>;
+      const read = async () => {
+        const status = await callTool(app, mcpSessionId, 'get_session_status', { sessionId: session.id }, nextId++);
+        const list = await callTool(app, mcpSessionId, 'list_sessions', {}, nextId++);
+        const agentOf = (workers: Listed) => workers.find((w) => w.type === 'agent')!;
+        const rest = sessionManager.getSession(session.id)!.workers;
+        return {
+          status: agentOf((parseToolResult(status) as { workers: Listed }).workers).activated,
+          list: agentOf((parseToolResult(list) as { sessions: Array<{ workers: Listed }> }).sessions[0].workers).activated,
+          rest: agentOf(rest as Listed).activated,
+          gitDiff: (parseToolResult(status) as { workers: Listed }).workers.filter((w) => w.type === 'git-diff'),
+        };
+      };
+
+      expect(await read()).toMatchObject({ status: true, list: true, rest: true });
+
+      ptyFactory.instances[0].simulateExit(1);
+
+      const after = await read();
+      expect(after).toMatchObject({ status: false, list: false, rest: false });
+      expect(after.gitDiff.length).toBeGreaterThan(0);
+      for (const worker of after.gitDiff) expect('activated' in worker).toBe(false);
+    });
+
     it('should report terminated worker when PTY has exited', async () => {
       const session = await sessionManager.createSession({
         type: 'quick',

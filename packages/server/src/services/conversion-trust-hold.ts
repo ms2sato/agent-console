@@ -62,7 +62,7 @@ const recordFailure = (reason: string): ReadFailure => (reason === TIMED_OUT ? '
 const unreadLine = (kind: ReadFailure) =>
   `The server could not check the terminal (${kind}). It checks again when the terminal shows new output.`;
 const todoBody = (account: string, failure: ReadFailure | null) =>
-  `This session now runs as ${account}. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If you see a shell prompt instead of the agent, restart the worker. The message is delivered once the agent is running.` +
+  `This session now runs as ${account}. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If the agent has ended, choose Restart Session in the session settings menu, then Continue (-c). If it ends again at once with "No conversation found", restart with New Session. The message is delivered once the agent is running.` +
   (failure === null ? '' : `\n${unreadLine(failure)}`);
 const todoIdPrefix = (sessionId: string, workerId: string) => `conversion-hold:${sessionId}:${workerId}:`;
 

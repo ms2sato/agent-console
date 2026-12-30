@@ -18,9 +18,11 @@
  *   3. there is no TODO shortly before a minute and exactly one after it;
  *   4. after "yes" the session is `idle`; when the notice is typed and whether
  *      the CLI took it (it reaches the stub) is recorded;
- *   5. after "no" (Enter, and Esc) the session is `idle`; what happens to the
- *      notice is recorded. That records a known limit, it is not a pass
- *      condition.
+ *   5. after "no" (Enter, and Esc) the terminal ends with the CLI, the worker
+ *      is not activated, the notice is typed nowhere, and the notice reaches
+ *      the CLI after the next activation (a fresh conversation) is answered
+ *      "yes". What continuing the never-started conversation does is recorded
+ *      for one run; it is not a pass condition.
  *
  * The scratch directory is left in place; its path is printed.
  *
@@ -94,11 +96,13 @@ async function attachWorker(baseUrl: string, sessionId: string, workerId: string
   let live = '';
   const states: Array<{ at: number; state: string }> = [];
   let dialogAt: number | undefined;
+  let exitCode: number | undefined;
   const output = () => history + live;
   socket.onmessage = (event) => {
-    const message = JSON.parse(String(event.data)) as { type: string; data?: string; state?: string };
+    const message = JSON.parse(String(event.data)) as { type: string; data?: string; state?: string; exitCode?: number };
     if (message.type === 'output') live += message.data ?? '';
     if (message.type === 'history') history = message.data ?? '';
+    if (message.type === 'exit') exitCode = message.exitCode;
     if (message.type === 'activity' && message.state) states.push({ at: Date.now(), state: message.state });
     if (dialogAt === undefined && squash(output()).includes('Yes,Itrustthis')) dialogAt = Date.now();
   };
@@ -112,6 +116,7 @@ async function attachWorker(baseUrl: string, sessionId: string, workerId: string
     states,
     state: () => states.at(-1)?.state ?? 'idle',
     dialogAt: () => dialogAt,
+    exitCode: () => exitCode,
     write: (data: string) => socket.send(JSON.stringify({ type: 'input', data })),
     close: () => socket.close(),
   };
@@ -198,7 +203,7 @@ async function main(): Promise<number> {
       { name: 'worktree, yes', dir: await worktree('tree-yes'), answer: 'yes' as const },
       { name: 'folder, no by Enter', dir: plain('folder-no'), answer: ENTER },
       { name: 'worktree, no by Enter', dir: await worktree('tree-no'), answer: ENTER },
-      { name: 'folder, no by Esc', dir: plain('folder-esc'), answer: ESC },
+      { name: 'folder, no by Esc', dir: plain('folder-esc'), answer: ESC, observeContinue: true },
     ];
 
     const version = Bun.spawnSync([realpathSync(claude), '--version']).stdout.toString().trim();
@@ -273,6 +278,13 @@ async function main(): Promise<number> {
       return todos.filter((t) => t.id.startsWith(`startup-question:${target.sessionId}:${target.workerId}:`));
     };
 
+    const isActivated = async (target: { sessionId: string; workerId: string }) => {
+      const res = await fetch(`${baseUrl}/api/sessions/${target.sessionId}`);
+      if (!res.ok) throw new SetupError(`GET /api/sessions/:id: ${res.status}`);
+      const { session } = (await res.json()) as { session: { workers: { id: string; activated?: boolean }[] } };
+      return session.workers.find((w) => w.id === target.workerId)?.activated;
+    };
+
     await Promise.all(
       runs.map(async (run) => {
         const label = (what: string) => `[${run.name}] ${what}`;
@@ -308,24 +320,81 @@ async function main(): Promise<number> {
           }
           const answeredAt = Date.now();
           worker.write(run.answer === 'yes' ? ENTER : run.answer);
-          check(await within(() => worker.state() === 'idle', 5000), label('idle after the answer'), worker.state());
-
-          const typed = await within(() => worker.output().slice(mark).includes(NOTICE_TAG), 60_000);
-          observe(label(`${run.answer === 'yes' ? 4 : 5}: notice typed, ms after the answer`), typed ? Date.now() - answeredAt : 'not within 60 s');
+          const activity = () =>
+            worker.states.filter((s) => s.at >= answeredAt).map((s) => ({ ms: s.at - answeredAt, state: s.state }));
+          // The CLI submitted the notice if it reaches the model, here the stub.
+          const noticeAtStub = () =>
+            stub.requests.some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId));
           if (run.answer === 'yes') {
-            // The CLI submitted it if the notice reaches the model, here the stub.
-            const taken = await within(
-              () => stub.requests.some((r) => r.body.includes(NOTICE_TAG) && r.body.includes(target.sessionId)),
-              20_000,
-            );
-            observe(label('4: the CLI took the notice (it reached the stub)'), taken);
-          } else {
-            await Bun.sleep(3000);
-            observe(label('5: screen after "no" (tail)'), squash(worker.output().slice(mark)).slice(-400));
+            check(await within(() => worker.state() === 'idle', 5000), label('idle after the answer'), worker.state());
+            const typed = await within(() => worker.output().slice(mark).includes(NOTICE_TAG), 60_000);
+            observe(label('4: notice typed, ms after the answer'), typed ? Date.now() - answeredAt : 'not within 60 s');
+            observe(label('4: the CLI took the notice (it reached the stub)'), await within(noticeAtStub, 20_000));
+            observe(label('activity after the answer'), activity());
+            check(worker.state() !== 'asking', label('does not stay asking'), worker.state());
+            check((await todosFor(target)).length === 1, label('the TODO stays open until it is closed by hand'));
+            return;
           }
-          observe(label('activity after the answer'), worker.states.filter((s) => s.at >= answeredAt).map((s) => ({ ms: s.at - answeredAt, state: s.state })));
-          check(worker.state() !== 'asking', label('does not stay asking'), worker.state());
+
+          const ended = await within(() => worker.exitCode() !== undefined, 30_000);
+          check(ended, label('5: the terminal ends after "no"'), squash(worker.output().slice(mark)).slice(-400));
+          observe(label('5: exit code'), worker.exitCode() ?? null);
+          check((await isActivated(target)) === false, label('5: the worker is not activated'));
+          await Bun.sleep(3000);
+          check(!worker.output().includes(NOTICE_TAG) && !noticeAtStub(), label('5: the notice is typed nowhere'));
+          observe(label('activity after the answer'), activity());
           check((await todosFor(target)).length === 1, label('the TODO stays open until it is closed by hand'));
+
+          // The next activation, answered "yes" in the terminal.
+          const activate = async (continueConversation: boolean) => {
+            const restarted = await fetch(
+              `${baseUrl}/api/sessions/${target.sessionId}/workers/${target.workerId}/restart`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ continueConversation }),
+              },
+            );
+            check(restarted.status === 200, label('5: the worker is activated again'), restarted.status);
+            return attachWorker(baseUrl, target.sessionId, target.workerId);
+          };
+          const answerYes = async (again: Awaited<ReturnType<typeof attachWorker>>) => {
+            const shown = await within(() => again.dialogAt() !== undefined, 60_000);
+            check(shown, label('5: the question is shown again'), squash(again.output()).slice(-400));
+            if (!shown) return;
+            await within(() => again.state() === 'asking', 10_000);
+            again.write(DOWN);
+            await Bun.sleep(500);
+            again.write(ENTER);
+          };
+
+          if (run.observeContinue) {
+            // The CLI never started a conversation, so there is none to continue.
+            const continued = await activate(true);
+            try {
+              await answerYes(continued);
+              await within(() => continued.exitCode() !== undefined, 30_000);
+              observe(label('5: continuing after "no"'), {
+                exitCode: continued.exitCode() ?? null,
+                noConversation: squash(continued.output()).includes('Noconversationfound'),
+                noticeAtStub: noticeAtStub(),
+              });
+            } finally {
+              continued.close();
+            }
+          }
+
+          const again = await activate(false);
+          try {
+            // Trust is already recorded when the continue attempt answered the question.
+            if (!run.observeContinue) await answerYes(again);
+            check(await within(noticeAtStub, 90_000), label('5: the notice reaches the CLI after the next activation'), {
+              screen: squash(again.output()).slice(-400),
+              exitCode: again.exitCode() ?? null,
+            });
+          } finally {
+            again.close();
+          }
         } finally {
           worker.close();
         }

@@ -194,6 +194,8 @@ interface SessionStatusResult {
     id: string;
     type: Worker['type'];
     activityState: AgentActivityState;
+    /** Whether the worker's process is running. Same value as REST; absent for worker types without one. */
+    activated?: boolean;
     /**
      * epic #1636 Phase 5 PR-3a: the discovered (name, hash, decision) pairs
      * for an embedded-agent worker's project `.mcp.json` -- the same array
@@ -227,6 +229,8 @@ interface SessionListItem {
     id: string;
     type: Worker['type'];
     activityState: AgentActivityState;
+    /** Whether the worker's process is running. Same value as REST; absent for worker types without one. */
+    activated?: boolean;
   }>;
   /**
    * Set on EVERY item when `list_sessions` was called with
@@ -652,6 +656,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         w.type === 'agent' || w.type === 'embedded-agent'
           ? sessionManager.getWorkerActivityState(session.id, w.id) ?? 'unknown'
           : ('unknown' as AgentActivityState),
+      ...('activated' in w ? { activated: w.activated } : {}),
       ...(w.type === 'embedded-agent' && w.mcpServers !== undefined ? { mcpServers: w.mcpServers } : {}),
     }));
   }
@@ -1080,7 +1085,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
     mcpServer.tool(
       'list_sessions',
-      'List all active sessions in AgentConsole. Returns session IDs, types, titles, owner (createdBy user id and createdByUsername), and worker activity states. ' +
+      'List all active sessions in AgentConsole. Returns session IDs, types, titles, owner (createdBy user id and createdByUsername), worker activity states, and whether each worker\'s process is running (activated). ' +
         'Pass includePaused: true to also list paused sessions (with pausedAt) after the live ones.',
       {
         includePaused: z.boolean().optional().describe(
@@ -1125,7 +1130,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
 
     mcpServer.tool(
       'get_session_status',
-      'Get the status of a specific session, including worker activity states. ' +
+      'Get the status of a specific session, including worker activity states and whether each ' +
+        "worker's process is running (activated). " +
         'It describes workers, not processes: a running run_process is not visible here. ' +
         'Process output and the exit notice arrive as new turns; if the exit notice has not arrived ' +
         "by the process's timeout, call list_processes once instead of polling this tool. " +

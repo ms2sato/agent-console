@@ -414,7 +414,7 @@ describe('WorkerManager', () => {
 
       const typed = ptyFactory.instances[0].writtenData.find((d) => d.endsWith('\r'))!;
       expect(typed.slice(0, -1)).not.toMatch(/\p{Cc}/u);
-      expect(typed).toEndWith("''\r");
+      expect(typed).toEndWith("''; exit\r");
     });
 
     it('does not add a --model flag when the worker has no override (Issue #1541)', async () => {
@@ -655,7 +655,7 @@ describe('WorkerManager', () => {
         const mockPty = ptyFactory.instances[0];
         const commandWrite = mockPty.writtenData.find((d) => d.endsWith('\r'));
         expect(commandWrite).toBeDefined();
-        expect(commandWrite).toBe("claude '-c'\r");
+        expect(commandWrite).toBe("claude '-c'; exit\r");
       });
     });
 
@@ -804,7 +804,7 @@ describe('WorkerManager', () => {
         });
 
         // Even though a prompt is owed, a non-sentinel worker is NOT re-resolved.
-        expect(lastCommand()).toBe("claude '-c'\r");
+        expect(lastCommand()).toBe("claude '-c'; exit\r");
         expect(worker.sdkSessionId).toBeNull();
         expect(writes).toEqual([]);
       });
@@ -1600,6 +1600,18 @@ describe('WorkerManager', () => {
       expect(history.data).toContain('[internal:agent-spawn-failed]');
     });
 
+    it('T7: the diagnosis names the agent command before the spawn shell', async () => {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      await ptyFactory.instances[ptyFactory.instances.length - 1]!.simulateExit(127);
+
+      const agentAt = worker.outputBuffer.indexOf('the agent command');
+      const shellAt = worker.outputBuffer.indexOf('the spawn shell itself');
+      expect(agentAt).toBeGreaterThan(-1);
+      expect(shellAt).toBeGreaterThan(agentAt);
+    });
+
     it('T3: does not append a synthetic message on a non-127 exit', async () => {
       const worker = createTestAgentWorker();
       await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
@@ -1651,6 +1663,110 @@ describe('WorkerManager', () => {
 
       expect(worker.pty).toBeNull();
       expect(onExitFired).toBe(true);
+    });
+  });
+
+  describe('exit suffix on the typed agent command (Issue #2571)', () => {
+    let infoSpy: ReturnType<typeof spyOn<typeof rootLogger, 'info'>>;
+
+    beforeEach(() => {
+      infoSpy = spyOn(rootLogger, 'info');
+    });
+
+    afterEach(() => {
+      infoSpy.mockRestore();
+    });
+
+    const unchangedLines = () =>
+      infoSpy.mock.calls.filter(
+        (call) => call[1] === 'Agent command is not a plain single line; the terminal stays open after the agent ends',
+      );
+
+    async function typedLineFor(commandTemplate: string) {
+      const agent = await agentManager.registerAgent({ name: `Typed ${commandTemplate}`, commandTemplate });
+      const worker = createTestAgentWorker('agent-typed-line');
+      await workerManager.activateAgentWorkerPty(worker, { ...defaultAgentActivationParams, agentId: agent.id });
+      return ptyFactory.instances.at(-1)!.writtenData.find((d) => d.endsWith('\r'));
+    }
+
+    it('types a plain command followed by exit and logs no line', async () => {
+      expect(await typedLineFor('my-agent --flag')).toBe('my-agent --flag; exit\r');
+      expect(unchangedLines()).toHaveLength(0);
+    });
+
+    it.each(['my-agent;', 'my-agent &', "my-agent '#1'", 'my-agent |', 'my-agent \\'])(
+      'types %s byte for byte and logs one line without the command text',
+      async (commandTemplate) => {
+        expect(await typedLineFor(commandTemplate)).toBe(`${commandTemplate}\r`);
+        expect(unchangedLines()).toHaveLength(1);
+        expect(unchangedLines()[0][0]).toEqual({ workerId: 'agent-typed-line', sessionId: defaultAgentActivationParams.sessionId });
+      },
+    );
+  });
+
+  describe('agent_worker_exited line (Issue #2571)', () => {
+    let warnSpy: ReturnType<typeof spyOn<typeof rootLogger, 'warn'>>;
+
+    beforeEach(() => {
+      warnSpy = spyOn(rootLogger, 'warn');
+    });
+
+    afterEach(() => {
+      warnSpy.mockRestore();
+    });
+
+    const exitLines = () => warnSpy.mock.calls.filter((call) => call[1] === 'Agent worker exited');
+
+    async function activateAgent() {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, pty: ptyFactory.instances[ptyFactory.instances.length - 1]! };
+    }
+
+    it('logs exactly one warn line with fixed fields when the agent PTY ends unexpectedly', async () => {
+      const { worker, pty } = await activateAgent();
+
+      await pty.simulateExit(137, 'SIGKILL');
+
+      expect(exitLines()).toHaveLength(1);
+      // toEqual: no path, title or command may travel with the line.
+      expect(exitLines()[0]![0] as unknown).toEqual({
+        event: 'agent_worker_exited',
+        sessionId: defaultAgentActivationParams.sessionId,
+        workerId: worker.id,
+        agentId: CLAUDE_CODE_AGENT_ID,
+        exitCode: 137,
+        signal: 'SIGKILL',
+      });
+    });
+
+    it('logs no line for a managed kill', async () => {
+      const { worker, pty } = await activateAgent();
+
+      await workerManager.killWorker(worker, defaultAgentActivationParams.sessionId);
+
+      expect(pty.killed).toBe(true);
+      expect(exitLines()).toHaveLength(0);
+    });
+
+    it('logs no line when the PTY ends during server shutdown', async () => {
+      const { worker, pty } = await activateAgent();
+
+      workerManager.markServerShuttingDown();
+      await pty.simulateExit(0);
+
+      expect(worker.pty).toBeNull();
+      expect(exitLines()).toHaveLength(0);
+    });
+
+    it('logs no line for a terminal worker', async () => {
+      const worker = createTestTerminalWorker();
+      await workerManager.activateTerminalWorkerPty(worker, defaultTerminalActivationParams);
+
+      await ptyFactory.instances[ptyFactory.instances.length - 1]!.simulateExit(1);
+
+      expect(worker.pty).toBeNull();
+      expect(exitLines()).toHaveLength(0);
     });
   });
 

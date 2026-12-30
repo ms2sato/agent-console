@@ -9336,7 +9336,7 @@ describe('SessionManager', () => {
       expect(newestPty).toBeDefined();
       const commandWrite = newestPty!.writtenData.find((d: string) => d.endsWith('\r'));
       expect(commandWrite).toBeDefined();
-      expect(commandWrite).toBe("claude '-c'\r");
+      expect(commandWrite).toBe("claude '-c'; exit\r");
     });
 
     it('should restart the agent worker and report the terminal worker as skipped', async () => {
