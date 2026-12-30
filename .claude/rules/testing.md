@@ -70,7 +70,7 @@ A test belongs in `packages/server`'s real-fs second `bun test` invocation (`pac
 
 ## The Orphan Sweep Does Nothing in Tests
 
-The server and integration preloads replace `sweepOrphanProcesses` with a no-op (`src/__tests__/utils/noop-orphan-sweep-preload.ts`), so a test needs no `sweepOrphanProcessesImpl` to avoid a scan of the host's `/proc`. A test whose subject is the real sweep calls `useRealOrphanSweep()`; without it, an assertion that the sweep found nothing passes without any sweep.
+The server and integration preloads replace `sweepOrphanProcesses` with a no-op (`src/__tests__/utils/noop-orphan-sweep-preload.ts`), so a test needs no `sweepOrphanProcessesImpl` to avoid a scan of the host's `/proc`. A test whose subject is the real sweep calls `useRealOrphanSweep()`; without it, an assertion that the sweep found nothing passes without any sweep. The request ends after each test, so call it in the test or in `beforeEach`, not in `beforeAll`.
 
 ## Scratch Git Repositories
 

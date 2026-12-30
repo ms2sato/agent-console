@@ -1073,8 +1073,6 @@ describe('InteractiveProcessManager', () => {
     });
   });
 
-  // A shell that backgrounds a grandchild and waits: signalling only the shell
-  // leaves the grandchild running. These use the real spawn (direct branch).
   describe('identity records on the spawn call', () => {
     it('passes exactly the three AGENT_CONSOLE_* identity records and leaves baseEnv unset', async () => {
       const calls: SpawnAsUserOpts[] = [];

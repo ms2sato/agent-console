@@ -20,6 +20,8 @@ const TEST_CONTEXT: CallerCommandContext = {
 // Output and exit are not what these tests are about, so no process waits in the inline window.
 const NO_INLINE = { inlineWindowMs: 0, context: TEST_CONTEXT } as const;
 
+// A shell that backgrounds a grandchild and waits: signalling only the shell
+// leaves the grandchild running. These use the real spawn (direct branch).
 describe('InteractiveProcessManager: descendant cleanup via process group (direct branch)', () => {
   let manager: InteractiveProcessManager;
 
