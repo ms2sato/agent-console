@@ -535,7 +535,7 @@ export class WorkerLifecycleManager {
         initialPrompt: session.initialPrompt,
         initialPromptDelivered: session.initialPromptDelivered,
       });
-      await this.deps.workerManager.activateAgentWorkerPty(worker, {
+      const { spawned } = await this.deps.workerManager.activateAgentWorkerPty(worker, {
         session,
         sessionId,
         locationPath: session.locationPath,
@@ -555,6 +555,8 @@ export class WorkerLifecycleManager {
         revived: true,
         createdByUserId: session.createdBy,
       });
+      // Whoever started the terminal saves and announces it.
+      if (!spawned) return worker;
     } else {
       await this.deps.workerManager.activateTerminalWorkerPty(worker, {
         session,
@@ -1861,6 +1863,8 @@ export class WorkerLifecycleManager {
           createdByUserId: session.createdBy,
           isSuperseded,
         });
+        // Whoever started the terminal marks, saves and announces it.
+        if (!activation.spawned) return { success: true, worker: existingWorker, wasRestored: false };
         freshConversation = activation.startedNewConversation;
       } else {
         await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {

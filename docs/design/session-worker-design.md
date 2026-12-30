@@ -578,6 +578,12 @@ activation of the worker waits for it.
 |---|---|---|---|---|
 | Start an agent whose conversation does not exist | do: open the worker, or Restart | do: existing restart route | do: existing `resume_session` / `restart_all_agents` | do: `agent_started_fresh_without_prompt` or `agent_started_new_conversation` when the prompt does not go along |
 
+### One activation at a time
+
+Activations of one agent worker object run one after another. A second caller (an attach, a resume, a lazy activation) waits for the first to settle and then decides for itself: with a terminal already there it starts nothing, writes no token or prompt file, revokes nothing, and announces nothing; if the first failed, it runs as a first activation does, with the same refusals. The files have to be written by one activation at a time because their paths come from the worker id. The queue is keyed by the object, so a restart, which activates a new object, never waits.
+
+**Known limit.** Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it; restart is the way out. Terminal (shell) workers are not queued.
+
 ### Delivery of `run_process` notices
 
 A process that finishes within the 5-second inline window (`INLINE_RESULT_WINDOW_MS`)

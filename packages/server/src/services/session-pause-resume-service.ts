@@ -494,7 +494,7 @@ export class SessionPauseResumeService {
             initialPrompt: internalSession.initialPrompt,
             initialPromptDelivered: internalSession.initialPromptDelivered,
           });
-          const { startedNewConversation } = await this.deps.workerManager.activateAgentWorkerPty(worker, {
+          const { spawned, startedNewConversation } = await this.deps.workerManager.activateAgentWorkerPty(worker, {
             session: internalSession,
             sessionId: id,
             locationPath: persisted.locationPath,
@@ -512,7 +512,10 @@ export class SessionPauseResumeService {
             createdByUserId: internalSession.createdBy,
           });
           activatedWorkers.push(worker);
-          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, startedNewConversation);
+          // An attach that started the terminal first has marked it.
+          if (spawned) {
+            await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, startedNewConversation);
+          }
         } else if (worker.type === 'terminal') {
           await this.deps.workerManager.activateTerminalWorkerPty(worker, {
             session: internalSession,

@@ -276,6 +276,8 @@ export interface AgentActivationParams extends WorkerContext {
 
 /** What an agent activation did. */
 export interface AgentActivationResult {
+  /** False when the worker already had a terminal: the caller has nothing to announce. */
+  spawned: boolean;
   /**
    * The activation started a new conversation where the caller asked for, or the worker stood for, an
    * earlier one. False when nothing was spawned.
@@ -373,6 +375,12 @@ export class WorkerManager {
    * writes. No entry ever rejects.
    */
   private readonly exitFileCleanups = new Map<string, Promise<void>>();
+  /**
+   * The activation in progress of each agent worker object. A second caller waits for it and then
+   * decides for itself, so two never write the same files. Keyed by object, not id: a restart
+   * activates a new object and never waits. No entry ever rejects.
+   */
+  private readonly agentActivations = new WeakMap<InternalAgentWorker, Promise<void>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
   private onPtyDetachedCallback?: (workerId: string) => void;
@@ -632,6 +640,33 @@ export class WorkerManager {
     worker: InternalAgentWorker,
     params: AgentActivationParams
   ): Promise<AgentActivationResult> {
+    let running = this.agentActivations.get(worker);
+    if (running) {
+      do {
+        await running;
+      } while ((running = this.agentActivations.get(worker)));
+      // Overtaken while waiting: write nothing, the file paths belong to the new worker.
+      if (params.isSuperseded?.()) throw new ActivationSupersededError();
+    }
+    // Nothing may be awaited between the empty lookup above and this entry.
+    const activation = this.runAgentActivation(worker, params);
+    const settled = Promise.allSettled([activation]).then(() => {
+      this.agentActivations.delete(worker);
+    });
+    this.agentActivations.set(worker, settled);
+    return activation;
+  }
+
+  /** @internal Exported for testing. Whether an activation of the worker object is in progress. */
+  hasAgentActivationInProgress(worker: InternalAgentWorker): boolean {
+    return this.agentActivations.has(worker);
+  }
+
+  /** The body of {@link activateAgentWorkerPty}. Only that method calls it. */
+  private async runAgentActivation(
+    worker: InternalAgentWorker,
+    params: AgentActivationParams
+  ): Promise<AgentActivationResult> {
     // Before the check below, so that no await separates it from what follows.
     const exitCleanup = this.exitFileCleanups.get(worker.id);
     if (exitCleanup) await exitCleanup;
@@ -645,7 +680,7 @@ export class WorkerManager {
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Agent worker PTY already active, skipping activation'
       );
-      return { startedNewConversation: false };
+      return { spawned: false, startedNewConversation: false };
     }
 
     const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
@@ -1098,7 +1133,7 @@ export class WorkerManager {
           );
         }
       }
-      return { startedNewConversation: conversationAbsent || freshStartMarked };
+      return { spawned: true, startedNewConversation: conversationAbsent || freshStartMarked };
     } catch (err) {
       if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
         // The restart owns the token and prompt file paths now, and its token
