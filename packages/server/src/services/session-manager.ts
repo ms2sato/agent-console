@@ -123,6 +123,7 @@ import { resolveSpawnUsername } from './resolve-spawn-username.js';
 import { resolveDisableClaudeAiConnectors } from './resolve-disable-claude-ai-connectors.js';
 import type { JobQueue } from '../jobs/index.js';
 import { SessionInitializationService } from './session-initialization-service.js';
+import type { RunEnvironment } from '../lib/run-identity.js';
 import { SessionDeletionService } from './session-deletion-service.js';
 import {
   SessionPauseResumeService,
@@ -432,6 +433,13 @@ interface SessionManagerOptions {
    * cleanup that want to avoid that real spawn should inject a fake here.
    */
   sweepOrphanProcessesImpl?: typeof sweepOrphanProcesses;
+  /**
+   * Run identity and process facts for the startup stored-pid decisions
+   * (`SessionInitializationService`). `createAppContext` passes the real one;
+   * absent, the identity counts as unknown and nothing reads `/proc` or writes
+   * the run record.
+   */
+  runEnvironment?: RunEnvironment;
   /** User repository for resolving createdBy → username for PTY spawning */
   userRepository?: UserRepository;
   notificationManager?: NotificationManager | null;
@@ -979,6 +987,7 @@ export class SessionManager {
       getServerPid,
       resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
       sweepOrphanProcessesImpl: options.sweepOrphanProcessesImpl,
+      runEnvironment: options.runEnvironment,
     });
 
     this.sessionDeletionService = new SessionDeletionService({

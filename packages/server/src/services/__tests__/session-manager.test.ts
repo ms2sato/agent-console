@@ -8609,7 +8609,7 @@ describe('SessionManager', () => {
     // independently resolves the same createdBy through the same shared
     // `this.userRepository`, but ONLY for sessions that reach
     // `autoResumeSessionIds`. A session persisted with `recoveryState:
-    // 'orphaned'` is preserved-but-never-auto-resumed by
+    // 'orphaned'` is kept-but-never-auto-resumed by
     // `initializeSessions()` (it `continue`s before touching
     // killOrphanWorkers or the auto-resume list at all -- see
     // session-initialization-service.ts's early recoveryState check), and
@@ -8621,13 +8621,10 @@ describe('SessionManager', () => {
     // isolates the assertion to precisely the SessionInitializationService
     // wiring this PR adds, with no auto-resume confound.
     //
-    // Issue #1197 Part B added a second, independent caller at the exact
-    // same call site: `sweepSessionProcesses` (the SESSION_ID marker sweep)
-    // also resolves `session.createdBy` via the same injected
-    // `resolveSpawnUsername`, immediately after `killOrphanWorkers` does.
-    // Both helpers resolve independently rather than sharing one resolved
-    // value, so this test now expects the SAME username resolved TWICE
-    // during restart-triggered orphan cleanup for this one session.
+    // An orphaned session gets no pid signal (`killOrphanWorkers` is not
+    // called), so the only resolver call for it is the one by
+    // `sweepSessionProcesses` (the SESSION_ID marker sweep), which must run as
+    // the resolved user.
     it('resolves session.createdBy via the injected userRepository during restart-triggered orphan cleanup', async () => {
       const findByIdCalls: string[] = [];
       const stubUserRepo: UserRepository = {
@@ -8657,15 +8654,19 @@ describe('SessionManager', () => {
         },
       };
 
-      // This test's purpose is exclusively to verify resolveSpawnUsername's
-      // call count/args, not the sweep's own behavior -- inject a no-op fake
-      // so it doesn't also spawn a real subprocess (`sweepOrphanProcesses`
+      // This test verifies resolveSpawnUsername's call count/args and the user
+      // the sweep is handed, not the sweep's own behavior -- inject a recording
+      // fake so it doesn't also spawn a real subprocess (`sweepOrphanProcesses`
       // always spawns one regardless of AUTH_MODE, unlike killOrphanWorkers's
       // cheap in-process non-elevated fallback).
-      const noopSweepOrphanProcessesImpl: typeof sweepOrphanProcesses = async () => ({
-        killedCount: 0,
-        raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
-      });
+      const sweptAs: Array<string | null | undefined> = [];
+      const noopSweepOrphanProcessesImpl: typeof sweepOrphanProcesses = async (_sessionId, username) => {
+        sweptAs.push(username);
+        return {
+          killedCount: 0,
+          raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
+        };
+      };
 
       const module1 = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
       const manager = await module1.SessionManager.create({ sessionRepository: await createTestSessionRepository(),
@@ -8716,9 +8717,8 @@ describe('SessionManager', () => {
 
       // Simulate server restart with the SAME stub userRepository injected.
       // cleanupOrphanProcesses() calls resolveSpawnUsername(session.createdBy)
-      // TWICE for this session -- once via killOrphanWorkers, once via
-      // sweepSessionProcesses (Issue #1197 Part B) -- both of which must
-      // route through this repository.
+      // once for this session, via sweepSessionProcesses, which must route
+      // through this repository.
       mockProcess.markDead(process.pid);
       const module2 = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
       await module2.SessionManager.create({ sessionRepository: await createTestSessionRepository(),
@@ -8734,7 +8734,8 @@ describe('SessionManager', () => {
       });
 
       const callsDuringRestart = findByIdCalls.slice(callsBeforeRestart);
-      expect(callsDuringRestart).toEqual(['user-alice-uuid', 'user-alice-uuid']);
+      expect(callsDuringRestart).toEqual(['user-alice-uuid']);
+      expect(sweptAs).toEqual(['alice']);
     });
   });
 
