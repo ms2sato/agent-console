@@ -226,6 +226,11 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    */
   deliverInitialPromptOnActivation: boolean;
   /**
+   * In memory only: the current activation typed the session's initial prompt into the terminal.
+   * Reset on each activation.
+   */
+  typedInitialPrompt: boolean;
+  /**
    * This worker's model override (agent-surface.md Ruling 3), or `null` when no
    * override is set. A worker's override beats its agent definition's own
    * template default; `null` means "live-read the template's own default"

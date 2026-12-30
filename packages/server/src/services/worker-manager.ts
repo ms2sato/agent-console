@@ -49,6 +49,7 @@ import type {
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
 import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntent } from './startup-intent.js';
+import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
@@ -273,6 +274,23 @@ export interface AgentActivationParams extends WorkerContext {
   createdByUserId?: string;
 }
 
+/** What an agent activation did. */
+export interface AgentActivationResult {
+  /**
+   * The activation started a new conversation where the caller asked for, or the worker stood for, an
+   * earlier one. False when nothing was spawned.
+   */
+  startedNewConversation: boolean;
+}
+
+/** What an unexpected agent exit looked like, for the listener that decides what it means. */
+export interface AgentExit {
+  /** The activation that just ended typed the initial prompt. */
+  typedInitialPrompt: boolean;
+  exitCode: number;
+  signal: string | null;
+}
+
 /**
  * Parameters for activating a terminal worker's PTY.
  */
@@ -302,7 +320,9 @@ export type GlobalActivityCallback = (
 export type PtyExitCallback = (
   sessionId: string,
   workerId: string,
-  reason: ExitReason
+  reason: ExitReason,
+  /** Set for an unexpected exit of an agent worker while the server is not shutting down. */
+  agentExit?: AgentExit
 ) => void;
 
 /**
@@ -347,10 +367,10 @@ export class WorkerManager {
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
   private serverShuttingDown = false;
   /**
-   * Deletions of the MCP token and prompt files that an unexpected exit started
-   * and that have not settled, by worker id. The paths derive from the id, so the
-   * next activation of the same id, also on a new worker object, waits for them
-   * before it writes. No entry ever rejects.
+   * Work that an unexpected exit started and that has not settled, by worker id: the deletion of the
+   * MCP token and prompt files, and what the exit listener adds with `addExitWork`. The paths derive
+   * from the id, so the next activation of the same id, also on a new worker object, waits before it
+   * writes. No entry ever rejects.
    */
   private readonly exitFileCleanups = new Map<string, Promise<void>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
@@ -393,9 +413,24 @@ export class WorkerManager {
      * `spawnPty`.
      */
     private getSpawnRefusal?: (sessionId: string, session: InternalSession) => Error | null,
+    /** Whether a conversation exists on the agent's side. Defaults to "unknown", which changes nothing. */
+    private askConversationExistence: AskConversationExistence = unknownConversationExistence,
   ) {
     this.userMode = userMode;
     this.agentManager = agentManager;
+  }
+
+  /** The unsettled work of an unexpected exit of this worker id, if any. */
+  pendingExitWork(workerId: string): Promise<void> | undefined {
+    return this.exitFileCleanups.get(workerId);
+  }
+
+  /** Make the next activation of this worker id wait for `work` too. `work` must not reject. */
+  addExitWork(workerId: string, work: Promise<void>): void {
+    const combined: Promise<void> = Promise.allSettled([this.exitFileCleanups.get(workerId), work]).then(() => {
+      if (this.exitFileCleanups.get(workerId) === combined) this.exitFileCleanups.delete(workerId);
+    });
+    this.exitFileCleanups.set(workerId, combined);
   }
 
   /**
@@ -478,6 +513,7 @@ export class WorkerManager {
       activityState: 'unknown',
       activityDetector: null,
       postInjectionOutputBytes: 0,
+      typedInitialPrompt: false,
       commandInjected: false,
       commandInjectedAt: null,
       lastOutputAt: null,
@@ -595,10 +631,13 @@ export class WorkerManager {
   async activateAgentWorkerPty(
     worker: InternalAgentWorker,
     params: AgentActivationParams
-  ): Promise<void> {
+  ): Promise<AgentActivationResult> {
     // Before the check below, so that no await separates it from what follows.
     const exitCleanup = this.exitFileCleanups.get(worker.id);
     if (exitCleanup) await exitCleanup;
+
+    // Also before the check: the question takes long.
+    const conversationAbsent = await this.isConversationToContinueAbsent(worker, params);
 
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
@@ -606,12 +645,25 @@ export class WorkerManager {
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Agent worker PTY already active, skipping activation'
       );
-      return;
+      return { startedNewConversation: false };
     }
 
     const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
     let startupIntent = params.startupIntent;
     let initialPrompt = params.initialPrompt;
+    const freshStartMarked = isFreshStartSdkSessionId(worker.sdkSessionId);
+
+    // Nothing to continue: start the agent under the same id. Whether the initial
+    // prompt goes with it is a separate question, answered by the session's own
+    // prompt state alone.
+    if (conversationAbsent) {
+      startupIntent = resolveStartupIntent('fresh', {
+        deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
+        initialPrompt: params.session.initialPrompt,
+        initialPromptDelivered: params.session.initialPromptDelivered,
+      });
+      initialPrompt = startupIntent === 'deliver-initial-prompt' ? params.session.initialPrompt : undefined;
+    }
 
     // Fresh-start sentinel (converted session): the worker must start a NEW
     // conversation, whatever the caller resolved. Resume-style callers resolve
@@ -622,7 +674,7 @@ export class WorkerManager {
     // empty string is a specified value and is kept. The mint step below
     // renders a new id instead of the sentinel (the effective intent is never
     // 'continue' here), so it never reaches a rendered command.
-    if (isFreshStartSdkSessionId(worker.sdkSessionId)) {
+    if (freshStartMarked) {
       const promptNotHanded = params.initialPrompt === undefined || params.initialPrompt === null;
       startupIntent = resolveStartupIntent('fresh', {
         deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
@@ -773,7 +825,9 @@ export class WorkerManager {
       // caller's persistSession() call after this method returns is what
       // durably writes the mint -- there is no separate persist call inside
       // this method.
-      const sdkSessionId = startupIntent !== 'continue' ? crypto.randomUUID() : worker.sdkSessionId;
+      // An absent conversation keeps its id: the agent never began it.
+      const mintsConversationId = startupIntent !== 'continue' && !conversationAbsent;
+      const sdkSessionId = mintsConversationId ? crypto.randomUUID() : worker.sdkSessionId;
       if (isFreshStartSdkSessionId(sdkSessionId)) {
         throw new Error(`Refusing to render the fresh-start sentinel as a conversation id (worker ${worker.id})`);
       }
@@ -996,6 +1050,9 @@ export class WorkerManager {
 
       worker.pty = ptyProcess;
       worker.sdkSessionId = sdkSessionId;
+      // A new conversation that did not get the prompt ends the obligation to deliver it.
+      if (mintsConversationId && promptFilePath === undefined) worker.deliverInitialPromptOnActivation = false;
+      worker.typedInitialPrompt = false;
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
@@ -1027,6 +1084,18 @@ export class WorkerManager {
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
       this.notifyPtyAttached(sessionId, worker.id);
+      if (conversationAbsent && startupIntent !== 'deliver-initial-prompt' && params.session.initialPrompt?.trim()) {
+        logger.warn(
+          {
+            event: 'agent_started_fresh_without_prompt',
+            sessionId,
+            workerId: worker.id,
+            reason: params.session.initialPromptDelivered === true ? 'prompt_already_delivered' : 'worker_not_eligible',
+          },
+          'Agent started a new conversation without the initial prompt',
+        );
+      }
+      return { startedNewConversation: conversationAbsent || freshStartMarked };
     } catch (err) {
       if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
         // The restart owns the token and prompt file paths now, and its token
@@ -1230,6 +1299,7 @@ export class WorkerManager {
           // cannot observe actual agent receipt; do not approximate it with
           // activity-pattern heuristics.
           if (worker.promptFile !== null) {
+            worker.typedInitialPrompt = true;
             this.onInitialPromptInjectedCallback?.(sessionId, worker.id);
           }
         } else {
@@ -1388,7 +1458,14 @@ export class WorkerManager {
 
       // Notify listeners about worker exit
       this.globalWorkerExitCallback?.(sessionId, worker.id, exitCode, 'unexpected');
-      this.globalPtyExitCallback?.(sessionId, worker.id, 'unexpected');
+      this.globalPtyExitCallback?.(
+        sessionId,
+        worker.id,
+        'unexpected',
+        worker.type === 'agent' && !this.serverShuttingDown
+          ? { typedInitialPrompt: worker.typedInitialPrompt, exitCode, signal: signalStr }
+          : undefined,
+      );
     });
     if (onExitDisposable) {
       disposables.push({ dispose: () => onExitDisposable.dispose() });
@@ -1668,6 +1745,7 @@ export class WorkerManager {
             activityState: 'unknown',
             activityDetector: null,
             postInjectionOutputBytes: 0,
+            typedInitialPrompt: false,
             commandInjected: false,
             commandInjectedAt: null,
             lastOutputAt: null,
@@ -1887,6 +1965,29 @@ export class WorkerManager {
     } catch (err) {
       logger.warn({ workerId: worker.id, err }, 'The PTY detach callback threw');
     }
+  }
+
+  /**
+   * Ask whether the conversation an activation is about to continue exists on the agent's side.
+   * False, without asking, whenever this activation would not continue a known conversation.
+   */
+  private async isConversationToContinueAbsent(
+    worker: InternalAgentWorker,
+    params: AgentActivationParams,
+  ): Promise<boolean> {
+    if (worker.pty !== null || params.startupIntent !== 'continue') return false;
+    if (worker.sdkSessionId === null || isFreshStartSdkSessionId(worker.sdkSessionId)) return false;
+    const agent = this.agentManager.getAgent(params.agentId) ?? this.agentManager.getDefaultAgent();
+    if (!agent.continueTemplate) return false;
+    const answer = await this.askConversationExistence({
+      agentId: agent.id,
+      sessionId: params.sessionId,
+      conversationId: worker.sdkSessionId,
+      username: params.username,
+      cwd: params.locationPath,
+      repositoryEnvVars: params.repositoryEnvVars,
+    });
+    return answer === 'absent';
   }
 
   /**

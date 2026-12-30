@@ -11,6 +11,7 @@ import type { InternalProcessPtyNotification, PtyNotificationParams } from '../l
 import { rootLogger } from '../lib/logger.js';
 import { SessionManager } from '../services/session-manager.js';
 import { InterSessionMessageService } from '../services/inter-session-message-service.js';
+import { unknownConversationExistence } from '../services/agents/conversation-existence.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
@@ -405,6 +406,15 @@ describe('AppContext', () => {
         if (originalHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
         else process.env.AGENT_CONSOLE_HOME = originalHome;
         await rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it('gives the session manager the reader of the agent\'s conversation record', async () => {
+      const context = await createAppContext({ dbPath: ':memory:' });
+      try {
+        expect(context.sessionManager['askConversationExistence']).not.toBe(unknownConversationExistence);
+      } finally {
+        await shutdownAppContext(context);
       }
     });
 

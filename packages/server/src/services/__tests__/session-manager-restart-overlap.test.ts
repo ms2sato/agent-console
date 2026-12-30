@@ -67,7 +67,7 @@ async function restartStopped(sessionId: string, workerId: string) {
       stopped = true;
       await hold.stop();
     }
-    await original(worker, params);
+    return original(worker, params);
   });
   const restart = h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
   restart.catch(() => {});

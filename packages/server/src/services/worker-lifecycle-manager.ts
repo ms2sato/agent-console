@@ -744,6 +744,10 @@ export class WorkerLifecycleManager {
     branch?: string,
     beforeKill?: BeforeAgentWorkerKill
   ): Promise<Worker | null> {
+    // The startup intent below reads the prompt state that an agent exit may still be deciding.
+    const exitWork = this.deps.workerManager.pendingExitWork(workerId);
+    if (exitWork) await exitWork;
+
     const session = this.deps.getSession(sessionId);
     if (!session) return null;
 
@@ -1432,6 +1436,8 @@ export class WorkerLifecycleManager {
       revived: false,
       createdByUserId: currentSession.createdBy,
     });
+    // The activation may have set the new conversation id and ended the prompt obligation.
+    await this.deps.persistSession(currentSession);
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
@@ -1791,8 +1797,6 @@ export class WorkerLifecycleManager {
     }
 
     // If PTY is already active, return as-is (normal browser reload case)
-    // Read before the activation below, which replaces the fresh-start sentinel with a real id.
-    const freshConversation = existingWorker.type === 'agent' && isFreshStartSdkSessionId(existingWorker.sdkSessionId);
     if (existingWorker.pty) {
       return { success: true, worker: existingWorker, wasRestored: false };
     }
@@ -1818,6 +1822,7 @@ export class WorkerLifecycleManager {
 
     // Activate PTY for the worker
     const resolver = this.deps.getPathResolver(session);
+    let freshConversation = false;
     try {
       const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
       const repositoryId = session.type === 'worktree' ? session.repositoryId : undefined;
@@ -1832,7 +1837,7 @@ export class WorkerLifecycleManager {
           initialPrompt: session.initialPrompt,
           initialPromptDelivered: session.initialPromptDelivered,
         });
-        await this.deps.workerManager.activateAgentWorkerPty(existingWorker, {
+        const activation = await this.deps.workerManager.activateAgentWorkerPty(existingWorker, {
           session,
           sessionId,
           locationPath: session.locationPath,
@@ -1853,6 +1858,7 @@ export class WorkerLifecycleManager {
           createdByUserId: session.createdBy,
           isSuperseded,
         });
+        freshConversation = activation.startedNewConversation;
       } else {
         await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
           session,
