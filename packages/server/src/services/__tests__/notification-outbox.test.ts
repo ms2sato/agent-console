@@ -169,6 +169,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
     const manager: SessionManager = await module.SessionManager.create({
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
+      // No test here is about the orphan sweep, and the real one scans the host's /proc for every session in
+      // the database, which is slow enough to time these tests out.
+      sweepOrphanProcessesImpl: async () => ({ killedCount: 0, raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false } }),
       ...(opts.repository ? { deferredNotificationRepository: opts.repository } : {}),
       userMode: new SingleUserMode(
         {
