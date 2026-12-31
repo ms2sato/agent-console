@@ -739,6 +739,7 @@ describe('SessionOwnershipConversionService', () => {
           isDeleting: () => false,
           isPausing: () => false,
           isConverting: (id) => lifecycleLocks.has(id),
+          isWorkerRemovedFromLiveSession: () => false,
         },
         undefined, null, undefined, undefined, undefined,
         {

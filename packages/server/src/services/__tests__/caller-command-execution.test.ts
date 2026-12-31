@@ -21,7 +21,7 @@ import { getConfigDir } from '../../lib/config.js';
 import { GitError } from '../../lib/git.js';
 import { serverConfig, resolveAsrtCliPath } from '../../lib/server-config.js';
 import { buildAsrtSandboxConfig, resolveSrtConfigScratchDirForUid } from '../embedded-agent-sandbox-runtime.js';
-import { resolveSandboxConfigScratchDir } from '../../lib/sandbox-config-file.js';
+import { resolveSandboxConfigScratchDir, writeSandboxConfigFile } from '../../lib/sandbox-config-file.js';
 import * as osUserLookup from '../os-user-lookup.js';
 import type { OsUserInfo } from '../os-user-lookup.js';
 import type { EmbeddedAgentSandboxResolution } from '@agent-console/shared';
@@ -802,6 +802,106 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(result).toBe(fakeResult);
     expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
   });
+});
+
+describe('spawnCallerCommand: beforeSpawn', () => {
+  const sandboxConfigsDir = `${TEST_CONFIG_DIR}/sandbox-configs`;
+  const configFiles = (): string[] => fs.readdirSync(sandboxConfigsDir) as string[];
+
+  beforeEach(() => {
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  const paths = [
+    { name: 'plain, direct user', sandboxed: false, elevated: false },
+    { name: 'sandboxed, direct user', sandboxed: true, elevated: false },
+    { name: 'plain, elevated user', sandboxed: false, elevated: true },
+    { name: 'sandboxed, elevated user', sandboxed: true, elevated: true },
+  ];
+
+  /** Runs the gateway on one path, recording the order of the config write, `beforeSpawn` and the spawn. */
+  async function run(
+    path: (typeof paths)[number],
+    beforeSpawn: ((events: string[]) => void) | undefined,
+  ): Promise<{ events: string[]; error: unknown }> {
+    const events: string[] = [];
+    const spawnAsUserImpl = (): SpawnAsUserResult => {
+      events.push('spawn');
+      return toSpawnAsUserResult({
+        subprocess: fakeSubprocess(),
+        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+      });
+    };
+    const invoke = () =>
+      spawnCallerCommand(
+        { username: path.elevated ? 'alice-multiuser-test' : null, command: 'echo hi', cwd: '/some/worktree' },
+        { ...TEST_CONTEXT, sandboxConfig: path.sandboxed ? resolvedSandboxConfig({ enabled: true }) : null },
+        spawnAsUserImpl,
+        {
+          gitImpl: plainCloneGitImpl('/some/worktree'),
+          lookupOsUserImpl: async () => ({ uid: 4242, homeDir: '/home/alice-multiuser-test' }),
+          writeSandboxConfigFileImpl: async (config) => {
+            const filePath = await writeSandboxConfigFile(config);
+            events.push('config-written');
+            return filePath;
+          },
+          ...(beforeSpawn ? { beforeSpawn: () => beforeSpawn(events) } : {}),
+        },
+      );
+    let error: unknown;
+    try {
+      await (path.elevated ? withMultiUser(invoke) : invoke());
+    } catch (caught) {
+      error = caught;
+    }
+    return { events, error };
+  }
+
+  for (const path of paths) {
+    const prepared = path.sandboxed ? ['config-written'] : [];
+
+    // Catches: the call removed or skipped on this path, its error wrapped or
+    // swallowed, and a refused command leaving its sandbox config file behind.
+    it(`${path.name}: a throw stops the spawn, reaches the caller as is and leaves no config file`, async () => {
+      const refusal = new Error('refused');
+      let filesAtRefusal: string[] = [];
+
+      const { events, error } = await run(path, (log) => {
+        log.push('beforeSpawn');
+        if (path.sandboxed) filesAtRefusal = configFiles();
+        throw refusal;
+      });
+
+      expect(error).toBe(refusal);
+      expect(events).toEqual([...prepared, 'beforeSpawn']);
+      expect(filesAtRefusal).toHaveLength(path.sandboxed ? 1 : 0);
+      if (path.sandboxed) expect(configFiles()).toHaveLength(0);
+    });
+
+    // Catches: the call moved ahead of the preparation, or an await added
+    // between it and the spawn (the queued microtask would run first).
+    it(`${path.name}: is called after the preparation, with nothing awaited before the spawn`, async () => {
+      const { events, error } = await run(path, (log) => {
+        log.push('beforeSpawn');
+        queueMicrotask(() => log.push('microtask'));
+      });
+
+      expect(error).toBeUndefined();
+      expect(events).toEqual([...prepared, 'beforeSpawn', 'spawn', 'microtask']);
+    });
+
+    // Catches: the gateway requiring `beforeSpawn` in order to spawn.
+    it(`${path.name}: spawns as before when not given`, async () => {
+      const { events, error } = await run(path, undefined);
+
+      expect(error).toBeUndefined();
+      expect(events).toEqual([...prepared, 'spawn']);
+    });
+  }
 });
 
 describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2353 CodeRabbit review)', () => {

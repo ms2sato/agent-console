@@ -1,5 +1,7 @@
 import { unresolvedSandboxResolution, type ConditionalWakeupInfo } from '@agent-console/shared';
 import type { FileSink, Subprocess } from 'bun';
+import * as path from 'path';
+import { checkFolder, type FolderChecker } from '../lib/folder-check.js';
 import { createLogger } from '../lib/logger.js';
 import {
   spawnAsUser,
@@ -65,6 +67,11 @@ export interface ConditionalWakeupSessionManager extends EmbeddedToolPolicySessi
   isPausing(sessionId: string): boolean;
   /** Whether an ownership conversion holds the session's lifecycle lock. */
   isConverting(sessionId: string): boolean;
+  /**
+   * `SessionManager.isWorkerRemovedFromLiveSession`: false in every state
+   * where the worker merely looks absent.
+   */
+  isWorkerRemovedFromLiveSession(sessionId: string, workerId: string): boolean;
 }
 
 /**
@@ -91,6 +98,16 @@ export type CurrentSessionOwner = { resolved: true; username: string | null } | 
 
 export const LOST_WAKEUP_MESSAGE =
   'This conditional wakeup could not be restored after the server restarted. Create it again if you still need it.';
+
+export const MISSING_FOLDER_WAKEUP_MESSAGE =
+  "Conditional wakeup cancelled: The session's working directory no longer exists. " +
+  'Create a new conditional wakeup once it is available again.';
+
+/** How long the working directory must keep being missing before it is reported. */
+export const FOLDER_MISSING_CONFIRM_MS = 60_000;
+
+/** Thrown in place of a spawn whose worker was removed while the check was being prepared. */
+class WorkerRemovedBeforeSpawnError extends Error {}
 
 /**
  * Read every chunk from `stream` and discard it. Returns when the stream
@@ -189,7 +206,7 @@ export const MAX_WAKEUPS_PER_SESSION = 20;
 /**
  * SIGTERM grace before escalating to SIGKILL while terminating a
  * condition-check's whole process tree. Overridable via the
- * constructor's `processTreeOpts` for test speed.
+ * constructor's `options` for test speed.
  */
 export const PROCESS_TREE_SIGTERM_GRACE_MS = 2_000;
 
@@ -198,7 +215,7 @@ export const PROCESS_TREE_SIGTERM_GRACE_MS = 2_000;
  * exited (the accepted bound is "seconds to tens of seconds"). If the tree is
  * not confirmed gone within this, `terminateProcessTree` resolves `false`;
  * the caller must treat that as "not confirmed", never as "confirmed gone".
- * Overridable via the constructor's `processTreeOpts` for test speed.
+ * Overridable via the constructor's `options` for test speed.
  */
 export const PROCESS_TREE_TERMINATION_BOUND_MS = 15_000;
 
@@ -274,6 +291,11 @@ interface StoredWakeup {
   /** Set while the owning session is paused. */
   suspended?: { at: string; timeoutRemainingMs?: number };
   /**
+   * When the current unbroken run of "working directory missing" answers
+   * began (ms since epoch). In memory only.
+   */
+  folderMissingSince?: number;
+  /**
    * OS username under which `conditionScript` should be spawned in
    * multi-user mode. `null` / `undefined` (or `AUTH_MODE !== 'multi-user'`,
    * or same-as-server-user) bypasses elevation -- single-user behaviour
@@ -343,6 +365,7 @@ export class ConditionalWakeupManager {
   /** DI-overridable timing for `terminateProcessTree`; see the exported constants' own doc comments. */
   private processTreeSigtermGraceMs: number;
   private processTreeTerminationBoundMs: number;
+  private checkFolder: FolderChecker;
 
   constructor(
     onWakeup: ConditionalWakeupListener,
@@ -367,16 +390,15 @@ export class ConditionalWakeupManager {
     resolveEmbeddedAgentSandboxConfigFn: typeof resolveEmbeddedAgentSandboxConfig = resolveEmbeddedAgentSandboxConfig,
     spawnCallerCommandDeps: SpawnCallerCommandDeps = {},
     /**
-     * DI seam for the process-tree-termination machinery:
-     * the elevated-exec implementation plus the two timing constants.
-     * Grouped into one trailing options object (rather than three more
-     * positional parameters) since production never needs to override any
-     * of them and only tests shrink the timing for speed.
+     * DI seams that production never overrides, grouped into one trailing
+     * object: the elevated-exec implementation and the two timing constants of
+     * process-tree termination, and the working-directory check.
      */
-    processTreeOpts: {
+    options: {
       runAsUserImpl?: typeof runAsUser;
       sigtermGraceMs?: number;
       terminationBoundMs?: number;
+      checkFolder?: FolderChecker;
     } = {},
     /** Without one the wakeups are held in memory only (tests). */
     repository: ConditionalWakeupRepository | null = null,
@@ -388,9 +410,10 @@ export class ConditionalWakeupManager {
     this.repositoryManager = repositoryManager;
     this.resolveEmbeddedAgentSandboxConfigFn = resolveEmbeddedAgentSandboxConfigFn;
     this.spawnCallerCommandDeps = spawnCallerCommandDeps;
-    this.runAsUserImpl = processTreeOpts.runAsUserImpl ?? runAsUser;
-    this.processTreeSigtermGraceMs = processTreeOpts.sigtermGraceMs ?? PROCESS_TREE_SIGTERM_GRACE_MS;
-    this.processTreeTerminationBoundMs = processTreeOpts.terminationBoundMs ?? PROCESS_TREE_TERMINATION_BOUND_MS;
+    this.runAsUserImpl = options.runAsUserImpl ?? runAsUser;
+    this.processTreeSigtermGraceMs = options.sigtermGraceMs ?? PROCESS_TREE_SIGTERM_GRACE_MS;
+    this.processTreeTerminationBoundMs = options.terminationBoundMs ?? PROCESS_TREE_TERMINATION_BOUND_MS;
+    this.checkFolder = options.checkFolder ?? checkFolder;
   }
 
   /**
@@ -779,6 +802,7 @@ export class ConditionalWakeupManager {
   private markSuspended(stored: StoredWakeup, timeoutRemainingMs: number | undefined): void {
     const at = new Date().toISOString();
     stored.suspended = { at, timeoutRemainingMs };
+    stored.folderMissingSince = undefined;
     stored.info.status = 'suspended';
     stored.info.suspendedAt = at;
   }
@@ -1280,6 +1304,15 @@ export class ConditionalWakeupManager {
       return;
     }
 
+    if (this.isWorkerRemoved(stored)) {
+      await this.removeWakeupOfRemovedWorker(wakeupId, stored);
+      return;
+    }
+
+    if (this.isSessionLeaving(stored.info.sessionId)) {
+      return;
+    }
+
     // Prevent race condition: skip if already checking
     if (stored.checking) {
       return;
@@ -1301,6 +1334,27 @@ export class ConditionalWakeupManager {
       // policy rather than the earlier "no policy" placeholder.
       const session = this.sessionManager?.getSession(stored.info.sessionId);
 
+      if (session) {
+        const folderMissing = await this.isFolderMissing(session.locationPath);
+        // The worker, the session and the wakeup may all have changed meanwhile.
+        if (!this.isCurrentCheck(wakeupId, stored, epoch)) return;
+        if (this.isWorkerRemoved(stored)) {
+          await this.removeWakeupOfRemovedWorker(wakeupId, stored);
+          return;
+        }
+        if (this.isSessionLeaving(stored.info.sessionId)) return;
+        if (folderMissing) {
+          // The script is not run: the condition counts as not met.
+          if (stored.folderMissingSince === undefined) {
+            stored.folderMissingSince = Date.now();
+          } else if (Date.now() - stored.folderMissingSince >= FOLDER_MISSING_CONFIRM_MS) {
+            await this.completeWakeupWithoutFolder(wakeupId, stored);
+          }
+          return;
+        }
+        stored.folderMissingSince = undefined;
+      }
+
       // Route the condition-script spawn through the caller-command gateway
       // which in turn calls `spawnAsUser` so multi-user mode
       // elevates the child to the requesting OS user. When
@@ -1314,23 +1368,9 @@ export class ConditionalWakeupManager {
       );
 
       // Guard A: `resolveCallerContext` just awaited `resolveSpawnUsername`
-      // / the sandbox-config resolver, and a delete or suspend that landed
-      // during that window bumped `epoch` (suspend) or removed this id
-      // from `this.wakeups` entirely (delete) -- neither case was caught
-      // by the start-of-function checks above, which read `stored` before
-      // the await. Re-fetch by id (never trust the closed-over `stored`
-      // reference, which would still point at a now-detached record) and
-      // require the SAME record, `status === 'running'`, and the SAME
-      // epoch before paying for a spawn at all. A refusal here is
-      // indistinguishable from "this check never happened" -- exactly
-      // right for a wakeup the caller no longer wants checked.
-      const freshBeforeSpawn = this.wakeups.get(wakeupId);
-      if (
-        !freshBeforeSpawn ||
-        freshBeforeSpawn !== stored ||
-        freshBeforeSpawn.info.status !== 'running' ||
-        freshBeforeSpawn.epoch !== epoch
-      ) {
+      // / the sandbox-config resolver, and a delete or suspend may have landed
+      // during that window. Check again before paying for a spawn at all.
+      if (!this.isCurrentCheck(wakeupId, stored, epoch)) {
         return;
       }
 
@@ -1353,7 +1393,13 @@ export class ConditionalWakeupManager {
         },
         context,
         this.spawnAsUserFn,
-        this.spawnCallerCommandDeps,
+        {
+          ...this.spawnCallerCommandDeps,
+          // The worker may have been removed while the sandbox was prepared.
+          beforeSpawn: () => {
+            if (this.isWorkerRemoved(stored)) throw new WorkerRemovedBeforeSpawnError();
+          },
+        },
       );
 
       // Guard B: `spawnCallerCommand` itself awaited the ASRT sandbox-prep
@@ -1365,13 +1411,7 @@ export class ConditionalWakeupManager {
       // ordering) and close its stdin via `endStdinSafely`, but never
       // touch `stored.currentProcess` or any other field on the (now
       // stale, or altogether different) record.
-      const freshAfterSpawn = this.wakeups.get(wakeupId);
-      if (
-        !freshAfterSpawn ||
-        freshAfterSpawn !== stored ||
-        freshAfterSpawn.info.status !== 'running' ||
-        freshAfterSpawn.epoch !== epoch
-      ) {
+      if (!this.isCurrentCheck(wakeupId, stored, epoch)) {
         subprocess.kill();
         endStdinSafely(stdin);
         return;
@@ -1487,6 +1527,12 @@ export class ConditionalWakeupManager {
       }
       // For non-zero exit, just continue silent polling
     } catch (error) {
+      if (error instanceof WorkerRemovedBeforeSpawnError) {
+        if (this.wakeups.get(wakeupId) === stored) {
+          await this.removeWakeupOfRemovedWorker(wakeupId, stored);
+        }
+        return;
+      }
       // The Bash permission gate refused this check's conditionScript (a
       // matched deny/ask rule, or an unresolved settings.json policy), OR
       // the ASRT OS-level sandbox wrap could not be prepared
@@ -1530,6 +1576,50 @@ export class ConditionalWakeupManager {
     }
   }
 
+  /**
+   * Whether `stored` is still the running wakeup a check of `epoch` began on.
+   * Looked up by id: a deleted wakeup's record stays reachable by reference.
+   */
+  private isCurrentCheck(wakeupId: string, stored: StoredWakeup, epoch: number): boolean {
+    return this.wakeups.get(wakeupId) === stored && stored.info.status === 'running' && stored.epoch === epoch;
+  }
+
+  private isWorkerRemoved(stored: StoredWakeup): boolean {
+    const { sessionId, workerId } = stored.info;
+    return this.sessionManager?.isWorkerRemovedFromLiveSession(sessionId, workerId) ?? false;
+  }
+
+  /** Whether the session is being paused, deleted or converted. */
+  private isSessionLeaving(sessionId: string): boolean {
+    const sessions = this.sessionManager;
+    if (!sessions) return false;
+    return sessions.isPausing(sessionId) || sessions.isDeleting(sessionId) || sessions.isConverting(sessionId);
+  }
+
+  /**
+   * A missing folder counts only while its parent can be seen: without the
+   * parent, a disk may simply not be mounted.
+   */
+  private async isFolderMissing(folder: string): Promise<boolean> {
+    if ((await this.checkFolder(folder)).outcome !== 'missing') return false;
+    return (await this.checkFolder(path.dirname(folder))).outcome === 'ok';
+  }
+
+  /** There is nobody left to tell, so no notification is sent. */
+  private async removeWakeupOfRemovedWorker(wakeupId: string, stored: StoredWakeup): Promise<void> {
+    const { sessionId, workerId } = stored.info;
+    logger.warn({ wakeupId, sessionId, workerId }, 'Worker of a conditional wakeup was removed; deleting the wakeup');
+    stored.info.status = 'cancelled';
+    const cleanup = this.detachWakeup(wakeupId, stored);
+    await Promise.all([this.deleteRow(wakeupId), cleanup]);
+  }
+
+  private async completeWakeupWithoutFolder(wakeupId: string, stored: StoredWakeup): Promise<void> {
+    stored.info.status = 'completed_blocked';
+    await this.finishWakeup(wakeupId, stored, MISSING_FOLDER_WAKEUP_MESSAGE);
+    logger.info({ wakeupId }, 'Conditional wakeup cancelled: the session working directory is missing');
+  }
+
   private async handleTimeout(wakeupId: string): Promise<void> {
     const stored = this.wakeups.get(wakeupId);
     if (!stored || stored.info.status !== 'running') {
@@ -1564,16 +1654,22 @@ export class ConditionalWakeupManager {
   }
 
   /**
-   * Leave the map at once (so nothing completes twice), record the notification,
-   * and only then delete the row.
+   * Leave the map at once (so nothing completes twice). The returned promise
+   * settles when the process tree cleanup does.
    */
-  private async finishWakeup(wakeupId: string, stored: StoredWakeup, notificationMessage: string): Promise<void> {
+  private detachWakeup(wakeupId: string, stored: StoredWakeup): Promise<void> {
     const cleanup = this.cleanupWakeupResources(wakeupId, stored);
     this.wakeups.delete(wakeupId);
     const draining = { sessionId: stored.info.sessionId, done: cleanup };
     this.draining.add(draining);
     void cleanup.finally(() => this.draining.delete(draining));
     this.countChanged(stored.info.sessionId);
+    return cleanup;
+  }
+
+  /** Detach, record the notification, and only then delete the row. */
+  private async finishWakeup(wakeupId: string, stored: StoredWakeup, notificationMessage: string): Promise<void> {
+    const cleanup = this.detachWakeup(wakeupId, stored);
 
     const outcome = await this.deliver({ ...stored.info, notificationMessage });
     if (outcome !== 'retry') {

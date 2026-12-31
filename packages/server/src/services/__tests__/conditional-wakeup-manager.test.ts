@@ -38,6 +38,7 @@ function fakePolicyManagers(opts: {
       isDeleting: () => false,
       isPausing: () => false,
       isConverting: () => false,
+      isWorkerRemovedFromLiveSession: () => false,
     },
     repositoryManager: { getRepository: (id) => repositories[id] },
   };
@@ -3215,8 +3216,13 @@ describe('ConditionalWakeupManager', () => {
           // gitDirs])` pending, rather than depending on `spawnAsUserFn`'s
           // own pending promise to create the race window.
           const gitDirsReady = createDeferred<void>();
+          const preparationEntered = createDeferred<void>();
+          const gitImpl = deferredPlainCloneGitImpl(cwd, gitDirsReady.promise);
           const spawnCallerCommandDeps: SpawnCallerCommandDeps = {
-            gitImpl: deferredPlainCloneGitImpl(cwd, gitDirsReady.promise),
+            gitImpl: (...args) => {
+              preparationEntered.resolve();
+              return gitImpl(...args);
+            },
           };
 
           let killCalls = 0;
@@ -3285,10 +3291,7 @@ describe('ConditionalWakeupManager', () => {
             // ASRT-wrap preparation await -- held open by `gitDirsReady`,
             // never on `spawnAsUserFn` itself.
             const checkPromise = elevatedManager['checkCondition'](wakeup.id);
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
+            await preparationEntered.promise;
 
             // Delete WHILE the ASRT-wrap preparation itself is still in
             // flight -- before `spawnAsUserFn` has even been reached.
