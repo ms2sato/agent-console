@@ -44,6 +44,7 @@ import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
 import { ValidationError, SessionDeletingError, SessionPausingError, WorkerRestartInProgressError } from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import {
   validateEmbeddedAgentParameterOverride,
@@ -1904,7 +1905,9 @@ export class WorkerLifecycleManager {
       return {
         success: false,
         errorCode: 'ACTIVATION_FAILED',
-        message: 'Failed to start process. Check permissions and system resources.',
+        message: err instanceof TemplateExpansionError
+          ? err.message
+          : 'Failed to start process. Check permissions and system resources.',
       };
     }
 

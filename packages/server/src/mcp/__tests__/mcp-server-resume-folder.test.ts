@@ -1,5 +1,6 @@
 /**
- * `resume_session` when the folder of the paused target is not available. Only
+ * `resume_session` when the paused target does not come back: its folder is not
+ * available, its agent command is refused, or its terminal cannot start. Only
  * what that call reads is real; the other `createMcpApp` dependencies are left
  * out.
  */
@@ -25,11 +26,12 @@ const CONFIG_DIR = '/test/config-resume-folder';
 
 type McpDependencies = Parameters<typeof createMcpApp>[0];
 
-describe('resume_session: the folder of the paused target is not available', () => {
+describe('resume_session: the paused target does not come back', () => {
   const ptyFactory = createMockPtyFactory();
   let jobQueue: JobQueue;
   let sessionManager: SessionManager;
   let folderCheck: FolderCheck;
+  let agentManager: AgentManager;
 
   beforeEach(async () => {
     await closeDatabase();
@@ -42,12 +44,13 @@ describe('resume_session: the folder of the paused target is not available', () 
     resetGitMocks();
     ptyFactory.reset();
     folderCheck = { outcome: 'ok' };
+    agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
     sessionManager = await SessionManager.create({
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       checkFolder: async () => folderCheck,
       sessionRepository: new JsonSessionRepository(`${CONFIG_DIR}/sessions.json`),
       jobQueue,
-      agentManager: await AgentManager.create(new SqliteAgentRepository(getDatabase())),
+      agentManager,
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: repositoryLookupFromSlug(async () => 'test-repo'),
       repositoryEnvLookup: { getRepositoryInfo: () => undefined, getWorktreeIndexNumber: async () => 0 },
@@ -62,16 +65,36 @@ describe('resume_session: the folder of the paused target is not available', () 
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function createSession(worktreeId: string, parentSessionId?: string): Promise<string> {
+  async function createSession(
+    worktreeId: string,
+    parentSessionId?: string,
+    agentId = 'claude-code-builtin',
+  ): Promise<string> {
     const session = await sessionManager.createSession({
       type: 'worktree',
       locationPath: '/test/repo',
       repositoryId: 'repo-1',
       worktreeId,
-      agentId: 'claude-code-builtin',
+      agentId,
       parentSessionId,
     });
     return session.id;
+  }
+
+  async function resumeAsParent(parentId: string, childId: string) {
+    const repositoryManager: Partial<McpDependencies['repositoryManager']> = { getRepository: () => undefined };
+    const app = createMcpApp({
+      sessionManager,
+      repositoryManager: repositoryManager as McpDependencies['repositoryManager'],
+      mcpAuthMode: 'off',
+    } as Partial<McpDependencies> as McpDependencies);
+    const mcpSessionId = await initializeMcp(app);
+    return callTool(app, mcpSessionId, 'resume_session', { sessionId: childId, fromSessionId: parentId }, 2);
+  }
+
+  async function expectStillPaused(childId: string): Promise<void> {
+    expect(sessionManager.getSession(childId)).toBeUndefined();
+    expect((await sessionManager.getAllPausedSessions()).map((s) => s.id)).toEqual([childId]);
   }
 
   for (const [folder, message] of [
@@ -87,25 +110,48 @@ describe('resume_session: the folder of the paused target is not available', () 
       await sessionManager.pauseSession(childId);
       folderCheck = folder;
 
-      const repositoryManager: Partial<McpDependencies['repositoryManager']> = { getRepository: () => undefined };
-      const app = createMcpApp({
-        sessionManager,
-        repositoryManager: repositoryManager as McpDependencies['repositoryManager'],
-        mcpAuthMode: 'off',
-      } as Partial<McpDependencies> as McpDependencies);
-      const mcpSessionId = await initializeMcp(app);
-
-      const response = await callTool(
-        app,
-        mcpSessionId,
-        'resume_session',
-        { sessionId: childId, fromSessionId: parentId },
-        2,
-      );
+      const response = await resumeAsParent(parentId, childId);
 
       expect(response.result?.isError).toBe(true);
       expect((parseToolResult(response) as { error: string }).error).toBe(message);
       expect(sessionManager.getSession(childId)).toBeUndefined();
     });
   }
+
+  it('answers an error result with the refusal sentence when the agent command is refused', async () => {
+    // The refused value is in the continue template only, so creation succeeds.
+    const agent = await agentManager.registerAgent({
+      name: 'refused-on-continue',
+      commandTemplate: 'run {{prompt}}',
+      continueTemplate: 'run {{extra:a\tb}}',
+    });
+    const parentId = await createSession('main');
+    const childId = await createSession('feature', parentId, agent.id);
+    await sessionManager.pauseSession(childId);
+
+    const response = await resumeAsParent(parentId, childId);
+
+    expect(response.result?.isError).toBe(true);
+    expect((parseToolResult(response) as { error: string }).error).toBe(
+      'The value of extra contains a control character and cannot be used in the agent command.',
+    );
+    await expectStillPaused(childId);
+  });
+
+  it('answers an error result with the fixed text when the terminal cannot start', async () => {
+    const parentId = await createSession('main');
+    const childId = await createSession('feature', parentId);
+    await sessionManager.pauseSession(childId);
+    ptyFactory.spawn.mockImplementationOnce(() => {
+      throw new Error('spawn failed at /secret/path');
+    });
+
+    const response = await resumeAsParent(parentId, childId);
+
+    expect(response.result?.isError).toBe(true);
+    expect((parseToolResult(response) as { error: string }).error).toBe(
+      'The session could not be started. See the server log.',
+    );
+    await expectStillPaused(childId);
+  });
 });

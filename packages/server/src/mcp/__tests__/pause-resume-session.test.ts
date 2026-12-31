@@ -207,7 +207,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     osUid: number,
     username: string,
     worktreeId: string,
-    opts: { repositoryId?: string; parentSessionId?: string } = {},
+    opts: { repositoryId?: string; parentSessionId?: string; agentId?: string } = {},
   ): Promise<{ sessionId: string; userId: string; workerId: string }> {
     const owner = await userRepository.upsertByOsUid(osUid, username, `/home/${username}`);
     const repositoryId = opts.repositoryId ?? TEST_REPO_ID;
@@ -218,7 +218,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
         locationPath,
         repositoryId,
         worktreeId,
-        agentId: 'claude-code-builtin',
+        agentId: opts.agentId ?? 'claude-code-builtin',
         parentSessionId: opts.parentSessionId,
       },
       { createdBy: owner.id },
@@ -502,9 +502,63 @@ describe('pause_session / resume_session (MCP tools)', () => {
 
       expect(response.result?.isError).toBe(true);
       const data = parseToolResult(response) as { error: string };
-      expect(data.error).toContain('Failed to resume session');
-      expect(data.error).toContain(child.sessionId);
+      expect(data.error).toBe(`Session not found: ${child.sessionId}`);
       spy.mockRestore();
+    });
+
+    async function resumeAsParent(parentId: string, childId: string): Promise<string> {
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'resume_session',
+        { sessionId: childId, fromSessionId: parentId },
+        nextId++,
+      );
+      expect(response.result?.isError).toBe(true);
+      expect(sessionManager.getSession(childId)).toBeUndefined();
+      return (parseToolResult(response) as { error: string }).error;
+    }
+
+    it('a refused agent command: the refusal message', async () => {
+      const agent = await agentManager.registerAgent({
+        name: 'refused-on-continue',
+        commandTemplate: 'run {{prompt}}',
+        continueTemplate: 'run {{extra:a\tb}}',
+      });
+      const parent = await createWorktreeSession(9221, 'parent-refused', 'main');
+      const child = await createWorktreeSession(9222, 'child-refused', 'feature', {
+        parentSessionId: parent.sessionId,
+        agentId: agent.id,
+      });
+      await sessionManager.pauseSession(child.sessionId);
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'The value of extra contains a control character and cannot be used in the agent command.',
+      );
+    });
+
+    it('a terminal that cannot start: the fixed text', async () => {
+      const parent = await createWorktreeSession(9223, 'parent-failed', 'main');
+      const child = await createWorktreeSession(9224, 'child-failed', 'feature', { parentSessionId: parent.sessionId });
+      await sessionManager.pauseSession(child.sessionId);
+      ptyFactory.spawn.mockImplementationOnce(() => {
+        throw new Error('spawn failed at /secret/path');
+      });
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'The session could not be started. See the server log.',
+      );
+    });
+
+    it('another operation in progress: the fixed text', async () => {
+      const parent = await createWorktreeSession(9225, 'parent-busy', 'main');
+      const child = await createWorktreeSession(9226, 'child-busy', 'feature', { parentSessionId: parent.sessionId });
+      await sessionManager.pauseSession(child.sessionId);
+      expect(sessionManager.acquireSessionLifecycleLock(child.sessionId)).toBe(true);
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'Another operation on this session is in progress. Try again shortly.',
+      );
     });
 
     it('orphaned persisted row: error carrying SessionOrphanedError\'s message', async () => {
