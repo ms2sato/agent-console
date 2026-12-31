@@ -241,7 +241,8 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
-  // Catches: an attach that does not answer "not found" for a marked id (it would start over again and again).
+  // Catches: an attach that does not answer "not found" for a marked id. Without that it starts over in a loop
+  // that never yields, so the run hangs instead of failing.
   it('answers "not found" to an attach while the deletion is running', async () => {
     const { sessionId, agentId } = await sessionWithBoth();
     const spawnsBefore = spawnCount();
@@ -310,6 +311,38 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
   });
 
   const OTHER_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
+
+  // Catches: an embedded source restarted during its deletion, which the check before the kill does not reach.
+  it('answers "not found" to a restart of an embedded worker as a terminal agent requested during its deletion', async () => {
+    const session = await createSession({ createdBy: h.ownerId, embedded: true });
+    const workerId = workerOfType(session, 'embedded-agent').id;
+    const deletion = holdDeletion();
+    const deleted = h.manager.deleteWorker(session.id, workerId);
+    await deletion.reached;
+    const dropped = spyOn(lifecycleDeps().workerOutputFileManager, 'deleteWorkerOutput');
+
+    expect(await h.manager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID)).toBeNull();
+    expect(dropped).not.toHaveBeenCalled();
+    deletion.release();
+    expect(await deleted).toBe(true);
+  });
+
+  // Catches: a deletion during the terminal's start that fails the restart, or leaves the output file it created.
+  it('answers "not found" when the worker is deleted while its terminal is starting after an embedded one', async () => {
+    const session = await createSession({ createdBy: h.ownerId, embedded: true });
+    const workerId = workerOfType(session, 'embedded-agent').id;
+    const spawnsBefore = spawnCount();
+    const held = hold(seams(), 'assertSpawnCwdFn');
+    const restart = h.manager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
+    await held.reached;
+    expect(await h.manager.deleteWorker(session.id, workerId)).toBe(true);
+    held.release();
+
+    expect(await restart).toBeNull();
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(filesOf(workerId)).toEqual([]);
+    expect(outputFilesOf(workerId)).toEqual([]);
+  });
 
   // Catches: a restart path that puts its new worker into the session without looking at the mark again.
   it.each([
