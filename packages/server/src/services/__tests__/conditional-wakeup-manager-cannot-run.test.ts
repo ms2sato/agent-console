@@ -173,10 +173,15 @@ describe('ConditionalWakeupManager: a wakeup that cannot do its job', () => {
       folders = { [CWD]: MISSING };
       await checkAt(id, 30);
       state.removed = true;
+      let asked = 0;
+      duringFolderCheck = () => {
+        asked += 1;
+      };
 
       await checkAt(id, 90);
 
-      // Catches: the folder question coming first.
+      // Catches: no question at the start of the check, or the folder question coming first.
+      expect(asked).toBe(0);
       expect(notices).toEqual([]);
       expect(await rows()).toEqual([]);
     });
@@ -194,7 +199,7 @@ describe('ConditionalWakeupManager: a wakeup that cannot do its job', () => {
 
   describe('states that keep the wakeup', () => {
     it('control: paused: no check runs while suspended, and the wakeup is kept', async () => {
-      // Catches: a suspend that leaves the polling armed, or a suspended wakeup being checked.
+      // Invariant control: a suspended wakeup is not checked, before and after this rule.
       await create();
       manager.suspendWakeupsBySession('s1');
       folders = { [CWD]: MISSING };
@@ -220,7 +225,7 @@ describe('ConditionalWakeupManager: a wakeup that cannot do its job', () => {
     });
 
     it('control: not restored yet: a session that is not live has its wakeup restored suspended', async () => {
-      // Catches: restore dropping, checking or reporting a wakeup whose session is not live.
+      // Invariant control: restore keeps the wakeup of a session that is not live.
       await create();
       await manager.disposeAll();
       state.live = false;
