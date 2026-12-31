@@ -368,7 +368,7 @@ function isReplacedWorker(worker: InternalPtyWorker, params: WorkerContext): boo
   return params.session.workers.get(worker.id) !== worker || params.isRestarting?.() === true;
 }
 
-/** Resolves to null where the activation gave way to a restart of its worker. */
+/** Resolves to null where the activation gave way: to a restart of its worker, or to the worker's removal from the session. */
 export async function nullIfSuperseded<T>(activation: Promise<T>): Promise<T | null> {
   try {
     return await activation;
