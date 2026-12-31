@@ -1374,13 +1374,6 @@ export class ConditionalWakeupManager {
         return;
       }
 
-      // `spawnCallerCommand` awaits the sandbox preparation, so this wrapper is
-      // the last point before the script runs.
-      const spawnUnlessRemoved: SpawnAsUserFn = (opts) => {
-        if (this.isWorkerRemoved(stored)) throw new WorkerRemovedBeforeSpawnError();
-        return this.spawnAsUserFn(opts);
-      };
-
       const { subprocess, stdin, ownsProcessGroup, elevatedGroup } = await spawnCallerCommand(
         {
           username: stored.requestUsername ?? null,
@@ -1399,8 +1392,14 @@ export class ConditionalWakeupManager {
           newProcessGroup: true,
         },
         context,
-        spawnUnlessRemoved,
-        this.spawnCallerCommandDeps,
+        this.spawnAsUserFn,
+        {
+          ...this.spawnCallerCommandDeps,
+          // The worker may have been removed while the sandbox was prepared.
+          beforeSpawn: () => {
+            if (this.isWorkerRemoved(stored)) throw new WorkerRemovedBeforeSpawnError();
+          },
+        },
       );
 
       // Guard B: `spawnCallerCommand` itself awaited the ASRT sandbox-prep
