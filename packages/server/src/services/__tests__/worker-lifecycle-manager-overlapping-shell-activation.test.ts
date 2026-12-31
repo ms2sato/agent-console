@@ -45,35 +45,35 @@ describe('WorkerLifecycleManager: overlapping activations of one shell worker', 
     expect(activated).toHaveBeenCalledTimes(1);
   });
 
-  // Catches: a lazy activation that ignores `spawned: false` and broadcasts a second time.
-  it('announces once when two lazy activations overlap', async () => {
+  // Catches: an attach that ignores `spawned: false` and broadcasts a second time.
+  it('broadcasts the session once when two attaches revive the shell together', async () => {
     const { sessionId, workerId } = await sessionWithStoppedShell();
     const updated = mock(() => {});
     h.manager.setSessionLifecycleCallbacks({ onSessionUpdated: updated });
     const spawnsBefore = spawnCount();
     const hold = holdFirstShellStart();
 
-    const first = h.manager.getAvailableWorker(sessionId, workerId);
+    const first = h.manager.restoreWorker(sessionId, workerId);
     await hold.reached;
-    const second = h.manager.getAvailableWorker(sessionId, workerId);
+    const second = h.manager.restoreWorker(sessionId, workerId);
     await hold.secondCall;
     hold.release();
     const results = await Promise.all([first, second]);
 
     const shell = shellOf(sessionId, workerId);
-    expect(results).toEqual([shell, shell]);
+    expect(results.map((result) => result.success && result.worker)).toEqual([shell, shell]);
     expect(spawnCount()).toBe(spawnsBefore + 1);
     expect(updated).toHaveBeenCalledTimes(1);
   });
 
-  // Catches: a shell branch that lets `ActivationSupersededError` reach the caller.
-  it('hands a waiting lazy activation what runs under the id by then', async () => {
+  // Catches: a shell attach that reports `ActivationSupersededError` as a failure instead of starting over.
+  it('hands a waiting attach what runs under the id by then', async () => {
     const { sessionId, workerId } = await sessionWithStoppedShell();
     const hold = holdFirstShellStart();
 
-    const first = h.manager.getAvailableWorker(sessionId, workerId);
+    const first = h.manager.restoreWorker(sessionId, workerId);
     await hold.reached;
-    const second = h.manager.getAvailableWorker(sessionId, workerId);
+    const second = h.manager.restoreWorker(sessionId, workerId);
     await hold.secondCall;
     const old = shellOf(sessionId, workerId);
     const replacement = { ...old, pty: ptyOfAnotherShell(sessionId) };
@@ -81,9 +81,11 @@ describe('WorkerLifecycleManager: overlapping activations of one shell worker', 
     const spawnsBefore = spawnCount();
     hold.release();
 
-    expect(await second).toBe(replacement);
-    await first;
-    expect(spawnCount()).toBe(spawnsBefore + 1);
+    const waited = await second;
+    expect(waited).toMatchObject({ success: true, wasRestored: false });
+    expect(waited.success && waited.worker).toBe(replacement);
+    expect(await first).toMatchObject({ success: true, wasRestored: false });
+    expect(spawnCount()).toBe(spawnsBefore);
   });
 });
 

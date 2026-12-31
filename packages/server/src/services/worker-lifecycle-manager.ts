@@ -30,12 +30,11 @@ import type { EmbeddedAgentEngineParameterCapabilities } from '@agent-console/sh
 import type {
   InternalAgentWorker,
   InternalWorker,
-  InternalPtyWorker,
   WorkerCallbacks,
 } from './worker-types.js';
 import { isInternalPtyWorker, isStreamWorker } from './worker-types.js';
 import type { InternalSession } from './internal-types.js';
-import { ActivationSupersededError, nullIfSuperseded, type InputOrigin, type WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, type InputOrigin, type WorkerManager } from './worker-manager.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { JobQueue } from '../jobs/index.js';
@@ -495,102 +494,6 @@ export class WorkerLifecycleManager {
   getWorker(sessionId: string, workerId: string): InternalWorker | undefined {
     const session = this.deps.getSession(sessionId);
     return session?.workers.get(workerId);
-  }
-
-  /**
-   * Get a worker that is ready for PTY operations.
-   * If the worker exists but PTY is not activated (after server restart),
-   * this method will activate the PTY before returning the worker.
-   * Returns null if worker doesn't exist or activation fails.
-   */
-  async getAvailableWorker(sessionId: string, workerId: string): Promise<InternalPtyWorker | null> {
-    const session = this.deps.getSession(sessionId);
-    if (!session) return null;
-
-    const worker = session.workers.get(workerId);
-    if (!worker) return null;
-
-    // Non-PTY workers (git-diff, file-viewer, embedded-agent) have no PTY to activate here.
-    if (worker.type === 'git-diff' || worker.type === 'file-viewer' || worker.type === 'embedded-agent') return null;
-
-    // If PTY is already active, return the worker
-    if (worker.pty) {
-      return worker;
-    }
-
-    // PTY is not active - need to activate it
-    // SECURITY: Verify session's locationPath still exists before activating
-    const pathExistsResult = await this.deps.pathExists(session.locationPath);
-    if (!pathExistsResult) {
-      logger.warn({ sessionId, workerId, locationPath: session.locationPath }, 'Cannot activate worker: session path no longer exists');
-      return null;
-    }
-
-    const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
-    const repositoryId = session.type === 'worktree' ? session.repositoryId : undefined;
-    const resolver = this.deps.getPathResolver(session);
-    const username = await this.deps.resolveSpawnUsername(session.createdBy);
-
-    // Activate PTY based on worker type
-    let activation: { spawned: boolean } | null;
-    if (worker.type === 'agent') {
-      const effectiveAgentId = this.resolveEffectiveAgentId(worker.agentId, { sessionId, workerId });
-      // Reviving an already-existing worker (not a fresh start): the
-      // conversation always continues, same as restoreWorker / resume.
-      const startupIntent = resolveStartupIntent('continue', {
-        deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
-        initialPrompt: session.initialPrompt,
-        initialPromptDelivered: session.initialPromptDelivered,
-      });
-      activation = await nullIfSuperseded(this.deps.workerManager.activateAgentWorkerPty(worker, {
-        session,
-        sessionId,
-        locationPath: session.locationPath,
-        repositoryEnvVars,
-        username,
-        resolver,
-        agentId: effectiveAgentId,
-        startupIntent,
-        repositoryId,
-        context: {
-          parentSessionId: session.parentSessionId,
-          parentWorkerId: session.parentWorkerId,
-          templateVars: session.templateVars,
-          // Re-emit the SSH_AUTH_SOCK fallback on lazy activation.
-          sshAuthSockFallback: session.sshAuthSockFallback,
-        },
-        revived: true,
-        createdByUserId: session.createdBy,
-        isRestarting: () => this.isRestartInFlight(sessionId, workerId),
-      }));
-    } else {
-      activation = await nullIfSuperseded(this.deps.workerManager.activateTerminalWorkerPty(worker, {
-        session,
-        sessionId,
-        locationPath: session.locationPath,
-        repositoryEnvVars,
-        username,
-        resolver,
-        revived: true,
-      }));
-    }
-    if (!activation) {
-      // A restart took the worker over: let it settle and hand out what runs then, activating nothing.
-      let running: RestartInFlight | undefined;
-      while ((running = this.restartsInFlight.get(restartKey(sessionId, workerId)))) await running.settled;
-      const current = this.deps.getSession(sessionId)?.workers.get(workerId);
-      return current && isInternalPtyWorker(current) && current.pty ? current : null;
-    }
-    // Whoever started the terminal saves and announces it.
-    if (!activation.spawned) return worker;
-
-    await this.deps.persistSession(session);
-    logger.info({ workerId, sessionId, workerType: worker.type }, 'Worker PTY activated');
-
-    // Broadcast session-updated since activationState may have changed
-    this.deps.getSessionLifecycleCallbacks()?.onSessionUpdated?.(this.deps.toPublicSession(session));
-
-    return worker;
   }
 
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
@@ -1851,7 +1754,7 @@ export class WorkerLifecycleManager {
       if (existingWorker.type === 'agent') {
         const effectiveAgentId = this.resolveEffectiveAgentId(existingWorker.agentId, { sessionId, workerId });
         // Reviving an already-existing worker (not a fresh start): the
-        // conversation always continues, same as getAvailableWorker / resume.
+        // conversation always continues, same as resume.
         const startupIntent = resolveStartupIntent('continue', {
           deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
           initialPrompt: session.initialPrompt,

@@ -28,7 +28,6 @@ import type {
 import type {
   InternalWorker,
   InternalAgentWorker,
-  InternalPtyWorker,
   WorkerCallbacks,
   RestoreInfo,
 } from './worker-types.js';
@@ -3250,15 +3249,6 @@ export class SessionManager {
   /** Get a worker by session and worker ID. */
   getWorker(sessionId: string, workerId: string): InternalWorker | undefined {
     return this.workerLifecycleManager.getWorker(sessionId, workerId);
-  }
-
-  /**
-   * Get a worker that is ready for PTY operations.
-   * Activates PTY if needed (after server restart).
-   */
-  async getAvailableWorker(sessionId: string, workerId: string): Promise<InternalPtyWorker | null> {
-    this.assertNotPausingOrDeleting(sessionId);
-    return this.workerLifecycleManager.getAvailableWorker(sessionId, workerId);
   }
 
   /** Delete a worker from the session. */
