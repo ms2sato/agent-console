@@ -100,7 +100,8 @@ import {
   isValidSlug,
   resolveSessionScopePayload,
 } from '../lib/session-data-path.js';
-import { RepositoryNotFoundError, ValidationError } from '../lib/errors.js';
+import { ApiError, RepositoryNotFoundError, ValidationError } from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { UserMode, assertSpawnCwdExists } from './user-mode.js';
 import {
   getCurrentBranch as gitGetCurrentBranch,
@@ -1144,7 +1145,15 @@ export class SessionManager {
         }
       } catch (error) {
         failed++;
-        logger.error({ sessionId, err: error }, 'Failed to auto-resume session');
+        if (error instanceof TemplateExpansionError) {
+          logger.error(
+            { sessionId, reason: 'agent_command_refused', refusal: error.message },
+            'Failed to auto-resume session',
+          );
+        } else {
+          const code = error instanceof ApiError ? error.code : undefined;
+          logger.error({ sessionId, ...(code && { code }), err: error }, 'Failed to auto-resume session');
+        }
       }
     }
 

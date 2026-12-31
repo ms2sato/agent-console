@@ -147,6 +147,19 @@ Server behavior:
 5. Set `serverPid = current PID`
 6. Broadcast `session-resumed` event
 
+#### When a resume does not happen
+
+A session that exists is never reported as not found. The one rule behind the table: `resumeSession` returns `null` only when the row does not exist; every other outcome throws.
+
+| What happened | REST resume | MCP `resume_session` | Reattach | Automatic resume at start | Resume inside an ownership change |
+|---|---|---|---|---|---|
+| The row does not exist | 404 | "Session not found: `<id>`" | not concerned | error log, `reason: 'no_session'` | the conversion's own words |
+| A value in the agent command is refused | the refusal message, same status as creating a session | the refusal message | the refusal message (`ACTIVATION_FAILED`) | error log, `reason: 'agent_command_refused'`, `refusal`: the refusal message | the conversion's own words |
+| The terminal cannot start for another reason, or saving the resumed state fails | 500, `session_start_failed`, "The session could not be started. See the server log." | the fixed text | "Failed to start process. Check permissions and system resources." (a failed save is not concerned) | error log with the code | the conversion's own words |
+| Another operation on the session is in progress | 409, `session_busy`, "Another operation on this session is in progress. Try again shortly." | the fixed text | not concerned | error log with the code | not concerned |
+
+The text of an unknown error while starting the terminal or saving the resumed state goes to the server log only; an error before that is answered by the shared error handler (see [Issue #2604](https://github.com/ms2sato/agent-console/issues/2604)). A failure while the session's environment variables or output path are resolved gets the same rollback as a failed start: the session leaves memory and stays paused. The rollback stops everything running for the session, whether the resume, an attach or a client started it: first the session is marked as ended by a pause (from then on the spawn guard refuses an activation that has not spawned yet, answering that the session is pausing), then embedded agents are stopped, the session leaves memory, and every worker with a terminal is killed. The folder checks have their own outcomes (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)).
+
 ### Pause and resume commands
 
 A repository can configure a `pause_command` and a `resume_command` (columns on `repositories`, edited beside the setup and cleanup commands). They are shell commands run through the same `executeHookCommand` as the setup and cleanup commands, with the same template variables (`WORKTREE_NUM`, `BRANCH`, `REPO`, `WORKTREE_PATH`). The motivating case is a worktree that started Docker containers: `docker compose stop` on pause and `docker compose start` on resume.
@@ -208,7 +221,7 @@ Rule 3's Orchestrator fallback exists because `parentSessionId` is fixed at crea
 | live, quick | error "Quick sessions cannot be paused" | n/a |
 | orphaned row | error (not found as a pause target) | error carrying `SessionOrphanedError`'s message |
 | unknown id | error "Session not found: `<id>`" | error "Session not found: `<id>`" |
-| resume returns `null` (worktree path gone, another resume already in flight on the same target -- `resumeSession`'s own internal `resumingSessionIds` concurrency guard, a different race than the row above) | n/a | error "Failed to resume session `<id>`" (the session stays paused). This describes only this specific call attempt, not the session's final state: the OTHER overlapping call may still succeed concurrently. Call `get_session_status` to check the session's current state rather than inferring it from this error. |
+| resume does not happen (see [When a resume does not happen](#when-a-resume-does-not-happen)) | n/a | error carrying that outcome's message (the session stays paused). A "busy" answer describes only this call: the other operation may still succeed, so call `get_session_status` for the current state |
 
 **Ordering: send a message before resuming, not after.** `send_session_message`'s description states this directly (and accepts a paused target: the message is deferred, see "Data Preservation" above). Sending immediately after `resume_session` races the agent reaching its prompt; sending first and then calling `resume_session` delivers the message in the resume digest, which already waits for the agent to be ready. A `resume: true` flag on `send_session_message` was considered and rejected for this reason -- the existing two-call order already does it, and does it better.
 

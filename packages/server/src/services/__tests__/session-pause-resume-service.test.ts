@@ -11,6 +11,7 @@ import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import { SessionFolderUnavailableError, SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
+import { TemplateExpansionError } from '../../lib/template.js';
 import type { FolderCheck } from '../../lib/folder-check.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
@@ -556,13 +557,175 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
         ...overrides,
       });
     }
+
+    describe('what a resume that did not happen answers', () => {
+      const START_FAILED = {
+        name: 'SessionStartFailedError',
+        statusCode: 500,
+        code: 'session_start_failed',
+        message: 'The session could not be started. See the server log.',
+      };
+      const BUSY = {
+        name: 'SessionBusyError',
+        statusCode: 409,
+        code: 'session_busy',
+        message: 'Another operation on this session is in progress. Try again shortly.',
+      };
+
+      function refusal() {
+        return new TemplateExpansionError(
+          'The value of extra contains a control character and cannot be used in the agent command.',
+        );
+      }
+
+      function failingActivation(error: Error) {
+        const base = buildResumeDeps();
+        return buildResumeDeps({
+          workerManager: {
+            ...base.workerManager,
+            activateAgentWorkerPty: mock(async () => { throw error; }),
+          },
+        });
+      }
+
+      function failingSave() {
+        const base = buildResumeDeps();
+        return buildResumeDeps({
+          sessionRepository: {
+            ...base.sessionRepository,
+            save: mock(async () => { throw new Error('DB write failed at /secret/path'); }),
+          },
+        });
+      }
+
+      function expectRolledBack(deps: SessionPauseResumeDeps) {
+        expect(deps.getSession('session-1')).toBeUndefined();
+        expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
+          serverPid: null,
+          pausedAt: '2026-01-01T00:00:00.000Z',
+        });
+      }
+
+      it('rethrows the refusal of the agent command as the same error object, after the rollback', async () => {
+        const error = refusal();
+        const deps = failingActivation(error);
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toBe(error);
+        expectRolledBack(deps);
+      });
+
+      it('answers session_start_failed for another activation failure, with no text of the cause', async () => {
+        const deps = failingActivation(new Error('spawn failed for /home/someone'));
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expectRolledBack(deps);
+      });
+
+      it('answers session_start_failed when saving the resumed state fails', async () => {
+        const deps = failingSave();
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
+        expectRolledBack(deps);
+      });
+
+      it('rolls back with no worker started when the repository environment cannot be read', async () => {
+        const deps = buildResumeDeps({
+          getRepositoryEnvVars: mock(async () => { throw new Error('env lookup failed'); }),
+        });
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        expect(deps.workerManager.killWorker).not.toHaveBeenCalled();
+        expectRolledBack(deps);
+      });
+
+      it('rolls back with no worker started when the output path cannot be resolved', async () => {
+        const deps = buildResumeDeps({
+          getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
+        });
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        expect(deps.workerManager.killWorker).not.toHaveBeenCalled();
+        expectRolledBack(deps);
+      });
+
+      for (const holder of ['conversion', 'parameters'] as const) {
+        it(`answers session_busy while the lifecycle lock is held for ${holder}`, async () => {
+          const deps = buildResumeDeps();
+          const service = new SessionPauseResumeService(deps);
+          service.acquireLifecycleLock('session-1', holder);
+
+          await expect(service.resumeSession('session-1')).rejects.toMatchObject(BUSY);
+          expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        });
+      }
+
+      it('refuses new spawns first, then stops every embedded agent of the session before it leaves memory', async () => {
+        const first = buildInternalEmbeddedAgentWorker({ id: 'e-first' });
+        const second = buildInternalEmbeddedAgentWorker({ id: 'e-second' });
+        let session: InternalSession | undefined;
+        const calls: string[] = [];
+        const deps = buildResumeDeps({
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(
+              () => new Map<string, InternalWorker>([['e-first', first], ['e-second', second]]),
+            ),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+            activateTerminalWorkerPty: mock(async () => {}),
+          },
+          getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
+          deactivateEmbeddedAgentWorker: mock(async (_sessionId: string, workerId: string) => {
+            calls.push(`deactivate:${workerId}:${session?.endedBy}`);
+          }),
+        });
+        const setSession = deps.setSession;
+        deps.setSession = (id, value) => {
+          session = value;
+          setSession(id, value);
+        };
+        const deleteSession = deps.deleteSession;
+        deps.deleteSession = (id) => {
+          calls.push('delete-session');
+          deleteSession(id);
+        };
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+
+        expect(calls).toEqual(['deactivate:e-first:pause', 'deactivate:e-second:pause', 'delete-session']);
+      });
+
+      it('still answers null when the row does not exist', async () => {
+        const service = new SessionPauseResumeService(createMockDeps());
+
+        expect(await service.resumeSession('session-1')).toBeNull();
+      });
+
+      for (const [label, build] of [
+        ['the agent command is refused', () => failingActivation(refusal())],
+        ['activation fails', () => failingActivation(new Error('boom'))],
+        ['saving fails', () => failingSave()],
+      ] as const) {
+        it(`answers null to the lock holder's resume when ${label}`, async () => {
+          const deps = build();
+
+          expect(await new SessionPauseResumeService(deps).resumeAsLifecycleLockHolder('session-1')).toBeNull();
+          expectRolledBack(deps);
+        });
+      }
+    });
 
     it('runs the pause command once, after every worker is down and before the session is saved', async () => {
       const log: string[] = [];
@@ -1211,9 +1374,8 @@ describe('SessionPauseResumeService', () => {
       // Start first resume (will be blocked)
       const resume1 = service.resumeSession('session-1');
 
-      // Second resume should return null immediately due to concurrency guard
-      const result2 = await service.resumeSession('session-1');
-      expect(result2).toBeNull();
+      // Second resume is rejected immediately by the concurrency guard
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
 
       // Unblock first resume
       resolveResume!();
@@ -1230,11 +1392,11 @@ describe('SessionPauseResumeService', () => {
         // waited for the conversion to finish would still be pending here.
         const resultPromise = service.resumeSession('session-1');
         const raceOutcome = await Promise.race([
-          resultPromise.then(() => 'settled' as const),
+          resultPromise.then(() => 'settled' as const, () => 'settled' as const),
           new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 20)),
         ]);
         expect(raceOutcome).toBe('settled');
-        expect(await resultPromise).toBeNull();
+        await expect(resultPromise).rejects.toMatchObject({ code: 'session_busy' });
         // `sessionRepository.findById` is only reached once the guard clears --
         // a rejection that had actually started the resume would have called it.
         expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
@@ -1256,8 +1418,7 @@ describe('SessionPauseResumeService', () => {
         const service = new SessionPauseResumeService(deps);
 
         const resume1 = service.resumeSession('session-1');
-        const result2 = await service.resumeSession('session-1');
-        expect(result2).toBeNull();
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
         expect(service.peekLifecycleLockHolder('session-1')).toBe('resume');
 
         resolveResume();
@@ -1277,9 +1438,7 @@ describe('SessionPauseResumeService', () => {
           deps.setSession('session-1', session);
           expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
 
-          const result = await service.resumeSession('session-1');
-
-          expect(result).toBeNull();
+          await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
           expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
         },
       );
@@ -1461,10 +1620,9 @@ describe('SessionPauseResumeService', () => {
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
 
-        const result = await new SessionPauseResumeService(deps).resumeSession('session-1');
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
         await settle();
 
-        expect(result).toBeNull();
         expect(calls).toEqual([]);
         expect(deps.flushDeferredNotifications).not.toHaveBeenCalled();
       });
@@ -1480,10 +1638,9 @@ describe('SessionPauseResumeService', () => {
           },
         });
 
-        const result = await new SessionPauseResumeService(deps).resumeSession('session-1');
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
         await settle();
 
-        expect(result).toBeNull();
         expect(calls).toEqual([]);
         expect(deps.flushDeferredNotifications).not.toHaveBeenCalled();
       });
@@ -1525,9 +1682,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // Session removed from memory
       expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       // Paused state restored in DB
@@ -1559,15 +1714,16 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // Workers killed on rollback
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
       // Session removed from memory
@@ -1579,7 +1735,7 @@ describe('SessionPauseResumeService', () => {
       });
     });
 
-    it('leaves a worker that a restart replaced out of the rollback, and goes on with the others', async () => {
+    it('stops the terminal of a worker a restart took over, along with the others, when the resume rolls back', async () => {
       const replaced = buildInternalAgentWorker({ id: 'w1' });
       const other = buildInternalAgentWorker({ id: 'w2' });
       const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
@@ -1597,6 +1753,7 @@ describe('SessionPauseResumeService', () => {
           killWorker,
           restoreWorkersFromPersistence: mock(() => new Map([['w1', replaced], ['w2', other]])),
           activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
             if (worker === replaced) throw new ActivationSupersededError();
             return { spawned: true, startedNewConversation: false };
           }),
@@ -1604,10 +1761,11 @@ describe('SessionPauseResumeService', () => {
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
 
-      await new SessionPauseResumeService(deps).resumeSession('session-1');
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1'))
+        .rejects.toMatchObject({ code: 'session_start_failed' });
 
       expect(appendRestoreBoundaryMarker.mock.calls).toHaveLength(1);
-      expect(killWorker.mock.calls as unknown[][]).toEqual([[other, 'session-1']]);
+      expect(killWorker.mock.calls as unknown[][]).toEqual([[replaced, 'session-1'], [other, 'session-1']]);
     });
 
     // Both rollback paths restore the row through the save gate. `failingStep`
@@ -1668,11 +1826,11 @@ describe('SessionPauseResumeService', () => {
           });
         });
 
-        const resuming = service.resumeSession('session-1');
+        const resuming = service.resumeSession('session-1').catch((error: unknown) => error);
         await Bun.sleep(20);
         release();
 
-        expect(await resuming).toBeNull();
+        expect(await resuming).toMatchObject({ code: 'session_start_failed' });
         await exitSave;
         expect(resumedObject().id).toBe('session-1');
         expect(writes).toEqual(['exit save', 'paused state']);
@@ -1681,7 +1839,7 @@ describe('SessionPauseResumeService', () => {
       it('refuses a save requested after the rollback', async () => {
         const { service, saveGate, resumedObject } = setupFailingResume();
 
-        expect(await service.resumeSession('session-1')).toBeNull();
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
 
         const run = mock(async () => {});
         await expect(saveGate.track(resumedObject(), run)).rejects.toBeInstanceOf(SessionPausingError);
@@ -1691,7 +1849,7 @@ describe('SessionPauseResumeService', () => {
       it('completes and restores the paused state when no save is in flight', async () => {
         const { service, writes } = setupFailingResume();
 
-        expect(await service.resumeSession('session-1')).toBeNull();
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
 
         expect(writes).toEqual(['paused state']);
       });
@@ -1758,9 +1916,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // The embedded-agent worker activated successfully before the PTY
       // worker's activation threw.
       expect(activateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
@@ -1809,7 +1965,10 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
@@ -1817,9 +1976,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       expect(deactivateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
       // PTY worker cleanup preserved.
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
@@ -2508,7 +2665,7 @@ describe('SessionPauseResumeService', () => {
       expect(service.acquireLifecycleLock('session-1', 'parameters')).toBe(true);
       expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
       expect(service.acquireDeletionLock('session-1')).toBe(false);
-      expect(await service.resumeSession('session-1')).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
       expect(findById).not.toHaveBeenCalled();
       expect(activateAgentWorkerPty).not.toHaveBeenCalled();
       expect(service.peekLifecycleLockHolder('session-1')).toBe('parameters');

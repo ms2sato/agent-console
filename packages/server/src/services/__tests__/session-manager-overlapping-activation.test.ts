@@ -8,6 +8,7 @@ import {
   h,
   installConversionHoldHarness,
   internalAgent,
+  ptyOf,
   createSession,
   workerOfType,
   spawnCount,
@@ -15,6 +16,9 @@ import {
   until,
   beforeClose,
 } from './conversion-hold-harness.js';
+import { SessionPausingError } from '../../lib/errors.js';
+import type { MockPty } from '../../__tests__/utils/mock-pty.js';
+import type { InternalTerminalWorker } from '../worker-types.js';
 
 const workerManager = () => h.manager['workerManager'];
 
@@ -312,5 +316,108 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     await until(() => !workerManager().hasAgentActivationInProgress(old));
     expect(old.pty).toBeNull();
     expect(spawnCount()).toBe(spawnsBefore + 1);
+  });
+});
+
+describe('SessionManager: a resume that is rolled back while something else starts workers', () => {
+  installConversionHoldHarness();
+
+  const START_FAILED = { code: 'session_start_failed' };
+
+  /** A paused session with an agent worker and then a terminal worker. */
+  async function pausedWithTerminal() {
+    const { sessionId, workerId } = await sessionWithAgent();
+    const terminal = await h.manager.createWorker(sessionId, { type: 'terminal', name: 'shell' });
+    await h.manager.pauseSession(sessionId);
+    return { sessionId, workerId, terminalId: terminal!.id };
+  }
+
+  /** Make the next call of `target[name]` wait, then run `after`. */
+  function holdNext<T extends object>(target: T, name: keyof T, after: (run: () => unknown) => unknown) {
+    const original = (target[name] as (...args: unknown[]) => unknown).bind(target);
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    const spy = spyOn(target as Record<string, (...args: unknown[]) => unknown>, name as string);
+    spy.mockImplementationOnce(async (...args: unknown[]) => {
+      reached.resolve();
+      await gate.promise;
+      return after(() => original(...args));
+    });
+    return { reached: reached.promise, release: () => gate.resolve() };
+  }
+
+  const fail = (message: string) => () => {
+    throw new Error(message);
+  };
+
+  async function expectPaused(sessionId: string) {
+    expect(h.manager.getSession(sessionId)).toBeUndefined();
+    const row = await h.manager.getSessionRepository().findById(sessionId);
+    expect(row?.pausedAt).toBeDefined();
+    expect(row?.serverPid ?? null).toBeNull();
+  }
+
+  it('leaves no terminal that an attach started while the resume was failing', async () => {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await h.manager.pauseSession(sessionId);
+    const lookup = holdNext(h.manager, 'getRepositoryEnvVars' as keyof typeof h.manager, fail('lookup failed'));
+
+    const resume = h.manager.resumeSession(sessionId).catch((error: unknown) => error);
+    await lookup.reached;
+    expect(await h.manager.restoreWorker(sessionId, workerId)).toMatchObject({ success: true, wasRestored: true });
+    const worker = internalAgent(sessionId, workerId);
+    const pty = ptyOf(sessionId, workerId);
+    lookup.release();
+
+    expect(await resume).toMatchObject(START_FAILED);
+    expect(pty.killed).toBe(true);
+    expect(worker.pty).toBeNull();
+    await expectPaused(sessionId);
+  });
+
+  it('starts nothing for an attach that is still waiting when the resume is rolled back', async () => {
+    const { sessionId, terminalId } = await pausedWithTerminal();
+    // The resume starts the agent, then fails before it reaches the terminal worker.
+    const marker = holdNext(workerManager(), 'appendRestoreBoundaryMarker', fail('marker failed'));
+    const resume = h.manager.resumeSession(sessionId).catch((error: unknown) => error);
+    await marker.reached;
+    const hold = holdNextSpawnCwdCheck();
+    const attach = h.manager.restoreWorker(sessionId, terminalId).catch((error: unknown) => error);
+    await hold.reached;
+    const terminal = h.manager.getWorker(sessionId, terminalId) as InternalTerminalWorker;
+    const spawnsBefore = spawnCount();
+    // The attach wakes while the rollback is still stopping the agent.
+    const kill = holdNext(workerManager(), 'killWorker', (run) => run());
+    marker.release();
+    await kill.reached;
+    hold.release();
+
+    expect(await attach).toBeInstanceOf(SessionPausingError);
+    kill.release();
+    expect(await resume).toMatchObject(START_FAILED);
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(terminal.pty).toBeNull();
+    await expectPaused(sessionId);
+  });
+
+  it('leaves no terminal that was added while saving the resumed state was failing', async () => {
+    const { sessionId, workerId } = await sessionWithAgent();
+    await h.manager.pauseSession(sessionId);
+    const save = holdNext(h.manager.getSessionRepository(), 'save', fail('save failed'));
+
+    const resume = h.manager.resumeSession(sessionId).catch((error: unknown) => error);
+    await save.reached;
+    const added = await h.manager.createWorker(sessionId, { type: 'terminal', name: 'shell' });
+    const terminal = h.manager.getWorker(sessionId, added!.id) as InternalTerminalWorker;
+    const pty = terminal.pty as MockPty;
+    const agentPty = ptyOf(sessionId, workerId);
+    save.release();
+
+    expect(await resume).toMatchObject(START_FAILED);
+    expect(agentPty.killed).toBe(true);
+    expect(pty.killed).toBe(true);
+    expect(terminal.pty).toBeNull();
+    await expectPaused(sessionId);
   });
 });

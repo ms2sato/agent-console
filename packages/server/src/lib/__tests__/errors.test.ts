@@ -15,6 +15,8 @@ import {
   ConversionPrepareFailedError,
 } from '../errors.js';
 import * as errors from '../errors.js';
+import { Hono } from 'hono';
+import { onApiError } from '../error-handler.js';
 
 describe('Error Classes', () => {
   describe('ApiError', () => {
@@ -244,6 +246,35 @@ describe('Error Classes', () => {
       expect(error.message).toBe("This session's folder could not be read (EACCES). Fix the access, then resume again.");
     });
   });
+
+  // The classes are read off the namespace, so a missing export fails these tests alone.
+  for (const [name, statusCode, code, message] of [
+    ['SessionStartFailedError', 500, 'session_start_failed', 'The session could not be started. See the server log.'],
+    ['SessionBusyError', 409, 'session_busy', 'Another operation on this session is in progress. Try again shortly.'],
+  ] as const) {
+    describe(name, () => {
+      it(`is a ${statusCode} ApiError with its own code and a fixed message`, () => {
+        const error = new errors[name]();
+
+        expect(error).toBeInstanceOf(ApiError);
+        expect(error).toMatchObject({ name, statusCode, code });
+        expect(error.message).toBe(message);
+      });
+
+      it('is answered by the error handler as { error, code }', async () => {
+        const app = new Hono();
+        app.onError(onApiError);
+        app.get('/test', () => {
+          throw new errors[name]();
+        });
+
+        const res = await app.request('/test');
+
+        expect(res.status).toBe(statusCode);
+        expect(await res.json()).toEqual({ error: message, code });
+      });
+    });
+  }
 
   // Failed with the production files as they were before the gate: the class did not exist.
   describe('WorkerRestartInProgressError', () => {

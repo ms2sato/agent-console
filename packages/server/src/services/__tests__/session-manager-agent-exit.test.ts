@@ -251,10 +251,10 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       };
     }
 
-    const resuming = manager.resumeSession(session.id);
+    const resuming = manager.resumeSession(session.id).catch((error: unknown) => error);
     await Bun.sleep(50);
     held.release();
-    expect(await resuming).toBeNull();
+    expect(await resuming).toMatchObject({ code: 'session_start_failed' });
     await savesSettled(manager, session.id);
 
     expect(held.wasHeld()).toBe(true);

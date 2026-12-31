@@ -7921,8 +7921,7 @@ describe('SessionManager', () => {
       });
 
       // Resume should fail because PTY activation throws
-      const result = await managerWithFailingPty.resumeSession(sessionId);
-      expect(result).toBeNull();
+      await expect(managerWithFailingPty.resumeSession(sessionId)).rejects.toMatchObject({ code: 'session_start_failed' });
 
       // Session should NOT be in memory
       expect(managerWithFailingPty.getSession(sessionId)).toBeUndefined();
@@ -7954,14 +7953,14 @@ describe('SessionManager', () => {
       const ptyCountBefore = ptyFactory.instances.length;
 
       // Call resumeSession concurrently - both should not cause orphan PTYs
-      const [result1, result2] = await Promise.all([
+      const results = await Promise.allSettled([
         manager.resumeSession(sessionId),
         manager.resumeSession(sessionId),
       ]);
 
-      // One should succeed and the other should return null (blocked by guard)
-      const successCount = [result1, result2].filter((r) => r !== null).length;
-      expect(successCount).toBe(1);
+      // One should succeed and the other is rejected by the guard
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'session_busy' } });
 
       // Session should be in memory exactly once
       expect(manager.getSession(sessionId)).toBeDefined();

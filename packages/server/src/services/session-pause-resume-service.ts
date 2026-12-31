@@ -27,7 +27,13 @@ import type { MessageService } from './message-service.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
-import { SessionFolderUnavailableError, SessionOrphanedError } from '../lib/errors.js';
+import {
+  SessionBusyError,
+  SessionFolderUnavailableError,
+  SessionOrphanedError,
+  SessionStartFailedError,
+} from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { FolderChecker } from '../lib/folder-check.js';
 import { createLogger } from '../lib/logger.js';
 import { hasUndeliveredInitialPrompt } from './embedded-agent-worker-service.js';
@@ -329,8 +335,12 @@ export class SessionPauseResumeService {
    *   True for a user-initiated resume; false for the auto-resume at server
    *   start, where no pause command ran and a restart leaves the containers up.
    * @returns The resumed session (with the resume command's result when one ran),
-   *   or null if not found in database or activation fails
+   *   or null only if it is not found in the database
    * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
+   * @throws SessionBusyError while another operation holds the session
+   * @throws TemplateExpansionError when the agent command is refused
+   * @throws SessionStartFailedError when a worker cannot start for another
+   *   reason, or the resumed state cannot be saved
    */
   async resumeSession(
     id: string,
@@ -345,7 +355,7 @@ export class SessionPauseResumeService {
     // safe, already-resumed session.
     if (this.peekLifecycleLockHolder(id) === 'conversion') {
       logger.warn({ sessionId: id }, 'Resume rejected: an ownership conversion of this session is in progress');
-      return null;
+      throw new SessionBusyError();
     }
 
     // Check if session is already active in memory
@@ -360,7 +370,7 @@ export class SessionPauseResumeService {
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
       logger.warn({ sessionId: id, holder }, 'Resume rejected: another operation holds the session lifecycle lock');
-      return null;
+      throw new SessionBusyError();
     }
 
     // Same tick as the check above (no `await` in between), so this cannot
@@ -392,7 +402,13 @@ export class SessionPauseResumeService {
       return await this.resumeSessionInternal(id, true, undefined);
     } catch (error) {
       // The conversion reports every resume that did not happen in its own words.
-      if (error instanceof SessionFolderUnavailableError) return null;
+      if (
+        error instanceof SessionFolderUnavailableError ||
+        error instanceof SessionStartFailedError ||
+        error instanceof TemplateExpansionError
+      ) {
+        return null;
+      }
       throw error;
     }
   }
@@ -481,19 +497,12 @@ export class SessionPauseResumeService {
     // Add to sessions Map
     this.deps.setSession(id, internalSession);
 
-    // Track activated workers for cleanup on failure
-    const activatedWorkers: InternalPtyWorker[] = [];
-    // Track embedded-agent workers auto-activated by the revival hook below,
-    // separately from PTY workers, so rollback can deactivate their
-    // subprocess/MCP token (workerManager.killWorker no-ops on non-PTY workers).
-    const activatedEmbeddedAgentWorkerIds: string[] = [];
-
     // Restore all PTY workers, always continuing their conversation.
-    const repositoryEnvVars = await this.deps.getRepositoryEnvVars(id);
     const repositoryId = internalSession.type === 'worktree' ? internalSession.repositoryId : undefined;
-    const resolver = this.deps.getPathResolverForSession(internalSession);
     const restoredAt = new Date();
     try {
+      const repositoryEnvVars = await this.deps.getRepositoryEnvVars(id);
+      const resolver = this.deps.getPathResolverForSession(internalSession);
       const username = await this.deps.resolveSpawnUsername(internalSession.createdBy, this.deps.userRepository);
       for (const worker of workers.values()) {
         if (worker.type === 'agent') {
@@ -527,12 +536,11 @@ export class SessionPauseResumeService {
           } catch (err) {
             // A restart took the worker over while this waited. It may still be running, or may
             // fail and leave this object without a terminal for a later attach or restart. Either
-            // way the resume neither marks it nor kills it with its own terminals.
+            // way the resume does not mark it.
             if (err instanceof ActivationSupersededError) continue;
             throw err;
           }
           const { spawned, startedNewConversation } = activation;
-          activatedWorkers.push(worker);
           // An attach that started the terminal first has marked it.
           if (spawned) {
             await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, startedNewConversation);
@@ -547,13 +555,11 @@ export class SessionPauseResumeService {
             resolver,
             revived: true,
           });
-          activatedWorkers.push(worker);
           await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt);
         } else if (worker.type === 'embedded-agent') {
           if (hasUndeliveredInitialPrompt(worker, internalSession)) {
             try {
               await this.deps.activateEmbeddedAgentWorker(id, worker.id);
-              activatedEmbeddedAgentWorkerIds.push(worker.id);
               logger.info(
                 { sessionId: id, workerId: worker.id },
                 'Auto-activated embedded-agent worker with undelivered initial-prompt obligation on revival',
@@ -569,29 +575,18 @@ export class SessionPauseResumeService {
         // git-diff and file-viewer workers don't need PTY activation
       }
     } catch (err) {
-      // PTY activation failed - clean up and return null
+      // PTY activation failed - clean up and throw
       logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
 
-      // Kill all workers that were successfully activated
-      await Promise.all(activatedWorkers.map((worker) => this.deps.workerManager.killWorker(worker, id)));
-
-      // Deactivate any embedded-agent workers auto-activated by the revival
-      // hook before the failure, so their subprocess/MCP token isn't leaked.
-      // Must run BEFORE deleteSession: deactivateEmbeddedAgentWorker looks up
-      // the session in memory, so it would silently no-op once the session
-      // is removed.
-      await this.deactivateAutoActivatedEmbeddedAgentWorkers(id, activatedEmbeddedAgentWorkerIds);
-
-      // Remove session from memory
-      this.deps.deleteSession(id);
-
-      await this.restorePausedState(
+      await this.rollBackResume(
         internalSession,
         persisted.pausedAt,
         'Failed to restore paused state after resume failure',
       );
 
-      return null;
+      // The refusal's message is safe to show; any other cause stays in the log.
+      if (err instanceof TemplateExpansionError) throw err;
+      throw new SessionStartFailedError();
     }
 
     // Update DB: set serverPid = process.pid and clear pausedAt (marks session as active).
@@ -604,26 +599,13 @@ export class SessionPauseResumeService {
     } catch (err) {
       logger.error({ sessionId: id, err }, 'Failed to persist resumed state, rolling back in-memory resume');
 
-      // Kill all workers that were successfully activated
-      await Promise.all(activatedWorkers.map((worker) => this.deps.workerManager.killWorker(worker, id)));
-
-      // Deactivate any embedded-agent workers auto-activated by the revival
-      // hook before the failure, so their subprocess/MCP token isn't leaked.
-      // Must run BEFORE deleteSession: deactivateEmbeddedAgentWorker looks up
-      // the session in memory, so it would silently no-op once the session
-      // is removed.
-      await this.deactivateAutoActivatedEmbeddedAgentWorkers(id, activatedEmbeddedAgentWorkerIds);
-
-      // Remove session from memory
-      this.deps.deleteSession(id);
-
-      await this.restorePausedState(
+      await this.rollBackResume(
         internalSession,
         persisted.pausedAt,
         'Failed to persist rollback after resume persistence failure',
       );
 
-      return null;
+      throw new SessionStartFailedError();
     }
 
     logger.info({ sessionId: id }, 'Session resumed');
@@ -674,6 +656,36 @@ export class SessionPauseResumeService {
   }
 
   /**
+   * Undo a resume that put the session into memory and then failed: stop
+   * everything that runs for the session, whoever started it (the resume, an
+   * attach, a client), take it out of memory and write the row as paused.
+   */
+  private async rollBackResume(
+    session: InternalSession,
+    pausedAt: string | null | undefined,
+    failureMessage: string,
+  ): Promise<void> {
+    // Marked as a completed pause marks it: from here the spawn guard refuses every
+    // activation that has not spawned yet, as pausing, so what runs now is all there is.
+    session.endedBy = 'pause';
+
+    // Embedded agents before the session leaves memory: deactivation looks it up there.
+    const embeddedAgentIds = [...session.workers.values()]
+      .filter((worker) => worker.type === 'embedded-agent')
+      .map((worker) => worker.id);
+    await this.deactivateEmbeddedAgentWorkers(session.id, embeddedAgentIds);
+
+    this.deps.deleteSession(session.id);
+    const withTerminal = [...session.workers.values()].filter(
+      (worker): worker is InternalPtyWorker =>
+        (worker.type === 'agent' || worker.type === 'terminal') && worker.pty !== null,
+    );
+    await Promise.all(withTerminal.map((worker) => this.deps.workerManager.killWorker(worker, session.id)));
+
+    await this.restorePausedState(session, pausedAt, failureMessage);
+  }
+
+  /**
    * Write the row of a session whose resume is being rolled back as paused
    * again, so it can be resumed later. Never throws.
    */
@@ -717,13 +729,11 @@ export class SessionPauseResumeService {
   }
 
   /**
-   * Deactivate embedded-agent workers that the revival hook auto-activated,
-   * as part of resume rollback. Uses `Promise.allSettled` (not `Promise.all`)
-   * so one worker's deactivation failure never blocks the others, nor blocks
-   * the rest of the rollback sequence (deleteSession / DB paused-state
-   * restore) that runs after this call.
+   * Deactivate embedded-agent workers as part of resume rollback. Uses
+   * `Promise.allSettled` (not `Promise.all`) so one worker's deactivation
+   * failure never blocks the others, nor the rest of the rollback.
    */
-  private async deactivateAutoActivatedEmbeddedAgentWorkers(
+  private async deactivateEmbeddedAgentWorkers(
     sessionId: string,
     workerIds: string[],
   ): Promise<void> {
@@ -734,7 +744,7 @@ export class SessionPauseResumeService {
       if (result.status === 'rejected') {
         logger.warn(
           { sessionId, workerId: workerIds[index], err: result.reason },
-          'Failed to deactivate auto-activated embedded-agent worker during resume rollback',
+          'Failed to deactivate embedded-agent worker during resume rollback',
         );
       }
     }

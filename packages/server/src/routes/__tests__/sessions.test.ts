@@ -361,6 +361,97 @@ describe('Sessions API - Pause/Resume', () => {
   });
 
   // ===========================================================================
+  // POST /api/sessions/:id/resume when the session does not come back
+  // ===========================================================================
+
+  describe('resume that does not happen', () => {
+    const REFUSAL = 'The value of extra contains a control character and cannot be used in the agent command.';
+
+    async function createPausedSession(agentId = 'claude-code'): Promise<string> {
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId,
+      });
+      await sessionManager.pauseSession(session.id);
+      return session.id;
+    }
+
+    async function expectStillPaused(sessionId: string): Promise<void> {
+      expect(sessionManager.getSession(sessionId)).toBeUndefined();
+      expect((await sessionManager.getAllPausedSessions()).map((s) => s.id)).toEqual([sessionId]);
+    }
+
+    const resume = (sessionId: string) => app.request(`/api/sessions/${sessionId}/resume`, { method: 'POST' });
+
+    it('answers a refused agent command with the status and body that creating a session gives', async () => {
+      // The refused value is in the continue template only, so creation succeeds.
+      const resumeRefused = await agentMgr.registerAgent({
+        name: 'refused-on-continue',
+        commandTemplate: 'run {{prompt}}',
+        continueTemplate: 'run {{extra:a\tb}}',
+      });
+      const createRefused = await agentMgr.registerAgent({
+        name: 'refused-on-create',
+        commandTemplate: 'run {{extra:a\tb}} {{prompt}}',
+      });
+      const sessionId = await createPausedSession(resumeRefused.id);
+
+      const created = await app.request('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'quick', locationPath: '/test/path', agentId: createRefused.id }),
+      });
+      const res = await resume(sessionId);
+
+      const body = await res.json();
+      expect(body).toEqual({ error: REFUSAL });
+      expect(body).toEqual(await created.json());
+      expect(res.status).toBe(created.status);
+      await expectStillPaused(sessionId);
+    });
+
+    it('answers 500 session_start_failed when the terminal cannot start', async () => {
+      const sessionId = await createPausedSession();
+      ptyFactory.spawn.mockImplementationOnce(() => {
+        throw new Error('spawn failed at /secret/path');
+      });
+
+      const res = await resume(sessionId);
+
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
+        error: 'The session could not be started. See the server log.',
+        code: 'session_start_failed',
+      });
+      await expectStillPaused(sessionId);
+    });
+
+    it('answers 409 session_busy while another operation holds the session', async () => {
+      const sessionId = await createPausedSession();
+      expect(sessionManager.acquireSessionLifecycleLock(sessionId)).toBe(true);
+
+      const res = await resume(sessionId);
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error: 'Another operation on this session is in progress. Try again shortly.',
+        code: 'session_busy',
+      });
+      await expectStillPaused(sessionId);
+    });
+
+    it('still answers 404 for an id with no session', async () => {
+      const res = await resume('non-existent-id');
+
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: 'Session not found' });
+    });
+  });
+
+  // ===========================================================================
   // DELETE /api/sessions/:id (End Session)
   // ===========================================================================
 
