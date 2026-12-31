@@ -4170,6 +4170,7 @@ describe('WorkerLifecycleManager', () => {
             workerManager: {
               activateAgentWorkerPty: activateAgent,
               activateTerminalWorkerPty: activateTerminal,
+              isWorkerDeleted: () => false,
             } as unknown as WorkerManager,
           }));
           const session = createTestSession();
@@ -4217,6 +4218,7 @@ describe('WorkerLifecycleManager', () => {
           workerManager: {
             activateAgentWorkerPty: mock(async () => { throw new Error('boom'); }),
             activateTerminalWorkerPty: mock(async () => { throw new Error('boom'); }),
+            isWorkerDeleted: () => false,
           } as unknown as WorkerManager,
         }));
         const session = createTestSession();
@@ -5330,11 +5332,14 @@ describe('WorkerLifecycleManager', () => {
       // Without the restore-boundary marker the offset is the seed alone.
       const marker = spyOn(workerManager, 'appendRestoreBoundaryMarker').mockImplementation(async () => {});
 
-      const result = await lifecycleManager.restoreWorker(session.id, terminalWorker.id);
+      try {
+        const result = await lifecycleManager.restoreWorker(session.id, terminalWorker.id);
 
-      expect(result.success).toBe(true);
-      expect(terminalWorker.outputOffset).toBe(PRE_EXISTING_LENGTH);
-      marker.mockRestore();
+        expect(result.success).toBe(true);
+        expect(terminalWorker.outputOffset).toBe(PRE_EXISTING_LENGTH);
+      } finally {
+        marker.mockRestore();
+      }
     });
 
     it('createWorker keeps outputOffset at 0 (fresh worker, no pre-existing file)', async () => {

@@ -87,7 +87,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
    * One worker whose activation passes every wait, with `wait` held for the
    * first activation that reaches it. `holdAll` holds every activation there.
    */
-  function arrange(wait: Wait, { holdAll = false } = {}) {
+  function arrange(wait: Wait, { holdAll = false, isRestartInFlight = (): boolean => false } = {}) {
     const gate = createGate();
     let calls = 0;
     const hold = async (point: Wait) => {
@@ -107,7 +107,9 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
 
     const writes = { prompt: 0, token: 0 };
     let tokenInFile: string | undefined;
+    let deletes = 0;
     const runAsUserImpl: typeof runAsUser = async (opts) => {
+      if (opts.command.startsWith('rm -rf')) deletes += 1;
       if (opts.command.includes('cat >')) {
         if (opts.command.includes('.prompt')) {
           writes.prompt += 1;
@@ -156,6 +158,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
         await hold('conversation question');
         return 'exists';
       },
+      isRestartInFlight,
     );
 
     const continues = wait === 'conversation question';
@@ -191,7 +194,19 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       expect(registry.verify(tokenInFile!)?.workerId).toBe('w1');
     };
 
-    return { manager, worker, params, gate, registry, expectOneActivationsFiles };
+    return {
+      manager,
+      worker,
+      params,
+      gate,
+      registry,
+      expectOneActivationsFiles,
+      writes,
+      mint,
+      revoke,
+      revokeByWorker,
+      deletes: () => deletes,
+    };
   }
 
   /**
@@ -257,6 +272,102 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     arranged.expectOneActivationsFiles();
   });
 
+  const WAITS: Wait[] = [
+    'exit work',
+    'conversation question',
+    'output offset load',
+    'output epoch load',
+    'OS user lookup for the prompt file',
+    'prompt file write',
+    'OS user lookup for the MCP token file',
+    'MCP token file write',
+    'spawn cwd check',
+  ];
+
+  // Catches: an activation that does not ask, before each file write and before the spawn, whether its worker
+  // object is still the session's (`replaced`) and no restart of it is in progress (`restarting`).
+  it.each(WAITS.flatMap((wait) => [[wait, 'replaced'], [wait, 'restarting']] as const))(
+    'gives way when held at the %s and then %s: no terminal, no further file, only its own token revoked',
+    async (wait, change) => {
+      let restarting = false;
+      const arranged = arrange(wait, { isRestartInFlight: () => restarting });
+      const { manager, worker, params, gate } = arranged;
+      if (wait === 'exit work') manager.addExitWork(worker.id, gate.opened);
+
+      const activation = manager.activateAgentWorkerPty(worker, params).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      if (wait !== 'exit work') await until(() => gate.arrivals >= 1);
+      const writtenBefore = { ...arranged.writes };
+      if (change === 'restarting') restarting = true;
+      else params.session.workers.set(worker.id, manager.initializeAgentWorker({
+        id: worker.id,
+        name: 'agent',
+        createdAt: new Date().toISOString(),
+        agentId: CLAUDE_CODE_AGENT_ID,
+      }));
+      gate.release();
+
+      expect(await activation).toBeInstanceOf(ActivationSupersededError);
+      expect(ptyFactory.instances).toHaveLength(0);
+      expect(arranged.writes).toEqual(writtenBefore);
+      expect(arranged.deletes()).toBe(0);
+      expect(arranged.revokeByWorker).not.toHaveBeenCalled();
+      expect(arranged.revoke).toHaveBeenCalledTimes(arranged.mint.mock.calls.length);
+    },
+  );
+
+  // Catches: a start refused for a deleted worker that keeps the files it wrote (they may have landed after the
+  // deletion's own cleanup), or, with a restart in flight too, that treats it as a restart and deletes nothing.
+  it.each(
+    (['prompt file write', 'MCP token file write', 'spawn cwd check'] as const).flatMap(
+      (wait) => [[wait, false], [wait, true]] as const,
+    ),
+  )('deletes what it wrote when held at the %s and the worker is deleted (restart in flight: %s)', async (wait, restart) => {
+    let restarting = false;
+    const arranged = arrange(wait, { isRestartInFlight: () => restarting });
+    const { manager, worker, params, gate } = arranged;
+
+    const activation = manager.activateAgentWorkerPty(worker, params).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await until(() => gate.arrivals >= 1);
+    manager.markWorkerDeleted(params.session, worker.id);
+    restarting = restart;
+    gate.release();
+
+    expect(await activation).toBeInstanceOf(ActivationSupersededError);
+    expect(ptyFactory.instances).toHaveLength(0);
+    expect(arranged.deletes()).toBeGreaterThanOrEqual(arranged.writes.prompt + arranged.writes.token);
+    expect(arranged.writes.prompt).toBe(1);
+    expect(arranged.writes.token).toBe(wait === 'prompt file write' ? 0 : 1);
+    expect(arranged.revoke).toHaveBeenCalledTimes(arranged.mint.mock.calls.length);
+  });
+
+  // Catches: a shell activation that does not ask before its spawn.
+  it.each(['replaced', 'restarting'] as const)('starts no shell for a terminal worker object %s during its start', async (change) => {
+    let restarting = false;
+    const arranged = arrange('spawn cwd check', { isRestartInFlight: () => restarting });
+    const { manager, params, gate } = arranged;
+    const shell = () => manager.initializeTerminalWorker({ id: 't1', name: 'shell', createdAt: new Date().toISOString() });
+    const worker = shell();
+    params.session.workers.set(worker.id, worker);
+
+    const activation = manager.activateTerminalWorkerPty(worker, params).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await until(() => gate.arrivals >= 1);
+    if (change === 'restarting') restarting = true;
+    else params.session.workers.set(worker.id, shell());
+    gate.release();
+
+    expect(await activation).toBeInstanceOf(ActivationSupersededError);
+    expect(ptyFactory.instances).toHaveLength(0);
+  });
+
   /** A manager whose every activation parks at the cwd check until the test lets it through. */
   function arrangeQueue() {
     const parked: ReturnType<typeof Promise.withResolvers<void>>[] = [];
@@ -264,6 +375,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     let written = 0;
     let tokenInFile: string | undefined;
     let promptWrites = 0;
+    let restarting = false;
     const registry = new McpTokenRegistry();
     const manager = new WorkerManager(
       new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
@@ -288,6 +400,8 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
         await next.promise;
       },
       () => refusal,
+      undefined,
+      () => restarting,
     );
     const session = buildInternalQuickSession();
     /** A new worker object of the one id, in the session in place of the one before, as a restart leaves it. */
@@ -318,6 +432,9 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       newWorker,
       params,
       parked,
+      restartInFlight: () => {
+        restarting = true;
+      },
       refuse: (error: Error) => {
         refusal = error;
       },
@@ -376,19 +493,18 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
   );
 
   it('writes nothing for a caller that was overtaken while it waited', async () => {
-    const { manager, newWorker, params, parked, writes } = arrangeQueue();
+    const { manager, newWorker, params, parked, writes, restartInFlight } = arrangeQueue();
     const worker = newWorker();
-    let overtaken = false;
 
     const first = manager.activateAgentWorkerPty(worker, params);
-    const second = manager.activateAgentWorkerPty(worker, { ...params, isSuperseded: () => overtaken });
+    const second = manager.activateAgentWorkerPty(worker, { ...params, revived: true });
     const rejected = second.then(
       () => null,
       (error: unknown) => error,
     );
     await pause();
     const writesOfFirst = writes();
-    overtaken = true;
+    restartInFlight();
     parked[0]!.reject(new Error('first failed'));
     await expect(first).rejects.toThrow('first failed');
     await pause();
@@ -403,10 +519,10 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     const { manager, newWorker, params, parked, writes, promptWrites, tokenInFile, registry } = arrangeQueue();
     const old = newWorker();
     const delivering: AgentActivationParams = { ...params, startupIntent: 'deliver-initial-prompt', initialPrompt: 'Do the task' };
-    let overtaken = false;
+    const attaching: AgentActivationParams = { ...delivering, revived: true };
 
-    const first = outcome(manager.activateAgentWorkerPty(old, { ...delivering, isSuperseded: () => overtaken }));
-    const waiter = manager.activateAgentWorkerPty(old, delivering).then(
+    const first = outcome(manager.activateAgentWorkerPty(old, attaching));
+    const waiter = manager.activateAgentWorkerPty(old, attaching).then(
       () => null,
       (error: unknown) => error,
     );
@@ -418,7 +534,6 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     await replacing;
     const writesBefore = writes();
     const token = tokenInFile()!;
-    overtaken = true;
     parked[0]!.resolve();
     await first;
     await pause();
@@ -433,18 +548,17 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
   });
 
   it('writes nothing for a caller that waited into a restart whose new worker has not joined yet', async () => {
-    const { manager, newWorker, params, parked, writes } = arrangeQueue();
+    const { manager, newWorker, params, parked, writes, restartInFlight } = arrangeQueue();
     const old = newWorker();
-    let restarting = false;
 
     const first = outcome(manager.activateAgentWorkerPty(old, params));
-    const waiter = manager.activateAgentWorkerPty(old, { ...params, isRestarting: () => restarting }).then(
+    const waiter = manager.activateAgentWorkerPty(old, { ...params, revived: true }).then(
       () => null,
       (error: unknown) => error,
     );
     await pause();
     const writesOfFirst = writes();
-    restarting = true;
+    restartInFlight();
     parked[0]!.reject(new Error('first failed'));
     await first;
     await pause();

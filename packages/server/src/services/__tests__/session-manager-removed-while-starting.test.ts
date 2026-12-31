@@ -1,0 +1,279 @@
+/**
+ * Topic-split test for `SessionManager`: a start that is still running when its
+ * worker is deleted or restarted gives way, and leaves no terminal and no file.
+ */
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import {
+  h,
+  installConversionHoldHarness,
+  createSession,
+  workerOfType,
+  spawnCount,
+  beforeClose,
+  EMBEDDED_DEF,
+} from './conversion-hold-harness.js';
+import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
+import type { MockPty } from '../../__tests__/utils/mock-pty.js';
+import type { InternalPtyWorker } from '../worker-types.js';
+
+const workerManager = () => h.manager['workerManager'];
+const lifecycleDeps = () => h.manager['workerLifecycleManager']['deps'];
+
+/** The prompt and token files a start of an elevated user has written and nothing has deleted. */
+let files: Set<string>;
+let writes: string[];
+const filesOf = (workerId: string) => [...files].filter((path) => path.includes(workerId));
+const writesOf = (workerId: string) => writes.filter((path) => path.includes(workerId)).length;
+
+/** Make the call number `nth` of `target[name]` from now wait, then run it. */
+function hold<T extends object>(target: T, name: keyof T, nth = 1) {
+  const bag = target as Record<string, (...args: unknown[]) => unknown>;
+  const original = bag[name as string]!;
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  beforeClose.push(async () => gate.resolve());
+  let calls = 0;
+  bag[name as string] = async (...args: unknown[]) => {
+    calls += 1;
+    if (calls === nth) {
+      reached.resolve();
+      await gate.promise;
+    }
+    return original.apply(target, args);
+  };
+  return { reached: reached.promise, release: () => gate.resolve() };
+}
+
+type Seams = {
+  assertSpawnCwdFn: (...args: unknown[]) => Promise<void>;
+  lookupOsUserFn: (...args: unknown[]) => Promise<unknown>;
+};
+const seams = () => workerManager() as unknown as Seams;
+
+/** A session with an agent worker and then a terminal worker. */
+async function sessionWithBoth() {
+  const session = await createSession({ createdBy: h.ownerId });
+  const agentId = workerOfType(session, 'agent').id;
+  const terminal = await h.manager.createWorker(session.id, { type: 'terminal', name: 'shell' });
+  return { sessionId: session.id, agentId, terminalId: terminal!.id };
+}
+
+const inSession = (sessionId: string, workerId: string) => h.manager.getWorker(sessionId, workerId) !== undefined;
+const ptyIn = (sessionId: string, workerId: string) =>
+  (h.manager.getWorker(sessionId, workerId) as InternalPtyWorker).pty as MockPty | null;
+
+function installFiles(): void {
+  const originalAuthMode = process.env.AUTH_MODE;
+  beforeEach(() => {
+    process.env.AUTH_MODE = 'multi-user';
+    files = new Set();
+    writes = [];
+    const manager = workerManager() as unknown as Record<string, unknown>;
+    manager.assertSpawnCwdFn = async () => {};
+    manager.lookupOsUserFn = async (username: string) => ({ uid: 1001, gid: 1001, homeDir: `/home/${username}` });
+    manager.runAsUserImpl = async (opts: { command: string }) => {
+      const written = /cat > '([^']+)'/.exec(opts.command)?.[1];
+      const deleted = /^rm -rf -- '([^']+)'/.exec(opts.command)?.[1];
+      if (written) {
+        files.add(written);
+        writes.push(written);
+      }
+      if (deleted) files.delete(deleted);
+      return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+    };
+  });
+  afterEach(() => {
+    if (originalAuthMode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = originalAuthMode;
+  });
+}
+
+describe('SessionManager: a resume whose worker is restarted while its start is held', () => {
+  installConversionHoldHarness();
+  installFiles();
+
+  // Catches: an activation that does not look, after its waits, for the restart that replaced its worker object.
+  it.each(['assertSpawnCwdFn', 'lookupOsUserFn'] as const)(
+    'leaves the one terminal of the restart, and writes nothing after it (held at %s)',
+    async (wait) => {
+      const { sessionId, agentId, terminalId } = await sessionWithBoth();
+      await h.manager.pauseSession(sessionId);
+      const spawnsBefore = spawnCount();
+      const held = hold(seams(), wait);
+
+      const resume = h.manager.resumeSession(sessionId);
+      await held.reached;
+      await h.manager.restartAgentWorker(sessionId, agentId, 'continue');
+      const replacement = h.manager.getWorker(sessionId, agentId);
+      const writesAfterRestart = writesOf(agentId);
+      held.release();
+
+      expect(await resume).not.toBeNull();
+      expect(h.manager.getWorker(sessionId, agentId)).toBe(replacement);
+      expect(ptyIn(sessionId, agentId)).not.toBeNull();
+      expect(ptyIn(sessionId, terminalId)).not.toBeNull();
+      expect(spawnCount()).toBe(spawnsBefore + 2);
+      expect(writesOf(agentId)).toBe(writesAfterRestart);
+      expect(filesOf(agentId)).toHaveLength(1);
+    },
+  );
+});
+
+describe('SessionManager: a worker deleted while a resume starts it', () => {
+  installConversionHoldHarness();
+  installFiles();
+
+  // Catches: an activation that does not refuse a deleted worker; a refusal that fails the resume;
+  // a refused start that leaves the token file it wrote.
+  it.each([
+    ['agent', 1],
+    ['terminal', 2],
+  ] as const)('starts no terminal for the deleted %s worker, and resumes the other one', async (type, nth) => {
+    const { sessionId, agentId, terminalId } = await sessionWithBoth();
+    const [deleted, other] = type === 'agent' ? [agentId, terminalId] : [terminalId, agentId];
+    await h.manager.pauseSession(sessionId);
+    const spawnsBefore = spawnCount();
+    const held = hold(seams(), 'assertSpawnCwdFn', nth);
+
+    const resume = h.manager.resumeSession(sessionId);
+    await held.reached;
+    expect(await h.manager.deleteWorker(sessionId, deleted)).toBe(true);
+    held.release();
+
+    expect(await resume).not.toBeNull();
+    expect(inSession(sessionId, deleted)).toBe(false);
+    expect(ptyIn(sessionId, other)).not.toBeNull();
+    expect(spawnCount()).toBe(spawnsBefore + 1);
+    expect(filesOf(deleted)).toEqual([]);
+  });
+});
+
+describe('SessionManager: a restart and a deletion of one worker', () => {
+  installConversionHoldHarness();
+  installFiles();
+
+  /** A restart held right before the spawn of its new worker object. */
+  async function heldRestart() {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const spawnsBefore = spawnCount();
+    const held = hold(seams(), 'assertSpawnCwdFn');
+    const restart = h.manager.restartAgentWorker(sessionId, agentId, 'continue');
+    await held.reached;
+    return { sessionId, agentId, spawnsBefore, restart, release: held.release };
+  }
+
+  const holdDeletion = () => hold(lifecycleDeps().interSessionMessageService, 'deleteWorkerMessages');
+
+  // Catches: a mark dropped when a successful deletion ends; a restart that puts its worker back.
+  it('starts nothing for a restart released after the deletion has finished', async () => {
+    const { sessionId, agentId, spawnsBefore, restart, release } = await heldRestart();
+    expect(await h.manager.deleteWorker(sessionId, agentId)).toBe(true);
+    release();
+
+    expect(await restart).toBeNull();
+    expect(inSession(sessionId, agentId)).toBe(false);
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(filesOf(agentId)).toEqual([]);
+  });
+
+  // Catches: a mark set after the deletion's first wait.
+  it('starts nothing for a restart released while the deletion is running', async () => {
+    const { sessionId, agentId, spawnsBefore, restart, release } = await heldRestart();
+    const deletion = holdDeletion();
+    const deleted = h.manager.deleteWorker(sessionId, agentId);
+    await deletion.reached;
+    release();
+
+    expect(await restart).toBeNull();
+    deletion.release();
+    expect(await deleted).toBe(true);
+    expect(inSession(sessionId, agentId)).toBe(false);
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(filesOf(agentId)).toEqual([]);
+  });
+
+  // Catches: a restart that does not refuse a marked id at its entry.
+  it('answers "not found" to a restart requested while the deletion is running', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const spawnsBefore = spawnCount();
+    const deletion = holdDeletion();
+    const deleted = h.manager.deleteWorker(sessionId, agentId);
+    await deletion.reached;
+
+    expect(await h.manager.restartAgentWorker(sessionId, agentId, 'continue')).toBeNull();
+    deletion.release();
+    expect(await deleted).toBe(true);
+    expect(inSession(sessionId, agentId)).toBe(false);
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(filesOf(agentId)).toEqual([]);
+  });
+
+  // Guard, passing without the mark too. Catches: a mark kept after a deletion that failed.
+  it('restarts the worker after a deletion of it failed', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    spyOn(lifecycleDeps().interSessionMessageService, 'deleteWorkerMessages').mockImplementationOnce(async () => {});
+    spyOn(lifecycleDeps().annotationService, 'clearAnnotations').mockImplementationOnce(() => {
+      throw new Error('deletion failed');
+    });
+
+    await expect(h.manager.deleteWorker(sessionId, agentId)).rejects.toThrow('deletion failed');
+
+    expect(await h.manager.restartAgentWorker(sessionId, agentId, 'continue')).not.toBeNull();
+    expect(ptyIn(sessionId, agentId)).not.toBeNull();
+  });
+
+  const OTHER_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
+
+  // Catches: a restart path that puts its new worker into the session without looking at the mark again.
+  it.each([
+    ['a terminal agent as an embedded agent', false, (s: string, w: string) => h.manager.restartAgentWorkerAsEmbedded(s, w, EMBEDDED_DEF.id)],
+    ['an embedded agent as a terminal agent', true, (s: string, w: string) => h.manager.restartAgentWorker(s, w, 'fresh', CLAUDE_CODE_AGENT_ID)],
+    ['an embedded agent as another one', true, (s: string, w: string) => h.manager.restartAgentWorkerAsEmbedded(s, w, OTHER_DEF.id)],
+  ] as const)('does not put %s back into the session after its deletion', async (_name, embedded, restartIt) => {
+    const session = await createSession({ createdBy: h.ownerId, embedded });
+    const workerId = workerOfType(session, embedded ? 'embedded-agent' : 'agent').id;
+    const definitions = lifecycleDeps().embeddedAgentManager;
+    const original = definitions.getEmbeddedAgent.bind(definitions);
+    spyOn(definitions, 'getEmbeddedAgent').mockImplementation((id: string) => (id === OTHER_DEF.id ? OTHER_DEF : original(id)));
+    const activate = spyOn(lifecycleDeps(), 'activateEmbeddedAgentWorker').mockImplementation(async () => {});
+    const spawnsBefore = spawnCount();
+    const held = hold(lifecycleDeps().workerOutputFileManager, 'deleteWorkerOutput');
+
+    const restart = restartIt(session.id, workerId);
+    await held.reached;
+    expect(await h.manager.deleteWorker(session.id, workerId)).toBe(true);
+    held.release();
+
+    expect(await restart).toBeNull();
+    expect(inSession(session.id, workerId)).toBe(false);
+    expect(spawnCount()).toBe(spawnsBefore);
+    expect(activate).not.toHaveBeenCalled();
+  });
+});
+
+describe('SessionManager: rolling back a resume when one terminal cannot be stopped', () => {
+  installConversionHoldHarness();
+
+  // Catches: a rollback that stops at the first failed stop.
+  it('stops the others, writes the row as paused and gives the fixed text', async () => {
+    const { sessionId, terminalId } = await sessionWithBoth();
+    await h.manager.pauseSession(sessionId);
+    const manager = workerManager();
+    let terminalPty: MockPty | undefined;
+    spyOn(h.manager.getSessionRepository(), 'save').mockImplementationOnce(async () => {
+      terminalPty = ptyIn(sessionId, terminalId)!;
+      spyOn(manager, 'killWorker').mockImplementationOnce(async () => {
+        throw new Error('stop failed');
+      });
+      throw new Error('save failed');
+    });
+
+    await expect(h.manager.resumeSession(sessionId)).rejects.toMatchObject({ code: 'session_start_failed' });
+
+    expect(terminalPty!.killed).toBe(true);
+    expect(h.manager.getSession(sessionId)).toBeUndefined();
+    const row = await h.manager.getSessionRepository().findById(sessionId);
+    expect(row?.pausedAt).toBeDefined();
+    expect(row?.serverPid ?? null).toBeNull();
+  });
+});

@@ -87,8 +87,6 @@ export interface SessionPauseResumeDeps {
    */
   activateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
   checkFolder: FolderChecker;
-  /** Whether a restart of the worker is in flight, as the restart path records it. */
-  isWorkerRestarting: (sessionId: string, workerId: string) => boolean;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
   getPathResolverForSession: (session: InternalSession) => SessionDataPathResolver;
   toPublicSession: (session: InternalSession) => Session;
@@ -529,11 +527,10 @@ export class SessionPauseResumeService {
             },
             revived: true,
             createdByUserId: internalSession.createdBy,
-            isRestarting: () => this.deps.isWorkerRestarting(id, worker.id),
           }));
-          // A restart took the worker over while this waited. It may still be running, or may
-          // fail and leave this object without a terminal for a later attach or restart. Either
-          // way the resume does not mark it.
+          // The worker was deleted, or a restart took it over, while this waited. A restart may still
+          // be running, or may fail and leave this object without a terminal for a later attach or
+          // restart. Either way the resume does not mark it.
           if (!activation) continue;
           const { spawned, startedNewConversation } = activation;
           // An attach that started the terminal first has marked it.
@@ -678,7 +675,17 @@ export class SessionPauseResumeService {
       (worker): worker is InternalPtyWorker =>
         (worker.type === 'agent' || worker.type === 'terminal') && worker.pty !== null,
     );
-    await Promise.all(withTerminal.map((worker) => this.deps.workerManager.killWorker(worker, session.id)));
+    const stops = await Promise.allSettled(
+      withTerminal.map((worker) => this.deps.workerManager.killWorker(worker, session.id)),
+    );
+    for (const [index, stop] of stops.entries()) {
+      if (stop.status === 'rejected') {
+        logger.error(
+          { sessionId: session.id, workerId: withTerminal[index]!.id, err: stop.reason },
+          'Failed to stop a worker while rolling back a resume',
+        );
+      }
+    }
 
     await this.restorePausedState(session, pausedAt, failureMessage);
   }

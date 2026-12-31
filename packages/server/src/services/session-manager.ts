@@ -742,6 +742,7 @@ export class SessionManager {
         return null;
       },
       this.askConversationExistence,
+      (sessionId, workerId) => this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
     );
     this.workerManager.setOnInitialPromptInjected((sessionId, workerId) => {
       // Fire-and-forget: this callback is invoked synchronously from a PTY
@@ -1073,8 +1074,6 @@ export class SessionManager {
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
       checkFolder: this.checkFolder,
-      isWorkerRestarting: (sessionId, workerId) =>
-        this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       getPathResolverForSession: (session) => this.getPathResolverForSession(session),
       toPublicSession: (session) => this.toPublicSession(session),

@@ -127,8 +127,8 @@ function formatIsoWithLocalOffset(date: Date): string {
 export interface WorkerContext {
   sessionId: string;
   /**
-   * The session object the caller captured before activating. It is only compared by identity, right before the
-   * spawn, to learn whether the session was deleted or replaced while activation was parked on an await.
+   * The session object the caller captured before activating. Before each file write and the spawn it is asked,
+   * by identity, whether the session was deleted or replaced and whether the worker is still wanted.
    */
   session: InternalSession;
   locationPath: string;
@@ -137,22 +137,15 @@ export interface WorkerContext {
   username: string;
   /** Path resolver for session data directories (messages, memos, outputs). */
   resolver: SessionDataPathResolver;
-  /**
-   * For an activation that revives an existing worker on attach: whether a
-   * restart has taken the worker over. Read right before the spawn, with
-   * nothing awaited in between; true rejects with `ActivationSupersededError`.
-   * A restart's own activation never passes it.
-   */
-  isSuperseded?: () => boolean;
-  /**
-   * Whether a restart of the worker is in flight. Read only by a call that waited for another
-   * activation: a restart puts its new object into the session only after that object's own
-   * activation, so membership cannot show it yet. True rejects with `ActivationSupersededError`.
-   */
-  isRestarting?: () => boolean;
 }
 
-/** An activation gave way to a restart of its worker and spawned nothing. */
+/** What the checks of an activation read. */
+type ActivationContext = WorkerContext & { revived: boolean };
+
+/** A prompt or MCP token file of one worker. */
+type WorkerSecretFile = NonNullable<InternalAgentWorker['promptFile']>;
+
+/** An activation gave way to a restart or the deletion of its worker and spawned nothing. */
 export class ActivationSupersededError extends Error {
   constructor() {
     super('A restart of this worker took over the activation');
@@ -359,16 +352,7 @@ export type OnInitialPromptInjectedCallback = (sessionId: string, workerId: stri
 /** Who wrote the input: a person, or the server on its own. */
 export type InputOrigin = 'human' | 'server';
 
-/**
- * Whether another worker object has taken the id over: the session holds a different one, or a
- * restart of it is in flight, whose new object joins the session only after its own activation.
- * Not for a first activation of a new worker, which may not have joined the session yet.
- */
-function isReplacedWorker(worker: InternalPtyWorker, params: WorkerContext): boolean {
-  return params.session.workers.get(worker.id) !== worker || params.isRestarting?.() === true;
-}
-
-/** Resolves to null where the activation gave way: to a restart of its worker, or to the worker's removal from the session. */
+/** Resolves to null where the activation gave way: to a restart or the deletion of its worker, or to the worker's removal from the session. */
 export async function nullIfSuperseded<T>(activation: Promise<T>): Promise<T | null> {
   try {
     return await activation;
@@ -409,6 +393,8 @@ export class WorkerManager {
    * id: a restart activates a new object and never waits. No entry ever rejects.
    */
   private readonly ptyActivations = new WeakMap<InternalPtyWorker, Promise<void>>();
+  /** The ids of the workers deleted, or being deleted, from each session object. */
+  private readonly deletedWorkers = new WeakMap<InternalSession, Set<string>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
   private onPtyDetachedCallback?: (workerId: string) => void;
@@ -451,9 +437,46 @@ export class WorkerManager {
     private getSpawnRefusal?: (sessionId: string, session: InternalSession) => Error | null,
     /** Whether a conversation exists on the agent's side. Defaults to "unknown", which changes nothing. */
     private askConversationExistence: AskConversationExistence = unknownConversationExistence,
+    /** Whether a restart of the worker is in flight. Its new object joins the session only after its own activation. */
+    private isRestartInFlight: (sessionId: string, workerId: string) => boolean = () => false,
   ) {
     this.userMode = userMode;
     this.agentManager = agentManager;
+  }
+
+  /** A deletion of the worker has begun: no activation of its id may write or spawn from here. */
+  markWorkerDeleted(session: InternalSession, workerId: string): void {
+    const ids = this.deletedWorkers.get(session) ?? new Set<string>();
+    this.deletedWorkers.set(session, ids.add(workerId));
+  }
+
+  /** The deletion failed: the worker is still there. */
+  unmarkWorkerDeleted(session: InternalSession, workerId: string): void {
+    this.deletedWorkers.get(session)?.delete(workerId);
+  }
+
+  isWorkerDeleted(session: InternalSession, workerId: string): boolean {
+    return this.deletedWorkers.get(session)?.has(workerId) ?? false;
+  }
+
+  /**
+   * Whether the worker was deleted, or, for an attach or a resume, another worker object has taken
+   * the id over. A new worker object (`revived: false`) may not have joined the session yet.
+   */
+  private isActivationOvertaken(worker: InternalPtyWorker, params: ActivationContext): boolean {
+    if (this.isWorkerDeleted(params.session, worker.id)) return true;
+    if (!params.revived) return false;
+    return this.isRestartInFlight(params.sessionId, worker.id) || params.session.workers.get(worker.id) !== worker;
+  }
+
+  /**
+   * Throws where the activation must not write or spawn. Every file write and spawn of an
+   * activation calls this with nothing awaited in between.
+   */
+  private assertActivationMayProceed(worker: InternalPtyWorker, params: ActivationContext): void {
+    const spawnRefusal = this.getSpawnRefusal?.(params.sessionId, params.session);
+    if (spawnRefusal) throw spawnRefusal;
+    if (this.isActivationOvertaken(worker, params)) throw new ActivationSupersededError();
   }
 
   /** The unsettled work of an unexpected exit of this worker id, if any. */
@@ -674,7 +697,7 @@ export class WorkerManager {
   /** Run `run` once no other activation of the worker object is in progress. */
   private async runPtyActivationInTurn<T>(
     worker: InternalPtyWorker,
-    params: WorkerContext,
+    params: ActivationContext,
     run: () => Promise<T>
   ): Promise<T> {
     let running = this.ptyActivations.get(worker);
@@ -684,11 +707,7 @@ export class WorkerManager {
       } while ((running = this.ptyActivations.get(worker)));
       // What changed during the wait ends it before anything is written: the file paths derive from
       // the id, so they may now belong to another worker object.
-      if (params.isSuperseded?.()) throw new ActivationSupersededError();
-      const spawnRefusal = this.getSpawnRefusal?.(params.sessionId, params.session);
-      if (spawnRefusal) throw spawnRefusal;
-      // Only after a wait: a first activation's worker may not have joined the session yet.
-      if (isReplacedWorker(worker, params)) throw new ActivationSupersededError();
+      this.assertActivationMayProceed(worker, params);
     }
     // Nothing may be awaited between the empty lookup above and this entry.
     const activation = run();
@@ -830,6 +849,9 @@ export class WorkerManager {
     let capturedCommand: string | undefined;
     let mintedToken: string | undefined;
     let tokenFileWritten = false;
+    // What this activation wrote: the worker's own fields may have changed by the time it gives way.
+    let ownPromptFile: WorkerSecretFile | undefined;
+    let ownTokenFile: WorkerSecretFile | undefined;
     try {
       // Persist initialPrompt to a file and inject a short `"$(cat '<path>')"`
       // substitution instead of embedding the raw prompt on the sentinel-
@@ -861,7 +883,9 @@ export class WorkerManager {
         // stream), the catch block's cleanup below still reaches this path
         // -- `rmRecursiveAsUser`'s `rm -f` is idempotent on a missing or
         // partial file either way.
-        worker.promptFile = { filePath, username: params.username };
+        this.assertActivationMayProceed(worker, params);
+        ownPromptFile = { filePath, username: params.username };
+        worker.promptFile = ownPromptFile;
         const writeResult = await writeUserOwnedSecretFile({
           username: params.username,
           filePath,
@@ -1021,6 +1045,7 @@ export class WorkerManager {
               'Could not resolve OS user home directory for MCP token file; skipping MCP token mint',
             );
           } else {
+            this.assertActivationMayProceed(worker, params);
             const token = this.mcpTokenRegistry.mint({
               sessionId,
               workerId: worker.id,
@@ -1043,7 +1068,8 @@ export class WorkerManager {
             // The outer catch block's cleanup must reach this path even when
             // the failure happens mid-write, not only on a clean exitCode
             // !== 0 result.
-            worker.mcpToken = { filePath: tokenFilePath, username: params.username };
+            ownTokenFile = { filePath: tokenFilePath, username: params.username };
+            worker.mcpToken = ownTokenFile;
             const writeResult = await writeUserOwnedSecretFile({
               username: params.username,
               filePath: tokenFilePath,
@@ -1053,8 +1079,8 @@ export class WorkerManager {
             });
             if (writeResult.exitCode !== 0 || writeResult.timedOut) {
               const failure = new Error(`Failed to write MCP token file for worker ${worker.id}`);
-              // A restart has taken the worker over: the catch below handles it.
-              if (params.isSuperseded?.()) {
+              // The worker was deleted or taken over: the catch below handles it.
+              if (this.isActivationOvertaken(worker, params)) {
                 const { exitCode, timedOut, stderr } = writeResult;
                 throw Object.assign(failure, { exitCode, timedOut, stderr });
               }
@@ -1091,12 +1117,10 @@ export class WorkerManager {
 
       await this.assertSpawnCwdFn(locationPath, params.username);
 
-      // Activation can be parked on the awaits above while a deletion or pause starts and finishes, clearing its
-      // marker: re-check synchronously (no await before the spawn) so no PTY outlives the session. Thrown inside
-      // the try, so the catch below revokes the token and deletes the prompt file.
-      const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
-      if (spawnRefusal) throw spawnRefusal;
-      if (params.isSuperseded?.()) throw new ActivationSupersededError();
+      // Activation can be parked on the awaits above while a deletion, pause or restart starts and
+      // finishes: ask again (no await before the spawn) so no PTY outlives its worker. Thrown inside
+      // the try, so the catch below takes back the token and the files.
+      this.assertActivationMayProceed(worker, params);
 
       const ptyProcess = this.userMode.spawnPty({
         type: 'agent',
@@ -1179,12 +1203,16 @@ export class WorkerManager {
       }
       return { spawned: true, startedNewConversation: conversationAbsent || freshStartMarked };
     } catch (err) {
-      if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
-        // The restart owns the token and prompt file paths now, and its token
-        // is registered under the same worker id: take back only what this
-        // activation minted, and delete nothing.
+      if (err instanceof ActivationSupersededError || this.isActivationOvertaken(worker, params)) {
+        const deleted = this.isWorkerDeleted(params.session, worker.id);
+        // A restart owns the token and prompt file paths now, and its token is registered under the
+        // same worker id: take back only what this activation minted.
         if (mintedToken !== undefined) this.mcpTokenRegistry?.revoke(mintedToken);
-        if (tokenFileWritten) {
+        if (deleted) {
+          // A write of this activation may have landed after the deletion's own cleanup.
+          if (ownPromptFile) await this.deleteSecretFile(worker.id, ownPromptFile, 'Failed to delete prompt file');
+          if (ownTokenFile) await this.deleteSecretFile(worker.id, ownTokenFile, 'Failed to delete MCP token file');
+        } else if (tokenFileWritten) {
           logger.warn(
             { sessionId, workerId: worker.id },
             'An attach gave way to a restart after writing its MCP token file: the token file may hold a revoked token; restart the worker to renew it',
@@ -1199,7 +1227,10 @@ export class WorkerManager {
         ) {
           throw err;
         }
-        logger.warn({ sessionId, workerId: worker.id, err }, 'An attach failed after a restart took its worker over');
+        logger.warn(
+          { sessionId, workerId: worker.id, err },
+          deleted ? 'A start failed after its worker was deleted' : 'An attach failed after a restart took its worker over',
+        );
         throw new ActivationSupersededError();
       }
       if (err instanceof SpawnCwdMissingError) {
@@ -1272,9 +1303,7 @@ export class WorkerManager {
     await this.assertSpawnCwdFn(locationPath, params.username);
 
     // No await between this check and the spawn (see activateAgentWorkerPty).
-    const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
-    if (spawnRefusal) throw spawnRefusal;
-    if (params.isSuperseded?.()) throw new ActivationSupersededError();
+    this.assertActivationMayProceed(worker, params);
 
     const ptyProcess = this.userMode.spawnPty({
       type: 'terminal',
@@ -2097,23 +2126,22 @@ export class WorkerManager {
     }
     worker.mcpToken = null;
     this.mcpTokenRegistry?.revokeByWorker(worker.id);
+    await this.deleteSecretFile(worker.id, token, 'Failed to delete MCP token file');
+  }
+
+  /** Delete a prompt or token file. Never throws: a failure is logged. */
+  private async deleteSecretFile(workerId: string, file: WorkerSecretFile, failureMessage: string): Promise<void> {
     try {
-      const { exitCode, timedOut } = await rmRecursiveAsUser(token.filePath, token.username, {
+      const { exitCode, timedOut } = await rmRecursiveAsUser(file.filePath, file.username, {
         timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
       // Returned, not thrown: the file may stay behind.
       if (timedOut || exitCode !== 0) {
-        logger.warn(
-          { workerId: worker.id, filePath: token.filePath, exitCode, timedOut },
-          'Failed to delete MCP token file',
-        );
+        logger.warn({ workerId, filePath: file.filePath, exitCode, timedOut }, failureMessage);
       }
     } catch (err) {
-      logger.warn(
-        { workerId: worker.id, filePath: token.filePath, err },
-        'Failed to delete MCP token file',
-      );
+      logger.warn({ workerId, filePath: file.filePath, err }, failureMessage);
     }
   }
 
@@ -2140,24 +2168,7 @@ export class WorkerManager {
       return;
     }
     worker.promptFile = null;
-    try {
-      const { exitCode, timedOut } = await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
-        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
-        runAsUserImpl: this.runAsUserImpl,
-      });
-      // Returned, not thrown: the file may stay behind.
-      if (timedOut || exitCode !== 0) {
-        logger.warn(
-          { workerId: worker.id, filePath: promptFile.filePath, exitCode, timedOut },
-          'Failed to delete prompt file',
-        );
-      }
-    } catch (err) {
-      logger.warn(
-        { workerId: worker.id, filePath: promptFile.filePath, err },
-        'Failed to delete prompt file',
-      );
-    }
+    await this.deleteSecretFile(worker.id, promptFile, 'Failed to delete prompt file');
   }
 
   /**
