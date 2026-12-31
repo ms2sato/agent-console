@@ -1096,8 +1096,11 @@ export class EmbeddedAgentWorkerService {
       release();
       if (!(err instanceof ActivationSupersededError)) throw err;
       const successor = this.deps.getSession(sessionId)?.workers.get(workerId);
+      // No embedded worker under the id, or a deleted one: nothing took over, the refusal stands.
       if (successor?.type !== 'embedded-agent' || !this.hasWorker(sessionId, workerId)) throw err;
+      // Same object, no process and no later start: it was only stopped, so starting again would undo the stop.
       if (successor === worker && successor.subprocess === null && !this.activations.has(workerId)) throw err;
+      // A new worker, or a later start of this one: the caller's start ends where that one does.
       return this.activate(sessionId, workerId);
     });
     this.activations.set(workerId, { worker, promise: p, start });

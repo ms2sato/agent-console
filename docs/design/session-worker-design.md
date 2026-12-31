@@ -603,7 +603,7 @@ Stopping the worker (deletion, pause, restart, conversion) sets the cancel and d
 | Replacement of a failed incarnation | nothing | nothing |
 
 **Known limits.**
-- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart.
+- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for an embedded agent's output write: a cancelled start runs on until its next check, so for that moment two starts can write the output.
 - The deletion mark belongs to one session object. If a worker is deleted and the session is then paused and resumed, all while one restart of that worker between a terminal and an embedded agent is still running, the deleted worker can reappear in the session.
 - If two deletions of one worker overlap and one fails, a start can get through while the other is still running, leaving a terminal of a worker that is no longer listed until the session is paused or the server restarts.
 - Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it. Restart is the way out, except for the exit work: it belongs to the worker id and a restart waits for it too (#2591 for the file writes).
