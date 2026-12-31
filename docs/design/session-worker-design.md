@@ -227,9 +227,8 @@ A terminal agent's new conversation id is installed on the worker only once the 
 
 Limits:
 
-- A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it does not put the deleted worker back. Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
+- A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it does not put the deleted worker back, except in the pause-and-resume case under [One activation at a time](#one-activation-at-a-time). Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
 - In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
-- Two concurrent attaches of one worker can still spawn twice ([#2491](https://github.com/ms2sato/agent-console/issues/2491)).
 
 #### Surfaces: worker name
 
@@ -580,16 +579,15 @@ activation of the worker waits for it.
 
 ### One activation at a time
 
-Activations of one agent worker object run one after another. A second caller (an attach, a resume, a lazy activation) waits for the first to settle and then decides for itself: with a terminal already there it starts nothing, writes no token or prompt file, revokes nothing, and announces nothing; if the first failed, it runs as a first activation does, with the same refusals. The files have to be written by one activation at a time because their paths come from the worker id. The queue is keyed by the object, so a restart, which activates a new object, never waits.
+Activations of one agent or shell worker object run one after another. A second caller (an attach, a resume, a lazy activation) waits for the first to settle and then decides for itself: with a terminal already there it starts nothing, writes no token or prompt file, revokes nothing, and announces nothing; if the first failed, it runs as a first activation does, with the same refusals. The files have to be written by one activation at a time because their paths come from the worker id. The queue is keyed by the object, so a restart, which activates a new object, never waits.
 
 Before each file write and before the spawn, with nothing awaited in between, every activation asks whether it may still go on. It may not when the session refuses a spawn, when the worker is being or has been deleted (the id is marked before the deletion's first await, and a deletion that fails takes the mark back), or, for an attach or a resume, when a restart is in flight or the session holds another worker object under the id. A start refused because of a deletion removes the prompt and token files it wrote and revokes its token; once the deletion has finished, it also removes the worker's output, and while the deletion is still running it leaves that to the deletion's cleanup, so that a deletion that fails keeps the history; one that gave way to a restart revokes only its own token. A restart answers "not found" for a deleted worker, and checks again before it puts its new object into the session.
 
 **Known limits.**
-- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart.
+- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for a removal: if a deletion fails and a whole restart completes while the refused start is still removing its prompt and token files, the removal can take the restarted agent's files.
 - The deletion mark belongs to one session object. If a worker is deleted and the session is then paused and resumed, all while one restart of that worker between a terminal and an embedded agent is still running, the deleted worker can reappear in the session.
 - If two deletions of one worker overlap and one fails, a start can get through while the other is still running, leaving a terminal of a worker that is no longer listed until the session is paused or the server restarts.
 - Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it. Restart is the way out, except for the exit work: it belongs to the worker id and a restart waits for it too (#2591 for the file writes).
-- Terminal (shell) workers are not queued (#2591).
 
 ### Delivery of `run_process` notices
 
