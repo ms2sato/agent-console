@@ -654,6 +654,7 @@ describe('SessionPauseResumeService', () => {
 
         await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
         expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        expect(deps.workerManager.killWorker).not.toHaveBeenCalled();
         expectRolledBack(deps);
       });
 

@@ -154,7 +154,7 @@ A session that exists is never reported as not found. The one rule behind the ta
 | What happened | REST resume | MCP `resume_session` | Reattach | Automatic resume at start | Resume inside an ownership change |
 |---|---|---|---|---|---|
 | The row does not exist | 404 | "Session not found: `<id>`" | not concerned | error log, `reason: 'no_session'` | the conversion's own words |
-| A value in the agent command is refused | the refusal message, same status as creating a session | the refusal message | the refusal message (`ACTIVATION_FAILED`) | error log, `reason: 'agent_command_refused'`, no message | the conversion's own words |
+| A value in the agent command is refused | the refusal message, same status as creating a session | the refusal message | the refusal message (`ACTIVATION_FAILED`) | error log, `reason: 'agent_command_refused'`, `refusal`: the refusal message | the conversion's own words |
 | The terminal cannot start for another reason, or saving the resumed state fails | 500, `session_start_failed`, "The session could not be started. See the server log." | the fixed text | "Failed to start process. Check permissions and system resources." (a failed save is not concerned) | error log with the code | the conversion's own words |
 | Another operation on the session is in progress | 409, `session_busy`, "Another operation on this session is in progress. Try again shortly." | the fixed text | not concerned | error log with the code | not concerned |
 

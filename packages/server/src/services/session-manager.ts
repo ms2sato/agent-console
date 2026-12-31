@@ -1146,7 +1146,10 @@ export class SessionManager {
       } catch (error) {
         failed++;
         if (error instanceof TemplateExpansionError) {
-          logger.error({ sessionId, reason: 'agent_command_refused' }, 'Failed to auto-resume session');
+          logger.error(
+            { sessionId, reason: 'agent_command_refused', refusal: error.message },
+            'Failed to auto-resume session',
+          );
         } else {
           const code = error instanceof ApiError ? error.code : undefined;
           logger.error({ sessionId, ...(code && { code }), err: error }, 'Failed to auto-resume session');

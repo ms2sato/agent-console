@@ -199,7 +199,7 @@ describe('SessionManager start', () => {
       expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
     });
 
-    it('logs a fixed reason, and no message, for a refused agent command', async () => {
+    it('logs a fixed reason and the refusal sentence, without the error object, for a refused agent command', async () => {
       const agents = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
       const agent = await agents.registerAgent({
         name: 'refused-on-continue',
@@ -220,7 +220,11 @@ describe('SessionManager start', () => {
       await startServer();
 
       expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([
-        { sessionId: 's1', reason: 'agent_command_refused' },
+        {
+          sessionId: 's1',
+          reason: 'agent_command_refused',
+          refusal: 'The value of extra contains a control character and cannot be used in the agent command.',
+        },
       ]);
       expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
     });
