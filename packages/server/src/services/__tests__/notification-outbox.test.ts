@@ -269,6 +269,20 @@ describe('notification outbox: the live path of the delivery seam', () => {
     };
   }
 
+  /**
+   * Holds a terminal worker's deletion before its terminal is told to end, so the terminal stays attached
+   * until `release()`.
+   */
+  function holdWorkerKill(manager: SessionManager) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    manager['workerManager']['listDescendantPidsImpl'] = async () => {
+      await gate;
+      return [];
+    };
+    return { release };
+  }
+
   const allWrites = (): string => ptyFactory.instances.map((p) => p.writtenData.join('')).join('');
   const countOf = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
 
@@ -895,6 +909,56 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
   // Without the ownership check in the re-arm after a failure these fail: 'arms none for a worker the
   // outbox has cleared' and 'arms none for a live worker with nothing owned'.
+  describe('a worker being deleted', () => {
+    const NO_TIMED_RETRY = { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] };
+
+    it('answers queued to a notice sent while the deletion runs, and no row of it is left afterwards', async () => {
+      const { manager } = await setup({ retry: NO_TIMED_RETRY });
+      const { session, agent } = await sessionWithPtyAgent(manager);
+      const deletion = holdWorkerKill(manager);
+      const deleted = manager.deleteWorker(session.id, agent.id);
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('DURING'))).toEqual({ ok: true, queued: true });
+      expect(allWrites()).not.toContain('action=DURING');
+      expect(await rowsOf(session.id)).toHaveLength(1);
+      deletion.release();
+      expect(await deleted).toBe(true);
+
+      expect(await rowsOf(session.id)).toHaveLength(0);
+      expect(allWrites()).not.toContain('action=DURING');
+    });
+
+    // An embedded worker's subprocess is ended first, so the failed deletion leaves it without one and the
+    // delivery afterwards starts it again.
+    it('keeps the notice of an embedded agent through a failed deletion and delivers it afterwards', async () => {
+      const { manager, loops } = await setup({ retry: NO_TIMED_RETRY });
+      const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(1000, 'testuser', '/home/testuser');
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'embedded-deleted', embeddedAgentId: EMBEDDED_DEF.id },
+        { createdBy: owner.id },
+      );
+      const worker = session.workers.find((w: Worker) => w.type === 'embedded-agent')!;
+      await manager.activateEmbeddedAgentWorker(session.id, worker.id);
+      loops.children[0].push({ v: 1, type: 'ready' });
+      let fail!: () => void;
+      const gate = new Promise<void>((_, reject) => { fail = () => reject(new Error('save failed')); });
+      const save = spyOn(manager['sessionRepository'], 'save').mockImplementation(() => gate);
+
+      const deleted = manager.deleteWorker(session.id, worker.id);
+      await until(() => save.mock.calls.length > 0);
+      expect(await manager.deliverWorkerNotification(session.id, worker.id, timerParams('EMBEDDED_HELD'))).toEqual({ ok: true, queued: true });
+      expect(loops.spawns()).toBe(1);
+      fail();
+      await expect(deleted).rejects.toThrow('save failed');
+      save.mockRestore();
+
+      await until(() => loops.spawns() === 2);
+      loops.children[1].push({ v: 1, type: 'ready' });
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(countOf(loops.children.map((c) => c.texts.join('')).join(''), 'action=EMBEDDED_HELD')).toBe(1);
+    });
+  });
+
   describe('a failed read arms a retry only while the outbox owns something of the worker', () => {
     async function unreadable() {
       const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
@@ -2417,6 +2481,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('a worker deleted while waiting for the Enter gets nothing further', async () => {
       const { manager, session, agent, control, afterText } = await started();
+      const deletion = holdWorkerKill(manager);
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'));
@@ -2426,11 +2491,18 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await control.attach();
 
       await until(() => deleted !== undefined);
-      await deleted;
-      await settle(300);
+      // The Enter of the notice already typed is written as usual, which removes its row.
+      await until(async () => (await rowsOf(session.id)).length === 1);
+      // The deletion is still held with the terminal attached, past the wait after that Enter (20 ms here).
+      await settle(100);
+      expect(allWrites()).not.toContain('action=B');
+      deletion.release();
+      expect(await deleted).toBe(true);
 
       expect(allWrites()).not.toContain('action=B');
       expect(outbox.pendingRetryCount()).toBe(0);
+      expect(outbox['typingHolds'].size).toBe(0);
+      expect(await rowsOf(session.id)).toHaveLength(0);
     });
 
     it('a session pausing while waiting for the Enter keeps both rows and types nothing further', async () => {

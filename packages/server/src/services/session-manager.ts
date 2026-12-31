@@ -3435,9 +3435,17 @@ export class SessionManager {
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
     this.assertNotPausingOrDeleting(sessionId);
-    const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
-      this.workerLifecycleManager.deleteWorker(sessionId, workerId),
-    );
+    let deleted = false;
+    try {
+      deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
+        this.workerLifecycleManager.deleteWorker(sessionId, workerId),
+      );
+    } finally {
+      // The worker stays: deliver what was held for it while the deletion ran.
+      if (!deleted && this.sessions.get(sessionId)?.workers.has(workerId)) {
+        this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+      }
+    }
     if (deleted) {
       this.notificationOutbox?.clearWorker(sessionId, workerId);
       await this.conversionHolds?.forget(sessionId, workerId);
@@ -3613,13 +3621,18 @@ export class SessionManager {
   }
 
   /**
-   * Whether the outbox may deliver to the worker now: the session is live, no pause, deletion, resume
-   * flush or conversion hold is in the way.
+   * Whether the outbox may deliver to the worker now: the session is live, no pause, deletion (of the
+   * session or of the worker), resume flush or conversion hold is in the way.
    */
   private canDrainNotifications(sessionId: string, workerId: string): boolean {
     const live = this.sessions.get(sessionId);
     if (!live) return false;
     if (this.isPausing(sessionId) || this.isDeleting(sessionId)) return false;
+    // While its deletion runs, nothing more reaches the worker. A finished deletion answers as usual, so that
+    // what is left is dropped as addressed to a worker that is gone.
+    if (this.workerManager.isWorkerDeleted(live, workerId) && !this.workerManager.isWorkerDeletionFinished(live, workerId)) {
+      return false;
+    }
     if (this.resumeHolds.get(sessionId) === live) return false;
     return !(this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false);
   }

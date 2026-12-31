@@ -177,12 +177,17 @@ The sender learns whether the notice reached the target. A stored notice is a su
 |---|---|
 | session paused, or being paused | `paused` |
 | worker held during a conversion or restart | `queued` |
+| the worker's deletion is running | `queued` |
 | terminal agent: ended, starting (no terminal yet, or its CLI not ready yet), busy, a person typing, or showing a question | `queued` |
 | terminal agent: an earlier notice still waits for its Enter | `queued` |
 | terminal agent: quiet | `delivered` |
 | embedded agent: waiting or asleep | `delivered` |
 | embedded agent: in the middle of a turn, or stopping | `queued` |
 | embedded agent: start failed | `queued` |
+
+A message for a worker whose deletion is running is stored and answered `queued`. It is dropped with the worker when the deletion finishes, and delivered if the deletion fails.
+
+While it is being deleted, a terminal agent has nothing more typed into it, except the Enter of a notice typed before. An embedded agent is handed nothing: the notice stays stored, and the worker refuses an activation while it is marked as deleted. A deletion that fails after the embedded agent's process was ended leaves the worker without one, so the delivery afterwards starts it again. A failure to end that process is only logged and does not fail the deletion.
 
 A notice that is neither taken nor stored makes the call an error, for both kinds of agent. Sending again is safe then, because the target was never told. The tool adds no wait of its own: it answers without waiting for the Enter.
 
