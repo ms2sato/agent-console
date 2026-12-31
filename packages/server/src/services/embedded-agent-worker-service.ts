@@ -872,7 +872,7 @@ interface Runtime {
    * The stored notice written to the process and not yet seen taken into a turn, or null. Its id is the
    * written message's. Resolved through {@link settleUntakenNotice} only: `taken` by the first event of
    * that turn or by an `idle` after `ready`, neither of which counts once a stop was requested; else
-   * by the process's exit.
+   * by the process's exit, as `exited` also when the stop was the engine's own fatal.
    */
   untakenNotice: { id: string; resolve: (outcome: WrittenNoticeOutcome) => void } | null;
   /** `ready` was reported and the initial-prompt delivery has been tried. */
@@ -3880,7 +3880,9 @@ export class EmbeddedAgentWorkerService {
     const { worker, sessionId, workerId } = ctx;
 
     // The streams are drained: a notice not settled by now was not taken. Before any guard or `await`.
-    settleUntakenNotice(runtime, runtime.shutdownRequested ? 'stopped' : 'exited');
+    // A fatal's replacement requests the stop itself: that exit is nobody's request.
+    const stopped = runtime.shutdownRequested && !runtime.fatalReplacementStarted;
+    settleUntakenNotice(runtime, stopped ? 'stopped' : 'exited');
 
     // Stale-exit guard: if a newer activation has already replaced the live
     // subprocess handle, this is a superseded incarnation's exit. Touching the

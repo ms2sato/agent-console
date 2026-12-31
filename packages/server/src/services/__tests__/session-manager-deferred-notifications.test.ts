@@ -58,6 +58,18 @@ const EMBEDDED_DEF = {
   updatedAt: '2024-01-01T00:00:00.000Z',
 };
 
+/** Its fatal leaves the process alive, so the server stops it itself. */
+const SDK_DEF = {
+  id: 'stub-sdk-agent',
+  name: 'Stub SDK',
+  engine: 'claude-sdk' as const,
+  isBuiltIn: false,
+  provider: { model: 'claude-sonnet-4-5' },
+  createdBy: 'test-user-id',
+  createdAt: '2024-01-01T00:00:00.000Z',
+  updatedAt: '2024-01-01T00:00:00.000Z',
+};
+
 const TIMER_PARAMS: PtyNotificationParams = {
   kind: 'internal-timer',
   tag: 'internal:timer',
@@ -1768,7 +1780,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       agentManager,
       mcpTokenRegistry: new McpTokenRegistry(),
       embeddedAgentManager: {
-        getEmbeddedAgent: (id: string) => [EMBEDDED_DEF, OTHER_DEF].find((d) => d.id === id),
+        getEmbeddedAgent: (id: string) => [EMBEDDED_DEF, OTHER_DEF, SDK_DEF].find((d) => d.id === id),
       },
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: makeRepositoryEnvLookup({
@@ -1786,6 +1798,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   async function busyWorker(
     queued: PtyNotificationParams[],
     deferredNotificationRepository?: DeferredWorkerNotificationRepository,
+    embeddedAgentId: string = EMBEDDED_DEF.id,
   ) {
     const loops = fakeLoops();
     const manager = await createManager(loops.spawn, deferredNotificationRepository);
@@ -1796,7 +1809,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         locationPath: '/test/path',
         repositoryId: 'repo-1',
         worktreeId: 'queued-branch',
-        embeddedAgentId: EMBEDDED_DEF.id,
+        embeddedAgentId,
       },
       { createdBy: owner.id },
     );
@@ -2311,8 +2324,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         until(() => c.service['runtimes'].get(c.workerId)!.readyHandled && c.loops.children.length === child + 1);
 
       /** A worker whose turn has ended: a notice is written to it at once. */
-      async function freeWorker() {
-        const c = await busyWorker([]);
+      async function freeWorker(embeddedAgentId?: string) {
+        const c = await busyWorker([], undefined, embeddedAgentId);
         c.loops.children[0].push(IDLE);
         await handled(c);
         return c;
@@ -2430,6 +2443,37 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         expect(c.loops.children[4].texts).toHaveLength(1);
         expect(c.loops.children[4].texts[0]).toContain('[internal:paused-digest]');
         expect(c.loops.children[4].texts[0].split('/messages/loop.md')).toHaveLength(2);
+      });
+
+      it('counts an engine fatal as an exit and gives the row up after three', async () => {
+        const c = await freeWorker(SDK_DEF.id);
+        await send(c, '/messages/fatal.md');
+        const exits = async () => c.manager['notificationOutbox']!['owned'].get((await rowsOf(c.sessionId))[0].id)?.exits;
+        const fatal = async (child: number) => {
+          expect(written(c, '/messages/fatal.md', child)).toBe(1);
+          c.loops.children[child].push({ v: 1, type: 'fatal', message: 'SDK transport error' });
+        };
+
+        await fatal(0);
+        // The first fatal of a chain is replaced by the server.
+        await until(() => c.loops.children.length === 2);
+        expect(await exits()).toBe(1);
+        c.loops.children[1].push({ v: 1, type: 'ready' });
+        await until(() => c.loops.children[1].texts.length > 0);
+
+        await fatal(1);
+        await gone(c);
+        await settle();
+        expect(await exits()).toBe(2);
+
+        await restart(c, 2);
+        await fatal(2);
+        await gone(c);
+        await settle();
+
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+        expect(await owns(c)).toBe(false);
+        expect(pendingRetries(c)).toBe(0);
       });
 
       it('has exactly one row when the session pauses during the turn of the notice, and the digest carries it once', async () => {

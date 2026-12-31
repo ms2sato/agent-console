@@ -8760,6 +8760,50 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
     expect(answers).toEqual(['stopped']);
   });
 
+  /** A written notice on a `claude-sdk` worker, whose fatal leaves the harness alive until it is stopped. */
+  async function writtenToSdk() {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({
+      definition: SDK_DEFINITION,
+      everActivated: true,
+      readHistoryWithOffsetResult: { data: COMPLETED_TURN_STREAM },
+      spawnAsUserFnOverride: fake.fn,
+      shutdownGraceMs: 10,
+      sigtermTimeoutMs: 10,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+    const child = fake.children[0];
+    child.pushStdout(READY_LINE);
+    const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE);
+    if (!result.ok || !('id' in result) || !result.taken) throw new Error('expected a written stored notice');
+    const answers: string[] = [];
+    void result.taken.then((outcome) => answers.push(outcome));
+    return { h, child, answers };
+  }
+
+  it('answers exited when an engine fatal, with no event of the turn, ends the process', async () => {
+    const { child, answers } = await writtenToSdk();
+    child.setOnKill(() => child.simulateExit(137));
+
+    child.pushStdout(FATAL_LINE);
+
+    await waitFor(() => answers.length > 0, 3000);
+    expect(answers).toEqual(['exited']);
+  });
+
+  it('answers stopped for a fatal that arrives during a requested stop', async () => {
+    const { h, child, answers } = await writtenToSdk();
+    child.setOnKill(() => {
+      child.pushStdout(FATAL_LINE);
+      setTimeout(() => child.simulateExit(143), 5);
+    });
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['stopped']);
+  });
+
   // Mutation: recording the notice for every delivery, not only a stored one, fails this test.
   it('gives no answer to wait for on a person\'s message or a notice that may be queued', async () => {
     const h = setup({ everActivated: true });
