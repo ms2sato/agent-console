@@ -19,6 +19,7 @@ import {
   buildPersistedAgentWorker,
   buildPersistedTerminalWorker,
   buildPersistedGitDiffWorker,
+  buildPersistedEmbeddedAgentWorker,
   buildPersistedFileViewerWorker,
 } from '../../__tests__/utils/build-test-data.js';
 
@@ -343,6 +344,20 @@ describe('SessionInitializationService', () => {
           ]);
         });
       }
+
+      it('saves an embedded-agent worker of a paused session with no pid', async () => {
+        const session = buildPersistedQuickSession({
+          id: 's1',
+          locationPath: '/folders/s1',
+          serverPid: 12345,
+          workers: [buildPersistedEmbeddedAgentWorker({ id: 's1-embedded', pid: 3333 })],
+        });
+
+        const result = await run([session], { '/folders/s1': { outcome: 'missing' } });
+
+        const saved = await result.sessionRepository.findById('s1');
+        expect(saved?.workers.map((w) => ('pid' in w ? w.pid : 'none'))).toEqual([null]);
+      });
 
       it('keeps every row when the parent of all folders is missing', async () => {
         const sessions = ['s1', 's2', 's3'].map((id) => deadSession(id));
