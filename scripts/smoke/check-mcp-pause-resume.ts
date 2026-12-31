@@ -422,7 +422,7 @@ async function main(): Promise<void> {
     const { SessionDataPathResolver } = await import('../../packages/server/src/lib/session-data-path-resolver.ts');
     const { WORKER_OUTPUT_FLUSH_INTERVAL } = (await import('../../packages/server/src/lib/server-config.ts')).serverConfig;
     const dbPath = configModule.getDbPath();
-    const { Database: BunDatabase } = await import('bun:sqlite');
+    const { openSmokeDatabase } = await import('./smoke-database.js');
 
     // -----------------------------------------------------------------
     // Repository registration + sessions P, C (child of P), U.
@@ -448,7 +448,7 @@ async function main(): Promise<void> {
     // to the same (non-WAL) database file at this point.
     for (let attempt = 0; ; attempt++) {
       try {
-        const writeHandle = new BunDatabase(dbPath);
+        const writeHandle = openSmokeDatabase(dbPath, 'write');
         try {
           writeHandle
             .query('INSERT INTO worktrees (id, repository_id, path, index_number, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -501,7 +501,7 @@ async function main(): Promise<void> {
     // path-resolution helpers the server uses, so this can never drift
     // from what the server actually wrote.
     async function resolveWorkerOutputPath(sessionId: string, workerId: string): Promise<string> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT data_scope, data_scope_slug FROM sessions WHERE id = ?')
@@ -518,7 +518,7 @@ async function main(): Promise<void> {
     console.log(`==> C's worker output file: ${outputPathC}`);
 
     function readSessionRow(sessionId: string): { paused_at: string | null; server_pid: number | null } {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT paused_at, server_pid FROM sessions WHERE id = ?')
@@ -543,7 +543,7 @@ async function main(): Promise<void> {
     async function sessionRowExists(sessionId: string): Promise<boolean> {
       for (let attempt = 0; ; attempt++) {
         try {
-          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          const sqliteHandle = openSmokeDatabase(dbPath);
           try {
             const row = sqliteHandle.query('SELECT id FROM sessions WHERE id = ?').get(sessionId);
             return row !== null;
@@ -559,7 +559,7 @@ async function main(): Promise<void> {
     }
 
     function countDeferredRows(sessionId: string, workerId: string): number {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT COUNT(*) as c FROM deferred_worker_notifications WHERE session_id = ? AND worker_id = ?')
@@ -574,7 +574,7 @@ async function main(): Promise<void> {
     async function queryRows<T>(sql: string, ...params: string[]): Promise<T[]> {
       for (let attempt = 0; ; attempt++) {
         try {
-          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          const sqliteHandle = openSmokeDatabase(dbPath);
           try {
             return sqliteHandle.query(sql).all(...params) as T[];
           } finally {
