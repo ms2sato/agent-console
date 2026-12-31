@@ -3029,6 +3029,9 @@ describe('MCP Server Tools', () => {
   });
 
   describe('send_session_message: what the sender is told (delivery)', () => {
+    // No pending Enter or outbox timer may reach the next test.
+    afterEach(() => sessionManager.disposeNotificationOutbox());
+
     async function createTarget(options: { embedded?: true } = {}) {
       const ptyIndex = ptyFactory.instances.length;
       const session = await sessionManager.createSession(
@@ -3074,8 +3077,8 @@ describe('MCP Server Tools', () => {
     });
 
     it('a second message while the first waits for its Enter: queued, not typed', async () => {
-      // Long enough that the first Enter is certainly still pending at the second call.
-      (sessionManager as unknown as { enterTiming: { noEchoMs: number } }).enterTiming = { noEchoMs: 1000 };
+      // The terminal prints nothing, so the first Enter cannot arrive during the test.
+      (sessionManager as unknown as { enterTiming: { noEchoMs: number } }).enterTiming = { noEchoMs: 60_000 };
       const target = await createTarget();
       await send(target);
       expect(target.pty.writtenData).not.toContain('\r');
@@ -3084,7 +3087,9 @@ describe('MCP Server Tools', () => {
 
       expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
       expect(typedInto(target.pty)).toBe(1);
-      await waitFor(() => target.pty.writtenData.includes('\r'), 3000);
+      expect(target.pty.writtenData).not.toContain('\r');
+      // Ends the pending wait.
+      target.pty.simulateExit(0);
     });
 
     it('a busy terminal agent: queued, nothing typed', async () => {

@@ -1280,7 +1280,9 @@ describe('runBootstrapSessions', () => {
       expect(world.activations).toEqual([]);
     });
 
-    // Mutation: returning `restartPromptSent` for a stored result fails the cases below.
+    // Mutation: returning `restartPromptSent` for a stored result fails the cases below and, in
+    // bootstrap-config-boundary.test.ts, "a running bound session gets exactly one internal-restart-prompt
+    // notification holding the text".
     it.each(['queued', 'paused', 'held'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
       await bound();
       world.noticeResult = result;
