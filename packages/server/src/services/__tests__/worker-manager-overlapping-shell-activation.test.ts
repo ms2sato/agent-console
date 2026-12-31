@@ -135,15 +135,19 @@ describe('WorkerManager: overlapping activations of one shell worker', () => {
   it('starts nothing for a caller whose worker object was replaced while it waited', async () => {
     const { manager, worker, params, reached, gate } = arrange('spawn cwd check');
 
+    // Replaced once the first one has spawned: before that, the first one would give way itself.
+    manager.setOnPtyAttached(() => {
+      params.session.workers.set(
+        worker.id,
+        manager.initializeTerminalWorker({ id: worker.id, name: 'shell', createdAt: worker.createdAt }),
+      );
+    });
+
     const first = manager.activateTerminalWorkerPty(worker, params);
     await reached;
     const second = manager.activateTerminalWorkerPty(worker, params).then(
       () => null,
       (error: unknown) => error,
-    );
-    params.session.workers.set(
-      worker.id,
-      manager.initializeTerminalWorker({ id: worker.id, name: 'shell', createdAt: worker.createdAt }),
     );
     gate.resolve();
     await first;
