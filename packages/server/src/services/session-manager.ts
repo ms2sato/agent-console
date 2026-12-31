@@ -1028,7 +1028,16 @@ export class SessionManager {
         (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data),
         (sessionId, workerId) => {
           const s = this.sessions.get(sessionId);
-          return !!s && s.workers.has(workerId);
+          // A worker being ended stays in the map until its PTY has exited.
+          return (
+            !!s &&
+            s.workers.has(workerId) &&
+            !this.workerManager.isWorkerDeleted(s, workerId) &&
+            !this.isDeleting(sessionId) &&
+            !this.isPausing(sessionId) &&
+            // Held by worktree removal while it kills workers, before `deleting` is set.
+            this.sessionPauseResumeService.peekLifecycleLockHolder(sessionId) !== 'deletion'
+          );
         },
       );
 
