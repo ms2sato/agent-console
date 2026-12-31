@@ -52,6 +52,7 @@ describe('WorkerManager: time limit of the secret file writes', () => {
   function arrange(target: Target, { deleteHangs = false } = {}) {
     let hanging = true;
     const writeLimits: (number | undefined)[] = [];
+    const deleteLimits: (number | undefined)[] = [];
     let tokenWritten: string | undefined;
     const runAsUserImpl: typeof runAsUser = async (opts) => {
       const isWrite = opts.command.includes('cat >');
@@ -59,6 +60,7 @@ describe('WorkerManager: time limit of the secret file writes', () => {
       if (isWrite && opts.command.includes('.token')) tokenWritten = String(opts.stdin);
       const hangs = hanging && (isWrite ? isTarget : deleteHangs);
       if (isWrite && isTarget) writeLimits.push(opts.timeoutMs);
+      if (hanging && opts.command.startsWith('rm ')) deleteLimits.push(opts.timeoutMs);
       if (!hangs) return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
       // Without a limit the process would never end; fail here instead of hanging the test.
       if (opts.timeoutMs === undefined) throw new Error('no time limit was given');
@@ -104,6 +106,7 @@ describe('WorkerManager: time limit of the secret file writes', () => {
       params,
       registry,
       writeLimits,
+      deleteLimits,
       tokenWritten: () => tokenWritten,
       stopHanging: () => {
         hanging = false;
@@ -154,6 +157,9 @@ describe('WorkerManager: time limit of the secret file writes', () => {
 
         const logged = warn.mock.calls.map((call) => call[1]);
         for (const message of expectedWarnings) expect(logged).toContain(message);
+        // Asserted here: the clean-up catches what the fake throws for a delete with no limit.
+        // One file can be deleted by more than one clean-up path, so every call is checked.
+        expect([...new Set(arranged.deleteLimits)]).toStrictEqual([30_000]);
       } finally {
         warn.mockRestore();
       }
