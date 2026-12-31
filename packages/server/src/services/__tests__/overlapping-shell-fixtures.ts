@@ -32,7 +32,7 @@ export function observe() {
 }
 
 /** Park the next cwd check, which is the last wait before a spawn. */
-function holdNextCwdCheck() {
+function holdNextCwdCheck(onReached?: () => void) {
   const manager = workerManager();
   const original = manager['assertSpawnCwdFn'];
   const reached = Promise.withResolvers<void>();
@@ -43,6 +43,7 @@ function holdNextCwdCheck() {
     if (!held) {
       held = true;
       reached.resolve();
+      onReached?.();
       await gate.promise;
     }
     return original(...args);
@@ -75,8 +76,7 @@ export function holdFirstShellStart({ holdCall }: { holdCall?: 'second' } = {}) 
       await callerGate.promise;
     }
     if (call === 1 && holdCall !== 'second') {
-      cwd = holdNextCwdCheck();
-      void cwd.reached.then(cwdReached.resolve);
+      cwd = holdNextCwdCheck(cwdReached.resolve);
     }
     const activation = original(worker, params);
     if (call === 1) heldCallMade.resolve();
