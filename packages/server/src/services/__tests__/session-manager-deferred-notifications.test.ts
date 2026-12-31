@@ -1262,7 +1262,10 @@ describe('SessionManager: notifications deferred while a session is paused or pa
   //   queued', 'keeps the row and file'.
   // - no kick, answering `paused` after the failed pause, or owning before the insert: 'answers queued',
   //   'keeps the row and file'.
-  // - owning whatever `stillOwned` says: 'leaves a notice whose record finished after the pause completed'.
+  // - owning whatever `stillOwned` says: 'leaves a notice whose record finished after the pause completed',
+  //   'leaves to the digest a notice whose record finished after the session left memory'.
+  // - also owning while the pause is still settling: 'leaves to the digest a notice whose record finished
+  //   after the session left memory'.
   // - not handing `onSubmitted` over: 'keeps the row and file'.
   describe('notices recorded while a pause is in flight', () => {
     const written = () => ptyFactory.instances.flatMap((p) => p.writtenData).join('');
@@ -1478,6 +1481,50 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       expect(countOf('[internal:paused-digest]')).toBe(1);
       expect(countOf('path=/messages/inserting.md')).toBe(1);
+    });
+
+    it('leaves to the digest a notice whose record finished after the session left memory, before the pause settled', async () => {
+      const { repository, state } = gatedInsert();
+      const { manager, executeHookCommand, resolveHook } = await setup({
+        holdPause: true, deferredRepository: repository, readiness: { minOutputBytes: 0, settleMs: 0 },
+      });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      // The pause service has finished; the manager has not yet been told.
+      const service = manager['sessionPauseResumeService'];
+      const original = service.pauseSession.bind(service);
+      let settlePause!: () => void;
+      const settled = new Promise<void>((resolve) => { settlePause = resolve; });
+      const held = spyOn(service, 'pauseSession').mockImplementation(async (...args) => {
+        const outcome = await original(...args);
+        await settled;
+        return outcome;
+      });
+      try {
+        const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+        const sent = manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/between.md'));
+        await until(() => state.started === 1);
+        resolveHook();
+        await until(() => manager.getSession(session.id) === undefined);
+        expect(manager.isPausing(session.id)).toBe(true);
+        state.release();
+
+        expect(await sent).toEqual({ ok: true, deferred: 'paused' });
+        const [row] = await rowsOf(session.id);
+        expect(outboxOf(manager).owns(row.id)).toBe(false);
+        settlePause();
+        await pause;
+      } finally {
+        settlePause();
+        held.mockRestore();
+      }
+
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle();
+
+      expect(countOf('[internal:paused-digest]')).toBe(1);
+      expect(countOf('path=/messages/between.md')).toBe(1);
     });
 
     it('answers queued for a record that finished after the pause failed, and delivers it once with no resume', async () => {

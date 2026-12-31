@@ -1928,8 +1928,9 @@ export class SessionManager {
    * notification-capable worker, a kind that is not deferred, or no store).
    *
    * Recorded through the outbox without waiting for a delivery in flight to the worker, which a pause
-   * may be waiting on. The outbox owns the row unless the pause has completed by then (the resume digest
-   * carries it); it delivers it itself if the pause failed, and `queued` says so.
+   * may be waiting on. The outbox owns the row if the session is still in memory by then; a pause that has
+   * removed it leaves the row to the resume digest. It delivers it itself if the pause failed, and
+   * `queued` says so.
    */
   private async storeForPausingSession(
     sessionId: string,
@@ -1958,7 +1959,7 @@ export class SessionManager {
         queuedAt: opts.queuedAt,
         onSubmitted: opts.onSubmitted,
       },
-      () => this.isPausing(sessionId) || this.sessions.has(sessionId),
+      () => this.sessions.has(sessionId),
     );
     if (!recorded.ok) return recorded;
     const pausing = this.isPausing(sessionId);
