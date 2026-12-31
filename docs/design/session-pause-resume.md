@@ -401,6 +401,8 @@ A CLI can leave the conversation it was started with (`/clear`, `/resume`), and 
 
 Known limit: when the CLI ends by itself between the question and the answer, nothing is written.
 
+Known limit: a pause inside an ownership conversion that joins a person's pause already in flight does ask, because it is that pause; a person's pause that joins a conversion's does not.
+
 Only the built-in Claude Code agent can answer; custom agents keep the stored id, as before. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
 
 #### Pausing is a state
