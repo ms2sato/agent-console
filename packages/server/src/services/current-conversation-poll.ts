@@ -32,6 +32,8 @@ export interface CurrentConversationPollDeps<S extends { id: string; workers: Ma
   sessions: () => Iterable<S>;
   /** Whether the worker may be asked now. */
   mayRead: (session: S, worker: InternalAgentWorker) => boolean;
+  /** Whether a failed save may be repeated now: it needs no terminal. */
+  maySave: (session: S, worker: InternalAgentWorker) => boolean;
   /** Ask and apply the answer; null when the answer was dropped. Never rejects. */
   read: (
     session: S,
@@ -69,7 +71,7 @@ export class CurrentConversationPoll<S extends { id: string; workers: Map<string
       for (const session of [...this.deps.sessions()]) {
         for (const worker of [...session.workers.values()]) {
           if (worker.type !== 'agent') continue;
-          if (worker.conversationPoll?.unsaved && this.deps.mayRead(session, worker)) {
+          if (worker.conversationPoll?.unsaved && this.deps.maySave(session, worker)) {
             await this.deps.save(session, worker);
           }
           if (isDue(worker) && this.deps.mayRead(session, worker)) await this.readWorker(session, worker);

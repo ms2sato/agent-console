@@ -17,6 +17,7 @@ import {
 } from './current-conversation-harness.js';
 import { describe, it, expect, beforeEach, afterEach, setSystemTime, spyOn } from 'bun:test';
 import { rootLogger } from '../../lib/logger.js';
+import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import type { CurrentConversation } from '../agents/current-conversation.js';
 
 const T0 = Date.parse('2030-01-01T00:00:00Z');
@@ -42,8 +43,8 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
     at(60);
     const running = polled.tick();
     await called.promise;
-    const release = async () => {
-      answer.resolve(late);
+    const release = async (answerWith: CurrentConversation = late) => {
+      answer.resolve(answerWith);
       await running;
     };
     return { ...polled, release };
@@ -76,6 +77,24 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
     expect(worker.sdkSessionId).toBe(storedId);
     expect(replacement.sdkSessionId).toBe(storedId);
     expect(await savedId(sessionId, workerId)).toBe(storedId);
+  });
+
+  it('drops its answer when the stored id changed during the read', async () => {
+    const { manager, sessionId, workerId, storedId, release } = await reading();
+    h.answer = async () => known('adopted-by-restart');
+    const workerManager = manager['workerManager'];
+    const kill = workerManager.killWorker.bind(workerManager);
+    spyOn(workerManager, 'killWorker').mockImplementation(async (target, id) => {
+      // The restart has adopted; the read that began before it answers only now.
+      await release(known(storedId));
+      await kill(target, id);
+    });
+
+    await manager.restartAgentWorker(sessionId, workerId, 'continue');
+    await settled(manager, sessionId);
+
+    expect(agentWorker(manager, sessionId, workerId).sdkSessionId).toBe('adopted-by-restart');
+    expect(await savedId(sessionId, workerId)).toBe('adopted-by-restart');
   });
 
   it('writes nothing to a deleted session', async () => {
@@ -186,6 +205,26 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
     expect(h.asked).toHaveLength(1);
     expect(save).toHaveBeenCalledTimes(2);
     save.mockRestore();
+  });
+
+  it('saves a failed id again after the terminal has ended', async () => {
+    const { manager, sessionId, workerId, worker, storedId, tick } = await setupPolled();
+    typeInto(manager, sessionId, workerId);
+    // Neither the poll's save nor the one the exit makes succeeds.
+    const save = spyOn(h.sessionRepository, 'save').mockRejectedValue(new Error('disk full'));
+    at(60);
+    await tick();
+    await (worker.pty as MockPty).simulateExit(0);
+    await settled(manager, sessionId);
+    expect(worker.pty).toBeNull();
+    save.mockRestore();
+    expect(await savedId(sessionId, workerId)).toBe(storedId);
+
+    at(120);
+    await tick();
+
+    expect(await savedId(sessionId, workerId)).toBe(LIVE_ID);
+    expect(h.asked).toHaveLength(1);
   });
 
   it('starts no read while the session is pausing', async () => {

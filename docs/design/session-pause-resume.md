@@ -404,7 +404,7 @@ Known limit: the asked id can make [a conversion be refused](shared-orchestrator
 
 A restart of the server does not ask, so what it brings back is the last answer. The question is also asked while workers run: one server-wide 60 s timer, started after the server start has restored the sessions and stopped on dispose. Each tick asks, one at a time, the agent workers that had a person's input after the start of their last such read; a tick still running is not started again.
 
-1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing or being deleted, or whose lifecycle lock is held (resume, conversion, prepare, parameters, deletion). The read holds nothing a pause waits for: a pause during a read asks its own question.
+1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing or being deleted, or whose lifecycle lock is held (resume, conversion, prepare, parameters, deletion). The read holds nothing a pause waits for: a pause during a read asks its own question. An answer is also dropped when the worker's stored id changed during the read.
 2. An unknown answer is logged only when the worker's reason changes; a known answer resets that. Pause and restart log every unknown answer.
 3. The line carries the reason only, not which part of the question failed.
 4. Only the timer's reads count as a worker's last read, and only they limit the warning of a failed record read to once per worker and reason until a read succeeds.

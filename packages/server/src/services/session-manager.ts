@@ -746,6 +746,7 @@ export class SessionManager {
     this.currentConversationPoll = new CurrentConversationPoll<InternalSession>({
       sessions: () => this.sessions.values(),
       mayRead: (session, worker) => worker.pty !== null && this.mayPoll(session, worker, worker.pty),
+      maySave: (session, worker) => this.mayPollSave(session, worker),
       read: (session, worker, shouldWarn) => this.adoptCurrentConversation(session, worker, 'poll', shouldWarn),
       save: (session, worker) => this.saveAdoptedConversation(session, worker),
       intervalMs: options.currentConversationPollIntervalMs,
@@ -1434,6 +1435,7 @@ export class SessionManager {
     // Before the question is built: that resolves the user name and the environment.
     if (!supportsCurrentConversation(worker.agentId)) return { kind: 'unknown', reason: 'unsupported' };
     const context = { sessionId: session.id, workerId: worker.id };
+    const storedAtStart = worker.sdkSessionId;
     // The bound covers the lookups and the question only: what writes runs after
     // it, so an answer that comes late is never applied.
     const build = async (): Promise<CurrentConversation> =>
@@ -1454,7 +1456,8 @@ export class SessionManager {
         detail: err instanceof Error ? err.message : String(err),
       }),
     );
-    if (trigger === 'poll' && !this.mayPoll(session, worker, pty)) return null;
+    // A poll's answer is older than an id stored while it was read, by a restart's own question.
+    if (trigger === 'poll' && (worker.sdkSessionId !== storedAtStart || !this.mayPoll(session, worker, pty))) return null;
     if (answer.kind === 'unknown') {
       // An agent that cannot be asked is the ordinary case.
       if (trigger !== 'poll' && answer.reason !== 'unsupported') {
@@ -1485,16 +1488,20 @@ export class SessionManager {
     if (worker.conversationPoll) worker.conversationPoll.unsaved = failed;
   }
 
-  /**
-   * Whether the poll may ask about this worker's terminal, and apply what it is
-   * told: not after dispose, nor while the session pauses or is deleted, or any
-   * operation holds its lifecycle lock (a resume, a conversion, a removal).
-   */
+  /** Whether the poll may ask about this worker's terminal, and apply what it is told. */
   private mayPoll(session: InternalSession, worker: InternalAgentWorker, pty: InternalAgentWorker['pty']): boolean {
+    return worker.pty === pty && this.mayPollSave(session, worker);
+  }
+
+  /**
+   * Whether the poll may write for this worker: not after dispose, nor while the
+   * session pauses or is deleted, or any operation holds its lifecycle lock (a
+   * resume, a conversion, a removal).
+   */
+  private mayPollSave(session: InternalSession, worker: InternalAgentWorker): boolean {
     return (
       !this.disposed &&
       this.sessions.get(session.id)?.workers.get(worker.id) === worker &&
-      worker.pty === pty &&
       !this.isDeleting(session.id) &&
       !this.isPausing(session.id) &&
       this.sessionPauseResumeService.peekLifecycleLockHolder(session.id) === undefined

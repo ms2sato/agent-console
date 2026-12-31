@@ -9,7 +9,6 @@ import {
   setupPolled,
   typeInto,
   settled,
-  agentWorker,
   savedId,
 } from './current-conversation-harness.js';
 import { describe, it, expect, spyOn } from 'bun:test';
@@ -76,20 +75,16 @@ describe('SessionManager: the current conversation', () => {
       await settled(manager, sessionId);
       h.asked.length = 0;
       const lookups = spyOn(manager, 'getWorkerRepositoryEnvVars');
-      const ask = async () => {
-        lookups.mockClear();
-        const before = h.asked.length;
-        await manager['adoptCurrentConversation'](manager['sessions'].get(sessionId)!, agentWorker(manager, sessionId, workerId), 'pause');
-        return [h.asked.length - before, lookups.mock.calls.length];
-      };
-
-      expect(await ask()).toEqual([0, 0]);
       typeInto(manager, sessionId, workerId);
+      lookups.mockClear();
       await tick();
+      expect(lookups).not.toHaveBeenCalled();
       await manager.restartAgentWorker(sessionId, workerId, 'continue');
       await settled(manager, sessionId);
+      lookups.mockClear();
       await manager.pauseSession(sessionId);
 
+      expect(lookups).not.toHaveBeenCalled();
       expect(h.asked).toHaveLength(0);
     });
   });
