@@ -109,6 +109,27 @@ export class SessionFolderUnavailableError extends ApiError {
 }
 
 /**
+ * 500 - The session exists but could not be started again. The message is fixed:
+ * the cause goes to the server log only.
+ */
+export class SessionStartFailedError extends ApiError {
+  constructor() {
+    super('The session could not be started. See the server log.', 500, 'session_start_failed');
+    this.name = 'SessionStartFailedError';
+  }
+}
+
+/**
+ * 409 Conflict - Another operation holds the session, so it was not resumed.
+ */
+export class SessionBusyError extends ApiError {
+  constructor() {
+    super('Another operation on this session is in progress. Try again shortly.', 409, 'session_busy');
+    this.name = 'SessionBusyError';
+  }
+}
+
+/**
  * 409 Conflict - The session's owner is already a registered shared account,
  * so there is nothing to convert. Distinct code so a client can tell it from a
  * lost conversion race.

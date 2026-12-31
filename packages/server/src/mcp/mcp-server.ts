@@ -45,7 +45,10 @@ import {
   SessionDeletingError,
   SessionOrphanedError,
   SessionFolderUnavailableError,
+  SessionStartFailedError,
+  SessionBusyError,
 } from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import { checkPauseResumeRelationship, type PauseResumeTarget } from './pause-resume-authorization.js';
 import { PROCESS_WAKES_ITSELF, TIMER_REFUSED_PROCESS_RUNNING } from '../services/process-output-router.js';
 import {
@@ -2025,7 +2028,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           try {
             const outcome = await sessionManager.resumeSession(sessionId, callerSessionId);
             if (!outcome) {
-              return errorResult(`Failed to resume session: ${sessionId}`);
+              return errorResult(`Session not found: ${sessionId}`);
             }
             const result: ResumeSessionResult = {
               sessionId,
@@ -2036,7 +2039,13 @@ export function createMcpApp(deps: McpDependencies): Hono {
             };
             return textResult(result);
           } catch (err) {
-            if (err instanceof SessionOrphanedError || err instanceof SessionFolderUnavailableError) {
+            if (
+              err instanceof SessionOrphanedError ||
+              err instanceof SessionFolderUnavailableError ||
+              err instanceof SessionStartFailedError ||
+              err instanceof SessionBusyError ||
+              err instanceof TemplateExpansionError
+            ) {
               return errorResult(err.message);
             }
             throw err;

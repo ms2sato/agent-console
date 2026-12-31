@@ -23,6 +23,7 @@ import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SingleUserMode } from '../user-mode.js';
 import { SessionManager } from '../session-manager.js';
+import { SessionPauseResumeService } from '../session-pause-resume-service.js';
 
 const CONFIG_DIR = '/test/config';
 const FOLDER = '/test/folder';
@@ -172,6 +173,19 @@ describe('SessionManager start', () => {
     });
 
     it('says the resume failed when it returned no session', async () => {
+      const spy = spyOn(SessionPauseResumeService.prototype, 'resumeSession').mockResolvedValueOnce(null);
+      try {
+        await startServer();
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(logged(infoSpy, 'Auto-resumed previously active session')).toEqual([]);
+      expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([{ sessionId: 's1', reason: 'no_session' }]);
+      expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
+    });
+
+    it('logs the code of a resume whose terminal cannot start', async () => {
       ptyFactory.spawn.mockImplementationOnce(() => {
         throw new Error('injected spawn failure');
       });
@@ -179,8 +193,35 @@ describe('SessionManager start', () => {
       const manager = await startServer();
 
       expect(manager.getSession('s1')).toBeUndefined();
-      expect(logged(infoSpy, 'Auto-resumed previously active session')).toEqual([]);
-      expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([{ sessionId: 's1', reason: 'no_session' }]);
+      expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([
+        { sessionId: 's1', code: 'session_start_failed', err: expect.any(Error) },
+      ]);
+      expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
+    });
+
+    it('logs a fixed reason, and no message, for a refused agent command', async () => {
+      const agents = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
+      const agent = await agents.registerAgent({
+        name: 'refused-on-continue',
+        commandTemplate: 'run {{prompt}}',
+        continueTemplate: 'run {{extra:a\tb}}',
+      });
+      await sessionRepository().save(
+        buildPersistedQuickSession({
+          id: 's1',
+          locationPath: FOLDER,
+          serverPid: 12345,
+          dataScope: 'quick',
+          dataScopeSlug: null,
+          workers: [buildPersistedAgentWorker({ id: 'w1', agentId: agent.id, pid: null })],
+        }),
+      );
+
+      await startServer();
+
+      expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([
+        { sessionId: 's1', reason: 'agent_command_refused' },
+      ]);
       expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
     });
 
@@ -193,7 +234,7 @@ describe('SessionManager start', () => {
 
       expect(logged(infoSpy, 'Auto-resumed previously active session')).toEqual([]);
       expect(logged(errorSpy, 'Failed to auto-resume session')).toEqual([
-        { sessionId: 's1', err: expect.any(SessionFolderUnavailableError) },
+        { sessionId: 's1', code: 'session_folder_missing', err: expect.any(SessionFolderUnavailableError) },
       ]);
       expect(logged(infoSpy, 'Auto-resume completed')).toEqual([{ resumed: 0, failed: 1 }]);
     });

@@ -137,7 +137,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
 
   it(
     'acquireSessionLifecycleLock returns true the first time, and the SAME manager\'s ordinary ' +
-      'resumeSession is then rejected (null) while the lock is held -- proving the lock these ' +
+      'resumeSession is then rejected (session_busy) while the lock is held -- proving the lock these ' +
       'methods manipulate is the SAME lock resumeSession\'s guard checks',
     async () => {
       const manager = await getSessionManager();
@@ -157,8 +157,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(false);
 
       const ptyCountBefore = ptyFactory.instances.length;
-      const result = await manager.resumeSession(session.id);
-      expect(result).toBeNull();
+      await expect(manager.resumeSession(session.id)).rejects.toMatchObject({ code: 'session_busy' });
       // Rejected before any PTY was spawned.
       expect(ptyFactory.instances.length).toBe(ptyCountBefore);
       // The session was never put back in memory by the rejected resume.
@@ -305,7 +304,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(false);
       await expect(manager.deleteSession(session.id)).rejects.toBeInstanceOf(SessionLifecycleBusyError);
       await manager.pauseSession(session.id);
-      expect(await manager.resumeSession(session.id)).toBeNull();
+      await expect(manager.resumeSession(session.id)).rejects.toMatchObject({ code: 'session_busy' });
     });
 
     it('puts the prepare state on the session, running or paused', async () => {
@@ -552,7 +551,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
       expect(manager.getSession(sessionId)).toBeUndefined();
       const ptyCount = ptyFactory.instances.length;
 
-      expect(await manager.resumeSession(sessionId)).toBeNull();
+      await expect(manager.resumeSession(sessionId)).rejects.toMatchObject({ code: 'session_busy' });
       expect(manager.acquireSessionLifecycleLock(sessionId)).toBe(false);
       expect(ptyFactory.instances.length).toBe(ptyCount);
 
@@ -598,16 +597,14 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
           deletionRefusedDuringRollback = !manager.acquireSessionDeletionLock(sessionId);
         };
 
-        let result: unknown;
         if (holder === 'resume') {
-          result = await manager.resumeSession(sessionId);
+          await expect(manager.resumeSession(sessionId)).rejects.toMatchObject({ code: 'session_start_failed' });
         } else {
           expect(manager.acquireSessionLifecycleLock(sessionId)).toBe(true);
-          result = await manager.resumeSessionAsConversionContinuation(sessionId);
+          expect(await manager.resumeSessionAsConversionContinuation(sessionId)).toBeNull();
           manager.releaseSessionLifecycleLock(sessionId);
         }
 
-        expect(result).toBeNull();
         expect(deletionRefusedDuringRollback).toBe(true);
         expect(manager.getSession(sessionId)).toBeUndefined();
         expect((await sessionRepository.findById(sessionId))?.pausedAt).toBeTruthy();

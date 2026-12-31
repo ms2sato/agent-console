@@ -27,7 +27,13 @@ import type { MessageService } from './message-service.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
-import { SessionFolderUnavailableError, SessionOrphanedError } from '../lib/errors.js';
+import {
+  SessionBusyError,
+  SessionFolderUnavailableError,
+  SessionOrphanedError,
+  SessionStartFailedError,
+} from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { FolderChecker } from '../lib/folder-check.js';
 import { createLogger } from '../lib/logger.js';
 import { hasUndeliveredInitialPrompt } from './embedded-agent-worker-service.js';
@@ -329,8 +335,12 @@ export class SessionPauseResumeService {
    *   True for a user-initiated resume; false for the auto-resume at server
    *   start, where no pause command ran and a restart leaves the containers up.
    * @returns The resumed session (with the resume command's result when one ran),
-   *   or null if not found in database or activation fails
+   *   or null only if it is not found in the database
    * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
+   * @throws SessionBusyError while another operation holds the session
+   * @throws TemplateExpansionError when the agent command is refused
+   * @throws SessionStartFailedError when a worker cannot start for another
+   *   reason, or the resumed state cannot be saved
    */
   async resumeSession(
     id: string,
@@ -345,7 +355,7 @@ export class SessionPauseResumeService {
     // safe, already-resumed session.
     if (this.peekLifecycleLockHolder(id) === 'conversion') {
       logger.warn({ sessionId: id }, 'Resume rejected: an ownership conversion of this session is in progress');
-      return null;
+      throw new SessionBusyError();
     }
 
     // Check if session is already active in memory
@@ -360,7 +370,7 @@ export class SessionPauseResumeService {
     const holder = this.peekLifecycleLockHolder(id);
     if (holder) {
       logger.warn({ sessionId: id, holder }, 'Resume rejected: another operation holds the session lifecycle lock');
-      return null;
+      throw new SessionBusyError();
     }
 
     // Same tick as the check above (no `await` in between), so this cannot
@@ -392,7 +402,13 @@ export class SessionPauseResumeService {
       return await this.resumeSessionInternal(id, true, undefined);
     } catch (error) {
       // The conversion reports every resume that did not happen in its own words.
-      if (error instanceof SessionFolderUnavailableError) return null;
+      if (
+        error instanceof SessionFolderUnavailableError ||
+        error instanceof SessionStartFailedError ||
+        error instanceof TemplateExpansionError
+      ) {
+        return null;
+      }
       throw error;
     }
   }
@@ -489,11 +505,11 @@ export class SessionPauseResumeService {
     const activatedEmbeddedAgentWorkerIds: string[] = [];
 
     // Restore all PTY workers, always continuing their conversation.
-    const repositoryEnvVars = await this.deps.getRepositoryEnvVars(id);
     const repositoryId = internalSession.type === 'worktree' ? internalSession.repositoryId : undefined;
-    const resolver = this.deps.getPathResolverForSession(internalSession);
     const restoredAt = new Date();
     try {
+      const repositoryEnvVars = await this.deps.getRepositoryEnvVars(id);
+      const resolver = this.deps.getPathResolverForSession(internalSession);
       const username = await this.deps.resolveSpawnUsername(internalSession.createdBy, this.deps.userRepository);
       for (const worker of workers.values()) {
         if (worker.type === 'agent') {
@@ -569,7 +585,7 @@ export class SessionPauseResumeService {
         // git-diff and file-viewer workers don't need PTY activation
       }
     } catch (err) {
-      // PTY activation failed - clean up and return null
+      // PTY activation failed - clean up and throw
       logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
 
       // Kill all workers that were successfully activated
@@ -591,7 +607,9 @@ export class SessionPauseResumeService {
         'Failed to restore paused state after resume failure',
       );
 
-      return null;
+      // The refusal's message is safe to show; any other cause stays in the log.
+      if (err instanceof TemplateExpansionError) throw err;
+      throw new SessionStartFailedError();
     }
 
     // Update DB: set serverPid = process.pid and clear pausedAt (marks session as active).
@@ -623,7 +641,7 @@ export class SessionPauseResumeService {
         'Failed to persist rollback after resume persistence failure',
       );
 
-      return null;
+      throw new SessionStartFailedError();
     }
 
     logger.info({ sessionId: id }, 'Session resumed');

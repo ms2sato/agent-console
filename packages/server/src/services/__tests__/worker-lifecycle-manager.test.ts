@@ -5,6 +5,7 @@
  * by using a real WorkerManager with mock PTY provider and
  * mocking the session-related dependencies (getSession, persistSession, etc.).
  */
+import { TemplateExpansionError } from '../../lib/template.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, type Mock } from 'bun:test';
 import type { CreateWorkerParams, EmbeddedAgentDefinition, NotificationContext, Session, Worker } from '@agent-console/shared';
 import { ValidationError, SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
@@ -4177,6 +4178,37 @@ describe('WorkerLifecycleManager', () => {
           session.workers.set(worker.id, worker);
 
           await expect(manager.restoreWorker(session.id, worker.id)).rejects.toBe(error);
+        });
+      }
+
+      for (const [label, error, message] of [
+        [
+          'the refusal of the agent command with its own message',
+          new TemplateExpansionError('The value of extra contains a control character and cannot be used in the agent command.'),
+          'The value of extra contains a control character and cannot be used in the agent command.',
+        ],
+        [
+          'any other error with the fixed text',
+          new Error('spawn failed at /secret/path'),
+          'Failed to start process. Check permissions and system resources.',
+        ],
+      ] as const) {
+        it(`answers ${label}`, async () => {
+          const manager = new WorkerLifecycleManager(createDeps({
+            workerManager: {
+              activateAgentWorkerPty: mock(async () => { throw error; }),
+            } as unknown as WorkerManager,
+          }));
+          const session = createTestSession();
+          sessions.set(session.id, session);
+          const worker = buildAgentWorker('w-message');
+          session.workers.set(worker.id, worker);
+
+          expect(await manager.restoreWorker(session.id, worker.id)).toEqual({
+            success: false,
+            errorCode: 'ACTIVATION_FAILED',
+            message,
+          });
         });
       }
 
