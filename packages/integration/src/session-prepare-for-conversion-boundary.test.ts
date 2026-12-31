@@ -210,8 +210,10 @@ describe('Client-Server Boundary: prepare for conversion', () => {
     expect(pty.writtenData.join('')).toContain('About the conversion of this session');
     expect(prepareOf()).toEqual({ ...prepared.body.prepareForConversion!, ready: false });
 
-    // The agent works on the submitted message, then falls silent. Output before
-    // the Enter keystroke reads as the echo of typing and is not activity.
+    // The terminal shows the message, and its Enter follows. The agent then works on it
+    // and falls silent. Output before the Enter keystroke reads as the echo of typing
+    // and is not activity.
+    pty.simulateData('the request, as the terminal shows it');
     await until(() => pty.writtenData.at(-1) === '\r');
     for (let i = 0; i < 40; i++) pty.simulateData('working...');
     await until(() => prepareOf()?.ready === true);
