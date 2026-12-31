@@ -393,10 +393,13 @@ A CLI can leave the conversation it was started with (`/clear`, `/resume`), and 
 
 | Trigger | Asked | Stored id |
 |---|---|---|
-| Pause (MCP, UI, ownership conversion) | before the stop, each agent worker with a terminal | the current one if known |
+| Pause (MCP, UI) | before the stop, each agent worker with a terminal | the current one if known |
+| Pause inside an ownership conversion | not asked, the conversion reads by itself | as the conversion writes it |
 | Restart that continues the conversation | before the stop | the current one if known, carried to the new worker |
 | Restart to a new conversation or another agent | no | as that restart sets it |
 | Server shutdown, start, resume | no | the stored one |
+
+Known limit: when the CLI ends by itself between the question and the answer, nothing is written.
 
 Only the built-in Claude Code agent can answer; custom agents keep the stored id, as before. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
 

@@ -422,7 +422,7 @@ function buildSessionConversion(deps: {
     findSession: async (sessionId) =>
       sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)),
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
-    pauseSession: (sessionId) => sessionManager.pauseSession(sessionId),
+    pauseSession: (sessionId, options) => sessionManager.pauseSession(sessionId, undefined, options),
     resumeSession: (sessionId) => sessionManager.resumeSessionAsConversionContinuation(sessionId),
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),

@@ -18,7 +18,10 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { rootLogger } from '../../lib/logger.js';
 import { resolveSpawnUsername } from '../resolve-spawn-username.js';
-import { SessionOwnershipConversionService } from '../session-ownership-conversion-service.js';
+import {
+  SessionOwnershipConversionService,
+  type SessionOwnershipConversionDeps,
+} from '../session-ownership-conversion-service.js';
 import { ConversationCarryOverError } from '../conversation-carry-over.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
 import type { InternalAgentWorker } from '../worker-types.js';
@@ -66,7 +69,7 @@ describe('SessionManager: the current conversation is asked before a stop', () =
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function setup(askImpl?: AskCurrentConversation, createdBy?: string) {
+  async function setup(askImpl?: AskCurrentConversation, createdBy?: string, currentConversationTimeoutMs?: number) {
     const module = (await import(`../session-manager.js?v=current-conversation-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       sessionRepository,
@@ -87,6 +90,7 @@ describe('SessionManager: the current conversation is asked before a stop', () =
         killedCount: 0,
         raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
       }),
+      currentConversationTimeoutMs,
       askCurrentConversation: async (question) => {
         asked.push(question);
         return (askImpl ?? answer)(question);
@@ -168,7 +172,7 @@ describe('SessionManager: the current conversation is asked before a stop', () =
     });
 
     it.each(['unsupported', 'no-record', 'unreadable', 'elsewhere', 'refused'] as const)(
-      'keeps the stored id on unknown (%s) and logs one line without the detail',
+      'keeps the stored id on unknown (%s), reporting at most one line without the detail',
       async (reason) => {
         const { manager, sessionId, workerId, storedId } = await setup();
         answer = async () => ({ kind: 'unknown', reason, detail: '/home/alice/private' });
@@ -179,7 +183,8 @@ describe('SessionManager: the current conversation is asked before a stop', () =
           expect(asked).toHaveLength(1);
           expect(await savedId(sessionId, workerId)).toBe(storedId);
           const lines = info.mock.calls.map((call) => call[0] as object).filter((fields): boolean => 'reason' in fields);
-          expect(lines).toEqual([{ sessionId, workerId, reason }]);
+          // An agent that cannot be asked is the ordinary case and is not reported.
+          expect(lines).toEqual(reason === 'unsupported' ? [] : [{ sessionId, workerId, reason }]);
         } finally {
           info.mockRestore();
         }
@@ -286,6 +291,67 @@ describe('SessionManager: the current conversation is asked before a stop', () =
     });
   });
 
+  describe('the time bound', () => {
+    const never = () => new Promise<never>(() => {});
+
+    it('covers the lookups that build the question: the pause completes and keeps the stored id', async () => {
+      const { manager, sessionId, workerId, storedId } = await setup(undefined, undefined, 20);
+      spyOn(manager, 'getWorkerRepositoryEnvVars').mockImplementation(never);
+      const info = spyOn(rootLogger, 'info');
+      try {
+        expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+
+        const lines = info.mock.calls.map((call) => call[0] as object).filter((fields): boolean => 'reason' in fields);
+        expect(lines).toEqual([{ sessionId, workerId, reason: 'unreadable' }]);
+      } finally {
+        info.mockRestore();
+      }
+      expect(asked).toHaveLength(0);
+      expect(await savedId(sessionId, workerId)).toBe(storedId);
+    });
+
+    it('writes nothing for an answer that comes after it', async () => {
+      const { manager, sessionId, workerId, worker, storedId } = await setup(undefined, undefined, 20);
+      const lookup = Promise.withResolvers<Record<string, string>>();
+      spyOn(manager, 'getWorkerRepositoryEnvVars').mockImplementationOnce(() => lookup.promise);
+      let idWhenStopped: string | null = null;
+      const workerManager = manager['workerManager'];
+      const kill = workerManager.killWorker.bind(workerManager);
+      spyOn(workerManager, 'killWorker').mockImplementation(async (target, id) => {
+        // Let the late answer arrive while the worker and its terminal are still the asked ones.
+        lookup.resolve({});
+        await until(() => asked.length === 1);
+        await Bun.sleep(0);
+        idWhenStopped = worker.sdkSessionId;
+        await kill(target, id);
+      });
+
+      await manager.restartAgentWorker(sessionId, workerId, 'continue');
+      await settled(manager, sessionId);
+
+      expect(idWhenStopped as string | null).toBe(storedId);
+      expect(await savedId(sessionId, workerId)).toBe(storedId);
+    });
+  });
+
+  it('asks before clients are told that the session is paused', async () => {
+    const { manager, sessionId } = await setup();
+    const events: string[] = [];
+    answer = async () => {
+      events.push('asked');
+      return known(LIVE_ID);
+    };
+    manager.setWebSocketCallbacks({
+      notifySessionPaused: () => events.push('told'),
+      stopWorkerWatching: () => {},
+      broadcastToApp: () => {},
+    } as unknown as Parameters<SessionManager['setWebSocketCallbacks']>[0]);
+
+    await manager.pauseSession(sessionId);
+
+    expect(events).toEqual(['asked', 'told']);
+  });
+
   describe('restart', () => {
     it('asks before the old terminal is stopped, and the new worker continues the adopted id', async () => {
       const { manager, sessionId, workerId, worker } = await setup();
@@ -374,71 +440,94 @@ describe('SessionManager: the current conversation is asked before a stop', () =
     });
   });
 
-  it('a conversion that fails after the pause and before the carry resumes the current conversation', async () => {
-    const db = getDatabase();
-    const ts = new Date().toISOString();
-    for (const id of ['user-prev', 'user-shared']) {
+  describe('an ownership conversion', () => {
+    async function convertible(overrides: (manager: Manager) => Partial<SessionOwnershipConversionDeps>) {
+      const db = getDatabase();
+      const ts = new Date().toISOString();
+      for (const id of ['user-prev', 'user-shared']) {
+        await db
+          .insertInto('users')
+          .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: ts, updated_at: ts })
+          .execute();
+      }
+      await db.insertInto('shared_accounts').values({ user_id: 'user-shared', created_by: null }).execute();
       await db
-        .insertInto('users')
-        .values({ id, os_uid: null, username: id, home_dir: `/home/${id}`, created_at: ts, updated_at: ts })
+        .insertInto('repositories')
+        .values({ id: 'repo-1', name: 'test-repo', path: '/test/repo', shared_account_user_id: 'user-shared' })
         .execute();
+const { manager, sessionId } = await setup(undefined, 'user-prev');
+
+      const conversion = new SessionOwnershipConversionService({
+        db,
+        getAuthMode: () => 'multi-user',
+        sharedAccountRegistry: {
+          isSharedUserId: (id) => id === 'user-shared',
+          getEntry: (id) => (id === 'user-shared' ? { username: 'shared-acct', resolvable: true } : undefined),
+        },
+        getBoundSharedAccountUserId: async () => 'user-shared',
+        findSession: async () => ({
+          id: sessionId,
+          type: 'worktree',
+          createdBy: 'user-prev',
+          repositoryId: 'repo-1',
+          locationPath: '/test/path',
+        }),
+        isSessionLive: (id) => manager.getSession(id) !== undefined,
+        pauseSession: (id, options) => manager.pauseSession(id, undefined, options),
+        resumeSession: (id) => manager.resumeSessionAsConversionContinuation(id),
+        acquireLifecycleLock: (id) => manager.acquireSessionLifecycleLock(id),
+        releaseLifecycleLock: (id) => manager.releaseSessionLifecycleLock(id),
+        publishPausedSession: async () => {},
+        resolveUsername: async () => 'previous-owner',
+        carryOverConversations: async () => {
+          throw new ConversationCarryOverError('nope');
+        },
+        resolveClaudeDirectories: async () => ({}),
+        refuseUnresolvableConversations: async () => {},
+        findUncarriableReason: () => null,
+        getAgentPtyPid: () => null,
+        readLiveConversations: async () => new Map(),
+        confirmLiveConversations: async () => {},
+        countLiveProcesses: () => 0,
+        queueAgentMessage: () => ({ stored: Promise.resolve(), discard: async () => {} }),
+        preparedWorkerId: () => null,
+        endPrepare: () => {},
+        markPrepareEnding: () => {},
+        conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
+        bootstrapSafeDirectory: async () => ({ added: false }),
+        removeSafeDirectory: async () => {},
+        ...overrides(manager),
+      });
+
+      const pause = spyOn(manager, 'pauseSession');
+      return { manager, sessionId, pause, convert: () => conversion.convert(sessionId, { id: 'user-prev', username: 'alice' }) };
     }
-    await db.insertInto('shared_accounts').values({ user_id: 'user-shared', created_by: null }).execute();
-    await db
-      .insertInto('repositories')
-      .values({ id: 'repo-1', name: 'test-repo', path: '/test/repo', shared_account_user_id: 'user-shared' })
-      .execute();
-    const { manager, sessionId, storedId } = await setup(undefined, 'user-prev');
-    let spawnedBeforeResume = 0;
-    const conversion = new SessionOwnershipConversionService({
-      db,
-      getAuthMode: () => 'multi-user',
-      sharedAccountRegistry: {
-        isSharedUserId: (id) => id === 'user-shared',
-        getEntry: (id) => (id === 'user-shared' ? { username: 'shared-acct', resolvable: true } : undefined),
-      },
-      getBoundSharedAccountUserId: async () => 'user-shared',
-      findSession: async () => ({
-        id: sessionId,
-        type: 'worktree',
-        createdBy: 'user-prev',
-        repositoryId: 'repo-1',
-        locationPath: '/test/path',
-      }),
-      isSessionLive: (id) => manager.getSession(id) !== undefined,
-      pauseSession: (id) => manager.pauseSession(id),
-      resumeSession: async (id) => {
-        spawnedBeforeResume = ptyFactory.instances.length;
-        return manager.resumeSessionAsConversionContinuation(id);
-      },
-      acquireLifecycleLock: (id) => manager.acquireSessionLifecycleLock(id),
-      releaseLifecycleLock: (id) => manager.releaseSessionLifecycleLock(id),
-      publishPausedSession: async () => {},
-      resolveUsername: async () => 'previous-owner',
-      carryOverConversations: async () => {
-        throw new ConversationCarryOverError('nope');
-      },
-      resolveClaudeDirectories: async () => ({}),
-      refuseUnresolvableConversations: async () => {},
-      findUncarriableReason: () => null,
-      getAgentPtyPid: () => null,
-      readLiveConversations: async () => new Map(),
-      confirmLiveConversations: async () => {},
-      countLiveProcesses: () => 0,
-      queueAgentMessage: () => ({ stored: Promise.resolve(), discard: async () => {} }),
-      preparedWorkerId: () => null,
-      endPrepare: () => {},
-      markPrepareEnding: () => {},
-      conditionalWakeups: { listWakeups: () => [], deleteWakeupsBySession: async () => 0 },
-      bootstrapSafeDirectory: async () => ({ added: false }),
-      removeSafeDirectory: async () => {},
+
+    it('asks nothing at its pause', async () => {
+      const { pause, convert } = await convertible(() => ({}));
+
+      await expect(convert()).rejects.toThrow('nope');
+
+      expect(pause).toHaveBeenCalledTimes(1);
+      expect(asked).toHaveLength(0);
     });
 
-    await expect(conversion.convert(sessionId, { id: 'user-prev', username: 'alice' })).rejects.toThrow('nope');
-    await settled(manager, sessionId);
+    it('asks nothing at the pause of its rollback either', async () => {
+      let resumes = 0;
+      const { pause, convert } = await convertible((manager) => ({
+        carryOverConversations: async () => ({ sdkSessionIds: new Map(), remove: async () => {}, keep: async () => {} }),
+        // The first resume starts the session and then reports that it did not, so the rollback pauses it.
+        resumeSession: async (id) => {
+          const resumed = await manager.resumeSessionAsConversionContinuation(id);
+          return ++resumes === 1 ? null : resumed;
+        },
+      }));
 
-    expect(storedId).not.toBe(LIVE_ID);
-    expect(typedInto(ptyFactory.instances[spawnedBeforeResume]!)).toContain(`--resume '${LIVE_ID}'`);
+      expect((await convert()).outcome).toBe('rolled-back');
+
+      expect(pause).toHaveBeenCalledTimes(2);
+      expect(asked).toHaveLength(0);
+    });
   });
 
   it('asks nothing at start, resume or server shutdown', async () => {

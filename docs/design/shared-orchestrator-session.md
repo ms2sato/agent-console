@@ -509,10 +509,13 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 | Trigger | Asked | Stored id |
 |---|---|---|
 | Ownership conversion, before the pause | each running terminal CLI, any agent resumed by id | carried, as above |
-| Pause (MCP, UI, ownership conversion) | before the stop, each agent worker with a terminal | the current one if known |
+| Pause (MCP, UI) | before the stop, each agent worker with a terminal | the current one if known |
+| Pause inside an ownership conversion | not asked, the conversion reads by itself | if the conversion fails after it, the one carried or read |
 | Restart that continues the conversation | before the stop | the current one if known |
 | Restart to a new conversation or another agent | no | as that restart sets it |
 | Server shutdown, start, resume | no | the stored one |
+
+Known limit: when the CLI ends by itself between the question and the answer, nothing is written.
 
 A custom agent keeps the stored id outside a conversion. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
 
@@ -540,7 +543,7 @@ A custom agent keeps the stored id outside a conversion. Server shutdown asks no
 - Storing and withdrawing a queued message are each bounded. When a bound expires, the write may still finish after the session has resumed, so a completion message may still arrive after a conversion was rolled back.
 - The shared account's `safe.directory` entry stays after a rollback that follows the commit (a resume failure); only a failure before the commit removes it.
 - Writes to an account's global git config take turns within one server process only. Where two server processes use the same shared account for the same worktree path, a conversion that fails in one removes the `safe.directory` entry it added, which the other may be relying on.
-- A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. The stored id is the one the pause left: the pause [asks each running CLI](session-pause-resume.md#which-conversation-a-stopped-terminal-continues) before stopping it and stores a known answer, so after a `/clear` or `/resume` the resume as the previous owner opens the current conversation. When the answer is unknown, the earlier id stays.
+- A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. A failure after the pause stores, before the resume, the id that was carried, else the one read from the running CLI, so after a `/clear` or `/resume` the resume as the previous owner opens that conversation. A worker nothing was read or carried for keeps its stored id, and what was only read never replaces the fresh-start marker.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
 - The folder-trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.

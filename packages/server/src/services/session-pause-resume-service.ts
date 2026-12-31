@@ -47,6 +47,15 @@ export interface PauseSessionOutcome {
   pauseCommandResult?: HookCommandResult;
 }
 
+/** How one pause is carried out. */
+export interface PauseOptions {
+  /**
+   * Whether each agent is asked which conversation it is in before it is stopped;
+   * default true. An ownership conversion reads that by itself.
+   */
+  askCurrentConversation?: boolean;
+}
+
 /** A resumed session; `resumeCommandResult` is set only when a resume command ran. */
 export interface ResumeSessionOutcome {
   session: Session;
@@ -222,7 +231,7 @@ export class SessionPauseResumeService {
    * @returns `paused: true` if the session was paused (with the pause command's
    *   result when one ran), `paused: false` if not found or is a quick session
    */
-  async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
+  async pauseSession(id: string, callerSessionId?: string, options: PauseOptions = {}): Promise<PauseSessionOutcome> {
     const session = this.deps.getSession(id);
     if (!session) {
       logger.warn({ sessionId: id }, 'Cannot pause session: not found in memory');
@@ -243,18 +252,19 @@ export class SessionPauseResumeService {
       // Stop branch watcher before pausing
       this.deps.stopBranchWatching(id);
 
-      // Notify all active Worker WebSocket connections that session is being paused
-      // This must happen BEFORE killing workers so clients receive the notification
-      this.deps.getWebSocketCallbacks()?.notifySessionPaused(id);
-
-      // What each agent is in can only be asked while its CLI runs.
-      const adopt = this.deps.adoptCurrentConversation;
+      // What each agent is in can only be asked while its CLI runs; asked before
+      // clients are told that the session is paused.
+      const adopt = (options.askCurrentConversation ?? true) ? this.deps.adoptCurrentConversation : undefined;
       const running = [...session.workers.values()].filter(
         (worker): worker is InternalAgentWorker => worker.type === 'agent' && worker.pty !== null,
       );
       if (adopt && running.length > 0) {
         await Promise.all(running.map((worker) => adopt(session, worker)));
       }
+
+      // Notify all active Worker WebSocket connections that session is being paused
+      // This must happen BEFORE killing workers so clients receive the notification
+      this.deps.getWebSocketCallbacks()?.notifySessionPaused(id);
 
       // Kill all PTY workers (preserve output files) and clear PTY references.
       // killWorker awaits PTY exit and calls detachPty, ensuring PIDs are saved as null.

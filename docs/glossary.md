@@ -218,7 +218,7 @@ The answer to "does this terminal [AgentWorker](#agentworker)'s conversation exi
 - **See:** [Continuing a conversation that does not exist in session-worker-design.md](design/session-worker-design.md#continuing-a-conversation-that-does-not-exist)
 
 ### Current conversation
-The conversation a running terminal [AgentWorker](#agentworker)'s CLI is in now, which differs from the stored `sdkSessionId` after a `/clear` or `/resume` inside it. Asked (`AskCurrentConversation`) before a pause or a continuing restart stops the terminal; a known answer replaces the stored id, an unknown one keeps it. Only the built-in Claude Code can answer.
+The conversation a running terminal [AgentWorker](#agentworker)'s CLI is in now, which differs from the stored `sdkSessionId` after a `/clear` or `/resume` inside it. Asked (`AskCurrentConversation`) before a pause (not an ownership conversion's, which reads by itself) or a continuing restart stops the terminal; a known answer replaces the stored id, an unknown one keeps it. Only the built-in Claude Code can answer.
 - **Key code:** [current-conversation.ts](../packages/server/src/services/agents/current-conversation.ts)
 - **See:** [Which conversation a stopped terminal continues in session-pause-resume.md](design/session-pause-resume.md#which-conversation-a-stopped-terminal-continues)
 

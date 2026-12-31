@@ -35,6 +35,7 @@ import type {
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
 import { WorkerManager, type AgentExit, type InputOrigin } from './worker-manager.js';
 import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
+import { raceWithTimeout } from '../lib/race-with-timeout.js';
 import {
   unsupportedCurrentConversation,
   type AskCurrentConversation,
@@ -136,6 +137,7 @@ import {
   SessionPauseResumeService,
   type PauseSessionOutcome,
   type ResumeSessionOutcome,
+  type PauseOptions,
 } from './session-pause-resume-service.js';
 import { SessionSaveGate } from './session-save-gate.js';
 import type { WorktreeService } from './worktree-service.js';
@@ -296,6 +298,8 @@ export interface WorkerReadinessConfig extends ReadinessRule {
   capMs: number;
 }
 
+const CURRENT_CONVERSATION_TIMEOUT_MS = 5_000;
+
 interface SessionManagerOptions {
   userMode: UserMode;
   pathExists?: (path: string) => Promise<boolean>;
@@ -447,6 +451,8 @@ interface SessionManagerOptions {
   askConversationExistence?: AskConversationExistence;
   /** Which conversation a terminal agent is in; asked before its terminal is stopped. */
   askCurrentConversation?: AskCurrentConversation;
+  /** Bound of building that question and getting its answer; production uses the default. */
+  currentConversationTimeoutMs?: number;
   /**
    * Test seam for the SESSION_ID marker orphan-process sweep. Defaults to
    * the real `sweepOrphanProcesses`. Threaded through
@@ -612,6 +618,7 @@ export class SessionManager {
   private messageService = new MessageService();
   private readonly askConversationExistence: AskConversationExistence;
   private readonly askCurrentConversation: AskCurrentConversation;
+  private readonly currentConversationTimeoutMs: number;
   private pathExists: (path: string) => Promise<boolean>;
   private checkFolder: FolderChecker;
   private sessionRepository: SessionRepository;
@@ -727,6 +734,7 @@ export class SessionManager {
     };
     this.askConversationExistence = options.askConversationExistence ?? unknownConversationExistence;
     this.askCurrentConversation = options.askCurrentConversation ?? unsupportedCurrentConversation;
+    this.currentConversationTimeoutMs = options.currentConversationTimeoutMs ?? CURRENT_CONVERSATION_TIMEOUT_MS;
     this.workerManager = new WorkerManager(
       userMode,
       agentManager,
@@ -1402,9 +1410,10 @@ export class SessionManager {
     const pty = worker.pty;
     if (!pty) return;
     const context = { sessionId: session.id, workerId: worker.id };
-    let answer: CurrentConversation;
-    try {
-      answer = await this.askCurrentConversation({
+    // The bound covers the lookups and the question only: what writes runs after
+    // it, so an answer that comes late is never applied.
+    const build = async (): Promise<CurrentConversation> =>
+      this.askCurrentConversation({
         agentId: worker.agentId,
         sessionId: session.id,
         username: await resolveSpawnUsername(session.createdBy, this.userRepository),
@@ -1413,12 +1422,18 @@ export class SessionManager {
         repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
         worker,
       });
-    } catch (err) {
-      logger.warn({ ...context, err }, 'Could not ask for the current conversation');
-      return;
-    }
+    const answer = await raceWithTimeout(build(), this.currentConversationTimeoutMs, 'timed out').catch(
+      (err: unknown): CurrentConversation => ({
+        kind: 'unknown',
+        reason: 'unreadable',
+        detail: err instanceof Error ? err.message : String(err),
+      }),
+    );
     if (answer.kind === 'unknown') {
-      logger.info({ ...context, reason: answer.reason }, 'The current conversation is unknown');
+      // An agent that cannot be asked is the ordinary case.
+      if (answer.reason !== 'unsupported') {
+        logger.info({ ...context, reason: answer.reason }, 'The current conversation is unknown');
+      }
       return;
     }
 
@@ -3080,7 +3095,7 @@ export class SessionManager {
    * Delegates to SessionPauseResumeService.
    * @throws SessionDeletingError while a deletion is in flight or holds the lifecycle lock
    */
-  async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
+  async pauseSession(id: string, callerSessionId?: string, options?: PauseOptions): Promise<PauseSessionOutcome> {
     // A second pause joins the one in flight: same outcome, no second hook run.
     const inFlight = this.pausing.get(id);
     if (inFlight) return inFlight;
@@ -3104,7 +3119,7 @@ export class SessionManager {
     this.pausing.set(id, joinable);
 
     try {
-      const outcome = await this.sessionPauseResumeService.pauseSession(id, callerSessionId);
+      const outcome = await this.sessionPauseResumeService.pauseSession(id, callerSessionId, options);
       resolveOutcome(outcome);
       return outcome;
     } catch (err) {
