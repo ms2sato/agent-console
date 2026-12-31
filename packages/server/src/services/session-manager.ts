@@ -1067,6 +1067,8 @@ export class SessionManager {
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
       checkFolder: this.checkFolder,
+      isWorkerRestarting: (sessionId, workerId) =>
+        this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       getPathResolverForSession: (session) => this.getPathResolverForSession(session),
       toPublicSession: (session) => this.toPublicSession(session),
