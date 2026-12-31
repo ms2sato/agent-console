@@ -3066,6 +3066,17 @@ export class SessionManager {
     return this.pausing.has(id);
   }
 
+  /**
+   * True only when the session is live in memory, neither pausing nor being deleted, and has no worker with
+   * this id. False for every state where the worker merely looks absent (paused, not yet loaded, etc.), so a
+   * caller may destroy things on true.
+   */
+  isWorkerRemovedFromLiveSession(sessionId: string, workerId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || this.isPausing(sessionId) || this.isDeleting(sessionId)) return false;
+    return !session.workers.has(workerId);
+  }
+
   /** Whether an ownership conversion holds the session's lifecycle lock. */
   isConverting(id: string): boolean {
     return this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'conversion';

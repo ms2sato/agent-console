@@ -788,6 +788,76 @@ describe('AppContext', () => {
       expect(once.id).not.toBe(interval.id);
     });
 
+    // Mutation caught: the timer tick not asking SessionManager (or ignoring the answer), or asking about
+    // the session alone. The second worker's refused delivery is the control for a temporary failure.
+    it('removes an interval timer at its next tick after its worker is deleted, and keeps the other worker\'s timer', async () => {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      const embedded = (id: string) => ({
+        id,
+        name: id,
+        type: 'embedded-agent' as const,
+        embeddedAgentId: 'not-activated',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        deliverInitialPromptOnActivation: false,
+        sdkSessionId: null,
+        pid: null,
+        autoCompaction: true,
+        model: null,
+        reasoningEffort: null,
+        contextWindowTokens: null,
+      });
+      await sessionRepository.save(
+        buildPersistedWorktreeSession({
+          id: 'removed-worker-session',
+          locationPath: os.tmpdir(),
+          serverPid: null,
+          workers: [embedded('w-deleted'), embedded('w-kept')],
+          dataScope: 'repository',
+          dataScopeSlug: 'removed-worker-repo',
+        }),
+      );
+      expect(await sessionManager.resumeSession('removed-worker-session')).not.toBeNull();
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: false, error: 'later', reason: 'deferral-failed' }));
+      const rowIds = async () => (await db.selectFrom('timers').select('id').execute()).map((r) => r.id);
+
+      let deleted!: { id: string };
+      let kept!: { id: string };
+      jest.useFakeTimers();
+      try {
+        const base = { sessionId: 'removed-worker-session', intervalSeconds: 60, action: 'tick' };
+        deleted = timerManager.createTimer({ ...base, workerId: 'w-deleted' });
+        kept = timerManager.createTimer({ ...base, workerId: 'w-kept' });
+      } finally {
+        jest.useRealTimers();
+      }
+      // Fake timers cannot be switched on around an existing handle, so the chains are re-armed under
+      // them after the delete (a reset restarts the wait from now).
+      expect(await sessionManager.deleteWorker('removed-worker-session', 'w-deleted')).toBe(true);
+      jest.useFakeTimers();
+      try {
+        timerManager.resetTimer(deleted.id);
+        timerManager.resetTimer(kept.id);
+        jest.advanceTimersByTime(60_000);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      await waitForCondition(() => timerManager.listTimers('removed-worker-session').length === 1);
+      expect(timerManager.listTimers('removed-worker-session').map((t) => t.id)).toEqual([kept.id]);
+      await waitForCondition(() => deliverSpy.mock.calls.length >= 1);
+      expect(deliverSpy.mock.calls.map((c) => c[1])).toEqual(['w-kept']);
+      let ids = await rowIds();
+      for (let i = 0; i < 100 && ids.includes(deleted.id); i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+        ids = await rowIds();
+      }
+      expect(ids).toEqual([kept.id]);
+    });
+
     it('ends a conditional wakeup blocked by an unresolved Bash permission policy through the real onWakeup -> deliverWorkerNotification wiring (Issue #2376)', async () => {
       // createTestContext() wires ConditionalWakeupManagerClass with a no-op
       // onWakeup callback (see the "Create conditional wakeup manager
