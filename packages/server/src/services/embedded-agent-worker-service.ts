@@ -2125,10 +2125,10 @@ export class EmbeddedAgentWorkerService {
     clientMessageId?: string,
     attachments?: EmbeddedAgentAttachment[],
   ): Promise<SendUserMessageResult> {
-    // Slash commands (#1572): only user-typed composer input reaches this
-    // check -- sendSystemNotification (below) deliberately never calls it,
-    // since an internal system notification is never a slash command the
-    // console should intercept.
+    // Slash commands (#1572): only user-typed composer input asks for them
+    // (`consoleCommands`, resolved in `deliverUserTurn`) -- sendSystemNotification
+    // (below) deliberately never does, since an internal system notification is
+    // never a slash command the console should intercept.
     return this.deliverUserTurn(sessionId, workerId, text, { clientMessageId, attachments, consoleCommands: true });
   }
 
@@ -2423,7 +2423,7 @@ export class EmbeddedAgentWorkerService {
     // persisted row's attachments from that field -- so a `/compact` sent
     // alongside an attachment would otherwise seed a restored conversation
     // with an image the live turn never actually delivered. Scoping
-    // `hasAttachments` to `commandOverride === undefined` keeps both the
+    // `hasAttachments` to `commandOverride === null` keeps both the
     // command (already correct, since `commandOverride` bypasses this
     // entirely) and the event honest about what was actually sent.
     const hasAttachments =
