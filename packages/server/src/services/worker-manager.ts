@@ -708,15 +708,41 @@ export class WorkerManager {
       } while ((running = this.ptyActivations.get(worker)));
       // What changed during the wait ends it before anything is written: the file paths derive from
       // the id, so they may now belong to another worker object.
-      this.assertActivationMayProceed(worker, params);
+      try {
+        this.assertActivationMayProceed(worker, params);
+      } catch (err) {
+        return this.rethrowWithoutDeletedOutput(worker, params, err);
+      }
     }
     // Nothing may be awaited between the empty lookup above and this entry.
-    const activation = run();
+    const activation = run().catch((err: unknown) => this.rethrowWithoutDeletedOutput(worker, params, err));
     const settled = Promise.allSettled([activation]).then(() => {
       this.ptyActivations.delete(worker);
     });
     this.ptyActivations.set(worker, settled);
     return activation;
+  }
+
+  /**
+   * Rethrow the error of an activation, first deleting the output of a deleted worker: loading it
+   * may have written the manifest again after the deletion's own cleanup.
+   */
+  private async rethrowWithoutDeletedOutput(
+    worker: InternalPtyWorker,
+    params: ActivationContext,
+    error: unknown,
+  ): Promise<never> {
+    if (this.isWorkerDeleted(params.session, worker.id)) {
+      try {
+        await this.workerOutputFileManager.deleteWorkerOutput(params.sessionId, worker.id, params.resolver);
+      } catch (err) {
+        logger.warn(
+          { sessionId: params.sessionId, workerId: worker.id, err },
+          'Failed to delete the output of a deleted worker',
+        );
+      }
+    }
+    throw error;
   }
 
   /** @internal Exported for testing. Whether an activation of the worker object is in progress. */

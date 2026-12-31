@@ -157,6 +157,33 @@ describe('SessionManager: a worker deleted while a resume starts it', () => {
     expect(spawnCount()).toBe(spawnsBefore + 1);
     expect(filesOf(deleted)).toEqual([]);
   });
+
+  // Catches: a refused start that leaves the output manifest its load writes again after the deletion.
+  it.each(['agent', 'terminal'] as const)('leaves no output file for a %s worker deleted while its output is loaded', async (type) => {
+    const { sessionId, agentId, terminalId } = await sessionWithBoth();
+    const deleted = type === 'agent' ? agentId : terminalId;
+    await h.manager.pauseSession(sessionId);
+    const outputs = lifecycleDeps().workerOutputFileManager;
+    const load = outputs.getEpoch.bind(outputs);
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    spyOn(outputs, 'getEpoch').mockImplementation(async (...args) => {
+      if (args[1] === deleted) {
+        reached.resolve();
+        await gate.promise;
+      }
+      return load(...args);
+    });
+
+    const resume = h.manager.resumeSession(sessionId);
+    await reached.promise;
+    expect(await h.manager.deleteWorker(sessionId, deleted)).toBe(true);
+    gate.resolve();
+
+    expect(await resume).not.toBeNull();
+    expect(outputFilesOf(deleted)).toEqual([]);
+  });
 });
 
 describe('SessionManager: a restart and a deletion of one worker', () => {
