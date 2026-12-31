@@ -141,6 +141,8 @@ export interface WorkerLifecycleDeps {
   pathExists: (path: string) => Promise<boolean>;
   getSession: (sessionId: string) => InternalSession | undefined;
   persistSession: (session: InternalSession, executor?: Kysely<Database>) => Promise<void>;
+  /** Store the conversation the worker's terminal is in, before it is stopped. Bounded; never rejects. */
+  adoptCurrentConversation?: (session: InternalSession, worker: InternalAgentWorker) => Promise<void>;
   /** Counts a worker removal as one save of its session, so a pause waits for all of it. */
   saveGate: Pick<SessionSaveGate, 'track'>;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
@@ -729,6 +731,16 @@ export class WorkerLifecycleManager {
     // can throw for an orphaned session (its own JSDoc), so this fallible
     // prerequisite must be resolved before the destructive kill below.
     const resolver = this.deps.getPathResolver(session);
+
+    // A restart that continues takes the conversation the old terminal is in now.
+    const continues =
+      !isAgentChanged &&
+      resolveStartupIntent(startupPreference, {
+        deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
+        initialPrompt: session.initialPrompt,
+        initialPromptDelivered: session.initialPromptDelivered,
+      }) === 'continue';
+    if (continues) await this.deps.adoptCurrentConversation?.(session, existingWorker);
 
     // The old agent can end by itself during the awaits above, and its exit may still be deciding
     // whether the initial prompt is owed again.

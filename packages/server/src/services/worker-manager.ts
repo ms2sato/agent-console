@@ -668,6 +668,7 @@ export class WorkerManager {
     worker: InternalAgentWorker,
     params: AgentActivationParams
   ): Promise<AgentActivationResult> {
+    worker.claudeConfigDir = undefined;
     return this.runPtyActivationInTurn(worker, params, () => this.runAgentActivation(worker, params));
   }
 

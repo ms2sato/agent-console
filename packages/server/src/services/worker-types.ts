@@ -164,6 +164,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
   activityState: AgentActivityState;
   activityDetector: ActivityDetector | null;  // null when pty is null
   loginShellSentinel?: string;
+  /** Where this activation's Claude Code keeps its files, once read. Not persisted. */
+  claudeConfigDir?: string;
   pendingCommand?: string;
   /**
    * Settles when the command has been typed into the shell (the post-sentinel
