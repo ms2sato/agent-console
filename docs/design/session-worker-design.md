@@ -587,10 +587,10 @@ A new agent or shell worker, and a restarted terminal agent, do not ask again be
 
 An embedded-agent start has three signals:
 - the deletion mark: the worker is deleted, or being deleted;
-- a cancel: a stop was asked while this one start had not spawned;
+- a cancel: a stop was asked while this one start had not sent its init command;
 - being replaced: a conversion holds this worker object, from before its stop until the new object is in the session (a failed conversion lifts it).
 
-Stopping the worker (deletion, pause, restart, conversion) sets the cancel and does not wait for the start; a later start is unaffected. Before each output write, before the spawn, and again before the init command, a start asks whether it was cancelled, its worker is deleted or being replaced, or another worker object holds the id. If so it starts nothing, keeps no token of its own, saves nothing, and, once a deletion has finished, removes the worker's output (the memory directory stays: it belongs to the definition and repository, not to the worker). A caller joins a start in flight only for the same worker object and only while it is not cancelled. Held notices are not discarded. If another embedded worker holds the id, or a later start of the same worker has begun, the caller's request continues as that start. Otherwise each caller answers as follows. A session being deleted or paused keeps its own answer.
+Stopping the worker (deletion, pause, restart, conversion) sets the cancel and does not wait for the start; a later start is unaffected. If the process is already spawned, the stop also ends it, revokes the start's token and clears the worker's process, as no exit observer exists yet. Before each output write, before the spawn, and again before the init command, a start asks whether it was cancelled, its worker is deleted or being replaced, or another worker object holds the id. If so it starts nothing, keeps no token of its own, saves nothing, and, once a deletion has finished, removes the worker's output (the memory directory stays: it belongs to the definition and repository, not to the worker). A caller joins a start in flight only for the same worker object and only while it is not cancelled. Held notices are not discarded. If another embedded worker holds the id, or a later start of the same worker has begun, the caller's request continues as that start. Otherwise each caller answers as follows. A session being deleted or paused keeps its own answer.
 
 | Caller of the start | Worker deleted | Replaced by a terminal agent, or stopped with no later start |
 |---|---|---|
@@ -605,6 +605,7 @@ Stopping the worker (deletion, pause, restart, conversion) sets the cancel and d
 | Replacement of a failed incarnation | nothing | nothing |
 
 **Known limits.**
+- A stop after the init command, while that start is still saving the session, does not end the start. A restart with the same definition at that moment joins it and reports success although no agent runs; a second restart starts it. Dropping the start instead is not safe: if its save then fails, its rollback acts on the worker object the new start is using.
 - A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for an embedded agent's output write: a cancelled start runs on until its next check, so for that moment two starts can write the output.
 - The deletion mark belongs to one session object. If a worker is deleted and the session is then paused and resumed, all while one restart of that worker between a terminal and an embedded agent is still running, the deleted worker can reappear in the session.
 - If two deletions of one worker overlap and one fails, a start can get through while the other is still running, leaving a terminal of a worker that is no longer listed until the session is paused or the server restarts.
