@@ -2265,6 +2265,7 @@ export class SdkEngine implements ClaudeSdkEngine {
     const turnId = this.requireTurnId();
     // Judged on arrival: a cancel during the poll below is for a later result.
     const anothers = this.isAnothersResult(message);
+    const judgedTurn = this.currentTurnDeferred;
     this.flushOrphanedToolResults(turnId);
 
     // A `result` arrived (this method was reached at all) but `message_stop`
@@ -2304,7 +2305,8 @@ export class SdkEngine implements ClaudeSdkEngine {
           `[sdk-engine] ignored another's result: subtype=${message.subtype} is_error=${message.is_error} danglingChars=${dangling}`,
         );
       }
-      this.armSilenceTimer();
+      // The judged turn can end during the poll; no wait is owed to it then.
+      if (this.currentTurnDeferred === judgedTurn) this.armSilenceTimer();
       return;
     }
     // Composes the turn's single `turn-error`, folding the dangling-text

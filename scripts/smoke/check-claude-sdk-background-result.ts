@@ -68,11 +68,12 @@ function lastUserMessage(body: string): { hasToolResult: boolean; text: string }
 
 const isTaskNotice = (text: string) => text.includes('<task-notification>') && !text.includes('SMOKE-PROMPT-');
 
-/** What the engine emitted and which results arrived, in one order. */
-type Entry =
+/** What the engine sent and emitted and which results arrived, in one order. */
+export type Entry =
   | { kind: 'sent'; turn: string }
+  | { kind: 'pushed'; uuid: string | undefined }
   | { kind: 'answer'; turnId: string; text: string }
-  | { kind: 'result'; fromTask: boolean; namesOurMessage: boolean }
+  | { kind: 'result'; fromTask: boolean; messageUuid: string | undefined }
   | { kind: 'idle' }
   | { kind: 'turn-error' };
 
@@ -82,7 +83,19 @@ function createScenario(claudeCodePath: string, cwd: string) {
   let sessionId = '';
 
   const observing: typeof query = (params) => {
-    const live = query(params);
+    const { prompt } = params;
+    const live = query({
+      ...params,
+      prompt:
+        typeof prompt === 'string'
+          ? prompt
+          : (async function* () {
+              for await (const message of prompt) {
+                timeline.push({ kind: 'pushed', uuid: message.uuid });
+                yield message;
+              }
+            })(),
+    });
     const source = live[Symbol.asyncIterator]();
     live[Symbol.asyncIterator] = async function* () {
       for (;;) {
@@ -93,7 +106,7 @@ function createScenario(claudeCodePath: string, cwd: string) {
           timeline.push({
             kind: 'result',
             fromTask: message.origin?.kind === 'task-notification',
-            namesOurMessage: 'user_message_uuid' in message && message.user_message_uuid !== undefined,
+            messageUuid: 'user_message_uuid' in message ? message.user_message_uuid : undefined,
           });
         }
         yield message;
@@ -145,27 +158,48 @@ function createScenario(claudeCodePath: string, cwd: string) {
   };
 }
 
-/** `turn` must have got its own answer, then that answer's result, then `idle`. */
-function checkTurn(timeline: Entry[], turn: string, marker: string): void {
+/** What happened between sending `turn` and sending the next one. */
+function turnEntries(timeline: Entry[], turn: string): Entry[] {
   const from = timeline.findIndex((e) => e.kind === 'sent' && e.turn === turn);
   const until = timeline.findIndex((e, i) => i > from && e.kind === 'sent');
-  const own = timeline.slice(from + 1, until === -1 ? undefined : until);
-  const idle = own.findIndex((e) => e.kind === 'idle');
-  const answer = own.findIndex((e) => e.kind === 'answer' && e.turnId === turn && e.text === `ANSWER-${marker}`);
-  check(answer !== -1 && answer < idle, `${turn}: the answer to ${marker} arrived before state: idle`);
-  check(
-    answer !== -1 && own.slice(answer + 1, idle).some((e) => e.kind === 'result'),
-    `${turn}: the answer's result arrived before state: idle`,
-  );
-  check(own.filter((e) => e.kind === 'idle').length === 1, `${turn}: exactly one state: idle`);
-  check(!own.some((e) => e.kind === 'turn-error'), `${turn}: no turn-error`);
+  return timeline.slice(from + 1, until === -1 ? undefined : until);
 }
 
-/** Without a task's own result in the turn, the order under test never happened. */
+/** `turn` must have got its own answer, then that answer's own result, then `idle`. */
+export function turnChecks(timeline: Entry[], turn: string, marker: string): Array<[ok: boolean, what: string]> {
+  const own = turnEntries(timeline, turn);
+  const idle = own.findIndex((e) => e.kind === 'idle');
+  const answer = own.findIndex((e) => e.kind === 'answer' && e.turnId === turn && e.text === `ANSWER-${marker}`);
+  const uuid = own.find((e) => e.kind === 'pushed')?.uuid;
+  return [
+    [answer !== -1 && answer < idle, `${turn}: the answer to ${marker} arrived before state: idle`],
+    [
+      uuid !== undefined &&
+        answer !== -1 &&
+        own.slice(answer + 1, idle).some((e) => e.kind === 'result' && e.messageUuid === uuid),
+      `${turn}: the result naming its message arrived after the answer and before state: idle`,
+    ],
+    [own.filter((e) => e.kind === 'idle').length === 1, `${turn}: exactly one state: idle`],
+    [!own.some((e) => e.kind === 'turn-error'), `${turn}: no turn-error`],
+  ];
+}
+
+function checkTurn(timeline: Entry[], turn: string, marker: string): void {
+  for (const [ok, what] of turnChecks(timeline, turn, marker)) check(ok, what);
+}
+
+/**
+ * Whether a background task's own result arrived while `turn` was the latest
+ * one sent. In both orders here that is where it falls, so without it the order
+ * under test never happened.
+ */
+export function hasTaskResult(timeline: Entry[], turn: string): boolean {
+  return turnEntries(timeline, turn).some((e) => e.kind === 'result' && e.fromTask && e.messageUuid === undefined);
+}
+
 function requireTaskResult(timeline: Entry[], turn: string): void {
-  const from = timeline.findIndex((e) => e.kind === 'sent' && e.turn === turn);
-  if (!timeline.slice(from).some((e) => e.kind === 'result' && e.fromTask && !e.namesOurMessage)) {
-    throw new SetupError(`the CLI sent no result of its own for the background task around turn ${turn}`);
+  if (!hasTaskResult(timeline, turn)) {
+    throw new SetupError(`the CLI sent no result of its own for the background task during turn ${turn}`);
   }
 }
 

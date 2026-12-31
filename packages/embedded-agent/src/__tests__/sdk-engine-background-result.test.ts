@@ -21,7 +21,15 @@ const CANCELED = 'turn-error:turn canceled';
 const asMessage = (value: Record<string, unknown>): SDKMessage => value as unknown as SDKMessage;
 
 const init = () =>
-  asMessage({ type: 'system', subtype: 'init', apiKeySource: 'user', session_id: 's', tools: [], mcp_servers: [] });
+  asMessage({
+    type: 'system',
+    subtype: 'init',
+    apiKeySource: 'user',
+    claude_code_version: '2.1.358',
+    session_id: 's',
+    tools: [],
+    mcp_servers: [],
+  });
 const taskNotification = () => asMessage({ type: 'system', subtype: 'task_notification', status: 'stopped' });
 const delta = (text: string) =>
   asMessage({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } });
@@ -117,6 +125,17 @@ function harness(
 
 const settled = (id: string) => ['state:idle', `settled:${id}`];
 
+const IMAGE = [{ path: '/nonexistent/a.png', mimeType: 'image/png' }];
+
+/** Holds every attachment resolution; `release()` lets the latest one go. */
+function holdAttachments() {
+  let release = () => {};
+  const spy = spyOn(attachmentContent, 'resolveImageAttachments').mockImplementation(
+    () => new Promise((resolve) => (release = () => resolve([]))),
+  );
+  return { release: () => release(), restore: () => spy.mockRestore() };
+}
+
 describe('SdkEngine — the uuid of every pushed message', () => {
   it('gives the plain turn and the injected /compact a fresh uuid each, never the turn id', async () => {
     const h = harness();
@@ -133,7 +152,7 @@ describe('SdkEngine — the uuid of every pushed message', () => {
 
   it('gives a turn with attachments a uuid', async () => {
     const h = harness();
-    void h.engine.runTurn('t1', 'see', [{ path: '/nonexistent/a.png', mimeType: 'image/png' }]);
+    void h.engine.runTurn('t1', 'see', IMAGE);
     for (let i = 0; i < 100 && h.pushed.length === 0; i++) await Bun.sleep(5);
 
     expect(h.uuid(0)).toBeString();
@@ -441,23 +460,20 @@ describe('SdkEngine — the silence timer after an ignored result', () => {
     ['before the next turn is sent', false],
     ['after the next turn is sent', true],
   ])('sends nothing for a turn it ended while its attachments resolved, %s', async (_when, nextSentFirst) => {
-    let release = () => {};
-    const resolving = spyOn(attachmentContent, 'resolveImageAttachments').mockImplementation(
-      () => new Promise((resolve) => (release = () => resolve([]))),
-    );
+    const attachments = holdAttachments();
     try {
       const h = harness({ silenceTimeoutMs: SILENCE_MS });
-      void h.engine.runTurn('t1', 't1', [{ path: '/nonexistent/a.png', mimeType: 'image/png' }]);
+      void h.engine.runTurn('t1', 't1', IMAGE);
       await h.feed('task-result', result(TASK));
       await pastSilence();
       if (nextSentFirst) await h.send('t2');
-      release();
+      attachments.release();
       await flush();
       if (!nextSentFirst) await h.send('t2');
 
       expect(h.pushed.map((m) => m.message.content)).toEqual(['t2']);
     } finally {
-      resolving.mockRestore();
+      attachments.restore();
     }
   });
 
@@ -470,18 +486,57 @@ describe('SdkEngine — the silence timer after an ignored result', () => {
   });
 
   it('never fires after cancel() settled the turn without any message', async () => {
-    const h = harness({ silenceTimeoutMs: SILENCE_MS });
-    void h.engine
-      .runTurn('t1', 'see', [{ path: '/nonexistent/a.png', mimeType: 'image/png' }])
-      .then(() => h.timeline.push('settled:t1'));
-    // Handed in directly: only microtasks run here, so the attachment's file
-    // read is still pending when cancel() lands.
-    await (h.engine as unknown as { handleMessage(m: SDKMessage): Promise<void> }).handleMessage(result(TASK));
-    h.engine.cancel();
-    await pastSilence();
+    const attachments = holdAttachments();
+    try {
+      const h = harness({ silenceTimeoutMs: SILENCE_MS });
+      void h.engine.runTurn('t1', 't1', IMAGE).then(() => h.timeline.push('settled:t1'));
+      await h.feed('task-result', result(TASK));
+      h.engine.cancel();
+      attachments.release();
+      await pastSilence();
 
-    expect(h.timeline).toEqual(['state:active', 'turn-error:turn canceled', ...settled('t1')]);
-    expect(h.pushed).toHaveLength(0);
+      expect(h.timeline).toEqual(['state:active', '> task-result', CANCELED, ...settled('t1')]);
+      expect(h.pushed).toHaveLength(0);
+    } finally {
+      attachments.restore();
+    }
+  });
+
+  it.each([
+    ['with nothing after it', false],
+    ['while the next turn resolves its attachments', true],
+  ])("is not armed for a turn that ended during the ignored result's usage poll, %s", async (_when, nextTurn) => {
+    const attachments = holdAttachments();
+    let releasePoll = () => {};
+    const poll = new Promise<unknown>((resolve) => (releasePoll = () => resolve({ totalTokens: 1000 })));
+    try {
+      const h = harness({ silenceTimeoutMs: SILENCE_MS }, () => poll);
+      const send = (id: string) =>
+        void h.engine.runTurn(id, id, IMAGE).then(() => h.timeline.push(`settled:${id}`));
+      send('t1');
+      await h.feed('task-result', result(TASK));
+      h.engine.cancel();
+      attachments.release();
+      await flush();
+      if (nextTurn) send('t2');
+      releasePoll();
+      await pastSilence();
+
+      expect(h.timeline).toEqual([
+        'state:active',
+        '> task-result',
+        CANCELED,
+        ...settled('t1'),
+        ...(nextTurn ? ['state:active'] : []),
+      ]);
+      if (nextTurn) {
+        attachments.release();
+        await flush();
+        expect(h.pushed).toHaveLength(1);
+      }
+    } finally {
+      attachments.restore();
+    }
   });
 
   it('never fires after the engine is closed', async () => {
