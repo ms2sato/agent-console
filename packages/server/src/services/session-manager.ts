@@ -35,6 +35,11 @@ import type {
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
 import { WorkerManager, type AgentExit, type InputOrigin } from './worker-manager.js';
 import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
+import {
+  unsupportedCurrentConversation,
+  type AskCurrentConversation,
+  type CurrentConversation,
+} from './agents/current-conversation.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
@@ -440,6 +445,8 @@ interface SessionManagerOptions {
    * always unknown.
    */
   askConversationExistence?: AskConversationExistence;
+  /** Which conversation a terminal agent is in; asked before its terminal is stopped. */
+  askCurrentConversation?: AskCurrentConversation;
   /**
    * Test seam for the SESSION_ID marker orphan-process sweep. Defaults to
    * the real `sweepOrphanProcesses`. Threaded through
@@ -604,6 +611,7 @@ export class SessionManager {
   private globalWorkerExitCallback?: (sessionId: string, workerId: string, exitCode: number, reason: ExitReason) => void;
   private messageService = new MessageService();
   private readonly askConversationExistence: AskConversationExistence;
+  private readonly askCurrentConversation: AskCurrentConversation;
   private pathExists: (path: string) => Promise<boolean>;
   private checkFolder: FolderChecker;
   private sessionRepository: SessionRepository;
@@ -718,6 +726,7 @@ export class SessionManager {
       },
     };
     this.askConversationExistence = options.askConversationExistence ?? unknownConversationExistence;
+    this.askCurrentConversation = options.askCurrentConversation ?? unsupportedCurrentConversation;
     this.workerManager = new WorkerManager(
       userMode,
       agentManager,
@@ -958,6 +967,7 @@ export class SessionManager {
       pathExists: this.pathExists,
       getSession: (id) => this.sessions.get(id),
       persistSession: (session, executor) => this.persistSession(session, executor),
+      adoptCurrentConversation: (session, worker) => this.adoptCurrentConversation(session, worker, 'restart'),
       saveGate: this.sessionSaveGate,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       toPublicSession: (session) => this.toPublicSession(session),
@@ -1054,6 +1064,7 @@ export class SessionManager {
     });
 
     this.sessionPauseResumeService = new SessionPauseResumeService({
+      adoptCurrentConversation: (session, worker) => this.adoptCurrentConversation(session, worker, 'pause'),
       getSession: (id) => this.sessions.get(id),
       // The resumed object is live before its workers are up and before the flush ran: the outbox stays
       // away until then, so that nothing is typed into a worker that is not ready.
@@ -1374,6 +1385,54 @@ export class SessionManager {
     if (isInitialPromptUnreceived({ ...agentExit, existence })) {
       session.initialPromptDelivered = false;
     }
+  }
+
+  /**
+   * Ask which conversation the worker's terminal is in and store it as the
+   * worker's conversation id. The only writer of an asked id. Never rejects.
+   *
+   * `trigger` `'pause'` is the pause's own question: it is applied while the
+   * session is pausing, and the pause's save carries it.
+   */
+  private async adoptCurrentConversation(
+    session: InternalSession,
+    worker: InternalAgentWorker,
+    trigger: 'pause' | 'restart',
+  ): Promise<void> {
+    const pty = worker.pty;
+    if (!pty) return;
+    const context = { sessionId: session.id, workerId: worker.id };
+    let answer: CurrentConversation;
+    try {
+      answer = await this.askCurrentConversation({
+        agentId: worker.agentId,
+        sessionId: session.id,
+        username: await resolveSpawnUsername(session.createdBy, this.userRepository),
+        cwd: session.locationPath,
+        ptyPid: pty.pid,
+        repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
+        worker,
+      });
+    } catch (err) {
+      logger.warn({ ...context, err }, 'Could not ask for the current conversation');
+      return;
+    }
+    if (answer.kind === 'unknown') {
+      logger.info({ ...context, reason: answer.reason }, 'The current conversation is unknown');
+      return;
+    }
+
+    // No await between these checks and the assignment.
+    if (answer.id === worker.sdkSessionId || isFreshStartSdkSessionId(worker.sdkSessionId)) return;
+    if (this.sessions.get(session.id)?.workers.get(worker.id) !== worker || worker.pty !== pty) return;
+    if (this.isDeleting(session.id)) return;
+    if (trigger !== 'pause' && this.isPausing(session.id)) return;
+    worker.sdkSessionId = answer.id;
+
+    if (trigger === 'pause') return;
+    await this.persistSession(session).catch((err: unknown) => {
+      logger.warn({ ...context, err }, 'Could not save the current conversation');
+    });
   }
 
   /** Never rejects. */
@@ -3031,9 +3090,8 @@ export class SessionManager {
       throw new SessionDeletingError(id);
     }
 
-    // Registered before the service runs (an async function executes
-    // synchronously up to its first await, and the service issues its first
-    // worker kill in that segment), so the guard covers the kill phase too.
+    // Registered before the service runs, so the guard covers everything the
+    // service does, from the question to each agent to the kills.
     let resolveOutcome!: (outcome: PauseSessionOutcome) => void;
     let rejectOutcome!: (reason: unknown) => void;
     const joinable = new Promise<PauseSessionOutcome>((resolve, reject) => {

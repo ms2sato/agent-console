@@ -17,7 +17,7 @@ import type {
 } from '@agent-console/shared';
 import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { InternalSession } from './internal-types.js';
-import type { InternalPtyWorker } from './worker-types.js';
+import type { InternalAgentWorker, InternalPtyWorker } from './worker-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import { nullIfSuperseded, type WorkerManager } from './worker-manager.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
@@ -60,6 +60,8 @@ export interface ResumeSessionOutcome {
 export interface SessionPauseResumeDeps {
   getSession: (id: string) => InternalSession | undefined;
   setSession: (id: string, session: InternalSession) => void;
+  /** Store the conversation the worker's terminal is in, before it is stopped. Bounded; never rejects. */
+  adoptCurrentConversation?: (session: InternalSession, worker: InternalAgentWorker) => Promise<void>;
   deleteSession: (id: string) => void;
   sessionRepository: SessionRepository;
   // Narrow the surface of WorkerManager to the four methods this service
@@ -244,6 +246,15 @@ export class SessionPauseResumeService {
       // Notify all active Worker WebSocket connections that session is being paused
       // This must happen BEFORE killing workers so clients receive the notification
       this.deps.getWebSocketCallbacks()?.notifySessionPaused(id);
+
+      // What each agent is in can only be asked while its CLI runs.
+      const adopt = this.deps.adoptCurrentConversation;
+      const running = [...session.workers.values()].filter(
+        (worker): worker is InternalAgentWorker => worker.type === 'agent' && worker.pty !== null,
+      );
+      if (adopt && running.length > 0) {
+        await Promise.all(running.map((worker) => adopt(session, worker)));
+      }
 
       // Kill all PTY workers (preserve output files) and clear PTY references.
       // killWorker awaits PTY exit and calls detachPty, ensuring PIDs are saved as null.

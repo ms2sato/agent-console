@@ -387,6 +387,19 @@ async pauseSession(id: string): Promise<boolean> {
 }
 ```
 
+#### Which conversation a stopped terminal continues
+
+A CLI can leave the conversation it was started with (`/clear`, `/resume`), and it records the current one only while it runs. So each agent worker with a terminal is asked before the pause stops it, in parallel, and a known answer becomes the worker's stored conversation id, which the pause's own save carries. The question is bounded at 5 s and never fails the pause; an unknown answer keeps the stored id.
+
+| Trigger | Asked | Stored id |
+|---|---|---|
+| Pause (MCP, UI, ownership conversion) | before the stop, each agent worker with a terminal | the current one if known |
+| Restart that continues the conversation | before the stop | the current one if known, carried to the new worker |
+| Restart to a new conversation or another agent | no | as that restart sets it |
+| Server shutdown, start, resume | no | the stored one |
+
+Only the built-in Claude Code agent can answer; custom agents keep the stored id, as before. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
+
 #### Pausing is a state
 
 The pause command makes the window between the last worker kill and the removal of the session from memory as long as the command's time box, instead of a few awaits. In that window the session is still in memory with every PTY cleared, so anything that activates a worker would start it again behind the pause. The session manager therefore keeps a `pausing` entry per session from before the first worker is killed until the pause has settled (cleared in a `finally`, so a throwing command or a failed save also clears it), and:

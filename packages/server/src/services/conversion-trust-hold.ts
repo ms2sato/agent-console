@@ -32,7 +32,8 @@ import type {
 import type { TodoRepository } from '../repositories/todo-repository.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import { readAgentWorkerConfigDir } from './claude-config-dir.js';
-import { readLiveConversation } from './claude-live-session.js';
+import type { readLiveConversation } from './claude-live-session.js';
+import { readClaudeConversationRecord } from './agents/current-conversation.js';
 import { SENDER } from './conversion-message-queue.js';
 import type { InternalSession } from './internal-types.js';
 import type { PtySpawnRequest } from './user-mode.js';
@@ -594,7 +595,7 @@ export class ConversionTrustHolds {
         hold.configDir = result.dir;
       }
       if (hold.ended) return 'waiting';
-      const record = await (this.deps.readLive ?? readLiveConversation)({
+      const record = await (this.deps.readLive ?? readClaudeConversationRecord)({
         username,
         ptyPid,
         cwd: session.locationPath,
