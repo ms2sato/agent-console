@@ -1388,7 +1388,7 @@ export class WorkerManager {
       if (worker.type === 'agent' && !worker.loginShellSentinel && !worker.pendingCommand) {
         worker.postInjectionOutputBytes += dataBytes;
         worker.lastOutputAt = Date.now();
-        for (const notify of [...worker.postInjectionOutputWaiters]) notify();
+        for (const notify of [...worker.postInjectionOutputWaiters]) notify(data);
       }
 
       this.workerOutputFileManager.bufferOutput(sessionId, worker.id, data, resolver, worker.epoch);

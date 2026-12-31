@@ -19,6 +19,7 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const SAVE_FAILURE_MESSAGE = 'Failed to save the session after an agent worker exit';
@@ -53,6 +54,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
   async function setup() {
     const module = (await import(`../session-manager.js?v=agent-exit-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository,
       db: getDatabase(),
       jobQueue,

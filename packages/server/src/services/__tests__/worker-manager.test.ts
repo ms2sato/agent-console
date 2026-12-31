@@ -348,6 +348,25 @@ describe('WorkerManager', () => {
 
   // ========== PTY Activation Idempotency ==========
 
+  describe('post-injection output waiters', () => {
+    it('are called with the text of each chunk after the command was typed, and with nothing when the process exits', async () => {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      const pty = ptyFactory.instances.at(-1)!;
+      // The login shell's sentinel, after which the command is typed.
+      pty.simulateData('');
+      const calls: unknown[][] = [];
+      worker.postInjectionOutputWaiters.add((...args: unknown[]) => { calls.push(args); });
+
+      pty.simulateData('first chunk');
+      pty.simulateData('\x1b[2Ksecond');
+
+      expect(calls).toEqual([['first chunk'], ['\x1b[2Ksecond']]);
+      await pty.simulateExit(0);
+      expect(calls.slice(2)).toEqual([[]]);
+    });
+  });
+
   describe('activateAgentWorkerPty', () => {
     it('should spawn a PTY process', async () => {
       const worker = createTestAgentWorker();

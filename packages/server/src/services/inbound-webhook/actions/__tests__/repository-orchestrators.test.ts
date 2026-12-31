@@ -36,6 +36,7 @@ import { inboundWebhookDeliveryId } from '../../receive.js';
 import type { AttachmentFetch, AttachmentFetchLimits } from '../../attachments.js';
 import { rootLogger } from '../../../../lib/logger.js';
 import { v2Body } from '../../../../__tests__/utils/inbound-webhook-body.js';
+import { TEST_NOTIFICATION_ENTER } from '../../../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config-inbound-webhook-action';
 const TEST_REPO_PATH = '/test/repo-inbound-webhook-action';
@@ -104,6 +105,7 @@ describe('inbound webhook action: repository orchestrators', () => {
     });
     repositoryManager = await RepositoryManager.create({ repository: repositoryRepo });
     sessionManager = await SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       sessionRepository: new SqliteSessionRepository(db()),

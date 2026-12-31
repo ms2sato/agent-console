@@ -150,7 +150,7 @@ describe('holding the completion message of a converted session', () => {
         const { session, workerId, pty, from } = await resumed();
 
         await until(() => typed(pty, from).length === 1);
-        expect(await rowsOf(session.id)).toHaveLength(0);
+        await until(async () => (await rowsOf(session.id)).length === 0);
         expect(await allTodos(session.id)).toHaveLength(0);
         expect(listeners(session.id, workerId)).toBe(0);
         expect(readConfigDir).not.toHaveBeenCalled();
