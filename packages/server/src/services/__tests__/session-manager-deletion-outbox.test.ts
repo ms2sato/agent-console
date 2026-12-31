@@ -233,7 +233,9 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     };
     const internal = manager.getWorker(session.id, agent.id);
     if (internal?.type !== 'agent') throw new Error('not an agent worker');
-    (internal.pty as unknown as MockPty).kill = () => { throw new Error('kill failed'); };
+    const pty = ptyFactory.instances.find((p) => p === internal.pty);
+    if (!pty) throw new Error('no terminal');
+    pty.kill = () => { throw new Error('kill failed'); };
     // Past the quiet time, so that only the deletion can hold the notice back.
     await settle(100);
 
