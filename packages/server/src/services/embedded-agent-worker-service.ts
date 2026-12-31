@@ -2129,12 +2129,7 @@ export class EmbeddedAgentWorkerService {
     // check -- sendSystemNotification (below) deliberately never calls it,
     // since an internal system notification is never a slash command the
     // console should intercept.
-    const commandOverride = this.resolveConsoleSlashCommand(sessionId, workerId, text);
-    return this.deliverUserTurn(sessionId, workerId, text, {
-      clientMessageId,
-      attachments,
-      ...(commandOverride !== null ? { commandOverride } : {}),
-    });
+    return this.deliverUserTurn(sessionId, workerId, text, { clientMessageId, attachments, consoleCommands: true });
   }
 
   /**
@@ -2347,14 +2342,14 @@ export class EmbeddedAgentWorkerService {
       notification?: EmbeddedAgentServerNotification;
       attachments?: EmbeddedAgentAttachment[];
       /**
-       * Slash commands (#1572): when set, this is the WIRE command sent to
-       * stdin in place of the ordinary `{ type: 'user-message', ... }`
-       * shape -- the PERSISTED `event` below is unaffected and always shows
+       * Slash commands (#1572): set ONLY by `sendUserMessage`. A matched
+       * command is the WIRE command sent to stdin in place of the ordinary
+       * `{ type: 'user-message', ... }` shape -- the PERSISTED `event` below is unaffected and always shows
        * `text` exactly as typed, matching how an `engine`-handled slash
        * command (e.g. claude-sdk's own `/compact`) already looks in the
        * transcript. See `resolveConsoleSlashCommand`.
        */
-      commandOverride?: EmbeddedAgentCommand;
+      consoleCommands?: boolean;
       /**
        * R3: set ONLY by `sendSystemNotification`. When admission finds
        * `runtime.turnActive` true, or a process that takes no more input,
@@ -2371,6 +2366,9 @@ export class EmbeddedAgentWorkerService {
     const session = this.deps.getSession(sessionId);
     const worker = session?.workers.get(workerId);
     const runtime = this.runtimes.get(workerId);
+
+    // Resolved after the wake: it may have ended at a worker with another engine.
+    const commandOverride = opts.consoleCommands ? this.resolveConsoleSlashCommand(sessionId, workerId, text) : null;
 
     // --- synchronous admission (no await before turnActive is set) ---
     if (
@@ -2429,9 +2427,9 @@ export class EmbeddedAgentWorkerService {
     // command (already correct, since `commandOverride` bypasses this
     // entirely) and the event honest about what was actually sent.
     const hasAttachments =
-      opts.commandOverride === undefined && opts.attachments !== undefined && opts.attachments.length > 0;
+      commandOverride === null && opts.attachments !== undefined && opts.attachments.length > 0;
     const command: EmbeddedAgentCommand =
-      opts.commandOverride ??
+      commandOverride ??
       {
         v: 1,
         type: 'user-message',

@@ -351,6 +351,23 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
     expect(written.filter((line) => line.includes('CONVERSION-NOTICE'))).toHaveLength(1);
   });
 
+  // Catches: a slash command resolved for the engine of the worker that was there before the start was awaited.
+  it('resolves a slash command for the agent that took over during the start', async () => {
+    const { sessionId, workerId } = await embeddedWorker();
+    useOtherDefinition();
+    // The first agent's engine takes `/compact` as text; the second one's is sent the console's command.
+    spyOn(service()['deps'], 'getEmbeddedAgent').mockImplementation((id) => (id === OTHER_DEF.id ? OTHER_DEF : CLAUDE_DEF));
+    const held = holdFirstStart();
+    const panel = h.manager.sendEmbeddedAgentUserMessage(sessionId, workerId, '/compact');
+    await held.reached;
+    await h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id);
+    held.release();
+
+    expect(await panel).toMatchObject({ ok: true });
+    expect(written.filter((line) => line.includes('"type":"compact"'))).toHaveLength(1);
+    expect(written.filter((line) => line.includes('"type":"user-message"') && line.includes('/compact'))).toEqual([]);
+  });
+
   // Catches: a replaced worker's start discarding, by id, the notices held for the successor.
   it('keeps the held notices when the old start gives way', async () => {
     const { sessionId, workerId } = await embeddedWorker();

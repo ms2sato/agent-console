@@ -9,10 +9,12 @@ import {
   createSession,
   workerOfType,
   beforeClose,
+  EMBEDDED_DEF,
 } from './conversion-hold-harness.js';
 import { toSpawnAsUserResult } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
+import { EmbeddedAgentActivationError } from '../embedded-agent-worker-service.js';
 
 const service = () => h.manager['embeddedAgentWorkerService'];
 
@@ -97,6 +99,43 @@ describe('SessionManager.sendMessage: an embedded agent that is starting', () =>
     ['a terminal agent replaced the worker', (s: string, w: string) => h.manager.restartAgentWorker(s, w, 'fresh', CLAUDE_CODE_AGENT_ID)],
   ])('asks for the message again when %s', async (_name, interrupt) => {
     expect(await messageInterruptedBy(interrupt)).toMatchObject({ error: { code: 'STOPPING' } });
+    expect(deliveries()).toEqual([]);
+  });
+
+  // Catches: the message being composed and named from the worker that was there before the start was awaited.
+  it('delivers by the rules and name of the agent that took over during the start', async () => {
+    const other = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model', provider: { ...EMBEDDED_DEF.provider, supportsImages: true } };
+    const definitions = h.manager['workerLifecycleManager']['deps'].embeddedAgentManager;
+    const original = definitions.getEmbeddedAgent.bind(definitions);
+    spyOn(definitions, 'getEmbeddedAgent').mockImplementation((id) => (id === other.id ? other : original(id)));
+    const resolve = service()['deps'].getEmbeddedAgent;
+    spyOn(service()['deps'], 'getEmbeddedAgent').mockImplementation((id) => (id === other.id ? other : resolve(id)));
+    const { sessionId, workerId } = await embeddedWorker();
+    const nameBefore = h.manager.getWorker(sessionId, workerId)!.name;
+    const image = { path: '/uploads/picture.png', mimeType: 'image/png', filename: 'picture.png', size: 1 };
+    const held = holdStart();
+    const answer = h.manager.sendMessage(sessionId, null, workerId, 'hello', [image]);
+    await held.reached;
+    await h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, other.id);
+    held.release();
+    const message = await answer;
+
+    const nameAfter = h.manager.getWorker(sessionId, workerId)!.name;
+    expect(nameAfter).not.toBe(nameBefore);
+    expect(message?.toWorkerName).toBe(nameAfter);
+    expect(deliveries()).toHaveLength(1);
+    // The first agent cannot see images, so only the second one's rules keep the path in the text.
+    expect(JSON.parse(deliveries()[0]).text).toContain(image.path);
+  });
+
+  // Control: an activation that fails for its own reason still propagates.
+  it('passes on the error of a start that fails', async () => {
+    const { sessionId, workerId } = await embeddedWorker();
+    spyOn(service()['deps'], 'getEmbeddedAgent').mockReturnValue(undefined);
+
+    await expect(h.manager.sendMessage(sessionId, null, workerId, 'hello')).rejects.toBeInstanceOf(
+      EmbeddedAgentActivationError,
+    );
     expect(deliveries()).toEqual([]);
   });
 
