@@ -22,11 +22,11 @@
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
  */
 import './_env.js';
-import { Database } from 'bun:sqlite';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { openSmokeDatabase } from './smoke-database.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const NOTICE_TAG = 'internal:message';
@@ -241,7 +241,7 @@ exec cat
       return status.workers.find((w) => w.id === target.workerId)?.activated;
     };
 
-    const database = () => new Database(path.join(acHome, 'data.db'), { readonly: true });
+    const database = () => openSmokeDatabase(path.join(acHome, 'data.db'));
     const storedPid = (): number | null | undefined => {
       const db = database();
       try {

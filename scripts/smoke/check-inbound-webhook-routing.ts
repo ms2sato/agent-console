@@ -410,12 +410,12 @@ async function main(): Promise<void> {
     const { computeSessionDataBaseDir } = await import('../../packages/server/src/lib/session-data-path.ts');
     const { SessionDataPathResolver } = await import('../../packages/server/src/lib/session-data-path-resolver.ts');
     const { JOB_TYPES, JOB_STATUS } = await import('../../packages/shared/src/types/job.ts');
-    const { Database: BunDatabase } = await import('bun:sqlite');
+    const { openSmokeDatabase } = await import('./smoke-database.js');
     const dbPath = configModule.getDbPath();
 
     /** Run one read-only query against the disposable server's own SQLite file. */
     function queryOne<T>(sql: string, ...params: string[]): T | undefined {
-      const handle = new BunDatabase(dbPath, { readonly: true });
+      const handle = openSmokeDatabase(dbPath);
       try {
         return handle.query(sql).get(...params) as T | undefined;
       } finally {
