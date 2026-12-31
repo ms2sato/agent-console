@@ -1,5 +1,4 @@
 import { Kysely, sql } from 'kysely';
-import { BunSqliteDialect } from 'kysely-bun-sqlite';
 import { Database as BunDatabase } from 'bun:sqlite';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -15,6 +14,7 @@ import { createLogger } from '../lib/logger.js';
 import { isValidSlug } from '../lib/session-data-path.js';
 import { toSessionRow, toWorkerRow, toRepositoryRow, toAgentRow } from './mappers.js';
 import { addDatetime, NOW_ISO8601, ISO8601_GLOB_PATTERN } from './schema-helpers.js';
+import { DATABASE_BUSY_TIMEOUT_MS, LockAwareSqliteDialect } from './sqlite-lock-handling.js';
 
 const logger = createLogger('database');
 
@@ -65,6 +65,14 @@ export async function backupDatabaseFile(
   await fsPromises.copyFile(dbPath, backupPath);
 
   return backupPath;
+}
+
+/** The one way a database file is opened. */
+function openDatabase(dbPath: string): Kysely<Database> {
+  const bunDb = new BunDatabase(dbPath);
+  // Before any other statement, so that the first one already waits for a lock.
+  bunDb.run(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`);
+  return new Kysely<Database>({ dialect: new LockAwareSqliteDialect(bunDb) });
 }
 
 let db: Kysely<Database> | null = null;
@@ -141,11 +149,7 @@ async function doInitializeDatabase(customDbPath?: string): Promise<Kysely<Datab
 
   logger.info({ dbPath }, 'Initializing SQLite database');
 
-  const bunDb = new BunDatabase(dbPath);
-
-  const database = new Kysely<Database>({
-    dialect: new BunSqliteDialect({ database: bunDb }),
-  });
+  const database = openDatabase(dbPath);
 
   // Enable foreign key constraints (required for cascade deletes)
   await sql`PRAGMA foreign_keys = ON`.execute(database);
@@ -206,22 +210,18 @@ export function getGlobalDatabase(): Kysely<Database> | null {
 export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH): Promise<Kysely<Database>> {
   logger.debug({ dbPath }, 'Creating database for test');
 
-  const bunDb = new BunDatabase(dbPath);
-
-  const database = new Kysely<Database>({
-    dialect: new BunSqliteDialect({ database: bunDb }),
-  });
+  const database = openDatabase(dbPath);
 
   // Enable foreign key constraints
   await sql`PRAGMA foreign_keys = ON`.execute(database);
 
   // Run schema migrations. Deliberately pass the `:memory:` sentinel here
-  // even when `bunDb` itself is file-backed (a real `dbPath`): a test
+  // even when the database itself is file-backed (a real `dbPath`): a test
   // database is never a pre-existing production file, so the v19 migration
   // pre-flight backup (`backupDatabaseFile`) has nothing worth protecting.
   // Passing `IN_MEMORY_DB_PATH` skips that backup's `fsPromises.copyFile`
   // call entirely, which is also what keeps this factory correct when run
-  // inside the full server test suite: `bun:sqlite`'s `BunDatabase` writes
+  // inside the full server test suite: `bun:sqlite` writes
   // the real file to real disk regardless of `dbPath`, but `fs/promises`
   // itself is process-globally mocked to memfs the moment any sibling test
   // file in the same process imports `test-utils.js` (see
