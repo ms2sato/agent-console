@@ -1170,7 +1170,8 @@ export class WorkerLifecycleManager {
     // this throws, it propagates to the caller: the worker stays persisted
     // as a dormant embedded-agent worker (already flipped above), never
     // reverted to PTY.
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    // Deleted while it started: the worker is not found.
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
@@ -1479,7 +1480,7 @@ export class WorkerLifecycleManager {
     );
 
     await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     // Re-fetch defensively: deactivate/activate are async and could in
     // principle span a session deletion. Both no-op gracefully on a missing
@@ -1698,7 +1699,8 @@ export class WorkerLifecycleManager {
     // this throws, it propagates to the caller: the worker stays persisted
     // as a dormant embedded-agent worker under the NEW definition (already
     // flipped above), never reverted to the old one.
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    // Deleted while it started: the worker is not found.
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }

@@ -1245,8 +1245,13 @@ export class WorkerManager {
         if (mintedToken !== undefined) this.mcpTokenRegistry?.revoke(mintedToken);
         if (deleted) {
           // A write of this activation may have landed after the deletion's own cleanup.
-          if (ownPromptFile) await this.deleteSecretFile(worker.id, ownPromptFile, 'Failed to delete prompt file');
-          if (ownTokenFile) await this.deleteSecretFile(worker.id, ownTokenFile, 'Failed to delete MCP token file');
+          // Registered as exit work: if the deletion fails, the next start of this id writes after the removal.
+          const removal = (async () => {
+            if (ownPromptFile) await this.deleteSecretFile(worker.id, ownPromptFile, 'Failed to delete prompt file');
+            if (ownTokenFile) await this.deleteSecretFile(worker.id, ownTokenFile, 'Failed to delete MCP token file');
+          })();
+          this.addExitWork(worker.id, removal);
+          await removal;
         } else if (tokenFileWritten) {
           logger.warn(
             { sessionId, workerId: worker.id },

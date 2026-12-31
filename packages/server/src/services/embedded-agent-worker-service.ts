@@ -56,7 +56,8 @@ import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
 import { prepareMemoryDir, type EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { InternalSession } from './internal-types.js';
-import type { InternalEmbeddedAgentWorker } from './worker-types.js';
+import type { InternalEmbeddedAgentWorker, InternalWorker } from './worker-types.js';
+import { ActivationSupersededError, type WorkerManager } from './worker-manager.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { McpTokenRegistry } from '../mcp/mcp-auth.js';
 import type { McpServerPermissionRepository } from '../repositories/mcp-server-permission-repository.js';
@@ -404,6 +405,8 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * callers that never delete sessions omit it.
    */
   isSessionDeleting?: (sessionId: string) => boolean;
+  /** The deletion mark of single workers (`WorkerManager`): a start of a deleted worker gives way. */
+  deletionMark: Pick<WorkerManager, 'isWorkerDeleted' | 'isWorkerDeletionFinished'>;
   persistSession: (session: InternalSession) => Promise<void>;
   /**
    * Broadcasts the app-wide `session-updated` event whenever this service
@@ -432,7 +435,7 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * Tests inject it to pin the injection independent of the host's CA files.
    */
   buildRuntimeEnv?: () => Record<string, string>;
-  mcpTokenRegistry: Pick<McpTokenRegistry, 'mint' | 'revokeByWorker'>;
+  mcpTokenRegistry: Pick<McpTokenRegistry, 'mint' | 'revoke' | 'revokeByWorker'>;
   /**
    * epic #1636 Phase 5 PR-2 (docs/design/embedded-agent-sdk-engine.md §4.5's
    * "the approval record"): read at activation to compose a `claude-sdk`
@@ -445,6 +448,7 @@ export interface EmbeddedAgentWorkerServiceDeps {
   workerOutputFileManager: Pick<
     WorkerOutputFileManager,
     'resetWorkerOutput'
+    | 'deleteWorkerOutput'
     | 'bufferOutput'
     | 'readHistoryWithOffset'
     | 'readHistoryForRestore'
@@ -957,16 +961,26 @@ export function hasUndeliveredInitialPrompt(
   return !!session.initialPrompt?.trim();
 }
 
+export const AGENT_STOPPING_MESSAGE = 'The agent is stopping. Send the message again in a moment.';
+
+/** One start of a worker. A stop asked before its spawn makes it give way; a later start is unaffected. */
+interface PendingStart {
+  stopAsked: boolean;
+}
+
 export class EmbeddedAgentWorkerService {
   private readonly runtimes = new Map<string, Runtime>();
   /**
-   * In-flight activations keyed by workerId. Guards against two concurrent
+   * In-flight activations keyed by workerId, joined only by a caller for the same worker object. Guards against two concurrent
    * `activate()` calls for the same worker (e.g. two WS clients hitting
    * `onOpen` simultaneously) both passing the null-subprocess check and each
    * spawning a subprocess + minting a token. The second concurrent call awaits
    * the SAME promise as the first instead of proceeding independently.
    */
-  private readonly activations = new Map<string, Promise<void>>();
+  private readonly activations = new Map<
+    string,
+    { worker: InternalWorker | undefined; promise: Promise<void>; start: PendingStart }
+  >();
   /**
    * #1414 crash-loop bound: workers whose CURRENT fatal chain has already
    * spent its one replacement. Present means "the next fatal tears this
@@ -1043,9 +1057,10 @@ export class EmbeddedAgentWorkerService {
     if (this.deps.isSessionPausing(sessionId)) {
       return Promise.reject(new SessionPausingError(sessionId));
     }
+    const worker = this.deps.getSession(sessionId)?.workers.get(workerId);
     const inFlight = this.activations.get(workerId);
-    if (inFlight) {
-      return inFlight;
+    if (inFlight && inFlight.worker === worker) {
+      return inFlight.promise;
     }
     // R3 (#1558): on the normal path (no eviction in flight for this
     // worker -- true almost always), call `runActivation` directly so this
@@ -1055,23 +1070,34 @@ export class EmbeddedAgentWorkerService {
     // by awaiting the real eviction, so the extra microtask of indirection
     // is immaterial there.
     const eviction = this.evictions.get(workerId);
+    const start: PendingStart = { stopAsked: false };
     const started = eviction
-      ? this.activateAfterEviction(sessionId, workerId, eviction)
-      : this.runActivation(sessionId, workerId);
+      ? this.activateAfterEviction(sessionId, workerId, worker, eviction, start)
+      : this.runActivation(sessionId, workerId, start);
     // A failed activation keeps nothing for a later one. A refusal is not a
     // failure: the worker can be activated again.
     void started.catch((err) => {
       if (err instanceof SessionPausingError || err instanceof SessionDeletingError) return;
+      if (start.stopAsked || err instanceof ActivationSupersededError) return;
       this.discardHeldNotifications(workerId);
     });
-    const p = started.finally(() => {
+    const release = (): void => {
       // Only clear the slot if it still holds THIS activation (a later
       // activation may have replaced it).
-      if (this.activations.get(workerId) === p) {
+      if (this.activations.get(workerId)?.promise === p) {
         this.activations.delete(workerId);
       }
+    };
+    // A start that gave way ends where the start that took over does: another embedded worker's, or a later one.
+    const p: Promise<void> = started.then(release, (err: unknown) => {
+      release();
+      if (!(err instanceof ActivationSupersededError)) throw err;
+      const successor = this.deps.getSession(sessionId)?.workers.get(workerId);
+      if (successor?.type !== 'embedded-agent' || !this.hasWorker(sessionId, workerId)) throw err;
+      if (successor === worker && successor.subprocess === null && !this.activations.has(workerId)) throw err;
+      return this.activate(sessionId, workerId);
     });
-    this.activations.set(workerId, p);
+    this.activations.set(workerId, { worker, promise: p, start });
     return p;
   }
 
@@ -1089,12 +1115,59 @@ export class EmbeddedAgentWorkerService {
    * Makes the "don't revive a worker whose latest decision is stop" property
    * hold for ANY caller of `activate`, not only bulk restart.
    */
-  private async activateAfterEviction(sessionId: string, workerId: string, eviction: Promise<void>): Promise<void> {
+  private async activateAfterEviction(
+    sessionId: string,
+    workerId: string,
+    worker: InternalWorker | undefined,
+    eviction: Promise<void>,
+    start: PendingStart,
+  ): Promise<void> {
     await eviction;
     if (this.evictions.has(workerId)) {
       return;
     }
-    return this.runActivation(sessionId, workerId);
+    if (start.stopAsked || this.deps.getSession(sessionId)?.workers.get(workerId) !== worker) {
+      throw new ActivationSupersededError();
+    }
+    return this.runActivation(sessionId, workerId, start);
+  }
+
+  /** Whether the worker is in the session and no deletion of it has begun. */
+  hasWorker(sessionId: string, workerId: string): boolean {
+    const session = this.deps.getSession(sessionId);
+    return !!session?.workers.has(workerId) && !this.deps.deletionMark.isWorkerDeleted(session, workerId);
+  }
+
+  /** Whether the worker was deleted, or another worker object has taken its id over. */
+  private isStartOvertaken(session: InternalSession, worker: InternalWorker): boolean {
+    return this.deps.deletionMark.isWorkerDeleted(session, worker.id) || session.workers.get(worker.id) !== worker;
+  }
+
+  /**
+   * Every output write and the spawn of a start call this with nothing awaited in between. A session being
+   * deleted or paused answers first: a deletion may also have completed, or a pause begun or completed, since
+   * the start was asked. A completed pause and a completed deletion both leave the markers clear; the pause
+   * tombstone on this session object (also stamped by a resume when it puts a new object in the registry) tells
+   * them apart.
+   */
+  private assertStartMayProceed(session: InternalSession, worker: InternalWorker, start: PendingStart): void {
+    if (this.deps.isSessionDeleting?.(session.id)) throw new SessionDeletingError(session.id);
+    if (this.deps.isSessionPausing(session.id)) throw new SessionPausingError(session.id);
+    if (session.endedBy === 'pause') throw new SessionPausingError(session.id);
+    const currentSession = this.deps.getSession(session.id);
+    if (currentSession === undefined) throw new SessionDeletingError(session.id);
+    if (currentSession !== session) throw new SessionPausingError(session.id);
+    if (start.stopAsked || this.isStartOvertaken(session, worker)) throw new ActivationSupersededError();
+  }
+
+  private async deleteOutputOfDeletedWorker(session: InternalSession, workerId: string): Promise<void> {
+    // Only once the deletion has finished: a running one may fail and keep the worker.
+    if (!this.deps.deletionMark.isWorkerDeletionFinished(session, workerId)) return;
+    try {
+      await this.deps.workerOutputFileManager.deleteWorkerOutput(session.id, workerId, this.deps.getPathResolver(session));
+    } catch (err) {
+      logger.warn({ sessionId: session.id, workerId, err }, 'Failed to delete the output of a deleted worker');
+    }
   }
 
   /**
@@ -1165,7 +1238,7 @@ export class EmbeddedAgentWorkerService {
    * surfaced to the client. Idempotent when the subprocess is already live.
    * Callers go through {@link activate} for concurrency serialization.
    */
-  private async runActivation(sessionId: string, workerId: string): Promise<void> {
+  private async runActivation(sessionId: string, workerId: string, start: PendingStart): Promise<void> {
     const session = this.deps.getSession(sessionId);
     if (!session) {
       throw new EmbeddedAgentActivationError(
@@ -1321,6 +1394,7 @@ export class EmbeddedAgentWorkerService {
        */
       const resumeId =
         definition.engine === 'claude-sdk' && everActivated ? worker.sdkSessionId : null;
+      this.assertStartMayProceed(session, worker, start);
       if (!everActivated) {
         // First-ever activation: nothing to restore, proceed with today's v1 reset unconditionally.
         const newEpoch = await this.deps.workerOutputFileManager.resetWorkerOutput(sessionId, workerId, resolver);
@@ -1403,6 +1477,7 @@ export class EmbeddedAgentWorkerService {
           worker.epoch = currentEpoch;
           worker.outputOffset = currentOffset;
         } catch (err) {
+          this.assertStartMayProceed(session, worker, start);
           const isKnownRestoreFailure = err instanceof RestoreReconstructionError;
           logger.warn(
             { sessionId, workerId, err, knownRestoreFailure: isKnownRestoreFailure },
@@ -1460,6 +1535,7 @@ export class EmbeddedAgentWorkerService {
             // `openai-api` writes none, since reconstruction IS
             // that engine's memory and a Loss there is already symmetric
             // and already declared by the failure form above.
+            this.assertStartMayProceed(session, worker, start);
             let sidecarSucceeded = false;
             const writesDivergenceDeclaration =
               definition.engine === 'claude-sdk' && worker.sdkSessionId !== null;
@@ -1600,17 +1676,10 @@ export class EmbeddedAgentWorkerService {
         ...(session.parentSessionId !== undefined ? { parentSessionId: session.parentSessionId } : {}),
         ...(session.parentWorkerId !== undefined ? { parentWorkerId: session.parentWorkerId } : {}),
       });
-      // Activation can be parked on the awaits above while a deletion or pause starts and finishes, clearing its
-      // marker: re-check synchronously (no await before the spawn) so no subprocess outlives the session. With no
-      // marker set, a completed pause and a completed deletion both empty the map; the pause leaves this flag, so a
-      // map miss without it is a deletion. The object is replaced only by a pause followed by a resume. Thrown
-      // inside the try, so the catch below revokes the token.
-      if (this.deps.isSessionDeleting?.(sessionId)) throw new SessionDeletingError(sessionId);
-      if (this.deps.isSessionPausing(sessionId)) throw new SessionPausingError(sessionId);
-      if (session.endedBy === 'pause') throw new SessionPausingError(sessionId);
-      const currentSession = this.deps.getSession(sessionId);
-      if (currentSession === undefined) throw new SessionDeletingError(sessionId);
-      if (currentSession !== session) throw new SessionPausingError(sessionId);
+      // Activation can be parked on the awaits above while the worker or session is stopped: re-check with no
+      // await before the spawn, so no subprocess outlives it. Thrown inside the try, so the catch below revokes
+      // the token.
+      this.assertStartMayProceed(session, worker, start);
       const { subprocess, stdin } = this.spawnAsUserFn({
         username,
         command: buildEmbeddedAgentLoopCommand(this.bunPath, this.entryPath),
@@ -1699,6 +1768,9 @@ export class EmbeddedAgentWorkerService {
         sandboxConfig.status === 'unresolved' && sandboxConfig.findings
           ? buildSandboxRefusalText(sandboxConfig.findings)
           : null;
+
+      // The reads above can outlast a deletion or replacement, whose stop found no exit observer yet.
+      this.assertStartMayProceed(session, worker, start);
 
       // Step 6: write the init command as the FIRST stdin line. Branched on
       // `definition.engine` (SDK Engine Phase 1) so each arm's `provider`
@@ -1934,9 +2006,21 @@ export class EmbeddedAgentWorkerService {
       runtime.activationCompleted = true;
       if (runtime.holdsInheritedQueue) await this.releaseInheritedQueue(runtime);
     } catch (err) {
+      const sessionEnding = err instanceof SessionDeletingError || err instanceof SessionPausingError;
+      if (start.stopAsked) {
+        // Never spawned: only the token and, after a finished deletion, the output are this start's to undo.
+        // The worker's fields and runtime may already belong to a later start.
+        this.deps.mcpTokenRegistry.revoke(token);
+        await this.deleteOutputOfDeletedWorker(session, workerId);
+        throw sessionEnding ? err : new ActivationSupersededError();
+      }
       // Revoke the minted token and tear down any spawned subprocess so the
       // failed activation leaves no orphaned token or process.
-      this.deps.mcpTokenRegistry.revokeByWorker(workerId);
+      // Another worker object under the id may already hold a token of its own: then, and below, touch only
+      // what this start made.
+      const current = this.deps.getSession(sessionId)?.workers.get(workerId);
+      if (current !== undefined && current !== worker) this.deps.mcpTokenRegistry.revoke(token);
+      else this.deps.mcpTokenRegistry.revokeByWorker(workerId);
       if (spawned) {
         this.safeKill(spawned, 9);
       }
@@ -1957,16 +2041,21 @@ export class EmbeddedAgentWorkerService {
       // happy path is block-scoped inside the `try`, out of reach here; an
       // activation failure BEFORE that point never installed one at all.
       const runtimeForRollback = this.runtimes.get(workerId);
-      if (runtimeForRollback) {
-        runtimeForRollback.projectDiscovery = null;
+      if (!runtimeForRollback || runtimeForRollback.ctx.worker === worker) {
+        if (runtimeForRollback) runtimeForRollback.projectDiscovery = null;
+        this.runtimes.delete(workerId);
+        // Idle eviction: there is no incarnation left to drop, so a countdown
+        // armed by this activation must not survive it.
+        this.idleEviction.clear(workerId);
       }
-      // Safe to delete unconditionally: the in-flight activation guard prevents
-      // a concurrent activation from having installed a different runtime here.
-      this.runtimes.delete(workerId);
-      // Idle eviction: there is no incarnation left to drop, so a countdown
-      // armed by this activation must not survive it.
-      this.idleEviction.clear(workerId);
       logger.warn({ sessionId, workerId, err }, 'Embedded-agent activation failed; revoked token and cleaned up');
+
+      // A deleted or replaced worker's start saves nothing and answers as given way, whatever failed. A session
+      // being deleted or paused keeps its own answer.
+      if (!sessionEnding && this.isStartOvertaken(session, worker)) {
+        await this.deleteOutputOfDeletedWorker(session, workerId);
+        throw new ActivationSupersededError();
+      }
 
       // `mcpServers` is never a persisted field (`toPersistedWorker` only
       // durably tracks `pid`/`sdkSessionId` for an embedded worker), so the
@@ -2286,7 +2375,7 @@ export class EmbeddedAgentWorkerService {
       return { ok: false, code: 'TURN_IN_PROGRESS', error: 'turn in progress' };
     }
     if (noInput) {
-      return { ok: false, code: 'STOPPING', error: 'The agent is stopping. Send the message again in a moment.' };
+      return { ok: false, code: 'STOPPING', error: AGENT_STOPPING_MESSAGE };
     }
     runtime.turnActive = true;
     // --- end synchronous admission ---
@@ -2399,6 +2488,11 @@ export class EmbeddedAgentWorkerService {
       await this.activate(sessionId, workerId);
       return null;
     } catch (err) {
+      if (err instanceof ActivationSupersededError) {
+        // A deleted worker is reported by the admission check; a replaced one is asked for again.
+        if (!this.hasWorker(sessionId, workerId)) return null;
+        return { ok: false, code: 'STOPPING', error: AGENT_STOPPING_MESSAGE };
+      }
       // Same classification websocket/routes.ts applies to an activation
       // failure: an EmbeddedAgentActivationError's message is from a curated
       // allowlist and is client-safe; anything else stays server-side.
@@ -2697,8 +2791,15 @@ export class EmbeddedAgentWorkerService {
   async deactivate(sessionId: string, workerId: string): Promise<void> {
     const session = this.deps.getSession(sessionId);
     const worker = session?.workers.get(workerId);
-    if (!worker || worker.type !== 'embedded-agent' || worker.subprocess === null) {
-      return; // not activated — no-op
+    if (!worker || worker.type !== 'embedded-agent') return;
+    if (worker.subprocess === null) {
+      // A start that has not spawned yet gives way. It is not waited for, so a pause never hangs on it.
+      const pending = this.activations.get(workerId);
+      if (pending?.worker === worker) {
+        pending.start.stopAsked = true;
+        this.activations.delete(workerId);
+      }
+      return;
     }
     const runtime = this.runtimes.get(workerId);
     const subprocess = worker.subprocess;
@@ -2775,7 +2876,13 @@ export class EmbeddedAgentWorkerService {
       return 'skipped';
     }
     await this.deactivate(sessionId, workerId);
-    await this.activate(sessionId, workerId);
+    try {
+      await this.activate(sessionId, workerId);
+    } catch (err) {
+      // Deleted meanwhile: there is nothing left to restart.
+      if (err instanceof ActivationSupersededError) return 'skipped';
+      throw err;
+    }
     return 'restarted';
   }
 
@@ -3420,6 +3527,7 @@ export class EmbeddedAgentWorkerService {
       await this.activate(sessionId, workerId);
       logger.info({ sessionId, workerId }, 'Replaced embedded-agent incarnation after an engine fatal');
     } catch (err) {
+      if (err instanceof ActivationSupersededError) return;
       if (err instanceof SessionPausingError) {
         logger.info({ sessionId, workerId }, 'Embedded-agent incarnation not replaced: the session is pausing');
         return;
@@ -3597,6 +3705,7 @@ export class EmbeddedAgentWorkerService {
       await this.activate(sessionId, workerId);
       logger.info({ sessionId, workerId }, 'Re-activated embedded-agent worker with a fresh SDK session after a refused resume');
     } catch (err) {
+      if (err instanceof ActivationSupersededError) return;
       if (err instanceof SessionPausingError) {
         logger.info({ sessionId, workerId }, 'Embedded-agent worker not re-activated: the session is pausing');
         return;

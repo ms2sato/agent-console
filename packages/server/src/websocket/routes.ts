@@ -35,7 +35,9 @@ import { resolveSpawnUsername } from '../services/resolve-spawn-username.js';
 import {
   EmbeddedAgentActivationError,
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
+  AGENT_STOPPING_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
+import { ActivationSupersededError } from '../services/worker-manager.js';
 
 const logger = createLogger('websocket');
 
@@ -1076,6 +1078,16 @@ export async function setupWebSocketRoutes(
                 if (err instanceof SessionDeletingError) {
                   if (!connectionClosed) {
                     refuseSocketOfDeletedSession(ws);
+                  }
+                  return;
+                }
+                if (err instanceof ActivationSupersededError) {
+                  if (connectionClosed) return;
+                  // Deleted: not found. Replaced, or a deletion still running: ask again.
+                  if (!sessionManager.getWorker(sessionId, workerId)) {
+                    refuseOpenedSocket(ws, 'Worker not found', 'WORKER_NOT_FOUND');
+                  } else {
+                    refuseOpenedSocket(ws, AGENT_STOPPING_MESSAGE, 'ACTIVATION_FAILED');
                   }
                   return;
                 }
