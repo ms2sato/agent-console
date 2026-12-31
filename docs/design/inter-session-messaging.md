@@ -180,7 +180,8 @@ The sender learns whether the notice reached the target. A stored notice is a su
 | terminal agent: ended, starting (no terminal yet, or its CLI not ready yet), busy, a person typing, or showing a question | `queued` |
 | terminal agent: an earlier notice still waits for its Enter | `queued` |
 | terminal agent: quiet | `delivered` |
-| embedded agent: waiting, asleep, or in the middle of a turn | `delivered` |
+| embedded agent: waiting or asleep | `delivered` |
+| embedded agent: in the middle of a turn, or stopping | `queued` |
 | embedded agent: start failed | `queued` |
 
 A notice that is neither taken nor stored makes the call an error, for both kinds of agent. Sending again is safe then, because the target was never told. The tool adds no wait of its own: it answers without waiting for the Enter.
