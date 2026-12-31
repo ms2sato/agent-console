@@ -447,7 +447,7 @@ export class AgentLoop implements OpenAiApiEngine {
    * currently running.** Which one that is, is decided by whoever holds this
    * field at the moment the cancel lands -- the turn if one is running, the
    * boundary compaction if that is. So a user cancel arriving while
-   * `settleCompactionAtTurnBoundary` is distilling aborts the COMPACTION,
+   * the turn-boundary compaction is distilling aborts the COMPACTION,
    * not a turn, and that is the intended reading rather than a leak between
    * two paths that were meant to be separate.
    *
@@ -660,37 +660,49 @@ export class AgentLoop implements OpenAiApiEngine {
   }
 
   /**
-   * Run one user turn, then settle Compaction at the turn boundary. The two
-   * are one call deliberately: `main.ts` holds `turnActive` for the whole
-   * returned promise, so no user message can interleave between the turn
-   * ending and the compaction that follows it.
+   * Run one user turn and, when one is due, the compaction at the turn
+   * boundary, reporting exactly one closing `state: 'idle'` for the two.
+   *
+   * The server reads `idle` as "free to write the next message", and
+   * `main.ts` ignores a message while this promise is pending. So a turn
+   * that a compaction follows reports no `idle` of its own: the compaction's
+   * closing one is the only one, and the worker stays busy until then.
    */
   async runTurn(id: string, text: string, attachments?: EmbeddedAgentAttachment[]): Promise<void> {
-    const ending = await this.runUserTurn(id, text, attachments);
-    await this.settleCompactionAtTurnBoundary(ending);
+    // Whether `compact()` reported the closing `idle` itself. A throw from
+    // either step leaves this false, so the server is never left busy.
+    let closedByCompaction = false;
+    try {
+      const ending = await this.runUserTurn(id, text, attachments);
+      const compaction = this.takeBoundaryCompaction(ending);
+      if (compaction !== null) {
+        await this.compact(compaction);
+        closedByCompaction = true;
+      }
+    } finally {
+      // Nothing may await after the closing `idle`, here or at the end of
+      // `compact()`: the server may write the next message as soon as it
+      // reads it, and this loop must be free by the time that arrives.
+      if (!closedByCompaction) this.emitIdle();
+    }
   }
 
   /**
-   * Compaction's turn-boundary step. Precedence is deliberate: a cancel
-   * discards the reservation entirely; otherwise an explicit `Compact` call
-   * wins over the automatic threshold (the user asked, so no threshold gate
-   * and no small-context exemption applies); the automatic path runs only
-   * after a cleanly-completed turn, since a turn that ended in an error has
-   * no fresh usage reading worth acting on.
+   * Which compaction follows a turn that ended this way, if any. Consumes the
+   * `Compact` reservation, so it is called once per turn. Precedence is
+   * deliberate: a cancel discards the reservation entirely; otherwise an
+   * explicit `Compact` call wins over the automatic threshold (the user
+   * asked, so no threshold gate and no small-context exemption applies); the
+   * automatic path runs only after a cleanly-completed turn, since a turn
+   * that ended in an error has no fresh usage reading worth acting on.
    */
-  private async settleCompactionAtTurnBoundary(ending: TurnEnding): Promise<void> {
-    if (ending === 'canceled') {
-      this.pendingCompact = false;
-      return;
-    }
-    if (this.pendingCompact) {
-      this.pendingCompact = false;
-      await this.compact('manual');
-      return;
-    }
-    if (ending !== 'completed') return;
-    if (!this.shouldAutoCompact()) return;
-    await this.compact('auto');
+  private takeBoundaryCompaction(ending: TurnEnding): 'manual' | 'auto' | null {
+    const reserved = this.pendingCompact;
+    this.pendingCompact = false;
+    if (ending === 'canceled') return null;
+    if (reserved) return 'manual';
+    if (ending !== 'completed') return null;
+    return this.shouldAutoCompact() ? 'auto' : null;
   }
 
   /**
@@ -828,7 +840,6 @@ export class AgentLoop implements OpenAiApiEngine {
 
         if (outcome.toolCalls.length === 0) {
           this.emitContextUsageIfKnown(turnUsage);
-          this.emitIdle();
           return 'completed';
         }
 
@@ -1370,7 +1381,7 @@ export class AgentLoop implements OpenAiApiEngine {
       try {
         compactionPromptText = await this.deps.loadCompactionPrompt();
       } catch (err) {
-        this.emitTurnError(turnId, `failed to load compaction prompt: ${errorMessage(err)}`);
+        this.failCompaction(turnId, `failed to load compaction prompt: ${errorMessage(err)}`);
         return;
       }
 
@@ -1389,7 +1400,7 @@ export class AgentLoop implements OpenAiApiEngine {
           partial.budgetTokens,
         );
         if (narrowed === null) {
-          this.emitTurnError(turnId, `Context compaction failed: ${PARTIAL_DISTILL_NO_INPUT_REASON}`);
+          this.failCompaction(turnId, `Context compaction failed: ${PARTIAL_DISTILL_NO_INPUT_REASON}`);
           return;
         }
         messages = narrowed;
@@ -1403,7 +1414,7 @@ export class AgentLoop implements OpenAiApiEngine {
         abort.signal,
       );
       if (!result.ok) {
-        this.emitTurnError(turnId, `Context compaction failed: ${result.reason}`);
+        this.failCompaction(turnId, `Context compaction failed: ${result.reason}`);
         return;
       }
 
@@ -1457,6 +1468,11 @@ export class AgentLoop implements OpenAiApiEngine {
 
   private emitTurnError(turnId: string, message: string): void {
     this.deps.emit({ v: 1, type: 'turn-error', turnId, message });
+  }
+
+  /** A failed compaction's ending: the error, then `compact()`'s closing `idle`. */
+  private failCompaction(turnId: string, message: string): void {
+    this.emitTurnError(turnId, message);
     this.emitIdle();
   }
 

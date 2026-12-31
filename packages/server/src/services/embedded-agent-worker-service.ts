@@ -586,11 +586,10 @@ interface HeldNotifications {
  *   observe, which is the common case and the one a deliberate eviction
  *   (#1412) creates by design.
  * - **`turn-error` IS terminal**, and not merely as a synonym for `idle`.
- *   The `openai-api` loop does emit both (`emitTurnError` calls `emitIdle`
- *   unconditionally), but `sdk-engine`'s `handleResult` emits `turn-error`
- *   and then holds the turn open, WITHOUT an `idle`, when a `Compact` was
- *   booked during it. A death inside that window is a completed-then-erroring
- *   turn, not an interrupted one.
+ *   Both engines follow it with an `idle`, but when a `Compact` was booked
+ *   during the turn they hold that `idle` back until the compaction has run.
+ *   A death inside that window is a completed-then-erroring turn, not an
+ *   interrupted one.
  *
  * `exitObserved` is a SEPARATE tracking pass over the same walk: whether an
  * `exited` row appears AFTER the currently-pending user-message (and before

@@ -3218,6 +3218,38 @@ describe('EmbeddedAgentWorkerService — mid-turn notification queue (R3, Issue 
     expect(userMessageLine?.notification).toEqual({ kind: 'internal-timer' });
   });
 
+  it('boundary compaction: with no idle between the turn and the compaction, a queued notification is written only after the closing idle, and sendUserMessage meanwhile answers TURN_IN_PROGRESS', async () => {
+    const h = setup();
+    await h.service.activate(h.sessionId, h.workerId);
+    const first = await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    expect(first.ok).toBe(true);
+    const writesBefore = h.fake.stdinWrites.length;
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, TIMER_PARAMS)).toEqual({
+      ok: true,
+      queued: true,
+    });
+
+    // The turn's end as the loop reports it when a compaction follows.
+    h.fake.pushStdout('{"v":1,"type":"state","state":"active"}\n');
+    h.fake.pushStdout('{"v":1,"type":"assistant-message","turnId":"t1","text":"reply"}\n');
+    h.fake.pushStdout('{"v":1,"type":"state","state":"active"}\n');
+    // Lines are handled in order: once the marker is appended, everything before it was handled.
+    h.fake.pushStdout('{"v":1,"type":"context-compacted","source":"auto"}\n');
+    await waitFor(() => appendedLines(h.bufferOutput).some((line) => line.includes('context-compacted')));
+
+    expect(await h.service.sendUserMessage(h.sessionId, h.workerId, 'during compaction')).toEqual({
+      ok: false,
+      code: 'TURN_IN_PROGRESS',
+      error: 'turn in progress',
+    });
+    expect(h.fake.stdinWrites.length).toBe(writesBefore);
+
+    h.fake.pushStdout('{"v":1,"type":"state","state":"idle"}\n');
+    await waitFor(() => h.fake.stdinWrites.length > writesBefore);
+    expect(h.fake.stdinWrites.length).toBe(writesBefore + 1);
+    expect(JSON.parse(h.fake.stdinWrites[writesBefore]).text).toContain('[internal:timer]');
+  });
+
   it('q2: two queued notifications are delivered in order, one per state:idle event', async () => {
     const h = setup();
     await h.service.activate(h.sessionId, h.workerId);

@@ -2341,8 +2341,8 @@ export class SdkEngine implements ClaudeSdkEngine {
     // assumption: `main.ts` keeps `turnActive` set for as long as `runTurn`
     // is unsettled, so no `user-message` can start a turn that would reassign
     // `currentTurnId` out from under the injected one. This mirrors the
-    // openai-api engine, where `runUserTurn` and
-    // `settleCompactionAtTurnBoundary` are one promise for the same reason --
+    // openai-api engine, where the turn and its boundary compaction are one
+    // `runTurn` promise for the same reason --
     // the asymmetry this replaces was an omission, not a decision. On the
     // second pass (the `/compact`'s own result) the flag is already cleared,
     // so this falls through and settles exactly once.
