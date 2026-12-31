@@ -32,7 +32,7 @@ import type {
   RestoreInfo,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import { WorkerManager, type AgentExit, type InputOrigin } from './worker-manager.js';
+import { WorkerManager, nullIfSuperseded, type AgentExit, type InputOrigin } from './worker-manager.js';
 import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
 import { raceWithTimeout } from '../lib/race-with-timeout.js';
 import {
@@ -47,6 +47,7 @@ import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
   EmbeddedAgentWorkerService,
   EmbeddedMessageDeliveryError,
+  AGENT_STOPPING_MESSAGE,
   type SendUserMessageResult,
 } from './embedded-agent-worker-service.js';
 import type { SpawnAsUserFn, runAsUser } from './privilege-elevation.js';
@@ -922,6 +923,7 @@ export class SessionManager {
       getSession: (id) => this.sessions.get(id),
       isSessionPausing: (id) => this.isPausing(id),
       isSessionDeleting: (id) => this.isDeleting(id),
+      deletionMark: this.workerManager,
       persistSession: (session) => this.persistSession(session),
       getPathResolver: (session) => this.getPathResolverForSession(session),
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
@@ -986,6 +988,7 @@ export class SessionManager {
         this.embeddedAgentWorkerService.discardHeldNotifications(workerId),
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
+      whileReplacingEmbeddedAgentWorker: (worker, run) => this.embeddedAgentWorkerService.whileReplacing(worker, run),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
       getWebSocketCallbacks: () => this.webSocketCallbacks,
@@ -1556,7 +1559,10 @@ export class SessionManager {
       // genuine activation failure -- classification into a user-facing
       // message is the caller's job (REST route / MCP tool), mirroring
       // delegate_to_worktree's own classification.
-      await this.activateEmbeddedAgentWorker(sessionId, toWorkerId);
+      if ((await nullIfSuperseded(this.activateEmbeddedAgentWorker(sessionId, toWorkerId))) === null) {
+        if (!this.embeddedAgentWorkerService.hasWorker(sessionId, toWorkerId)) return null;
+        throw new EmbeddedMessageDeliveryError(AGENT_STOPPING_MESSAGE, 'STOPPING');
+      }
 
       // Embedded delivery has no file-attachment concept; fold the
       // attachments into the text as a labelled block (best-effort parity

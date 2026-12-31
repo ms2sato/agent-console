@@ -60,6 +60,13 @@ async function until(condition: () => boolean): Promise<void> {
   expect(condition()).toBe(true);
 }
 
+interface ArrangeOptions {
+  holdAll?: boolean;
+  isRestartInFlight?: () => boolean;
+  /** Holds the first removal of a file. */
+  holdRemoval?: ReturnType<typeof createGate>;
+}
+
 describe('WorkerManager: overlapping activations of one agent worker', () => {
   const originalAuthMode = process.env.AUTH_MODE;
   let agentManager: AgentManager;
@@ -87,7 +94,10 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
    * One worker whose activation passes every wait, with `wait` held for the
    * first activation that reaches it. `holdAll` holds every activation there.
    */
-  function arrange(wait: Wait, { holdAll = false, isRestartInFlight = (): boolean => false } = {}) {
+  function arrange(
+    wait: Wait,
+    { holdAll = false, isRestartInFlight = (): boolean => false, holdRemoval }: ArrangeOptions = {},
+  ) {
     const gate = createGate();
     let calls = 0;
     const hold = async (point: Wait) => {
@@ -109,7 +119,10 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     let tokenInFile: string | undefined;
     let deletes = 0;
     const runAsUserImpl: typeof runAsUser = async (opts) => {
-      if (opts.command.startsWith('rm -rf')) deletes += 1;
+      if (opts.command.startsWith('rm -rf')) {
+        deletes += 1;
+        if (deletes === 1) await holdRemoval?.arrive();
+      }
       if (opts.command.includes('cat >')) {
         if (opts.command.includes('.prompt')) {
           writes.prompt += 1;
@@ -344,6 +357,40 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     expect(arranged.writes.prompt).toBe(1);
     expect(arranged.writes.token).toBe(wait === 'prompt file write' ? 0 : 1);
     expect(arranged.revoke).toHaveBeenCalledTimes(arranged.mint.mock.calls.length);
+  });
+
+  // Catches: the removal of a refused start's files not being exit work of the id, so the start that follows a
+  // failed deletion writes its files while the removal can still take them.
+  it('makes the next start of the id wait for the removal of a refused start', async () => {
+    const removal = createGate();
+    const arranged = arrange('MCP token file write', { holdRemoval: removal });
+    const { manager, worker, params, gate } = arranged;
+
+    const refused = manager.activateAgentWorkerPty(worker, params).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await until(() => gate.arrivals >= 1);
+    manager.markWorkerDeleted(params.session, worker.id);
+    gate.release();
+    await until(() => removal.arrivals >= 1);
+    manager.unmarkWorkerDeleted(params.session, worker.id);
+    const successor = manager.initializeAgentWorker({
+      id: worker.id,
+      name: 'agent',
+      createdAt: new Date().toISOString(),
+      agentId: CLAUDE_CODE_AGENT_ID,
+    });
+    params.session.workers.set(worker.id, successor);
+    const exitWork = manager.pendingExitWork(worker.id);
+    expect(exitWork).toBeDefined();
+    const next = manager.activateAgentWorkerPty(successor, params);
+    expect(arranged.writes.token).toBe(1);
+    removal.release();
+
+    expect(await refused).toBeInstanceOf(ActivationSupersededError);
+    expect((await next).spawned).toBe(true);
+    expect(arranged.writes.token).toBe(2);
   });
 
   // Catches: a shell activation that does not ask before its spawn.

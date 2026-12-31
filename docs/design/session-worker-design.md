@@ -585,8 +585,27 @@ Before each file write and before the spawn, with nothing awaited in between, ev
 
 A new agent or shell worker, and a restarted terminal agent, do not ask again between the spawn and the session map: once the process is started, the worker is in the session before any other request, timer or I/O result is handled, and no pause or deletion is begun by something that waits on what a start settles before the worker is there. (A pause or a deletion does not itself always wait for I/O before it stops the workers.) Likewise a new worker's output initialisation is called right after that, and takes the worker's output lock at once, so a deletion's output cleanup runs after it. What would break this is a wait added at one of these two points, or a pause or a deletion chained to a start's own promise, also through another promise: for example one begun by something that waits for the activation queue (`ptyActivations`) or `pendingExitWork`, whose waiters today are starts, restarts and restores only. Either needs a check there. The tests pin only the added wait; the chained shape is guarded by this text and the code comments alone.
 
+An embedded-agent start has three signals:
+- the deletion mark: the worker is deleted, or being deleted;
+- a cancel: a stop was asked while this one start had not spawned;
+- being replaced: a conversion holds this worker object, from before its stop until the new object is in the session (a failed conversion lifts it).
+
+Stopping the worker (deletion, pause, restart, conversion) sets the cancel and does not wait for the start; a later start is unaffected. Before each output write, before the spawn, and again before the init command, a start asks whether it was cancelled, its worker is deleted or being replaced, or another worker object holds the id. If so it starts nothing, keeps no token of its own, saves nothing, and, once a deletion has finished, removes the worker's output (the memory directory stays: it belongs to the definition and repository, not to the worker). A caller joins a start in flight only for the same worker object and only while it is not cancelled. Held notices are not discarded. If another embedded worker holds the id, or a later start of the same worker has begun, the caller's request continues as that start. Otherwise each caller answers as follows. A session being deleted or paused keeps its own answer.
+
+| Caller of the start | Worker deleted | Replaced by a terminal agent, or stopped with no later start |
+|---|---|---|
+| WebSocket attach | "Worker not found" | the "agent is stopping" text; the restart closes the socket and the client attaches again |
+| Restart, conversion | "not found" | not reachable: one restart of a worker runs at a time |
+| Restart all | skipped | not reachable, as above |
+| Resume | logged only | logged only |
+| Message panel, notification delivery | the answer for any worker that cannot take a message; a notice follows the outbox rules | "agent is stopping, send again"; a notice stays in the outbox |
+| `send_session_message`, message API | target not found | "agent is stopping, send again" |
+| `delegate_to_worktree` | "worker not found" | success |
+| Bootstrap | not flagged as a failed activation | not flagged |
+| Replacement of a failed incarnation | nothing | nothing |
+
 **Known limits.**
-- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for a removal: if a deletion fails and a whole restart completes while the refused start is still removing its prompt and token files, the removal can take the restarted agent's files.
+- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for an embedded agent's output write: a cancelled start runs on until its next check, so for that moment two starts can write the output.
 - The deletion mark belongs to one session object. If a worker is deleted and the session is then paused and resumed, all while one restart of that worker between a terminal and an embedded agent is still running, the deleted worker can reappear in the session.
 - If two deletions of one worker overlap and one fails, a start can get through while the other is still running, leaving a terminal of a worker that is no longer listed until the session is paused or the server restarts.
 - Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it. Restart is the way out, except for the exit work: it belongs to the worker id and a restart waits for it too (#2591 for the file writes).
