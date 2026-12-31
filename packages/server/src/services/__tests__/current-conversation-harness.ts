@@ -20,6 +20,8 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import type { InternalAgentWorker } from '../worker-types.js';
 import type { SessionManager } from '../session-manager.js';
+
+type SessionManagerOptions = Parameters<typeof SessionManager.create>[0];
 import type {
   AskCurrentConversation,
   CurrentConversation,
@@ -69,7 +71,7 @@ export function installCurrentConversationHarness(): void {
   });
 }
 
-export async function setup(askImpl?: AskCurrentConversation, createdBy?: string, currentConversationTimeoutMs?: number) {
+export async function setup(askImpl?: AskCurrentConversation, createdBy?: string, currentConversationTimeoutMs?: number, extra: Partial<SessionManagerOptions> = {}) {
   const module = (await import(`../session-manager.js?v=current-conversation-${++importCounter}`)) as typeof import('../session-manager.js');
   const manager = await module.SessionManager.create({
     sessionRepository: h.sessionRepository,
@@ -95,6 +97,7 @@ export async function setup(askImpl?: AskCurrentConversation, createdBy?: string
       h.asked.push(question);
       return (askImpl ?? h.answer)(question);
     },
+    ...extra,
   });
   const session = await manager.createSession({
     type: 'worktree',
@@ -135,4 +138,38 @@ export const typedInto = (pty: MockPty) => pty.writtenData.join('');
 export async function until(condition: () => boolean) {
   for (let i = 0; i < 200 && !condition(); i++) await Bun.sleep(5);
   expect(condition()).toBe(true);
+}
+
+/**
+ * A manager whose poll timer is the test's: `tick()` runs one tick and resolves
+ * when its reads and saves are done. The answer is `h.answer`.
+ */
+export async function setupPolled(extra: Partial<SessionManagerOptions> = {}) {
+  const timers: { tick: () => Promise<void>; intervalMs: number; stopped: boolean }[] = [];
+  const base = await setup(undefined, undefined, undefined, {
+    startCurrentConversationPoll: (tick, intervalMs) => {
+      const timer = { tick, intervalMs, stopped: false };
+      timers.push(timer);
+      return () => {
+        timer.stopped = true;
+      };
+    },
+    ...extra,
+  });
+  const tick = () => {
+    expect(timers).toHaveLength(1);
+    return timers[0]!.tick();
+  };
+  return { ...base, timers, tick };
+}
+
+export function typeInto(manager: SessionManager, sessionId: string, workerId: string) {
+  expect(manager.writeWorkerInput(sessionId, workerId, 'x', 'human')).toBe(true);
+}
+
+export async function addWorker(manager: SessionManager, sessionId: string, type: 'agent' | 'terminal') {
+  const request = type === 'agent' ? ({ type, agentId: CLAUDE_CODE_AGENT_ID } as const) : ({ type } as const);
+  const created = await manager.createWorker(sessionId, request);
+  await settled(manager, sessionId);
+  return created!.id;
 }

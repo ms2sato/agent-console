@@ -166,6 +166,17 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
   loginShellSentinel?: string;
   /** Where this activation's Claude Code keeps its files, once read. Not persisted. */
   claudeConfigDir?: string;
+  /** What the poll of the current conversation remembers about this worker. Not persisted. */
+  conversationPoll?: {
+    /** A person's input at or after this time makes the worker due. */
+    readFrom?: number;
+    unknownReason?: string;
+    /** The id in memory could not be saved; the next tick saves it again. */
+    unsaved?: boolean;
+    /** `refused` or `unreadable` answers in a row since the input at `inputAt`. */
+    failures?: { count: number; inputAt: number };
+    warned: Set<string>;
+  };
   pendingCommand?: string;
   /**
    * Settles when the command has been typed into the shell (the post-sentinel

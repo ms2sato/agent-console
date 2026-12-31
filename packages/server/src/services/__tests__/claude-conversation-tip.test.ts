@@ -374,6 +374,29 @@ describe('resolveConversationTip', () => {
       expect(await check('a')).toMatchObject(moved('x'));
     });
 
+    describe('known limit: another worker stores only the conversation it cleared into', () => {
+      // This worker stores 'mine'. The other one had 'left', ran /clear (no link is written) and stores 'cleared'.
+      beforeEach(async () => {
+        await writtenAt('mine', '01');
+        await writtenAt('left', '02');
+        await writtenAt('cleared', '03');
+      });
+
+      it('refuses the silent worker without a record of its own', async () => {
+        expect(await check('mine', ['cleared'])).toMatchObject(moved('left'));
+      });
+
+      it('accepts it once it wrote an entry after the left conversation', async () => {
+        await writtenAt('mine', '04');
+        expect(await check('mine', ['cleared'])).toEqual(found('mine'));
+      });
+
+      it('accepts it once its running CLI has a record', async () => {
+        const unexplainedCheck = { otherStoredIds: ['cleared'], workerSpawnedAt: SPAWNED, cwd: '/wt/feature' };
+        expect(await resolve('mine', { liveSessionId: 'mine', unexplainedCheck })).toEqual(found('mine'));
+      });
+    });
+
     it('is not looked for when the server tracks the id itself', async () => {
       await writtenAt('a', '01');
       await writtenAt('cleared', '02');
