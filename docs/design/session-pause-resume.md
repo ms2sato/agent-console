@@ -638,7 +638,8 @@ The worker's in-memory [mid-turn notification queue](../glossary.md#mid-turn-not
 Known limits:
 
 - On `claude-sdk`, events carry the id of the newest pushed message before the CLI has consumed it: late output of an earlier turn, the reply of an injected `/compact` or a turn the CLI started itself can carry the new id. The row is then released early, and a crash before the CLI consumes the message loses it.
-- A stop requested while the notice's turn runs keeps the notice; a turn that ends by itself inside the grace period is told twice.
+- A stop keeps the notice only when it was requested before the notice was taken; a turn that then ends by itself inside the grace period is told twice.
+- A stop requested after the process has ended but before its output is read to the end is treated as a requested stop: the row is kept either way, but that exit is not counted toward the 3, and an event still unread does not take the notice.
 - A row the outbox gave up is counted by the per-session cap and can be evicted by it before a digest carries it.
 - Each busy refusal follows the embedded retry schedule (1, 5 and 30 minutes, then no timer). If a turn lasts longer than that and ends in a crash, no end of turn is reported, so the stored row waits for the next arrival for that worker, its next `ready`, a resume or a server restart. An unexpected exit does not by itself restart the worker to deliver it; a timed retry that is still armed does start it again when it fires.
 - The notices that are not stored are still lost by an overflow of the in-memory queue, a server restart or an unexpected exit.

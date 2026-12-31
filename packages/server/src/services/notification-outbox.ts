@@ -192,6 +192,11 @@ interface TypingHold {
 
 const keyOf = (sessionId: string, workerId: string): string => `${sessionId}\u0000${workerId}`;
 
+/** The outbox's own fields, added to a notification of any kind. */
+function withAddedFields<P extends PtyNotificationParams>(params: P, extra: Record<string, string>): P {
+  return { ...params, fields: { ...params.fields, ...extra } };
+}
+
 export class NotificationOutbox {
   private readonly chains = new Map<string, Promise<unknown>>();
   private readonly retries = new Map<string, RetryState>();
@@ -673,18 +678,14 @@ export class NotificationOutbox {
   /** A notification that waited a minute or more says so, and when it was queued. An existing `late` is kept. */
   private withLateMark(row: DeferredWorkerNotificationRecord, params: PtyNotificationParams): PtyNotificationParams {
     const waited = Date.now() - Date.parse(row.createdAt);
-    const fields = params.fields as Record<string, string>;
-    if (!(waited >= LATE_AFTER_MS) || 'late' in fields) return params;
-    // `fields` is a per-kind typed record (the cast goes through unknown for that reason); `late` and `queuedAt` are the outbox's own additions to any kind.
-    return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
+    if (!(waited >= LATE_AFTER_MS) || 'late' in params.fields) return params;
+    return withAddedFields(params, { late: 'true', queuedAt: row.createdAt });
   }
 
   /** A notice written before to a process that did not take it says so. An existing `redelivered` is kept. */
   private withRedeliveredMark(owner: OwnedRow, params: PtyNotificationParams): PtyNotificationParams {
-    const fields = params.fields as Record<string, string>;
-    if (!owner.writtenNotTaken || 'redelivered' in fields) return params;
-    // The cast goes through unknown for the reason given in `withLateMark`.
-    return { ...params, fields: { ...fields, redelivered: 'true' } } as unknown as PtyNotificationParams;
+    if (!owner.writtenNotTaken || 'redelivered' in params.fields) return params;
+    return withAddedFields(params, { redelivered: 'true' });
   }
 
   /**
