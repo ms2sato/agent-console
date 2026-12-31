@@ -29,6 +29,8 @@ import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mo
 import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
 import type { CallerCommandContext } from '../services/caller-command-execution.js';
 
+const insertDeferred = SqliteDeferredWorkerNotificationRepository.prototype.insert;
+
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => {
@@ -824,13 +826,13 @@ describe('AppContext', () => {
       );
       expect(await sessionManager.resumeSession('late-tick-session')).not.toBeNull();
       const gate = createDeferred<void>();
-      const insert = SqliteDeferredWorkerNotificationRepository.prototype.insert;
+      expect(SqliteDeferredWorkerNotificationRepository.prototype.insert).toBe(insertDeferred);
       let inserting = false;
       const insertSpy = spyOn(SqliteDeferredWorkerNotificationRepository.prototype, 'insert').mockImplementation(
         async function (this: SqliteDeferredWorkerNotificationRepository, ...args) {
           inserting = true;
           await gate.promise;
-          return insert.apply(this, args);
+          return insertDeferred.apply(this, args);
         },
       );
       const deliverSpy = jest.spyOn(sessionManager, 'deliverWorkerNotification');
@@ -853,6 +855,7 @@ describe('AppContext', () => {
           gate.resolve();
           await deliverSpy.mock.results[0]!.value;
           insertSpy.mockRestore();
+          expect(SqliteDeferredWorkerNotificationRepository.prototype.insert).toBe(insertDeferred);
         },
       };
     }
@@ -870,7 +873,21 @@ describe('AppContext', () => {
       expect(await sources()).toEqual([]);
     });
 
-    // Without the shutdown check in the timer callback this fails.
+    // With "the server is stopping" deciding instead of "this timer was deleted", this fails.
+    it('leaves no waiting tick of a timer deleted before the timers were disposed', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      timerManager.deleteTimer(timerId);
+      timerManager.disposeAll();
+
+      await finish();
+
+      for (let i = 0; i < 100 && (await sources()).length > 0; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([]);
+    });
+
+    // With a missing timer alone deciding, this fails.
     it('keeps the waiting tick of an interval timer whose delivery returns after the timers were disposed', async () => {
       const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
       timerManager.disposeAll();

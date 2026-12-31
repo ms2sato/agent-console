@@ -284,14 +284,17 @@ describe('TimerManager', () => {
   });
 
   describe('disposeAll', () => {
-    it('reports disposed only afterwards, not for a single deleted timer', () => {
-      const timer = manager.createTimer({ sessionId: 'session-1', workerId: 'worker-1', intervalSeconds: 60, action: 'a' });
-      manager.deleteTimer(timer.id);
-      expect(manager.isDisposed()).toBe(false);
+    it('tells a deleted timer from one it only dropped', () => {
+      const params = { sessionId: 'session-1', workerId: 'worker-1', intervalSeconds: 60, action: 'a' };
+      const deleted = manager.createTimer(params);
+      const kept = manager.createTimer(params);
+      manager.deleteTimer(deleted.id);
+      expect(manager.isDeleted(kept.id)).toBe(false);
 
       manager.disposeAll();
 
-      expect(manager.isDisposed()).toBe(true);
+      expect(manager.isDeleted(deleted.id)).toBe(true);
+      expect(manager.isDeleted(kept.id)).toBe(false);
     });
 
     it('should clear all timers', () => {

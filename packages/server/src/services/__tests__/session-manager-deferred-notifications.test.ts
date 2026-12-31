@@ -40,6 +40,7 @@ import {
 } from '../session-manager.js';
 import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
 import { sendConversionMessage } from '../conversion-message-queue.js';
+import type { EnsureMemoryDirFn } from '../../lib/memory-dir.js';
 import type { NotificationOutbox } from '../notification-outbox.js';
 import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
@@ -143,7 +144,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
    * repository (default over `db`), so the foreign keys are the production ones.
    * The pause command hook stays pending until `resolveHook` when `holdPause`.
    */
-  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig> } = {}) {
+  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; ensureMemoryDirFn?: EnsureMemoryDirFn } = {}) {
     let resolveHook: (result: HookResult) => void = () => {};
     const executeHookCommand = mock<ExecuteHookCommand>(
       () => (opts.holdPause ? new Promise<HookResult>((resolve) => { resolveHook = resolve; }) : Promise.resolve({ success: true })),
@@ -168,6 +169,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       }),
       executeHookCommand,
       readiness: { ...TEST_READINESS, ...opts.readiness },
+      ensureMemoryDirFn: opts.ensureMemoryDirFn,
     });
     return { manager, executeHookCommand, resolveHook: (r: HookResult = { success: true }) => resolveHook(r) };
   }
@@ -1270,8 +1272,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
   describe('notices recorded while a pause is in flight', () => {
     const written = () => ptyFactory.instances.flatMap((p) => p.writtenData).join('');
     const countOf = (needle: string) => written().split(needle).length - 1;
-    const outboxOf = (manager: SessionManager) =>
-      (manager as unknown as { notificationOutbox: NotificationOutbox }).notificationOutbox;
+    const outboxOf = (manager: SessionManager): NotificationOutbox => manager['notificationOutbox']!;
     type Send = (workerId: string, file: string) => Promise<void>;
 
     /** The real repository, with every insert held until `release`. */
@@ -1402,23 +1403,27 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect(countOf('path=/messages/kept.md')).toBe(1);
     });
 
-    // The attempt is the outbox's delivery to the worker, here one that does not come back.
+    // The delivery in flight starts the dormant worker, and the start never gets its memory directory.
     it('records the notice while a delivery to the same worker is still in flight', async () => {
-      const { manager, executeHookCommand, resolveHook } = await setup({ holdPause: true });
-      const session = await createSession(manager, 'embedded');
+      let finishStart!: () => void;
+      const starting = new Promise<undefined>((resolve) => { finishStart = () => resolve(undefined); });
+      const ensureMemoryDirFn = mock<EnsureMemoryDirFn>(() => starting);
+      const { manager, executeHookCommand, resolveHook } = await setup({ holdPause: true, ensureMemoryDirFn });
+      // A start needs an owner to mint its MCP token for.
+      const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(9601, 'starting-owner', '/home/starting-owner');
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'owned', embeddedAgentId: EMBEDDED_DEF.id },
+        { createdBy: owner.id },
+      );
       const embedded = workerOfType(session, 'embedded-agent');
-      let finishAttempt!: () => void;
-      const attempting = new Promise<{ ok: true }>((resolve) => { finishAttempt = () => resolve({ ok: true }); });
-      const attempt = spyOn(manager as unknown as { attemptLiveDelivery: () => Promise<{ ok: true }> }, 'attemptLiveDelivery')
-        .mockImplementation(() => attempting);
       let bound: ReturnType<typeof setTimeout> | undefined;
       try {
         const first = manager.deliverWorkerNotification(session.id, embedded.id, messageParams('/messages/busy.md'));
-        await until(() => attempt.mock.calls.length === 1);
+        await until(() => ensureMemoryDirFn.mock.calls.length === 1);
         const { pause } = await holdPausing(manager, executeHookCommand, session.id);
 
         const during = manager.deliverWorkerNotification(session.id, embedded.id, messageParams('/messages/during.md'));
-        // The bound only ends a call that is stuck behind the attempt.
+        // The bound only ends a call that is stuck behind the delivery.
         const answered = await Promise.race([
           during,
           new Promise<'blocked'>((resolve) => { bound = setTimeout(() => resolve('blocked'), 1000); }),
@@ -1426,15 +1431,15 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
         expect(answered).toEqual({ ok: true, deferred: 'paused' });
         expect((await rowsOf(session.id)).map((r) => r.paramsJson).join()).toContain('/messages/during.md');
-        finishAttempt();
+        // Released while the pause is in flight, so the start is refused and nothing is spawned.
+        finishStart();
         await first;
         resolveHook();
         await pause;
       } finally {
         clearTimeout(bound);
-        finishAttempt();
+        finishStart();
         resolveHook();
-        attempt.mockRestore();
       }
     });
 

@@ -748,7 +748,7 @@ export async function createAppContext(
       }
       // An interval timer deleted while this tick was on its way: what the tick recorded goes with it. At
       // shutdown the timer is not deleted (it is restored at the next start), so its tick stays.
-      if (timer.kind !== 'once' && !timerManager.isDisposed() && !timerManager.getTimer(timer.id)) {
+      if (timer.kind !== 'once' && timerManager.isDeleted(timer.id)) {
         try {
           await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timer.id}`);
         } catch (err) {
