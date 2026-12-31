@@ -83,7 +83,8 @@ describe('review-queue PTY nudges: exact bytes', () => {
   /** The text is typed before the response; the Enter follows. */
   async function expectTyped(text: string) {
     expect(pty.writtenData.slice(from)).toEqual([text]);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    // Wait for the Enter itself: a fixed pause close to its delay loses on a loaded host.
+    for (let i = 0; i < 400 && pty.writtenData.length < from + 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(pty.writtenData.slice(from)).toEqual([text, '\r']);
   }
 

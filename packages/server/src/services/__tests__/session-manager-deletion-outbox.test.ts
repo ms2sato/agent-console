@@ -93,6 +93,8 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
       notificationEnter: TEST_NOTIFICATION_ENTER,
+      // The production quiet time (2 s) is longer than these tests wait for a row to go.
+      notificationIdleGate: { quietMs: 50 },
       sessionRepository,
       db: getDatabase(),
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
