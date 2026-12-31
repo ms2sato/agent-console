@@ -240,6 +240,15 @@ describe('SessionValidationService', () => {
     });
   }
 
+  it('gives no finding when stat fails with ELOOP, and warns with id and code only', async () => {
+    failFs('stat', WT_A, 'ELOOP');
+    const service = await createService([worktreeSession('a', WT_A, 'feature/a')]);
+    const response = await service.validateAllSessions();
+
+    expect(issueTypes(response.results[0])).toEqual([]);
+    expect(warnedFields()).toEqual([{ sessionId: 'a', code: 'ELOOP' }]);
+  });
+
   it('gives no finding when stat fails with EACCES, and warns with id and code only', async () => {
     failFs('stat', WT_A, 'EACCES');
     const service = await createService([worktreeSession('a', WT_A, 'feature/a')]);

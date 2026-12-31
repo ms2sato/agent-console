@@ -4,9 +4,8 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { PersistedSession, PersistedWorker } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
-import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
-import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { InvalidSessionDataScopeError, resolveSessionScopePayload } from '../lib/session-data-path.js';
+import type { FolderChecker } from '../lib/folder-check.js';
 import type { JobQueue } from '../jobs/index.js';
 import { JOB_TYPES } from '../jobs/index.js';
 import { getConfigDir } from '../lib/config.js';
@@ -40,12 +39,6 @@ const SWEEP_ORPHAN_PROCESSES_TIMEOUT_MS = 20_000;
 /** Callback to check if a session is already loaded in memory. */
 type SessionInMemoryChecker = (id: string) => boolean;
 
-/** Callback to check if a filesystem path exists. */
-type PathExistsChecker = (path: string) => Promise<boolean>;
-
-/** Callback to resolve a SessionDataPathResolver for a persisted session. */
-type PersistedSessionPathResolverFactory = (persisted: PersistedSession) => SessionDataPathResolver;
-
 /** Callback to compute a session's base directory; throws `InvalidSessionDataScopeError` on invalid metadata. */
 type PersistedSessionBaseDirFactory = (persisted: PersistedSession) => string;
 
@@ -75,16 +68,14 @@ function withoutPid(worker: PersistedWorker): PersistedWorker {
 
 interface SessionInitializationDeps {
   sessionRepository: SessionRepository;
-  pathExists: PathExistsChecker;
+  checkFolder: FolderChecker;
   isSessionInMemory: SessionInMemoryChecker;
-  workerOutputFileManager: WorkerOutputFileManager;
   jobQueue: JobQueue | null;
   /**
    * Handle the orphan-session cleanup enqueue and the row delete share a
    * transaction on. Absent: the two writes run separately, as before.
    */
   db?: Kysely<Database> | null;
-  getPathResolverForPersistedSession: PersistedSessionPathResolverFactory;
   /** Pure base-dir computation. Used by the orphan detector — throws on invalid metadata. */
   baseDirForPersistedSession: PersistedSessionBaseDirFactory;
   getServerPid: () => number;
@@ -139,7 +130,7 @@ export class SessionInitializationService {
    *      as `recoveryState='orphaned'`.
    *   2. Emit a one-time fragmentation report (informational only).
    *   3. Run the existing session initialization (kill dead-server workers,
-   *      remove sessions whose locationPath is gone, prepare auto-resume).
+   *      pause sessions whose folder is not visible, prepare auto-resume).
    *   4. Clean up orphan processes from other dead servers.
    *
    * Steps 3 and 4 follow one decision about whether the stored pids belong to
@@ -335,7 +326,8 @@ export class SessionInitializationService {
    * Sessions owned by other live servers are left untouched.
    * When the stored pids are from another run's world, `serverPid` is ignored
    * and no worker pid is signalled.
-   * Sessions whose locationPath no longer exists are removed as orphans.
+   * A session whose folder check is not `ok` is saved as paused, never
+   * deleted: the folder may only be unavailable for the moment.
    *
    * @returns Session IDs that should be auto-resumed (were active before server died).
    */
@@ -345,11 +337,10 @@ export class SessionInitializationService {
     const stalePids = storedPidsAreStale(run.world);
     const currentServerPid = this.deps.getServerPid();
     const sessionsToSave: PersistedSession[] = [];
-    const orphanSessions: PersistedSession[] = [];
     const autoResumeSessionIds: string[] = [];
     let killedWorkerCount = 0;
     let sweptProcessCount = 0;
-    let pathNotFoundCount = 0;
+    let pausedAtStartCount = 0;
 
     for (const session of persistedSessions) {
       // Skip if already in memory (shouldn't happen, but safety check)
@@ -388,16 +379,8 @@ export class SessionInitializationService {
         continue;
       }
 
-      // serverPid is dead or missing - validate path before inheriting
-      // Validate that locationPath still exists before inheriting session
-      const pathExistsResult = await this.deps.pathExists(session.locationPath);
-      if (!pathExistsResult) {
-        logger.warn({ sessionId: session.id, locationPath: session.locationPath },
-          'Session path no longer exists, marking as orphan');
-        orphanSessions.push(session);
-        pathNotFoundCount++;
-        continue;
-      }
+      // serverPid is dead or missing: this server inherits the session.
+      const folder = await this.deps.checkFolder(session.locationPath);
 
       // Kill any orphan worker processes first
       if (!stalePids) {
@@ -419,6 +402,21 @@ export class SessionInitializationService {
         { sweepImpl: this.deps.sweepOrphanProcessesImpl },
       );
 
+      if (folder.outcome !== 'ok') {
+        logger.warn(
+          { event: 'session_paused_at_start', sessionId: session.id, outcome: folder.outcome, code: folder.code },
+          'Session folder is not available; session saved as paused',
+        );
+        sessionsToSave.push({
+          ...session,
+          serverPid: null,
+          pausedAt: new Date().toISOString(),
+          workers: session.workers.map(withoutPid),
+        });
+        pausedAtStartCount++;
+        continue;
+      }
+
       // Save with serverPid=null but pausedAt=undefined to indicate auto-resume target
       const { pausedAt: _removed, ...sessionWithoutPausedAt } = session;
       sessionsToSave.push({
@@ -430,36 +428,6 @@ export class SessionInitializationService {
         ...(stalePids && { workers: session.workers.map(withoutPid) }),
       });
       autoResumeSessionIds.push(session.id);
-    }
-
-    // Delete orphan sessions (path no longer exists).
-    // Note: the "orphan" term here refers to sessions whose locationPath is
-    // gone — NOT the `recoveryState='orphaned'` lifecycle state (which is
-    // preserved above, not deleted).
-    for (const orphan of orphanSessions) {
-      // Output-file cleanup requires a valid scope. Skip silently when missing.
-      let resolver: SessionDataPathResolver | null = null;
-      try {
-        resolver = this.deps.getPathResolverForPersistedSession(orphan);
-      } catch {
-        resolver = null;
-      }
-      if (resolver) {
-        try {
-          await this.deps.workerOutputFileManager.deleteSessionOutputs(orphan.id, resolver);
-        } catch (error) {
-          logger.error({ sessionId: orphan.id, err: error }, 'Failed to delete worker output files for orphan session');
-        }
-      } else {
-        logger.warn({ sessionId: orphan.id }, 'No resolver for orphan session; skipping output-file cleanup');
-      }
-      // Delete from database
-      try {
-        await this.deps.sessionRepository.delete(orphan.id);
-        logger.info({ sessionId: orphan.id }, 'Removed orphan session with non-existent path');
-      } catch (error) {
-        logger.error({ sessionId: orphan.id, err: error }, 'Failed to delete orphan session from database');
-      }
     }
 
     // Save sessions individually (dead-server sessions prepared for auto-resume,
@@ -474,7 +442,7 @@ export class SessionInitializationService {
       autoResumeSessions: autoResumeSessionIds.length,
       killedWorkerProcesses: killedWorkerCount,
       sweptOrphanProcesses: sweptProcessCount,
-      removedOrphanSessions: pathNotFoundCount,
+      sessionsPausedAtStart: pausedAtStartCount,
       serverPid: currentServerPid,
     }, 'Initialized sessions from persistence');
 

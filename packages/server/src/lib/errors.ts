@@ -88,6 +88,27 @@ export class SessionOrphanedError extends ApiError {
 }
 
 /**
+ * 409 Conflict - The session's folder is not there, or could not be read, so it
+ * cannot be resumed. The session stays as it is.
+ */
+export class SessionFolderUnavailableError extends ApiError {
+  constructor(
+    public readonly outcome: 'missing' | 'unknown',
+    /** The filesystem error code, when the check raised one. */
+    public readonly fsCode?: string,
+  ) {
+    super(
+      outcome === 'missing'
+        ? "This session's folder was not found. Put it back, then resume again."
+        : `This session's folder could not be read (${fsCode ?? 'unknown error'}). Fix the access, then resume again.`,
+      409,
+      outcome === 'missing' ? 'session_folder_missing' : 'session_folder_unreadable',
+    );
+    this.name = 'SessionFolderUnavailableError';
+  }
+}
+
+/**
  * 409 Conflict - The session's owner is already a registered shared account,
  * so there is nothing to convert. Distinct code so a client can tell it from a
  * lost conversion race.

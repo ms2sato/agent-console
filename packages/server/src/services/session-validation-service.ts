@@ -9,15 +9,13 @@ import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/session-repository.js';
 import { listLocalBranchesOrThrow } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
+import { checkFolder, classifyFsError, type FolderCheck } from '../lib/folder-check.js';
 
 const logger = createLogger('session-validation');
 
 interface RepositoryLookup {
   getRepository(id: string): { path: string } | undefined;
 }
-
-/** Outcome of a file system check; `unknown` means the check could not run. */
-type CheckOutcome = 'ok' | 'missing' | 'unknown';
 
 /** Branch reads shared by the sessions of one validation run, per repository. */
 type BranchReads = Map<string, { branches: string[] | null; sessionCount: number }>;
@@ -122,32 +120,25 @@ export class SessionValidationService {
     return this.buildResult(session, issues);
   }
 
-  private async checkDirectory(session: PersistedSession): Promise<CheckOutcome> {
-    try {
-      const stat = await fs.stat(session.locationPath);
-      return stat.isDirectory() ? 'ok' : 'missing';
-    } catch (error) {
-      return this.classifyFsError(error, session.id);
-    }
+  private async checkDirectory(session: PersistedSession): Promise<FolderCheck['outcome']> {
+    return this.report(await checkFolder(session.locationPath), session.id);
   }
 
-  private async checkGitEntry(session: PersistedSession): Promise<CheckOutcome> {
+  private async checkGitEntry(session: PersistedSession): Promise<FolderCheck['outcome']> {
     try {
       // .git is a directory in a regular repository and a file in a worktree
       await fs.access(path.join(session.locationPath, '.git'));
       return 'ok';
     } catch (error) {
-      return this.classifyFsError(error, session.id);
+      return this.report(classifyFsError(error), session.id);
     }
   }
 
-  private classifyFsError(error: unknown, sessionId: string): CheckOutcome {
-    const code = error instanceof Error && 'code' in error ? error.code : undefined;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return 'missing';
+  private report(check: FolderCheck, sessionId: string): FolderCheck['outcome'] {
+    if (check.outcome === 'unknown') {
+      logger.warn({ sessionId, code: check.code }, 'Could not check the session directory');
     }
-    logger.warn({ sessionId, code }, 'Could not check the session directory');
-    return 'unknown';
+    return check.outcome;
   }
 
   /** Read in the source repository, never in the session's worktree. `null` means unreadable. */

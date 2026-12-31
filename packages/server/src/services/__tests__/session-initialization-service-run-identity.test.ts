@@ -5,7 +5,6 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, type Mock } from 'bun:test';
 import type { PersistedSession, PersistedWorker } from '../../repositories/persisted-types.js';
 import type { SessionRepository } from '../../repositories/index.js';
-import type { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import type { JobQueue } from '../../jobs/index.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import {
@@ -21,7 +20,7 @@ import {
   buildPersistedFileViewerWorker,
 } from '../../__tests__/utils/build-test-data.js';
 import { rootLogger } from '../../lib/logger.js';
-import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
+import type { FolderCheck } from '../../lib/folder-check.js';
 import { SessionInitializationService } from '../session-initialization-service.js';
 
 const SERVER_PID = 500;
@@ -59,6 +58,7 @@ async function start(
   files: Files,
   platform: NodeJS.Platform = 'linux',
   save?: SessionRepository['save'],
+  folder: FolderCheck = { outcome: 'ok' },
 ) {
   const stored = new Map(sessions.map((s) => [s.id, s]));
   const swept: string[] = [];
@@ -68,11 +68,9 @@ async function start(
       save: save ?? (async (s: PersistedSession) => void stored.set(s.id, s)),
       delete: async (id: string) => void stored.delete(id),
     } as Partial<SessionRepository> as SessionRepository,
-    pathExists: async () => true,
+    checkFolder: async () => folder,
     isSessionInMemory: () => false,
-    workerOutputFileManager: {} as Partial<WorkerOutputFileManager> as WorkerOutputFileManager,
     jobQueue: { enqueue: async () => 'job' } as Partial<JobQueue> as JobQueue,
-    getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
     baseDirForPersistedSession: () => '/test/config/_quick',
     getServerPid: () => SERVER_PID,
     resolveSpawnUsername: async () => 'test-server-user',
@@ -284,6 +282,26 @@ describe('worker pids of sessions saved for resume', () => {
   }
 });
 
+describe('a session whose folder is missing', () => {
+  for (const [label, record, killed] of [
+    ['in the same run world: signals the stored worker pid', FAKE_IDENTITY, [WORKER_PID]],
+    ['with stale pids: signals nothing', undefined, []],
+  ] as const) {
+    it(`${label}, sweeps once and drops the pids`, async () => {
+      const files = liveFiles();
+      if (record) files.writeRecorded(record);
+
+      const { resumed, swept, stored } = await start([session()], files, 'linux', undefined, { outcome: 'missing' });
+
+      expect(mockProcess.getKilledPids()).toEqual([...killed]);
+      expect(swept).toEqual(['s1']);
+      expect(resumed).toEqual([]);
+      expect(stored.get('s1')!.serverPid).toBeNull();
+      expect(stored.get('s1')!.workers.map((w) => (w.type === 'agent' ? w.pid : undefined))).toEqual([null]);
+    });
+  }
+});
+
 describe('stored pids from another run', () => {
   for (const [label, record, reason] of [
     ['a different run record', JSON.stringify({ identity: { ...FAKE_IDENTITY, initStartTime: 9 } }), 'run-identity-changed'],
@@ -319,11 +337,9 @@ describe('stored pids from another run', () => {
         save: async () => {},
         delete: async (id: string) => void deleted.push(id),
       } as Partial<SessionRepository> as SessionRepository,
-      pathExists: async () => true,
+      checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      workerOutputFileManager: {} as Partial<WorkerOutputFileManager> as WorkerOutputFileManager,
       jobQueue: { enqueue: async () => 'job' } as Partial<JobQueue> as JobQueue,
-      getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => SERVER_PID,
       resolveSpawnUsername: async () => 'test-server-user',
