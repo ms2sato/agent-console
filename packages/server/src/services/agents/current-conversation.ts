@@ -25,6 +25,8 @@ export interface CurrentConversationQuestion {
   repositoryEnvVars: Record<string, string>;
   /** The worker itself: its configuration directory is kept on it once read. */
   worker: { claudeConfigDir?: string };
+  /** Asked before a failed record read is logged, by a caller that asks repeatedly. */
+  shouldWarn?: (reason: string) => boolean;
 }
 
 export type CurrentConversation =
@@ -37,6 +39,11 @@ export type CurrentConversation =
 
 /** Never rejects. */
 export type AskCurrentConversation = (question: CurrentConversationQuestion) => Promise<CurrentConversation>;
+
+/** Whether an agent's worker can be asked. For any other, nothing is looked up to build a question. */
+export function supportsCurrentConversation(agentId: string): boolean {
+  return agentId === CLAUDE_CODE_AGENT_ID;
+}
 
 /** The reader of a composition that wires none. */
 export const unsupportedCurrentConversation: AskCurrentConversation = async () => ({
@@ -66,7 +73,7 @@ export function createCurrentConversationReader(deps: CurrentConversationDeps): 
   const timeoutMs = deps.timeoutMs ?? ANSWER_TIMEOUT_MS;
 
   const askClaudeCode = async (question: CurrentConversationQuestion): Promise<CurrentConversation> => {
-    const { sessionId, username, cwd, ptyPid, repositoryEnvVars, worker } = question;
+    const { sessionId, username, cwd, ptyPid, repositoryEnvVars, worker, shouldWarn } = question;
     let configDir = worker.claudeConfigDir;
     if (configDir === undefined) {
       const read = await readAgentWorkerConfigDir({
@@ -89,6 +96,7 @@ export function createCurrentConversationReader(deps: CurrentConversationDeps): 
       configDir,
       timeoutMs,
       runAsUserImpl: deps.runAsUserImpl,
+      shouldWarn,
     });
     switch (record.kind) {
       case 'live':
@@ -109,7 +117,7 @@ export function createCurrentConversationReader(deps: CurrentConversationDeps): 
   };
 
   return async (question) => {
-    if (question.agentId !== CLAUDE_CODE_AGENT_ID) return { kind: 'unknown', reason: 'unsupported' };
+    if (!supportsCurrentConversation(question.agentId)) return { kind: 'unknown', reason: 'unsupported' };
     try {
       return await raceWithTimeout(askClaudeCode(question), timeoutMs, 'timed out');
     } catch (err) {

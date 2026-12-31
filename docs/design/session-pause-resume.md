@@ -397,7 +397,24 @@ A CLI can leave the conversation it was started with (`/clear`, `/resume`), and 
 | Pause inside an ownership conversion | not asked, the conversion reads by itself | as the conversion writes it |
 | Restart that continues the conversation | before the stop | the current one if known, carried to the new worker |
 | Restart to a new conversation or another agent | no | as that restart sets it |
+| While running | every 60 s, each agent worker with a terminal that a person typed into | the current one if known |
 | Server shutdown, start, resume | no | the stored one |
+
+Known limit: the asked id can make [a conversion be refused](shared-orchestrator-session.md#converting-a-personal-session-to-a-shared-session) in a session with two agents in one folder.
+
+A restart of the server does not ask, so what it brings back is the last answer. The question is also asked while workers run: one server-wide 60 s timer, started after the server start has restored the sessions and stopped on dispose. Each tick asks, one at a time, the agent workers that had a person's input after the start of their last such read; a tick still running is not started again.
+
+1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing or being deleted, or whose lifecycle lock is held (resume, conversion, prepare, parameters, deletion). The read holds nothing a pause waits for: a pause during a read asks its own question. An answer is also dropped when the worker's stored id changed during the read.
+2. An unknown answer is logged only when the worker's reason changes; a known answer resets that. Pause and restart log every unknown answer.
+3. The line carries the reason only, not which part of the question failed.
+4. Only the timer's reads count as a worker's last read, and only they limit the warning of a failed record read to once per worker and reason until a read succeeds.
+5. An agent that cannot be asked is recognised before the question is built (no user name or environment is looked up), for pause and restart too. It is not due again until the next input.
+6. An input 5 s or less before a read starts keeps the worker due for the next tick. So does a dropped answer, and so does a `refused` or `unreadable` one until the third in a row with no new input: the worker is then not due until the next input. Pause and restart ask every time. A save that fails is repeated at the next tick, without asking again.
+7. An input during a read keeps the worker due.
+
+Known limit: a restart or crash of the server within 60 s after `/clear` or `/resume` still brings the old conversation back.
+
+Known limit: an agent that changes its conversation without a person's input is not noticed until the next input. None is known: `/compact` and automatic compaction keep the id.
 
 Known limit: when the CLI ends by itself between the question and the answer, nothing is written.
 
@@ -405,7 +422,7 @@ Known limit: at a pause no terminal is stopped until every agent has answered. I
 
 Known limit: a pause inside an ownership conversion that joins a person's pause already in flight does ask, because it is that pause; a person's pause that joins a conversion's does not.
 
-Only the built-in Claude Code agent can answer; custom agents keep the stored id, as before. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
+Known limit: only the built-in Claude Code agent can answer (an agent without an implementation); custom agents keep the stored id, as before. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
 
 #### Pausing is a state
 

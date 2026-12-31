@@ -36,6 +36,7 @@ import { WorkerManager, nullIfSuperseded, type AgentExit, type InputOrigin } fro
 import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
 import { raceWithTimeout } from '../lib/race-with-timeout.js';
 import {
+  supportsCurrentConversation,
   unsupportedCurrentConversation,
   type AskCurrentConversation,
   type CurrentConversation,
@@ -163,6 +164,7 @@ import {
   validateTerminalAgentParameters,
   type TerminalAgentParameterPatch,
 } from './terminal-agent-model-params.js';
+import { CurrentConversationPoll, type StartCurrentConversationPoll } from './current-conversation-poll.js';
 import { registerLiveSessionManager, unregisterLiveSessionManager } from './live-session-managers.js';
 
 /**
@@ -453,6 +455,10 @@ interface SessionManagerOptions {
   askCurrentConversation?: AskCurrentConversation;
   /** Bound of building that question and getting its answer; production uses the default. */
   currentConversationTimeoutMs?: number;
+  /** How often running workers are asked; production uses the default. */
+  currentConversationPollIntervalMs?: number;
+  /** Test seam for that timer. */
+  startCurrentConversationPoll?: StartCurrentConversationPoll;
   /**
    * Test seam for the SESSION_ID marker orphan-process sweep. Defaults to
    * the real `sweepOrphanProcesses`. Threaded through
@@ -619,6 +625,7 @@ export class SessionManager {
   private readonly askConversationExistence: AskConversationExistence;
   private readonly askCurrentConversation: AskCurrentConversation;
   private readonly currentConversationTimeoutMs: number;
+  private readonly currentConversationPoll: CurrentConversationPoll<InternalSession>;
   private pathExists: (path: string) => Promise<boolean>;
   private checkFolder: FolderChecker;
   private sessionRepository: SessionRepository;
@@ -688,6 +695,8 @@ export class SessionManager {
     const manager = new SessionManager(options);
     registerLiveSessionManager(manager);
     await manager.initialize();
+    // Only now: a tick must not meet the sessions the server start is still restoring.
+    manager.currentConversationPoll.start();
     return manager;
   }
 
@@ -735,6 +744,15 @@ export class SessionManager {
     this.askConversationExistence = options.askConversationExistence ?? unknownConversationExistence;
     this.askCurrentConversation = options.askCurrentConversation ?? unsupportedCurrentConversation;
     this.currentConversationTimeoutMs = options.currentConversationTimeoutMs ?? CURRENT_CONVERSATION_TIMEOUT_MS;
+    this.currentConversationPoll = new CurrentConversationPoll<InternalSession>({
+      sessions: () => this.sessions.values(),
+      mayRead: (session, worker) => worker.pty !== null && this.mayPoll(session, worker, worker.pty),
+      maySave: (session, worker) => this.mayPollSave(session, worker),
+      read: (session, worker, shouldWarn) => this.adoptCurrentConversation(session, worker, 'poll', shouldWarn),
+      save: (session, worker) => this.saveAdoptedConversation(session, worker),
+      intervalMs: options.currentConversationPollIntervalMs,
+      startTimer: options.startCurrentConversationPoll,
+    });
     this.workerManager = new WorkerManager(
       userMode,
       agentManager,
@@ -978,7 +996,9 @@ export class SessionManager {
       pathExists: this.pathExists,
       getSession: (id) => this.sessions.get(id),
       persistSession: (session, executor) => this.persistSession(session, executor),
-      adoptCurrentConversation: (session, worker) => this.adoptCurrentConversation(session, worker, 'restart'),
+      adoptCurrentConversation: async (session, worker) => {
+        await this.adoptCurrentConversation(session, worker, 'restart');
+      },
       saveGate: this.sessionSaveGate,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       toPublicSession: (session) => this.toPublicSession(session),
@@ -1075,7 +1095,9 @@ export class SessionManager {
     });
 
     this.sessionPauseResumeService = new SessionPauseResumeService({
-      adoptCurrentConversation: (session, worker) => this.adoptCurrentConversation(session, worker, 'pause'),
+      adoptCurrentConversation: async (session, worker) => {
+        await this.adoptCurrentConversation(session, worker, 'pause');
+      },
       getSession: (id) => this.sessions.get(id),
       // The resumed object is live before its workers are up and before the flush ran: the outbox stays
       // away until then, so that nothing is typed into a worker that is not ready.
@@ -1401,16 +1423,22 @@ export class SessionManager {
    * worker's conversation id. The only writer of an asked id. Never rejects.
    *
    * `trigger` `'pause'` is the pause's own question: it is applied while the
-   * session is pausing, and the pause's save carries it.
+   * session is pausing, and the pause's save carries it. The `'poll'` answer is
+   * dropped (null) when the session may no longer be polled; it logs its own
+   * unknown answers.
    */
   private async adoptCurrentConversation(
     session: InternalSession,
     worker: InternalAgentWorker,
-    trigger: 'pause' | 'restart',
-  ): Promise<void> {
+    trigger: 'pause' | 'restart' | 'poll',
+    shouldWarn?: (reason: string) => boolean,
+  ): Promise<CurrentConversation | null> {
     const pty = worker.pty;
-    if (!pty) return;
+    if (!pty) return null;
+    // Before the question is built: that resolves the user name and the environment.
+    if (!supportsCurrentConversation(worker.agentId)) return { kind: 'unknown', reason: 'unsupported' };
     const context = { sessionId: session.id, workerId: worker.id };
+    const storedAtStart = worker.sdkSessionId;
     // The bound covers the lookups and the question only: what writes runs after
     // it, so an answer that comes late is never applied.
     const build = async (): Promise<CurrentConversation> =>
@@ -1422,6 +1450,7 @@ export class SessionManager {
         ptyPid: pty.pid,
         repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
         worker,
+        shouldWarn,
       });
     const answer = await raceWithTimeout(build(), this.currentConversationTimeoutMs, 'timed out').catch(
       (err: unknown): CurrentConversation => ({
@@ -1430,25 +1459,56 @@ export class SessionManager {
         detail: err instanceof Error ? err.message : String(err),
       }),
     );
+    // A poll's answer is older than an id stored while it was read, by a restart's own question.
+    if (trigger === 'poll' && (worker.sdkSessionId !== storedAtStart || !this.mayPoll(session, worker, pty))) return null;
     if (answer.kind === 'unknown') {
       // An agent that cannot be asked is the ordinary case.
-      if (answer.reason !== 'unsupported') {
+      if (trigger !== 'poll' && answer.reason !== 'unsupported') {
         logger.info({ ...context, reason: answer.reason }, 'The current conversation is unknown');
       }
-      return;
+      return answer;
     }
 
     // No await between these checks and the assignment.
-    if (answer.id === worker.sdkSessionId || isFreshStartSdkSessionId(worker.sdkSessionId)) return;
-    if (this.sessions.get(session.id)?.workers.get(worker.id) !== worker || worker.pty !== pty) return;
-    if (this.isDeleting(session.id)) return;
-    if (trigger !== 'pause' && this.isPausing(session.id)) return;
+    if (answer.id === worker.sdkSessionId || isFreshStartSdkSessionId(worker.sdkSessionId)) return answer;
+    if (this.sessions.get(session.id)?.workers.get(worker.id) !== worker || worker.pty !== pty) return null;
+    if (this.isDeleting(session.id)) return null;
+    if (trigger !== 'pause' && this.isPausing(session.id)) return null;
     worker.sdkSessionId = answer.id;
 
-    if (trigger === 'pause') return;
+    if (trigger === 'pause') return answer;
+    await this.saveAdoptedConversation(session, worker);
+    return answer;
+  }
+
+  /** Save the session for an adopted id; a failure is remembered for the poll to repeat. Never rejects. */
+  private async saveAdoptedConversation(session: InternalSession, worker: InternalAgentWorker): Promise<void> {
+    let failed = false;
     await this.persistSession(session).catch((err: unknown) => {
-      logger.warn({ ...context, err }, 'Could not save the current conversation');
+      failed = true;
+      logger.warn({ sessionId: session.id, workerId: worker.id, err }, 'Could not save the current conversation');
     });
+    if (worker.conversationPoll) worker.conversationPoll.unsaved = failed;
+  }
+
+  /** Whether the poll may ask about this worker's terminal, and apply what it is told. */
+  private mayPoll(session: InternalSession, worker: InternalAgentWorker, pty: InternalAgentWorker['pty']): boolean {
+    return worker.pty === pty && this.mayPollSave(session, worker);
+  }
+
+  /**
+   * Whether the poll may write for this worker: not after dispose, nor while the
+   * session pauses or is deleted, or any operation holds its lifecycle lock (a
+   * resume, a conversion, a removal).
+   */
+  private mayPollSave(session: InternalSession, worker: InternalAgentWorker): boolean {
+    return (
+      !this.disposed &&
+      this.sessions.get(session.id)?.workers.get(worker.id) === worker &&
+      !this.isDeleting(session.id) &&
+      !this.isPausing(session.id) &&
+      this.sessionPauseResumeService.peekLifecycleLockHolder(session.id) === undefined
+    );
   }
 
   /** Never rejects. */
@@ -3376,6 +3436,7 @@ export class SessionManager {
    */
   dispose(): void {
     this.disposed = true;
+    this.currentConversationPoll.stop();
     this.workerManager.markServerShuttingDown();
     this.startupQuestionTodo.dispose();
     this.disposeConversionHolds();

@@ -6,6 +6,9 @@ import {
   installCurrentConversationHarness,
   h,
   setup,
+  setupPolled,
+  typeInto,
+  settled,
   savedId,
 } from './current-conversation-harness.js';
 import { describe, it, expect, spyOn } from 'bun:test';
@@ -38,6 +41,51 @@ describe('SessionManager: the current conversation', () => {
       }
       expect(h.asked).toHaveLength(0);
       expect(await savedId(sessionId, workerId)).toBe(storedId);
+    });
+  });
+
+  describe('the poll', () => {
+    it('is started only after the server start has restored the sessions', async () => {
+      let startedAtRestore: number | undefined;
+      let started = 0;
+      const findAll = h.sessionRepository.findAll.bind(h.sessionRepository);
+      spyOn(h.sessionRepository, 'findAll').mockImplementation(async () => {
+        const rows = await findAll();
+        startedAtRestore ??= started;
+        return rows;
+      });
+
+      await setup(undefined, undefined, undefined, {
+        startCurrentConversationPoll: () => {
+          started++;
+          return () => {};
+        },
+      });
+
+      expect(startedAtRestore).toBe(0);
+      expect(started).toBe(1);
+    });
+  });
+
+  describe('an agent that cannot be asked', () => {
+    it('has nothing looked up for a pause, a restart or a tick', async () => {
+      const { manager, sessionId, workerId, tick } = await setupPolled();
+      const other = await h.agentManager.registerAgent({ name: 'other', commandTemplate: 'other {{prompt}}', continueTemplate: 'other -c' });
+      await manager.restartAgentWorker(sessionId, workerId, 'fresh', other.id);
+      await settled(manager, sessionId);
+      h.asked.length = 0;
+      const lookups = spyOn(manager, 'getWorkerRepositoryEnvVars');
+      typeInto(manager, sessionId, workerId);
+      lookups.mockClear();
+      await tick();
+      expect(lookups).not.toHaveBeenCalled();
+      await manager.restartAgentWorker(sessionId, workerId, 'continue');
+      await settled(manager, sessionId);
+      lookups.mockClear();
+      await manager.pauseSession(sessionId);
+
+      expect(lookups).not.toHaveBeenCalled();
+      expect(h.asked).toHaveLength(0);
     });
   });
 
