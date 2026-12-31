@@ -317,7 +317,7 @@ describe('holding the completion message of a converted session', () => {
       answer(pty);
 
       await until(() => typed(pty, from).length === 2);
-      expect(await arrived).toEqual({ ok: true, deferred: true });
+      expect(await arrived).toEqual({ ok: true, deferred: 'held' });
       expect(typed(pty, from)[1]).toContain('LATE-TIMER');
       // The first digest's Enter went out before the second was typed.
       const written = pty.writtenData.slice(from);
