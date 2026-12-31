@@ -31,6 +31,9 @@ const logger = createLogger('notification-outbox');
 /** A notification that waited at least this long is delivered with `late=true`. */
 export const LATE_AFTER_MS = 60_000;
 
+/** A row written this many times to an embedded worker whose process never took it is given up. */
+export const MAX_NOT_TAKEN = 3;
+
 export interface NotificationRetryOptions {
   ptyMs: number;
   /** Offsets from the first refusal at which an embedded worker is attempted again. */
@@ -58,6 +61,8 @@ export interface OutboxAttemptOptions {
   onEnterPending?: (written: Promise<boolean>) => void;
   /** A busy embedded worker refuses the attempt instead of queueing a copy in memory: the row is the queue. */
   whenBusy?: 'refuse';
+  /** Given when the notice was written to an embedded worker; resolves with whether its process took it. */
+  onTakenPending?: (taken: Promise<boolean>) => void;
 }
 
 export interface NotificationOutboxDeps {
@@ -135,9 +140,11 @@ type DrainOutcome =
 
 /**
  * A row this outbox recorded in this server run. `accepted` is set the moment the worker took the notice
- * (for a typed notice, when its Enter was written), before the row's deletion is awaited: if that deletion fails, only the deletion is retried and the notice
- * is never sent again in this run. The entry (and with it the flag and the callback) ends with the row's
- * deletion, `clearWorker`, `clearSession`, `dispose`, or when the table no longer holds the row.
+ * (for a typed notice, when its Enter was written; for a notice written to an embedded worker, when its
+ * process took it), before the row's deletion is awaited: if that deletion fails, only the deletion is retried and the notice
+ * is never sent again in this run. The entry (and with it the flag, the count and the callback) ends with the row's
+ * deletion, `clearWorker`, `clearSession`, `dispose`, when the table no longer holds the row, or when the
+ * row is given up after {@link MAX_NOT_TAKEN} writes that were not taken (the row then stays in the table).
  */
 interface OwnedRow {
   sessionId: string;
@@ -145,6 +152,8 @@ interface OwnedRow {
   /** Called when the Enter of this row's delivery was written, whichever drain delivers it. */
   onSubmitted?: () => void;
   accepted?: true;
+  /** How often the notice was written to an embedded worker whose process exited without taking it. */
+  notTaken?: number;
 }
 
 interface RetryState {
@@ -156,14 +165,20 @@ interface RetryState {
 }
 
 /**
- * Nothing is typed into the worker while its hold stands. Nobody waits on it: a drain that meets it returns,
- * and the end of the hold starts the next one. `release` ends the hold and its timer without starting one.
+ * Nothing more is typed or written into the worker while its hold stands: a terminal's until the typed
+ * notice's Enter is settled, an embedded worker's until its process took the written notice or exited.
+ * Nobody waits on it: a drain that meets it returns, and the end of the hold starts the next one.
+ * `release` ends the hold and its timer without starting one.
  */
 interface TypingHold {
   sessionId: string;
   workerId: string;
   release: () => void;
-  /** The row the typed notice came from. */
+  /** Set by `release`. */
+  released?: true;
+  /** The terminal's settle time. */
+  timer?: ReturnType<typeof setTimeout>;
+  /** The row the typed or written notice came from. */
   rowId: string;
   /** Set once its Enter was given up: the row is still the head of the worker's queue. */
   enterNotWritten?: true;
@@ -183,7 +198,7 @@ export class NotificationOutbox {
    * nothing is owned, and what is left is delivered by the resume digest.
    */
   private readonly owned = new Map<string, OwnedRow>();
-  /** Per worker, the wait after the last typed notice: its Enter, then the settle time. */
+  /** Per worker, the wait after the last typed or written notice (see {@link TypingHold}). */
   private readonly typingHolds = new Map<string, TypingHold>();
   private readonly retry: NotificationRetryOptions;
   private readonly idleGate: NotificationIdleGateOptions;
@@ -390,32 +405,36 @@ export class NotificationOutbox {
     return gate === 'human-typing' ? Math.max(quietAt, Date.now() + this.idleGate.quietMs) : quietAt;
   }
 
-  /**
-   * Nothing more is typed into the worker until this notice's Enter was written or given up, then for the
-   * settle time. A written Enter removes the row; otherwise the row stays and is delivered again.
-   */
-  private holdTyping(sessionId: string, workerId: string, rowId: string, enterWritten: Promise<boolean>): void {
+  /** The one way a hold starts and ends. */
+  private openHold(sessionId: string, workerId: string, rowId: string): TypingHold {
     const key = keyOf(sessionId, workerId);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let done = false;
     const hold: TypingHold = {
       sessionId,
       workerId,
       rowId,
       release: () => {
-        done = true;
-        clearTimeout(timer);
+        hold.released = true;
+        clearTimeout(hold.timer);
         if (this.typingHolds.get(key) === hold) this.typingHolds.delete(key);
       },
     };
     this.typingHolds.set(key, hold);
+    return hold;
+  }
+
+  /**
+   * Nothing more is typed into the worker until this notice's Enter was written or given up, then for the
+   * settle time. A written Enter removes the row; otherwise the row stays and is delivered again.
+   */
+  private holdTyping(sessionId: string, workerId: string, rowId: string, enterWritten: Promise<boolean>): void {
+    const hold = this.openHold(sessionId, workerId, rowId);
     void enterWritten.then(async (written) => {
       // Set before the settle timer is armed, so the end of the hold reads the outcome.
       if (!written) hold.enterNotWritten = true;
       // Released before the Enter was decided (the worker, session or server went away): no timer.
-      if (!done) {
-        timer = setTimeout(() => this.endHold(hold), this.deps.submitSettleMs);
-        timer.unref?.();
+      if (!hold.released) {
+        hold.timer = setTimeout(() => this.endHold(hold), this.deps.submitSettleMs);
+        hold.timer.unref?.();
       }
       const owner = this.owned.get(rowId);
       if (!owner) return;
@@ -427,6 +446,52 @@ export class NotificationOutbox {
       owner.accepted = true;
       await this.removeDelivered(sessionId, workerId, rowId);
     });
+  }
+
+  /**
+   * Nothing more is written into the embedded worker until its process took this notice or exited. Taken
+   * removes the row; otherwise the row stays and is delivered again, until it is given up.
+   */
+  private holdUntilTaken(
+    sessionId: string,
+    workerId: string,
+    row: DeferredWorkerNotificationRecord,
+    taken: Promise<boolean>,
+  ): void {
+    const hold = this.openHold(sessionId, workerId, row.id);
+    void taken.then(async (wasTaken) => {
+      // Released already: the worker, session or server went away.
+      if (hold.released) return;
+      // Gone when a newer tick replaced the row, or the table no longer holds it.
+      const owner = this.owned.get(row.id);
+      if (!wasTaken) {
+        // No drain at once, also when one was asked for: it would start the process again right away.
+        hold.release();
+        if (owner) this.countNotTaken(owner, row);
+        this.armRetryAfterFailure(sessionId, workerId);
+        return;
+      }
+      if (owner) {
+        // Set before any await: a drain meanwhile must not write it again.
+        owner.accepted = true;
+        if (!(await this.removeDelivered(sessionId, workerId, row.id))) {
+          hold.release();
+          return;
+        }
+      }
+      this.endHold(hold);
+    });
+  }
+
+  private countNotTaken(owner: OwnedRow, row: DeferredWorkerNotificationRecord): void {
+    owner.notTaken = (owner.notTaken ?? 0) + 1;
+    if (owner.notTaken < MAX_NOT_TAKEN) return;
+    const { sessionId, workerId } = owner;
+    logger.error(
+      { sessionId, workerId, rowId: row.id, kind: row.kind, count: owner.notTaken },
+      'Giving up a notification the worker never took; it stays stored for the next resume digest',
+    );
+    this.owned.delete(row.id);
   }
 
   /**
@@ -481,8 +546,8 @@ export class NotificationOutbox {
       if (owner.sessionId === sessionId && owner.workerId === workerId && !present.has(id)) this.owned.delete(id);
     }
     let ownDelivered = false;
-    /** The rows whose text this drain typed and whose Enter is still to come. */
-    const typed = new Set<string>();
+    /** The rows this drain typed or wrote and put a hold on. */
+    const sent = new Set<string>();
     for (const row of rows) {
       // After shutdown no further attempt starts. One already in flight is not waited for: a notice that
       // was sent and not yet deleted is delivered again through the resume digest (at-least-once).
@@ -493,8 +558,8 @@ export class NotificationOutbox {
       }
       const hold = this.typingHolds.get(key);
       if (hold && !this.owned.get(row.id)?.accepted) {
-        // Its own hold, met by the drain that typed the notice, asks for nothing.
-        if (!typed.has(hold.rowId)) hold.drainRequested = true;
+        // Its own hold, met by the drain that sent the notice, asks for nothing.
+        if (!sent.has(hold.rowId)) hold.drainRequested = true;
         this.clearState(key);
         return { status: 'held', own: ownDelivered ? 'delivered' : 'waiting' };
       }
@@ -529,18 +594,22 @@ export class NotificationOutbox {
             return { status: 'refused', own: 'waiting' };
           }
         }
-        let enterPending = false;
+        let holding = false;
         let result: WorkerNotificationResult;
         try {
-          result = await this.deps.attempt(sessionId, workerId, this.withLateMark(row, params), {
+          result = await this.deps.attempt(sessionId, workerId, this.withRedeliveredMark(owner, this.withLateMark(row, params)), {
             replyToSessionId: row.replyToSessionId ?? undefined,
             sourceId: row.sourceId ?? undefined,
             onSubmitted: owner.onSubmitted,
             rowId: row.id,
             whenBusy: 'refuse',
             onEnterPending: (written) => {
-              enterPending = true;
+              holding = true;
               this.holdTyping(sessionId, workerId, row.id, written);
+            },
+            onTakenPending: (taken) => {
+              holding = true;
+              this.holdUntilTaken(sessionId, workerId, row, taken);
             },
           });
         } catch (err) {
@@ -566,9 +635,9 @@ export class NotificationOutbox {
           this.armRetry(sessionId, workerId);
           return { status: 'refused', own: 'waiting' };
         }
-        if (enterPending) {
-          // The text is typed; the hold removes the row once its Enter is written.
-          typed.add(row.id);
+        if (holding) {
+          // The notice is typed or written; the hold removes the row once the worker has it.
+          sent.add(row.id);
           if (isOwn) ownDelivered = true;
           continue;
         }
@@ -600,6 +669,14 @@ export class NotificationOutbox {
     if (!(waited >= LATE_AFTER_MS) || 'late' in fields) return params;
     // `fields` is a per-kind typed record (the cast goes through unknown for that reason); `late` and `queuedAt` are the outbox's own additions to any kind.
     return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
+  }
+
+  /** A notice written before to a process that exited without taking it says so. An existing `redelivered` is kept. */
+  private withRedeliveredMark(owner: OwnedRow, params: PtyNotificationParams): PtyNotificationParams {
+    const fields = params.fields as Record<string, string>;
+    if (!owner.notTaken || 'redelivered' in fields) return params;
+    // The cast goes through unknown for the reason given in `withLateMark`.
+    return { ...params, fields: { ...fields, redelivered: 'true' } } as unknown as PtyNotificationParams;
   }
 
   /**

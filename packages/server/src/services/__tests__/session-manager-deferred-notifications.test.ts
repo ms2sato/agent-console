@@ -1707,8 +1707,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   /** Loop processes that cancel their turn (`idle`) and exit when told to shut down. */
   function fakeLoops() {
     /** While `holdExit` is true a shutdown is only recorded; `release` then completes it. */
-    const stop: { holdExit: boolean; release?: () => void } = { holdExit: false };
-    const children: Array<{ texts: string[]; push: (event: object) => void; exit: () => void }> = [];
+    const stop: { holdExit: boolean; release?: () => void; silent?: true } = { holdExit: false };
+    const children: Array<{ texts: string[]; ids: string[]; push: (event: object) => void; exit: () => void }> = [];
     const spawn: SpawnAsUserFn = () => {
       let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
       let stderrController!: ReadableStreamDefaultController<Uint8Array>;
@@ -1717,6 +1717,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       let resolveExited!: (code: number) => void;
       const exited = new Promise<number>((resolve) => { resolveExited = resolve; });
       const texts: string[] = [];
+      const ids: string[] = [];
       const push = (event: object) => stdoutController.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
       let gone = false;
       const exit = () => {
@@ -1728,11 +1729,14 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       };
       const stdin: FakeFileSink = {
         write: (chunk) => {
-          const command = JSON.parse(String(chunk)) as { type: string; text?: string };
-          if (command.type === 'user-message') texts.push(command.text ?? '');
+          const command = JSON.parse(String(chunk)) as { type: string; id?: string; text?: string };
+          if (command.type === 'user-message') {
+            texts.push(command.text ?? '');
+            ids.push(command.id ?? '');
+          }
           if (command.type === 'shutdown') {
             const finish = () => {
-              push({ v: 1, type: 'state', state: 'idle' });
+              if (!stop.silent) push({ v: 1, type: 'state', state: 'idle' });
               exit();
             };
             if (stop.holdExit) stop.release = finish;
@@ -1743,7 +1747,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         end: () => 0,
         flush: () => 0,
       };
-      children.push({ texts, push, exit });
+      children.push({ texts, ids, push, exit });
       const subprocess: FakeSubprocess = { pid: 7000 + children.length, exited, stdin, stdout, stderr, kill: exit };
       return toSpawnAsUserResult({ subprocess, stdin, elevated: false });
     };
@@ -1813,6 +1817,12 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   const rowsOf = (sessionId: string) =>
     new SqliteDeferredWorkerNotificationRepository(getDatabase()).listBySession(sessionId);
 
+  /** The process reports `ready` and ends a turn: what was written to it is taken. */
+  function takeAll(child: { push: (event: object) => void }) {
+    child.push({ v: 1, type: 'ready' });
+    child.push({ v: 1, type: 'state', state: 'idle' });
+  }
+
   /** A stop outside a pause or a deletion, which leaves the queue held. */
   async function heldWorker() {
     const context = await busyWorker([messageParams('/messages/q1.md')]);
@@ -1845,7 +1855,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const digest = fs.readFileSync(`${readMorePath}${file}`, 'utf-8');
     expect(digest.split('/messages/q1.md')).toHaveLength(2);
     expect(digest.split('/messages/q2.md')).toHaveLength(2);
-    expect(await rowsOf(sessionId)).toHaveLength(0);
+    takeAll(loops.children[1]);
+    await until(async () => (await rowsOf(sessionId)).length === 0);
   });
 
   // With the production files of 66fdf1f1 this fails at the first assertion:
@@ -1878,6 +1889,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     loops.children[1].push({ v: 1, type: 'ready' });
     await until(() => loops.children[1].texts.length === 1);
     loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
+    await until(() => loops.children[1].texts.length === 2);
+    loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
     await until(async () => (await rowsOf(sessionId)).length === 0);
 
     expect(loops.children[1].texts).toHaveLength(2);
@@ -1896,13 +1909,13 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect((await rowsOf(sessionId)).map((r) => r.kind)).toEqual(['internal-message']);
 
     await manager.resumeSession(sessionId);
-    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    await until(() => (loops.children[1]?.texts.length ?? 0) > 0);
     await settle();
     // `ready` and a turn's end give the replacement the chance to drain its queue.
     loops.children[1].push({ v: 1, type: 'ready' });
     await settle();
     loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
-    await settle();
+    await until(async () => (await rowsOf(sessionId)).length === 0);
 
     expect(loops.children[1].texts).toHaveLength(1);
     expect(loops.children[1].texts[0]).toContain('Message from session sender');
@@ -2114,6 +2127,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       expect(written(c, '/messages/kept.md')).toBe(0);
 
       c.loops.children[0].push(IDLE);
+      await until(() => written(c, '/messages/kept.md') === 1);
+      c.loops.children[0].push(IDLE);
       await until(async () => (await rowsOf(c.sessionId)).length === 0);
       expect(written(c, '/messages/kept.md')).toBe(1);
     });
@@ -2125,11 +2140,13 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
       for (let turn = 0; turn < paths.length; turn++) {
         c.loops.children[0].push(IDLE);
-        await until(async () => (await rowsOf(c.sessionId)).length === paths.length - turn - 1);
+        await until(async () => c.loops.children[0].texts.length === turn + 2 && (await rowsOf(c.sessionId)).length === paths.length - turn);
         // 'busy' plus one notice per ended turn.
-        expect(c.loops.children[0].texts).toHaveLength(turn + 2);
         expect(c.loops.children[0].texts[turn + 1]).toContain(paths[turn]);
       }
+      c.loops.children[0].push(IDLE);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      expect(c.loops.children[0].texts).toHaveLength(paths.length + 1);
     });
 
     it('keeps the row, still owned, when the process exits while the notice waits', async () => {
@@ -2154,7 +2171,9 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
       const next = fakeLoops();
       await createManager(next.spawn);
-      await until(async () => (next.children[0]?.texts.length ?? 0) > 0 && (await rowsOf(c.sessionId)).length === 0);
+      await until(() => (next.children[0]?.texts.length ?? 0) > 0);
+      takeAll(next.children[0]);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
       await settle();
 
       const texts = next.children.flatMap((child) => child.texts);
@@ -2172,7 +2191,9 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       expect(c.service.getHeldNotificationCount(c.workerId)).toBe(0);
 
       await c.manager.resumeSession(c.sessionId);
-      await until(async () => (c.loops.children[1]?.texts.length ?? 0) > 0 && (await rowsOf(c.sessionId)).length === 0);
+      await until(() => (c.loops.children[1]?.texts.length ?? 0) > 0);
+      takeAll(c.loops.children[1]);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
       await settle();
 
       expect(c.loops.children[1].texts).toHaveLength(1);
@@ -2195,6 +2216,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
       await c.manager.activateEmbeddedAgentWorker(c.sessionId, c.workerId);
       c.loops.children[1].push({ v: 1, type: 'ready' });
+      await until(() => written(c, '/messages/stopping.md', 1) === 1);
+      c.loops.children[1].push(IDLE);
       await until(async () => (await rowsOf(c.sessionId)).length === 0);
       expect(written(c, '/messages/stopping.md', 1)).toBe(1);
     });
@@ -2235,6 +2258,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       expect(kick).not.toHaveBeenCalled();
 
       c.loops.children[0].push(IDLE);
+      await until(() => written(c, '/messages/stored.md') === 1);
+      c.loops.children[0].push(IDLE);
       await until(async () => (await rowsOf(c.sessionId)).length === 0);
       expect(written(c, '/messages/stored.md')).toBe(1);
     });
@@ -2270,8 +2295,175 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       expect(await rowsOf(c.sessionId)).toHaveLength(1);
 
       c.loops.children[0].push(IDLE);
+      await until(() => written(c, '/messages/raced.md') === 1);
+      c.loops.children[0].push(IDLE);
       await until(async () => (await rowsOf(c.sessionId)).length === 0);
       expect(written(c, '/messages/raced.md')).toBe(1);
+    });
+
+    describe('a written notice stays stored until the process takes it', () => {
+      const pendingRetries = (c: Context) => c.manager['notificationOutbox']!.pendingRetryCount();
+      const owns = async (c: Context) => c.manager['notificationOutbox']!.owns((await rowsOf(c.sessionId))[0].id);
+      const gone = (c: Context) => until(() => !c.service.isServing(c.sessionId, c.workerId));
+      const ready = (c: Context, child: number) =>
+        until(() => c.service['runtimes'].get(c.workerId)!.readyHandled && c.loops.children.length === child + 1);
+
+      /** A worker whose turn has ended: a notice is written to it at once. */
+      async function freeWorker() {
+        const c = await busyWorker([]);
+        c.loops.children[0].push(IDLE);
+        await handled(c);
+        return c;
+      }
+
+      /** Start the process again (the kick of its activation or `ready` writes the stored notice). */
+      async function restart(c: Context, child: number) {
+        await c.manager.activateEmbeddedAgentWorker(c.sessionId, c.workerId);
+        c.loops.children[child].push({ v: 1, type: 'ready' });
+        await until(() => c.loops.children[child].texts.length > 0);
+        await ready(c, child);
+      }
+
+      it('answers delivered at the write; the first event of the turn deletes the row', async () => {
+        const c = await freeWorker();
+
+        expect(await send(c, '/messages/taken.md')).toEqual({ ok: true });
+        expect(written(c, '/messages/taken.md')).toBe(1);
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+
+        c.loops.children[0].push({ v: 1, type: 'assistant-delta', turnId: c.loops.children[0].ids[1], text: 'x' });
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+        expect(written(c, '/messages/taken.md')).toBe(1);
+      });
+
+      it('deletes the row at an idle after ready that no event of the turn came before', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/thrown.md');
+
+        c.loops.children[0].push(IDLE);
+
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      });
+
+      it('keeps the row through an exit, arms a retry and writes it again marked redelivered', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/crash.md');
+        expect(c.loops.children[0].texts[1]).not.toContain('redelivered=true');
+
+        c.loops.children[0].exit();
+        await gone(c);
+        await settle();
+
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+        expect(await owns(c)).toBe(true);
+        expect(pendingRetries(c)).toBe(1);
+
+        await restart(c, 1);
+        expect(c.loops.children[1].texts).toHaveLength(1);
+        expect(c.loops.children[1].texts[0]).toContain('/messages/crash.md');
+        expect(c.loops.children[1].texts[0]).toContain('redelivered=true');
+        c.loops.children[1].push(IDLE);
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      });
+
+      it('does not take an idle before ready for taken', async () => {
+        const c = await freeWorker();
+        c.loops.children[0].exit();
+        await gone(c);
+        // Activates the worker and is written before its `ready`.
+        expect(await send(c, '/messages/early.md')).toEqual({ ok: true });
+        const child = c.loops.children[1];
+
+        child.push(IDLE);
+        child.push({ v: 1, type: 'state', state: 'active' });
+        await until(() => activityOf(c) === 'active');
+        await settle();
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+
+        child.push({ v: 1, type: 'ready' });
+        child.push({ v: 1, type: 'assistant-message', turnId: child.ids[0], text: '' });
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+        expect(written(c, '/messages/early.md', 1)).toBe(1);
+      });
+
+      it('does not take state active for taken', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/active.md');
+
+        await handled(c);
+        c.loops.children[0].exit();
+        await gone(c);
+        await settle();
+
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+      });
+
+      it('gives the row up after three exits; the resume digest then carries it once', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/loop.md');
+        for (let child = 0; child < 3; child++) {
+          if (child > 0) await restart(c, child);
+          expect(written(c, '/messages/loop.md', child)).toBe(1);
+          c.loops.children[child].exit();
+          await gone(c);
+          await settle();
+        }
+
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+        expect(await owns(c)).toBe(false);
+        expect(pendingRetries(c)).toBe(0);
+        await c.manager.activateEmbeddedAgentWorker(c.sessionId, c.workerId);
+        c.loops.children[3].push({ v: 1, type: 'ready' });
+        await ready(c, 3);
+        await settle();
+        expect(c.loops.children[3].texts).toHaveLength(0);
+
+        await c.manager.pauseSession(c.sessionId);
+        await c.manager.resumeSession(c.sessionId);
+        await until(() => (c.loops.children[4]?.texts.length ?? 0) > 0);
+        takeAll(c.loops.children[4]);
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+        await settle();
+        expect(c.loops.children[4].texts).toHaveLength(1);
+        expect(c.loops.children[4].texts[0]).toContain('[internal:paused-digest]');
+        expect(c.loops.children[4].texts[0].split('/messages/loop.md')).toHaveLength(2);
+      });
+
+      it('has exactly one row when the session pauses before the process says anything, and the digest carries it once', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/paused-written.md');
+        c.loops.stop.silent = true;
+
+        await c.manager.pauseSession(c.sessionId);
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
+        expect(pendingRetries(c)).toBe(0);
+
+        await c.manager.resumeSession(c.sessionId);
+        await until(() => (c.loops.children[1]?.texts.length ?? 0) > 0);
+        takeAll(c.loops.children[1]);
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+        await settle();
+        expect(c.loops.children[1].texts).toHaveLength(1);
+        expect(c.loops.children[1].texts[0].split('/messages/paused-written.md')).toHaveLength(2);
+      });
+
+      for (const [name, remove] of [
+        ['worker', (c: Context) => c.manager.deleteWorker(c.sessionId, c.workerId)],
+        ['session', (c: Context) => c.manager.deleteSession(c.sessionId)],
+      ] as const) {
+        it(`releases the hold when the ${name} is deleted: no retry and no row left`, async () => {
+          const c = await freeWorker();
+          await send(c, '/messages/deleted.md');
+          c.loops.stop.silent = true;
+
+          expect(await remove(c)).toBe(true);
+          await settle();
+
+          expect(await rowsOf(c.sessionId)).toHaveLength(0);
+          expect(pendingRetries(c)).toBe(0);
+          expect(c.manager['notificationOutbox']!['typingHolds'].size).toBe(0);
+        });
+      }
     });
   });
 });

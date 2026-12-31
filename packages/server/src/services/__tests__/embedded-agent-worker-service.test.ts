@@ -8666,6 +8666,92 @@ describe('EmbeddedAgentWorkerService — a notice that must not be queued, and t
   });
 });
 
+describe('EmbeddedAgentWorkerService — whether a written stored notice was taken', () => {
+  const PARAMS: PtyNotificationParams = {
+    kind: 'internal-timer',
+    tag: 'internal:timer',
+    fields: { timerId: 'w', action: 'check', fireCount: '1' },
+    intent: 'inform',
+  };
+  const REFUSE = { whenBusy: 'refuse' as const };
+  const ACTIVE_LINE = `${JSON.stringify({ v: 1, type: 'state', state: 'active' })}\n`;
+
+  async function written(readyFirst = true) {
+    const h = setup({ everActivated: true });
+    await h.service.activate(h.sessionId, h.workerId);
+    if (readyFirst) h.fake.pushStdout(READY_LINE);
+    const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE);
+    if (!result.ok || !('id' in result) || !result.taken) throw new Error('expected a written stored notice');
+    const answers: boolean[] = [];
+    void result.taken.then((taken) => answers.push(taken));
+    let marks = 0;
+    /** Lines are handled in order: once the marker is appended, the given lines were handled. */
+    const handled = async (...lines: readonly string[]) => {
+      for (const line of lines) h.fake.pushStdout(line);
+      const mark = `mark-${++marks}`;
+      h.fake.pushStdout(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: mark, message: mark })}\n`);
+      await waitFor(() => appendedLines(h.bufferOutput).some((l) => l.includes(mark)));
+    };
+    return { h, id: result.id, answers, handled };
+  }
+
+  for (const type of ['assistant-delta', 'assistant-thinking-delta', 'assistant-message'] as const) {
+    it(`is taken at the first ${type} of its turn, also before ready`, async () => {
+      const { id, answers, handled } = await written(false);
+
+      await handled(`${JSON.stringify({ v: 1, type, turnId: id, text: '' })}\n`);
+
+      expect(answers).toEqual([true]);
+    });
+  }
+
+  it('is taken at a turn-error of its turn', async () => {
+    const { id, answers, handled } = await written();
+
+    await handled(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: id, message: 'x' })}\n`);
+
+    expect(answers).toEqual([true]);
+  });
+
+  it('is taken at an idle after ready, once', async () => {
+    const { answers, handled } = await written();
+
+    await handled(IDLE_LINE, IDLE_LINE);
+
+    expect(answers).toEqual([true]);
+  });
+
+  it('is not answered by state active, another turn, or an idle before ready', async () => {
+    const { h, answers, handled } = await written(false);
+
+    await handled(ACTIVE_LINE, IDLE_LINE);
+    expect(answers).toEqual([]);
+
+    h.fake.simulateExit(1);
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual([false]);
+  });
+
+  it('is taken when its event is still unread as the process exits', async () => {
+    const { h, id, answers } = await written();
+
+    h.fake.pushStdout(`${JSON.stringify({ v: 1, type: 'assistant-message', turnId: id, text: '' })}\n`);
+    h.fake.simulateExit(1);
+
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual([true]);
+  });
+
+  it('gives no answer to wait for on a person\'s message or a notice that may be queued', async () => {
+    const h = setup({ everActivated: true });
+    await h.service.activate(h.sessionId, h.workerId);
+    h.fake.pushStdout(READY_LINE);
+
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).not.toHaveProperty('taken');
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).toEqual({ ok: true, queued: true });
+  });
+});
+
 describe('EmbeddedAgentWorkerService — an idle before ready ends no turn (#2641)', () => {
   const ACTIVE_LINE = `${JSON.stringify({ v: 1, type: 'state', state: 'active' })}\n`;
   const COMPACTED_LINE = '{"v":1,"type":"context-compacted","source":"auto"}\n';
@@ -8766,12 +8852,14 @@ describe('EmbeddedAgentWorkerService — an idle before ready ends no turn (#264
     const attempts: Array<Awaited<ReturnType<typeof h.service.sendSystemNotification>>> = [];
     let pending: Promise<unknown> = Promise.resolve();
     let delivered = false;
+    const send = async () => {
+      const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('stored'), REFUSE);
+      attempts.push(result);
+      delivered = result.ok;
+    };
     const attempt = () => {
       if (delivered) return;
-      pending = h.service.sendSystemNotification(h.sessionId, h.workerId, timer('stored'), REFUSE).then((result) => {
-        attempts.push(result);
-        delivered = result.ok;
-      });
+      pending = send();
     };
     h.deps.onWorkerReady = attempt;
     h.deps.onWorkerIdle = attempt;
