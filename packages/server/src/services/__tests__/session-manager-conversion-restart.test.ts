@@ -670,6 +670,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       for (const params of [timerParams('ONE'), message('TWO'), timerParams('THREE')]) {
         await h.manager.deliverWorkerNotification(session.id, workerId, params);
       }
+      // A notice sent while the one before waits for its Enter is written after it.
+      await until(() => notices(pty).length === 6);
       expect(untimed(replayed)).toEqual(untimed(notices(pty).slice(3)));
       expect(pty.writtenData.join('')).not.toContain('too early');
     });
@@ -761,6 +763,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
 
     expect(inside).toHaveLength(1);
+    // The second one may wait for the first one's Enter.
+    await until(() => notices(pty).length === 2);
     expect(untimed(notices(pty))).toEqual(untimed([inside[0], inside[0]]));
     // The row goes once the Enter has been written.
     await until(async () => (await rowsOf(session.id)).length === 0);

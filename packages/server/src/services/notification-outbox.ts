@@ -123,7 +123,7 @@ type DrainOutcome =
   | { status: 'done'; own: 'delivered' | 'waiting' }
   | { status: 'refused'; own: 'delivered' | 'waiting' }
   | { status: 'gone'; own: 'gone'; result: Extract<WorkerNotificationResult, { ok: false }> }
-  | { status: 'held'; own: 'waiting' };
+  | { status: 'held'; own: 'delivered' | 'waiting' };
 
 /**
  * A row this outbox recorded in this server run. `accepted` is set the moment the worker took the notice
@@ -147,16 +147,20 @@ interface RetryState {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
-/** Nothing is typed into the worker until `released` resolves. `release` ends the wait and its timer. */
+/**
+ * Nothing is typed into the worker while its hold stands. Nobody waits on it: a drain that meets it returns,
+ * and the end of the hold starts the next one. `release` ends the hold and its timer without starting one.
+ */
 interface TypingHold {
   sessionId: string;
   workerId: string;
-  released: Promise<void>;
   release: () => void;
   /** The row the typed notice came from. */
   rowId: string;
   /** Set once its Enter was given up: the row is still the head of the worker's queue. */
   enterNotWritten?: true;
+  /** Set when a submit, kick or retry found this hold: it is drained again when the hold ends. */
+  drainRequested?: true;
 }
 
 const keyOf = (sessionId: string, workerId: string): string => `${sessionId}\u0000${workerId}`;
@@ -348,28 +352,25 @@ export class NotificationOutbox {
    */
   private holdTyping(sessionId: string, workerId: string, rowId: string, enterWritten: Promise<boolean>): void {
     const key = keyOf(sessionId, workerId);
-    let resolve!: () => void;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     const hold: TypingHold = {
       sessionId,
       workerId,
       rowId,
-      released: new Promise<void>((r) => { resolve = r; }),
       release: () => {
         done = true;
         clearTimeout(timer);
         if (this.typingHolds.get(key) === hold) this.typingHolds.delete(key);
-        resolve();
       },
     };
     this.typingHolds.set(key, hold);
     void enterWritten.then(async (written) => {
-      // Set before the settle timer is armed, so a drain released by it reads the outcome.
+      // Set before the settle timer is armed, so the end of the hold reads the outcome.
       if (!written) hold.enterNotWritten = true;
       // Released before the Enter was decided (the worker, session or server went away): no timer.
       if (!done) {
-        timer = setTimeout(hold.release, this.deps.submitSettleMs);
+        timer = setTimeout(() => this.endHold(hold), this.deps.submitSettleMs);
         timer.unref?.();
       }
       const owner = this.owned.get(rowId);
@@ -382,6 +383,19 @@ export class NotificationOutbox {
       owner.accepted = true;
       await this.removeDelivered(sessionId, workerId, rowId);
     });
+  }
+
+  /**
+   * The settle time has passed: go on with the rows that wait. A head whose Enter was not written stays
+   * for its retry, so that it is not typed again and again, unless something asked for a drain meanwhile.
+   */
+  private endHold(hold: TypingHold): void {
+    hold.release();
+    const headWaits = hold.enterNotWritten && this.owned.has(hold.rowId);
+    const others = [...this.owned].some(
+      ([id, o]) => id !== hold.rowId && o.sessionId === hold.sessionId && o.workerId === hold.workerId,
+    );
+    if (hold.drainRequested || (!headWaits && others)) this.kick(hold.sessionId, hold.workerId);
   }
 
   /** Delete the row of a notice the worker took. False when only the deletion is left to be retried. */
@@ -423,6 +437,8 @@ export class NotificationOutbox {
       if (owner.sessionId === sessionId && owner.workerId === workerId && !present.has(id)) this.owned.delete(id);
     }
     let ownDelivered = false;
+    /** The rows whose text this drain typed and whose Enter is still to come. */
+    const typed = new Set<string>();
     for (const row of rows) {
       // After shutdown no further attempt starts. One already in flight is not waited for: a notice that
       // was sent and not yet deleted is delivered again through the resume digest (at-least-once).
@@ -433,20 +449,10 @@ export class NotificationOutbox {
       }
       const hold = this.typingHolds.get(key);
       if (hold && !this.owned.get(row.id)?.accepted) {
-        await hold.released;
-        // The table and the session may have changed while waiting.
-        const stillStored = (await this.deps.repository.listBySession(sessionId)).some((r) => r.id === row.id);
-        if (!stillStored) this.owned.delete(row.id);
-        if (this.disposed) return { status: 'held', own: 'waiting' };
-        if (!this.deps.canDrain(sessionId, workerId)) {
-          this.clearState(key);
-          return { status: 'held', own: 'waiting' };
-        }
-        // An earlier notice whose Enter was not written blocks the later ones, like a refused head.
-        if (hold.enterNotWritten && hold.rowId !== row.id && this.owned.has(hold.rowId)) {
-          this.armRetry(sessionId, workerId);
-          return { status: 'refused', own: ownDelivered ? 'delivered' : 'waiting' };
-        }
+        // Its own hold, met by the drain that typed the notice, asks for nothing.
+        if (!typed.has(hold.rowId)) hold.drainRequested = true;
+        this.clearState(key);
+        return { status: 'held', own: ownDelivered ? 'delivered' : 'waiting' };
       }
       const owner = this.owned.get(row.id);
       if (!owner) continue;
@@ -517,6 +523,7 @@ export class NotificationOutbox {
         }
         if (enterPending) {
           // The text is typed; the hold removes the row once its Enter is written.
+          typed.add(row.id);
           if (isOwn) ownDelivered = true;
           continue;
         }

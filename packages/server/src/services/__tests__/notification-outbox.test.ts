@@ -28,6 +28,7 @@ import type { NotificationEnterTiming } from '../../lib/enter-after-text-settled
 import { NotificationOutbox } from '../notification-outbox.js';
 import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
 import { toOnceDeliveryOutcome } from '../../lib/timer-delivery-outcome.js';
+import { NOTIFICATION_ENTER_DEFAULTS } from '../pause-disposition.js';
 import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 /**
@@ -493,6 +494,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(result).toEqual({ ok: true });
       await until(async () => (await rowsOf(session.id)).length === 0);
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEXT'));
+      await until(() => allWrites().includes('action=NEXT'));
       expect(countOf(allWrites(), 'action=ACCEPTED_ONCE')).toBe(1);
       expect(countOf(allWrites(), 'action=NEXT')).toBe(1);
     });
@@ -2171,7 +2173,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/a.md'), { replyToSessionId: session.id }),
         manager.deliverWorkerNotification(session.id, agent.id, timerParams('TICK')),
       ]);
-      await settle(200);
+      await until(async () => (await rowsOf(session.id)).length === 0);
 
       expect(labelsFrom(pty, from)).toEqual(['MESSAGE', 'REPLY', 'ENTER', 'TICK', 'ENTER']);
     });
@@ -2190,7 +2192,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const from = pty.writtenData.length;
 
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
-      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'))).toEqual({ ok: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'))).toEqual({ ok: true, queued: true });
       await until(async () => (await rowsOf(session.id)).length === 0);
 
       expect(labelsFrom(pty, from)).toEqual(['A', 'A', 'ENTER', 'B', 'ENTER']);
@@ -2252,7 +2254,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const replacement = ptyFactory.instances.at(-1)!;
       expect(replacement).not.toBe(pty);
 
-      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEW'))).toEqual({ ok: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEW'))).toEqual({ ok: true, queued: true });
       await until(async () => (await rowsOf(session.id)).length === 0);
 
       // The notice whose Enter was not written is typed again on the new terminal, then the next one.
@@ -2455,6 +2457,61 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const after = writeLog.slice(writesBeforeResume).map((w) => w.data);
       expect(after.filter((d) => d.includes('/messages/paused.md') || d.includes('[internal:paused-digest]'))).toHaveLength(1);
       expect(after.filter((d) => d === '\r' )).toHaveLength(1);
+    });
+  });
+
+  describe('a sender never waits for the Enter of an earlier notice', () => {
+    it('three notices to a terminal that prints nothing: the callers return at once, and each gets its own Enter in turn', async () => {
+      // The production times. The terminal prints nothing, so each Enter comes at the no-echo limit.
+      const { manager } = await setup({ retry: { ptyMs: 600_000, embeddedOffsetsMs: [] }, enter: NOTIFICATION_ENTER_DEFAULTS, submitSettleMs: 500 });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
+      const pty = control.original;
+      const from = pty.writtenData.length;
+      const written = () =>
+        pty.writtenData.slice(from).map((d) => (d === '\r' ? 'ENTER' : /action=(\w+)/.exec(d)?.[1] ?? d));
+      // Fake timers also stop Bun.sleep; microtasks are enough for the in-memory database.
+      const flush = async () => { for (let i = 0; i < 300; i++) await Promise.resolve(); };
+      jest.useFakeTimers();
+      try {
+        const startedAt = Date.now();
+        const results: unknown[] = [];
+        for (const action of ['A', 'B', 'C']) {
+          void manager.deliverWorkerNotification(session.id, agent.id, timerParams(action)).then((r) => results.push(r));
+        }
+        await flush();
+
+        expect(results).toEqual([{ ok: true }, { ok: true, queued: true }, { ok: true, queued: true }]);
+        expect(Date.now() - startedAt).toBeLessThan(NOTIFICATION_ENTER_DEFAULTS.noEchoMs);
+        expect(written()).toEqual(['A']);
+
+        for (let elapsed = 0; elapsed < 60_000; elapsed += 500) {
+          jest.advanceTimersByTime(500);
+          await flush();
+        }
+
+        expect(written()).toEqual(['A', 'ENTER', 'B', 'ENTER', 'C', 'ENTER']);
+        expect(await rowsOf(session.id)).toHaveLength(0);
+        expect(outboxOf(manager).pendingRetryCount()).toBe(0);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it.each(['worker deletion', 'dispose'] as const)('an Enter result that arrives after %s starts no retry and no drain', async (end) => {
+      const { manager } = await setup({ retry: { ptyMs: 600_000, embeddedOffsetsMs: [] } });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'));
+      const from = control.original.writtenData.length;
+
+      // Both end the pending Enter as "not written" after the outbox has let go of the worker.
+      if (end === 'dispose') manager.dispose();
+      else await manager.deleteWorker(session.id, agent.id);
+      await settle(100);
+
+      expect(outboxOf(manager).pendingRetryCount()).toBe(0);
+      expect(control.original.writtenData.slice(from)).toEqual([]);
     });
   });
 });
