@@ -1,12 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as fsPromises from 'fs/promises';
 import * as os from 'node:os';
 import type { Kysely } from 'kysely';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
 import type { SessionRepository, SessionUpdateFields } from '../../repositories/index.js';
 import type { FolderCheck, FolderChecker } from '../../lib/folder-check.js';
-import type { JobQueue } from '../../jobs/index.js';
-import { JobQueue as RealJobQueue, JOB_TYPES } from '../../jobs/index.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
@@ -133,22 +131,6 @@ function createMockSessionRepository(sessions: PersistedSession[]): SessionRepos
   } as SessionRepository;
 }
 
-// JobQueue is a concrete class with private
-// fields, so a plain object implementing only the methods a test actually
-// exercises cannot satisfy the class type structurally. Each helper types
-// its parameter as `Partial<X>`, so every provided method name/signature is
-// checked against the real class, and performs exactly one assertion inside
-// the helper body to bridge the private-member gap.
-function asJobQueue(stub: Partial<JobQueue>): JobQueue {
-  return stub as JobQueue;
-}
-
-function createMockJobQueue(): JobQueue {
-  return asJobQueue({
-    enqueue: mock(async () => 'job-id'),
-  });
-}
-
 describe('SessionInitializationService', () => {
   beforeEach(() => {
     resetProcessMock();
@@ -170,26 +152,23 @@ describe('SessionInitializationService', () => {
     sessions: PersistedSession[];
     checkFolder?: FolderChecker;
     inMemorySessionIds?: Set<string>;
-    jobQueue?: JobQueue | null;
     resolveSpawnUsername?: (createdBy?: string) => Promise<string>;
     sweepOrphanProcessesImpl?: typeof sweepOrphanProcesses;
   }) {
     const sessionRepository = createMockSessionRepository(options.sessions);
-    const jobQueue = options.jobQueue === undefined ? createMockJobQueue() : options.jobQueue;
     const inMemoryIds = options.inMemorySessionIds ?? new Set<string>();
 
     const service = new SessionInitializationService({
       sessionRepository,
       checkFolder: options.checkFolder ?? (async () => ({ outcome: 'ok' })),
       isSessionInMemory: (id) => inMemoryIds.has(id),
-      jobQueue,
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: options.resolveSpawnUsername ?? defaultResolveSpawnUsername,
       sweepOrphanProcessesImpl: options.sweepOrphanProcessesImpl ?? noopSweepOrphanProcessesImpl,
     });
 
-    return { service, sessionRepository, jobQueue };
+    return { service, sessionRepository };
   }
 
   describe('initializeSessions (via initialize)', () => {
@@ -359,7 +338,6 @@ describe('SessionInitializationService', () => {
           expect(result.autoResume).toEqual([]);
           expect(result.swept).toEqual(['s1']);
           expect(result.deleteSpy).not.toHaveBeenCalled();
-          expect(result.jobQueue!.enqueue).not.toHaveBeenCalled();
           expect(pausedWarnings()).toEqual([
             { event: 'session_paused_at_start', sessionId: 's1', outcome: folder.outcome, code: folder.code },
           ]);
@@ -378,7 +356,6 @@ describe('SessionInitializationService', () => {
         expect(saved.every((s) => !!s.pausedAt)).toBe(true);
         expect(result.autoResume).toEqual([]);
         expect(result.deleteSpy).not.toHaveBeenCalled();
-        expect(result.jobQueue!.enqueue).not.toHaveBeenCalled();
       });
 
       it('boundary: no sessions', async () => {
@@ -1182,71 +1159,58 @@ describe('SessionInitializationService', () => {
   });
 
   describe('cleanupOrphanProcesses (via initialize)', () => {
-    // cleanupOrphanProcesses removes a session that initializeSessions left
-    // untouched (another live server owned it) and whose owner has died since.
-    it('should delete orphan session without enqueueing cleanup job when dataScope is missing', async () => {
-      // A worktree session whose owning server died, missing
-      // dataScope (legacy/unbackfilled row). `cleanupOrphanProcesses` must
-      // delete the DB row but must NOT enqueue a CLEANUP_SESSION_OUTPUTS
-      // job — falling back to _quick/ would risk cross-scope deletion.
-      const orphanWorktreeNoScope: PersistedSession = {
-        id: 'orphan-worktree-no-scope',
-        type: 'worktree',
+    // A session reaches the second branch when initializeSessions left it
+    // untouched (another live server owned it) and its owner has ended since.
+    it('saves a session whose owner server ended during the start as paused, and deletes nothing', async () => {
+      const session = buildPersistedQuickSession({
+        id: 'owner-ended',
         locationPath: '/some/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'main',
-        serverPid: 88888, // dies between the two liveness checks
-        createdAt: '2026-01-01T00:00:00.000Z',
-        workers: [],
-        // dataScope intentionally undefined → orphan with no scope
-      };
-
-      const { service, sessionRepository, jobQueue } = createService({
-        sessions: [orphanWorktreeNoScope],
+        serverPid: 88888,
+        workers: [
+          buildPersistedAgentWorker({ id: 'agent', pid: 1001 }),
+          buildPersistedTerminalWorker({ id: 'terminal', pid: 1002 }),
+          buildPersistedGitDiffWorker({ id: 'diff' }),
+        ],
       });
-
+      mockProcess.markAlive(1001);
+      mockProcess.markAlive(1002);
+      const swept: string[] = [];
+      const { service, sessionRepository } = createService({
+        sessions: [session],
+        sweepOrphanProcessesImpl: async (sessionId) => {
+          swept.push(sessionId);
+          return { killedCount: 0, raw: okResult() };
+        },
+      });
       killOwnerAfterFirstCheck(sessionRepository, 88888);
+      const deleteSpy = spyOn(sessionRepository, 'delete');
+      const warnSpy = spyOn(rootLogger, 'warn');
+      warnSpy.mockClear();
 
-      // Sanity check — the session exists before initialize.
-      expect(await sessionRepository.findById('orphan-worktree-no-scope')).not.toBeNull();
+      try {
+        expect(await service.initialize()).toEqual([]);
 
-      await service.initialize();
-
-      // The session must have been deleted from persistence.
-      expect(await sessionRepository.findById('orphan-worktree-no-scope')).toBeNull();
-
-      // No cleanup job may have been enqueued — we only seeded one session,
-      // so zero calls confirms the scope-missing branch was taken.
-      expect(jobQueue!.enqueue).not.toHaveBeenCalled();
-    });
-
-    it('should enqueue cleanup job for orphan session with valid dataScope', async () => {
-      // Baseline: when the orphan has a valid scope, we DO enqueue cleanup.
-      // This guards against the fix accidentally becoming a no-op.
-      const orphanWithScope: PersistedSession = {
-        id: 'orphan-with-scope',
-        type: 'worktree',
-        locationPath: '/some/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'main',
-        serverPid: 77777, // dies between the two liveness checks
-        createdAt: '2026-01-01T00:00:00.000Z',
-        workers: [],
-        dataScope: 'repository',
-        dataScopeSlug: 'my-repo',
-      };
-
-      const { service, sessionRepository, jobQueue } = createService({
-        sessions: [orphanWithScope],
-      });
-      killOwnerAfterFirstCheck(sessionRepository, 77777);
-
-      await service.initialize();
-
-      // Session removed.
-      expect(await sessionRepository.findById('orphan-with-scope')).toBeNull();
-      // Cleanup enqueued with the scope payload.
-      expect(jobQueue!.enqueue).toHaveBeenCalledTimes(1);
+        const saved = await sessionRepository.findById('owner-ended');
+        expect(saved?.serverPid).toBeNull();
+        expect(saved?.pausedAt).toBeDefined();
+        expect(saved?.workers.map((w) => (w.type === 'agent' || w.type === 'terminal' ? w.pid : 'none'))).toEqual([
+          null,
+          null,
+          'none',
+        ]);
+        expect((await sessionRepository.findPaused()).map((s) => s.id)).toEqual(['owner-ended']);
+        expect(mockProcess.getKilledPids()).toEqual([1001, 1002]);
+        expect(swept).toEqual(['owner-ended']);
+        expect(deleteSpy).not.toHaveBeenCalled();
+        const warnings = warnSpy.mock.calls
+          .map((call) => call[0] as unknown)
+          .filter((fields) => (fields as { event?: string }).event === 'session_paused_at_start');
+        expect(warnings).toEqual([
+          { event: 'session_paused_at_start', sessionId: 'owner-ended', reason: 'owner_server_ended' },
+        ]);
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
 
     for (const [label, state] of [
@@ -1263,7 +1227,7 @@ describe('SessionInitializationService', () => {
         });
         mockProcess.markAlive(1001);
         const swept: string[] = [];
-        const { service, sessionRepository, jobQueue } = createService({
+        const { service, sessionRepository } = createService({
           sessions: [session],
           sweepOrphanProcessesImpl: async (sessionId) => {
             swept.push(sessionId);
@@ -1273,9 +1237,8 @@ describe('SessionInitializationService', () => {
 
         await service.initialize();
 
-        expect(await sessionRepository.findById(`${label}-kept`)).not.toBeNull();
+        expect(await sessionRepository.findById(`${label}-kept`)).toEqual(session);
         expect(mockProcess.getKilledPids()).toEqual([]);
-        expect(jobQueue!.enqueue).not.toHaveBeenCalled();
         expect(swept).toEqual([`${label}-kept`]);
       });
     }
@@ -1298,13 +1261,11 @@ describe('SessionInitializationService integration (real DB → mapper → servi
   });
 
   function createServiceWithRealRepo() {
-    const jobQueue = createMockJobQueue();
 
     const service = new SessionInitializationService({
       sessionRepository,
       checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      jobQueue,
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: async (createdBy) => createdBy ?? 'test-server-user',
@@ -1364,13 +1325,11 @@ describe('SessionInitializationService integration (real DB → mapper → servi
     function createServiceWithOrphanThrowingBaseDir(
       opts: { throwFor?: Set<string> } = {},
     ) {
-      const jobQueue = createMockJobQueue();
 
       const service = new SessionInitializationService({
         sessionRepository,
         checkFolder: async () => ({ outcome: 'ok' }),
         isSessionInMemory: () => false,
-          jobQueue,
         baseDirForPersistedSession: (persisted) => {
           if (opts.throwFor?.has(persisted.id)) {
             throw new InvalidSessionDataScopeError(
@@ -1529,12 +1488,10 @@ describe('SessionInitializationService integration (real DB → mapper → servi
     await sessionRepository.save(pathMissingSession);
     await seedUnreadableSession(db, 'unreadable-2306-trigger-b');
 
-    const jobQueue = createMockJobQueue();
     const service = new SessionInitializationService({
       sessionRepository,
       checkFolder: async () => ({ outcome: 'missing' }),
       isSessionInMemory: () => false,
-      jobQueue,
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: async (createdBy) => createdBy ?? 'test-server-user',
@@ -1624,10 +1581,9 @@ describe('SessionInitializationService integration (real DB → mapper → servi
   });
 });
 
-describe('SessionInitializationService orphan cleanup transaction (real DB, real JobQueue)', () => {
+describe('SessionInitializationService saves at start (real DB)', () => {
   let db: Kysely<Database>;
   let sessionRepository: SqliteSessionRepository;
-  let jobQueue: RealJobQueue;
 
   // A statement issued on the shared connection from inside an open
   // transaction body never completes (single connection behind a mutex), so a
@@ -1642,7 +1598,6 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
     resetProcessMock();
     db = await createDatabaseForTest();
     sessionRepository = new SqliteSessionRepository(db);
-    jobQueue = new RealJobQueue(db);
   });
 
   afterEach(async () => {
@@ -1658,7 +1613,6 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
       sessionRepository,
       checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      jobQueue,
       db: options.withDb ? db : null,
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
@@ -1667,80 +1621,26 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
     });
   }
 
-  // A quick session whose owning server is alive for initializeSessions (left
-  // untouched) and dead for cleanupOrphanProcesses (removed).
-  async function seedOrphan(id: string): Promise<void> {
-    await sessionRepository.save(buildPersistedQuickSession({
-      id,
-      locationPath: '/some/path',
-      serverPid: 88888,
-    }));
-    killOwnerAfterFirstCheck(sessionRepository, 88888);
-  }
+  for (const withDb of [true, false]) {
+    it(`keeps a session whose owner server ended during the start (${withDb ? 'one transaction' : 'no database handle'})`, async () => {
+      await sessionRepository.save(buildPersistedQuickSession({
+        id: 'owner-ended',
+        locationPath: '/some/path',
+        serverPid: 88888,
+        workers: [buildPersistedAgentWorker({ id: 'owner-ended-agent', pid: null })],
+      }));
+      killOwnerAfterFirstCheck(sessionRepository, 88888);
 
-  async function cleanupJobTypes(): Promise<string[]> {
-    const rows = await db.selectFrom('jobs').select('type').execute();
-    return rows.map((r) => r.type);
-  }
+      expect(await settle(createService({ withDb }).initialize())).not.toBe('hung');
 
-  it('deletes the row and enqueues exactly one cleanup job, waking the queue once after the delete', async () => {
-    await seedOrphan('orphan-ok');
-    const events: string[] = [];
-    const realDelete = sessionRepository.delete.bind(sessionRepository);
-    spyOn(sessionRepository, 'delete').mockImplementation(async (id, executor) => {
-      await realDelete(id, executor);
-      events.push('delete-resolved');
+      const paused = await sessionRepository.findPaused();
+      expect(paused.map((s) => s.id)).toEqual(['owner-ended']);
+      expect(paused[0].pausedAt).toBeDefined();
+      expect(paused[0].workers.map((w) => w.id)).toEqual(['owner-ended-agent']);
+      // No cleanup of the session's output is scheduled.
+      expect(await db.selectFrom('jobs').select('type').execute()).toEqual([]);
     });
-    spyOn(jobQueue, 'wake').mockImplementation(() => { events.push('wake'); });
-
-    expect(await settle(createService({ withDb: true }).initialize())).not.toBe('hung');
-
-    expect(await sessionRepository.findById('orphan-ok')).toBeNull();
-    expect(await cleanupJobTypes()).toEqual([JOB_TYPES.CLEANUP_SESSION_OUTPUTS]);
-    // An enqueue on a transaction emits nothing itself, so the single wake is
-    // the post-commit one.
-    expect(events).toEqual(['delete-resolved', 'wake']);
-  });
-
-  it('rolls the cleanup job back when the row delete fails (no job for a session that is still there)', async () => {
-    await seedOrphan('orphan-delete-fails');
-    spyOn(sessionRepository, 'delete').mockRejectedValue(new Error('injected delete failure'));
-
-    expect(await settle(createService({ withDb: true }).initialize().catch((err: unknown) => err))).toEqual(new Error('injected delete failure'));
-
-    expect(await sessionRepository.findById('orphan-delete-fails')).not.toBeNull();
-    expect(await cleanupJobTypes()).toEqual([]);
-  });
-
-  it('keeps the row when the enqueue fails (the row is no longer deleted first)', async () => {
-    await seedOrphan('orphan-enqueue-fails');
-    spyOn(jobQueue, 'enqueue').mockRejectedValue(new Error('injected enqueue failure'));
-
-    expect(await settle(createService({ withDb: true }).initialize().catch((err: unknown) => err))).toEqual(new Error('injected enqueue failure'));
-
-    expect(await sessionRepository.findById('orphan-enqueue-fails')).not.toBeNull();
-    expect(await cleanupJobTypes()).toEqual([]);
-  });
-
-  it('without an injected database falls back to the two separate writes and warns', async () => {
-    await seedOrphan('orphan-no-db');
-    const warnSpy = spyOn(rootLogger, 'warn');
-    // An earlier file's unrestored spy on the same method is returned as-is with
-    // its accumulated calls; count only the calls made from here.
-    warnSpy.mockClear();
-    try {
-      await createService({ withDb: false }).initialize();
-
-      expect(await sessionRepository.findById('orphan-no-db')).toBeNull();
-      expect(await cleanupJobTypes()).toEqual([JOB_TYPES.CLEANUP_SESSION_OUTPUTS]);
-      const fallbackWarns = warnSpy.mock.calls.filter((call) =>
-        JSON.stringify(call).includes('not atomic'),
-      );
-      expect(fallbackWarns).toHaveLength(1);
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
+  }
 
   // ============================================================
   // Issue #2306: findAll()-unreadable rows must survive
