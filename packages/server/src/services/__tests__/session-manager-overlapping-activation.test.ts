@@ -309,7 +309,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     const results = await Promise.all([hanging, waiting]);
 
     expect(results.map((result) => result.success && result.worker)).toEqual([replacement, replacement]);
-    await until(() => !workerManager().hasAgentActivationInProgress(old));
+    await until(() => !workerManager().hasPtyActivationInProgress(old));
     expect(old.pty).toBeNull();
     expect(spawnCount()).toBe(spawnsBefore + 1);
   });

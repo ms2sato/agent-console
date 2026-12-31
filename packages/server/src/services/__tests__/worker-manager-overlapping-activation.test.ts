@@ -542,11 +542,11 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
       const index = parked.length;
       const activation = outcome(manager.activateAgentWorkerPty(worker, params));
       await pause();
-      expect(manager.hasAgentActivationInProgress(worker)).toBe(true);
+      expect(manager.hasPtyActivationInProgress(worker)).toBe(true);
       end(index);
       await activation;
       await pause();
-      expect(manager.hasAgentActivationInProgress(worker)).toBe(false);
+      expect(manager.hasPtyActivationInProgress(worker)).toBe(false);
     };
 
     await settle((index) => parked[index]!.resolve());
