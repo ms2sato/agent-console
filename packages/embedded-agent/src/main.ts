@@ -375,7 +375,7 @@ export async function runLoop(io: LoopIO, factories: LoopFactories): Promise<num
             // requirement rather than defensive coding. Decision 4's
             // "declines honestly": an explicit unsupported result, never a
             // silent no-op, brackets exactly like `AgentLoop.compactNow`'s
-            // own `emitTurnError` (state active -> turn-error -> state idle)
+            // own `failCompaction` (state active -> turn-error -> state idle)
             // so the console sees the same shape it would for a compaction
             // failure.
             io.writeEvent({ v: 1, type: 'state', state: 'active' });

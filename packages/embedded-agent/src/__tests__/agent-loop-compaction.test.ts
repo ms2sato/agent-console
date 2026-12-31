@@ -1666,7 +1666,7 @@ describe('Compaction at the restore boundary — seeded from the persisted readi
 
 /**
  * The wedge's SECOND link, pinned because the fix does not remove it: once a
- * restored worker's turn fails, `settleCompactionAtTurnBoundary` returns
+ * restored worker's turn fails, `takeBoundaryCompaction` returns
  * early on any ending other than `completed`, so the turn-end trigger never
  * fires either -- and the `Compact` tool is no escape, because the request
  * dies before the model can call anything.
@@ -1881,5 +1881,121 @@ describe('Compaction — a cancel during the turn-boundary compaction aborts the
       { role: 'user', content: 'next' },
     ]);
     expect(followUp.some((m) => typeof m.content === 'string' && m.content.includes('SUMMARY'))).toBe(false);
+  });
+});
+
+describe('Compaction at the turn boundary — one closing idle per runTurn', () => {
+  const overThreshold: ScriptedResponse = {
+    kind: 'events',
+    events: [
+      { type: 'text-delta', text: 'reply' },
+      { type: 'done', finishReason: 'stop', usage: { promptTokens: 900, completionTokens: 1, totalTokens: 901 } },
+    ],
+  };
+  const reserve: ScriptedResponse = {
+    kind: 'events',
+    events: [
+      { type: 'tool-call', callId: 'c1', name: 'Compact', argsJson: '{}' },
+      { type: 'done', finishReason: 'tool_calls' },
+    ],
+  };
+  const fail: ScriptedResponse = { kind: 'throw', error: new Error('boom') };
+  const failedCall = [fail, fail, fail];
+
+  /** The turn-boundary events, in order. */
+  const boundary = (events: EmbeddedAgentEvent[]): string[] =>
+    events.flatMap((e) => {
+      if (e.type === 'state') return [e.state];
+      return e.type === 'turn-error' || e.type === 'context-compacted' ? [e.type] : [];
+    });
+
+  async function run(script: ScriptedResponse[], overrides: Partial<AgentLoopDeps> = {}) {
+    const { deps, events } = makeDeps({ adapter: new ScriptedAdapter(script), ...overrides });
+    await new AgentLoop(deps).runTurn('t1', 'hello');
+    return boundary(events);
+  }
+
+  it('completed turn + automatic threshold: the compaction closes the turn', async () => {
+    const order = await run([overThreshold, textResponse('SUMMARY')], {
+      compaction: { auto: true, contextWindowTokens: 1000 },
+    });
+    expect(order).toEqual(['active', 'active', 'context-compacted', 'idle']);
+  });
+
+  it('completed turn + reserved compaction: the compaction closes the turn', async () => {
+    const order = await run([reserve, textResponse('done'), textResponse('SUMMARY')]);
+    expect(order).toEqual(['active', 'active', 'context-compacted', 'idle']);
+  });
+
+  it('errored turn + reserved compaction: turn-error, then the compaction closes the turn', async () => {
+    const order = await run([reserve, ...failedCall, textResponse('SUMMARY')]);
+    expect(order).toEqual(['active', 'turn-error', 'active', 'context-compacted', 'idle']);
+  });
+
+  it('completed turn with no compaction: one idle', async () => {
+    expect(await run([textResponse('reply')])).toEqual(['active', 'idle']);
+  });
+
+  it('errored turn with no reservation: one idle', async () => {
+    expect(await run(failedCall)).toEqual(['active', 'turn-error', 'idle']);
+  });
+
+  it('canceled turn with a reservation: one idle, no compaction', async () => {
+    let loop!: AgentLoop;
+    let calls = 0;
+    const { deps, events } = makeDeps({
+      adapter: {
+        async *run(): AsyncIterable<ProviderEvent> {
+          if (calls++ === 0) {
+            yield* reserve.kind === 'events' ? reserve.events : [];
+            return;
+          }
+          loop.cancel();
+          yield { type: 'done', finishReason: 'stop' };
+        },
+      },
+    });
+    loop = new AgentLoop(deps);
+    await loop.runTurn('t1', 'hello');
+    expect(boundary(events)).toEqual(['active', 'turn-error', 'idle']);
+  });
+
+  it('failed compaction: turn-error, then one idle', async () => {
+    const order = await run([overThreshold, ...failedCall], {
+      compaction: { auto: true, contextWindowTokens: 1000 },
+    });
+    expect(order).toEqual(['active', 'active', 'turn-error', 'idle']);
+  });
+
+  it('compaction that throws: runTurn rejects, and still reports one idle', async () => {
+    const events: EmbeddedAgentEvent[] = [];
+    const { deps } = makeDeps({
+      adapter: new ScriptedAdapter([overThreshold, textResponse('SUMMARY')]),
+      compaction: { auto: true, contextWindowTokens: 1000 },
+      emit: (event) => {
+        if (event.type === 'context-compacted') throw new Error('emit failed');
+        events.push(event);
+      },
+    });
+
+    await expect(new AgentLoop(deps).runTurn('t1', 'hello')).rejects.toThrow('emit failed');
+
+    expect(boundary(events)).toEqual(['active', 'active', 'idle']);
+  });
+
+  it('turn that throws: runTurn rejects, and still reports one idle', async () => {
+    const { deps, events } = makeDeps({
+      adapter: new ScriptedAdapter([toolCallResponse('Boom', 'c1')]),
+      executor: {
+        listTools: async () => [],
+        callTool: async () => {
+          throw new Error('executor failed');
+        },
+      },
+    });
+
+    await expect(new AgentLoop(deps).runTurn('t1', 'hello')).rejects.toThrow('executor failed');
+
+    expect(boundary(events)).toEqual(['active', 'idle']);
   });
 });
