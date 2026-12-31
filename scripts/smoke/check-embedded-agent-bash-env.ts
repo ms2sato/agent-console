@@ -148,29 +148,33 @@ function sseEvent(obj: unknown): string {
  */
 const LOOP_ENV_MARKER = '---LOOP-PROCESS-ENV---';
 const LOOP_WALK_MARKER = '---LOOP-PROCESS-WALK---';
+/** The embedded-agent loop's entry script: the source entry or the bundle. */
+const LOOP_ENTRY_PATTERN = '(embedded-agent/src/main\\.ts|/embedded-agent\\.js)$';
+
 /**
  * The Bash tool may run through intermediate shells, so the command does not
  * assume `$PPID` is the loop: it walks up the parent chain via
  * `/proc/<pid>/stat` (at most 8 hops) until it reaches a process whose argv0
- * basename is `bun` and whose argv1 names the embedded-agent entry, printing
- * one `WALK` line per hop. Only that process's environ is dumped, after
- * LOOP_ENV_MARKER. If no such process is reached it prints `LOOP-NOT-FOUND`
- * and NO environ dump, which the assertions below treat as a failure (never
- * a vacuous pass).
+ * basename is `bun` and one of whose arguments is the embedded-agent entry
+ * (at any position: Bun flags come before it), printing one `WALK` line per
+ * hop. Only that process's environ is dumped, after LOOP_ENV_MARKER. If no
+ * such process is reached it prints `LOOP-NOT-FOUND` and NO environ dump,
+ * which the assertions below treat as a failure (never a vacuous pass).
  */
-const BASH_COMMAND = [
-  'env',
+export const LOOP_WALK_COMMAND = [
   `echo '${LOOP_WALK_MARKER}'`,
   'p=$PPID; i=0; found=""',
   'while [ "$i" -lt 8 ] && [ "$p" -gt 1 ]; do',
   '  a0=$(tr "\\0" "\\n" < /proc/$p/cmdline | sed -n 1p)',
-  '  a1=$(tr "\\0" "\\n" < /proc/$p/cmdline | sed -n 2p)',
-  '  echo "WALK pid=$p argv0=$a0 argv1=$a1"',
-  '  case "$a0" in bun|*/bun) case "$a1" in *embedded-agent*) found=$p; break;; esac;; esac',
+  `  e=$(tr "\\0" "\\n" < /proc/$p/cmdline | sed 1d | grep -E -m1 '${LOOP_ENTRY_PATTERN}')`,
+  '  echo "WALK pid=$p argv0=$a0 entry=$e"',
+  '  case "$a0" in bun|*/bun) if [ -n "$e" ]; then found=$p; break; fi;; esac',
   '  p=$(sed "s/^.*) //" /proc/$p/stat | cut -d" " -f2); i=$((i+1))',
   'done',
   'if [ -n "$found" ]; then echo "LOOP-FOUND pid=$found hops=$i"; echo \'' + LOOP_ENV_MARKER + '\'; tr "\\0" "\\n" < /proc/$found/environ; else echo LOOP-NOT-FOUND; fi',
 ].join('\n');
+
+const BASH_COMMAND = ['env', LOOP_WALK_COMMAND].join('\n');
 
 /** First provider turn (no role:'tool' message present yet): one Bash tool call. */
 function bashToolCallSse(): string {
@@ -659,24 +663,23 @@ async function main(): Promise<void> {
       // OS bundle path when present, or no key at all when no CA file
       // resolved (Bun's bundled list).
       // The process whose environ was dumped must BE the embedded-agent loop:
-      // the walk reached a `bun <embedded-agent entry>` process (argv0
-      // basename bun, argv1 ending in the bundle or the source entry), or the
+      // the walk reached a `bun ... <embedded-agent entry>` process, or the
       // env assertions below would be reading some other process.
-      const entryRe = /(embedded-agent\/src\/main\.ts|\/embedded-agent\.js)$/;
+      const entryRe = new RegExp(LOOP_ENTRY_PATTERN);
       const foundLine = loopWalk?.match(/^LOOP-FOUND pid=(\d+) hops=(\d+)$/m) ?? null;
       expect(foundLine !== null, 'the Bash tool process walk reached the loop process (LOOP-FOUND)', loopWalk?.slice(0, 2000));
       if (foundLine !== null) {
         const foundPid = foundLine[1];
         const walkLines = (loopWalk ?? '').split('\n').filter((l) => l.startsWith('WALK '));
         const loopLine = walkLines.find((l) => l.startsWith(`WALK pid=${foundPid} `));
-        const argv1 = loopLine?.match(/ argv1=(.*)$/)?.[1] ?? '';
-        const argv0 = loopLine?.match(/ argv0=(\S*) argv1=/)?.[1] ?? '';
+        const entry = loopLine?.match(/ entry=(.*)$/)?.[1] ?? '';
+        const argv0 = loopLine?.match(/ argv0=(\S*) entry=/)?.[1] ?? '';
         expect(
-          /(^|\/)bun$/.test(argv0) && entryRe.test(argv1),
-          `the walked-to process (pid ${foundPid}) is the embedded-agent loop: argv0=${argv0} argv1=${argv1}`,
+          /(^|\/)bun$/.test(argv0) && entryRe.test(entry),
+          `the walked-to process (pid ${foundPid}) is the embedded-agent loop: argv0=${argv0} entry=${entry}`,
           loopWalk?.slice(0, 2000),
         );
-        console.log(`  loop process: pid=${foundPid} argv0=${argv0} argv1=${argv1} hops=${foundLine[2]}`);
+        console.log(`  loop process: pid=${foundPid} argv0=${argv0} entry=${entry} hops=${foundLine[2]}`);
       }
       expect(loopEnvDump !== undefined, 'observed the loop process env dump after the marker');
       if (loopEnvDump !== undefined) {
