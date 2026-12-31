@@ -74,19 +74,20 @@ import {
   findTurnRequest,
   fixtureRefusal,
 } from './check-conversion-conversation-carry-over.js';
-import { squash, startupScreen } from './probe-claude-folder-trust.js';
+import { lastTrustDialog, squash, startupScreen } from './probe-claude-folder-trust.js';
 import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-api.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { PtyProvider } from '../../packages/server/src/lib/pty-provider.js';
 
 /**
- * Whether the output of the current PTY ends at the folder-trust dialog. Unlike
- * `startupScreen`, it does not anchor on the echo of the typed command, which
- * the shell may redraw in pieces.
+ * Whether the output of the current PTY ends at a trust dialog, about the folder
+ * or the repository. Unlike `startupScreen`, it does not anchor on the echo of
+ * the typed command, which the shell may redraw in pieces.
  */
 function atTrustDialog(output: string): boolean {
   const text = squash(output);
-  return text.lastIndexOf('Yes,Itrustthisfolder') > text.lastIndexOf('ClaudeCodev');
+  const trust = lastTrustDialog(text);
+  return trust !== null && trust.at > text.lastIndexOf('ClaudeCodev');
 }
 
 const USAGE = 'usage: bun scripts/smoke/check-conversion-trust-hold.ts <account-A-username> <account-B-username>';
