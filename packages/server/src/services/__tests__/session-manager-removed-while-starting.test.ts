@@ -560,7 +560,7 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
   const addAgent = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
   const addShell = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'terminal' });
 
-  // Catches: a wait added between the spawn and \`session.workers.set\`, where the new terminal is in no session
+  // Catches: a wait added between the spawn and `session.workers.set`, where the new terminal is in no session
   // that a pause or a deletion could stop it from.
   it.each([
     ['a new agent worker', (s: string) => addAgent(s)],
@@ -592,7 +592,7 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
       const { sessionId } = await sessionWithBoth();
       const outputs = lifecycleDeps().workerOutputFileManager;
       const runCleanupJobs = captureCleanupJobs();
-      // \`ensureWorkerDir\` is the first thing done while the lock is held.
+      // `ensureWorkerDir` is the first thing done while the lock is held.
       const held = hold(outputs as unknown as { ensureWorkerDir: () => Promise<void> }, 'ensureWorkerDir');
       const starting = h.manager.createWorker(sessionId, { type: 'terminal' }).catch(() => null);
       await held.reached;
