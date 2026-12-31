@@ -128,7 +128,7 @@ The server keeps a single source of truth for this offset:
 
 The "revived" row is the contract enforced by the
 `AgentActivationParams.revived` / `TerminalActivationParams.revived` flag
-(true for `restoreWorker`, `getAvailableWorker` activation, and pause/resume;
+(true for `restoreWorker` and pause/resume;
 false for `createWorker` and `restartWorker`). Without that seed, the
 counter restarts from `0` after every revival and silently drifts away from
 the absolute offset that the client's IndexedDB cache holds — see
@@ -212,7 +212,7 @@ sequenceDiagram
     Note right of F: file persists (size = N)
 
     Note over S: Activation (revived path)
-    Note over S: restoreWorker / getAvailableWorker / pause-resume
+    Note over S: restoreWorker / pause-resume
     S->>S: spawn PTY
     S->>S: outputOffset = 0  [BUG: should be N]
 

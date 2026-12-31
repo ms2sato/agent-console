@@ -129,7 +129,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     expect(activated).toHaveBeenCalledTimes(1);
   });
 
-  it('announces once when two lazy activations overlap', async () => {
+  it('broadcasts the session once when two attaches revive the worker together', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
     await stopTerminal(sessionId, workerId);
     const updated = mock(() => {});
@@ -137,14 +137,15 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     const spawnsBefore = spawnCount();
     const hold = holdNextSpawnCwdCheck();
 
-    const first = h.manager.getAvailableWorker(sessionId, workerId);
+    const first = h.manager.restoreWorker(sessionId, workerId);
     await hold.reached;
-    const second = h.manager.getAvailableWorker(sessionId, workerId);
+    const second = h.manager.restoreWorker(sessionId, workerId);
     await sleep(50);
     hold.release();
     const results = await Promise.all([first, second]);
 
-    expect(results).toEqual([internalAgent(sessionId, workerId), internalAgent(sessionId, workerId)]);
+    const worker = internalAgent(sessionId, workerId);
+    expect(results.map((result) => result.success && result.worker)).toEqual([worker, worker]);
     expect(spawnCount()).toBe(spawnsBefore + 1);
     expect(updated).toHaveBeenCalledTimes(1);
   });
@@ -190,22 +191,6 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     expect(spawnCount()).toBe(spawnsBefore);
     expect(killed).not.toHaveBeenCalled();
     expect(markers).not.toHaveBeenCalled();
-  });
-
-  it('hands a lazy activation the replacement when a restart replaces the worker it was waiting for', async () => {
-    const { sessionId, workerId } = await sessionWithAgent();
-    await stopTerminal(sessionId, workerId);
-    const parked = await parkAttach(sessionId, workerId);
-    const lazy = h.manager.getAvailableWorker(sessionId, workerId).catch((error: unknown) => error);
-    await sleep(20);
-    await h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
-    const replacement = internalAgent(sessionId, workerId);
-    const spawnsBefore = spawnCount();
-    parked.release();
-
-    expect(await lazy).toBe(replacement);
-    await parked.attach;
-    expect(spawnCount()).toBe(spawnsBefore);
   });
 
   /** A resume parked behind an attach of the worker it starts, and a restart held in its own activation. */
@@ -270,11 +255,11 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     expect(internalAgent(sessionId, workerId).pty).not.toBeNull();
   });
 
-  it('hands a lazy activation the replacement of a restart that is still in flight when it wakes', async () => {
+  it('hands a waiting attach the replacement of a restart that is still in flight when it wakes', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
     await stopTerminal(sessionId, workerId);
     const parked = await parkAttach(sessionId, workerId);
-    const lazy = h.manager.getAvailableWorker(sessionId, workerId);
+    const waiting = h.manager.restoreWorker(sessionId, workerId);
     await sleep(20);
     const restartHold = holdNextSpawnCwdCheck();
     const restart = h.manager.restartAgentWorker(sessionId, workerId, 'fresh');
@@ -286,7 +271,8 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
     restartHold.release();
     await restart;
 
-    expect(await lazy).toBe(internalAgent(sessionId, workerId));
+    const settled = await waiting;
+    expect(settled.success && settled.worker).toBe(internalAgent(sessionId, workerId));
     expect(spawnCount()).toBe(spawnsBefore + 1);
     await parked.attach;
   });

@@ -216,7 +216,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     await pause;
   });
 
-  it('createWorker, getAvailableWorker and both restart entry points reject with SessionPausingError', async () => {
+  it('createWorker and both restart entry points reject with SessionPausingError', async () => {
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
     const agent = workerOfType(session, 'agent');
@@ -225,7 +225,6 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const spawnsBefore = ptyFactory.instances.length;
 
     await expect(manager.createWorker(session.id, { type: 'terminal', name: 'Shell' })).rejects.toBeInstanceOf(SessionPausingError);
-    await expect(manager.getAvailableWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionPausingError);
     await expect(manager.restartAgentWorker(session.id, agent.id, 'fresh')).rejects.toBeInstanceOf(SessionPausingError);
     await expect(
       manager.restartAgentWorkerAsEmbedded(session.id, agent.id, EMBEDDED_DEF.id),

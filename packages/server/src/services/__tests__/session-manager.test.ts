@@ -4934,12 +4934,11 @@ describe('SessionManager', () => {
         fake.restore();
       });
 
-      it('getAvailableWorker, restoreWorker and createWorker reject with SessionDeletingError while the session is being deleted', async () => {
+      it('restoreWorker and createWorker reject with SessionDeletingError while the session is being deleted', async () => {
         const { manager, session, release, deletion, killSpy } = await holdDeletion('deleteSession');
         const agent = session.workers.find((w: Worker) => w.type === 'agent')!;
         const spawnsBefore = ptyFactory.instances.length;
 
-        await expect(manager.getAvailableWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionDeletingError);
         await expect(manager.restoreWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionDeletingError);
         await expect(manager.createWorker(session.id, { type: 'terminal', name: 'Shell' })).rejects.toBeInstanceOf(SessionDeletingError);
         expect(ptyFactory.instances.length).toBe(spawnsBefore);
@@ -8987,7 +8986,6 @@ describe('SessionManager', () => {
     it('has no PTY and no output stream: restore is refused, history / epoch / offset read as absent', async () => {
       const { manager, session, viewer } = await createSessionWithViewer();
 
-      expect(await manager.getAvailableWorker(session.id, viewer.id)).toBeNull();
       const restore = await manager.restoreWorker(session.id, viewer.id);
       expect(restore.success).toBe(false);
       expect(await manager.getWorkerOutputHistory(session.id, viewer.id)).toBeNull();
