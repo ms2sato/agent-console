@@ -720,6 +720,8 @@ describe('WorkerManager', () => {
         worker.deliverInitialPromptOnActivation = true;
         const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
 
+        session.workers.set(worker.id, worker);
+
         await wm.activateAgentWorkerPty(worker, {
           ...defaultAgentActivationParams,
           session,
@@ -739,6 +741,8 @@ describe('WorkerManager', () => {
         worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
         worker.deliverInitialPromptOnActivation = false;
         const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        session.workers.set(worker.id, worker);
 
         await wm.activateAgentWorkerPty(worker, {
           ...defaultAgentActivationParams,
@@ -2005,6 +2009,7 @@ describe('WorkerManager', () => {
           const commands: string[] = [];
           const gated = gatedCwdCheck();
           let calls = 0;
+          let restarting = false;
           const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
           const wm = new WorkerManager(
             userMode,
@@ -2025,6 +2030,8 @@ describe('WorkerManager', () => {
               if (++calls === 1) await gated.fn(...args);
             },
             seams.refusal,
+            undefined,
+            () => restarting,
           );
           const agent = () =>
             wm.initializeAgentWorker({
@@ -2035,29 +2042,37 @@ describe('WorkerManager', () => {
             });
           const params = {
             ...defaultAgentActivationParams,
+            session: buildInternalQuickSession(),
             sessionId: 'superseded-session',
             createdByUserId: 'creator-id',
             initialPrompt: 'hello world',
           };
-          return { wm, registry, minted, commands, gated, agent, params };
+          const restartInFlight = (value: boolean) => {
+            restarting = value;
+          };
+          /** The params of an attach of `worker`, which the session holds. */
+          const attachOf = (worker: InternalAgentWorker) => {
+            params.session.workers.set(worker.id, worker);
+            return { ...params, revived: true };
+          };
+          return { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf };
         }
 
         it("revokes only its own token, deletes no file and warns once, leaving the restart's", async () => {
           process.env.AUTH_MODE = 'multi-user';
-          const { wm, registry, minted, commands, gated, agent, params } = build();
+          const { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf } = build();
           const attached = agent();
           const restarted = agent();
-          let superseded = false;
           const warn = spyOn(rootLogger, 'warn');
           try {
-            const attach = wm.activateAgentWorkerPty(attached, { ...params, isSuperseded: () => superseded });
+            const attach = wm.activateAgentWorkerPty(attached, attachOf(attached));
             const outcome = attach.then(
               () => 'spawned',
               (err: Error) => err.name,
             );
             await gated.untilReached();
             await wm.activateAgentWorkerPty(restarted, params);
-            superseded = true;
+            restartInFlight(true);
             const spawns = ptyFactory.spawn.mock.calls.length;
             const commandsBefore = commands.length;
 
@@ -2088,7 +2103,7 @@ describe('WorkerManager', () => {
           const gate = new Promise<number>((resolve) => {
             failWrite = () => resolve(1);
           });
-          const { wm, registry, minted, commands, gated, agent, params } = build({
+          const { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf } = build({
             writeExit: async (nth) => {
               if (nth !== 1) return 0;
               writeReached = true;
@@ -2096,19 +2111,18 @@ describe('WorkerManager', () => {
             },
           });
           gated.release();
-          let superseded = false;
           const warn = spyOn(rootLogger, 'warn');
           const error = spyOn(rootLogger, 'error');
           try {
             const attached = agent();
-            const outcome = wm.activateAgentWorkerPty(attached, { ...params, isSuperseded: () => superseded }).then(
+            const outcome = wm.activateAgentWorkerPty(attached, attachOf(attached)).then(
               () => 'spawned',
               (err: Error) => err.name,
             );
             for (let i = 0; i < 400 && !writeReached; i++) await new Promise((resolve) => setTimeout(resolve, 5));
             expect(writeReached).toBe(true);
             await wm.activateAgentWorkerPty(agent(), params);
-            superseded = true;
+            restartInFlight(true);
             const commandsBefore = commands.length;
 
             failWrite();
@@ -2173,7 +2187,7 @@ describe('WorkerManager', () => {
             await expectNextActivationStartsAnew(built, worker);
           });
 
-          for (const [when, refusal, isSuperseded, name] of [
+          for (const [when, refusal, restartOvertook, name] of [
             ['a restart overtook the attach', null, true, 'ActivationSupersededError'],
             ['a deletion began', new SessionDeletingError('superseded-session'), false, 'SessionDeletingError'],
           ] as const) {
@@ -2184,8 +2198,9 @@ describe('WorkerManager', () => {
               const worker = built.agent();
               worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
 
+              built.restartInFlight(restartOvertook);
               const outcome = await built.wm
-                .activateAgentWorkerPty(worker, { ...resume(built.params), isSuperseded: () => isSuperseded })
+                .activateAgentWorkerPty(worker, resume(built.attachOf(worker)))
                 .then(
                   () => 'spawned',
                   (err: Error) => err.name,
@@ -2194,6 +2209,7 @@ describe('WorkerManager', () => {
               expect(outcome).toBe(name);
               expect(worker.sdkSessionId).toBe(FRESH_START_SDK_SESSION_ID);
               pending = null;
+              built.restartInFlight(false);
               await expectNextActivationStartsAnew(built, worker);
             });
           }
@@ -2260,11 +2276,17 @@ describe('WorkerManager', () => {
         });
 
         it('spawns no terminal worker either', async () => {
-          const { wm, gated } = build();
+          const { wm, gated, params, restartInFlight } = build();
           const worker = wm.initializeTerminalWorker({ id: 'superseded-terminal', name: 'T', createdAt: new Date().toISOString() });
+          params.session.workers.set(worker.id, worker);
+          restartInFlight(true);
           const spawns = ptyFactory.spawn.mock.calls.length;
 
-          const attach = wm.activateTerminalWorkerPty(worker, { ...defaultTerminalActivationParams, isSuperseded: () => true });
+          const attach = wm.activateTerminalWorkerPty(worker, {
+            ...defaultTerminalActivationParams,
+            session: params.session,
+            revived: true,
+          });
           const outcome = attach.then(
               () => 'spawned',
               (err: Error) => err.name,
@@ -2277,9 +2299,9 @@ describe('WorkerManager', () => {
         });
 
         it('spawns as usual when nothing overtook it', async () => {
-          const { wm, gated, agent, params } = build();
+          const { wm, gated, agent, attachOf } = build();
           const worker = agent();
-          const activation = wm.activateAgentWorkerPty(worker, { ...params, isSuperseded: () => false });
+          const activation = wm.activateAgentWorkerPty(worker, attachOf(worker));
           await gated.untilReached();
 
           gated.release();
@@ -2346,7 +2368,8 @@ describe('WorkerManager', () => {
 
         expect(await outcome).toBeInstanceOf(SessionDeletingError);
         // The refusal sees the session the caller captured (compared by identity by the owner of the registry).
-        expect(refusalCalls).toEqual([['recheck-agent-session', testSession]]);
+        // Asked before the prompt file write, the token mint and write, and the spawn.
+        expect(refusalCalls).toEqual(Array(3).fill(['recheck-agent-session', testSession]));
         expect(ptyFactory.spawn.mock.calls.length).toBe(spawnCallsBefore);
         expect(worker.pty).toBeNull();
         expect(revokeByWorker).toHaveBeenCalledWith(worker.id);

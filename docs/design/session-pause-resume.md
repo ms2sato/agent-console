@@ -539,6 +539,23 @@ Restore does not trust the stored `request_username`: a row whose name is not th
 
 Each check runs as the stored `request_username`, with the sandbox, permission rules and working directory resolved at check time. Restored wakeups count toward the per-session cap.
 
+### When a conditional wakeup cannot run
+
+**The worker was removed.** When the worker has been removed from its live session, the wakeup is deleted (row included) and nobody is notified; one warning is logged. The question is asked when a check starts, after the working-directory question, and again immediately before the script is spawned. A worker that only looks absent (the session is paused, not restored yet or resuming, or the worker is restarting) keeps its wakeup.
+
+**States that keep the wakeup.** A check that starts while the session is pausing, being deleted or being converted asks nothing, runs nothing and sends nothing. The same is re-checked after the working-directory question, so an answer that arrives during a pause sends nothing.
+
+Known limit: a check already preparing its sandbox can still start its script before the pause, deletion or conversion stops it. The script is then killed at once and nothing is sent.
+
+**The working directory is missing.** Each check of a session that can be resolved first asks, as the server user (`stat`), whether the session's working directory exists, for direct and elevated wakeups alike. An exit code of the condition script is never read as this answer.
+
+- The directory counts as missing only when it answers missing and its parent directory answers that it exists. The script is then not run and the condition counts as not met.
+- It is reported only after at least two consecutive such answers, the latest at least 60 seconds after the first. Any other answer starts the count again, and so does a pause. The count is held in memory, so a server restart starts it again too.
+- The timeout applies as usual; if it comes first, only the timeout notification is sent.
+- The wakeup ends as `completed_blocked` with the notification "Conditional wakeup cancelled: The session's working directory no longer exists. Create a new conditional wakeup once it is available again."
+- Not reported: when the parent is gone too, or when the server account cannot look at the directory. In the latter case an elevated wakeup gets no certain answer and is kept, and its script runs as before.
+- Known limit: a direct child of an unmounted mount point can be misread as removed, because the mount point itself still exists.
+
 ### One-shot timers (`create_timer` with `fireAt`)
 
 There is no dedicated timer design document; this file already owns the timer's pause and restart contract (above), so the one-shot form lives here too (Issue #2512).

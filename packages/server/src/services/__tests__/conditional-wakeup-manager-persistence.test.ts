@@ -82,6 +82,7 @@ describe('ConditionalWakeupManager persistence', () => {
     isDeleting: () => state.deleting,
     isPausing: () => state.pausing,
     isConverting: () => state.converting,
+    isWorkerRemovedFromLiveSession: () => false,
   };
 
   /** A server process: a manager over the shared database. */
@@ -99,7 +100,8 @@ describe('ConditionalWakeupManager persistence', () => {
       null,
       undefined,
       undefined,
-      undefined,
+      // The session's folder is a made-up path.
+      { checkFolder: async () => ({ outcome: 'ok' }) },
       repo,
     );
     managers.push(manager);

@@ -110,7 +110,6 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
     getSession: (id) => sessions.get(id),
     setSession: mock((id: string, session: InternalSession) => { sessions.set(id, session); }),
     deleteSession: mock((id: string) => { sessions.delete(id); }),
-    isWorkerRestarting: () => false,
     sessionRepository: {
       findAll: mock(async () => []),
       findById: mock(async () => null),

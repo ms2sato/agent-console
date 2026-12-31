@@ -1,8 +1,11 @@
-import { describe, it, expect, afterEach } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { describe, it, expect, afterEach, jest } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 import { ConditionalWakeupManager } from '../conditional-wakeup-manager.js';
 import { spawnAsUser, type SpawnAsUserFn } from '../privilege-elevation.js';
+import { checkFolder } from '../../lib/folder-check.js';
 
 /**
  * Real-process regression for Issue #2393: cancelling a wakeup must
@@ -125,5 +128,59 @@ describe('ConditionalWakeupManager: real-process group termination (Issue #2393)
 
     const gone = await waitUntilGone(grandchildPid, 5_000);
     expect(gone).toBe(true);
+  });
+});
+
+describe('ConditionalWakeupManager: a removed working directory on the real filesystem (Issue #2539)', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('reports a folder that was moved away, with the default folder check', async () => {
+    await assertRealFs('conditional-wakeup-manager-real-process.test.ts');
+    const root = mkdtempSync(join(tmpdir(), 'wakeup-folder-'));
+    const cwd = join(root, 'work');
+    mkdirSync(cwd);
+
+    // Real answers, with a handle on each so the test can wait for the check to be over.
+    const notices: string[] = [];
+    let scripts = 0;
+    const manager = new ConditionalWakeupManager(
+      async (notice) => {
+        notices.push(notice.notificationMessage);
+        return 'delivered';
+      },
+      (opts) => {
+        scripts += 1;
+        return spawnAsUser(opts);
+      },
+      {
+        getSession: () => ({ type: 'quick', workers: [], locationPath: cwd }),
+        isDeleting: () => false,
+        isPausing: () => false,
+        isConverting: () => false,
+        isWorkerRemovedFromLiveSession: () => false,
+      },
+    );
+    expect(await checkFolder(cwd)).toEqual({ outcome: 'ok' });
+    renameSync(cwd, join(root, 'moved'));
+
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-12-31T00:00:00.000Z'));
+    const { id } = await manager.createWakeup({
+      sessionId: 'folder-session',
+      workerId: 'folder-worker',
+      intervalSeconds: 30,
+      conditionScript: 'true',
+      onTrueMessage: 'true!',
+    });
+    await manager['checkCondition'](id);
+    expect(notices).toEqual([]);
+    jest.setSystemTime(new Date('2026-12-31T00:01:00.000Z'));
+    await manager['checkCondition'](id);
+
+    expect(notices).toEqual([expect.stringContaining('working directory no longer exists')]);
+    expect(scripts).toBe(0);
+    await manager.disposeAll();
   });
 });
