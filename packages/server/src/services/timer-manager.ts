@@ -35,10 +35,12 @@ export type TimerSaveOutcome = 'saved' | 'failed' | 'volatile';
 
 /**
  * How a delivery attempt ended. A one-shot is removed on 'delivered', removed with a warning on 'gone'
- * (no such worker) or 'unsupported' (the worker may not receive notifications), and tried again later on
- * 'retry'. An interval timer is removed on 'unsupported' only; after any other outcome it keeps ticking.
+ * (no such worker), 'worker-removed' (the worker was removed from a session that is live) or 'unsupported'
+ * (the worker may not receive notifications), and tried again later on 'retry'. An interval timer is
+ * removed on 'worker-removed' or 'unsupported' only; after any other outcome it keeps ticking ('gone' also
+ * covers a worker that only looks absent).
  */
-export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone' | 'unsupported';
+export type OnceDeliveryOutcome = 'delivered' | 'retry' | 'gone' | 'worker-removed' | 'unsupported';
 
 /** What `onTick` is told besides the timer: a one-shot reports whether it fired 60 s or more after `fireAt`. */
 export interface TimerFire {
@@ -659,14 +661,19 @@ export class TimerManager {
     }, delayMs);
   }
 
-  /** Remove an interval timer whose target may not receive notifications, so it is never tried again. */
+  /** Remove an interval timer whose target was removed or may not receive notifications, so it is never tried again. */
   private settleInterval(info: IntervalTimerInfo, outcome: OnceDeliveryOutcome): void {
+    let message: string;
     switch (outcome) {
       case 'delivered':
       case 'retry':
       case 'gone':
         return;
       case 'unsupported':
+        message = 'Interval timer dropped: its worker cannot receive notifications';
+        break;
+      case 'worker-removed':
+        message = 'Interval timer dropped: its worker no longer exists in the session';
         break;
       default:
         outcome satisfies never;
@@ -677,10 +684,7 @@ export class TimerManager {
     if (!this.timers.has(info.id)) {
       return;
     }
-    logger.warn(
-      { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
-      'Interval timer dropped: its worker cannot receive notifications',
-    );
+    logger.warn({ timerId: info.id, sessionId: info.sessionId, workerId: info.workerId }, message);
     this.deleteTimer(info.id);
   }
 
@@ -708,7 +712,7 @@ export class TimerManager {
 
   /**
    * One delivery attempt of a one-shot. The timer stays in memory and in the table while `onTick` runs and
-   * is removed only once the outcome says it was delivered (or can never be: 'gone', 'unsupported'). 'retry' keeps it and
+   * is removed only once the outcome says it was delivered (or can never be: 'gone', 'worker-removed', 'unsupported'). 'retry' keeps it and
    * arms the next attempt `ONCE_RETRY_MS` later, without a cap. Every failure other than
    * those two maps to 'retry': the notice could not be recorded (`deferral-failed`, or the delivery call threw),
    * or it was refused while nothing is recorded (the session was being deleted when it fired). A worker that
@@ -766,6 +770,7 @@ export class TimerManager {
       case 'delivered':
         break;
       case 'gone':
+      case 'worker-removed':
       case 'unsupported':
         logger.warn(
           { timerId: info.id, sessionId: info.sessionId, workerId: info.workerId },
