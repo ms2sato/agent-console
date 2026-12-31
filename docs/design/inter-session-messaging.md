@@ -180,7 +180,8 @@ The sender learns whether the notice reached the target. A stored notice is a su
 | terminal agent: ended, starting (no terminal yet, or its CLI not ready yet), busy, a person typing, or showing a question | `queued` |
 | terminal agent: an earlier notice still waits for its Enter | `queued` |
 | terminal agent: quiet | `delivered` |
-| embedded agent: waiting, asleep, or in the middle of a turn | `delivered` |
+| embedded agent: waiting or asleep | `delivered` |
+| embedded agent: in the middle of a turn, or stopping | `queued` |
 | embedded agent: start failed | `queued` |
 
 A notice that is neither taken nor stored makes the call an error, for both kinds of agent. Sending again is safe then, because the target was never told. The tool adds no wait of its own: it answers without waiting for the Enter.
@@ -200,7 +201,7 @@ One operation: the sender learns whether the notice reached the target.
 
 #### Known limits
 
-- An embedded-agent worker in the middle of a turn answers `delivered` while the notice still waits in the worker's own queue (see "Mid-turn notification queue" in the [glossary](../glossary.md)).
+- `delivered` for an embedded-agent worker means the notice was written to its process. A process that crashes before it takes the notice into a turn loses it. (A worker in the middle of a turn answers `queued`.)
 - A conversion hold that ends without delivery (the terminal exits while held, the restart is aborted, or the session is paused) leaves the notice stored until the next restart of the worker or resume of the session, although the sender was told `queued`.
 - The answer describes the moment it is given. A `queued` message whose session is paused afterwards (or whose pause began while it was being recorded) waits for the resume like a `paused` one; in both cases it is stored and must not be sent again.
 - When the call is an error because the notice could not be stored, the message file that was written stays, but nobody is told about it. Sending again makes a second file, which is harmless.

@@ -944,6 +944,7 @@ export class SessionManager {
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
       onWorkerReady: (sessionId, workerId) => this.notificationOutbox?.kick(sessionId, workerId),
+      onWorkerIdle: (sessionId, workerId) => this.notificationOutbox?.kickIfWaiting(sessionId, workerId),
       storeNotificationForPausingSession: async (s, w, p, opts) =>
         (await this.storeForPausingSession(s, w, p, opts))?.ok === false,
     });
@@ -1719,7 +1720,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts?: { replyToSessionId?: string; sourceId?: string },
+    opts?: { replyToSessionId?: string; sourceId?: string; whenBusy?: 'refuse' },
   ): Promise<SendUserMessageResult> {
     return this.embeddedAgentWorkerService.sendSystemNotification(sessionId, workerId, params, opts);
   }
@@ -1736,8 +1737,9 @@ export class SessionManager {
    *   failures are reported via the return value, matching the best-effort
    *   semantics those direct calls already had.
    * - embedded-agent: delegates to sendEmbeddedAgentSystemNotification,
-   *   which activates a dormant worker on delivery and (R3) queues the
-   *   notification instead of failing when the worker is mid-turn.
+   *   which activates a dormant worker on delivery. A busy worker refuses a
+   *   stored notice (the outbox keeps its row and retries); a notice that is
+   *   not stored (R3) is queued in memory instead.
    * - Any other worker kind (a plain terminal included), or an unresolved
    *   session/worker: `{ ok: false }`, with nothing written.
    *

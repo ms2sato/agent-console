@@ -56,6 +56,8 @@ export interface OutboxAttemptOptions {
   rowId?: string;
   /** Given when text was typed and its Enter is still to come; resolves with whether it was written. */
   onEnterPending?: (written: Promise<boolean>) => void;
+  /** A busy embedded worker refuses the attempt instead of queueing a copy in memory: the row is the queue. */
+  whenBusy?: 'refuse';
 }
 
 export interface NotificationOutboxDeps {
@@ -535,6 +537,7 @@ export class NotificationOutbox {
             sourceId: row.sourceId ?? undefined,
             onSubmitted: owner.onSubmitted,
             rowId: row.id,
+            whenBusy: 'refuse',
             onEnterPending: (written) => {
               enterPending = true;
               this.holdTyping(sessionId, workerId, row.id, written);

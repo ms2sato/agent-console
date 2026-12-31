@@ -1708,7 +1708,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   function fakeLoops() {
     /** While `holdExit` is true a shutdown is only recorded; `release` then completes it. */
     const stop: { holdExit: boolean; release?: () => void } = { holdExit: false };
-    const children: Array<{ texts: string[]; push: (event: object) => void }> = [];
+    const children: Array<{ texts: string[]; push: (event: object) => void; exit: () => void }> = [];
     const spawn: SpawnAsUserFn = () => {
       let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
       let stderrController!: ReadableStreamDefaultController<Uint8Array>;
@@ -1743,18 +1743,14 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         end: () => 0,
         flush: () => 0,
       };
-      children.push({ texts, push });
+      children.push({ texts, push, exit });
       const subprocess: FakeSubprocess = { pid: 7000 + children.length, exited, stdin, stdout, stderr, kill: exit };
       return toSpawnAsUserResult({ subprocess, stdin, elevated: false });
     };
     return { children, spawn, stop };
   }
 
-  async function busyWorker(
-    queued: PtyNotificationParams[],
-    deferredNotificationRepository?: DeferredWorkerNotificationRepository,
-  ) {
-    const loops = fakeLoops();
+  async function createManager(spawn: SpawnAsUserFn, deferredNotificationRepository?: DeferredWorkerNotificationRepository) {
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
       notificationEnter: TEST_NOTIFICATION_ENTER,
@@ -1774,10 +1770,19 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         getWorktreeIndexNumber: async () => 5,
       }),
       executeHookCommand: async () => ({ success: true }),
-      spawnAsUserFn: loops.spawn,
+      spawnAsUserFn: spawn,
       ensureMemoryDirFn: async () => undefined,
       jobQueue: new JobQueue(getDatabase()),
     });
+    return manager;
+  }
+
+  async function busyWorker(
+    queued: PtyNotificationParams[],
+    deferredNotificationRepository?: DeferredWorkerNotificationRepository,
+  ) {
+    const loops = fakeLoops();
+    const manager = await createManager(loops.spawn, deferredNotificationRepository);
     const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(1000, 'testuser', '/home/testuser');
     const session = await manager.createSession(
       {
@@ -1794,7 +1799,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect((await manager.sendEmbeddedAgentUserMessage(session.id, worker.id, 'busy')).ok).toBe(true);
     for (const [index, params] of queued.entries()) {
       expect(
-        await manager.deliverWorkerNotification(session.id, worker.id, params, { sourceId: `source-${index}` }),
+        // A stored notice never enters the memory queue, so it is seeded by single-attempt deliveries.
+        await manager.deliverWorkerNotification(session.id, worker.id, params, { sourceId: `source-${index}`, immediateOnly: true }),
       ).toEqual({ ok: true });
     }
     const service = manager['embeddedAgentWorkerService'];
@@ -1845,8 +1851,8 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
     let inserts = 0;
     const failingOnce: DeferredWorkerNotificationRepository = {
-      // The two live deliveries of busyWorker are recorded first (inserts 0 and 1); the pause stores the first held entry as insert 2.
-      insert: (...args) => (inserts++ === 2 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
+      // busyWorker's single-attempt deliveries record nothing; the pause stores the first held entry as insert 0.
+      insert: (...args) => (inserts++ === 0 ? Promise.reject(new Error('disk full')) : real.insert(...args)),
       listBySession: (sessionId) => real.listBySession(sessionId),
       countBySession: (sessionId) => real.countBySession(sessionId),
       deleteByIds: (ids) => real.deleteByIds(ids),
@@ -1862,15 +1868,18 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     expect(service.getHeldNotificationCount(workerId)).toBe(1);
 
     await manager.resumeSession(sessionId);
-    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).length === 0);
+    // The digest is a stored notice: it is refused behind the inherited entry and keeps its row.
+    await until(async () => loops.children.length === 2 && (await rowsOf(sessionId)).some((r) => r.kind === 'internal-paused-digest'));
     await settle();
+    expect(loops.children[1].texts).toHaveLength(0);
     loops.children[1].push({ v: 1, type: 'ready' });
-    await settle();
+    await until(() => loops.children[1].texts.length === 1);
     loops.children[1].push({ v: 1, type: 'state', state: 'idle' });
-    await settle();
+    await until(async () => (await rowsOf(sessionId)).length === 0);
 
     expect(loops.children[1].texts).toHaveLength(2);
-    expect(loops.children[1].texts.filter((text) => text.includes('/messages/q1.md'))).toHaveLength(1);
+    expect(loops.children[1].texts[0]).toContain('/messages/q1.md');
+    expect(loops.children[1].texts[1]).toContain('[internal:paused-digest]');
     expect(service.getHeldNotificationCount(workerId)).toBe(0);
   });
 
@@ -2071,5 +2080,195 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
     expect(restarted?.type).toBe('agent');
     expect(service.getHeldNotificationCount(workerId)).toBe(0);
+  });
+
+  describe('a stored notice and a busy worker: the row is the queue', () => {
+    const IDLE = { v: 1, type: 'state', state: 'idle' };
+
+    type Context = Awaited<ReturnType<typeof busyWorker>>;
+
+    const send = (c: Context, path: string) =>
+      c.manager.deliverWorkerNotification(c.sessionId, c.workerId, messageParams(path));
+    const memoryQueue = (c: Context) => c.service['runtimes'].get(c.workerId)!.pendingNotifications;
+    const written = (c: Context, path: string, child = 0) =>
+      c.loops.children[child]?.texts.filter((t) => t.includes(path)).length ?? 0;
+    const activityOf = (c: Context) => {
+      const worker = c.manager['sessions'].get(c.sessionId)!.workers.get(c.workerId);
+      return worker?.type === 'embedded-agent' ? worker.activityState : undefined;
+    };
+    /** Lines are handled in order: once this `active` is seen, everything pushed before it was handled. */
+    async function handled(c: Context) {
+      c.loops.children[0].push({ v: 1, type: 'state', state: 'active' });
+      await until(() => activityOf(c) === 'active');
+    }
+
+    it('is stored, not queued in memory, and is written once at the end of the turn', async () => {
+      const c = await busyWorker([]);
+
+      expect(await send(c, '/messages/kept.md')).toEqual({ ok: true, queued: true });
+      expect(await rowsOf(c.sessionId)).toHaveLength(1);
+      expect(memoryQueue(c)).toHaveLength(0);
+      expect(written(c, '/messages/kept.md')).toBe(0);
+
+      c.loops.children[0].push(IDLE);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      expect(written(c, '/messages/kept.md')).toBe(1);
+    });
+
+    it('writes three waiting notices one per end of turn, in order', async () => {
+      const c = await busyWorker([]);
+      const paths = ['/messages/n1.md', '/messages/n2.md', '/messages/n3.md'];
+      for (const path of paths) expect(await send(c, path)).toEqual({ ok: true, queued: true });
+
+      for (let turn = 0; turn < paths.length; turn++) {
+        c.loops.children[0].push(IDLE);
+        await until(async () => (await rowsOf(c.sessionId)).length === paths.length - turn - 1);
+        // 'busy' plus one notice per ended turn.
+        expect(c.loops.children[0].texts).toHaveLength(turn + 2);
+        expect(c.loops.children[0].texts[turn + 1]).toContain(paths[turn]);
+      }
+    });
+
+    it('keeps the row, still owned, when the process exits while the notice waits', async () => {
+      const c = await busyWorker([]);
+      await send(c, '/messages/crash.md');
+
+      c.loops.children[0].exit();
+      await until(() => !c.service.isServing(c.sessionId, c.workerId));
+      await settle();
+
+      const rows = await rowsOf(c.sessionId);
+      expect(rows.map((r) => r.workerId)).toEqual([c.workerId]);
+      expect(c.manager['notificationOutbox']!.owns(rows[0].id)).toBe(true);
+    });
+
+    it('is carried once by the resume digest of the next server run', async () => {
+      const c = await busyWorker([]);
+      await send(c, '/messages/restart.md');
+      // The first server is gone: nothing of its retry state survives, only the row and a dead server pid.
+      c.manager['notificationOutbox']!.dispose();
+      await new SqliteSessionRepository(getDatabase()).update(c.sessionId, { serverPid: 424242 });
+
+      const next = fakeLoops();
+      await createManager(next.spawn);
+      await until(async () => (next.children[0]?.texts.length ?? 0) > 0 && (await rowsOf(c.sessionId)).length === 0);
+      await settle();
+
+      const texts = next.children.flatMap((child) => child.texts);
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain('[internal:paused-digest]');
+      expect(texts[0].split('/messages/restart.md')).toHaveLength(2);
+    });
+
+    it('has exactly one row after a pause, and the resume digest delivers it once', async () => {
+      const c = await busyWorker([]);
+      await send(c, '/messages/paused.md');
+
+      await c.manager.pauseSession(c.sessionId);
+      expect(await rowsOf(c.sessionId)).toHaveLength(1);
+      expect(c.service.getHeldNotificationCount(c.workerId)).toBe(0);
+
+      await c.manager.resumeSession(c.sessionId);
+      await until(async () => (c.loops.children[1]?.texts.length ?? 0) > 0 && (await rowsOf(c.sessionId)).length === 0);
+      await settle();
+
+      expect(c.loops.children[1].texts).toHaveLength(1);
+      expect(c.loops.children[1].texts[0].split('/messages/paused.md')).toHaveLength(2);
+    });
+
+    it('is kept while the worker stops, and delivered after the next activation is ready', async () => {
+      const c = await busyWorker([]);
+      c.loops.stop.holdExit = true;
+      const stopped = c.manager.deactivateEmbeddedAgentWorker(c.sessionId, c.workerId);
+      await until(() => c.loops.stop.release !== undefined);
+
+      expect(await send(c, '/messages/stopping.md')).toEqual({ ok: true, queued: true });
+      expect(memoryQueue(c)).toHaveLength(0);
+      expect(await rowsOf(c.sessionId)).toHaveLength(1);
+
+      c.loops.stop.release!();
+      await stopped;
+      expect(written(c, '/messages/stopping.md')).toBe(0);
+
+      await c.manager.activateEmbeddedAgentWorker(c.sessionId, c.workerId);
+      c.loops.children[1].push({ v: 1, type: 'ready' });
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      expect(written(c, '/messages/stopping.md', 1)).toBe(1);
+    });
+
+    for (const [name, params, opts] of [
+      ['a single-attempt delivery', messageParams('/messages/once.md'), { immediateOnly: true as const }],
+      ['a kind that is not kept', REVIEW_COMMENT_PARAMS, {}],
+    ] as const) {
+      it(`still queues ${name} in memory and records no row`, async () => {
+        const c = await busyWorker([]);
+
+        expect(await c.manager.deliverWorkerNotification(c.sessionId, c.workerId, params, opts)).toEqual({ ok: true });
+
+        expect(memoryQueue(c)).toHaveLength(1);
+        expect(await rowsOf(c.sessionId)).toHaveLength(0);
+      });
+    }
+
+    it('does not drain at the end of a turn when nothing is waiting', async () => {
+      const c = await busyWorker([]);
+      const kick = spyOn(c.manager['notificationOutbox']!, 'kick');
+
+      c.loops.children[0].push(IDLE);
+      await handled(c);
+
+      expect(kick).not.toHaveBeenCalled();
+    });
+
+    it('does not kick at an end of turn whose memory-queue flush started the next turn', async () => {
+      const c = await busyWorker([messageParams('/messages/memory.md')]);
+      await send(c, '/messages/stored.md');
+      const kick = spyOn(c.manager['notificationOutbox']!, 'kick');
+
+      c.loops.children[0].push(IDLE);
+      await handled(c);
+      expect(written(c, '/messages/memory.md')).toBe(1);
+      expect(written(c, '/messages/stored.md')).toBe(0);
+      expect(kick).not.toHaveBeenCalled();
+
+      c.loops.children[0].push(IDLE);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      expect(written(c, '/messages/stored.md')).toBe(1);
+    });
+
+    it("waits for the next end of turn when a person's message gets there before the kick", async () => {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let gate: Promise<void> | null = null;
+      let heldReads = 0;
+      const gated: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: async (sessionId) => {
+          if (gate) {
+            heldReads++;
+            await gate;
+          }
+          return real.listBySession(sessionId);
+        },
+        countBySession: (sessionId) => real.countBySession(sessionId),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      const c = await busyWorker([], gated);
+      await send(c, '/messages/raced.md');
+
+      let open!: () => void;
+      gate = new Promise<void>((resolve) => { open = resolve; });
+      c.loops.children[0].push(IDLE);
+      await until(() => heldReads === 1);
+      expect((await c.manager.sendEmbeddedAgentUserMessage(c.sessionId, c.workerId, 'person')).ok).toBe(true);
+      gate = null;
+      open();
+      await settle();
+      expect(written(c, '/messages/raced.md')).toBe(0);
+      expect(await rowsOf(c.sessionId)).toHaveLength(1);
+
+      c.loops.children[0].push(IDLE);
+      await until(async () => (await rowsOf(c.sessionId)).length === 0);
+      expect(written(c, '/messages/raced.md')).toBe(1);
+    });
   });
 });

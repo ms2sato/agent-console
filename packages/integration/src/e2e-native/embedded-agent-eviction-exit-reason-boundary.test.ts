@@ -235,6 +235,7 @@ describe('Client-Server Boundary: exited.reason survives to the client as `evict
         isSessionPausing: () => false,
         deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
         onWorkerReady: () => {},
+        onWorkerIdle: () => {},
         storeNotificationForPausingSession: async () => false,
         shutdownGraceMs: 200,
         sigtermTimeoutMs: 200,

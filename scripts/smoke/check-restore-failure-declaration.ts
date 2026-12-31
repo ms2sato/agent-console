@@ -371,6 +371,7 @@ async function main(): Promise<void> {
       isSessionPausing: () => false,
       deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
       onWorkerReady: () => {},
+      onWorkerIdle: () => {},
       storeNotificationForPausingSession: async () => false,
     });
 

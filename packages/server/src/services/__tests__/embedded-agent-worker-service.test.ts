@@ -572,6 +572,7 @@ function setup(opts?: {
     deliverWorkerNotification: deliverWorkerNotification as never,
     isSessionPausing: () => false,
     onWorkerReady: () => {},
+    onWorkerIdle: () => {},
     storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs,
@@ -8539,5 +8540,108 @@ describe('EmbeddedAgentWorkerService — the worker-ready callback', () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
 
     expect(calls).toEqual([[h.sessionId, h.workerId]]);
+  });
+});
+
+describe('EmbeddedAgentWorkerService — a notice that must not be queued, and the end of a turn', () => {
+  const PARAMS: PtyNotificationParams = {
+    kind: 'internal-timer',
+    tag: 'internal:timer',
+    fields: {
+      timerId: 'stored',
+      action: 'check the build',
+      fireCount: '1',
+      nextIntervalSeconds: '60',
+      nextFireAt: '2026-01-01T00:01:00.000Z',
+    },
+    intent: 'inform',
+  };
+  const REFUSE = { whenBusy: 'refuse' as const };
+  const queueOf = (h: Harness) => getRuntimesForTest(h.service).get(h.workerId)!;
+
+  async function busy(fake = makeMultiChildFakeSpawn()) {
+    const h = setup({ spawnAsUserFnOverride: fake.fn, everActivated: true });
+    const idles: Array<[string, string]> = [];
+    h.deps.onWorkerIdle = (sessionId, workerId) => { idles.push([sessionId, workerId]); };
+    await h.service.activate(h.sessionId, h.workerId);
+    await h.service.sendUserMessage(h.sessionId, h.workerId, 'busy');
+    return { h, fake, child: fake.children[0], idles };
+  }
+
+  /** Lines are handled in order: once the marker is appended, everything before it was handled. */
+  async function handled(h: Harness, child: FakeChild, line: string) {
+    child.pushStdout(line);
+    child.pushStdout('{"v":1,"type":"context-compacted","source":"auto"}\n');
+    await waitFor(() => appendedLines(h.bufferOutput).some((l) => l.includes('context-compacted')));
+  }
+
+  it('answers TURN_IN_PROGRESS to a worker in a turn and queues nothing', async () => {
+    const { h } = await busy();
+
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE)).toMatchObject({
+      ok: false,
+      code: 'TURN_IN_PROGRESS',
+    });
+    expect(queueOf(h).pendingNotifications).toHaveLength(0);
+  });
+
+  it('answers TURN_IN_PROGRESS to a free worker that still holds an inherited queue', async () => {
+    const { h, fake, child } = await busy();
+    await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS);
+    child.setOnStdinWrite((chunk) => {
+      if (!chunk.includes('"shutdown"')) return;
+      child.pushStdout(IDLE_LINE);
+      child.simulateExit(0);
+    });
+    // The next incarnation has not reported `ready`, so it still holds the queue.
+    await h.service.restartIfActive(h.sessionId, h.workerId);
+    const writes = fake.children[1].stdinWrites.length;
+    expect(queueOf(h).turnActive).toBe(false);
+    expect(queueOf(h).holdsInheritedQueue).toBe(true);
+
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE)).toMatchObject({
+      ok: false,
+      code: 'TURN_IN_PROGRESS',
+    });
+    expect(fake.children[1].stdinWrites).toHaveLength(writes);
+    expect(queueOf(h).pendingNotifications).toHaveLength(0);
+  });
+
+  it('answers STOPPING to a process that takes no more input, and reports no free worker at its idle', async () => {
+    const { h, child, idles } = await busy();
+    let shutdownSeen = false;
+    child.setOnStdinWrite((chunk) => {
+      if (chunk.includes('"shutdown"')) shutdownSeen = true;
+    });
+    const stopped = h.service.deactivate(h.sessionId, h.workerId);
+    await waitFor(() => shutdownSeen);
+    await handled(h, child, IDLE_LINE);
+
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE)).toMatchObject({
+      ok: false,
+      code: 'STOPPING',
+    });
+    expect(queueOf(h).pendingNotifications).toHaveLength(0);
+    expect(idles).toEqual([]);
+    child.simulateExit(0);
+    await stopped;
+  });
+
+  it('reports the worker free at the end of a turn', async () => {
+    const { h, child, idles } = await busy();
+
+    await handled(h, child, IDLE_LINE);
+
+    expect(idles).toEqual([[h.sessionId, h.workerId]]);
+  });
+
+  it('does not report the worker free when the queued notification started the next turn', async () => {
+    const { h, child, idles } = await busy();
+    await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS);
+
+    await handled(h, child, IDLE_LINE);
+
+    expect(queueOf(h).turnActive).toBe(true);
+    expect(idles).toEqual([]);
   });
 });

@@ -242,6 +242,7 @@ describe('Client-Server Boundary: exited.stderrTail survives to the client (#145
         isSessionPausing: () => false,
         deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
         onWorkerReady: () => {},
+        onWorkerIdle: () => {},
         storeNotificationForPausingSession: async () => false,
         shutdownGraceMs: 200,
         sigtermTimeoutMs: 200,

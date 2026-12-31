@@ -983,6 +983,82 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  describe('an attempt by the outbox', () => {
+    // Mutation: the drain not setting `whenBusy` fails this test.
+    it('tells the worker to refuse while busy instead of keeping its own copy: the row is the queue', async () => {
+      const attempts: Array<string | undefined> = [];
+      const rows: DeferredWorkerNotificationRecord[] = [];
+      const outbox = new NotificationOutbox({
+        repository: {
+          insert: async (row) => { rows.push(row); },
+          listBySession: async () => rows,
+          countBySession: async () => rows.length,
+          deleteByIds: async () => 0,
+        },
+        attempt: async (_sessionId, _workerId, _params, opts) => {
+          attempts.push(opts.whenBusy);
+          return { ok: true };
+        },
+        canDrain: () => true,
+        workerKind: () => 'embedded',
+        isPtyAttached: () => false,
+        typingGate: () => 'go',
+        lastActivityAt: () => null,
+        lastLeftAskingAt: () => null,
+        answerQuietUntil: () => null,
+        submitSettleMs: 0,
+      });
+      expect(await outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams('BUSY') })).toEqual({ ok: true });
+
+      expect(attempts).toEqual(['refuse']);
+      outbox.clearSession('s');
+    });
+
+    // The end of a turn can be reported while the attempt it refused has not returned yet.
+    it('writes the notice once when the worker is reported free before the refused attempt returns', async () => {
+      const rows: DeferredWorkerNotificationRecord[] = [];
+      let attempts = 0;
+      let refuseFirst!: () => void;
+      const firstHeld = new Promise<void>((resolve) => { refuseFirst = resolve; });
+      const outbox = new NotificationOutbox({
+        repository: {
+          insert: async (row) => { rows.push(row); },
+          listBySession: async () => [...rows],
+          countBySession: async () => rows.length,
+          deleteByIds: async (ids) => {
+            const before = rows.length;
+            rows.splice(0, rows.length, ...rows.filter((r) => !ids.includes(r.id)));
+            return before - rows.length;
+          },
+        },
+        attempt: async () => {
+          attempts += 1;
+          if (attempts > 1) return { ok: true };
+          await firstHeld;
+          return { ok: false, error: 'turn in progress', reason: 'embedded-delivery-failed' };
+        },
+        canDrain: () => true,
+        workerKind: () => 'embedded',
+        isPtyAttached: () => false,
+        typingGate: () => 'go',
+        lastActivityAt: () => null,
+        lastLeftAskingAt: () => null,
+        answerQuietUntil: () => null,
+        submitSettleMs: 0,
+      });
+
+      const submitted = outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams('RACE') });
+      await until(() => attempts === 1);
+      outbox.kickIfWaiting('s', 'w');
+      refuseFirst();
+
+      expect(await submitted).toEqual({ ok: true, queued: true });
+      await until(() => rows.length === 0);
+      expect(attempts).toBe(2);
+      outbox.clearSession('s');
+    });
+  });
+
   describe('ownership', () => {
     /** An outbox that may not drain, over a repository whose insert can be made to fail. */
     function heldOutbox(failInsert: boolean) {
