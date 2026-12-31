@@ -290,9 +290,11 @@ export class ConversionTrustHolds {
    * that ended without delivery), or, as in {@link open}, when a shared account
    * owns the session and a conversion message is stored for it. A marked worker
    * the gate does not apply to is replayed what was stored.
-   * `mark` is what the restart got from {@link markRestarting}; it may be gone
-   * by now, also because a later restart was over first. The flush stands down
-   * only while another restart's mark is set.
+   * `mark` is what the restart got from {@link markRestarting}; it may be gone by
+   * now or go during one of this flush's awaits, because the worker or session was
+   * deleted or a later restart finished first (the worker is then no longer the
+   * session's, so this flush does nothing more). The flush stands down only while
+   * another restart's mark is set.
    */
   async flushRestartedWorker(
     sessionId: string,
@@ -308,6 +310,9 @@ export class ConversionTrustHolds {
     };
     // Only a mark that is still set is replayed.
     const markStillSet = () => (this.restarting.get(key) === mark ? mark : undefined);
+    // `restartAgentWorker` cannot reach the `superseded()` half today: nothing waits
+    // on I/O between the restart gate's release and this call. Kept, or the branch
+    // for a worker the gate does not apply to would `forget()` the later restart's mark.
     if (this.disposed || superseded()) return;
     try {
       const session = this.deps.getSession(sessionId);
