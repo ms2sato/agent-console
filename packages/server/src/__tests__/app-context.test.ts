@@ -788,8 +788,9 @@ describe('AppContext', () => {
       expect(once.id).not.toBe(interval.id);
     });
 
-    // Mutation caught: the timer tick not asking SessionManager (or ignoring the answer), or asking about
-    // the session alone. The second worker's refused delivery is the control for a temporary failure.
+    // Mutations caught: the timer tick not asking SessionManager, asking about another worker, the answer
+    // being always false, the interval timer kept on 'worker-removed', or a resume publishing no workers.
+    // The second worker's refused delivery is the control for a temporary failure.
     it('removes an interval timer at its next tick after its worker is deleted, and keeps the other worker\'s timer', async () => {
       appContext = await createAppContext({ dbPath: ':memory:' });
       const { sessionManager, sessionRepository, timerManager, db } = appContext;

@@ -129,7 +129,7 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
   });
 
   // Mutation caught: dropping the "session is in memory" condition (a paused session, and the pause half
-  // of a conversion, have no worker in memory).
+  // of a conversion, have no worker in memory), or a resume publishing the session with no workers.
   it('is false while the session is paused, under a conversion lock too, and after its resume', async () => {
     const { manager, session, removed } = await setup();
     expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
@@ -157,12 +157,14 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
     const resuming = manager.resumeSession(session.id);
     await gate.atGate;
 
-    expect(manager.getSession(session.id)).toBeDefined();
-    expect(removed()).toBe(false);
-    expect(terminalRemoved()).toBe(false);
-
-    gate.release();
-    await resuming;
+    try {
+      expect(manager.getSession(session.id)).toBeDefined();
+      expect(removed()).toBe(false);
+      expect(terminalRemoved()).toBe(false);
+    } finally {
+      gate.release();
+      await resuming;
+    }
   });
 
   // Mutation caught: dropping the isPausing condition. The worker is deleted first so that only that
@@ -172,9 +174,12 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
     await manager.deleteWorker(session.id, terminal.id);
 
     const pausing = manager.pauseSession(session.id);
-    expect(manager.getSession(session.id)).toBeDefined();
-    expect(terminalRemoved()).toBe(false);
-    await pausing;
+    try {
+      expect(manager.getSession(session.id)).toBeDefined();
+      expect(terminalRemoved()).toBe(false);
+    } finally {
+      await pausing;
+    }
   });
 
   // Mutation caught: dropping the isDeleting condition, same construction.
@@ -183,9 +188,12 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
     await manager.deleteWorker(session.id, terminal.id);
 
     const deleting = manager.deleteSession(session.id);
-    expect(manager.getSession(session.id)).toBeDefined();
-    expect(terminalRemoved()).toBe(false);
-    await deleting;
+    try {
+      expect(manager.getSession(session.id)).toBeDefined();
+      expect(terminalRemoved()).toBe(false);
+    } finally {
+      await deleting;
+    }
   });
 
   // Mutation caught: a restart taking the old worker out of the map before the new one is in.
@@ -195,9 +203,11 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
     const restarting = manager.restartAgentWorker(session.id, agent.id, 'continue');
     await gate.atGate;
 
-    expect(removed()).toBe(false);
-
-    gate.release();
+    try {
+      expect(removed()).toBe(false);
+    } finally {
+      gate.release();
+    }
     expect(await restarting).not.toBeNull();
     expect(removed()).toBe(false);
   });
