@@ -460,6 +460,14 @@ export class WorkerManager {
   }
 
   /**
+   * Whether the deletion of the worker has finished. Only then may a refused start remove the worker's
+   * output: a running deletion may still fail and keep the worker, and its own cleanup removes the output.
+   */
+  isWorkerDeletionFinished(session: InternalSession, workerId: string): boolean {
+    return this.isWorkerDeleted(session, workerId) && !session.workers.has(workerId);
+  }
+
+  /**
    * Whether the worker was deleted, or, for an attach or a resume, another worker object has taken
    * the id over. A new worker object (`revived: false`) may not have joined the session yet.
    */
@@ -724,15 +732,15 @@ export class WorkerManager {
   }
 
   /**
-   * Rethrow the error of an activation, first deleting the output of a deleted worker: loading it
-   * may have written the manifest again after the deletion's own cleanup.
+   * Rethrow the error of an activation, first deleting the output of a worker whose deletion has
+   * finished: loading it may have written the manifest again after the deletion's own cleanup.
    */
   private async rethrowWithoutDeletedOutput(
     worker: InternalPtyWorker,
     params: ActivationContext,
     error: unknown,
   ): Promise<never> {
-    if (this.isWorkerDeleted(params.session, worker.id)) {
+    if (this.isWorkerDeletionFinished(params.session, worker.id)) {
       try {
         await this.workerOutputFileManager.deleteWorkerOutput(params.sessionId, worker.id, params.resolver);
       } catch (err) {

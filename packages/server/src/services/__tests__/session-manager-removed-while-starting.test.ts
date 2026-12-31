@@ -3,7 +3,9 @@
  * worker is deleted or restarted gives way, and leaves no terminal and no file.
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import { readdirSync, statSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { registerJobHandlers } from '../../jobs/handlers.js';
+import type { JobQueue } from '../../jobs/index.js';
 import {
   h,
   installConversionHoldHarness,
@@ -52,6 +54,24 @@ function outputFilesOf(workerId: string, dir = '/test/config'): string[] {
     if (statSync(path).isDirectory()) return outputFilesOf(workerId, path);
     return String(name).includes(workerId) ? [path] : [];
   });
+}
+
+/** Keep the cleanup jobs a deletion schedules, and run them later through the real handler. */
+function captureCleanupJobs() {
+  const handlers = new Map<string, (payload: unknown) => Promise<void>>();
+  const queue = lifecycleDeps().getJobQueue()!;
+  registerJobHandlers(
+    { registerHandler: (type: string, handler: (payload: unknown) => Promise<void>) => handlers.set(type, handler) } as unknown as JobQueue,
+    lifecycleDeps().workerOutputFileManager,
+  );
+  const jobs: Array<() => Promise<void>> = [];
+  spyOn(queue, 'enqueue').mockImplementation(async (type, payload) => {
+    jobs.push(async () => handlers.get(type)!(payload));
+    return 'job-id';
+  });
+  return async () => {
+    for (const job of jobs.splice(0)) await job();
+  };
 }
 
 type Seams = {
@@ -183,6 +203,64 @@ describe('SessionManager: a worker deleted while a resume starts it', () => {
 
     expect(await resume).not.toBeNull();
     expect(outputFilesOf(deleted)).toEqual([]);
+  });
+
+  /** A resume held while it loads the output of the worker to delete, with the deletion held before its save. */
+  async function resumeRefusedDuringDeletion(type: 'agent' | 'terminal') {
+    const { sessionId, agentId, terminalId } = await sessionWithBoth();
+    const deleted = type === 'agent' ? agentId : terminalId;
+    await h.manager.pauseSession(sessionId);
+    const [log] = outputFilesOf(deleted).filter((path) => path.endsWith('.log'));
+    appendFileSync(log, 'history of the worker');
+    const history = readFileSync(log, 'utf-8');
+    const runCleanupJobs = captureCleanupJobs();
+    const outputs = lifecycleDeps().workerOutputFileManager;
+    const load = outputs.getEpoch.bind(outputs);
+    const loading = Promise.withResolvers<void>();
+    const loaded = Promise.withResolvers<void>();
+    beforeClose.push(async () => loaded.resolve());
+    spyOn(outputs, 'getEpoch').mockImplementation(async (...args) => {
+      if (args[1] === deleted) {
+        loading.resolve();
+        await loaded.promise;
+      }
+      return load(...args);
+    });
+
+    const resume = h.manager.resumeSession(sessionId);
+    await loading.promise;
+    const deletion = hold(lifecycleDeps().interSessionMessageService, 'deleteWorkerMessages');
+    const deleting = h.manager.deleteWorker(sessionId, deleted);
+    await deletion.reached;
+    loaded.resolve();
+    expect(await resume).not.toBeNull();
+    return { sessionId, deleted, log, history, deleting, releaseDeletion: deletion.release, runCleanupJobs };
+  }
+
+  // Catches: a refused start that deletes the output while the deletion can still fail.
+  it.each(['agent', 'terminal'] as const)('keeps the history of a %s worker whose deletion then fails', async (type) => {
+    const held = await resumeRefusedDuringDeletion(type);
+    const persist = lifecycleDeps().persistSession;
+    spyOn(lifecycleDeps(), 'persistSession').mockImplementation(async (session, trx) => {
+      if (!session.workers.has(held.deleted)) throw new Error('save failed');
+      return persist(session, trx);
+    });
+
+    held.releaseDeletion();
+    await expect(held.deleting).rejects.toThrow('save failed');
+
+    expect(inSession(held.sessionId, held.deleted)).toBe(true);
+    expect(readFileSync(held.log, 'utf-8')).toBe(held.history);
+  });
+
+  // Guard: the deletion's own cleanup job runs after what the refused start wrote.
+  it.each(['agent', 'terminal'] as const)('leaves nothing of a %s worker once that deletion has succeeded', async (type) => {
+    const held = await resumeRefusedDuringDeletion(type);
+    held.releaseDeletion();
+    expect(await held.deleting).toBe(true);
+    await held.runCleanupJobs();
+
+    expect(outputFilesOf(held.deleted)).toEqual([]);
   });
 });
 
