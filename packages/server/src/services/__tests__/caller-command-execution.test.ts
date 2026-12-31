@@ -1,4 +1,4 @@
-import { describe, it, expect, spyOn, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, spyOn, beforeEach, afterEach, afterAll } from 'bun:test';
 import * as fs from 'fs';
 import { homedir, userInfo } from 'node:os';
 import {
@@ -75,6 +75,19 @@ function withMultiUser<T>(fn: () => Promise<T>): Promise<T> {
     else process.env.AUTH_MODE = originalAuthMode;
   });
 }
+
+const TEST_CONFIG_DIR = '/test/config';
+const previousConfigHome = process.env.AGENT_CONSOLE_HOME;
+
+// Set before each test because cleanupMemfs() deletes the variable.
+beforeEach(() => {
+  process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+});
+
+afterAll(() => {
+  if (previousConfigHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+  else process.env.AGENT_CONSOLE_HOME = previousConfigHome;
+});
 
 const TEST_CONTEXT: CallerCommandContext = {
   callerKind: 'terminal-agent',
@@ -430,10 +443,8 @@ describe('resolveAsrtWrapMaterials (Issue #2376)', () => {
 });
 
 describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
-  const CONFIG_DIR_ROOT = getConfigDir();
-
   beforeEach(() => {
-    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
   });
 
   afterEach(() => {
@@ -476,7 +487,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(wrappedCommand).toContain("'echo hi'");
 
     const configFilePath = extractSettingsPath(wrappedCommand);
-    expect(configFilePath.startsWith(`${CONFIG_DIR_ROOT}/sandbox-configs/`)).toBe(true);
+    expect(configFilePath.startsWith(`${TEST_CONFIG_DIR}/sandbox-configs/`)).toBe(true);
     const written = JSON.parse(fs.readFileSync(configFilePath, 'utf-8'));
     // username is null (no elevation ever engages) -- the home-directory
     // AND uid anchors are this process's OWN identity, matching the
@@ -584,7 +595,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(spawnCalls).toHaveLength(1);
     expect(spawnCalls[0]!.command).toBe('echo hi');
     expect(result).toBe(fakeResult);
-    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
   });
 
   it("sandboxConfig {status:'unresolved'} -> passes the command through unchanged", async () => {
@@ -607,7 +618,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(spawnCalls).toHaveLength(1);
     expect(spawnCalls[0]!.command).toBe('echo hi');
     expect(result).toBe(fakeResult);
-    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
   });
 
   it(
@@ -657,7 +668,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
       // `sandbox-configs` directory is never even created. This replaces
       // this test's previous "known residue" expectation (one file left on
       // disk), which was true before this reordering fix.
-      expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+      expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
     },
   );
 
@@ -723,7 +734,7 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     // written (both path resolutions succeeded) before spawnAsUserImpl
     // threw -- the fix is the inner try/catch deleting it before
     // rethrowing, rather than leaking it until the process restarts.
-    const sandboxConfigsDir = `${CONFIG_DIR_ROOT}/sandbox-configs`;
+    const sandboxConfigsDir = `${TEST_CONFIG_DIR}/sandbox-configs`;
     const filesAfter = fs.existsSync(sandboxConfigsDir) ? fs.readdirSync(sandboxConfigsDir) : [];
     expect(filesAfter).toHaveLength(0);
   });
@@ -789,21 +800,13 @@ describe('spawnCallerCommand: ASRT sandbox wrap (Issue #2353)', () => {
     expect(spawnCalls).toHaveLength(1);
     expect(spawnCalls[0]!.command).toBe('echo hi');
     expect(result).toBe(fakeResult);
-    expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+    expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
   });
 });
 
 describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2353 CodeRabbit review)', () => {
-  const CONFIG_DIR_ROOT = getConfigDir();
-
   beforeEach(() => {
-    // Two of this block's tests toggle AUTH_MODE=multi-user via
-    // withMultiUser(), under which getConfigDir() reads process.env.AUTH_MODE
-    // dynamically and resolves to `/var/lib/agent-console` instead of
-    // CONFIG_DIR_ROOT (computed once, above, under the non-multi-user
-    // default) -- seed both so writeSandboxConfigFile's trusted-dir check
-    // finds a real root either way.
-    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '', '/var/lib/agent-console/.keep': '' });
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
   });
 
   afterEach(() => {
@@ -921,13 +924,7 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
         ),
       ).rejects.toThrow(SandboxPreparationError);
 
-      // Check the config root INSIDE the withMultiUser callback, while
-      // AUTH_MODE is still 'multi-user' -- getConfigDir() resolves
-      // dynamically off process.env.AUTH_MODE, so a value captured before
-      // entering the callback (or the describe-level CONFIG_DIR_ROOT, which
-      // is computed under the non-multi-user default) would check the
-      // single-user root instead of the root the code under test actually
-      // wrote under.
+      // Check the root the code under test uses, while AUTH_MODE is still 'multi-user'.
       expect(fs.existsSync(`${getConfigDir()}/sandbox-configs`)).toBe(false);
     });
 
@@ -936,10 +933,8 @@ describe('spawnCallerCommand: ASRT Overlay 3 home-directory resolution (Issue #2
 });
 
 describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #2353 CodeRabbit review)', () => {
-  const CONFIG_DIR_ROOT = getConfigDir();
-
   beforeEach(() => {
-    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
   });
 
   afterEach(() => {
@@ -1130,7 +1125,7 @@ describe('spawnCallerCommand: ASRT Overlay 2 git-directory resolution (Issue #23
       ).rejects.toThrow(SandboxPreparationError);
 
       expect(spawnCalls).toHaveLength(0);
-      expect(fs.existsSync(`${CONFIG_DIR_ROOT}/sandbox-configs`)).toBe(false);
+      expect(fs.existsSync(`${TEST_CONFIG_DIR}/sandbox-configs`)).toBe(false);
     },
   );
 
@@ -1241,11 +1236,10 @@ describe('spawnCallerCommand (Issue #2333)', () => {
 });
 
 describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
-  const CONFIG_DIR_ROOT = getConfigDir();
   const WORKTREE_PATH = '/test/hook-worktree-path';
 
   beforeEach(() => {
-    setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+    setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
   });
 
   afterEach(() => {
@@ -1295,7 +1289,7 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
 
   it('a deny rule in the worktree settings.json resolves into bashRules.deny', async () => {
     setupMemfs({
-      [`${CONFIG_DIR_ROOT}/.keep`]: '',
+      [`${TEST_CONFIG_DIR}/.keep`]: '',
       [`${WORKTREE_PATH}/.claude/settings.json`]: JSON.stringify({
         permissions: { deny: ['Bash(rm -rf /tmp/x)'] },
       }),
@@ -1317,7 +1311,7 @@ describe('hookCallerContextFromOriginSession (Issue #2356)', () => {
   // `embedded-agent-sandbox-config.test.ts`'s identical EISDIR case).
   it('a resolver failure resolves sandboxConfig to {status: "unresolved"} and bashRules to "unresolved"', async () => {
     setupMemfs({
-      [`${CONFIG_DIR_ROOT}/.keep`]: '',
+      [`${TEST_CONFIG_DIR}/.keep`]: '',
       '/etc/claude-code/managed-settings.json': null,
     });
 
@@ -1634,10 +1628,8 @@ describe('runCallerHookCommand (Issue #2333)', () => {
     // `runCallerHookCommand`, via the shared, extracted
     // `prepareAsrtWrappedCommand` helper.
     describe('ASRT sandbox wrap (Issue #2356)', () => {
-      const CONFIG_DIR_ROOT = getConfigDir();
-
       beforeEach(() => {
-        setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '' });
+        setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
       });
 
       afterEach(() => {
@@ -1981,16 +1973,8 @@ describe('runCallerHookCommand (Issue #2333)', () => {
     });
 
     describe('ASRT sandbox wrap (Issue #2356)', () => {
-      const CONFIG_DIR_ROOT = getConfigDir();
-
       beforeEach(() => {
-        // Under AUTH_MODE=multi-user, getConfigDir() reads process.env.AUTH_MODE
-        // dynamically and resolves to `/var/lib/agent-console` instead of
-        // CONFIG_DIR_ROOT (computed once above under the non-multi-user
-        // default) -- seed both so writeSandboxConfigFile's trusted-dir check
-        // finds a real root either way, matching the sibling
-        // "ASRT Overlay 3 home-directory resolution" describe's pattern.
-        setupMemfs({ [`${CONFIG_DIR_ROOT}/.keep`]: '', '/var/lib/agent-console/.keep': '' });
+        setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '' });
       });
 
       afterEach(() => {
