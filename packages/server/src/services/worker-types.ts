@@ -466,3 +466,9 @@ export function isStreamWorker(
 ): w is InternalPtyWorker | InternalEmbeddedAgentWorker {
   return w.type === 'agent' || w.type === 'terminal' || w.type === 'embedded-agent';
 }
+
+/**
+ * What became of a stored notice written to an embedded worker: the process took it into a turn, it exited
+ * without taking it, or a stop was requested first and it has exited. Server-internal, never on the wire.
+ */
+export type WrittenNoticeOutcome = 'taken' | 'exited' | 'stopped';

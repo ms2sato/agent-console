@@ -56,7 +56,7 @@ import { loadInstructions, assembleSystemPrompt } from '@agent-console/embedded-
 import { reconstructConversation, RestoreReconstructionError } from '@agent-console/embedded-agent/src/restore.js';
 import { prepareMemoryDir, type EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { InternalSession } from './internal-types.js';
-import type { InternalEmbeddedAgentWorker, InternalWorker } from './worker-types.js';
+import type { InternalEmbeddedAgentWorker, InternalWorker, WrittenNoticeOutcome } from './worker-types.js';
 import { ActivationSupersededError, type WorkerManager } from './worker-manager.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { McpTokenRegistry } from '../mcp/mcp-auth.js';
@@ -363,7 +363,8 @@ export class EmbeddedMessageDeliveryError extends Error {
  * packages/shared or any schema file).
  */
 export type SendUserMessageResult =
-  | { ok: true; id: string }
+  /** `taken`: only for a stored notice; see {@link Runtime.untakenNotice}. */
+  | { ok: true; id: string; taken?: Promise<WrittenNoticeOutcome> }
   | { ok: true; queued: true }
   | { ok: false; code: 'NOT_ACTIVATED' | 'TURN_IN_PROGRESS' | 'WRITE_FAILED' | 'STOPPING'; error: string };
 
@@ -867,6 +868,13 @@ interface Runtime {
    * new notification queues behind the inherited ones.
    */
   holdsInheritedQueue: boolean;
+  /**
+   * The stored notice written to the process and not yet seen taken into a turn, or null. Its id is the
+   * written message's. Resolved through {@link settleUntakenNotice} only: `taken` by the first event of
+   * that turn or by an `idle` after `ready`, neither of which counts once a stop was requested; else
+   * by the process's exit, as `exited` also when the stop was the engine's own fatal.
+   */
+  untakenNotice: { id: string; resolve: (outcome: WrittenNoticeOutcome) => void } | null;
   /** `ready` was reported and the initial-prompt delivery has been tried. */
   readyHandled: boolean;
   /** `activate` can no longer roll this process back. */
@@ -914,6 +922,14 @@ interface Runtime {
  */
 function takesNoInput(runtime: Runtime): boolean {
   return runtime.shutdownRequested || runtime.exitObserved;
+}
+
+/** Answer what became of the written notice. Once per notice; a later call finds none. */
+function settleUntakenNotice(runtime: Runtime, outcome: WrittenNoticeOutcome): void {
+  const notice = runtime.untakenNotice;
+  if (!notice) return;
+  runtime.untakenNotice = null;
+  notice.resolve(outcome);
 }
 
 // `RestoreInfo` moved to worker-types.ts (#1449 CI fix): defining it here and
@@ -1947,6 +1963,7 @@ export class EmbeddedAgentWorkerService {
         credentialSourceLogged: false,
         pendingNotifications: [],
         holdsInheritedQueue: (this.heldNotifications.get(workerId)?.entries.length ?? 0) > 0,
+        untakenNotice: null,
         readyHandled: false,
         activationCompleted: false,
         stderrTail: '',
@@ -2215,7 +2232,7 @@ export class EmbeddedAgentWorkerService {
    * With `whenBusy: 'refuse'` (a notice the outbox holds in its stored row)
    * nothing is queued: a worker mid-turn, or still holding an inherited
    * queue, answers `TURN_IN_PROGRESS`, and a process that takes no more input
-   * answers `STOPPING`.
+   * answers `STOPPING`. A written one answers with `taken`.
    */
   async sendSystemNotification(
     sessionId: string,
@@ -2227,7 +2244,7 @@ export class EmbeddedAgentWorkerService {
     return this.deliverUserTurn(sessionId, workerId, text, {
       notification,
       ...(opts.whenBusy === 'refuse'
-        ? { refuseBehindInheritedQueue: true as const }
+        ? { storedNotice: true as const }
         : { queueOnBusy: { params, opts: { replyToSessionId: opts.replyToSessionId, sourceId: opts.sourceId } } }),
     });
   }
@@ -2383,9 +2400,10 @@ export class EmbeddedAgentWorkerService {
       queueOnBusy?: Omit<QueuedNotification, 'queuedAt'>;
       /**
        * A stored notice: it is not queued, and it must not overtake the
-       * inherited entries, so it is refused while they are held.
+       * inherited entries, so it is refused while they are held. Once written
+       * the result carries whether the process took it.
        */
-      refuseBehindInheritedQueue?: true;
+      storedNotice?: true;
     } = {},
   ): Promise<SendUserMessageResult> {
     const failure = await this.ensureDeliverable(sessionId, workerId);
@@ -2418,7 +2436,7 @@ export class EmbeddedAgentWorkerService {
       });
       return { ok: true, queued: true };
     }
-    if (runtime.turnActive || (opts.refuseBehindInheritedQueue && runtime.holdsInheritedQueue)) {
+    if (runtime.turnActive || (opts.storedNotice && runtime.holdsInheritedQueue)) {
       return { ok: false, code: 'TURN_IN_PROGRESS', error: 'turn in progress' };
     }
     if (noInput) {
@@ -2488,9 +2506,16 @@ export class EmbeddedAgentWorkerService {
       logger.warn({ sessionId, workerId, err }, 'Failed to forward user message to embedded-agent stdin');
       return { ok: false, code: 'WRITE_FAILED', error: 'failed to write to subprocess stdin' };
     }
+    // No await since the write: no event of this turn can have been read yet.
+    let taken: Promise<WrittenNoticeOutcome> | undefined;
+    if (opts.storedNotice) {
+      taken = new Promise<WrittenNoticeOutcome>((resolve) => {
+        runtime.untakenNotice = { id, resolve };
+      });
+    }
     this.appendEvent(runtime.ctx, event);
 
-    return { ok: true, id };
+    return { ok: true, id, ...(taken ? { taken } : {}) };
   }
 
   /**
@@ -3178,6 +3203,12 @@ export class EmbeddedAgentWorkerService {
     runtime.consecutiveParseFailures = 0;
     const event = result.output;
 
+    // A stop cancels the running turn (`turn-error`, then `idle`): after the request neither shows that
+    // the agent acted on the notice.
+    if (!runtime.shutdownRequested && 'turnId' in event && event.turnId === runtime.untakenNotice?.id) {
+      settleUntakenNotice(runtime, 'taken');
+    }
+
     // (a)+(b): append the raw line and fan out.
     this.appendLine(ctx, line);
 
@@ -3205,6 +3236,8 @@ export class EmbeddedAgentWorkerService {
       // before that (the restore-boundary compaction's) ends no turn: a
       // message already written to it has not run.
       if (event.state === 'idle' && runtime.readyHandled) {
+        // A turn that ended without an event of its own (a throw) was still run.
+        if (!runtime.shutdownRequested) settleUntakenNotice(runtime, 'taken');
         runtime.turnActive = false;
         runtime.activeTurnId = null;
         // Ending a fatal chain: a turn that reached its own end is the engine
@@ -3845,6 +3878,11 @@ export class EmbeddedAgentWorkerService {
   ): Promise<void> {
     const { ctx } = runtime;
     const { worker, sessionId, workerId } = ctx;
+
+    // The streams are drained: a notice not settled by now was not taken. Before any guard or `await`.
+    // A fatal's replacement requests the stop itself: that exit is nobody's request.
+    const stopped = runtime.shutdownRequested && !runtime.fatalReplacementStarted;
+    settleUntakenNotice(runtime, stopped ? 'stopped' : 'exited');
 
     // Stale-exit guard: if a newer activation has already replaced the live
     // subprocess handle, this is a superseded incarnation's exit. Touching the

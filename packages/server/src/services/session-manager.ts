@@ -1882,6 +1882,7 @@ export class SessionManager {
       if (!result.ok) {
         return { ok: false, error: result.error, reason: 'embedded-delivery-failed' };
       }
+      if ('taken' in result && result.taken) opts.onTakenPending?.(result.taken);
       return { ok: true };
     }
 
