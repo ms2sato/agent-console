@@ -27,7 +27,8 @@ async function pausedSessionWithShell() {
 describe('SessionPauseResumeService: overlapping activations of one shell worker', () => {
   installConversionHoldHarness();
 
-  // Catches: a resume that does not share the ordering with an attach (two shells).
+  // Catches: nothing between a resume and an attach (two shells), and an attach that ignores
+  // `spawned: false`.
   it('starts and marks once when an attach comes while a resume starts the shell', async () => {
     const { sessionId, workerId } = await pausedSessionWithShell();
     const { markers, activated } = observe();
