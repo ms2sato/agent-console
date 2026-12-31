@@ -2839,6 +2839,7 @@ describe('MCP Server Tools', () => {
 
       // Resolve the first turn -> idle -> the outbox delivers the stored
       // notification as the next turn.
+      fakeEmbeddedSpawn.pushLine({ v: 1, type: 'ready' });
       fakeEmbeddedSpawn.pushLine({ v: 1, type: 'state', state: 'idle' });
       await waitFor(() => fakeEmbeddedSpawn.stdinWrites.length > stdinWritesBeforeSecondSend);
 

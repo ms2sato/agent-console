@@ -581,6 +581,8 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
 
     await sessionManager.activateEmbeddedAgentWorker(session.id, workerId);
     expect(fake.captured.length).toBe(1);
+    // Only an `idle` after `ready` ends a turn.
+    fake.pushStdout(`${JSON.stringify({ v: 1, type: 'ready' })}\n`);
 
     return { sessionId: session.id, workerId };
   }

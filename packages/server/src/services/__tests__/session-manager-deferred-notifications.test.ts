@@ -1796,6 +1796,9 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     );
     const worker = session.workers.find((w) => w.type === 'embedded-agent')!;
     await manager.activateEmbeddedAgentWorker(session.id, worker.id);
+    // Only an `idle` after `ready` ends a turn.
+    loops.children[0].push({ v: 1, type: 'ready' });
+    await until(() => manager['embeddedAgentWorkerService']['runtimes'].get(worker.id)!.readyHandled);
     expect((await manager.sendEmbeddedAgentUserMessage(session.id, worker.id, 'busy')).ok).toBe(true);
     for (const [index, params] of queued.entries()) {
       expect(
