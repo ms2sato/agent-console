@@ -507,7 +507,7 @@ export class SessionPauseResumeService {
       for (const worker of workers.values()) {
         if (worker.type === 'agent') {
           // Reviving an already-existing worker (not a fresh start): the
-          // conversation always continues, same as getAvailableWorker / restoreWorker.
+          // conversation always continues, same as restoreWorker.
           const startupIntent = resolveStartupIntent('continue', {
             deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
             initialPrompt: internalSession.initialPrompt,
