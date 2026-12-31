@@ -91,7 +91,8 @@ export interface SessionOwnershipConversionDeps {
   /** Live or paused session, or null. */
   findSession: (sessionId: string) => Promise<ConvertibleSessionInfo | null>;
   isSessionLive: (sessionId: string) => boolean;
-  pauseSession: (sessionId: string) => Promise<{ paused: boolean }>;
+  /** The conversion reads which conversation each CLI is in by itself, so its pauses ask nothing. */
+  pauseSession: (sessionId: string, options?: { askCurrentConversation: false }) => Promise<{ paused: boolean }>;
   /**
    * Resume as the "continuation" the conversion itself acquired the shared
    * session-lifecycle lock for (step 6). In production this is wired to a
@@ -308,6 +309,24 @@ function carriedConversationId(sdkSessionIds: Map<string, string | null>, worker
   return id === null || isFreshStartSdkSessionId(id) ? null : id;
 }
 
+/**
+ * The id each worker's row should name when the conversion did not happen: the
+ * carried one, else the one read from its running CLI. What was only read never
+ * replaces the fresh-start marker.
+ */
+function idsToKeep(
+  workers: AgentWorkerSnapshot[],
+  carried: Map<string, string | null> | undefined,
+  live: LiveConversations,
+): Map<string, string | null> {
+  return new Map(
+    workers.map((worker) => {
+      const read = isFreshStartSdkSessionId(worker.sdkSessionId) ? undefined : live.get(worker.id)?.sessionId;
+      return [worker.id, (carried && carriedConversationId(carried, worker.id)) ?? read ?? null];
+    }),
+  );
+}
+
 export class SessionOwnershipConversionService {
   constructor(private readonly deps: SessionOwnershipConversionDeps) {}
 
@@ -441,7 +460,7 @@ export class SessionOwnershipConversionService {
     const previousOwnerId = session.createdBy!;
     const wasRunning = this.deps.isSessionLive(sessionId);
 
-    const { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
+    const { fromUsername, agentWorkers, readWorkerIds, liveConversations, resolvedSince, directories } = await this.preflight(
       session,
       previousOwnerId,
       sharedUsername,
@@ -464,7 +483,7 @@ export class SessionOwnershipConversionService {
       // A `/clear` needs a running CLI: nothing started after this is one.
       const resolvedUntil = this.clockMs();
       if (wasRunning) {
-        const { paused } = await this.deps.pauseSession(sessionId);
+        const { paused } = await this.deps.pauseSession(sessionId, { askCurrentConversation: false });
         if (!paused) {
           throw new SessionConversionConflictError(sessionId, 'the session could not be paused');
         }
@@ -540,7 +559,12 @@ export class SessionOwnershipConversionService {
       });
     } catch (err) {
       // First, and before the session is resumed: what is resumed is what the row says.
-      if (carried && snapshot) await this.keepCarriedIds(sessionId, previousOwnerId, snapshot.workers, carried.sdkSessionIds);
+      // Past the pause the CLIs are gone: what was carried, else what was read
+      // from them, is what each worker's previous owner was in.
+      if (progress.pastPause) {
+        const ids = idsToKeep(agentWorkers, carried?.sdkSessionIds, liveConversations);
+        await this.keepCarriedIds(sessionId, previousOwnerId, agentWorkers, ids);
+      }
       // A lost race: the winner copied to the same paths, so what is there may be its own.
       // Unknown counts as owned: leaving copies behind is better than removing a winner's.
       const owned = await withinBound(
@@ -656,6 +680,8 @@ export class SessionOwnershipConversionService {
     sharedUsername: string,
   ): Promise<{
     fromUsername: string | null;
+    /** The agent workers' rows as they were before the pause. */
+    agentWorkers: AgentWorkerSnapshot[];
     /** The agent workers the checks here were made for. */
     readWorkerIds: Set<string>;
     /** The one of them the conversion's messages are addressed to. */
@@ -744,7 +770,7 @@ export class SessionOwnershipConversionService {
     }
 
     const readWorkerIds = new Set(agentWorkers.map((worker) => worker.id));
-    return { fromUsername, readWorkerIds, liveConversations, resolvedSince, directories };
+    return { fromUsername, agentWorkers, readWorkerIds, liveConversations, resolvedSince, directories };
   }
 
   /** The system clock in production, which the CLI stamps its transcripts from. */
@@ -1095,7 +1121,7 @@ export class SessionOwnershipConversionService {
     try {
       // The failed resume already removed the session from memory; make sure.
       if (this.deps.isSessionLive(sessionId)) {
-        const { paused } = await this.deps.pauseSession(sessionId);
+        const { paused } = await this.deps.pauseSession(sessionId, { askCurrentConversation: false });
         if (!paused) return await failed('the session could not be paused', false);
       }
 
@@ -1149,7 +1175,7 @@ export class SessionOwnershipConversionService {
    * which one each worker was in is known, and the resume as the previous owner
    * continues it. Writes only that column, all workers or none, and only where
    * the previous owner still owns the session and the row still holds the id
-   * read at the pause. Never throws: the conversion has failed already, for its
+   * read before the pause. Never throws: the conversion has failed already, for its
    * own reason. A write still running at the bound may commit afterwards, under
    * the same conditions.
    */
@@ -1189,7 +1215,7 @@ export class SessionOwnershipConversionService {
     try {
       await withinBound(write(), this.deps.timeouts?.ownershipMs ?? OWNERSHIP_TIMEOUT_MS);
     } catch (err) {
-      logger.error({ sessionId, err }, 'Could not record which conversation the previous owner was in');
+      logger.warn({ sessionId, err }, 'Could not record which conversation the previous owner was in');
     }
   }
 

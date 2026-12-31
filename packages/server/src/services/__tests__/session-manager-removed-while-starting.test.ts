@@ -241,6 +241,28 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
+  // Catches: a mark check placed before the current-conversation question instead of right before the kill.
+  it('stops nothing and resets nothing for a restart whose worker is deleted during the conversation question', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    spyOn(lifecycleDeps(), 'adoptCurrentConversation').mockImplementationOnce(() => {
+      reached.resolve();
+      return gate.promise;
+    });
+    const restart = h.manager.restartAgentWorker(sessionId, agentId, 'continue');
+    await reached.promise;
+    expect(await h.manager.deleteWorker(sessionId, agentId)).toBe(true);
+    const reset = spyOn(lifecycleDeps().workerOutputFileManager, 'resetWorkerOutput');
+    const killed = spyOn(workerManager(), 'killWorker');
+    gate.resolve();
+
+    expect(await restart).toBeNull();
+    expect(killed).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+  });
+
   // Catches: an attach that does not answer "not found" for a marked id. Without that it starts over in a loop
   // that never yields, so the run hangs instead of failing.
   it('answers "not found" to an attach while the deletion is running', async () => {
