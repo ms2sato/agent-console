@@ -140,16 +140,39 @@ describe('SessionManager.persistSessionsForShutdown', () => {
     expect((await workerPids(id)).every((pid) => pid === null)).toBe(true);
   });
 
+  // Both saves wait for the connection together, so the order they land in is
+  // the database's, not the order of these statements finishing by themselves.
   it('ends with no ids when a save is still in flight at the shutdown write', async () => {
     const id = await createRunningSession();
     const { manager, session } = internals(id);
+    const original = context.sessionRepository.save.bind(context.sessionRepository);
+    const shapes: Array<{ serverPid: number | null | undefined; workerPids: number }> = [];
+    const landed: number[] = [];
+    const save = spyOn(context.sessionRepository, 'save').mockImplementation(async (persisted, executor) => {
+      const index = shapes.push({
+        serverPid: persisted.serverPid,
+        workerPids: persisted.workers.filter((w) => 'pid' in w && w.pid !== null).length,
+      }) - 1;
+      await original(persisted, executor);
+      landed.push(index);
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const holding = context.db.transaction().execute(() => held);
 
     const earlier = manager.persistSession(session);
-    await stop();
-    await earlier;
+    // Built already, with the ids, and not yet written.
+    expect(shapes).toEqual([{ serverPid: process.pid, workerPids: 2 }]);
+    expect(landed).toEqual([]);
+    const stopping = stop();
+    release();
+    await Promise.all([holding, earlier, stopping]);
 
+    expect(shapes[1]).toEqual({ serverPid: null, workerPids: 0 });
+    expect(landed).toEqual([0, 1]);
     expect((await sessionRow(id))!.server_pid).toBeNull();
     expect((await workerPids(id)).every((pid) => pid === null)).toBe(true);
+    save.mockRestore();
   });
 
   // The only case that fails when a sealed refusal is not skipped.

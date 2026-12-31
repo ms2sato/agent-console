@@ -480,6 +480,8 @@ export class SessionInitializationService {
     let killedCount = 0;
     let sweptProcessCount = 0;
     let preservedCount = 0;
+    // Rows this start inherited, paused rows, and rows a normal shutdown cleared.
+    let withoutServerPidCount = 0;
     const sessionsToPause: PersistedSession[] = [];
 
     for (const session of persistedSessions) {
@@ -490,7 +492,7 @@ export class SessionInitializationService {
       }
 
       if (!session.serverPid) {
-        logger.warn({ sessionId: session.id }, 'Session has no serverPid (legacy session), skipping cleanup');
+        withoutServerPidCount++;
         preservedCount++;
         continue;
       }
@@ -539,6 +541,7 @@ export class SessionInitializationService {
       sweptOrphanProcesses: sweptProcessCount,
       sessionsPausedAtStart: sessionsToPause.length,
       preservedSessions: preservedCount,
+      withoutServerPid: withoutServerPidCount,
       serverPid: currentServerPid,
     }, 'Orphan cleanup completed');
   }
