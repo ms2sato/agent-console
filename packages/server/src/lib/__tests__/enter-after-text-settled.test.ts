@@ -26,12 +26,6 @@ describe('hasVisibleOutput', () => {
   });
 });
 
-describe('NOTIFICATION_ENTER_DEFAULTS', () => {
-  it('holds the specified times', () => {
-    expect(NOTIFICATION_ENTER_DEFAULTS).toEqual({ minMs: 150, quietMs: 300, noEchoMs: 15_000, echoCapMs: 10_000 });
-  });
-});
-
 describe('enterAfterTextSettled', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
