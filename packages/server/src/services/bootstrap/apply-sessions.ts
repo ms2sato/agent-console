@@ -32,7 +32,7 @@ import type {
   BootstrapSessionEntry,
   BootstrapTimerEntry,
 } from './config.js';
-import { findDeadParentLink, relinkChild } from './relink-child.js';
+import { PARENT_WITHOUT_WORKER_REASON, findDeadParentLink, relinkChild } from './relink-child.js';
 import {
   SESSIONS_REPORT_MESSAGE,
   buildBootstrapReport,
@@ -349,6 +349,12 @@ async function relinkStep(
     const dead = await findDeadParentLink(child, parent.resourceId, sessions.sessionExists);
     if (dead === null) return {};
     if (ctx.dryRun) {
+      // A parent that exists is checked as the real run checks it; one that would be created has no id yet.
+      if (parent.resourceId !== undefined) {
+        const current = await sessions.findSession(parent.resourceId);
+        if (current === undefined) return failed({ reason: 'parent session could not be read' });
+        if (!current.workers.some(canReceiveNotifications)) return failed({ reason: PARENT_WITHOUT_WORKER_REASON });
+      }
       return {
         parentLinkWouldChange: true,
         previousParentSessionId: dead,

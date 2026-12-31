@@ -1085,6 +1085,22 @@ describe('runBootstrapSessions', () => {
       expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
     });
 
+    it('dry run: a parent with no agent worker is reported as the real run would report it', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      const helper = await bound('helper');
+      // Another session already on the parent's branch: the pass would adopt it, and it has no agent worker.
+      world.addSession({ id: 'other-parent', branch: stored(helper).branch.replace('helper', 'watch'), workers: [] });
+      world.events = [];
+
+      await run(config(child('helper')), { dryRun: true });
+
+      const line = entryLine('Bootstrap: exists', 'helper')!;
+      expect(line.obj).toMatchObject({ parentLinkFailed: true });
+      expect(line.obj).not.toHaveProperty('parentLinkWouldChange');
+      expect(stored(helper).parentSessionId).toBe(oldParent);
+      expect(world.events).toEqual([]);
+    });
+
     it('dry run: nothing is written or sent and the report says the link would change', async () => {
       const oldParent = await startThenDeleteParent(config(child('helper')));
       const helper = await bound('helper');

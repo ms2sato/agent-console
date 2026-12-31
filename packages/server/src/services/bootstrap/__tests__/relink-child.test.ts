@@ -1,10 +1,24 @@
 /** `relinkChild` on its own, as a caller outside the bootstrap pass uses it. */
 import { describe, it, expect } from 'bun:test';
 import type { Session } from '@agent-console/shared';
+import { buildQuickSession } from '../../../__tests__/utils/build-test-data.js';
 import { PARENT_RECREATED_MESSAGE, findDeadParentLink, relinkChild, type RelinkChildDeps } from '../relink-child.js';
 
 const session = (id: string, parentSessionId?: string): Session =>
-  ({ id, parentSessionId, workers: [{ id: `${id}-w0`, type: 'agent' }] }) as unknown as Session;
+  buildQuickSession({
+    id,
+    parentSessionId,
+    workers: [
+      {
+        id: `${id}-w0`,
+        type: 'agent',
+        name: 'Agent',
+        agentId: 'claude-code-builtin',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        activated: true,
+      },
+    ],
+  });
 
 function deps(existing: string[] = []) {
   const events: unknown[] = [];
