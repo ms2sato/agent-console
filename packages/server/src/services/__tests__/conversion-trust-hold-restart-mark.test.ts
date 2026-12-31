@@ -3,33 +3,28 @@
  * worker starts. Drives the hold directly, with its collaborators faked.
  */
 import { describe, it, expect, mock, afterEach } from 'bun:test';
-import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
-import { ConversionTrustHolds, type ConversionTrustHoldDeps } from '../conversion-trust-hold.js';
-import type { InternalSession } from '../internal-types.js';
-import type { InternalAgentWorker } from '../worker-types.js';
+import { ConversionTrustHolds } from '../conversion-trust-hold.js';
+import type { DeferredWorkerNotificationRepository } from '../../repositories/deferred-worker-notification-repository.js';
+import { buildInternalAgentWorker, buildInternalQuickSession } from '../../__tests__/utils/build-test-data.js';
+import { MockPty } from '../../__tests__/utils/mock-pty.js';
 
 const SESSION_ID = 'session-1';
 const WORKER_ID = 'worker-1';
 
 function setup() {
-  const worker = {
-    id: WORKER_ID,
-    type: 'agent',
-    agentId: CLAUDE_CODE_AGENT_ID as string,
-    pty: { pid: 1 },
-    postInjectionOutputWaiters: new Set<() => void>(),
-  };
-  const session = {
-    id: SESSION_ID,
-    createdBy: 'shared-user',
-    locationPath: '/repo',
-    workers: new Map([[WORKER_ID, worker as unknown as InternalAgentWorker]]),
-  } as unknown as InternalSession;
+  const worker = buildInternalAgentWorker({ id: WORKER_ID, pty: new MockPty(1) });
+  const session = buildInternalQuickSession([worker], { id: SESSION_ID, createdBy: 'shared-user' });
   const listBySession = mock(async () => []);
-  const deleteByIds = mock(async () => {});
+  const deleteByIds = mock(async () => 0);
+  const repository: DeferredWorkerNotificationRepository = {
+    insert: async () => {},
+    listBySession,
+    deleteByIds,
+    countBySession: async () => 0,
+  };
   const writeInput = mock(() => true);
   const holds = new ConversionTrustHolds({
-    repository: { listBySession, deleteByIds } as unknown as ConversionTrustHoldDeps['repository'],
+    repository,
     todoRepository: null,
     getSession: () => session,
     isPausing: () => false,
@@ -62,8 +57,8 @@ describe('ConversionTrustHolds: the start of a restarted worker\'s flush', () =>
   it("leaves a later restart's mark alone when the gate does not apply to the worker", async () => {
     const { holds, session, worker, listBySession, deleteByIds, writeInput } = setup();
     current = holds;
-    const first = holds.markRestarting(session, worker as unknown as InternalAgentWorker);
-    const second = holds.markRestarting(session, worker as unknown as InternalAgentWorker);
+    const first = holds.markRestarting(session, worker);
+    const second = holds.markRestarting(session, worker);
     expect(first).toBeDefined();
     expect(second).toBeDefined();
     worker.agentId = 'another-agent';

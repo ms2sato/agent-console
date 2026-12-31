@@ -476,11 +476,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     // The order a later restart can reach: it takes the mark while the first flush
     // waits for the rows, and is over before they arrive.
     //
-    // Reach, measured by mutating the hold:
-    // - the worker-identity return before the hold is created removed: "opens no
-    //   hold when the second restart's mark went to a hold" fails.
-    // - `markStillSet` answering the mark it was given: neither test fails; the
-    //   replay it would start stops at once, as that mark is no longer set.
+    // Reach, measured by mutating the hold: with the worker-identity return
+    // before the hold is created removed, this test fails.
     it("opens no hold when the second restart's mark went to a hold", async () => {
       const { session, workerId } = await storedNotHeld();
       const lookup = lookups['reading the stored rows']();
@@ -500,25 +497,45 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(marks()).toBe(0);
     });
 
-    it("replays nothing more when the second restart's mark ended in a replay", async () => {
-      const { session, workerId } = await sharedWithoutConversion();
-      const lookup = lookups['reading the stored rows']();
-      await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
-      await lookup.reached;
-      const second = await restartStopped(POINTS[1], session.id, workerId);
-      await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('ONE'));
-      second.release();
-      await second.restart;
-      await becomeReady(session.id, workerId, 1);
-      await until(() => marks() === 0);
+    // A later restart that fails after its kill installs no worker: the session
+    // still holds the first restart's one, without a terminal.
+    //
+    // Reach, measured by mutating the hold:
+    // - both "worker is gone" checks removed (in `start` and `evaluate`): "leaves
+    //   no hold and keeps the rows ... and the gate applies" fails.
+    // - `abortRestart` leaving the mark: both of these fail.
+    // - `abortRestart` not remembering the worker: "... and the gate does not
+    //   apply" fails.
+    const failedRestarts = [
+      ['the gate applies', storedNotHeld],
+      ['the gate does not apply', sharedWithoutConversion],
+    ] as const;
 
-      lookup.open();
-      await settle();
-      expect(holdState().isHeld(session.id, workerId)).toBe(false);
-      expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
-      expect(await rowsOf(session.id)).toHaveLength(0);
-      expect(marks()).toBe(0);
-    });
+    for (const [when, setup] of failedRestarts) {
+      it(`leaves no hold and keeps the rows when the second restart failed after its kill and ${when}`, async () => {
+        const { session, workerId } = await setup();
+        const lookup = lookups['reading the stored rows']();
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await lookup.reached;
+        const second = await restartStopped(POINTS[0], session.id, workerId);
+        await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
+        second.fail(new Error('spawn failed'));
+        await expect(second.restart).rejects.toThrow('spawn failed');
+        const kept = (await rowsOf(session.id)).length;
+
+        lookup.open();
+        await settle();
+        expect(holdState().isHeld(session.id, workerId)).toBe(false);
+        expect(internalAgent(session.id, workerId).pty).toBeNull();
+        expect(await rowsOf(session.id)).toHaveLength(kept);
+        expect(marks()).toBe(0);
+
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await releaseNewHold(session.id, workerId);
+        expect(occurrences([ptyOf(session.id, workerId)], 'action=INSIDE')).toBe(1);
+        expect(marks()).toBe(0);
+      });
+    }
 
     it('takes over the mark of an earlier restart that switched to an agent that is never gated', async () => {
       const { session, workerId } = await sharedWithoutConversion();

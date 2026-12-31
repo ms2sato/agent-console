@@ -292,9 +292,10 @@ export class ConversionTrustHolds {
    * the gate does not apply to is replayed what was stored.
    * `mark` is what the restart got from {@link markRestarting}; it may be gone by
    * now or go during one of this flush's awaits, because the worker or session was
-   * deleted or a later restart finished first (the worker is then no longer the
-   * session's, so this flush does nothing more). The flush stands down only while
-   * another restart's mark is set.
+   * deleted or a later restart was over first. A later restart that installed its
+   * own worker leaves this flush nothing to do; one that failed after its kill
+   * leaves the session this worker without a terminal, and a hold opened for it
+   * ends at once. The flush stands down only while another restart's mark is set.
    */
   async flushRestartedWorker(
     sessionId: string,
