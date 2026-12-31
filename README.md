@@ -319,7 +319,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 
 | Tool | Description |
 |------|-------------|
-| `send_session_message` | Send a message to a worker in another session (file-based with PTY notification) |
+| `send_session_message` | Send a message to a worker in another session (file-based with PTY notification); the answer says whether it was delivered, queued, or waits for a paused session |
 | `check_sandbox_settings` | List every entry of the session's `settings.json` files that is refused, not enforced or ignored, with the fix; updates the settings Todo items, and works while commands are refused |
 | `write_memo` | Write a Markdown memo for a session, visible in the UI |
 | `create_todo` | Add an item to the human Todo list: a question that needs a human answer, or an action a human has to carry out |

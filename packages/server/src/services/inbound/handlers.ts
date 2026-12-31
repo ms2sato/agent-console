@@ -242,8 +242,8 @@ class AgentWorkerHandler implements InboundEventHandler {
       return 'delivery-failed';
     }
 
-    // `deferred: true` means the session is paused and the notification is
-    // stored for its resume digest -- the delivery obligation is met, so the
+    // `deferred` means the notification is stored (paused session or held
+    // worker) for a later delivery -- the delivery obligation is met, so the
     // ledger row becomes `delivered` exactly as for a live delivery.
     return 'handled';
   }

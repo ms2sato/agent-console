@@ -116,6 +116,7 @@ import {
 import { resolvePermissionDecisions } from '../lib/mcp-server-permissions.js';
 import { canDeleteOwnedItem } from '../lib/shared-account-item-access.js';
 import { notificationTargetRefusal } from '../lib/worker-refusal-messages.js';
+import { toDeliveryStatus } from '../lib/notification-delivery-status.js';
 import type { SharedAccountRegistry } from '../services/shared-account-registry.js';
 
 const logger = createLogger('mcp');
@@ -1191,7 +1192,12 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'fromSessionId is optional for embedded agents (your bearer token identifies you); terminal agents ' +
         'pass their session id (AGENT_CONSOLE_SESSION_ID in your environment). ' +
         'A paused target session is accepted: the message is kept and delivered in the resume digest once ' +
-        'someone calls resume_session on it.',
+        'someone calls resume_session on it. ' +
+        'The answer says what happened in `delivery`: `delivered` means the target worker took it (for a ' +
+        'terminal agent the text is typed and the Enter follows); `queued` means it is stored and AgentConsole ' +
+        'delivers it when the worker can take it; `paused` means it is stored until someone resumes the session. ' +
+        'Do not send a `queued` or `paused` message again. A second message to a terminal agent whose earlier ' +
+        'one still waits for its Enter is `queued`. A delivery error means the notification was neither accepted nor stored for later, so sending again is safe.',
       {
         toSessionId: z.string().describe('Target session ID'),
         toWorkerId: z.string().optional().describe(
@@ -1255,10 +1261,6 @@ export function createMcpApp(deps: McpDependencies): Hono {
             resolvedWorkerId = agentWorkers[0].id;
           }
 
-          // Resolve the actual Worker object so the delivery step below can
-          // branch on `.type` (embedded-agent vs PTY-backed).
-          const resolvedWorker = targetSession.workers.find((w) => w.id === resolvedWorkerId);
-
           // 3. Validate sender session (defense-in-depth against agents that pass
           //    a stale or hallucinated fromSessionId).
           //    The agent is expected to source this from AGENT_CONSOLE_SESSION_ID,
@@ -1304,7 +1306,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
           //    branches on the target's worker kind internally (PTY write vs
           //    EmbeddedAgentWorkerService.sendSystemNotification -- the latter
           //    also activates a dormant worker on delivery, so no separate
-          //    activateEmbeddedAgentWorker call is needed here).
+          //    activateEmbeddedAgentWorker call is needed here). The seam records
+          //    the notice, retries a refusal itself and writes the reply
+          //    instructions from `replyToSessionId`.
           const senderLabel = describeSessionForNotification(senderSession);
           const notificationParams = {
             kind: 'internal-message' as const,
@@ -1318,47 +1322,25 @@ export function createMcpApp(deps: McpDependencies): Hono {
             intent: 'triage' as const,
           };
 
-          if (resolvedWorker?.type === 'embedded-agent') {
-            // Embedded branch: a HARD failure -- no best-effort try/catch --
-            // the tool call fails with a classified message rather than
-            // silently dropping the notification. `replyToSessionId` is
-            // threaded through so the delivered/persisted text carries reply
-            // instructions (the PTY branch gets them from the same seam).
-            const deliveryResult = await sessionManager.deliverWorkerNotification(
-              toSessionId,
-              resolvedWorkerId,
-              notificationParams,
-              { replyToSessionId: fromSessionId, sourceId: result.path },
+          const deliveryResult = await sessionManager.deliverWorkerNotification(
+            toSessionId,
+            resolvedWorkerId,
+            notificationParams,
+            { replyToSessionId: fromSessionId, sourceId: result.path },
+          );
+          const status = toDeliveryStatus(deliveryResult);
+          if (!status.ok) {
+            logger.warn(
+              { toSessionId, toWorkerId: resolvedWorkerId, failure: deliveryResult },
+              'send_session_message: the target was not notified',
             );
-            if (!deliveryResult.ok) {
-              logger.warn(
-                { toSessionId, toWorkerId: resolvedWorkerId, error: deliveryResult.error },
-                'Embedded-agent message delivery failed on send_session_message path',
-              );
-              return errorResult(`Failed to deliver message to embedded agent: ${deliveryResult.error}`);
-            }
-          } else {
-            // PTY notification (best-effort -- the message file is already written, so a delivery
-            // failure here is logged, not surfaced as a tool error). The seam records the notice,
-            // retries a refusal itself and writes the reply instructions after the text; `queued`
-            // and `deferred` results are success.
-            const deliveryResult = await sessionManager.deliverWorkerNotification(
-              toSessionId,
-              resolvedWorkerId,
-              notificationParams,
-              { replyToSessionId: fromSessionId, sourceId: result.path },
-            );
-            if (!deliveryResult.ok) {
-              logger.warn(
-                { toSessionId, toWorkerId: resolvedWorkerId, error: deliveryResult.error },
-                'PTY notification failed (message file was written successfully)',
-              );
-            }
+            return errorResult(status.error);
           }
 
           return textResult({
             messageId: result.messageId,
             path: result.path,
+            ...status.answer,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Unknown error';

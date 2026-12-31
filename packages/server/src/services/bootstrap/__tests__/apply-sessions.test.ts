@@ -71,7 +71,7 @@ class FakeWorld {
   /** Every restart notice, in order. */
   notices: Array<{ sessionId: string; workerId: string; sessionKey: string; prompt: string }> = [];
   /** `refused`: `ok: false`; `throw`; `queued` and `deferred`: recorded, to be delivered later. */
-  noticeResult: 'sent' | 'queued' | 'deferred' | 'refused' | 'throw' = 'sent';
+  noticeResult: 'sent' | 'queued' | 'paused' | 'held' | 'refused' | 'throw' = 'sent';
   /** Sessions whose notice throws, whatever `noticeResult` says. */
   failNoticeFor = new Set<string>();
   /** Called inside the notice step, so a test can look at what exists at that moment. */
@@ -121,9 +121,9 @@ class FakeWorld {
           if (this.noticeResult === 'throw' || this.failNoticeFor.has(sessionId)) {
             throw new TypeError(`cannot notify about ${prompt}`);
           }
-          if (this.noticeResult === 'refused') return { ok: false };
+          if (this.noticeResult === 'refused') return { ok: false, error: 'refused', reason: 'pty-inactive' };
           if (this.noticeResult === 'queued') return { ok: true, queued: true };
-          return this.noticeResult === 'deferred' ? { ok: true, deferred: true } : { ok: true };
+          return this.noticeResult === 'sent' ? { ok: true } : { ok: true, deferred: this.noticeResult };
         },
       },
       branchExists: async (_repoPath, branch) => this.branches.has(branch),
@@ -1280,11 +1280,10 @@ describe('runBootstrapSessions', () => {
       expect(world.activations).toEqual([]);
     });
 
-    // Mutation: returning `restartPromptSent` for a queued or deferred result fails "a notice that is queued is
-    // reported as queued, not sent", "a notice that is deferred is reported as queued, not sent" and, in
+    // Mutation: returning `restartPromptSent` for a stored result fails the cases below and, in
     // bootstrap-config-boundary.test.ts, "a running bound session gets exactly one internal-restart-prompt
     // notification holding the text".
-    it.each(['queued', 'deferred'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
+    it.each(['queued', 'paused', 'held'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
       await bound();
       world.noticeResult = result;
 

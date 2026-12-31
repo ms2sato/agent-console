@@ -14,6 +14,8 @@
 import { canReceiveNotifications } from '@agent-console/shared';
 import type { Repository, Session } from '@agent-console/shared';
 import { createLogger } from '../../lib/logger.js';
+import { toDeliveryStatus } from '../../lib/notification-delivery-status.js';
+import type { WorkerNotificationResult } from '../session-manager.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
 import { buildMessageCallbackPrompt } from '../message-callback-prompt.js';
 import {
@@ -126,7 +128,7 @@ export interface BootstrapSessionDeps {
       workerId: string,
       sessionKey: string,
       prompt: string,
-    ): Promise<{ ok: boolean; queued?: true; deferred?: true }>;
+    ): Promise<WorkerNotificationResult>;
   };
   /** Whether a local branch of that name exists in the repository (a read). */
   branchExists(repoPath: string, branch: string): Promise<boolean>;
@@ -278,11 +280,10 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
     const worker = live.workers.find(canReceiveNotifications);
     if (worker === undefined) return failed({ reason: 'session has no agent worker' });
     const delivered = await notices.deliverRestartNotice(sessionId, worker.id, node.key, content);
-    if (!delivered.ok) return failed({ reason: 'the notice was refused' });
+    const status = toDeliveryStatus(delivered);
+    if (!status.ok) return failed({ reason: 'the notice was refused' });
     // Recorded and delivered later: not yet something the worker took.
-    return delivered.queued === true || delivered.deferred === true
-      ? { restartPromptQueued: true }
-      : { restartPromptSent: true };
+    return status.answer.delivery === 'delivered' ? { restartPromptSent: true } : { restartPromptQueued: true };
   } catch (error) {
     return failed({ errorName: error instanceof Error ? error.name : 'unknown' });
   }
