@@ -630,7 +630,7 @@ The worker's in-memory [mid-turn notification queue](../glossary.md#mid-turn-not
 Known limits:
 
 - A notice written to the process is no longer stored. A crash before the process takes it into a turn loses it.
-- Each busy refusal follows the embedded retry schedule (1, 5 and 30 minutes, then no timer). If a turn lasts longer than that and ends in a crash, no end of turn is reported, so the stored row waits for the next arrival for that worker, its next `ready`, a resume or a server restart. An unexpected exit does not restart the worker to deliver it.
+- Each busy refusal follows the embedded retry schedule (1, 5 and 30 minutes, then no timer). If a turn lasts longer than that and ends in a crash, no end of turn is reported, so the stored row waits for the next arrival for that worker, its next `ready`, a resume or a server restart. An unexpected exit does not by itself restart the worker to deliver it; a timed retry that is still armed does start it again when it fires.
 - The notices that are not stored are still lost by an overflow of the in-memory queue, a server restart or an unexpected exit.
 
 #### Idle gate for agent terminals
