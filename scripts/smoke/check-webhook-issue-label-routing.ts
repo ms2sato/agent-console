@@ -759,9 +759,17 @@ async function main(): Promise<void> {
     // ourselves -- this can never drift from what the server actually wrote.
     // -----------------------------------------------------------------
     const { Database: BunDatabase } = await import('bun:sqlite');
+    // Loaded here, not at the top: it pulls in the server's logger, which must not load before the NODE_ENV check.
+    const { DATABASE_BUSY_TIMEOUT_MS } = await import('../../packages/server/src/database/sqlite-lock-handling.js');
+    /** A read that meets the server's write lock waits for it instead of failing with SQLITE_BUSY. */
+    function openReadOnly() {
+      const handle = new BunDatabase(dbPath, { readonly: true });
+      handle.run(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`);
+      return handle;
+    }
 
     async function resolveWorkerOutputPath(sessionId: string, workerId: string): Promise<string> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openReadOnly();
       try {
         const row = sqliteHandle
           .query('SELECT data_scope, data_scope_slug FROM sessions WHERE id = ?')
@@ -806,7 +814,7 @@ async function main(): Promise<void> {
     await Bun.sleep(8_000);
 
     async function countNotificationRows(eventType: string, sessionIds: string[]): Promise<Record<string, number>> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openReadOnly();
       try {
         const counts: Record<string, number> = {};
         for (const sessionId of sessionIds) {
@@ -830,7 +838,7 @@ async function main(): Promise<void> {
      * captured before the POST.
      */
     function countDeferredRows(sessionId: string, workerId: string, kind: string): number {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openReadOnly();
       try {
         const row = sqliteHandle
           .query('SELECT COUNT(*) as c FROM deferred_worker_notifications WHERE session_id = ? AND worker_id = ? AND kind = ?')
@@ -1751,7 +1759,7 @@ async function main(): Promise<void> {
     // query more precisely (e.g. embed a per-scenario marker in the webhook
     // payload and match on it, or record the job id from the enqueue
     // response instead of inferring "most recent").
-    const jobsHandle = new BunDatabase(dbPath, { readonly: true });
+    const jobsHandle = openReadOnly();
     let scenario7Job: { status: string; attempts: number } | undefined;
     try {
       scenario7Job = jobsHandle
