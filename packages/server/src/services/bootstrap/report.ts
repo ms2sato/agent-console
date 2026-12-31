@@ -39,6 +39,18 @@ export interface BootstrapEntryResult {
   restartPromptSkipped?: boolean;
   /** The restart prompt of the running session could not be handed over (not retried). */
   restartPromptFailed?: boolean;
+  /** A child session's link to a deleted parent was written to the parent's current session. */
+  parentLinkUpdated?: boolean;
+  /** Dry run: the child's link names a deleted session, so a real run would write it. */
+  parentLinkWouldChange?: boolean;
+  /** The deleted session the child's link named. */
+  previousParentSessionId?: string;
+  /** The session the link now names (unknown in a dry run whose parent would be created). */
+  parentSessionId?: string;
+  /** The child's link could not be checked or written; the next start tries again. */
+  parentLinkFailed?: boolean;
+  /** The link was written, but the message telling the child could not be sent (not retried). */
+  parentMessageFailed?: boolean;
   /** Why an entry failed, was skipped or was deferred. A fixed phrase; see the module comment. */
   reason?: string;
 }
@@ -80,6 +92,12 @@ function logEntry(logger: BootstrapLogger, dryRun: boolean, entry: BootstrapEntr
     ...(entry.restartPromptQueued === true ? { restartPromptQueued: true } : {}),
     ...(entry.restartPromptSkipped === true ? { restartPromptSkipped: true } : {}),
     ...(entry.restartPromptFailed === true ? { restartPromptFailed: true } : {}),
+    ...(entry.parentLinkUpdated === true ? { parentLinkUpdated: true } : {}),
+    ...(entry.parentLinkWouldChange === true ? { parentLinkWouldChange: true } : {}),
+    ...(entry.previousParentSessionId !== undefined ? { previousParentSessionId: entry.previousParentSessionId } : {}),
+    ...(entry.parentSessionId !== undefined ? { parentSessionId: entry.parentSessionId } : {}),
+    ...(entry.parentLinkFailed === true ? { parentLinkFailed: true } : {}),
+    ...(entry.parentMessageFailed === true ? { parentMessageFailed: true } : {}),
   };
   switch (entry.decision) {
     case 'exists':

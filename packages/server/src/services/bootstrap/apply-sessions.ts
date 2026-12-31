@@ -4,8 +4,8 @@
  * Spec: docs/design/bootstrap-config.md (rules R1-R9, B3, and the PR 2 decisions of section 8).
  *
  * It runs after the repositories and endpoints pass, from `index.ts` once the server is listening (a
- * new agent calls the MCP server), and never throws. Nothing here updates an existing resource (R2);
- * a failed entry is reported and skipped with what depends on it (R7). Under `dryRun` every decision is
+ * new agent calls the MCP server), and never throws. Nothing here updates an existing resource (R2),
+ * except a child's link to a parent session that no longer exists (`relink-child.ts`); a failed entry is reported and skipped with what depends on it (R7). Under `dryRun` every decision is
  * computed from reads only (R8): no worktree, no row, no agent process.
  *
  * Every reason in a report is a fixed phrase naming keys at most (R9): a prompt, an action or the
@@ -32,6 +32,7 @@ import type {
   BootstrapSessionEntry,
   BootstrapTimerEntry,
 } from './config.js';
+import { findDeadParentLink, relinkChild } from './relink-child.js';
 import {
   SESSIONS_REPORT_MESSAGE,
   buildBootstrapReport,
@@ -117,7 +118,18 @@ export interface BootstrapSessionDeps {
     getLiveSession(sessionId: string): BootstrapLiveSession | undefined;
     /** Starts the embedded agent of a new session (the entry point `delegate_to_worktree` uses). */
     activateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void>;
+    /** The session whether it is running or not; undefined when it cannot be read as a session. */
+    findSession(sessionId: string): Promise<Session | undefined>;
+    /** Writes a session's parent link, stored row first; false when it was not written. */
+    setParentLink(sessionId: string, link: { parentSessionId: string; parentWorkerId: string }): Promise<boolean>;
   };
+  /** A session message (`send_session_message`'s path) from one session to another's worker. */
+  sendSessionMessage(params: {
+    from: Session;
+    toSessionId: string;
+    toWorkerId: string;
+    content: string;
+  }): Promise<WorkerNotificationResult>;
   /** The carrier of a restart prompt: a notice to the worker that holds the text itself. */
   notices: {
     /**
@@ -176,6 +188,12 @@ interface EntryExtra {
   restartPromptQueued?: boolean;
   restartPromptSkipped?: boolean;
   restartPromptFailed?: boolean;
+  parentLinkUpdated?: boolean;
+  parentLinkWouldChange?: boolean;
+  previousParentSessionId?: string;
+  parentSessionId?: string;
+  parentLinkFailed?: boolean;
+  parentMessageFailed?: boolean;
 }
 
 function result(
@@ -197,6 +215,12 @@ function result(
     ...(extra.restartPromptQueued === true ? { restartPromptQueued: true } : {}),
     ...(extra.restartPromptSkipped === true ? { restartPromptSkipped: true } : {}),
     ...(extra.restartPromptFailed === true ? { restartPromptFailed: true } : {}),
+    ...(extra.parentLinkUpdated === true ? { parentLinkUpdated: true } : {}),
+    ...(extra.parentLinkWouldChange === true ? { parentLinkWouldChange: true } : {}),
+    ...(extra.previousParentSessionId !== undefined ? { previousParentSessionId: extra.previousParentSessionId } : {}),
+    ...(extra.parentSessionId !== undefined ? { parentSessionId: extra.parentSessionId } : {}),
+    ...(extra.parentLinkFailed === true ? { parentLinkFailed: true } : {}),
+    ...(extra.parentMessageFailed === true ? { parentMessageFailed: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
   };
 }
@@ -290,6 +314,83 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
   }
 }
 
+type ParentLinkFlags = Pick<
+  EntryExtra,
+  | 'parentLinkUpdated'
+  | 'parentLinkWouldChange'
+  | 'previousParentSessionId'
+  | 'parentSessionId'
+  | 'parentLinkFailed'
+  | 'parentMessageFailed'
+>;
+
+/**
+ * Point a child session that existed before this start at its parent's current session, when the session
+ * it is linked to is gone. Never throws, so that the entry's decision and its restart prompt are
+ * unaffected. A dry run only reads.
+ */
+async function relinkStep(
+  node: SessionNode,
+  childId: string,
+  parent: SessionOutcome | undefined,
+  ctx: PassContext,
+): Promise<ParentLinkFlags> {
+  if (parent === undefined) return {};
+  const { sessions, sendSessionMessage } = ctx.deps;
+  const fields = { kind: 'session', key: node.key, resourceId: childId };
+  const failed = (why: { reason: string } | { errorName: string }): ParentLinkFlags => {
+    ctx.logger.warn({ ...fields, ...why }, 'Bootstrap: parent link not updated');
+    return { parentLinkFailed: true };
+  };
+
+  try {
+    const child = await sessions.findSession(childId);
+    if (child === undefined) return failed({ reason: 'session could not be read' });
+    const dead = await findDeadParentLink(child, parent.resourceId, sessions.sessionExists);
+    if (dead === null) return {};
+    if (ctx.dryRun) {
+      return {
+        parentLinkWouldChange: true,
+        previousParentSessionId: dead,
+        ...(parent.resourceId !== undefined ? { parentSessionId: parent.resourceId } : {}),
+      };
+    }
+    const parentSession = parent.resourceId === undefined ? undefined : await sessions.findSession(parent.resourceId);
+    if (parentSession === undefined) return failed({ reason: 'parent session could not be read' });
+
+    const outcome = await relinkChild(child, parentSession, {
+      sessionExists: sessions.sessionExists,
+      setParentLink: sessions.setParentLink,
+      sendSessionMessage,
+    });
+    switch (outcome.kind) {
+      case 'unchanged':
+        return {};
+      case 'failed':
+        return failed(outcome.why);
+      case 'relinked': {
+        const written = {
+          parentLinkUpdated: true,
+          previousParentSessionId: outcome.previousParentSessionId,
+          parentSessionId: parentSession.id,
+        };
+        if (outcome.messageFailure === undefined) return written;
+        ctx.logger.warn(
+          { ...fields, parentSessionId: parentSession.id, ...outcome.messageFailure },
+          'Bootstrap: parent message not sent',
+        );
+        return { ...written, parentMessageFailed: true };
+      }
+      default: {
+        const _exhaustive: never = outcome;
+        throw new Error(`Unhandled relink outcome: ${JSON.stringify(_exhaustive)}`);
+      }
+    }
+  } catch (error) {
+    return failed({ errorName: error instanceof Error ? error.name : 'unknown' });
+  }
+}
+
 async function applySession(node: SessionNode, parent: SessionOutcome | undefined, ctx: PassContext): Promise<SessionOutcome> {
   const { deps } = ctx;
   const { key, entry } = node;
@@ -306,8 +407,10 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   const binding = await deps.bindings.find('session', key);
   if (binding !== null && (await deps.sessions.sessionExists(binding.resourceId))) {
     noteAbsentMark(ctx, node, repositoryResult.resourceId, binding.resourceId);
+    // The link first, so that the child is told before it gets its restart prompt.
+    const parentLinkFlags = await relinkStep(node, binding.resourceId, parent, ctx);
     const restartPrompt = ctx.dryRun ? {} : await sendRestartPrompt(node, binding.resourceId, ctx);
-    return sessionResult(key, 'exists', { resourceId: binding.resourceId, ...restartPrompt });
+    return sessionResult(key, 'exists', { resourceId: binding.resourceId, ...parentLinkFlags, ...restartPrompt });
   }
   // R4: a binding whose session is gone is handled like no binding, except for the decision name.
   const stale = binding !== null;
@@ -335,12 +438,14 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
       return sessionResult(key, 'failed', { reason: `already bound to session "${holder.key}"` });
     }
     const decision = 'adopt';
-    if (ctx.dryRun) return sessionResult(key, decision, { resourceId: existingId });
+    if (ctx.dryRun) {
+      return sessionResult(key, decision, { resourceId: existingId, ...(await relinkStep(node, existingId, parent, ctx)) });
+    }
     if (!(await writeBinding(ctx, 'session', key, existingId, stale))) {
       return sessionResult(key, 'failed', { reason: 'binding could not be written' });
     }
     noteAbsentMark(ctx, node, repositoryId, existingId);
-    return sessionResult(key, decision, { resourceId: existingId });
+    return sessionResult(key, decision, { resourceId: existingId, ...(await relinkStep(node, existingId, parent, ctx)) });
   }
 
   const decision = stale ? 'recreate' : 'create';

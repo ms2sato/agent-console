@@ -994,6 +994,7 @@ export async function createAppContext(
                 bindings: bootstrapBindings,
                 sessionRepository,
                 sessionManager,
+                interSessionMessageService,
                 repositoryManager,
                 agentDirectory,
                 worktreeService,

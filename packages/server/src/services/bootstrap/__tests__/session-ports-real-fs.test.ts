@@ -119,6 +119,7 @@ describe('bootstrap session pass against the real services', () => {
         bindings: new SqliteBootstrapBindingRepository(ctx.db),
         sessionRepository: ctx.sessionRepository,
         sessionManager: ctx.sessionManager,
+        interSessionMessageService: ctx.interSessionMessageService,
         repositoryManager: ctx.repositoryManager,
         agentDirectory: ctx.agentDirectory,
         worktreeService: ctx.worktreeService,
@@ -338,5 +339,96 @@ describe('bootstrap session pass against the real services', () => {
     expect((await ctx.sessionRepository.findAllSessionRefs()).map((r) => r.id)).toEqual([human.id]);
     expect(ctx.sessionManager.getSession(human.id)).toBeDefined();
     expect(await source.git(['worktree', 'list', '--porcelain'])).toBe(worktreesBefore);
+  }, BOOT_TIMEOUT_MS);
+
+  /** One parent and one child, applied once. */
+  async function familyFirstRun() {
+    const { handoff: h } = await handoff();
+    const [parent] = h.config.sessions;
+    parent!.timers = [];
+    parent!.children = [{ key: 'helper', branch: 'ops/helper', baseBranch: 'main' }];
+    await runPass(h);
+    return { h, parentId: await boundId('watch'), childId: await boundId('helper') };
+  }
+
+  async function boundId(key: string): Promise<string> {
+    return (await new SqliteBootstrapBindingRepository(ctx.db).find('session', key))!.resourceId;
+  }
+
+  async function storedLink(sessionId: string) {
+    return ctx.db
+      .selectFrom('sessions')
+      .select(['parent_session_id', 'parent_worker_id'])
+      .where('id', '=', sessionId)
+      .executeTakeFirstOrThrow();
+  }
+
+  const agentWorkerOf = async (sessionId: string): Promise<string> =>
+    (await ctx.sessionManager.getPersistedSession(sessionId))!.workers.find((w) => w.type === 'agent')!.id;
+
+  async function messageFiles(): Promise<string[]> {
+    const home = process.env.AGENT_CONSOLE_HOME!;
+    const names = await readdir(home, { recursive: true });
+    return names.filter((n) => n.includes('messages/') && n.endsWith('.md')).map((n) => path.join(home, n));
+  }
+
+  it('a deleted parent: the running child is re-linked in its row and in memory, and gets the message file and notice', async () => {
+    const { h, parentId, childId } = await familyFirstRun();
+    await ctx.sessionManager.forceDeleteSession(parentId);
+
+    await runPass(h);
+
+    const newParent = await boundId('watch');
+    expect(newParent).not.toBe(parentId);
+    const link = { parentSessionId: newParent, parentWorkerId: await agentWorkerOf(newParent) };
+    expect(await storedLink(childId)).toEqual({
+      parent_session_id: link.parentSessionId,
+      parent_worker_id: link.parentWorkerId,
+    });
+    expect(ctx.sessionManager.getSession(childId)).toMatchObject(link);
+    const files = await messageFiles();
+    expect(files).toHaveLength(1);
+    expect(files[0]).toContain(path.join('messages', childId, await agentWorkerOf(childId)));
+    expect(await readFile(files[0]!, 'utf8')).toContain('your parent session was created again');
+    const notices = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+    const typed = ptyFactory.instances.flatMap((pty) => pty.writtenData).join('');
+    // Typed into the terminal already, or recorded for the outbox to deliver.
+    expect(typed + JSON.stringify(notices)).toContain(newParent);
+    expect(logs.find((l) => l.msg === 'Bootstrap: exists' && l.obj.key === 'helper')?.obj.parentLinkUpdated).toBe(true);
+  }, BOOT_TIMEOUT_MS);
+
+  it('a paused child: its row is re-linked and the message is stored for its resume', async () => {
+    const { h, parentId, childId } = await familyFirstRun();
+    await ctx.sessionManager.pauseSession(childId);
+    await ctx.sessionManager.forceDeleteSession(parentId);
+
+    await runPass(h);
+
+    const newParent = await boundId('watch');
+    expect((await storedLink(childId)).parent_session_id).toBe(newParent);
+    expect(ctx.sessionManager.getSession(childId)).toBeUndefined();
+    const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().where('session_id', '=', childId).execute();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'internal-message' });
+    expect(JSON.stringify(rows[0])).toContain(newParent);
+  }, BOOT_TIMEOUT_MS);
+
+  it('a child linked to a session that is paused, not in memory, is left alone: the store is asked', async () => {
+    const { h, childId } = await familyFirstRun();
+    const repositoryId = [...h.repositories.values()][0]!.resourceId!;
+    const owner = ctx.userMode.authenticate(() => undefined)!;
+    const other = await ctx.sessionManager.createSession(
+      { type: 'worktree', repositoryId, worktreeId: 'other', locationPath: workDir, agentId: 'claude-code' },
+      { createdBy: owner.id },
+    );
+    const link = { parentSessionId: other.id, parentWorkerId: other.workers.find((w) => w.type === 'agent')!.id };
+    await ctx.sessionManager.setParentLink(childId, link);
+    await ctx.sessionManager.pauseSession(other.id);
+    expect(ctx.sessionManager.getSession(other.id)).toBeUndefined();
+
+    await runPass(h);
+
+    expect((await storedLink(childId)).parent_session_id).toBe(other.id);
+    expect(await messageFiles()).toEqual([]);
   }, BOOT_TIMEOUT_MS);
 });

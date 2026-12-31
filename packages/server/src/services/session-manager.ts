@@ -3816,6 +3816,17 @@ export class SessionManager {
   }
 
   /**
+   * Write a session's link to its parent session, whether it is running or not. The stored row is
+   * written before this resolves. False when nothing was written.
+   */
+  async setParentLink(
+    sessionId: string,
+    link: { parentSessionId: string; parentWorkerId: string },
+  ): Promise<boolean> {
+    return this.sessionMetadataService.setParentLink(sessionId, link);
+  }
+
+  /**
    * Sync worktreeId after an external branch change detected by fs.watch.
    * Unlike updateSessionMetadata, this does NOT rename the git branch.
    */

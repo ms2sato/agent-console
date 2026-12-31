@@ -139,6 +139,12 @@ export class JsonSessionRepository implements SessionRepository {
     if (updates.orphanedReason !== undefined) {
       updated.orphanedReason = updates.orphanedReason ?? undefined;
     }
+    if (updates.parentSessionId !== undefined) {
+      updated.parentSessionId = updates.parentSessionId;
+    }
+    if (updates.parentWorkerId !== undefined) {
+      updated.parentWorkerId = updates.parentWorkerId;
+    }
 
     sessions[index] = updated;
     await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));

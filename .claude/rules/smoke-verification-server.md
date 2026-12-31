@@ -12,6 +12,8 @@ paths:
   - "packages/server/src/mcp/mcp-server.ts"
   - "packages/server/src/mcp/mcp-tool-policy.ts"
   - "packages/server/src/routes/webhooks.ts"
+  - "packages/server/src/services/bootstrap/**"
+  - "packages/server/src/services/session-message.ts"
   - "packages/server/src/services/inbound/**"
   - "packages/server/src/services/repository-manager.ts"
   - "packages/server/src/services/elevation-args.ts"
@@ -460,4 +462,8 @@ PRs touching `InteractiveProcessManager`'s or `EmbeddedAgentWorkerService`'s std
 Linux-only (reads `/proc` directly); free and deterministic otherwise. It is registered here, and since #1872 it is also CI-run via `scripts/smoke/__tests__/check-stdin-sink-leak.run.test.ts` under `test:scripts`, with its `it` skipped on non-Linux hosts via `it.skipIf` -- its only cost is under a second on Linux, so the "manual gate, never a CI job" wording no longer applies to it there.
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun) — the Linux-only note above is a `/proc` dependency, not an elevation tier.
+
+## Additional Verification: Bootstrap Parent Re-link Smoke
+
+PRs touching `packages/server/src/services/bootstrap/relink-child.ts`, the parent link step of `apply-sessions.ts`, the session message or parent link ports in `session-ports.ts`, `packages/server/src/services/session-message.ts`, or `setParentLink` in `session-metadata-service.ts` must run `bun scripts/smoke/check-bootstrap-parent-relink.ts` before pushing. It starts a disposable server three times on one data directory with a stub agent and real PTYs: after a managed parent is deleted and the server restarted, it asserts that the child's stored link names the new parent and its worker, that the child receives the message with reply instructions naming the new parent, and that a report sent to that session reaches it. Tier: Unprivileged (no account beyond the invoking user, nothing billed). The scratch directory is left in place.
 
