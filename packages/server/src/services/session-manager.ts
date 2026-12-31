@@ -931,6 +931,7 @@ export class SessionManager {
       toPublicWorker: (w) => this.workerManager.toPublicWorker(w),
       toPersistedWorker: (w) => this.workerManager.toPersistedWorker(w),
       getServerPid: () => getServerPid(),
+      isServerStopping: () => this.disposed,
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
       getPrepareForConversion: (id) => this.conversionPrepare?.read(id) ?? null,
     });
@@ -3259,6 +3260,31 @@ export class SessionManager {
     this.disposeNotificationOutbox();
     this.cancelReadinessWaits();
     unregisterLiveSessionManager(this);
+  }
+
+  /**
+   * Server shutdown, after `dispose()`: save every session in memory, which
+   * then persists no process id, in one transaction. Rows of other sessions
+   * are not written. A session whose pause or deletion has taken over its row
+   * refuses the save and is left to it.
+   */
+  async persistSessionsForShutdown(): Promise<void> {
+    if (this.sessions.size === 0) return;
+    const saveAll = async (executor?: Kysely<Database>): Promise<void> => {
+      for (const session of this.sessions.values()) {
+        try {
+          await this.persistSession(session, executor);
+        } catch (err) {
+          if (err instanceof SessionPausingError || err instanceof SessionDeletingError) continue;
+          throw err;
+        }
+      }
+    };
+    if (this.db) {
+      await this.db.transaction().execute(saveAll);
+    } else {
+      await saveAll();
+    }
   }
 
   /** Server shutdown: end every held message, keeping its rows. */
