@@ -99,6 +99,12 @@ export interface OutboxSubmit {
   onSubmitted?: () => void;
 }
 
+/** A notice to record without delivering it now. */
+export type OutboxRecord = Omit<OutboxSubmit, 'replaceSourceId'> & {
+  /** When the notice was queued, if that was before now. */
+  queuedAt?: string;
+};
+
 /** The row every deferral writes, whether the session is paused or the worker is refusing. */
 export function newDeferredRow(
   sessionId: string,
@@ -248,6 +254,40 @@ export class NotificationOutbox {
   }
 
   /**
+   * Record without delivering, and without waiting on the worker's chain: a delivery in flight to the
+   * worker does not delay the caller. The row is owned only if `stillOwned` says so once the insert is
+   * done; nothing is delivered until the caller's next {@link kick} (or another signal). Ownership comes
+   * after the insert, because a drain drops an owned row that the table does not hold yet.
+   */
+  async recordWaiting(
+    entry: OutboxRecord,
+    stillOwned: () => boolean,
+  ): Promise<{ ok: true } | Extract<WorkerNotificationResult, { ok: false }>> {
+    const row = newDeferredRow(entry.sessionId, entry.workerId, entry.params, {
+      replyToSessionId: entry.replyToSessionId,
+      sourceId: entry.sourceId,
+      queuedAt: entry.queuedAt,
+    });
+    try {
+      await this.deps.repository.insert(row, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, this.deps.neverEvictFrom);
+    } catch (err) {
+      logger.error(
+        { sessionId: entry.sessionId, workerId: entry.workerId, kind: entry.params.kind, err },
+        'Failed to record a notification',
+      );
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to store the notification',
+        reason: 'deferral-failed',
+      };
+    }
+    if (!this.disposed && stillOwned()) {
+      this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId, onSubmitted: entry.onSubmitted });
+    }
+    return { ok: true };
+  }
+
+  /**
    * Whether this outbox recorded the row in this server run and still answers for delivering it. The
    * resume flush leaves such rows alone, so a notice has exactly one deliverer.
    */
@@ -267,12 +307,14 @@ export class NotificationOutbox {
 
   /** {@link kick}, only when this outbox holds something for the worker: for signals that arrive often. */
   kickIfWaiting(sessionId: string, workerId: string): void {
+    if (this.ownsRowOf(sessionId, workerId)) this.kick(sessionId, workerId);
+  }
+
+  private ownsRowOf(sessionId: string, workerId: string): boolean {
     for (const owner of this.owned.values()) {
-      if (owner.sessionId === sessionId && owner.workerId === workerId) {
-        this.kick(sessionId, workerId);
-        return;
-      }
+      if (owner.sessionId === sessionId && owner.workerId === workerId) return true;
     }
+    return false;
   }
 
   kickSession(sessionId: string, workerIds: readonly string[]): void {
@@ -557,9 +599,12 @@ export class NotificationOutbox {
     return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
   }
 
-  /** A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply. */
+  /**
+   * A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply.
+   * With nothing owned for the worker (it was removed, say) there is nothing to retry.
+   */
   private armRetryAfterFailure(sessionId: string, workerId: string): void {
-    if (this.disposed || !this.deps.canDrain(sessionId, workerId)) return;
+    if (this.disposed || !this.deps.canDrain(sessionId, workerId) || !this.ownsRowOf(sessionId, workerId)) return;
     this.armRetry(sessionId, workerId);
   }
 

@@ -746,6 +746,18 @@ export async function createAppContext(
           'Failed to deliver timer notification',
         );
       }
+      // An interval timer deleted while this tick was on its way: what the tick recorded goes with it. At
+      // shutdown the timer is not deleted (it is restored at the next start), so its tick stays.
+      if (timer.kind !== 'once' && timerManager.isDeleted(timer.id)) {
+        try {
+          await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timer.id}`);
+        } catch (err) {
+          logger.warn(
+            { timerId: timer.id, sessionId: timer.sessionId, err },
+            'Could not discard a waiting tick of the deleted timer',
+          );
+        }
+      }
       return toOnceDeliveryOutcome(result);
     } catch (err) {
       logger.warn(

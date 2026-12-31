@@ -39,6 +39,9 @@ import {
   WORKER_READY_SETTLE_MS,
 } from '../session-manager.js';
 import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
+import { sendConversionMessage } from '../conversion-message-queue.js';
+import type { EnsureMemoryDirFn } from '../../lib/memory-dir.js';
+import type { NotificationOutbox } from '../notification-outbox.js';
 import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
@@ -141,7 +144,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
    * repository (default over `db`), so the foreign keys are the production ones.
    * The pause command hook stays pending until `resolveHook` when `holdPause`.
    */
-  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig> } = {}) {
+  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; ensureMemoryDirFn?: EnsureMemoryDirFn } = {}) {
     let resolveHook: (result: HookResult) => void = () => {};
     const executeHookCommand = mock<ExecuteHookCommand>(
       () => (opts.holdPause ? new Promise<HookResult>((resolve) => { resolveHook = resolve; }) : Promise.resolve({ success: true })),
@@ -166,6 +169,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       }),
       executeHookCommand,
       readiness: { ...TEST_READINESS, ...opts.readiness },
+      ensureMemoryDirFn: opts.ensureMemoryDirFn,
     });
     return { manager, executeHookCommand, resolveHook: (r: HookResult = { success: true }) => resolveHook(r) };
   }
@@ -1250,6 +1254,331 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       await until(() => sequence.length >= 2);
 
       expect(sequence).toEqual(['internal-paused-digest', 'internal-timer']);
+    });
+  });
+
+  // Reach, each change alone:
+  // - the pausing branch storing without the outbox: 'delivers it once', 'delivers two notices', 'delivers
+  //   the notices of two workers', 'answers queued', 'keeps the row and file'.
+  // - recording through `submit` (the worker's chain): 'records the notice while a delivery', 'answers
+  //   queued', 'keeps the row and file'.
+  // - no kick, answering `paused` after the failed pause, or owning before the insert: 'answers queued',
+  //   'keeps the row and file'.
+  // - owning whatever `stillOwned` says: 'leaves a notice whose record finished after the pause completed',
+  //   'leaves to the digest a notice whose record finished after the session left memory'.
+  // - also owning while the pause is still settling: 'leaves to the digest a notice whose record finished
+  //   after the session left memory'.
+  // - not handing `onSubmitted` over: 'keeps the row and file'.
+  describe('notices recorded while a pause is in flight', () => {
+    const written = () => ptyFactory.instances.flatMap((p) => p.writtenData).join('');
+    const countOf = (needle: string) => written().split(needle).length - 1;
+    const outboxOf = (manager: SessionManager): NotificationOutbox => manager['notificationOutbox']!;
+    type Send = (workerId: string, file: string) => Promise<void>;
+
+    /** The real repository, with every insert held until `release`. */
+    function gatedInsert() {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const state = { started: 0, release };
+      const repository: DeferredWorkerNotificationRepository = {
+        insert: async (row, cap, neverEvictFrom) => {
+          state.started += 1;
+          await gate;
+          return real.insert(row, cap, neverEvictFrom);
+        },
+        listBySession: (id) => real.listBySession(id),
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      return { repository, state };
+    }
+
+    /** The pause's own save throws, so the pause fails after its PTYs were killed and the session stays live. */
+    async function failingPause(
+      during: (send: Send, workerIds: string[], manager: SessionManager, sessionId: string) => Promise<void>,
+      workers = 1,
+      deferredRepository?: DeferredWorkerNotificationRepository,
+    ) {
+      const original = SqliteSessionRepository.prototype.save;
+      const save = spyOn(SqliteSessionRepository.prototype, 'save').mockImplementation(function (
+        this: SqliteSessionRepository, persisted, executor,
+      ) {
+        if (persisted.pausedAt) return Promise.reject(new Error('save failed'));
+        return original.call(this, persisted, executor);
+      });
+      try {
+        const { manager, executeHookCommand, resolveHook } = await setup({
+          holdPause: true, deferredRepository, readiness: { minOutputBytes: 0, settleMs: 0 },
+        });
+        const session = await createSession(manager);
+        const workerIds = [workerOfType(session, 'agent').id];
+        if (workers > 1) {
+          workerIds.push((await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!.id);
+        }
+        const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+        await during(async (workerId, file) => {
+          expect(await manager.deliverWorkerNotification(session.id, workerId, messageParams(file)))
+            .toEqual({ ok: true, deferred: 'paused' });
+        }, workerIds, manager, session.id);
+        resolveHook();
+        await expect(pause).rejects.toThrow('save failed');
+        expect(manager.getSession(session.id)).toBeDefined();
+        return { manager, sessionId: session.id, workerIds };
+      } finally {
+        save.mockRestore();
+      }
+    }
+
+    /** The failed pause killed the terminals: what waited is delivered once they are back. */
+    async function restore(manager: SessionManager, sessionId: string, workerIds: string[]) {
+      for (const workerId of workerIds) await manager.restoreWorker(sessionId, workerId);
+      await until(async () => (await rowsOf(sessionId)).length === 0);
+      await settle();
+    }
+
+    it('delivers it once the pause has failed, with no resume', async () => {
+      const { manager, sessionId, workerIds } = await failingPause(async (send, [worker]) => {
+        await send(worker, '/messages/failed.md');
+      });
+      expect(await rowsOf(sessionId)).toHaveLength(1);
+
+      await restore(manager, sessionId, workerIds);
+
+      expect(countOf('path=/messages/failed.md')).toBe(1);
+      expect(countOf('[internal:paused-digest]')).toBe(0);
+    });
+
+    it('delivers two notices to one worker in arrival order', async () => {
+      const { manager, sessionId, workerIds } = await failingPause(async (send, [worker]) => {
+        await send(worker, '/messages/first.md');
+        await send(worker, '/messages/second.md');
+      });
+
+      await restore(manager, sessionId, workerIds);
+
+      expect(countOf('path=/messages/first.md')).toBe(1);
+      expect(countOf('path=/messages/second.md')).toBe(1);
+      expect(written().indexOf('path=/messages/first.md')).toBeLessThan(written().indexOf('path=/messages/second.md'));
+    });
+
+    it('delivers the notices of two workers', async () => {
+      const { manager, sessionId, workerIds } = await failingPause(async (send, [first, second]) => {
+        await send(first, '/messages/one.md');
+        await send(second, '/messages/two.md');
+      }, 2);
+
+      await restore(manager, sessionId, workerIds);
+
+      expect(countOf('path=/messages/one.md')).toBe(1);
+      expect(countOf('path=/messages/two.md')).toBe(1);
+    });
+
+    it('with no notice during a failed pause, delivers nothing and leaves no retry', async () => {
+      const { manager, sessionId, workerIds } = await failingPause(async () => {});
+
+      await restore(manager, sessionId, workerIds);
+
+      expect(written()).not.toContain('[internal:message]');
+      expect(await rowsOf(sessionId)).toHaveLength(0);
+      expect(outboxOf(manager).pendingRetryCount()).toBe(0);
+    });
+
+    it('a completed pause leaves the notice to the resume digest, which carries it once', async () => {
+      const { manager, executeHookCommand, resolveHook } = await setup({
+        holdPause: true, readiness: { minOutputBytes: 0, settleMs: 0 },
+      });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+      await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/kept.md'));
+      resolveHook();
+      await pause;
+
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle();
+
+      expect(countOf('[internal:paused-digest]')).toBe(1);
+      expect(countOf('path=/messages/kept.md')).toBe(1);
+    });
+
+    // The delivery in flight starts the dormant worker, and the start never gets its memory directory.
+    it('records the notice while a delivery to the same worker is still in flight', async () => {
+      let finishStart!: () => void;
+      const starting = new Promise<undefined>((resolve) => { finishStart = () => resolve(undefined); });
+      const ensureMemoryDirFn = mock<EnsureMemoryDirFn>(() => starting);
+      const { manager, executeHookCommand, resolveHook } = await setup({ holdPause: true, ensureMemoryDirFn });
+      // A start needs an owner to mint its MCP token for.
+      const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(9601, 'starting-owner', '/home/starting-owner');
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'owned', embeddedAgentId: EMBEDDED_DEF.id },
+        { createdBy: owner.id },
+      );
+      const embedded = workerOfType(session, 'embedded-agent');
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const first = manager.deliverWorkerNotification(session.id, embedded.id, messageParams('/messages/busy.md'));
+        await until(() => ensureMemoryDirFn.mock.calls.length === 1);
+        const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+
+        const during = manager.deliverWorkerNotification(session.id, embedded.id, messageParams('/messages/during.md'));
+        // The bound only ends a call that is stuck behind the delivery.
+        const answered = await Promise.race([
+          during,
+          new Promise<'blocked'>((resolve) => { bound = setTimeout(() => resolve('blocked'), 1000); }),
+        ]);
+
+        expect(answered).toEqual({ ok: true, deferred: 'paused' });
+        expect((await rowsOf(session.id)).map((r) => r.paramsJson).join()).toContain('/messages/during.md');
+        // Released while the pause is in flight, so the start is refused and nothing is spawned.
+        finishStart();
+        await first;
+        resolveHook();
+        await pause;
+      } finally {
+        clearTimeout(bound);
+        finishStart();
+        resolveHook();
+      }
+    });
+
+    it('answers deferral-failed when the record during a pause fails', async () => {
+      const failing: DeferredWorkerNotificationRepository = {
+        insert: async () => { throw new Error('disk full'); },
+        listBySession: async () => [],
+        countBySession: async () => 0,
+        deleteByIds: async () => 0,
+      };
+      const { manager, executeHookCommand, resolveHook } = await setup({ holdPause: true, deferredRepository: failing });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams()))
+        .toEqual({ ok: false, error: 'disk full', reason: 'deferral-failed' });
+      resolveHook();
+      await pause;
+    });
+
+    it('leaves a notice whose record finished after the pause completed to the digest, once', async () => {
+      const { repository, state } = gatedInsert();
+      const { manager, executeHookCommand, resolveHook } = await setup({
+        holdPause: true, deferredRepository: repository, readiness: { minOutputBytes: 0, settleMs: 0 },
+      });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+      const sent = manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/inserting.md'));
+      await until(() => state.started === 1);
+      resolveHook();
+      await pause;
+      expect(manager.getSession(session.id)).toBeUndefined();
+      state.release();
+
+      expect(await sent).toEqual({ ok: true, deferred: 'paused' });
+      const [row] = await rowsOf(session.id);
+      expect(outboxOf(manager).owns(row.id)).toBe(false);
+
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle();
+
+      expect(countOf('[internal:paused-digest]')).toBe(1);
+      expect(countOf('path=/messages/inserting.md')).toBe(1);
+    });
+
+    it('leaves to the digest a notice whose record finished after the session left memory, before the pause settled', async () => {
+      const { repository, state } = gatedInsert();
+      const { manager, executeHookCommand, resolveHook } = await setup({
+        holdPause: true, deferredRepository: repository, readiness: { minOutputBytes: 0, settleMs: 0 },
+      });
+      const session = await createSession(manager);
+      const agent = workerOfType(session, 'agent');
+      // The pause service has finished; the manager has not yet been told.
+      const service = manager['sessionPauseResumeService'];
+      const original = service.pauseSession.bind(service);
+      let settlePause!: () => void;
+      const settled = new Promise<void>((resolve) => { settlePause = resolve; });
+      const held = spyOn(service, 'pauseSession').mockImplementation(async (...args) => {
+        const outcome = await original(...args);
+        await settled;
+        return outcome;
+      });
+      try {
+        const { pause } = await holdPausing(manager, executeHookCommand, session.id);
+        const sent = manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/between.md'));
+        await until(() => state.started === 1);
+        resolveHook();
+        await until(() => manager.getSession(session.id) === undefined);
+        expect(manager.isPausing(session.id)).toBe(true);
+        state.release();
+
+        expect(await sent).toEqual({ ok: true, deferred: 'paused' });
+        const [row] = await rowsOf(session.id);
+        expect(outboxOf(manager).owns(row.id)).toBe(false);
+        settlePause();
+        await pause;
+      } finally {
+        settlePause();
+        held.mockRestore();
+      }
+
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle();
+
+      expect(countOf('[internal:paused-digest]')).toBe(1);
+      expect(countOf('path=/messages/between.md')).toBe(1);
+    });
+
+    it('answers queued for a record that finished after the pause failed, and delivers it once with no resume', async () => {
+      const { repository, state } = gatedInsert();
+      let sent!: Promise<unknown>;
+      const { manager, sessionId, workerIds } = await failingPause(async (_send, [worker], current, id) => {
+        sent = current.deliverWorkerNotification(id, worker, messageParams('/messages/slow.md'));
+        await until(() => state.started === 1);
+      }, 1, repository);
+      // The terminal is back before the record is: only the record's own kick can deliver it now.
+      await manager.restoreWorker(sessionId, workerIds[0]);
+      state.release();
+
+      expect(await sent).toEqual({ ok: true, queued: true });
+      await until(async () => (await rowsOf(sessionId)).length === 0);
+      await settle();
+      expect(countOf('path=/messages/slow.md')).toBe(1);
+      expect(countOf('[internal:paused-digest]')).toBe(0);
+    });
+
+    it('keeps the row and file of a sender that requires a running session, when the pause failed', async () => {
+      const { repository, state } = gatedInsert();
+      const removeMessageFile = mock(async (_path: string) => {});
+      const onSubmitted = mock(() => {});
+      let stored!: Promise<void>;
+      const { manager, sessionId, workerIds } = await failingPause(async (_send, [worker], current, id) => {
+        stored = sendConversionMessage(
+          {
+            getLiveResolver: (target) => current.getPathResolverForSessionId(target),
+            resolvePausedMessageTarget: (target) => current.resolvePausedMessageTarget(target),
+            sendMessage: async () => ({ messageId: 'm1', path: '/messages/conversion.md' }),
+            deliverWorkerNotification: current.deliverWorkerNotification.bind(current),
+            discardDeferredNotifications: current.discardDeferredNotifications.bind(current),
+            removeMessageFile,
+          },
+          id, worker, 'prepare', { requireRunning: true, onSubmitted },
+        ).stored;
+        stored.catch(() => {});
+        await until(() => state.started === 1);
+      }, 1, repository);
+      await manager.restoreWorker(sessionId, workerIds[0]);
+      state.release();
+
+      await stored;
+      await until(async () => (await rowsOf(sessionId)).length === 0);
+      await settle();
+      expect(countOf('path=/messages/conversion.md')).toBe(1);
+      expect(removeMessageFile).not.toHaveBeenCalled();
+      await until(() => onSubmitted.mock.calls.length === 1);
     });
   });
 });

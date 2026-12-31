@@ -1926,12 +1926,17 @@ export class SessionManager {
    * Store a notification for a worker of a session that is pausing, if the
    * disposition table says to. `null` when nothing was stored (not a
    * notification-capable worker, a kind that is not deferred, or no store).
+   *
+   * Recorded through the outbox without waiting for a delivery in flight to the worker, which a pause
+   * may be waiting on. The outbox owns the row if the session is still in memory by then; a pause that has
+   * removed it leaves the row to the resume digest. It delivers it itself if the pause failed, and
+   * `queued` says so.
    */
   private async storeForPausingSession(
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string },
+    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string; onSubmitted?: () => void },
   ): Promise<WorkerNotificationResult | null> {
     const worker = this.sessions.get(sessionId)?.workers.get(workerId);
     if (!worker || !canReceiveNotifications(this.workerManager.toPublicWorker(worker))) return null;
@@ -1942,7 +1947,29 @@ export class SessionManager {
       );
       return null;
     }
-    return this.deferWorkerNotification(sessionId, workerId, params, opts, undefined);
+    const outbox = this.notificationOutbox;
+    if (!outbox) return null;
+    const recorded = await outbox.recordWaiting(
+      {
+        sessionId,
+        workerId,
+        params,
+        replyToSessionId: opts.replyToSessionId,
+        sourceId: opts.sourceId,
+        queuedAt: opts.queuedAt,
+        onSubmitted: opts.onSubmitted,
+      },
+      () => this.sessions.has(sessionId),
+    );
+    if (!recorded.ok) return recorded;
+    const pausing = this.isPausing(sessionId);
+    logger.info({ sessionId, workerId, kind: params.kind, pausing }, 'Deferred a notification for a pausing session');
+    // The pause is over and the session is live: it failed, and the notice is the outbox's to deliver now.
+    if (!pausing && this.sessions.has(sessionId)) {
+      outbox.kick(sessionId, workerId);
+      return { ok: true, queued: true };
+    }
+    return { ok: true, deferred: 'paused' };
   }
 
   /**

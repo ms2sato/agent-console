@@ -893,6 +893,65 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  // Without the ownership check in the re-arm after a failure these fail: 'arms none for a worker the
+  // outbox has cleared' and 'arms none for a live worker with nothing owned'.
+  describe('a failed read arms a retry only while the outbox owns something of the worker', () => {
+    async function unreadable() {
+      const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
+      const reads = { fail: false, rejected: 0 };
+      const repository: DeferredWorkerNotificationRepository = {
+        insert: (...args) => real.insert(...args),
+        listBySession: async (id) => {
+          if (reads.fail) {
+            reads.rejected += 1;
+            throw new Error('database is locked');
+          }
+          return real.listBySession(id);
+        },
+        countBySession: (id) => real.countBySession(id),
+        deleteByIds: (ids) => real.deleteByIds(ids),
+      };
+      const { manager } = await setup({ repository, retry: { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] } });
+      const fixture = await sessionWithPtyAgent(manager);
+      /** Kick with every read rejected, and report the retry state once the drain has failed. */
+      const kickUnreadable = async (): Promise<number> => {
+        reads.fail = true;
+        outboxOf(manager).kick(fixture.session.id, fixture.agent.id);
+        await until(() => reads.rejected > 0);
+        await settle();
+        return outboxOf(manager).pendingRetryCount();
+      };
+      return { manager, kickUnreadable, ...fixture };
+    }
+
+    async function refuse(context: Awaited<ReturnType<typeof unreadable>>) {
+      context.terminalControl.lose();
+      expect(await context.manager.deliverWorkerNotification(context.session.id, context.agent.id, timerParams('OWNED')))
+        .toEqual({ ok: true, queued: true });
+    }
+
+    it('arms none for a worker the outbox has cleared', async () => {
+      const context = await unreadable();
+      await refuse(context);
+      outboxOf(context.manager).clearWorker(context.session.id, context.agent.id);
+
+      expect(await context.kickUnreadable()).toBe(0);
+    });
+
+    it('arms one while a row of the worker is owned', async () => {
+      const context = await unreadable();
+      await refuse(context);
+
+      expect(await context.kickUnreadable()).toBe(1);
+    });
+
+    it('arms none for a live worker with nothing owned', async () => {
+      const context = await unreadable();
+
+      expect(await context.kickUnreadable()).toBe(0);
+    });
+  });
+
   describe('shutdown', () => {
     it('after the outbox is disposed a drain starts no further attempt', async () => {
       let dispose: () => void = () => undefined;

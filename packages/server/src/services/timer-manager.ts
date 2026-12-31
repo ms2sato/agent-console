@@ -162,6 +162,8 @@ export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<On
 
 export class TimerManager {
   private timers = new Map<string, StoredTimer>();
+  /** Ids {@link disposeAll} dropped from memory: those timers were not deleted. */
+  private readonly disposedIds = new Set<string>();
   private onTick: TimerTick;
 
   constructor(
@@ -519,9 +521,15 @@ export class TimerManager {
     return count;
   }
 
+  /** Whether the timer was deleted: it is not in memory, and not because {@link disposeAll} dropped it. */
+  isDeleted(timerId: string): boolean {
+    return !this.timers.has(timerId) && !this.disposedIds.has(timerId);
+  }
+
   disposeAll(): void {
-    for (const stored of this.timers.values()) {
+    for (const [id, stored] of this.timers) {
       clearTimeout(stored.handle);
+      this.disposedIds.add(id);
     }
     const count = this.timers.size;
     this.timers.clear();
