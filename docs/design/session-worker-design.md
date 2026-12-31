@@ -689,6 +689,7 @@ The `server_pid` column on the `sessions` rows (`serverPid` on the persisted rec
 
 - When a session is created: `serverPid` = current server's PID
 - When a session is inherited on restart: `serverPid` is cleared, then set to the new server's PID when the session is resumed
+- When the server stops normally: every session in its memory is saved with no `serverPid` and no worker pids, after the session manager is disposed and before the database closes. `pausedAt` is not set, so the next start resumes them. Every later save in the same process writes no ids either. Rows of sessions that are not in memory are not written. The write is one transaction: if it fails, it is logged once, the rows keep their ids, and the shutdown goes on. A server that is killed or crashes leaves its ids, and the next start judges them as described above
 - Used to determine if a session should be inherited (dead PID) or left alone (alive PID)
 
 This design supports:

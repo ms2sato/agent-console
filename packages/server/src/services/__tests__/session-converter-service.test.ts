@@ -975,4 +975,38 @@ describe('SessionConverterService', () => {
       expect([persisted.isShared, persisted.prepareForConversion]).toEqual([true, null]);
     });
   });
+
+  describe('while the server is stopping', () => {
+    const persisted: PersistedWorker[] = [
+      buildPersistedAgentWorker({ id: 'agent', pid: 11 }),
+      buildPersistedTerminalWorker({ id: 'terminal', pid: 12 }),
+      buildPersistedEmbeddedAgentWorker({ id: 'embedded', pid: 13 }),
+      buildPersistedGitDiffWorker({ id: 'diff' }),
+      buildPersistedFileViewerWorker({ id: 'viewer' }),
+    ];
+
+    function convert(isServerStopping: boolean) {
+      const stopping = new SessionConverterService({
+        ...baseDeps,
+        toPersistedWorker: (w) => persisted.find((p) => p.id === w.id)!,
+        isServerStopping: () => isServerStopping,
+      });
+      const session = buildInternalQuickSession(persisted.map((p) => buildInternalGitDiffWorker({ id: p.id })));
+      return [stopping.toPersistedSession(session), stopping.toPersistedSessionWithServerPid(session, 4242)];
+    }
+
+    it('persists no server pid and no worker pid, whatever server pid is asked for', () => {
+      for (const result of convert(true)) {
+        expect(result.serverPid).toBeNull();
+        expect(result.workers.map((w) => ('pid' in w ? w.pid : 'none'))).toEqual([null, null, null, 'none', 'none']);
+      }
+    });
+
+    it('keeps both otherwise', () => {
+      const [current, explicit] = convert(false);
+      expect(current!.serverPid).toBe(baseDeps.getServerPid());
+      expect(explicit!.serverPid).toBe(4242);
+      expect(explicit!.workers).toEqual(persisted);
+    });
+  });
 });

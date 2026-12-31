@@ -1526,6 +1526,13 @@ export async function shutdownAppContext(
   // Ends the held conversion messages (their rows are kept, their timers and output listeners stop), the
   // notification outbox retry timers and the readiness waits still in flight. First, before teardown below.
   context.sessionManager.dispose();
+  // The process ids in the database end with this server. First among the teardown steps that wait, so a
+  // service manager that runs out of patience later in the shutdown has not cut this one off.
+  try {
+    await context.sessionManager.persistSessionsForShutdown();
+  } catch (err) {
+    logger.error({ err }, 'Failed to save sessions at shutdown');
+  }
 
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();

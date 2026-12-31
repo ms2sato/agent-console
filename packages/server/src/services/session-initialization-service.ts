@@ -2,7 +2,7 @@ import * as fsPromises from 'fs/promises';
 import * as path from 'path';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
-import type { PersistedSession, PersistedWorker } from '../repositories/persisted-types.js';
+import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
 import { InvalidSessionDataScopeError } from '../lib/session-data-path.js';
 import type { FolderChecker } from '../lib/folder-check.js';
@@ -12,6 +12,7 @@ import { createLogger } from '../lib/logger.js';
 import { isErrnoException } from '../lib/type-guards.js';
 import { isMultiUserAuthMode, killAsUser, shouldElevateForUser } from './privilege-elevation.js';
 import { sweepOrphanProcesses } from './orphan-process-sweeper.js';
+import { withoutPid } from './session-converter-service.js';
 import { compareRunIdentity, type RunEnvironment, type RunIdentity, type RunWorld } from '../lib/run-identity.js';
 
 const logger = createLogger('session-initialization');
@@ -58,10 +59,6 @@ interface SignalGuard {
 /** True when stored pids say nothing about processes in this run. */
 function storedPidsAreStale(world: RunWorld): boolean {
   return world === 'different' || world === 'no-record';
-}
-
-function withoutPid(worker: PersistedWorker): PersistedWorker {
-  return worker.type === 'git-diff' || worker.type === 'file-viewer' ? worker : { ...worker, pid: null };
 }
 
 /** `session` as saved by a start that does not resume it: paused, holding no process ids. */
@@ -483,6 +480,8 @@ export class SessionInitializationService {
     let killedCount = 0;
     let sweptProcessCount = 0;
     let preservedCount = 0;
+    // Rows this start inherited, paused rows, and rows a normal shutdown cleared.
+    let withoutServerPidCount = 0;
     const sessionsToPause: PersistedSession[] = [];
 
     for (const session of persistedSessions) {
@@ -493,7 +492,7 @@ export class SessionInitializationService {
       }
 
       if (!session.serverPid) {
-        logger.warn({ sessionId: session.id }, 'Session has no serverPid (legacy session), skipping cleanup');
+        withoutServerPidCount++;
         preservedCount++;
         continue;
       }
@@ -542,6 +541,7 @@ export class SessionInitializationService {
       sweptOrphanProcesses: sweptProcessCount,
       sessionsPausedAtStart: sessionsToPause.length,
       preservedSessions: preservedCount,
+      withoutServerPid: withoutServerPidCount,
       serverPid: currentServerPid,
     }, 'Orphan cleanup completed');
   }
