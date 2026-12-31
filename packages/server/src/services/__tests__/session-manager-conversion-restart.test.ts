@@ -202,7 +202,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         const delivered = await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
         const current = internalAgent(session.id, workerId).pty as MockPty | null;
 
-        expect(delivered).toEqual({ ok: true, deferred: true });
+        expect(delivered).toEqual({ ok: true, deferred: 'held' });
         expect(occurrences([oldPty], 'INSIDE')).toBe(0);
         if (current) expect(occurrences([current], 'INSIDE')).toBe(0);
         expect(marks()).toBe(1);
@@ -456,7 +456,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(marks()).toBe(1);
       expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('INSIDE'))).toEqual({
         ok: true,
-        deferred: true,
+        deferred: 'held',
       });
       await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
         CONVERSION_HOLD_REFUSAL,
@@ -562,7 +562,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(holdState().isHeld(sessionId, workerId)).toBe(true);
       expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('LATE'))).toEqual({
         ok: true,
-        deferred: true,
+        deferred: 'held',
       });
       await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
         CONVERSION_HOLD_REFUSAL,
@@ -645,7 +645,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         expect(notices(pty)).toHaveLength(1);
         expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('THREE'))).toEqual({
           ok: true,
-          deferred: true,
+          deferred: 'held',
         });
         pauses.next();
         await until(() => pauses.waiting.length === 1);

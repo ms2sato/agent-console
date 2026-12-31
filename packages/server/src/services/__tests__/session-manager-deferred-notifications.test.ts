@@ -274,7 +274,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
         sourceId: '/messages/m1.md',
       });
 
-      expect(result).toEqual({ ok: true, deferred: true });
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
       const rows = await rowsOf(target.id);
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({
@@ -339,7 +339,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       const result = await manager.deliverWorkerNotification(parent.id, agent.id, INTERRUPTED_PARAMS);
 
-      expect(result).toEqual({ ok: true, deferred: true });
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
       expect((await rowsOf(parent.id)).map((r) => r.kind)).toEqual(['internal-worker-interrupted']);
     });
 
@@ -350,8 +350,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const embedded = workerOfType(session, 'embedded-agent');
       await manager.pauseSession(session.id);
 
-      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams())).toEqual({ ok: true, deferred: true });
-      expect(await manager.deliverWorkerNotification(session.id, embedded.id, messageParams())).toEqual({ ok: true, deferred: true });
+      expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams())).toEqual({ ok: true, deferred: 'paused' });
+      expect(await manager.deliverWorkerNotification(session.id, embedded.id, messageParams())).toEqual({ ok: true, deferred: 'paused' });
       expect((await rowsOf(session.id)).map((r) => r.workerId).sort()).toEqual([agent.id, embedded.id].sort());
     });
 
@@ -459,7 +459,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       const result = await manager.deliverWorkerNotification(session.id, agent.id, messageParams());
 
-      expect(result).toEqual({ ok: true, deferred: true });
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
       expect(await rowsOf(session.id)).toHaveLength(1);
       resolveHook();
       await pause;
@@ -473,7 +473,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
 
       const result = await manager.deliverWorkerNotification(session.id, embedded.id, messageParams());
 
-      expect(result).toEqual({ ok: true, deferred: true });
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
       expect(await rowsOf(session.id)).toHaveLength(1);
       resolveHook();
       await pause;
@@ -869,7 +869,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const agent = workerOfType(session, 'agent');
       await manager.pauseSession(session.id);
       expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/paused.md')))
-        .toEqual({ ok: true, deferred: true });
+        .toEqual({ ok: true, deferred: 'paused' });
       const held = await resumeHeld(manager, session.id);
       try {
         expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/held.md')))

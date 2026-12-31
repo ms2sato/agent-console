@@ -52,7 +52,7 @@ describe('SessionManager: the restart gate of a worker that was never held', () 
 
     expect(await h.manager.deliverWorkerNotification(session.id, added.id, timerParams('AFTER'))).toEqual({
       ok: true,
-      deferred: true,
+      deferred: 'held',
     });
     expect(notices(pty)).toEqual([]);
   });

@@ -217,6 +217,10 @@ function makeFakeEmbeddedAgentDelegateSpawn(): {
   };
 }
 
+const QUEUED_NOTE = 'Stored. AgentConsole delivers it when the worker can take it; do not send it again.';
+const PAUSED_NOTE =
+  'Stored. The session is paused; it is delivered after someone resumes the session. Do not send it again.';
+
 // Test config directory
 const TEST_CONFIG_DIR = '/test/config';
 const TEST_REPO_PATH = '/test/repo';
@@ -2753,6 +2757,8 @@ describe('MCP Server Tools', () => {
 
       const data = parseToolResult(response) as { messageId: string; path: string };
       expect(userMessageWrite!.text).toContain(data.path);
+      // An embedded worker that is idle (here: asleep, activated by the delivery) takes the message.
+      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'delivered' } as never);
 
       // Issue #1351: the PERSISTED event carries a `notification` marker
       // distinguishing this system-originated send from a real user/API
@@ -2811,7 +2817,7 @@ describe('MCP Server Tools', () => {
       // rejected -- and no re-activation was attempted (already activated).
       expect(response.result?.isError).toBeUndefined();
       const data = parseToolResult(response) as { messageId: string; path: string };
-      expect(data.messageId).toBeDefined();
+      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'delivered' } as never);
       expect(fakeEmbeddedSpawn.captured.length).toBe(1);
       // Not delivered yet -- still mid the first turn.
       expect(fakeEmbeddedSpawn.stdinWrites.length).toBe(stdinWritesBeforeSecondSend);
@@ -2865,6 +2871,7 @@ describe('MCP Server Tools', () => {
 
       // The notice is recorded and retried by the outbox, so a refused activation is not a tool error.
       expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'queued', note: QUEUED_NOTE });
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
       expect(fakeEmbeddedSpawn.captured.length).toBe(0); // never reached the spawn step
@@ -2951,6 +2958,7 @@ describe('MCP Server Tools', () => {
 
       expect(response.result?.isError).toBeUndefined();
       const data = parseToolResult(response) as { messageId: string; path: string };
+      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'paused', note: PAUSED_NOTE } as never);
       expect(vol.readFileSync(data.path, 'utf-8')).toBe('hello while paused');
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({
@@ -2976,6 +2984,7 @@ describe('MCP Server Tools', () => {
       }, nextId++);
 
       expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'paused', note: PAUSED_NOTE });
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({
         workerId: worker.id,
@@ -3016,6 +3025,155 @@ describe('MCP Server Tools', () => {
       expect(written.match(/\[internal:paused-digest\]/g)).toHaveLength(1);
       expect(written).toContain('count=1');
       expect(written).toContain(`reply: send_session_message toSessionId=${sender.id}`);
+    });
+  });
+
+  describe('send_session_message: what the sender is told (delivery)', () => {
+    async function createTarget(options: { embedded?: true } = {}) {
+      const ptyIndex = ptyFactory.instances.length;
+      const session = await sessionManager.createSession(
+        { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const worker = options.embedded
+        ? (await sessionManager.createWorker(session.id, {
+            type: 'embedded-agent',
+            embeddedAgentId: TEST_EMBEDDED_AGENT_DEF.id,
+          }))!
+        : session.workers.find((w) => w.type === 'agent')!;
+      const sender = await sessionManager.createSession({ type: 'quick', locationPath: '/test/sender-path', agentId: 'claude-code' });
+      return { session, worker, sender, pty: ptyFactory.instances[ptyIndex] };
+    }
+
+    function send(target: Awaited<ReturnType<typeof createTarget>>) {
+      return callTool(app, mcpSessionId, 'send_session_message', {
+        toSessionId: target.session.id,
+        toWorkerId: target.worker.id,
+        content: 'hello',
+        fromSessionId: target.sender.id,
+      }, nextId++);
+    }
+
+    const answer = (delivery: 'delivered' | 'queued', note?: string) =>
+      ({ messageId: expect.any(String), path: expect.any(String), delivery, ...(note ? { note } : {}) }) as never;
+
+    const notStored = (reason: string) =>
+      `The message was not delivered and is not stored for later (${reason}). ` +
+      'The target was not told about it; sending it again is safe.';
+
+    const typedInto = (pty: { writtenData: string[] }) => pty.writtenData.join('').split('[internal:message]').length - 1;
+
+    it('a quiet terminal agent: delivered, with the text typed', async () => {
+      const target = await createTarget();
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toEqual(answer('delivered'));
+      expect(typedInto(target.pty)).toBe(1);
+    });
+
+    it('a second message while the first waits for its Enter: queued, not typed', async () => {
+      // Long enough that the first Enter is certainly still pending at the second call.
+      (sessionManager as unknown as { enterTiming: { noEchoMs: number } }).enterTiming = { noEchoMs: 1000 };
+      const target = await createTarget();
+      await send(target);
+      expect(target.pty.writtenData).not.toContain('\r');
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(1);
+      await waitFor(() => target.pty.writtenData.includes('\r'), 3000);
+    });
+
+    it('a busy terminal agent: queued, nothing typed', async () => {
+      const target = await createTarget();
+      target.pty.simulateData('working on it');
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(0);
+    });
+
+    it('a terminal agent showing a question: queued, nothing typed', async () => {
+      const target = await createTarget();
+      target.pty.simulateData('\nDo you want to proceed?\n');
+      await waitFor(() => sessionManager.getWorkerActivityState(target.session.id, target.worker.id) === 'asking', 3000);
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(0);
+    });
+
+    it('a terminal agent with no terminal: queued', async () => {
+      const target = await createTarget();
+      target.pty.simulateExit(0);
+      await waitFor(() => (sessionManager.getWorker(target.session.id, target.worker.id) as { pty: unknown }).pty === null);
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+    });
+
+    it('a held worker: queued', async () => {
+      const target = await createTarget();
+      const holds = (sessionManager as unknown as { conversionHolds: { storesNotifications: () => boolean } }).conversionHolds;
+      spyOn(holds, 'storesNotifications').mockReturnValue(true);
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(0);
+    });
+
+    it('a session whose pause is in flight: paused', async () => {
+      await registerTestRepo();
+      vol.mkdirSync('/test/pausing-target', { recursive: true });
+      const ptyIndex = ptyFactory.instances.length;
+      const session = await sessionManager.createSession(
+        { type: 'worktree', locationPath: '/test/pausing-target', repositoryId: 'repo-1', worktreeId: 'pausing', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const sender = await sessionManager.createSession({ type: 'quick', locationPath: '/test/sender-path', agentId: 'claude-code' });
+      const pty = ptyFactory.instances[ptyIndex];
+      // The pause stays in flight until this terminal reports its exit.
+      pty.kill = () => {};
+      const pause = sessionManager.pauseSession(session.id);
+      expect(sessionManager.isPausing(session.id)).toBe(true);
+
+      const response = await send({ session, sender, pty, worker: session.workers.find((w) => w.type === 'agent')! });
+
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'paused', note: PAUSED_NOTE });
+      expect(sessionManager.isPausing(session.id)).toBe(true);
+      pty.simulateExit(0);
+      await pause;
+    });
+
+    it.each(['terminal', 'embedded'] as const)('a %s target whose notice cannot be stored: an error', async (kind) => {
+      const target = await createTarget(kind === 'embedded' ? { embedded: true } : {});
+      spyOn(deferredRepository, 'insert').mockRejectedValue(new Error('disk full at /data/secret'));
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBe(true);
+      expect(parseToolResult(response)).toEqual({ error: notStored('deferral-failed') });
+    });
+
+    it('a terminal agent with no terminal and no outbox: an error, nothing stored', async () => {
+      const target = await createTarget();
+      target.pty.simulateExit(0);
+      await waitFor(() => (sessionManager.getWorker(target.session.id, target.worker.id) as { pty: unknown }).pty === null);
+      // As a manager built without a notification store: nothing records the notice.
+      (sessionManager as unknown as { notificationOutbox: null }).notificationOutbox = null;
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBe(true);
+      expect(parseToolResult(response)).toEqual({ error: notStored('pty-inactive') });
+      expect(deferredRepository.rows).toHaveLength(0);
     });
   });
 

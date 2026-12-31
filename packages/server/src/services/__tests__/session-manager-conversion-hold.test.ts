@@ -131,7 +131,7 @@ describe('SessionManager: the conversion hold', () => {
 
       expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('EARLY-TIMER'))).toEqual({
         ok: true,
-        deferred: true,
+        deferred: 'held',
       });
       expect(typed(pty, from)).toEqual([]);
       expect(readLive).not.toHaveBeenCalled();
@@ -140,6 +140,21 @@ describe('SessionManager: the conversion hold', () => {
       await until(async () => (await rowsOf(session.id)).length === 0);
       await settle();
       expect(typed(pty, from).join('').split('action=EARLY-TIMER')).toHaveLength(2);
+    });
+
+    // Mutation: answering 'held' regardless of a pause in flight fails this case.
+    it('a notification for a held worker whose session is being paused is deferred as paused', async () => {
+      const { session, workerId, pty } = await held();
+      // The pause stays in flight until this terminal reports its exit.
+      pty.kill = () => {};
+      const pause = h.manager.pauseSession(session.id);
+      expect(h.manager.isPausing(session.id)).toBe(true);
+
+      const result = await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('WHILE-PAUSING'));
+
+      pty.simulateExit(0);
+      await pause;
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
     });
 
     it('keeps the conversion message when the row cap evicts, and the digest starts with it', async () => {

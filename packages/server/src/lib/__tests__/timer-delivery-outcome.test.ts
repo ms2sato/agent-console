@@ -7,7 +7,7 @@ describe('toOnceDeliveryOutcome', () => {
   });
 
   it('maps a deferred delivery (stored for the resume digest) to delivered', () => {
-    expect(toOnceDeliveryOutcome({ ok: true, deferred: true })).toBe('delivered');
+    expect(toOnceDeliveryOutcome({ ok: true, deferred: 'paused' })).toBe('delivered');
   });
 
   it('maps a queued delivery (kept by the outbox for retry) to delivered', () => {

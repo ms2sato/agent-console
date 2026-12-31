@@ -245,6 +245,8 @@ Send a message to another session's worker via file-based messaging. Replaces th
 {
   messageId: string,
   path: string,
+  delivery: 'delivered' | 'queued' | 'paused',
+  note?: string,             // present for 'queued' and 'paused'
 }
 ```
 

@@ -176,10 +176,11 @@ export type WorkerNotificationFailureReason =
 
 export type WorkerNotificationResult =
   /**
-   * `deferred: true`: the session is paused or pausing and the notification was stored for the resume digest.
+   * `deferred`: the notification was stored instead of attempted. `'paused'`: the session is paused or pausing,
+   * and it waits for a resume. `'held'`: the worker is held for a conversion or restarting.
    * `queued: true`: the live worker did not take it yet; it is recorded and the outbox retries it.
    */
-  | { ok: true; deferred?: true; queued?: true }
+  | { ok: true; deferred?: 'paused' | 'held'; queued?: true }
   | { ok: false; error: string; reason: WorkerNotificationFailureReason };
 
 export interface WebSocketCallbacks {
@@ -1606,7 +1607,8 @@ export class SessionManager {
       const held = await holds.storeWhileHeld(sessionId, workerId, () =>
         this.deferWorkerNotification(sessionId, workerId, params, opts, undefined),
       );
-      if (held) return held;
+      // A pause in flight outlasts the hold: the row then waits for a resume.
+      if (held) return held.ok && !this.isPausing(sessionId) ? { ok: true, deferred: 'held' } : held;
     }
 
     // (1) A pause in flight: the session is still in memory with its workers
@@ -1853,7 +1855,7 @@ export class SessionManager {
       { sessionId, workerId, kind: params.kind, pausedAt: pausedAt ?? null, pausing: this.isPausing(sessionId) },
       'Deferred a notification for a paused session',
     );
-    return { ok: true, deferred: true };
+    return { ok: true, deferred: 'paused' };
   }
 
   /** Remove the stored notifications of one source before the resume that would deliver them. */
