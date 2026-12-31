@@ -1,6 +1,6 @@
 # Bootstrap Config: declare what must exist at server start
 
-Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 merged (sessions, children, the Orchestrator mark, timers; single-user only); PR 3 (restart prompts) and its follow-ups (paused-digest fix, inline delivery); PR 4 (multi-user) follows. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The restart prompt rules (section 4) and its README sentence were owner-approved 2026-12-22. The inline delivery, its fixed summary, the 4000 character limit and the `API_SCHEMA_VERSION` move it needs were owner-approved 2026-12-26. The exception to R2 for a child's parent link, and its one message to the child, were owner-confirmed 2027-01-01.
+Status: PR 1 merged (repositories and inbound webhook endpoints); PR 2 merged (sessions, children, the Orchestrator mark, timers; single-user only); PR 3 (restart prompts) and its follow-ups (paused-digest fix, inline delivery); PR 4 (multi-user) follows. Issue [#2520](https://github.com/ms2sato/agent-console/issues/2520). Owner-approved 2026-12-19: the v59 DDL, the two env var names, behaviours B1-B3. The restart prompt rules (section 4) and its README sentence were owner-approved 2026-12-22. The inline delivery, its fixed summary, the 4000 character limit and the `API_SCHEMA_VERSION` move it needs were owner-approved 2026-12-26. The exception to R2 for a child's parent link, and its one message to the child, were owner-confirmed 2027-01-01. The refusals for a declared session, the `managedByConfig` field and the `API_SCHEMA_VERSION` move it needs were owner-confirmed 2027-01-01.
 
 ## 1. Problem
 
@@ -32,10 +32,19 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 
 Every "do" cell is built.
 
+Declared sessions against delete, pause and resume (`owner-confirmed 2027-01-01`, Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571); the rules are in section 4):
+
+| Operation | Config file | MCP | UI | REST |
+|---|---|---|---|---|
+| Delete a managed session | not here: remove the entry to stop it for good | not here: `close_session` and `remove_worktree` refuse | not here: unchanged; a paragraph in the delete dialogs is a later change of #2571 | do: existing routes, unchanged (a REST caller is not told apart from a person) |
+| Pause a managed session | not here: no field | not here: `pause_session` refuses | do: existing, unchanged | do: existing route, unchanged |
+| Resume a managed session | not here: no field | not here: nothing is added; refusing `resume_session` is a later change of #2571 | do: existing, unchanged | do: existing route, unchanged |
+| See that a session is managed | not here: the file itself is the declaration | do: `managedByConfig` in `get_session_status` / `list_sessions` | not here: no badge; the delete dialogs' paragraph is a later change of #2571 | do: `managedByConfig` on the session |
+
 ## 4. Rules
 
 - **R1** Match by key, never by name or title.
-- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link").
+- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link"). While the server runs, an agent cannot close, remove or pause a declared session (see "Refusals for declared sessions").
 - **R3** Missing: created.
 - **R4** A binding exists but its resource is gone: created again and the binding repointed, one warn line. When that resource is a parent session, its existing children are linked to the new session and told (see "A child's parent link"). (When a session of the repository already uses the branch, it is adopted instead: reported `adopt`, binding repointed, info line.) A session whose old worktree is still there is recreated on it, else on its old branch if that is still there (see section 9).
 - **R5** In the database but no longer in the config: one info line, nothing deleted, the binding kept.
@@ -48,7 +57,7 @@ Keys match `^[a-z0-9][a-z0-9._-]{0,63}$` and are unique per kind. Empty lists an
 
 Behaviours (owner-approved):
 
-- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config. To stop it, remove it from the config. A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
+- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config. To stop it, remove it from the config. For a session, "someone" is a person: the MCP tools refuse an agent (see "Refusals for declared sessions"). A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
 - **B2** A broken config file does not stop the server: nothing is applied and one error line is logged (`Bootstrap: config rejected`), so an alarm can match it.
 - **B3** Until PR 4, a config with `sessions` is refused when `AUTH_MODE=multi-user` (repositories and endpoints still apply).
 
@@ -71,6 +80,18 @@ So a child with no parent link, or linked to a session that is still there, is n
 - A child created or created again in this start already gets the new link and no message. A session with no binding (made by hand, R6) is not touched.
 - The entry says `parentLinkUpdated` with the old and new ids. A link that could not be checked or written is `parentLinkFailed`; a message that could not be sent is `parentMessageFailed`; each writes one warn line with keys and ids. A dry run writes and sends nothing and says `parentLinkWouldChange` (the new id is unknown when the parent would be created).
 - The function is `relinkChild` (`packages/server/src/services/bootstrap/relink-child.ts`), which holds the rule and depends on nothing of the start-up pass. The session keeper of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571) will call the same function while the server runs, looping over a parent's children itself.
+
+### Refusals for declared sessions
+
+A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that; it is created in `createAppContext` and handed to its two users, the MCP tools and the session converter. It answers `false` for every id until it is connected to the start-up session pass.
+
+- The MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
+- The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file."
+- The check is in the MCP handlers, not in `SessionManager` or the worktree deletion service, which the REST routes share. A REST caller is treated as a person.
+- Not refused: the REST routes, the conversion's own pause, server shutdown, `restart_all_agents`.
+- No clean-up deletes or pauses a session without a person today: start-up only marks sessions orphaned and kills stray processes, data clean-up removes directories that belong to no session, unregistering a repository is refused while it has sessions, and idle eviction only stops a worker. A future clean-up that deletes or pauses a session on its own must ask `isManagedSession` first.
+
+The public session carries `managedByConfig: true` for a managed session, live or paused, and no such field otherwise (never `false`). `get_session_status` and `list_sessions` return it.
 
 ### Restart prompt (`prompts.onRestart`)
 
@@ -161,7 +182,7 @@ CREATE UNIQUE INDEX idx_bootstrap_bindings_resource ON bootstrap_bindings(kind, 
 
 There is no foreign key: `resource_id` points at three tables. A binding whose resource is gone is handled by R4. PR 1 wrote `kind = 'repository'` rows; PR 2 adds `session` and `timer` rows. The kinds were in the CHECK constraint from the start, so PR 2 has no DDL.
 
-`API_SCHEMA_VERSION` does not move in PR 1, PR 2 or PR 3: no shared schema or type is touched, and the config schema lives in `packages/server`. The inline delivery of the restart prompt moves it once, by the new notification kind (section 4).
+`API_SCHEMA_VERSION` does not move in PR 1, PR 2 or PR 3: no shared schema or type is touched, and the config schema lives in `packages/server`. The inline delivery of the restart prompt moves it once, by the new notification kind (section 4). The `managedByConfig` field of the public session moves it once more.
 
 ## 7. Where it runs
 
@@ -288,3 +309,5 @@ PR 2 decisions:
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.
+- **Until the start-up session pass has returned, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field through one `session-updated` per recorded id after the pass.
+- **A session deleted while the server runs leaves a recorded id that matches no session.**

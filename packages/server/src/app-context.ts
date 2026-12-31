@@ -10,6 +10,7 @@
  * - Enables proper test isolation with in-memory databases
  */
 
+import type { IsManagedSession } from './services/session-converter-service.js';
 import * as fsPromises from 'fs/promises';
 import type { Kysely } from 'kysely';
 import type { Database } from './database/schema.js';
@@ -170,6 +171,12 @@ export interface AppContext {
 
   /** Session and worker lifecycle management */
   sessionManager: SessionManager;
+
+  /**
+   * Which sessions the bootstrap config declares. The one function both the
+   * session converter and the MCP tools ask.
+   */
+  isManagedSession: IsManagedSession;
 
   /** Repository registration and management */
   repositoryManager: RepositoryManager;
@@ -662,7 +669,10 @@ export async function createAppContext(
     serverConfig.AUTH_MODE !== 'multi-user'
       ? new ManagedSessions()
       : null;
+  const isManagedSession: IsManagedSession = () => false;
+
   const sessionManager = await SessionManagerClass.create({
+    isManagedSession,
     onUnexpectedAgentExit: managedSessions ? (exit) => managedSessions.relay.push(exit) : undefined,
     sandboxSettingsCheck,
     userMode,
@@ -1046,6 +1056,7 @@ export async function createAppContext(
     workerOutputFileManager,
     sessionRepository,
     sessionManager,
+    isManagedSession,
     repositoryManager,
     notificationManager,
     systemCapabilities,
@@ -1217,6 +1228,8 @@ export interface CreateTestContextOptions {
    * so without it the look only ends by timing out.
    */
   conversionTrustHold?: ConversionTrustHoldSeams;
+  /** Which sessions count as declared in the bootstrap config (default: none). */
+  isManagedSession?: IsManagedSession;
   /** Callback to broadcast messages to app WebSocket clients (default: no-op). */
   broadcastToApp?: (msg: AppServerMessage) => void;
 }
@@ -1349,7 +1362,10 @@ export async function createTestContext(
   });
   worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
 
+  const isManagedSession: IsManagedSession = overrides?.isManagedSession ?? (() => false);
+
   const sessionManager = await SessionManagerClass.create({
+    isManagedSession,
     sandboxSettingsCheck,
     userMode,
     userRepository,
@@ -1508,6 +1524,7 @@ export async function createTestContext(
     workerOutputFileManager,
     sessionRepository,
     sessionManager,
+    isManagedSession,
     repositoryManager,
     notificationManager,
     systemCapabilities,

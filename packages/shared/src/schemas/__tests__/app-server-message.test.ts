@@ -87,7 +87,8 @@ type SessionBaseKeys =
   | 'initiatedBy'
   | 'isShared'
   | 'recoveryState'
-  | 'prepareForConversion';
+  | 'prepareForConversion'
+  | 'managedByConfig';
 export type _SessionBaseKeys = Assert<Equals<keyof SessionBase, SessionBaseKeys>>;
 export type _WorktreeSessionKeys = Assert<
   Equals<keyof WorktreeSession, SessionBaseKeys | 'type' | 'repositoryId' | 'repositoryName' | 'worktreeId' | 'isMainWorktree'>

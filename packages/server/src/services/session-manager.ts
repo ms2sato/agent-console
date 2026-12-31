@@ -148,7 +148,7 @@ import { SessionSaveGate } from './session-save-gate.js';
 import type { WorktreeService } from './worktree-service.js';
 import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
-import { SessionConverterService, type SharedAccountLookup } from './session-converter-service.js';
+import { SessionConverterService, type IsManagedSession, type SharedAccountLookup } from './session-converter-service.js';
 import { NULL_USERNAME_LOOKUP, type UsernameLookup, UsernameLookupService } from './username-lookup.js';
 import type { RepositoryLookup, RepositoryEnvLookup } from './repository-lookup-types.js';
 import {
@@ -338,6 +338,8 @@ interface SessionManagerOptions {
   notificationEnter?: Partial<NotificationEnterTiming>;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
+  /** Which sessions the bootstrap config declares; none when omitted. */
+  isManagedSession?: IsManagedSession;
   /**
    * Human TODO list repository. Session deletion withdraws the session's open
    * session-scoped items through it. Optional: callers that never hold TODO items omit it.
@@ -1007,6 +1009,7 @@ export class SessionManager {
       isServerStopping: () => this.disposed,
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
       getPrepareForConversion: (id) => this.conversionPrepare?.read(id) ?? null,
+      isManagedSession: options.isManagedSession,
     });
 
     this.workerLifecycleManager = new WorkerLifecycleManager({

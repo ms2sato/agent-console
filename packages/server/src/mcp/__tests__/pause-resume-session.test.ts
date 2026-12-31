@@ -74,6 +74,8 @@ describe('pause_session / resume_session (MCP tools)', () => {
   let worktreeService: WorktreeService;
   let agentDirectory: AgentDirectory;
 
+  /** The sessions the mounted app treats as declared in the bootstrap config. */
+  const managedSessionIds = new Set<string>();
   async function mountMcpApp(authOpts?: {
     mcpAuthMode?: McpAuthMode;
     mcpTokenRegistry?: McpTokenRegistry;
@@ -100,6 +102,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
       fetchPullRequestUrl: async () => null,
       mcpAuthMode: authOpts?.mcpAuthMode,
       mcpTokenRegistry: authOpts?.mcpTokenRegistry,
+      isManagedSession: (id) => managedSessionIds.has(id),
     });
     app = new Hono();
     app.route('', mcpApp);
@@ -118,6 +121,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
   }
 
   beforeEach(async () => {
+    managedSessionIds.clear();
     await closeDatabase();
     setupMemfs({
       [`${TEST_REPO_PATH}/.git/HEAD`]: 'ref: refs/heads/main',
@@ -246,6 +250,63 @@ describe('pause_session / resume_session (MCP tools)', () => {
   // ---------- pause_session ----------
 
   describe('pause_session', () => {
+    describe('a session declared in the bootstrap config', () => {
+      const MANAGED_REFUSAL =
+        "This session is declared in the server's bootstrap config and is kept running by the server. " +
+        'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file.';
+
+      async function parentAndChild() {
+        const parent = await createWorktreeSession(9201, 'managed-parent', 'main');
+        const child = await createWorktreeSession(9202, 'managed-child', 'feature', { parentSessionId: parent.sessionId });
+        managedSessionIds.add(child.sessionId);
+        return { parent, child };
+      }
+
+      async function pause(sessionId: string, fromSessionId: string) {
+        return callTool(app, mcpSessionId, 'pause_session', { sessionId, fromSessionId }, nextId++);
+      }
+
+      for (const state of ['live', 'paused'] as const) {
+        it(`is refused when ${state}, with nothing killed or written`, async () => {
+          const { parent, child } = await parentAndChild();
+          if (state === 'paused') await sessionManager.pauseSession(child.sessionId);
+          const rowBefore = await sessionRepository.findById(child.sessionId);
+          const killedBefore = ptyFactory.instances.map((pty) => pty.killed);
+          const spy = spyOn(sessionManager, 'pauseSession');
+          try {
+            const response = await pause(child.sessionId, parent.sessionId);
+
+            expect(response.result?.isError).toBe(true);
+            expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+            expect(spy).not.toHaveBeenCalled();
+            expect(await sessionRepository.findById(child.sessionId)).toEqual(rowBefore);
+            expect(ptyFactory.instances.map((pty) => pty.killed)).toEqual(killedBefore);
+          } finally {
+            spy.mockRestore();
+          }
+        });
+      }
+
+      it('leaves an unrelated caller with the authorization error', async () => {
+        const { child } = await parentAndChild();
+        const unrelated = await createWorktreeSession(9203, 'managed-unrelated', 'other');
+
+        const response = await pause(child.sessionId, unrelated.sessionId);
+
+        expect((parseToolResult(response) as { error: string }).error).toContain('may not pause or resume');
+      });
+
+      it('does not keep a session made by hand from being paused', async () => {
+        const { parent } = await parentAndChild();
+        const byHand = await createWorktreeSession(9204, 'by-hand-child', 'by-hand', { parentSessionId: parent.sessionId });
+
+        const response = await pause(byHand.sessionId, parent.sessionId);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(sessionManager.getSession(byHand.sessionId)).toBeUndefined();
+      });
+    });
+
     it('parent pauses a live worktree child', async () => {
       const parent = await createWorktreeSession(9101, 'parent-pauser', 'main');
       const child = await createWorktreeSession(9102, 'child-pausee', 'feature', { parentSessionId: parent.sessionId });

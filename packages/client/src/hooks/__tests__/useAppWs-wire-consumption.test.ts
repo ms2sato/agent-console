@@ -437,6 +437,7 @@ describe('useAppWsEvent wire consumption (fully populated derived entities)', ()
     isShared: true,
     prepareForConversion: { startedAt: '2026-01-01T00:00:00.000Z', workerId: 'worker-1', wakeupCount: 1, runProcessCount: 2, ready: false },
     recoveryState: 'orphaned',
+    managedByConfig: true,
     repositoryId: 'repo-1',
     repositoryName: 'repo',
     worktreeId: 'feature',

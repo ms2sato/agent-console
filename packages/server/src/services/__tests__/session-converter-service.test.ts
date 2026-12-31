@@ -976,6 +976,23 @@ describe('SessionConverterService', () => {
     });
   });
 
+  describe('managedByConfig', () => {
+    it('is true on a managed session and absent otherwise, on both projections', () => {
+      const withSource = new SessionConverterService({ ...baseDeps, isManagedSession: (id) => id === 'session-m' });
+      const convert = (converter: SessionConverterService, id: string) => [
+        converter.toPublicSession(buildInternalWorktreeSession([], { id })),
+        converter.persistedToPublicSession(buildPersistedWorktreeSession({ id, serverPid: null })),
+      ];
+
+      for (const session of convert(withSource, 'session-m')) {
+        expect(session.managedByConfig).toBe(true);
+      }
+      for (const session of [...convert(withSource, 'session-by-hand'), ...convert(service, 'session-m')]) {
+        expect('managedByConfig' in session).toBe(false);
+      }
+    });
+  });
+
   describe('while the server is stopping', () => {
     const persisted: PersistedWorker[] = [
       buildPersistedAgentWorker({ id: 'agent', pid: 11 }),

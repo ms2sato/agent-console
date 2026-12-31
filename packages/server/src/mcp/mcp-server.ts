@@ -25,7 +25,8 @@ import type { InteractiveProcessManager } from '../services/interactive-process-
 import type { WorktreeService } from '../services/worktree-service.js';
 import type { AnnotationService } from '../services/annotation-service.js';
 import { sendAnnotationsToClient } from '../websocket/git-diff-handler.js';
-import type { DeleteWorktreeFn } from '../services/worktree-deletion-service.js';
+import { findSessionsAtPath, type DeleteWorktreeFn } from '../services/worktree-deletion-service.js';
+import type { IsManagedSession } from '../services/session-converter-service.js';
 import type { CreateWorktreeWithSessionFn } from '../services/worktree-creation-service.js';
 import type { OpenPrInfo } from '../services/github-pr-service.js';
 import type { UserRepository } from '../repositories/user-repository.js';
@@ -196,6 +197,7 @@ interface SessionStatusResult {
   repositoryName?: string;
   parentSessionId?: string;
   parentWorkerId?: string;
+  managedByConfig?: true;
   /** `true` when read through the paused (`resolvePausedMessageTarget`) branch; `false` for a live session. */
   paused: boolean;
   /** Present only when `paused` is `true`. */
@@ -230,6 +232,7 @@ interface SessionListItem {
   repositoryName?: string;
   parentSessionId?: string;
   parentWorkerId?: string;
+  managedByConfig?: true;
   /** Owner's user id. Omitted from the JSON when the session has no recorded owner. */
   createdBy?: string;
   /** Owner's resolved username; `null` when there is no owner or it cannot be resolved. */
@@ -442,6 +445,8 @@ export function buildArtifactToolResult(
 
 export interface McpDependencies {
   sessionManager: SessionManager;
+  /** Which sessions the bootstrap config declares; none when omitted. */
+  isManagedSession?: IsManagedSession;
   repositoryManager: RepositoryManager;
   agentManager: AgentManager;
   /**
@@ -538,6 +543,11 @@ export interface McpDependencies {
   resolveEmbeddedAgentSandboxConfigFn?: typeof resolveEmbeddedAgentSandboxConfig;
 }
 
+/** What `close_session`, `remove_worktree` and `pause_session` answer for a managed session. */
+const MANAGED_SESSION_REFUSAL =
+  "This session is declared in the server's bootstrap config and is kept running by the server. " +
+  'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file.';
+
 // ---------- Factory ----------
 
 /**
@@ -546,7 +556,7 @@ export interface McpDependencies {
  * All MCP tool handlers use the provided dependencies instead of singleton getters.
  */
 export function createMcpApp(deps: McpDependencies): Hono {
-  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook, sandboxSettingsCheck } = deps;
+  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook, sandboxSettingsCheck, isManagedSession = () => false } = deps;
 
   /**
    * Message when no scheduler entry may be created for the session now: the
@@ -618,6 +628,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       parentWorkerId: s.parentWorkerId,
       createdBy: s.createdBy,
       createdByUsername: s.createdByUsername ?? null,
+      ...(s.managedByConfig ? { managedByConfig: true } : {}),
       ...(pausedFields ? { paused: true, pausedAt: pausedFields.pausedAt } : {}),
     };
     if (s.type === 'worktree') {
@@ -1095,6 +1106,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             workers: mapWorkers(target),
             parentSessionId: target.parentSessionId,
             parentWorkerId: target.parentWorkerId,
+            ...(target.managedByConfig ? { managedByConfig: true } : {}),
             paused: !session,
             ...(session ? {} : { pausedAt: target.pausedAt }),
           };
@@ -1727,7 +1739,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'the worktree directory on disk is not removed. ' +
         'Works on a paused session too, without resuming it. ' +
         'Under AGENT_CONSOLE_MCP_AUTH=enforce the caller may close only sessions it owns; ' +
-        "the UI's End Session is not gated (owner decision 2026-10-14).",
+        "the UI's End Session is not gated (owner decision 2026-10-14). " +
+        "Refused for a session declared in the server's bootstrap config.",
       {
         sessionId: z.string().describe('The session ID to close'),
       },
@@ -1749,6 +1762,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
             { toolName: 'close_session' },
           );
           if (authError) return errorResult(authError.error);
+          if (isManagedSession(sessionId)) return errorResult(MANAGED_SESSION_REFUSAL);
 
           // A paused session has no in-memory `deleteSession` path (it is not
           // in `sessionManager`'s live session map); force-delete its
@@ -1786,7 +1800,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'are kept and delivered as ONE digest when the session is resumed; nothing resumes a session ' +
         'automatically. To hand a paused session new work: call send_session_message first, THEN ' +
         'resume_session -- sending immediately after resume_session can race the agent reaching its prompt. ' +
-        'A resumed agent continues its previous conversation; it does not start fresh.',
+        'A resumed agent continues its previous conversation; it does not start fresh. ' +
+        "Refused for a session declared in the server's bootstrap config.",
       {
         sessionId: z.string().describe('The target session to pause'),
         fromSessionId: z.string().optional().describe(
@@ -1812,6 +1827,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
           });
           if (!auth.ok) return auth.error;
           const { targetInfo, isLive, pausedAt: pausedAtExisting } = auth;
+          if (isManagedSession(sessionId)) return errorResult(MANAGED_SESSION_REFUSAL);
 
           if (!isLive) {
             const result: PauseSessionResult = {
@@ -2022,7 +2038,8 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'This runs the repository cleanup command (if configured), kills PTY processes, ' +
         'removes the worktree via git, and deletes the session. ' +
         'If worktree removal fails, the session is preserved for retry. ' +
-        'Works on a paused session too, without resuming it.',
+        'Works on a paused session too, without resuming it. ' +
+        "Refused when any session at the worktree path is declared in the server's bootstrap config.",
       {
         sessionId: z.string().describe(
           'The session ID of the worktree session to remove. ' +
@@ -2056,6 +2073,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
             { toolName: 'remove_worktree' },
           );
           if (authError) return errorResult(authError.error);
+          // The deletion takes every session at the path, not only this one.
+          const sessionsAtPath = await findSessionsAtPath(sessionManager, session.locationPath);
+          if (sessionsAtPath.some((s) => isManagedSession(s.id))) return errorResult(MANAGED_SESSION_REFUSAL);
 
           // 2. Resolve the session's `createdBy` (a users.id UUID) to its OS
           //    username so multiple elevation points run as the worktree-owning

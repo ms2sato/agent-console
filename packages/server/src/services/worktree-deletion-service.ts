@@ -50,7 +50,7 @@ function clearDeletionInProgress(worktreePath: string): void {
  * lookup. A resume or a pause can move a session between the two while that
  * lookup is awaited, so the live sessions are read both before and after it.
  */
-async function findSessionsAtPath(sessionManager: SessionManager, worktreePath: string): Promise<Session[]> {
+export async function findSessionsAtPath(sessionManager: SessionManager, worktreePath: string): Promise<Session[]> {
   const readLive = () =>
     sessionManager.getAllSessions().filter((session: Session) => session.locationPath === worktreePath);
   const liveBefore = readLive();
