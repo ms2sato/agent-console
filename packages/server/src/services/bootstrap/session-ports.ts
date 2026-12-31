@@ -10,6 +10,8 @@ import { gitRefExists } from '../../lib/git.js';
 import type { BootstrapBindingRepository } from '../../repositories/bootstrap-binding-repository.js';
 import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { AgentDirectory } from '../agent-directory.js';
+import type { InterSessionMessageService } from '../inter-session-message-service.js';
+import { sendSessionMessage } from '../session-message.js';
 import type { RepositoryManager } from '../repository-manager.js';
 import type { SessionManager } from '../session-manager.js';
 import type { UserMode } from '../user-mode.js';
@@ -46,6 +48,7 @@ export interface BootstrapSessionPortsSource {
   bindings: BootstrapBindingRepository;
   sessionRepository: Pick<SessionRepository, 'findAllSessionRefs' | 'findSessionRefsByRepositoryId'>;
   sessionManager: SessionManager;
+  interSessionMessageService: Pick<InterSessionMessageService, 'sendMessage'>;
   repositoryManager: Pick<RepositoryManager, 'getRepository' | 'addOrchestratorSession'>;
   agentDirectory: Pick<AgentDirectory, 'resolve'>;
   worktreeService: WorktreeService;
@@ -76,6 +79,26 @@ export function createRestartNotices(
   };
 }
 
+/** The session message port: the path `send_session_message` uses, for a live or a paused target. */
+export function createSessionMessagePort(
+  sessionManager: Pick<SessionManager, 'deliverWorkerNotification' | 'getPathResolverForSessionId' | 'resolvePausedMessageTarget'>,
+  interSessionMessageService: Pick<InterSessionMessageService, 'sendMessage'>,
+): BootstrapSessionDeps['sendSessionMessage'] {
+  return async ({ from, toSessionId, toWorkerId, content }) => {
+    const resolver =
+      sessionManager.getPathResolverForSessionId(toSessionId) ??
+      (await sessionManager.resolvePausedMessageTarget(toSessionId))?.resolver;
+    if (resolver === undefined) {
+      return { ok: false, error: 'No data path for the target session', reason: 'not-found' };
+    }
+    const sent = await sendSessionMessage(
+      { sessionManager, interSessionMessageService },
+      { from, toSessionId, toWorkerId, content, resolver },
+    );
+    return sent.delivery;
+  };
+}
+
 export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource): BootstrapSessionDeps {
   const { sessionRepository, sessionManager, worktreeService } = source;
 
@@ -95,7 +118,11 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
           .map((ref) => ref.id),
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
       activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
+      findSession: async (sessionId) =>
+        sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)) ?? undefined,
+      setParentLink: (sessionId, link) => sessionManager.setParentLink(sessionId, link),
     },
+    sendSessionMessage: createSessionMessagePort(sessionManager, source.interSessionMessageService),
     notices: createRestartNotices(sessionManager),
     branchExists: (repoPath, branch) => gitRefExists(`refs/heads/${branch}`, repoPath),
     locateOldWork: async (repository, branch) => {

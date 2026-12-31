@@ -15,6 +15,7 @@ import type { Database } from '../database/schema.js';
  * - recoveryState: Update session recovery state
  * - orphanedAt: Update orphaned timestamp
  * - orphanedReason: Update orphaned reason code
+ * - parentSessionId / parentWorkerId: Update the link to the parent session
  *
  * Every implementation of SessionRepository.update() must handle every field
  * in this interface. Each repository's test suite includes a fixture typed
@@ -36,6 +37,8 @@ export interface SessionUpdateFields {
   orphanedAt?: number | null;
   /** Machine-readable orphan reason code. Null to clear. */
   orphanedReason?: string | null;
+  parentSessionId?: string;
+  parentWorkerId?: string;
 }
 
 /**
@@ -101,7 +104,8 @@ export interface SessionRepository {
    * Update specific fields of a session without replacing the entire session.
    * Only supports fields defined in SessionUpdateFields:
    * - serverPid, title, initialPrompt, locationPath, worktreeId,
-   *   pausedAt, recoveryState, orphanedAt, orphanedReason
+   *   pausedAt, recoveryState, orphanedAt, orphanedReason, parentSessionId,
+   *   parentWorkerId
    * @param id - The session ID to update
    * @param updates - Fields to update (must be from SessionUpdateFields)
    * @returns true if session was found and updated, false if not found

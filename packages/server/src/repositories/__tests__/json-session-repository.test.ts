@@ -482,6 +482,8 @@ describe('JsonSessionRepository', () => {
         recoveryState: 'orphaned',
         orphanedAt: 1700000000000,
         orphanedReason: 'full_update_test',
+        parentSessionId: 'full-update-parent-session',
+        parentWorkerId: 'full-update-parent-worker',
       } satisfies Required<SessionUpdateFields>;
 
       const testSessions = [buildPersistedWorktreeSession({ id: 'full-coverage-session' })];

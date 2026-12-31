@@ -46,6 +46,7 @@ import { createWorktreeWithSession } from '../../services/worktree-creation-serv
 import { deleteWorktree, _getDeletionsInProgress } from '../../services/worktree-deletion-service.js';
 import type { SuggestSessionMetadataFn } from '../../services/session-metadata-suggester.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
+import { createSessionMessagePort } from '../../services/bootstrap/session-ports.js';
 import type {
   AgentDirectoryEntry,
   EmbeddedAgentDefinition,
@@ -2172,6 +2173,44 @@ describe('MCP Server Tools', () => {
     // with a short id, verified at the one shared `summary` template via
     // the PTY-delivered notification text.
     describe('notification summary sender label (Issue #1358)', () => {
+      it('the server\'s own session message labels the same sender as this tool does', async () => {
+        const session = await sessionManager.createSession({
+          type: 'quick',
+          locationPath: '/test/path',
+          agentId: 'claude-code',
+        });
+        const sender = await sessionManager.createSession({
+          type: 'quick',
+          locationPath: '/test/path',
+          agentId: 'claude-code',
+          title: `\x01 ${'long title '.repeat(30)}`,
+        });
+        const summaries: unknown[] = [];
+        const deliver = sessionManager.deliverWorkerNotification.bind(sessionManager);
+        const spy = spyOn(sessionManager, 'deliverWorkerNotification').mockImplementation((...args) => {
+          summaries.push((args[2].fields as { summary?: string }).summary);
+          return deliver(...args);
+        });
+
+        await callTool(app, mcpSessionId, 'send_session_message', {
+          toSessionId: session.id,
+          content: 'done',
+          fromSessionId: sender.id,
+        }, nextId++);
+        const send = createSessionMessagePort(sessionManager, new InterSessionMessageService());
+        await send({
+          from: sender,
+          toSessionId: session.id,
+          toWorkerId: session.workers.find((w) => w.type === 'agent')!.id,
+          content: 'done',
+        });
+        spy.mockRestore();
+
+        expect(summaries).toHaveLength(2);
+        expect(summaries[0]).toContain('long title');
+        expect(summaries[1]).toBe(summaries[0]);
+      });
+
       it('uses the title, not the branch, when a worktree sender has a title', async () => {
         await registerTestRepo();
         const session = await sessionManager.createSession({

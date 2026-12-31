@@ -37,7 +37,7 @@ import { getCurrentBranch } from '../lib/git.js';
 import { CLAUDE_CODE_AGENT_ID } from '../services/agent-manager.js';
 import type { SuggestSessionMetadataFn } from '../services/session-metadata-suggester.js';
 import type { InterSessionMessageService } from '../services/inter-session-message-service.js';
-import { stripControlChars } from '../lib/pty-notification.js';
+import { MAX_TITLE_LENGTH, sendSessionMessage, truncateTitle } from '../services/session-message.js';
 import { getRemoteUrl, GitError } from '../lib/git.js';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -333,15 +333,6 @@ const MAX_ARTIFACT_CONTENT_BYTES = 5 * 1024 * 1024;
 const HTML_TITLE_TAG_RE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const HTML_HEADING_TAG_RE = /<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/i;
 
-/**
- * Cap on a resolved artifact title's length, in characters, applied after
- * stripping/collapsing (never before -- truncating raw markup could sever a
- * tag mid-span and leave an unclosed `<`). 200 is a generous bound for
- * display metadata (sidebar/tab labels) while still bounding worst-case
- * storage/render cost for a caller-supplied title with no natural limit.
- */
-const MAX_TITLE_LENGTH = 200;
-
 /** Most items one `resolve_todo` call may name. */
 const RESOLVE_TODO_MAX_IDS = 50;
 
@@ -360,68 +351,6 @@ function stripHtmlTagsAndCollapseWhitespace(fragment: string): string {
     stripped = stripped.replace(/<[^>]*>/g, '');
   } while (stripped !== previous);
   return stripped.replace(/\s+/g, ' ').trim();
-}
-
-/** Truncate an already-stripped title to MAX_TITLE_LENGTH characters. */
-function truncateTitle(title: string): string {
-  return title.length > MAX_TITLE_LENGTH ? title.slice(0, MAX_TITLE_LENGTH) : title;
-}
-
-/**
- * Sanitize a notification-label candidate: strip control characters (via the
- * shared `stripControlChars` in lib/pty-notification.ts), then trim. Not
- * routed through `formatFieldValue` there directly because that function
- * also quotes/collapses whitespace for key=value PTY field encoding, which a
- * plain label embedded in prose does not want -- and because the
- * embedded-agent delivery surface never routes its `notification.summary`
- * through `formatFieldValue` at all (only the PTY branch's
- * `buildPtyNotificationText` does), so a label built from an unsanitized
- * title would reach one surface clean and the other raw.
- *
- * Each candidate in `describeSessionForNotification`'s fallback chain is run
- * through this BEFORE the emptiness test that decides whether to use it -- a
- * title or `worktreeId` made only of control characters (e.g. `'\x01'`)
- * survives a plain `.trim()` as non-empty, then strips down to `''` if the
- * order is reversed, producing a blank label instead of falling through to
- * the next candidate.
- */
-function sanitizeLabelCandidate(value: string): string {
-  return stripControlChars(value).trim();
-}
-
-/**
- * Build a human-readable label for a session to use in a notification
- * summary. This feeds the sole `summary` template in `send_session_message`'s
- * delivery step below, which is itself the single template shared by both
- * delivery surfaces (the PTY `[internal:message]` notification text and the
- * embedded-agent `notification.summary` -- the latter never passes through
- * the PTY-only control-char stripping in `pty-notification.ts`, so this
- * function's own sanitization is the only one either surface gets).
- *
- * Label precedence, each candidate sanitized (see `sanitizeLabelCandidate`)
- * and fallen through on emptiness: `title` -> else, for a `type: 'worktree'`
- * session, its `worktreeId` (the branch name) -> else the literal "quick
- * session" (also reached by a worktree session whose `worktreeId` is itself
- * empty after sanitizing). A short id prefix is always appended for
- * disambiguation, since two sessions can share a branch-derived label after
- * a re-dispatch.
- */
-function describeSessionForNotification(session: Session): string {
-  const idSuffix = ` (${session.id.slice(0, 8)})`;
-
-  const sanitizedTitle = sanitizeLabelCandidate(session.title ?? '');
-  if (sanitizedTitle) {
-    return `${truncateTitle(sanitizedTitle)}${idSuffix}`;
-  }
-
-  if (session.type === 'worktree') {
-    const sanitizedBranch = sanitizeLabelCandidate(session.worktreeId);
-    if (sanitizedBranch) {
-      return `${sanitizedBranch}${idSuffix}`;
-    }
-  }
-
-  return `quick session${idSuffix}`;
 }
 
 /**
@@ -1297,40 +1226,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
           if (!resolver) {
             return errorResult(`Cannot resolve data path for target session ${toSessionId}`);
           }
-          const result = await interSessionMessageService.sendMessage({
-            toSessionId,
-            toWorkerId: resolvedWorkerId,
-            fromSessionId,
-            content,
-            resolver,
-          });
-
-          // 5. Deliver the notification to the target worker via the single
-          //    delivery seam (SessionManager.deliverWorkerNotification), which
-          //    branches on the target's worker kind internally (PTY write vs
-          //    EmbeddedAgentWorkerService.sendSystemNotification -- the latter
-          //    also activates a dormant worker on delivery, so no separate
-          //    activateEmbeddedAgentWorker call is needed here). The seam records
-          //    the notice, retries a refusal itself and writes the reply
-          //    instructions from `replyToSessionId`.
-          const senderLabel = describeSessionForNotification(senderSession);
-          const notificationParams = {
-            kind: 'internal-message' as const,
-            tag: 'internal:message' as const,
-            fields: {
-              source: 'session',
-              from: fromSessionId,
-              summary: `Message from session ${senderLabel}`,
-              path: result.path,
-            },
-            intent: 'triage' as const,
-          };
-
-          const deliveryResult = await sessionManager.deliverWorkerNotification(
-            toSessionId,
-            resolvedWorkerId,
-            notificationParams,
-            { replyToSessionId: fromSessionId, sourceId: result.path },
+          // 5. Write the message file and notify the target worker.
+          const { delivery: deliveryResult, ...result } = await sendSessionMessage(
+            { sessionManager, interSessionMessageService },
+            { from: senderSession, toSessionId, toWorkerId: resolvedWorkerId, content, resolver },
           );
           const status = toDeliveryStatus(deliveryResult);
           if (!status.ok) {

@@ -242,6 +242,12 @@ export class SqliteSessionRepository implements SessionRepository {
     if (updates.orphanedReason !== undefined) {
       updateValues.orphaned_reason = updates.orphanedReason ?? null;
     }
+    if (updates.parentSessionId !== undefined) {
+      updateValues.parent_session_id = updates.parentSessionId;
+    }
+    if (updates.parentWorkerId !== undefined) {
+      updateValues.parent_worker_id = updates.parentWorkerId;
+    }
 
     const result = await this.db
       .updateTable('sessions')

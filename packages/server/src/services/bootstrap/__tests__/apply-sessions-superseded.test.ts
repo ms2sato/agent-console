@@ -65,6 +65,8 @@ describe('runBootstrapSessions: an embedded start that gave way', () => {
         addOrchestratorSession: async () => {},
       },
       sessions: {
+        findSession: async () => undefined,
+        setParentLink: async () => false,
         sessionExists: async () => false,
         findIdsByBranch: async () => [],
         activateEmbeddedAgentWorker: async () => {
@@ -73,6 +75,7 @@ describe('runBootstrapSessions: an embedded start that gave way', () => {
         },
         getLiveSession: () => ({ id: 'session-1', workers: [worker] }),
       },
+      sendSessionMessage: async () => ({ ok: true }),
       notices: { deliverRestartNotice: async () => ({ ok: true }) },
       branchExists: async () => false,
       locateOldWork: async () => ({ kind: 'none' }),
