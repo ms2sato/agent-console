@@ -833,7 +833,7 @@ describe('spawnCallerCommand: beforeSpawn', () => {
       events.push('spawn');
       return toSpawnAsUserResult({
         subprocess: fakeSubprocess(),
-        stdin: { write: () => 0, end: () => {}, flush: () => 0 } as unknown as FakeFileSink,
+        stdin: { write: () => 0, end: () => 0, flush: () => 0 },
       });
     };
     const invoke = () =>

@@ -526,7 +526,9 @@ Each check runs as the stored `request_username`, with the sandbox, permission r
 
 **The worker was removed.** When the worker has been removed from its live session, the wakeup is deleted (row included) and nobody is notified; one warning is logged. The question is asked when a check starts, after the working-directory question, and again immediately before the script is spawned. A worker that only looks absent (the session is paused, not restored yet or resuming, or the worker is restarting) keeps its wakeup.
 
-**States that keep the wakeup.** While the session is pausing, being deleted or being converted, a check asks nothing, runs nothing and sends nothing. The same is re-checked after the working-directory question, so an answer that arrives during a pause sends nothing.
+**States that keep the wakeup.** A check that starts while the session is pausing, being deleted or being converted asks nothing, runs nothing and sends nothing. The same is re-checked after the working-directory question, so an answer that arrives during a pause sends nothing.
+
+Known limit: a check already preparing its sandbox can still start its script before the pause, deletion or conversion stops it. The script is then killed at once and nothing is sent.
 
 **The working directory is missing.** Each check of a session that can be resolved first asks, as the server user (`stat`), whether the session's working directory exists, for direct and elevated wakeups alike. An exit code of the condition script is never read as this answer.
 
