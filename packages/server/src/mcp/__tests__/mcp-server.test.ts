@@ -2790,7 +2790,7 @@ describe('MCP Server Tools', () => {
       await deactivatePromise;
     });
 
-    it('should queue (not reject) a message to an embedded-agent target that is mid-turn, delivered as the next turn once the loop reports idle (R3 mid-turn notification queue, Issue #1574)', async () => {
+    it('should queue (not reject) a message to an embedded-agent target that is mid-turn, delivered as the next turn once the loop reports idle (Issue #1574)', async () => {
       const session = await sessionManager.createSession(
         { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
         // createdBy is required for embedded-agent activation to mint an MCP
@@ -2823,16 +2823,21 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      // R3: the tool call succeeds -- the notification is queued rather than
-      // rejected -- and no re-activation was attempted (already activated).
+      // The tool call succeeds: the busy worker refuses the stored notice, the
+      // sender is told it is queued, and no re-activation was attempted.
       expect(response.result?.isError).toBeUndefined();
       const data = parseToolResult(response) as { messageId: string; path: string };
-      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'delivered' } as never);
+      expect(data).toEqual({
+        messageId: expect.any(String),
+        path: expect.any(String),
+        delivery: 'queued',
+        note: expect.any(String),
+      } as never);
       expect(fakeEmbeddedSpawn.captured.length).toBe(1);
       // Not delivered yet -- still mid the first turn.
       expect(fakeEmbeddedSpawn.stdinWrites.length).toBe(stdinWritesBeforeSecondSend);
 
-      // Resolve the first turn -> idle -> queue flush delivers the queued
+      // Resolve the first turn -> idle -> the outbox delivers the stored
       // notification as the next turn.
       fakeEmbeddedSpawn.pushLine({ v: 1, type: 'state', state: 'idle' });
       await waitFor(() => fakeEmbeddedSpawn.stdinWrites.length > stdinWritesBeforeSecondSend);
@@ -2845,7 +2850,7 @@ describe('MCP Server Tools', () => {
       expect(userMessageWrites[1].text).toContain(`from=${senderSession.id}`);
       expect(userMessageWrites[1].text).toContain(data.path);
 
-      // Teardown: clear the queue-flushed turn so afterEach's deactivate
+      // Teardown: clear the delivered turn so afterEach's deactivate
       // isn't rejected.
       fakeEmbeddedSpawn.pushLine({ v: 1, type: 'state', state: 'idle' });
     });
