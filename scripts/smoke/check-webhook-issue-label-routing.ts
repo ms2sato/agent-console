@@ -546,7 +546,8 @@ async function main(): Promise<void> {
     const cleanEnv = {
       PATH: `${binDir}:${process.env.PATH}`,
       HOME: userHome,
-      SHELL: process.env.SHELL ?? '/bin/bash',
+      // Not the caller's shell: zsh and fish do not read the `.profile` written below.
+      SHELL: '/bin/bash',
       USER: os.userInfo().username,
       LOGNAME: os.userInfo().username,
       LANG: 'C.UTF-8',
