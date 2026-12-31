@@ -26,6 +26,8 @@ const CONFIG_DIR = '/test/config';
 const FOLDER = '/test/folder';
 const OUTPUT_FILE = new SessionDataPathResolver(`${CONFIG_DIR}/_quick`, CONFIG_DIR).getOutputFilePath('s1', 'w1');
 
+const REAL_STAT = fsPromises.stat;
+
 describe('SessionManager start with a folder that is not visible', () => {
   const ptyFactory = createMockPtyFactory();
   const sessionRepository = () => new JsonSessionRepository(`${CONFIG_DIR}/sessions.json`);
@@ -100,10 +102,10 @@ describe('SessionManager start with a folder that is not visible', () => {
 
   for (const code of ['EACCES', 'EIO']) {
     it(`keeps a session whose folder check fails with ${code} as paused`, async () => {
-      const realStat = fsPromises.stat;
+      expect(fsPromises.stat).toBe(REAL_STAT);
       const spy = spyOn(fsPromises, 'stat').mockImplementation((async (...args: unknown[]) => {
         if (args[0] === FOLDER) throw Object.assign(new Error(code), { code });
-        return (realStat as (...a: unknown[]) => unknown)(...args);
+        return (REAL_STAT as (...a: unknown[]) => unknown)(...args);
       }) as typeof fsPromises.stat);
       try {
         const manager = await startServer();
@@ -112,6 +114,7 @@ describe('SessionManager start with a folder that is not visible', () => {
       } finally {
         spy.mockRestore();
       }
+      expect(fsPromises.stat).toBe(REAL_STAT);
     });
   }
 });
