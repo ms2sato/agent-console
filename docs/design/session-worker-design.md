@@ -640,8 +640,9 @@ When the server starts, it performs the following steps in order:
 
 3. **Cleanup Orphan Processes** (`cleanupOrphanProcesses`)
    - Handles sessions that carry a dead `serverPid` and were not inherited
-   - Never deletes an orphaned or paused session and never signals its worker pids; the marker sweep still runs for it
-   - When the stored pids are ignored, deletes nothing and sends no pid signal (the marker sweep still runs)
+   - Never deletes a session row or its output. A session whose owner server ended after step 2 saw it alive has its workers stopped and swept, and is saved as paused
+   - Leaves an orphaned or paused session as it is and never signals its worker pids; the marker sweep still runs for it
+   - When the stored pids are ignored, leaves every row as it is and sends no pid signal (the marker sweep still runs)
    - Sessions inherited in step 2 are not yet in memory at this point; they are passed over because their `serverPid` is already cleared
 
 4. **Write the run record**

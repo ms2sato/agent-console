@@ -47,7 +47,7 @@ Current UI uses inconsistent terminology:
 
 **Out of scope (for now):** pausing Quick Sessions
 - Quick Sessions continue to use Stop = Delete behavior; no operation pauses one
-- The one exception is a server start that cannot see the session's folder (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)): the session is saved as paused, listed in the sidebar with the other paused sessions, and resumed from there
+- The one exception is a server start that does not resume the session, because it cannot see the folder or the server that owned the session ended during the start (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)): the session is saved as paused, listed in the sidebar with the other paused sessions, and resumed from there
 
 ### Session States (Worktree Sessions)
 
@@ -317,9 +317,10 @@ A server start never deletes a session because its folder is not visible: an unm
 | `ok` | do: kept (unchanged) | do: swept (unchanged) | resumed automatically (unchanged) |
 | `missing` | do: kept | do: swept, same calls | paused; resume by hand |
 | `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; resume by hand; code in the warning |
-| already paused / orphaned / other live server | unchanged | unchanged | unchanged |
+| already paused / orphaned | unchanged | unchanged | unchanged |
+| other live server | unchanged; if that server ends during the start: kept | unchanged; if it ends during the start: stored worker processes signalled and swept | unchanged; if it ends during the start: paused; resume by hand |
 
-The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. The pause command does not run and no notification is sent.
+The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. A session whose owner server ended during the start is saved the same way, whatever its folder check would say; its warning carries `reason: 'owner_server_ended'` and the session id. The pause command does not run and no notification is sent.
 
 ### Resume while the folder is not visible
 

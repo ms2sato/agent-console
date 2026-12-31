@@ -4,10 +4,8 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { PersistedSession, PersistedWorker } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
-import { InvalidSessionDataScopeError, resolveSessionScopePayload } from '../lib/session-data-path.js';
+import { InvalidSessionDataScopeError } from '../lib/session-data-path.js';
 import type { FolderChecker } from '../lib/folder-check.js';
-import type { JobQueue } from '../jobs/index.js';
-import { JOB_TYPES } from '../jobs/index.js';
 import { getConfigDir } from '../lib/config.js';
 import { isProcessAlive, processKill } from '../lib/process-utils.js';
 import { createLogger } from '../lib/logger.js';
@@ -66,14 +64,18 @@ function withoutPid(worker: PersistedWorker): PersistedWorker {
   return worker.type === 'git-diff' || worker.type === 'file-viewer' ? worker : { ...worker, pid: null };
 }
 
+/** `session` as saved by a start that does not resume it: paused, holding no process ids. */
+function asPausedAtStart(session: PersistedSession): PersistedSession {
+  return { ...session, serverPid: null, pausedAt: new Date().toISOString(), workers: session.workers.map(withoutPid) };
+}
+
 interface SessionInitializationDeps {
   sessionRepository: SessionRepository;
   checkFolder: FolderChecker;
   isSessionInMemory: SessionInMemoryChecker;
-  jobQueue: JobQueue | null;
   /**
-   * Handle the orphan-session cleanup enqueue and the row delete share a
-   * transaction on. Absent: the two writes run separately, as before.
+   * Handle the session saves of one step share a transaction on. Absent: each
+   * session is saved separately.
    */
   db?: Kysely<Database> | null;
   /** Pure base-dir computation. Used by the orphan detector — throws on invalid metadata. */
@@ -131,7 +133,7 @@ export class SessionInitializationService {
    *   2. Emit a one-time fragmentation report (informational only).
    *   3. Run the existing session initialization (kill dead-server workers,
    *      pause sessions whose folder is not visible, prepare auto-resume).
-   *   4. Clean up orphan processes from other dead servers.
+   *   4. Clean up after sessions whose owner server has ended since step 3.
    *
    * Steps 3 and 4 follow one decision about whether the stored pids belong to
    * this run's world (see `run-identity.ts`); the run record is written after
@@ -407,12 +409,7 @@ export class SessionInitializationService {
           { event: 'session_paused_at_start', sessionId: session.id, outcome: folder.outcome, code: folder.code },
           'Session folder is not available; session saved as paused',
         );
-        sessionsToSave.push({
-          ...session,
-          serverPid: null,
-          pausedAt: new Date().toISOString(),
-          workers: session.workers.map(withoutPid),
-        });
+        sessionsToSave.push(asPausedAtStart(session));
         pausedAtStartCount++;
         continue;
       }
@@ -451,10 +448,9 @@ export class SessionInitializationService {
 
   /**
    * Persist each of `sessions` via `save()` (upsert; no delete side effect),
-   * never via `saveAll()` -- see the call site's comment for why. Mirrors
-   * `deleteOrphanRow`'s db-presence branching: with an injected `db`, every
-   * save runs inside ONE transaction; without it, each session is saved
-   * separately (no shared executor).
+   * never via `saveAll()` -- see the call site in `initializeSessions` for why.
+   * With an injected `db`, every save runs inside ONE transaction; without it,
+   * each session is saved separately (no shared executor).
    */
   private async persistSessionsToSave(sessions: PersistedSession[]): Promise<void> {
     if (sessions.length === 0) return;
@@ -473,46 +469,11 @@ export class SessionInitializationService {
   }
 
   /**
-   * Delete an orphan session's row and schedule its output cleanup in ONE
-   * transaction (the same order everywhere a row delete and a cleanup enqueue
-   * are paired: a failed delete cannot leave a live row whose files are already
-   * scheduled for deletion). The transaction body is exactly the two statements;
-   * the queue is woken after commit because an enqueue on a transaction does not
-   * emit by itself. Without an injected `db` the two writes run separately
-   * (enqueue first) and a warning says so.
-   */
-  private async deleteOrphanRow(
-    jobQueue: JobQueue,
-    sessionId: string,
-    scope: { scope: 'quick' | 'repository'; slug: string | null } | null,
-  ): Promise<void> {
-    const { db, sessionRepository } = this.deps;
-    if (!scope) {
-      await sessionRepository.delete(sessionId);
-      return;
-    }
-    const payload = { sessionId, scope: scope.scope, slug: scope.slug };
-    if (!db) {
-      logger.warn(
-        { sessionId },
-        'No database handle injected; orphan session cleanup enqueue and row delete are not atomic',
-      );
-      await jobQueue.enqueue(JOB_TYPES.CLEANUP_SESSION_OUTPUTS, payload);
-      await sessionRepository.delete(sessionId);
-      return;
-    }
-    await db.transaction().execute(async (trx) => {
-      await jobQueue.enqueue(JOB_TYPES.CLEANUP_SESSION_OUTPUTS, payload, { executor: trx });
-      await sessionRepository.delete(sessionId, trx);
-    });
-    jobQueue.wake();
-  }
-
-  /**
-   * Kill orphan processes from previous server run and remove orphan sessions.
-   * Sessions that have been loaded into memory are preserved.
-   * Only sessions from OTHER dead servers are considered orphans.
-   * Orphaned and paused sessions are never deleted and their worker pids are
+   * Handle the sessions whose stored server is dead and that this server did
+   * not inherit: `initializeSessions` left them to a server that has ended
+   * since. Their workers are stopped and they are saved as paused. No row and
+   * no output file is ever deleted here.
+   * Orphaned and paused sessions are left as they are and their worker pids are
    * never signalled; the same holds for every session when the stored pids are
    * from another run's world. The marker sweep still runs for them.
    */
@@ -522,7 +483,7 @@ export class SessionInitializationService {
     let killedCount = 0;
     let sweptProcessCount = 0;
     let preservedCount = 0;
-    const orphanSessions: PersistedSession[] = [];
+    const sessionsToPause: PersistedSession[] = [];
 
     for (const session of persistedSessions) {
       // Skip sessions that this server has inherited (already in memory)
@@ -548,9 +509,6 @@ export class SessionInitializationService {
       if (keep) {
         preservedCount++;
       } else {
-        // This session's server is dead AND not inherited by this server - mark for removal
-        orphanSessions.push(session);
-
         // Kill all workers in this session (only PTY workers have pid)
         killedCount += await SessionInitializationService.killOrphanWorkers(
           session,
@@ -567,30 +525,22 @@ export class SessionInitializationService {
         this.deps.resolveSpawnUsername,
         { sweepImpl: this.deps.sweepOrphanProcessesImpl },
       );
+
+      if (!keep) {
+        logger.warn(
+          { event: 'session_paused_at_start', sessionId: session.id, reason: 'owner_server_ended' },
+          'The server that owned this session ended during the start; session saved as paused',
+        );
+        sessionsToPause.push(asPausedAtStart(session));
+      }
     }
 
-    // Remove orphan sessions from persistence and delete output files
-    if (orphanSessions.length > 0) {
-      // Verify jobQueue is available for cleanup operations
-      if (!this.deps.jobQueue) {
-        throw new Error('JobQueue not available for orphan session cleanup. Ensure jobQueue is passed to SessionManager.create().');
-      }
-      for (const orphan of orphanSessions) {
-        // Delete the row and schedule output cleanup in one transaction; skip
-        // the job if scope is missing.
-        const scope = resolveSessionScopePayload(orphan);
-        if (!scope) {
-          logger.warn({ sessionId: orphan.id }, 'No valid scope for orphan session; skipping output cleanup');
-        }
-        await this.deleteOrphanRow(this.deps.jobQueue, orphan.id, scope);
-        logger.info({ sessionId: orphan.id }, 'Removed orphan session from persistence');
-      }
-    }
+    await this.persistSessionsToSave(sessionsToPause);
 
     logger.info({
       killedProcesses: killedCount,
       sweptOrphanProcesses: sweptProcessCount,
-      removedSessions: orphanSessions.length,
+      sessionsPausedAtStart: sessionsToPause.length,
       preservedSessions: preservedCount,
       serverPid: currentServerPid,
     }, 'Orphan cleanup completed');

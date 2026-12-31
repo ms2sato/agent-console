@@ -5,7 +5,6 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn, type Mock } from 'bun:test';
 import type { PersistedSession, PersistedWorker } from '../../repositories/persisted-types.js';
 import type { SessionRepository } from '../../repositories/index.js';
-import type { JobQueue } from '../../jobs/index.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import {
   createFakeRunFiles,
@@ -70,7 +69,6 @@ async function start(
     } as Partial<SessionRepository> as SessionRepository,
     checkFolder: async () => folder,
     isSessionInMemory: () => false,
-    jobQueue: { enqueue: async () => 'job' } as Partial<JobQueue> as JobQueue,
     baseDirForPersistedSession: () => '/test/config/_quick',
     getServerPid: () => SERVER_PID,
     resolveSpawnUsername: async () => 'test-server-user',
@@ -324,22 +322,22 @@ describe('stored pids from another run', () => {
     });
   }
 
-  it('does not delete or signal in the orphan cleanup when a row still carries a dead server_pid', async () => {
+  it('leaves the row as it is, and signals nothing, in the orphan cleanup when a row still carries a dead server_pid', async () => {
     const files = liveFiles();
     const row = session();
     // The start-up pass never saves the row, so the cleanup still sees it.
     const stored = [row];
     const swept: string[] = [];
     const deleted: string[] = [];
+    const saved: PersistedSession[] = [];
     const service = new SessionInitializationService({
       sessionRepository: {
         findAll: async () => stored,
-        save: async () => {},
+        save: async (s: PersistedSession) => void saved.push(s),
         delete: async (id: string) => void deleted.push(id),
       } as Partial<SessionRepository> as SessionRepository,
       checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      jobQueue: { enqueue: async () => 'job' } as Partial<JobQueue> as JobQueue,
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => SERVER_PID,
       resolveSpawnUsername: async () => 'test-server-user',
@@ -353,6 +351,8 @@ describe('stored pids from another run', () => {
     await service.initialize();
 
     expect(deleted).toEqual([]);
+    // Only the start-up pass saves; the cleanup does not save the row as paused.
+    expect(saved.map((s) => s.pausedAt)).toEqual([undefined]);
     expect(mockProcess.getKilledPids()).toEqual([]);
     // Once by the start-up pass, once by the cleanup.
     expect(swept).toEqual(['s1', 's1']);

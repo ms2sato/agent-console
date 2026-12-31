@@ -3,6 +3,8 @@ import * as fsPromises from 'fs/promises';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { checkFolder, folderCheckerFrom } from '../folder-check.js';
 
+const REAL_STAT = fsPromises.stat;
+
 describe('checkFolder', () => {
   beforeEach(() => {
     setupMemfs({ '/folders/dir': null, '/folders/file': 'content' });
@@ -28,12 +30,17 @@ describe('checkFolder', () => {
     ['ELOOP', 'unknown'],
   ] as const) {
     it(`answers ${outcome} when stat fails with ${code}`, async () => {
-      const spy = spyOn(fsPromises, 'stat').mockRejectedValue(Object.assign(new Error(code), { code }));
+      expect(fsPromises.stat).toBe(REAL_STAT);
+      const spy = spyOn(fsPromises, 'stat').mockImplementation((async (...args: unknown[]) => {
+        if (args[0] === '/folders/dir') throw Object.assign(new Error(code), { code });
+        return (REAL_STAT as (...a: unknown[]) => unknown)(...args);
+      }) as typeof fsPromises.stat);
       try {
         expect(await checkFolder('/folders/dir')).toEqual({ outcome, code });
       } finally {
         spy.mockRestore();
       }
+      expect(fsPromises.stat).toBe(REAL_STAT);
     });
   }
 });

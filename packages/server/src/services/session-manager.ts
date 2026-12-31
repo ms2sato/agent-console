@@ -998,7 +998,6 @@ export class SessionManager {
       sessionRepository: this.sessionRepository,
       checkFolder: this.checkFolder,
       isSessionInMemory: (id) => this.sessions.has(id),
-      jobQueue: this.jobQueue,
       db: this.db,
       baseDirForPersistedSession: (persisted) => this.baseDirForPersistedSession(persisted, getConfigDir()),
       getServerPid,
@@ -1122,18 +1121,28 @@ export class SessionManager {
 
     // Auto-resume sessions that were active before the server died.
     // Resume sequentially to avoid resource spikes.
+    let resumed = 0;
+    let failed = 0;
     for (const sessionId of autoResumeSessionIds) {
       try {
         // A server restart resumes workers only; the resume command is for a user resume.
-        await this.guardResumeHold(sessionId, () => this.sessionPauseResumeService.resumeSession(sessionId, false));
-        logger.info({ sessionId }, 'Auto-resumed previously active session');
+        const outcome = await this.guardResumeHold(sessionId, () =>
+          this.sessionPauseResumeService.resumeSession(sessionId, false));
+        if (outcome) {
+          resumed++;
+          logger.info({ sessionId }, 'Auto-resumed previously active session');
+        } else {
+          failed++;
+          logger.error({ sessionId, reason: 'no_session' }, 'Failed to auto-resume session');
+        }
       } catch (error) {
+        failed++;
         logger.error({ sessionId, err: error }, 'Failed to auto-resume session');
       }
     }
 
     if (autoResumeSessionIds.length > 0) {
-      logger.info({ count: autoResumeSessionIds.length }, 'Auto-resume completed');
+      logger.info({ resumed, failed }, 'Auto-resume completed');
     }
 
     // Prime username lookup for all in-memory sessions. Sync serialization
