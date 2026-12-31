@@ -10,7 +10,7 @@ import { defaultRepositoryLookup, defaultRepositoryEnvLookup, makeRepositoryEnvL
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
 import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
-import { RepositoryNotFoundError, SessionDeletingError, ValidationError } from '../../lib/errors.js';
+import { RepositoryNotFoundError, SessionDeletingError, SessionFolderUnavailableError, ValidationError } from '../../lib/errors.js';
 import type { PersistedWorker } from '../../repositories/persisted-types.js';
 import { JobQueue } from '../../jobs/index.js';
 import type { PtyProvider, PtySpawnOptions } from '../../lib/pty-provider.js';
@@ -6248,7 +6248,7 @@ describe('SessionManager', () => {
       return module.SessionManager.create({ sessionRepository: await createTestSessionRepository(), userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }), pathExists: pathExistsFn, agentManager, mcpTokenRegistry: new McpTokenRegistry(), repositoryLookup: defaultRepositoryLookup, repositoryEnvLookup: defaultRepositoryEnvLookup });
     }
 
-    it('should return null from resumeSession when session path no longer exists', async () => {
+    it('should refuse resumeSession when session path no longer exists', async () => {
       // First, create a session with a manager that says path exists
       const managerForCreate = await getSessionManager();
 
@@ -6269,10 +6269,8 @@ describe('SessionManager', () => {
       // PTY count before resume attempt
       const ptyCountBefore = ptyFactory.instances.length;
 
-      // resumeSession should return null because path no longer exists
-      const result = await managerAfterRestart.resumeSession(session.id);
-
-      expect(result).toBeNull();
+      // resumeSession is refused because the folder is missing
+      await expect(managerAfterRestart.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
 
       // No new PTY should be created
       expect(ptyFactory.instances.length).toBe(ptyCountBefore);
@@ -6302,10 +6300,8 @@ describe('SessionManager', () => {
       // PTY count before resume attempt
       const ptyCountBefore = ptyFactory.instances.length;
 
-      // resumeSession should return null because path no longer exists
-      const result = await managerAfterRestart.resumeSession(session.id);
-
-      expect(result).toBeNull();
+      // resumeSession is refused because the folder is missing
+      await expect(managerAfterRestart.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
 
       // No new PTY should be created
       expect(ptyFactory.instances.length).toBe(ptyCountBefore);
@@ -7844,7 +7840,7 @@ describe('SessionManager', () => {
       );
     });
 
-    it('should return null if session path no longer exists', async () => {
+    it('should refuse to resume if session path no longer exists', async () => {
       // First create a session with normal pathExists
       const managerForCreate = await getSessionManager();
 
@@ -7882,8 +7878,7 @@ describe('SessionManager', () => {
       // Mark initialization as complete so subsequent pathExists calls return false
       initComplete = true;
 
-      const result = await managerWithMissingPath.resumeSession(session.id);
-      expect(result).toBeNull();
+      await expect(managerWithMissingPath.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
     });
 
     it('should restore paused state in DB if PTY activation fails', async () => {

@@ -66,6 +66,7 @@ import {
 import { canOperateSession } from '../lib/session-access.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import { filterRepositoryEnvVars } from './env-filter.js';
+import { checkFolder, folderCheckerFrom, type FolderChecker } from '../lib/folder-check.js';
 import { parseEnvVars } from '../lib/env-parser.js';
 import { substituteVariables } from '../lib/template-variables.js';
 import { getConfigDir, getServerPid } from '../lib/config.js';
@@ -291,6 +292,8 @@ export interface WorkerReadinessConfig extends ReadinessRule {
 interface SessionManagerOptions {
   userMode: UserMode;
   pathExists?: (path: string) => Promise<boolean>;
+  /** Folder check for server start and resume. Defaults to `pathExists` when that is injected. */
+  checkFolder?: FolderChecker;
   sessionRepository: SessionRepository;
   jobQueue?: JobQueue | null;
   /**
@@ -600,6 +603,7 @@ export class SessionManager {
   private messageService = new MessageService();
   private readonly askConversationExistence: AskConversationExistence;
   private pathExists: (path: string) => Promise<boolean>;
+  private checkFolder: FolderChecker;
   private sessionRepository: SessionRepository;
   private userRepository: UserRepository | null = null;
   private jobQueue: JobQueue | null = null;
@@ -637,7 +641,6 @@ export class SessionManager {
   private disposed = false;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
-  private workerOutputFileManager: WorkerOutputFileManager;
   private interSessionMessageService: InterSessionMessageService;
   private memoService: MemoService;
   private ptyMessageInjectionService: PtyMessageInjectionService;
@@ -691,7 +694,6 @@ export class SessionManager {
     this.repositoryEnvLookup = options.repositoryEnvLookup;
     this.executeHookCommand = options.executeHookCommand;
     const workerOutputFileManager = options.workerOutputFileManager ?? new WorkerOutputFileManager();
-    this.workerOutputFileManager = workerOutputFileManager;
     this.interSessionMessageService = options.interSessionMessageService ?? new InterSessionMessageService();
     this.memoService = options.memoService ?? new MemoService();
     // MCP token registry: constructed BEFORE WorkerManager so both the PTY
@@ -764,6 +766,9 @@ export class SessionManager {
       });
     });
     this.pathExists = options?.pathExists ?? defaultPathExists;
+    // The adapter is only for tests that inject `pathExists`; it goes away when they inject `checkFolder`.
+    this.checkFolder = options.checkFolder
+      ?? (options.pathExists ? folderCheckerFrom(options.pathExists) : checkFolder);
     this.sessionRepository = options.sessionRepository;
     this.jobQueue = options?.jobQueue ?? null;
     this.db = options?.db ?? null;
@@ -996,12 +1001,10 @@ export class SessionManager {
 
     this.sessionInitializationService = new SessionInitializationService({
       sessionRepository: this.sessionRepository,
-      pathExists: this.pathExists,
+      checkFolder: this.checkFolder,
       isSessionInMemory: (id) => this.sessions.has(id),
-      workerOutputFileManager: this.workerOutputFileManager,
       jobQueue: this.jobQueue,
       db: this.db,
-      getPathResolverForPersistedSession: (persisted) => this.getPathResolverForPersistedSession(persisted),
       baseDirForPersistedSession: (persisted) => this.baseDirForPersistedSession(persisted, getConfigDir()),
       getServerPid,
       resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
@@ -1068,9 +1071,9 @@ export class SessionManager {
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
+      checkFolder: this.checkFolder,
       isWorkerRestarting: (sessionId, workerId) =>
         this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
-      pathExists: this.pathExists,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       getPathResolverForSession: (session) => this.getPathResolverForSession(session),
       toPublicSession: (session) => this.toPublicSession(session),

@@ -228,6 +228,23 @@ describe('Error Classes', () => {
     });
   });
 
+  describe('SessionFolderUnavailableError', () => {
+    it('is a 409 that says the folder was not found', () => {
+      const error = new errors.SessionFolderUnavailableError('missing', 'ENOENT');
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ statusCode: 409, code: 'session_folder_missing', outcome: 'missing', fsCode: 'ENOENT' });
+      expect(error.message).toBe("This session's folder was not found. Put it back, then resume again.");
+    });
+
+    it('is a 409 that names the errno code when the folder could not be read', () => {
+      const error = new errors.SessionFolderUnavailableError('unknown', 'EACCES');
+
+      expect(error).toMatchObject({ statusCode: 409, code: 'session_folder_unreadable', outcome: 'unknown' });
+      expect(error.message).toBe("This session's folder could not be read (EACCES). Fix the access, then resume again.");
+    });
+  });
+
   // Failed with the production files as they were before the gate: the class did not exist.
   describe('WorkerRestartInProgressError', () => {
     it('is a 409 with its own code and the message shown to the user', () => {

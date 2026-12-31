@@ -93,6 +93,7 @@ let fetchResponses: FetchResponses = {
 
 const resumeSessionCalls: string[] = [];
 let resumeCommandResultBody: unknown;
+let resumeRefusal: { error: string; code: string } | null = null;
 
 const mockFetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = input instanceof Request ? input.url : String(input);
@@ -163,6 +164,12 @@ const mockFetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
   if (method === 'POST' && /\/api\/sessions\/[^/]+\/resume$/.test(url)) {
     const sessionId = url.match(/\/api\/sessions\/([^/]+)\/resume$/)?.[1] ?? '';
     resumeSessionCalls.push(sessionId);
+    if (resumeRefusal) {
+      return new Response(JSON.stringify(resumeRefusal), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     return new Response(JSON.stringify({
       session: {
         id: sessionId,
@@ -1032,6 +1039,7 @@ describe('Dashboard / stop-pause result feedback', () => {
     mockFetch.mockClear();
     resumeSessionCalls.length = 0;
     resumeCommandResultBody = undefined;
+    resumeRefusal = null;
     useAppWsEventSpy = spyOn(useAppWsModule, 'useAppWsEvent').mockImplementation(() => undefined);
     useAppWsStateSpy = spyOn(useAppWsModule, 'useAppWsState').mockImplementation(<T,>() => false as T);
     hasVSCodeSpy = spyOn(capabilitiesModule, 'hasVSCode').mockImplementation(() => false);
@@ -1176,6 +1184,45 @@ describe('Dashboard / stop-pause result feedback', () => {
     } finally {
       setTimeoutSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
+    }
+  });
+
+  it('does not auto-dismiss the line while the resume error is shown', async () => {
+    const sentence = "This session's folder was not found. Put it back, then resume again.";
+    resumeRefusal = { error: sentence, code: 'session_folder_missing' };
+    // Plain wrappers, not spyOn: waitFor treats a mocked setTimeout as fake timers.
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    const armed: unknown[] = [];
+    const cleared: unknown[] = [];
+    globalThis.setTimeout = ((handler: () => void, delay?: number) => {
+      const id = originalSetTimeout(handler, delay);
+      if (delay === 8000) armed.push(id);
+      return id;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id: Parameters<typeof clearTimeout>[0]) => {
+      cleared.push(id);
+      originalClearTimeout(id);
+    }) as typeof clearTimeout;
+    try {
+      const { rendered, removeTask } = renderBanner([task()]);
+      await rendered;
+      expect(armed).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+      await waitFor(() => expect(screen.getByText(sentence)).toBeTruthy());
+
+      // The timer armed at mount is cancelled, and none replaces it.
+      expect(cleared).toContain(armed[0]);
+      expect(armed).toHaveLength(1);
+      expect(removeTask).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+      await waitFor(() => expect(armed).toHaveLength(2));
+    } finally {
+      cleanup();
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
     }
   });
 
