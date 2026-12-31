@@ -254,6 +254,19 @@ export class WorkerLifecycleManager {
     return session !== undefined && this.deps.workerManager.isWorkerDeleted(session, workerId);
   }
 
+  /** Remove the output files a restart created for a worker deleted meanwhile. Never throws. */
+  private async deleteRestartOutput(
+    sessionId: string,
+    workerId: string,
+    resolver: SessionDataPathResolver,
+  ): Promise<void> {
+    try {
+      await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'Failed to delete the output of a deleted worker');
+    }
+  }
+
   // ========== Worker Lifecycle ==========
 
   async createWorker(
@@ -765,7 +778,10 @@ export class WorkerLifecycleManager {
       initialPromptDelivered: session.initialPromptDelivered,
     });
 
-    // Kill existing worker. Nothing may be awaited between the hook and the kill.
+    // A deletion that began during the awaits above owns the worker now.
+    if (this.deps.workerManager.isWorkerDeleted(session, workerId)) return null;
+
+    // Kill existing worker. Nothing may be awaited between the check, the hook and the kill.
     beforeKill?.(session, existingWorker);
     await this.deps.workerManager.killWorker(existingWorker, sessionId);
 
@@ -847,7 +863,11 @@ export class WorkerLifecycleManager {
       revived: false,
       createdByUserId: session.createdBy,
     }));
-    if (!activation) return null;
+    if (!activation) {
+      // A new object's activation gives way only to a deletion.
+      await this.deleteRestartOutput(sessionId, workerId, resolver);
+      return null;
+    }
 
     // Re-check session and worker still exist after async gap
     // Either may have been deleted during async operations above
@@ -855,6 +875,7 @@ export class WorkerLifecycleManager {
     if (!currentSession || this.deps.workerManager.isWorkerDeleted(currentSession, workerId)) {
       logger.warn({ sessionId, workerId }, 'Session or worker deleted during worker restart, killing new worker');
       await this.deps.workerManager.killWorker(newWorker, sessionId);
+      if (currentSession) await this.deleteRestartOutput(sessionId, workerId, resolver);
       return null;
     }
 
@@ -1313,6 +1334,7 @@ export class WorkerLifecycleManager {
         { sessionId, workerId },
         'Session or worker deleted during worker restart, discarding new agent worker'
       );
+      if (currentSession) await this.deleteRestartOutput(sessionId, workerId, resolver);
       return null;
     }
 
@@ -1383,7 +1405,10 @@ export class WorkerLifecycleManager {
       revived: false,
       createdByUserId: currentSession.createdBy,
     }));
-    if (!activation) return null;
+    if (!activation) {
+      await this.deleteRestartOutput(sessionId, workerId, resolver);
+      return null;
+    }
     // The activation may have set the new conversation id and ended the prompt obligation.
     await this.deps.persistSession(currentSession);
 

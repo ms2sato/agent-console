@@ -148,7 +148,7 @@ type WorkerSecretFile = NonNullable<InternalAgentWorker['promptFile']>;
 /** An activation gave way to a restart or the deletion of its worker and spawned nothing. */
 export class ActivationSupersededError extends Error {
   constructor() {
-    super('A restart of this worker took over the activation');
+    super('The worker was restarted or deleted');
     this.name = 'ActivationSupersededError';
   }
 }

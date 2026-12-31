@@ -3,6 +3,7 @@
  * worker is deleted or restarted gives way, and leaves no terminal and no file.
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { readdirSync, statSync } from 'node:fs';
 import {
   h,
   installConversionHoldHarness,
@@ -42,6 +43,15 @@ function hold<T extends object>(target: T, name: keyof T, nth = 1) {
     return original.apply(target, args);
   };
   return { reached: reached.promise, release: () => gate.resolve() };
+}
+
+/** The output files and manifests of a worker that are on disk. */
+function outputFilesOf(workerId: string, dir = '/test/config'): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = `${dir}/${String(name)}`;
+    if (statSync(path).isDirectory()) return outputFilesOf(workerId, path);
+    return String(name).includes(workerId) ? [path] : [];
+  });
 }
 
 type Seams = {
@@ -115,6 +125,7 @@ describe('SessionManager: a resume whose worker is restarted while its start is 
       expect(spawnCount()).toBe(spawnsBefore + 2);
       expect(writesOf(agentId)).toBe(writesAfterRestart);
       expect(filesOf(agentId)).toHaveLength(1);
+      expect(outputFilesOf(agentId)).not.toEqual([]);
     },
   );
 });
@@ -164,7 +175,8 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
 
   const holdDeletion = () => hold(lifecycleDeps().interSessionMessageService, 'deleteWorkerMessages');
 
-  // Catches: a mark dropped when a successful deletion ends; a restart that puts its worker back.
+  // Catches: a mark dropped when a successful deletion ends; a restart that puts its worker back;
+  // a refused restart that leaves the output file it reset.
   it('starts nothing for a restart released after the deletion has finished', async () => {
     const { sessionId, agentId, spawnsBefore, restart, release } = await heldRestart();
     expect(await h.manager.deleteWorker(sessionId, agentId)).toBe(true);
@@ -174,6 +186,73 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
     expect(inSession(sessionId, agentId)).toBe(false);
     expect(spawnCount()).toBe(spawnsBefore);
     expect(filesOf(agentId)).toEqual([]);
+    expect(outputFilesOf(agentId)).toEqual([]);
+  });
+
+  // Catches: a restart that puts its new object into the session without looking at the mark again, when the
+  // deletion came after that object's terminal had started.
+  it('stops the new terminal of a restart whose worker is deleted right after it started', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const manager = workerManager();
+    const activate = manager.activateAgentWorkerPty.bind(manager);
+    const reached = Promise.withResolvers<MockPty>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    spyOn(manager, 'activateAgentWorkerPty').mockImplementationOnce(async (worker, params) => {
+      const result = await activate(worker, params);
+      reached.resolve(worker.pty as MockPty);
+      await gate.promise;
+      return result;
+    });
+    const restart = h.manager.restartAgentWorker(sessionId, agentId, 'continue');
+    const started = await reached.promise;
+    expect(await h.manager.deleteWorker(sessionId, agentId)).toBe(true);
+    gate.resolve();
+
+    expect(await restart).toBeNull();
+    expect(started.killed).toBe(true);
+    expect(inSession(sessionId, agentId)).toBe(false);
+    expect(filesOf(agentId)).toEqual([]);
+    expect(outputFilesOf(agentId)).toEqual([]);
+  });
+
+  // Catches: a restart that goes on to stop, reset and prepare a worker deleted after the restart began.
+  it('stops nothing and resets nothing for a restart whose worker is deleted before its kill', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    beforeClose.push(async () => gate.resolve());
+    // The second call is the one after the restart has read its worker, right before the kill.
+    spyOn(workerManager(), 'pendingExitWork')
+      .mockImplementationOnce(() => undefined)
+      .mockImplementationOnce(() => {
+        reached.resolve();
+        return gate.promise;
+      });
+    const restart = h.manager.restartAgentWorker(sessionId, agentId, 'continue');
+    await reached.promise;
+    expect(await h.manager.deleteWorker(sessionId, agentId)).toBe(true);
+    const reset = spyOn(lifecycleDeps().workerOutputFileManager, 'resetWorkerOutput');
+    const killed = spyOn(workerManager(), 'killWorker');
+    gate.resolve();
+
+    expect(await restart).toBeNull();
+    expect(killed).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+  });
+
+  // Catches: an attach that does not answer "not found" for a marked id (it would start over again and again).
+  it('answers "not found" to an attach while the deletion is running', async () => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const spawnsBefore = spawnCount();
+    const deletion = holdDeletion();
+    const deleted = h.manager.deleteWorker(sessionId, agentId);
+    await deletion.reached;
+
+    expect(await h.manager.restoreWorker(sessionId, agentId)).toMatchObject({ success: false, errorCode: 'WORKER_NOT_FOUND' });
+    deletion.release();
+    expect(await deleted).toBe(true);
+    expect(spawnCount()).toBe(spawnsBefore);
   });
 
   // Catches: a mark set after the deletion's first wait.
@@ -192,15 +271,23 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
     expect(filesOf(agentId)).toEqual([]);
   });
 
-  // Catches: a restart that does not refuse a marked id at its entry.
-  it('answers "not found" to a restart requested while the deletion is running', async () => {
+  // Catches: a restart that does not refuse a marked id at its entry, and so resets or deletes the output.
+  it.each([
+    ['as a terminal agent', (s: string, w: string) => h.manager.restartAgentWorker(s, w, 'continue')],
+    ['as an embedded agent', (s: string, w: string) => h.manager.restartAgentWorkerAsEmbedded(s, w, EMBEDDED_DEF.id)],
+  ] as const)('answers "not found" to a restart %s requested while the deletion is running', async (_name, restartIt) => {
     const { sessionId, agentId } = await sessionWithBoth();
     const spawnsBefore = spawnCount();
     const deletion = holdDeletion();
     const deleted = h.manager.deleteWorker(sessionId, agentId);
     await deletion.reached;
+    const outputs = lifecycleDeps().workerOutputFileManager;
+    const reset = spyOn(outputs, 'resetWorkerOutput');
+    const dropped = spyOn(outputs, 'deleteWorkerOutput');
 
-    expect(await h.manager.restartAgentWorker(sessionId, agentId, 'continue')).toBeNull();
+    expect(await restartIt(sessionId, agentId)).toBeNull();
+    expect(reset).not.toHaveBeenCalled();
+    expect(dropped).not.toHaveBeenCalled();
     deletion.release();
     expect(await deleted).toBe(true);
     expect(inSession(sessionId, agentId)).toBe(false);
@@ -246,6 +333,7 @@ describe('SessionManager: a restart and a deletion of one worker', () => {
 
     expect(await restart).toBeNull();
     expect(inSession(session.id, workerId)).toBe(false);
+    expect(outputFilesOf(workerId)).toEqual([]);
     expect(spawnCount()).toBe(spawnsBefore);
     expect(activate).not.toHaveBeenCalled();
   });
