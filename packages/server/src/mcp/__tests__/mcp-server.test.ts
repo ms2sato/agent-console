@@ -61,6 +61,7 @@ import type {
 import { spawnAsUser, type runAsUser, type SpawnAsUserFn, type SpawnAsUserOpts } from '../../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 // Mock session-metadata-suggester to avoid spawning real agent processes.
 // Declaring the parameter type makes `mock.calls` typed correctly so the
@@ -615,6 +616,7 @@ describe('MCP Server Tools', () => {
 
     // Create SessionManager directly
     sessionManager = await SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       deferredNotificationRepository: deferredRepository,
       // Resolve the agent-worker output-quiet gate immediately so the resume
       // digest does not wait on real output/settle timers.

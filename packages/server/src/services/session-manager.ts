@@ -76,7 +76,8 @@ import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustH
 import { StartupQuestionTodo } from './startup-question-todo.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { msUntilReady, underFloor, type ReadinessRule } from './worker-readiness.js';
-import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
+import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS, NOTIFICATION_ENTER_DEFAULTS } from './pause-disposition.js';
+import { enterAfterTextSettled, type NotificationEnterTiming } from '../lib/enter-after-text-settled.js';
 import {
   NotificationOutbox,
   newDeferredRow,
@@ -88,11 +89,9 @@ import {
 import type { DeferredWorkerNotificationRecord, DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
-  writePtyNotification,
-  NOTIFICATION_ENTER_DELAY_MS,
+  buildPtyNotificationText,
   buildReplyInstructions,
   type PtyNotificationParams,
-  type WritePtyNotificationParams,
 } from '../lib/pty-notification.js';
 import {
   computeSessionDataBaseDir,
@@ -313,6 +312,8 @@ interface SessionManagerOptions {
   notificationRetry?: NotificationRetryOptions;
   /** Overrides for the notification idle gate's timing; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
   notificationIdleGate?: Partial<NotificationIdleGateOptions>;
+  /** Overrides for when a notice's Enter is written; production uses `NOTIFICATION_ENTER_DEFAULTS`. */
+  notificationEnter?: Partial<NotificationEnterTiming>;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
   /**
@@ -606,6 +607,9 @@ export class SessionManager {
   private deferredNotificationRepository: DeferredWorkerNotificationRepository | null = null;
   /** Records and retries a live delivery a worker refused. Null without a store: deliveries are attempted once, as before. */
   private notificationOutbox: NotificationOutbox | null = null;
+  private readonly enterTiming: NotificationEnterTiming;
+  /** The Enters still to be written after a notice's text. */
+  private readonly pendingEnters = new Set<{ workerId: string; written: Promise<boolean>; cancel: () => void }>();
   /**
    * Sessions whose resume has put the session object in memory but whose deferred rows are not flushed yet. The
    * outbox must not drain: what was stored before belongs to the digest and goes first. Keyed by the session object,
@@ -802,6 +806,7 @@ export class SessionManager {
 
     this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.idleGate = { ...NOTIFICATION_IDLE_GATE_DEFAULTS, ...options.notificationIdleGate };
+    this.enterTiming = { ...NOTIFICATION_ENTER_DEFAULTS, ...options.notificationEnter };
     this.notificationOutbox = this.deferredNotificationRepository
       ? new NotificationOutbox({
           repository: this.deferredNotificationRepository,
@@ -1657,7 +1662,7 @@ export class SessionManager {
     }
 
     if (worker.type === 'agent') {
-      // The delayed Enter goes to the terminal that took the text, or nowhere.
+      // The Enter goes to the terminal that took the text, or nowhere.
       let tookText: unknown = null;
       const writeInput = (data: string): boolean => {
         const current = this.getWorker(sessionId, workerId);
@@ -1668,21 +1673,14 @@ export class SessionManager {
         return written;
       };
       try {
-        // TS does not distribute an object spread over a union type's
-        // discriminant the way this reconstructs WritePtyNotificationParams
-        // from PtyNotificationParams + writeInput -- the cast is safe
-        // because `params` is already a valid member of the union and
-        // `writeInput` is the only field Omit removed.
-        let markEnterAttempted!: () => void;
-        const enterAttempted = new Promise<void>((resolve) => { markEnterAttempted = resolve; });
-        const { written } = writePtyNotification({
-          ...params,
-          writeInput,
-        } as WritePtyNotificationParams, opts.onSubmitted, markEnterAttempted);
-        if (!written) {
+        if (!writeInput(buildPtyNotificationText(params))) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
-        opts.onEnterPending?.(enterAttempted);
+        const agent = this.sessions.get(sessionId)?.workers.get(workerId);
+        if (agent?.type === 'agent') {
+          const written = this.enterWhenSettled(sessionId, agent, writeInput, params.kind, opts);
+          opts.onEnterPending?.(written);
+        }
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
@@ -1712,6 +1710,38 @@ export class SessionManager {
       error: `Worker ${workerId} in session ${sessionId} cannot receive notifications`,
       reason: 'unsupported-worker',
     };
+  }
+
+  /** Write the Enter of the notice just typed once its text has settled. Resolves with whether it was written. */
+  private enterWhenSettled(
+    sessionId: string,
+    worker: InternalAgentWorker,
+    writeInput: (data: string) => boolean,
+    kind: PtyNotificationParams['kind'],
+    opts: OutboxAttemptOptions,
+  ): Promise<boolean> {
+    const pty = worker.pty;
+    let resolve!: (written: boolean) => void;
+    const written = new Promise<boolean>((r) => { resolve = r; });
+    const entry = { workerId: worker.id, written, cancel: (): void => {} };
+    this.pendingEnters.add(entry);
+    entry.cancel = enterAfterTextSettled({
+      waiters: worker.postInjectionOutputWaiters,
+      timing: this.enterTiming,
+      isTerminalGone: () => worker.pty === null || worker.pty !== pty,
+      mayWrite: () =>
+        !this.isPausing(sessionId) && !this.isDeleting(sessionId) && this.sessions.get(sessionId)?.workers.get(worker.id) === worker,
+      activityState: () => worker.activityState,
+      writeEnter: () => writeInput('\r'),
+      log: logger,
+      logContext: { sessionId, workerId: worker.id, kind, rowId: opts.rowId },
+      onDone: (entered) => {
+        this.pendingEnters.delete(entry);
+        resolve(entered);
+        if (entered) opts.onSubmitted?.();
+      },
+    });
+    return written;
   }
 
   /**
@@ -1876,9 +1906,10 @@ export class SessionManager {
     if (prepared !== null) {
       this.remindInBackground(sessionId, prepared, async () => {
         await Promise.all([this.waitForWorkerReady(sessionId, prepared), flush]);
-        // So that the delayed Enter of a digest just typed cannot merge with the
-        // reminder: the flush resolves at the digest's text, before that Enter.
-        await Bun.sleep(NOTIFICATION_ENTER_DELAY_MS + this.submitSettleMs);
+        // So that the Enter of a digest just typed cannot merge with the reminder:
+        // the flush resolves at the digest's text, before that Enter.
+        await Promise.all([...this.pendingEnters].filter((e) => e.workerId === prepared).map((e) => e.written));
+        await Bun.sleep(this.submitSettleMs);
       });
     }
     return flush;
@@ -1898,6 +1929,7 @@ export class SessionManager {
     const pty = worker.type === 'agent' ? worker.pty : null;
     const remind = async () => {
       await ready();
+      if (this.disposed) return;
       await reminder.remindReturnedWorker(sessionId, workerId, {
         isSame: () =>
           this.getWorker(sessionId, workerId) === worker &&
@@ -3252,9 +3284,10 @@ export class SessionManager {
     this.conversionHolds?.dispose();
   }
 
-  /** Server shutdown: stop every notification retry timer, keeping the rows. */
+  /** Server shutdown: stop every notification retry timer and pending Enter, keeping the rows. */
   disposeNotificationOutbox(): void {
     this.notificationOutbox?.dispose();
+    for (const pending of [...this.pendingEnters]) pending.cancel();
   }
 
   /**

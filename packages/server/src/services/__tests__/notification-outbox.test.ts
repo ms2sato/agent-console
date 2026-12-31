@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime, jest } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime, jest } from 'bun:test';
 import * as fs from 'fs';
 import type { Worker } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
@@ -24,9 +24,11 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager, WorkerReadinessConfig } from '../session-manager.js';
+import type { NotificationEnterTiming } from '../../lib/enter-after-text-settled.js';
 import { NotificationOutbox } from '../notification-outbox.js';
 import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
 import { toOnceDeliveryOutcome } from '../../lib/timer-delivery-outcome.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 /**
  * The notification outbox (Issue #2516, docs/design/session-pause-resume.md "Notification outbox"):
@@ -162,11 +164,12 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
 
   async function setup(
-    opts: { submitSettleMs?: number; idleGate?: { maxWaitMs?: number; quietMs?: number; answerQuietMs?: number } | 'production'; repository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] } } = {},
+    opts: { submitSettleMs?: number; idleGate?: { maxWaitMs?: number; quietMs?: number; answerQuietMs?: number } | 'production'; repository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; loops?: ReturnType<typeof fakeLoops>; wrapPty?: (pty: MockPty) => void; retry?: { ptyMs: number; embeddedOffsetsMs: number[] }; enter?: Partial<NotificationEnterTiming> } = {},
   ) {
     const loops = opts.loops ?? fakeLoops({ failSpawn: false });
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
+      notificationEnter: opts.enter ?? TEST_NOTIFICATION_ENTER,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       // No test here is about the orphan sweep, and the real one scans the host's /proc for every session in
@@ -346,6 +349,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const write = control.original.write.bind(control.original);
       control.original.write = (data: string) => {
         if (data.includes('action=ORDER')) events.push('write');
+        if (data === '\r') events.push('enter');
         return write(data);
       };
       events.length = 0;
@@ -353,8 +357,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('ORDER'));
 
       expect(result).toEqual({ ok: true });
-      expect(events).toEqual(['insert', 'write', 'delete']);
-      expect(await rowsOf(session.id)).toHaveLength(0);
+      expect(events).toEqual(['insert', 'write']);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(events).toEqual(['insert', 'write', 'enter', 'delete']);
     });
 
     it('live path: a refused delivery (pty-inactive) keeps one row and reports { ok: true, queued: true }', async () => {
@@ -747,6 +752,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       expect(toOther).toEqual({ ok: true });
       expect(toFirst).toEqual({ ok: true, queued: true });
+      // The other worker's row goes once its Enter has been written.
+      await until(async () => (await rowsOf(session.id)).length === 1);
       expect((await rowsOf(session.id)).map((r) => r.workerId)).toEqual([agent.id]);
 
       await first.attach();
@@ -1193,6 +1200,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
         jest.advanceTimersByTime(600);
         await flush();
+        // The Enter of the notice just typed, before the fake timers are dropped with it.
+        jest.advanceTimersByTime(TEST_NOTIFICATION_ENTER.noEchoMs);
+        await flush();
         jest.useRealTimers();
         await until(async () => (await rowsOf(session.id)).length === 0);
         expect(countOf(allWrites(), 'action=AGENT_D')).toBe(1);
@@ -1466,6 +1476,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         const written = allWrites();
         expect(written).not.toContain('path=/messages/first.md');
         expect(countOf(written, '[internal:paused-digest]')).toBe(1);
+        await until(async () => (await rowsOf(session.id)).length === 1);
         expect((await rowsOf(session.id)).map((r) => r.workerId)).toEqual([first.id]);
       });
     });
@@ -2165,7 +2176,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(labelsFrom(pty, from)).toEqual(['MESSAGE', 'REPLY', 'ENTER', 'TICK', 'ENTER']);
     });
 
-    it('an Enter that throws does not hold the next notice, as a chain or as human typing', async () => {
+    it('an Enter that throws does not hold the next notice: its own notice is typed again first', async () => {
       const { manager, session, agent, pty } = await started();
       const write = pty.write.bind(pty);
       let failing = true;
@@ -2180,9 +2191,40 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'))).toEqual({ ok: true });
+      await until(async () => (await rowsOf(session.id)).length === 0);
+
+      expect(labelsFrom(pty, from)).toEqual(['A', 'A', 'ENTER', 'B', 'ENTER']);
+    });
+
+    // Both rows wait, so one drain takes them: the gate stays open after the first Enter failed.
+    it('one drain stops at a notice whose Enter was not written: the later one is not typed before it', async () => {
+      const { manager, session, agent, control } = await started();
+      control.lose();
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
+      await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'));
+      let failing = true;
+      await control.attach();
+      const pty = ptyFactory.instances.at(-1)!;
+      const write = pty.write.bind(pty);
+      pty.write = (data: string) => {
+        if (data === '\r' && failing) {
+          failing = false;
+          throw new Error('disposed');
+        }
+        write(data);
+      };
+      const labels = () => pty.writtenData.map(label).filter((l) => l === 'A' || l === 'B' || l === 'ENTER');
+
+      await until(() => !failing);
       await settle(200);
 
-      expect(labelsFrom(pty, from)).toEqual(['A', 'B', 'ENTER']);
+      expect(labels()).toEqual(['A']);
+      expect(await rowsOf(session.id)).toHaveLength(2);
+      expect(outboxOf(manager).pendingRetryCount()).toBe(1);
+
+      outboxOf(manager).kick(session.id, agent.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      expect(labels()).toEqual(['A', 'A', 'ENTER', 'B', 'ENTER']);
     });
 
     // A failed text write has no Enter coming to end a typing window.
@@ -2209,12 +2251,13 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await control.attach();
       const replacement = ptyFactory.instances.at(-1)!;
       expect(replacement).not.toBe(pty);
-      const from = replacement.writtenData.length;
 
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('NEW'))).toEqual({ ok: true });
-      await settle(200);
+      await until(async () => (await rowsOf(session.id)).length === 0);
 
-      expect(labelsFrom(replacement, from)).toEqual(['NEW', 'ENTER']);
+      // The notice whose Enter was not written is typed again on the new terminal, then the next one.
+      const labels = replacement.writtenData.map(label);
+      expect(labels.slice(labels.indexOf('OLD'))).toEqual(['OLD', 'ENTER', 'NEW', 'ENTER']);
       expect(pty.writtenData.map(label).at(-1)).toBe('OLD');
     });
 
@@ -2253,7 +2296,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(outbox.pendingRetryCount()).toBe(0);
     });
 
-    it('a session pausing while waiting for the Enter keeps the next row and types nothing further', async () => {
+    it('a session pausing while waiting for the Enter keeps both rows and types nothing further', async () => {
       const { manager, session, agent, control, afterText } = await started();
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
@@ -2268,8 +2311,150 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
       expect(allWrites()).not.toContain('action=B');
       const rows = await rowsOf(session.id);
-      expect(rows).toHaveLength(1);
-      expect(rows[0].paramsJson).toContain('"action":"B"');
+      // A too: its Enter was not written.
+      expect(rows.map((r) => /"action":"(\w+)"/.exec(r.paramsJson)![1]).sort()).toEqual(['A', 'B']);
+    });
+  });
+
+  describe('Enter after the text has settled', () => {
+    /** Far beyond the test: only a kick can deliver again. */
+    const NO_TIMED_RETRY = { ptyMs: 600_000, embeddedOffsetsMs: [] };
+    const QUIET_MS = 100;
+    /** Values no other timer has, to find these timers by their delay. */
+    const NO_ECHO_MS = 34_321;
+    const ECHO_CAP_MS = 43_210;
+    const TIMING = { minMs: 20, quietMs: QUIET_MS, noEchoMs: NO_ECHO_MS, echoCapMs: ECHO_CAP_MS };
+
+    async function started(enter: Partial<NotificationEnterTiming> = TIMING) {
+      const { manager } = await setup({ retry: NO_TIMED_RETRY, enter, submitSettleMs: 20 });
+      const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
+      const pty = control.original;
+      const worker = manager.getWorker(session.id, agent.id);
+      if (worker?.type !== 'agent') throw new Error('not an agent worker');
+      const from = pty.writtenData.length;
+      const textsOf = (action: string) => pty.writtenData.slice(from).filter((d) => d.includes(`action=${action}`)).length;
+      const enters = () => pty.writtenData.slice(from).filter((d) => d === '\r').length;
+      const rows = async () => (await rowsOf(session.id)).length;
+      return { manager, session, agent, control, pty, worker, textsOf, enters, rows };
+    }
+
+    it('writes no Enter until visible output after the text has gone quiet, then removes the row', async () => {
+      const t = await started();
+      const onSubmitted = mock(() => {});
+
+      expect(await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('WAIT'), { onSubmitted })).toEqual({ ok: true });
+      // Longer than the old fixed delay, with nothing but escape sequences printed.
+      await settle(200);
+      t.pty.simulateData('\x0f\x1b(B\x1b[0m');
+      await settle(2 * QUIET_MS);
+      expect(t.enters()).toBe(0);
+      expect(await t.rows()).toBe(1);
+      expect(onSubmitted).not.toHaveBeenCalled();
+
+      const shownAt = Date.now();
+      t.pty.simulateData('the text');
+      await until(() => t.enters() === 1);
+
+      expect(Date.now() - shownAt).toBeGreaterThanOrEqual(QUIET_MS - TIMER_ROUNDING_MS);
+      await until(async () => (await t.rows()) === 0);
+      expect(onSubmitted).toHaveBeenCalledTimes(1);
+      expect([t.textsOf('WAIT'), t.enters()]).toEqual([1, 1]);
+    });
+
+    it('writes no Enter into a question, keeps the row, and delivers it again after the answer', async () => {
+      // Quiet for longer than the detector takes to read the question, so that `asking` is in first.
+      const t = await started({ ...TIMING, quietMs: 1_000 });
+      const onSubmitted = mock(() => {});
+
+      await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('ASKED'), { onSubmitted });
+      t.pty.simulateData('\nDo you want to proceed?\n');
+      await until(() => t.manager.getWorkerActivityState(t.session.id, t.agent.id) === 'asking');
+      await until(() => t.worker.postInjectionOutputWaiters.size === 0);
+
+      expect([t.textsOf('ASKED'), t.enters()]).toEqual([1, 0]);
+      expect(await t.rows()).toBe(1);
+      expect(onSubmitted).not.toHaveBeenCalled();
+      expect(t.worker.postInjectionOutputWaiters.size).toBe(0);
+
+      // A person dismisses it: the worker leaves `asking`, which kicks the outbox.
+      t.manager.writeWorkerInput(t.session.id, t.agent.id, '\x1b');
+      await until(() => t.textsOf('ASKED') === 2);
+      t.pty.simulateData('the text');
+      await until(async () => (await t.rows()) === 0);
+
+      expect(onSubmitted).toHaveBeenCalledTimes(1);
+      expect(t.enters()).toBe(1);
+    });
+
+    it('a single attempt waits the same way and records nothing', async () => {
+      const t = await started();
+
+      await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('ONCE'), { immediateOnly: true });
+      await settle(200);
+      expect(t.enters()).toBe(0);
+      t.pty.simulateData('the text');
+      await until(() => t.enters() === 1);
+
+      expect(await t.rows()).toBe(0);
+    });
+
+    it('a refused text write starts no wait', async () => {
+      const t = await started();
+      t.pty.write = () => { throw new Error('write failed'); };
+
+      await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('REFUSED'));
+
+      expect(t.worker.postInjectionOutputWaiters.size).toBe(0);
+      expect(await t.rows()).toBe(1);
+    });
+
+    it.each(['dispose', 'worker', 'session', 'pause', 'process exit'] as const)(
+      'no timer and no waiter is left after %s during the wait',
+      async (end) => {
+        const setSpy = spyOn(globalThis, 'setTimeout');
+        const clearSpy = spyOn(globalThis, 'clearTimeout');
+        try {
+          const t = await started();
+          await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('ENDED'));
+          const timerOf = (ms: number) => setSpy.mock.results[setSpy.mock.calls.findIndex((call) => call[1] === ms)].value;
+          const noEcho = timerOf(NO_ECHO_MS);
+          expect(t.worker.postInjectionOutputWaiters.size).toBe(1);
+
+          if (end === 'dispose') t.manager.dispose();
+          else if (end === 'worker') await t.manager.deleteWorker(t.session.id, t.agent.id);
+          else if (end === 'session') await t.manager.deleteSession(t.session.id);
+          else if (end === 'pause') await t.manager.pauseSession(t.session.id);
+          else t.pty.simulateExit(1);
+          await until(() => t.worker.postInjectionOutputWaiters.size === 0);
+
+          expect(clearSpy.mock.calls.some((call) => call[0] === noEcho)).toBe(true);
+          expect(t.enters()).toBe(0);
+        } finally {
+          setSpy.mockRestore();
+          clearSpy.mockRestore();
+        }
+      },
+    );
+
+    it('a row whose Enter a pause cancelled is delivered once, in the resume digest', async () => {
+      const { manager } = await setup({
+        retry: NO_TIMED_RETRY,
+        enter: { ...TIMING, noEchoMs: 300 },
+        wrapPty: (pty) => { setTimeout(() => pty.simulateData('x'.repeat(200)), 30); },
+      });
+      const { session, agent } = await sessionWithPtyAgent(manager);
+      await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/paused.md'));
+
+      await manager.pauseSession(session.id);
+      expect(await rowsOf(session.id)).toHaveLength(1);
+      const writesBeforeResume = writeLog.length;
+      await manager.resumeSession(session.id);
+      await until(async () => (await rowsOf(session.id)).length === 0);
+      await settle(600);
+
+      const after = writeLog.slice(writesBeforeResume).map((w) => w.data);
+      expect(after.filter((d) => d.includes('/messages/paused.md') || d.includes('[internal:paused-digest]'))).toHaveLength(1);
+      expect(after.filter((d) => d === '\r' )).toHaveLength(1);
     });
   });
 });

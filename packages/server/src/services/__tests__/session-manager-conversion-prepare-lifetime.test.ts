@@ -32,7 +32,7 @@ import { CONVERSION_PREPARE_MESSAGE, CONVERSION_REMINDER_MESSAGE } from '../conv
 import { InterSessionMessageService } from '../inter-session-message-service.js';
 import type { EmbeddedAgentWorkerService } from '../embedded-agent-worker-service.js';
 import type { MockPty } from '../../__tests__/utils/mock-pty.js';
-import { NOTIFICATION_ENTER_DELAY_MS } from '../../lib/pty-notification.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 import { rootLogger } from '../../lib/logger.js';
 import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { ConversionPrepareService } from '../conversion-prepare-service.js';
@@ -473,7 +473,39 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
     // Measured from the digest's text: the pause is counted from there, while its Enter has its own
     // timer, so the gap after the Enter shrinks by however late that timer fires. A timer may fire a
     // fraction of a millisecond early.
-    expect(reminder! - digestText!).toBeGreaterThanOrEqual(NOTIFICATION_ENTER_DELAY_MS + SUBMIT_SETTLE_IN_TESTS_MS - 2);
+    expect(reminder! - digestText!).toBeGreaterThanOrEqual(TEST_NOTIFICATION_ENTER.noEchoMs + SUBMIT_SETTLE_IN_TESTS_MS - 2);
+  });
+
+  it('counts the settle pause from the digest\'s Enter, however late the terminal\'s output makes it', async () => {
+    const { sessionId, workerId } = await preparing();
+    await h.manager.pauseSession(sessionId);
+    await h.manager.deliverWorkerNotification(sessionId, workerId, {
+      kind: 'internal-message',
+      tag: 'internal:message',
+      fields: { source: 'session', from: 'another', summary: 'WHILE-PAUSED', path: '/m.md' },
+      intent: 'triage',
+    });
+    await h.manager.resumeSession(sessionId);
+    const pty = ptyOf(sessionId, workerId);
+    const writes: Array<{ data: string; at: number }> = [];
+    const write = pty.write.bind(pty);
+    pty.write = (data: string) => {
+      writes.push({ data, at: performance.now() });
+      write(data);
+    };
+
+    ready(pty);
+    await until(() => writes.some((w) => w.data.includes('[internal:paused-digest]')));
+    // The terminal keeps showing the digest for longer than the settle pause: the Enter comes after that.
+    for (let i = 0; i < 12; i++) {
+      pty.simulateData('painting');
+      await sleep(50);
+    }
+    await until(() => conversionNotices(pty).length === 1);
+
+    const enter = writes.find((w) => w.data === '\r')!;
+    const reminder = writes.find((w) => w.data.includes('from=session-conversion'))!;
+    expect(reminder.at - enter.at).toBeGreaterThanOrEqual(SUBMIT_SETTLE_IN_TESTS_MS - 2);
   });
 
   it('types it in a conversion\'s resume while the conversion holds the lifecycle lock', async () => {

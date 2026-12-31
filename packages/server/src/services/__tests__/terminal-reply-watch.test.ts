@@ -28,6 +28,8 @@ import { SessionManager } from '../session-manager.js';
 import { ConversionPrepareState } from '../conversion-prepare-state.js';
 import { ConversionPrepareService } from '../conversion-prepare-service.js';
 import { TERMINAL_REPLY_QUIET_MS } from '../terminal-reply-watch.js';
+import { NOTIFICATION_ENTER_DEFAULTS } from '../pause-disposition.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const CALLER = { id: 'test-user-id', username: 'testuser' };
@@ -60,6 +62,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
 
   async function setup() {
     const manager = await SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: await createTestSessionRepository(),
       userMode: new SingleUserMode(ptyFactory.provider, { ...CALLER, homeDir: '/home/testuser' }),
       pathExists: async () => true,
@@ -260,11 +263,13 @@ describe('a terminal agent worker replying to the prepare message', () => {
     const { service, pty, sessionId, ready } = await setup();
     pty.simulateData('busy');
     await service.prepare(sessionId, CALLER);
-    for (let elapsed = 0; elapsed < 3 * QUIET; elapsed += 50) {
+    // Output that never stops holds the Enter until the echo cap, so the loop runs past that and on.
+    for (let elapsed = 0; elapsed < NOTIFICATION_ENTER_DEFAULTS.echoCapMs + 3 * QUIET; elapsed += 50) {
       pty.simulateData('busy');
       advance(50);
       expect(ready()).toBe(false);
     }
+    expect(pty.writtenData.at(-1)).toBe('\r');
 
     advance(QUIET - 51);
     expect(ready()).toBe(false);
@@ -305,6 +310,8 @@ describe('a terminal agent worker replying to the prepare message', () => {
       expect(waiters.size).toBe(1);
 
       await service.cancel(sessionId, CALLER);
+      // The cancel types a notice of its own, which waits on the output until its Enter.
+      advance(ENTER_DELAY_MS);
 
       expect(waiters.size).toBe(0);
     });

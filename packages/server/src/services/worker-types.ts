@@ -196,8 +196,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * no notice is typed before it. Null until then.
    */
   answerQuietUntil: number | null;
-  /** Called after each post-injection chunk and when the PTY exits; fed to readiness waiters. */
-  postInjectionOutputWaiters: Set<() => void>;
+  /** Called with each post-injection chunk, and with none when the PTY exits. */
+  postInjectionOutputWaiters: Set<(chunk?: string) => void>;
   /**
    * MCP token file delivered to this worker (multi-user mode only); null when
    * no token was minted (single-user, or session lacked createdBy). Used to

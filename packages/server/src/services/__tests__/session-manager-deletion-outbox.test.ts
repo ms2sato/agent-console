@@ -17,6 +17,7 @@ import { JobQueue } from '../../jobs/index.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
 import type { NotificationOutbox } from '../notification-outbox.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 /**
  * A deletion that fails before the session row is gone restores the session, so the notification outbox
@@ -91,6 +92,7 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     const sessionRepository = new FailableSessionRepository(getDatabase());
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository,
       db: getDatabase(),
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),

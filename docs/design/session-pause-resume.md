@@ -553,15 +553,38 @@ The outbox asks `typingGate(sessionId, workerId)` where it asks whether the term
 - **Not covered** (the activity detector's limits, #2445). A later question of a long multi-question dialog is not seen as `asking` when its footer is not repainted, so a waiting notice is typed into it once the terminal and the person are quiet: after an answer to the question before it, that takes 30 s without a key, or the 120 s bound. The CLI's start-up trust question is recognised (see [Start-up question](#start-up-question)); other start-up screens are not. A final answer that ends in "Do you want to proceed?" reads as `asking`, so notices are held. The remaining gap is not counted; counting it needs the screen model (#2445). After a prompt is answered with Enter, a short reply (under the detector's window) followed by silence can read as `asking` again. Notices then wait until the agent prints or a person presses a key. The session shows as waiting and the waiting alert is raised. A bound here would type into a live later question, which reads the same.
 - **Constants** sit next to `NOTIFICATION_RETRY_DEFAULTS`. No DDL and no wire change; `API_SCHEMA_VERSION` does not move.
 
-| Write to an agent terminal | Idle gate and one-at-a-time |
-|---|---|
-| Outbox drain (submit, kick, timed retry, the drain after a resume) | do: `typingGate` in `NotificationOutbox.drain` |
-| Resume digest | do: it is delivered through the outbox |
-| Single-attempt path (`immediateOnly`, kinds that are not kept, pausing or deleting session) | not here: its callers need the result of one attempt at once |
-| Embedded-agent worker | not here: it has its own turn queue |
-| Terminal worker | not here: nothing the server sends is typed into a shell |
-| Conversion trust hold (`conversion-trust-hold.ts`) | not here: it writes under its own hold, which the outbox already respects |
-| A human's message from the message panel or REST | not here: the human chooses when to send |
+| Write to an agent terminal | Idle gate and one-at-a-time | Enter after the text has settled |
+|---|---|---|
+| Outbox drain (submit, kick, timed retry, the drain after a resume) | do: `typingGate` in `NotificationOutbox.drain` | do: the PTY branch of `attemptLiveDelivery` |
+| Resume digest | do: it is delivered through the outbox | do: the same attempt |
+| Single-attempt path (`immediateOnly`, kinds that are not kept, pausing or deleting session) | not here: its callers need the result of one attempt at once | do: the same attempt (no row, so a skipped Enter is not retried) |
+| Embedded-agent worker | not here: it has its own turn queue | not here: same |
+| Terminal worker | not here: nothing the server sends is typed into a shell | not here: same |
+| Conversion trust hold (`conversion-trust-hold.ts`) | not here: it writes under its own hold, which the outbox already respects | not here: it types into a known screen on purpose and keeps the fixed delay |
+| A human's message from the message panel or REST | not here: the human chooses when to send | not here: follow-up #2577 |
+
+#### Enter after the text has settled
+
+Issue #2244. A notice's Enter is sent after its text has finished appearing in the agent's terminal. An agent that has not yet read the text when the Enter arrives reads both together, takes the Enter as part of a paste, and leaves the notice unsent in the input box. A fixed delay cannot tell whether the agent has read; output that follows the text can. No second Enter is ever written and nothing is confirmed afterwards, because a repeated Enter could answer a question the server does not recognise.
+
+The text is written, then Enter is written at the first of these:
+
+| `enterReason` | When | Log |
+|---|---|---|
+| `quiet` | an output chunk with a visible character arrived after the text write, then 300 ms passed without any chunk; never earlier than 150 ms after the write | info |
+| `no-echo` | 15 s after the text write with no visible output | warn |
+| `echo-cap` | 10 s after the first visible output with the output never quiet | info |
+
+- **Visible** means something is left after removing CSI and OSC sequences, ESC + any intermediate bytes (0x20-0x2F) + one final byte (so `ESC ( B` leaves no `B`), control characters and whitespace. A sequence cut by a chunk boundary may count as visible; that only makes the Enter earlier.
+- **The two caps are two clocks:** `no-echo` runs from the text write until the first visible output, `echo-cap` from that output.
+- **At the moment of Enter** the activity state is read. `asking`: Enter is not written (`enterReason: 'asking-skipped'`, one warning), and a recorded row stays. A session that is pausing or being deleted, a worker that is gone, or a terminal that is not the one that took the text: no Enter is written there.
+- **The row is deleted only once its Enter has been written.** A row whose Enter was not written stays and is delivered again by the usual owner: the outbox retry, or the resume digest. `onSubmitted` runs only when the Enter is written. The submitter's call still returns once the text is accepted; it does not wait for the Enter.
+- **The worker's chain is held** from the text until its Enter has been written or given up, then for the submit settle time.
+- **One info-level line per delivery** (warn for `no-echo` and `asking-skipped`) carries `enterReason`, `waitMs`, session id, worker id, kind and, for a recorded notice, the row id. No text. An Enter that could not be written at all (the terminal is gone or replaced, the session is pausing or being deleted, the write is refused or throws) logs `enterReason: 'not-written'` at info; a wait that server shutdown cancels logs nothing.
+- **Output** is observed through the worker's post-injection output waiters, which readiness already uses; there is no second listener on the terminal. The wait ends, with no timer and no waiter left, on the worker's process exit, worker or session deletion, a pause, and server shutdown.
+- **Constants** (`NOTIFICATION_ENTER_DEFAULTS`, next to `NOTIFICATION_RETRY_DEFAULTS`): minimum 150 ms, quiet 300 ms, no-echo 15 000 ms, echo cap 10 000 ms. Measured with Claude Code 2.1.346 only; an agent without prompt patterns is never `asking`, and any terminal agent gets the same output-based timing.
+
+**Known limits.** (1) The Enter waits for visible output, not for this notice's own text: when another text (a hint, a warning, a full repaint) is printed first, or the text is painted in pieces more than 300 ms apart, Enter can be written before the notice is shown, and whether that loses a notice is not known. (2) Nothing detects an Enter lost for another reason. (3) A notice whose Enter was skipped because a question appeared is typed again later and may then appear twice in the input box. (4) An agent that shows no visible output for 15 s gets Enter then, and it can be lost if the agent had not read the text yet. (5) While the Enter waits (usually 0.4 to 0.6 s, at most 15 s without output or 10 s after the first one), anything a person types is sent together with the notice.
 
 **User-facing texts.** T2: the digest sentence is "These notifications arrived while this session was paused or while this worker could not be reached." (the read-more heading changes the same way). T3 is the README line under Timers and Conditional Wakeups.
 

@@ -762,7 +762,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
 
     expect(inside).toHaveLength(1);
     expect(untimed(notices(pty))).toEqual(untimed([inside[0], inside[0]]));
-    expect(await rowsOf(session.id)).toHaveLength(0);
+    // The row goes once the Enter has been written.
+    await until(async () => (await rowsOf(session.id)).length === 0);
     expect(readLive).not.toHaveBeenCalled();
   });
 });
