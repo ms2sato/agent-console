@@ -221,6 +221,34 @@ describe('SessionManager: the notification outbox across a deletion', () => {
     }
   });
 
+  it('a worker deletion that fails delivers what was held meanwhile once, with no new notice or timer', async () => {
+    const { manager } = await setup();
+    const { session, agent } = await sessionWithPtyAgent(manager);
+    // Holds the deletion before its terminal is told to end, so the terminal stays attached until released.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    manager['workerManager']['listDescendantPidsImpl'] = async () => {
+      await gate;
+      return [];
+    };
+    const internal = manager.getWorker(session.id, agent.id);
+    if (internal?.type !== 'agent') throw new Error('not an agent worker');
+    const pty = ptyFactory.instances.find((p) => p === internal.pty);
+    if (!pty) throw new Error('no terminal');
+    pty.kill = () => { throw new Error('kill failed'); };
+    // Past the quiet time, so that only the deletion can hold the notice back.
+    await settle(100);
+
+    const deleted = manager.deleteWorker(session.id, agent.id);
+    expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('HELD'))).toEqual({ ok: true, queued: true });
+    expect(allWrites()).not.toContain('action=HELD');
+    release();
+    await expect(deleted).rejects.toThrow('kill failed');
+
+    await until(async () => (await rowsOf(session.id)).length === 0);
+    expect(countOf(allWrites(), 'action=HELD')).toBe(1);
+  });
+
   it('a force that replaces a failing delete kicks the workers once, after the force has settled and not in between', async () => {
     const { manager, sessionRepository, outbox } = await setup();
     const { session, agent } = await sessionWithPtyAgent(manager);
