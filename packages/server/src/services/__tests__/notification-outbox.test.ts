@@ -907,8 +907,6 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
-  // Without the ownership check in the re-arm after a failure these fail: 'arms none for a worker the
-  // outbox has cleared' and 'arms none for a live worker with nothing owned'.
   describe('a worker being deleted', () => {
     const NO_TIMED_RETRY = { ptyMs: 3_600_000, embeddedOffsetsMs: [3_600_000] };
 
@@ -959,6 +957,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  // Without the ownership check in the re-arm after a failure these fail: 'arms none for a worker the
+  // outbox has cleared' and 'arms none for a live worker with nothing owned'.
   describe('a failed read arms a retry only while the outbox owns something of the worker', () => {
     async function unreadable() {
       const real = new SqliteDeferredWorkerNotificationRepository(getDatabase());
