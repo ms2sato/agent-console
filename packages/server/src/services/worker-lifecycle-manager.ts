@@ -489,12 +489,14 @@ export class WorkerLifecycleManager {
       });
     }
 
+    // No wait from the spawn to here: a pause or a deletion begun in between would miss this terminal. Adding one needs a re-check.
     session.workers.set(workerId, worker);
 
     // Initialize output file immediately for PTY workers (agent/terminal)
     // This prevents race conditions where WebSocket connects before any output is buffered.
     // Record the worker's already-minted epoch in the manifest so history reads
     // and live output messages carry the same generation identifier (§3.4).
+    // No wait between the set above and this call: it takes the output lock, so a deletion's cleanup queues behind it.
     if (worker.type === 'agent' || worker.type === 'terminal') {
       worker.epoch = await this.deps.workerOutputFileManager.initializeWorkerOutput(
         sessionId,
@@ -903,6 +905,7 @@ export class WorkerLifecycleManager {
       newWorker.reasoningEffort = replacedWorker.reasoningEffort;
     }
 
+    // No wait from the spawn to here: a pause or a deletion begun in between would miss this terminal. Adding one needs a re-check.
     currentSession.workers.set(workerId, newWorker);
     await this.deps.persistSession(currentSession);
 
