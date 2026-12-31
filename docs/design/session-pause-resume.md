@@ -400,6 +400,8 @@ A CLI can leave the conversation it was started with (`/clear`, `/resume`), and 
 | While running | every 60 s, each agent worker with a terminal that a person typed into | the current one if known |
 | Server shutdown, start, resume | no | the stored one |
 
+Known limit: the asked id can make [a conversion be refused](shared-orchestrator-session.md#converting-a-personal-session-to-a-shared-session) in a session with two agents in one folder.
+
 A restart of the server does not ask, so what it brings back is the last answer. The question is also asked while workers run: one server-wide 60 s timer, started after the server start has restored the sessions and stopped on dispose. Each tick asks, one at a time, the agent workers that had a person's input after the start of their last such read; a tick still running is not started again.
 
 1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing or being deleted, or whose lifecycle lock is held (resume, conversion, prepare, parameters, deletion). The read holds nothing a pause waits for: a pause during a read asks its own question.
