@@ -40,7 +40,7 @@ describe('session-data-path invariants (grep-based)', () => {
     // and on inbound webhook events, neither of which has anything to do
     // with the session-data-path refactor.
     const jobFiles = files.filter(
-      ({ path }) => path.startsWith('jobs/') || path.includes('/jobs/') || path.endsWith('/job-types.ts')
+      ({ path }) => path.startsWith('jobs/') || path.includes('/jobs/') || path === 'job-types.ts' || path.endsWith('/job-types.ts')
     );
     const offenders: Array<{ file: string; line: number; text: string }> = [];
     const pattern = /repositoryName\s*:/;

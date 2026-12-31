@@ -55,8 +55,9 @@ function isBoundFromBuild(name: string, from: ts.Node): boolean {
  * in an enclosing scope.
  *
  * Limits, not detected: text built in one function and passed as a parameter into another function
- * that sends it; and text assigned after its declaration (`let t; t = build()`) and sent from a
- * nested callback.
+ * that sends it; text assigned after its declaration (`let t; t = build()`) and sent from a nested
+ * callback; and text bound by destructuring (`const { text } = build...`) and sent from a nested
+ * callback.
  */
 function findNotificationSentAsUserMessage(fileName: string, text: string): number[] {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
