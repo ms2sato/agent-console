@@ -65,6 +65,7 @@ describe('runBootstrapSessions: an embedded start that gave way', () => {
         addOrchestratorSession: async () => {},
       },
       sessions: {
+        initialPromptAttached: () => false,
         findSession: async () => undefined,
         setParentLink: async () => false,
         sessionExists: async () => false,

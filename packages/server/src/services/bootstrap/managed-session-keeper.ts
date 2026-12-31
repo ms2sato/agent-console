@@ -1,0 +1,351 @@
+/**
+ * Keeps the sessions of the bootstrap config complete while the server runs. It does one kind of repair:
+ * a terminal agent that ended unexpectedly is started again, within limits. Everything it knows is in
+ * memory. Spec: docs/design/bootstrap-config.md, "Keeping managed sessions running".
+ *
+ * It adds no rule about how an agent is started: activation decides the template, the conversation and
+ * whether the initial prompt is attached. Its log lines are a contract (ids and the entry's key only).
+ */
+import { createLogger } from '../../lib/logger.js';
+import { toDeliveryStatus } from '../../lib/notification-delivery-status.js';
+import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import type { AgentExit } from '../worker-manager.js';
+import type { RestoreWorkerResult } from '../session-manager.js';
+import type { UnexpectedAgentExit } from './agent-exit-relay.js';
+import type { BootstrapSessionDeps } from './apply-sessions.js';
+
+const defaultLogger = createLogger('bootstrap-keeper');
+
+/** A person's input this long before an exit means the person ended the agent. */
+const HUMAN_INPUT_WINDOW_MS = 30_000;
+/** A shell's exit codes for a command that cannot run: not executable, and not found. */
+const CANNOT_RUN_EXIT_CODES: ReadonlySet<number> = new Set([126, 127]);
+
+export interface KeeperTiming {
+  /** The wait before the first, second, ... start of a series; the last one repeats. */
+  delaysMs: readonly number[];
+  /** An ended terminal that had been up this long starts a new series. */
+  stableUptimeMs: number;
+  /** Starts in one series before the keeper gives up. */
+  maxStarts: number;
+}
+
+/** Read when a keeper is constructed. Only tests and the smoke change it. */
+export const KEEPER_TIMING_DEFAULTS: KeeperTiming = {
+  delaysMs: [5_000, 30_000, 120_000],
+  stableUptimeMs: 10 * 60_000,
+  maxStarts: 3,
+};
+
+/** One entry of the config whose session the pass found or made. */
+export interface ManagedSessionRecord {
+  key: string;
+  sessionId: string;
+  onRestart?: string;
+}
+
+/** Whether the keeper may start a worker's terminal right now. */
+export type ManagedStartState =
+  /** It has no terminal and nothing holds the session. */
+  | 'startable'
+  /** It has a terminal already. */
+  | 'running'
+  /** The session is loaded and has no such terminal agent worker. */
+  | 'worker-gone'
+  /** A pause, deletion, conversion, restart or another lifecycle operation holds it. */
+  | 'not-now'
+  /** The session is not in memory: paused, or gone. */
+  | 'session-not-loaded';
+
+export type GiveUpReason = 'limit' | 'cannot-run';
+
+export type ManagedEntryState =
+  | { state: 'ok' }
+  | { state: 'restoring' }
+  | { state: 'gave-up'; reason: GiveUpReason };
+
+export interface ManagedSessionKeeperDeps {
+  sessions: {
+    managedStartState(sessionId: string, workerId: string): ManagedStartState;
+    restoreWorker(sessionId: string, workerId: string): Promise<RestoreWorkerResult>;
+    /** Whether a session row exists in any state. */
+    sessionExists(sessionId: string): Promise<boolean>;
+  };
+  notices: BootstrapSessionDeps['notices'];
+  logger?: Pick<ReturnType<typeof createLogger>, 'info' | 'warn' | 'debug'>;
+}
+
+/** The series of one worker. */
+interface Series {
+  /** Starts made in the series so far. */
+  count: number;
+  gaveUp: GiveUpReason | null;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** A start is queued or running. */
+  busy: boolean;
+  /** The latest exit that arrived while `busy`. */
+  pending: AgentExit | undefined;
+  /** Moves on a cancel, so that a queued or running start knows it no longer counts. */
+  generation: number;
+}
+
+interface Entry extends ManagedSessionRecord {
+  workers: Map<string, Series>;
+}
+
+interface Target {
+  entry: Entry;
+  workerId: string;
+  series: Series;
+}
+
+export class ManagedSessionKeeper {
+  private readonly entries = new Map<string, Entry>();
+  private readonly timing: KeeperTiming;
+  private readonly logger: NonNullable<ManagedSessionKeeperDeps['logger']>;
+  private queue: Promise<void> = Promise.resolve();
+  private stopped = false;
+
+  constructor(
+    records: readonly ManagedSessionRecord[],
+    private readonly deps: ManagedSessionKeeperDeps,
+    timing: Partial<KeeperTiming> = {},
+  ) {
+    for (const record of records) this.entries.set(record.sessionId, { ...record, workers: new Map() });
+    this.timing = { ...KEEPER_TIMING_DEFAULTS, ...timing };
+    this.logger = deps.logger ?? defaultLogger;
+  }
+
+  /** An unexpected exit of a terminal agent. A session with no record is not touched. */
+  handleExit({ sessionId, workerId, exit }: UnexpectedAgentExit): void {
+    if (this.stopped) return;
+    const entry = this.entries.get(sessionId);
+    if (entry === undefined) return;
+    let series = entry.workers.get(workerId);
+    if (series === undefined) {
+      series = { count: 0, gaveUp: null, timer: undefined, busy: false, pending: undefined, generation: 0 };
+      entry.workers.set(workerId, series);
+    }
+    if (series.busy) {
+      series.pending = exit;
+      return;
+    }
+    this.apply({ entry, workerId, series }, exit);
+  }
+
+  /** A pause: no start that is waiting is made. The count of a series is kept. */
+  pauseSession(sessionId: string): void {
+    for (const series of this.entries.get(sessionId)?.workers.values() ?? []) this.cancel(series);
+  }
+
+  /** The session was deleted: cancel and drop its record. */
+  forgetSession(sessionId: string): void {
+    const entry = this.entries.get(sessionId);
+    if (entry === undefined) return;
+    this.pauseSession(sessionId);
+    this.entries.delete(sessionId);
+    this.logger.debug({ key: entry.key, sessionId }, 'Managed session record dropped');
+  }
+
+  /** No waiting start is made after this, and none begins. */
+  stop(): void {
+    this.stopped = true;
+    for (const sessionId of this.entries.keys()) this.pauseSession(sessionId);
+  }
+
+  getEntryState(sessionId: string): ManagedEntryState | undefined {
+    const entry = this.entries.get(sessionId);
+    if (entry === undefined) return undefined;
+    const workers = [...entry.workers.values()];
+    const reason = workers.find((series) => series.gaveUp !== null)?.gaveUp;
+    if (reason) return { state: 'gave-up', reason };
+    return workers.some((series) => series.timer !== undefined || series.busy)
+      ? { state: 'restoring' }
+      : { state: 'ok' };
+  }
+
+  /** @internal Exported for testing. Resolves when the queued starts have run. */
+  whenIdle(): Promise<void> {
+    return this.queue;
+  }
+
+  private cancel(series: Series): void {
+    clearTimeout(series.timer);
+    series.timer = undefined;
+    series.busy = false;
+    series.pending = undefined;
+    series.generation += 1;
+  }
+
+  /** Decide what one exit means. A newer exit replaces a start that is still waiting. */
+  private apply(target: Target, exit: AgentExit): void {
+    const { series } = target;
+    clearTimeout(series.timer);
+    series.timer = undefined;
+    if (exit.uptimeMs >= this.timing.stableUptimeMs) {
+      series.count = 0;
+      series.gaveUp = null;
+    }
+    if (series.gaveUp !== null) {
+      this.logger.warn(
+        { event: 'agent_worker_relaunch_still_given_up', ...this.ids(target), exitCode: exit.exitCode },
+        'Agent worker exited and is not started again: the server has given up',
+      );
+      return;
+    }
+    if (exit.lastHumanInputAt !== null && exit.exitedAt - exit.lastHumanInputAt <= HUMAN_INPUT_WINDOW_MS) return;
+    if (CANNOT_RUN_EXIT_CODES.has(exit.exitCode)) return this.giveUp(target, 'cannot-run', 0, exit);
+    if (series.count >= this.timing.maxStarts) return this.giveUp(target, 'limit', series.count, exit);
+    this.schedule(target, exit);
+  }
+
+  private giveUp(target: Target, reason: GiveUpReason, attempts: number, exit: AgentExit): void {
+    target.series.gaveUp = reason;
+    this.logger.warn(
+      { event: 'agent_worker_relaunch_gave_up', ...this.ids(target), attempts, exitCode: exit.exitCode, reason },
+      'Agent worker is not started again: the server gave up',
+    );
+  }
+
+  private schedule(target: Target, exit: AgentExit): void {
+    const { series } = target;
+    const { delaysMs } = this.timing;
+    series.timer = setTimeout(() => {
+      series.timer = undefined;
+      series.busy = true;
+      const { generation } = series;
+      this.queue = this.queue.then(() => this.attempt(target, exit, generation));
+    }, delaysMs[Math.min(series.count, delaysMs.length - 1)]);
+  }
+
+  /** One turn of the queue. Never rejects. */
+  private async attempt(target: Target, exit: AgentExit, generation: number): Promise<void> {
+    const { series } = target;
+    const current = (): boolean => !this.stopped && series.generation === generation;
+    if (!current()) return;
+    let again = false;
+    try {
+      // An exit that arrived while this waited is the newer fact.
+      if (series.pending === undefined) again = await this.start(target, exit, current);
+    } catch (error) {
+      this.logger.warn(
+        { ...this.ids(target), errorName: error instanceof Error ? error.name : 'unknown' },
+        'Starting a managed agent worker failed unexpectedly',
+      );
+      again = true;
+    }
+    if (!current()) return;
+    series.busy = false;
+    const newer = series.pending;
+    series.pending = undefined;
+    if (newer !== undefined) this.apply(target, newer);
+    else if (again) this.schedule(target, exit);
+  }
+
+  /** Start the worker if it may be. True when it has to be tried again. */
+  private async start(target: Target, exit: AgentExit, current: () => boolean): Promise<boolean> {
+    const { entry, workerId, series } = target;
+    const state = this.deps.sessions.managedStartState(entry.sessionId, workerId);
+    switch (state) {
+      case 'not-now':
+        return true;
+      case 'session-not-loaded': {
+        if (await this.deps.sessions.sessionExists(entry.sessionId)) return true;
+        if (current()) this.forgetSession(entry.sessionId);
+        return false;
+      }
+      case 'running':
+      case 'worker-gone':
+        series.count = 0;
+        return false;
+      case 'startable':
+        break;
+      default: {
+        const _exhaustive: never = state;
+        throw new Error(`Unhandled start state: ${String(_exhaustive)}`);
+      }
+    }
+
+    let result: RestoreWorkerResult;
+    try {
+      result = await this.deps.sessions.restoreWorker(entry.sessionId, workerId);
+    } catch (error) {
+      // Taken by a pause or a deletion since the check: not an attempt.
+      if (error instanceof SessionPausingError || error instanceof SessionDeletingError) return true;
+      this.logger.warn(
+        { ...this.ids(target), errorName: error instanceof Error ? error.name : 'unknown' },
+        'Starting a managed agent worker failed',
+      );
+      return current() && this.countFailure(target, exit);
+    }
+    if (!current()) return false;
+    if (!result.success) {
+      if (result.errorCode === 'SESSION_DELETED' || result.errorCode === 'WORKER_NOT_FOUND') {
+        series.count = 0;
+        return false;
+      }
+      return this.countFailure(target, exit);
+    }
+    if (!result.wasRestored) {
+      series.count = 0;
+      return false;
+    }
+    series.count += 1;
+    this.logger.info(
+      { event: 'agent_worker_relaunched', ...this.ids(target), attempt: series.count, exitCode: exit.exitCode },
+      'Agent worker started again',
+    );
+    await this.sendRestartNotice(target, result.initialPromptAttached);
+    return false;
+  }
+
+  /** A start that made no terminal gives no exit signal: true when the next one is to be scheduled. */
+  private countFailure(target: Target, exit: AgentExit): boolean {
+    const { series } = target;
+    series.count += 1;
+    if (series.count < this.timing.maxStarts) return true;
+    this.giveUp(target, 'limit', series.count, exit);
+    return false;
+  }
+
+  private async sendRestartNotice(target: Target, initialPromptAttached: boolean): Promise<void> {
+    const { entry, workerId } = target;
+    const prompt = entry.onRestart;
+    if (prompt === undefined || prompt.trim() === '') return;
+    const log = (outcome: 'sent' | 'queued' | 'skipped' | 'failed'): void => {
+      const fields = { event: 'agent_worker_restart_notice', ...this.ids(target), outcome };
+      if (outcome === 'failed') this.logger.warn(fields, 'Restart instruction not handed over');
+      else this.logger.info(fields, 'Restart instruction');
+    };
+    if (initialPromptAttached) return log('skipped');
+
+    // A queued notice is typed later, possibly before the delivery call has returned.
+    let queued = false;
+    let typed = false;
+    try {
+      const delivered = await this.deps.notices.deliverRestartNotice(
+        entry.sessionId,
+        workerId,
+        entry.key,
+        prompt,
+        'agent-relaunch',
+        () => {
+          typed = true;
+          if (queued) log('sent');
+        },
+      );
+      const status = toDeliveryStatus(delivered);
+      if (!status.ok) return log('failed');
+      if (status.answer.delivery === 'delivered') return log('sent');
+      queued = true;
+      log('queued');
+      if (typed) log('sent');
+    } catch {
+      log('failed');
+    }
+  }
+
+  private ids({ entry, workerId }: Target): { key: string; sessionId: string; workerId: string } {
+    return { key: entry.key, sessionId: entry.sessionId, workerId };
+  }
+}

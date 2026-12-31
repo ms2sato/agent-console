@@ -55,6 +55,8 @@ interface FakeSession {
 
 /** The part of the server the pass touches: sessions that exist, branches that exist, what gets created. */
 class FakeWorld {
+  /** Workers whose current activation attached the session's initial prompt. */
+  attachedInitialPrompts = new Set<string>();
   sessions = new Map<string, FakeSession>();
   branches = new Set<string>();
   created: BootstrapCreateSessionInput[] = [];
@@ -130,6 +132,7 @@ class FakeWorld {
         },
         findIdsByBranch: async (repositoryId, branch) =>
           [...this.sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+        initialPromptAttached: (_sessionId, workerId) => this.attachedInitialPrompts.has(workerId),
         activateEmbeddedAgentWorker: async (sessionId, workerId) => {
           this.activations.push({ sessionId, workerId });
           if (this.failActivation) throw new Error('ACTIVATION-ERROR-TEXT');

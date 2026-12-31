@@ -197,7 +197,13 @@ export interface WorkerLifecycleDeps {
  *   Used to notify clients about server restart so they can invalidate cached state.
  */
 export type RestoreWorkerResult =
-  | { success: true; worker: { type: 'agent' | 'terminal' }; wasRestored: boolean }
+  | {
+      success: true;
+      worker: { type: 'agent' | 'terminal' };
+      wasRestored: boolean;
+      /** The activation this call made attached the session's initial prompt. */
+      initialPromptAttached: boolean;
+    }
   | { success: false; errorCode: WorkerErrorCode; message: string };
 
 /** Above this age a restart still in flight is logged as a warning when it refuses another. */
@@ -1802,7 +1808,7 @@ export class WorkerLifecycleManager {
 
     // If PTY is already active, return as-is (normal browser reload case)
     if (existingWorker.pty) {
-      return { success: true, worker: existingWorker, wasRestored: false };
+      return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
     }
 
     // SECURITY: Verify session's locationPath still exists before activating PTY
@@ -1819,6 +1825,7 @@ export class WorkerLifecycleManager {
     // Activate PTY for the worker
     const resolver = this.deps.getPathResolver(session);
     let freshConversation = false;
+    let initialPromptAttached = false;
     try {
       const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
       const repositoryId = session.type === 'worktree' ? session.repositoryId : undefined;
@@ -1854,8 +1861,11 @@ export class WorkerLifecycleManager {
           createdByUserId: session.createdBy,
         });
         // Whoever started the terminal marks, saves and announces it.
-        if (!activation.spawned) return { success: true, worker: existingWorker, wasRestored: false };
+        if (!activation.spawned) {
+          return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
+        }
         freshConversation = activation.startedNewConversation;
+        initialPromptAttached = activation.initialPromptAttached;
       } else {
         const { spawned } = await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
           session,
@@ -1866,7 +1876,9 @@ export class WorkerLifecycleManager {
           resolver,
           revived: true,
         });
-        if (!spawned) return { success: true, worker: existingWorker, wasRestored: false };
+        if (!spawned) {
+          return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
+        }
       }
     } catch (err) {
       // A restart or deletion took the worker over: not a failure, restoreWorker starts over.
@@ -1896,7 +1908,7 @@ export class WorkerLifecycleManager {
     // Broadcast session-updated so clients learn the activationState changed (e.g., hibernated -> running)
     this.deps.getSessionLifecycleCallbacks()?.onSessionUpdated?.(this.deps.toPublicSession(session));
 
-    return { success: true, worker: existingWorker, wasRestored: true };
+    return { success: true, worker: existingWorker, wasRestored: true, initialPromptAttached };
   }
 
   // ========== Worker I/O Delegation ==========

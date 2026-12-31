@@ -88,7 +88,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
     expect(typed()).toContain("--session-id 'conv-1'");
     expect(typed()).not.toContain('--resume');
     expect(worker.sdkSessionId).toBe('conv-1');
-    expect(result).toEqual({ spawned: true, startedNewConversation: true });
+    expect(result).toEqual({ spawned: true, startedNewConversation: true, initialPromptAttached: false });
     expect(ask.mock.calls[0]![0]).toEqual({
       agentId: CLAUDE_CODE_AGENT_ID,
       sessionId: 'session-1',
@@ -123,7 +123,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
     const { result, typed } = await activate('conv-1');
 
     expect(typed()).toContain("--resume 'conv-1'");
-    expect(result).toEqual({ spawned: true, startedNewConversation: false });
+    expect(result).toEqual({ spawned: true, startedNewConversation: false, initialPromptAttached: false });
   });
 
   it('asks nothing for a worker without a conversation id', async () => {
@@ -131,7 +131,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
 
     expect(ask).not.toHaveBeenCalled();
     expect(typed()).toContain("claude '-c'");
-    expect(result).toEqual({ spawned: true, startedNewConversation: false });
+    expect(result).toEqual({ spawned: true, startedNewConversation: false, initialPromptAttached: false });
   });
 
   it('asks nothing for the fresh-start mark, and reports a new conversation', async () => {
@@ -139,7 +139,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
 
     expect(ask).not.toHaveBeenCalled();
     expect(worker.sdkSessionId).not.toBe(FRESH_START_SDK_SESSION_ID);
-    expect(result).toEqual({ spawned: true, startedNewConversation: true });
+    expect(result).toEqual({ spawned: true, startedNewConversation: true, initialPromptAttached: false });
   });
 
   it('asks nothing for a start that does not continue', async () => {
@@ -166,7 +166,7 @@ describe('WorkerManager: continuing a conversation that may not exist', () => {
     const again = await manager.activateAgentWorkerPty(worker, params);
 
     expect(ask).not.toHaveBeenCalled();
-    expect(again).toEqual({ spawned: false, startedNewConversation: false });
+    expect(again).toEqual({ spawned: false, startedNewConversation: false, initialPromptAttached: false });
     expect(ptyFactory.instances).toHaveLength(1);
   });
 });

@@ -557,6 +557,7 @@ describe('Worker WebSocket history and notifications', () => {
       spyOn(sessionManager, 'restoreWorker').mockResolvedValue({
         success: true,
         wasRestored: true,
+        initialPromptAttached: false,
         worker: { type: 'agent' },
       });
 

@@ -32,6 +32,7 @@ import type {
   BootstrapSessionEntry,
   BootstrapTimerEntry,
 } from './config.js';
+import type { ManagedSessionRecord } from './managed-session-keeper.js';
 import { PARENT_WITHOUT_WORKER_REASON, findDeadParentLink, relinkChild } from './relink-child.js';
 import {
   SESSIONS_REPORT_MESSAGE,
@@ -99,6 +100,9 @@ export type BootstrapResolvedAgent =
   | { ok: true; agentId?: string; embeddedAgentId?: string }
   | { ok: false };
 
+/** What makes the restart prompt be sent: the server started again, or the keeper started an agent again. */
+export type RestartNoticeCause = 'server-restart' | 'agent-relaunch';
+
 /** A running session as the pass needs to see it. */
 export type BootstrapLiveSession = Pick<Session, 'id' | 'workers'>;
 
@@ -116,6 +120,8 @@ export interface BootstrapSessionDeps {
     findIdsByBranch(repositoryId: string, branch: string): Promise<string[]>;
     /** The session when it is running, undefined when it is paused, orphaned or gone. */
     getLiveSession(sessionId: string): BootstrapLiveSession | undefined;
+    /** Whether the current activation of the worker attached the session's initial prompt. */
+    initialPromptAttached(sessionId: string, workerId: string): boolean;
     /** Starts the embedded agent of a new session (the entry point `delegate_to_worktree` uses). */
     activateEmbeddedAgentWorker(sessionId: string, workerId: string): Promise<void>;
     /** The session whether it is running or not; undefined when it cannot be read as a session. */
@@ -134,13 +140,15 @@ export interface BootstrapSessionDeps {
   notices: {
     /**
      * Notifies the worker of the restart prompt, replacing one of the same session key that is still
-     * waiting; `ok: false` when the notice is refused.
+     * waiting; `ok: false` when the notice is refused. `onSubmitted`: an agent worker's Enter was written.
      */
     deliverRestartNotice(
       sessionId: string,
       workerId: string,
       sessionKey: string,
       prompt: string,
+      cause: RestartNoticeCause,
+      onSubmitted?: () => void,
     ): Promise<WorkerNotificationResult>;
   };
   /** Whether a local branch of that name exists in the repository (a read). */
@@ -175,6 +183,7 @@ interface PassContext {
   dryRun: boolean;
   logger: BootstrapLogger;
   entries: BootstrapEntryResult[];
+  managed: ManagedSessionRecord[];
 }
 
 interface EntryExtra {
@@ -232,6 +241,9 @@ function sessionResult(
 ): SessionOutcome {
   return { ...result('session', key, decision, extra), kind: 'session' };
 }
+
+/** The decisions that leave the entry with a session of its own. */
+const MANAGED_DECISIONS: ReadonlySet<BootstrapDecision> = new Set(['create', 'recreate', 'adopt', 'exists']);
 
 /** A parent that did not end well: its dependants are skipped (R7). */
 function isFailedOrSkipped(decision: BootstrapDecision): boolean {
@@ -304,7 +316,11 @@ async function sendRestartPrompt(node: SessionNode, sessionId: string, ctx: Pass
     }
     const worker = live.workers.find(canReceiveNotifications);
     if (worker === undefined) return failed({ reason: 'session has no agent worker' });
-    const delivered = await notices.deliverRestartNotice(sessionId, worker.id, node.key, content);
+    if (sessions.initialPromptAttached(sessionId, worker.id)) {
+      ctx.logger.info(fields, 'Bootstrap: restart prompt skipped, this start delivered the initial prompt');
+      return { restartPromptSkipped: true };
+    }
+    const delivered = await notices.deliverRestartNotice(sessionId, worker.id, node.key, content, 'server-restart');
     const status = toDeliveryStatus(delivered);
     if (!status.ok) return failed({ reason: 'the notice was refused' });
     // Recorded and delivered later: not yet something the worker took.
@@ -666,6 +682,11 @@ async function applyTree(
     outcome = { ...unexpected('session', node.key, error), kind: 'session' };
   }
   ctx.entries.push(outcome);
+  const sessionId = outcome.resourceId;
+  if (sessionId !== undefined && MANAGED_DECISIONS.has(outcome.decision)) {
+    const onRestart = node.entry.prompts?.onRestart;
+    ctx.managed.push({ key: node.key, sessionId, ...(onRestart !== undefined ? { onRestart } : {}) });
+  }
 
   for (const timer of timers) {
     try {
@@ -716,20 +737,25 @@ export interface RunBootstrapSessionsOptions {
 /**
  * The session pass. Nothing handed over: nothing runs. A multi-user instance with sessions in the
  * config logs one error and creates nothing (B3). Never throws.
+ *
+ * Resolves with the managed sessions, or null when no sessions were applied (nothing handed over, a dry
+ * run, multi-user mode, or a failed pass).
  */
-export async function runBootstrapSessions(options: RunBootstrapSessionsOptions): Promise<void> {
+export async function runBootstrapSessions(
+  options: RunBootstrapSessionsOptions,
+): Promise<ManagedSessionRecord[] | null> {
   const { handoff } = options;
-  if (handoff === null) return;
+  if (handoff === null) return null;
   const logger = options.logger ?? defaultLogger;
   try {
     const { config, dryRun } = handoff;
     if (options.multiUser && config.sessions.length > 0) {
       logger.error({ dryRun }, 'Bootstrap: sessions are not supported in multi-user mode, none were applied');
-      return;
+      return null;
     }
 
     const deps = typeof options.deps === 'function' ? options.deps() : options.deps;
-    const ctx: PassContext = { deps, repositories: handoff.repositories, dryRun, logger, entries: [] };
+    const ctx: PassContext = { deps, repositories: handoff.repositories, dryRun, logger, entries: [], managed: [] };
     for (const session of config.sessions) {
       const node: SessionNode = { key: session.key, repository: session.repository, entry: session, orchestrator: session.orchestrator === true };
       await applyTree(
@@ -761,10 +787,14 @@ export async function runBootstrapSessions(options: RunBootstrapSessionsOptions)
     }
 
     // An empty `sessions` section with nothing bound is "nothing to do": no line at all.
-    if (ctx.entries.length === 0 && notInConfig.length === 0) return;
-    logBootstrapReport(logger, buildBootstrapReport(dryRun, ctx.entries, notInConfig), SESSIONS_REPORT_MESSAGE);
+    if (ctx.entries.length > 0 || notInConfig.length > 0) {
+      logBootstrapReport(logger, buildBootstrapReport(dryRun, ctx.entries, notInConfig), SESSIONS_REPORT_MESSAGE);
+    }
+    // Multi-user mode keeps nothing, also when the config lists no session.
+    return dryRun || options.multiUser ? null : ctx.managed;
   } catch (error) {
     const name = error instanceof Error ? error.name : 'unknown';
     logger.error({ errorName: name }, 'Bootstrap: sessions failed unexpectedly');
+    return null;
   }
 }

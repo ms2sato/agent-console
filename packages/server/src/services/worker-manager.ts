@@ -285,6 +285,8 @@ export interface AgentActivationResult {
    * earlier one. False when nothing was spawned.
    */
   startedNewConversation: boolean;
+  /** This activation attached the session's initial prompt. False when nothing was spawned. */
+  initialPromptAttached: boolean;
 }
 
 /** What an unexpected agent exit looked like, for the listener that decides what it means. */
@@ -293,6 +295,11 @@ export interface AgentExit {
   typedInitialPrompt: boolean;
   exitCode: number;
   signal: string | null;
+  exitedAt: number;
+  /** How long the ended terminal had been up. */
+  uptimeMs: number;
+  /** When a person's input last reached that terminal; null when none did. */
+  lastHumanInputAt: number | null;
 }
 
 /**
@@ -581,6 +588,8 @@ export class WorkerManager {
       activityDetector: null,
       postInjectionOutputBytes: 0,
       typedInitialPrompt: false,
+      initialPromptAttached: false,
+      activatedAt: null,
       commandInjected: false,
       commandInjectedAt: null,
       lastOutputAt: null,
@@ -776,7 +785,7 @@ export class WorkerManager {
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Agent worker PTY already active, skipping activation'
       );
-      return { spawned: false, startedNewConversation: false };
+      return { spawned: false, startedNewConversation: false, initialPromptAttached: false };
     }
 
     const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
@@ -1191,6 +1200,8 @@ export class WorkerManager {
       // A new conversation that did not get the prompt ends the obligation to deliver it.
       if (mintsConversationId && promptFilePath === undefined) worker.deliverInitialPromptOnActivation = false;
       worker.typedInitialPrompt = false;
+      worker.initialPromptAttached = promptFilePath !== undefined;
+      worker.activatedAt = Date.now();
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
@@ -1236,7 +1247,11 @@ export class WorkerManager {
           );
         }
       }
-      return { spawned: true, startedNewConversation: conversationAbsent || freshStartMarked };
+      return {
+        spawned: true,
+        startedNewConversation: conversationAbsent || freshStartMarked,
+        initialPromptAttached: promptFilePath !== undefined,
+      };
     } catch (err) {
       if (err instanceof ActivationSupersededError || this.isActivationOvertaken(worker, params)) {
         const deleted = this.isWorkerDeleted(params.session, worker.id);
@@ -1618,12 +1633,20 @@ export class WorkerManager {
 
       // Notify listeners about worker exit
       this.globalWorkerExitCallback?.(sessionId, worker.id, exitCode, 'unexpected');
+      const exitedAt = Date.now();
       this.globalPtyExitCallback?.(
         sessionId,
         worker.id,
         'unexpected',
         worker.type === 'agent' && !this.serverShuttingDown
-          ? { typedInitialPrompt: worker.typedInitialPrompt, exitCode, signal: signalStr }
+          ? {
+              typedInitialPrompt: worker.typedInitialPrompt,
+              exitCode,
+              signal: signalStr,
+              exitedAt,
+              uptimeMs: exitedAt - (worker.activatedAt ?? exitedAt),
+              lastHumanInputAt: worker.lastHumanInputAt,
+            }
           : undefined,
       );
     });
@@ -1906,6 +1929,8 @@ export class WorkerManager {
             activityDetector: null,
             postInjectionOutputBytes: 0,
             typedInitialPrompt: false,
+            initialPromptAttached: false,
+            activatedAt: null,
             commandInjected: false,
             commandInjectedAt: null,
             lastOutputAt: null,
