@@ -49,6 +49,24 @@ async function waitForCondition(
   }
 }
 
+/** A persisted worker that a session resume restores without starting a PTY or any process. */
+function dormantEmbeddedWorker(id: string) {
+  return {
+    id,
+    name: id,
+    type: 'embedded-agent' as const,
+    embeddedAgentId: 'not-activated',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    deliverInitialPromptOnActivation: false,
+    sdkSessionId: null,
+    pid: null,
+    autoCompaction: true,
+    model: null,
+    reasoningEffort: null,
+    contextWindowTokens: null,
+  };
+}
+
 // Caller-command context is logged only (Issue #2333); it has no bearing on
 // any assertion in this file.
 const TEST_CONTEXT: CallerCommandContext = {
@@ -727,7 +745,7 @@ describe('AppContext', () => {
           locationPath: os.tmpdir(),
           serverPid: null,
           pausedAt: '2026-01-01T00:00:00.000Z',
-          workers: [],
+          workers: [dormantEmbeddedWorker('w1')],
           dataScope: 'repository',
           dataScopeSlug: 'sched-repo',
         }),
@@ -795,26 +813,12 @@ describe('AppContext', () => {
       appContext = await createAppContext({ dbPath: ':memory:' });
       const { sessionManager, sessionRepository, timerManager, db } = appContext;
       await mkdir(os.tmpdir(), { recursive: true });
-      const embedded = (id: string) => ({
-        id,
-        name: id,
-        type: 'embedded-agent' as const,
-        embeddedAgentId: 'not-activated',
-        createdAt: '2026-01-01T00:00:00.000Z',
-        deliverInitialPromptOnActivation: false,
-        sdkSessionId: null,
-        pid: null,
-        autoCompaction: true,
-        model: null,
-        reasoningEffort: null,
-        contextWindowTokens: null,
-      });
       await sessionRepository.save(
         buildPersistedWorktreeSession({
           id: 'removed-worker-session',
           locationPath: os.tmpdir(),
           serverPid: null,
-          workers: [embedded('w-deleted'), embedded('w-kept')],
+          workers: [dormantEmbeddedWorker('w-deleted'), dormantEmbeddedWorker('w-kept')],
           dataScope: 'repository',
           dataScopeSlug: 'removed-worker-repo',
         }),
@@ -896,7 +900,7 @@ describe('AppContext', () => {
           locationPath: os.tmpdir(),
           serverPid: null,
           createdBy: owner.id,
-          workers: [],
+          workers: [dormantEmbeddedWorker('w1')],
           dataScope: 'repository',
           dataScopeSlug: 'blocked-wakeup-repo',
         }),

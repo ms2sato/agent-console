@@ -337,7 +337,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | `delete_timer` | Delete a timer |
 | `reset_timer` | Reset a timer to its base interval (restarts exponential backoff) |
 | `list_timers` | List active timers (a one-shot shows its `fireAt`), optionally filtered by session |
-| `create_conditional_wakeup` | Check a shell command at intervals and notify only when the condition becomes true (exit 0) or a timeout is reached; it survives a server restart |
+| `create_conditional_wakeup` | Check a shell command at intervals and notify only when the condition becomes true (exit 0) or a timeout is reached; it survives a server restart. It also stops when the session's working directory no longer exists (with a notification) or its worker is removed (without one) |
 | `delete_conditional_wakeup` | Delete a conditional wakeup; the condition checking stops immediately |
 
 #### Interactive Process
