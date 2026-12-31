@@ -26,6 +26,7 @@ import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
 import type { ConversionTrustHoldSeams } from '../conversion-trust-hold.js';
 import type { LiveConversation } from '../claude-live-session.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 export const QUIET_MS = 40;
@@ -143,6 +144,7 @@ export function installConversionHoldHarness(): void {
 
     const module = await import(`../session-manager.js?v=trust-${++importCounter}`) as typeof import('../session-manager.js');
     h.manager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       deferredNotificationRepository: repository,

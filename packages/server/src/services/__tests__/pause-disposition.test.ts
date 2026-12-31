@@ -7,8 +7,10 @@ import {
   REFUSAL_DISPOSITION,
   NOTIFICATION_RETRY_DEFAULTS,
   NOTIFICATION_IDLE_GATE_DEFAULTS,
+  NOTIFICATION_ENTER_DEFAULTS,
   type PauseDisposition,
 } from '../pause-disposition.js';
+import { NOTIFICATION_ENTER_DELAY_MS } from '../../lib/pty-notification.js';
 
 // Type pins: every PtyNotificationKind has a row, and no row is extra. `Assert<false>` is a
 // TS2344 error, so drift fails `tsc`. Reach (measured with `bun run typecheck`): deleting the
@@ -80,6 +82,27 @@ describe('REFUSAL_DISPOSITION', () => {
 describe('NOTIFICATION_IDLE_GATE_DEFAULTS', () => {
   it('wants 2 s without output and 30 s after an answered prompt, and types a held notice to a busy agent 120 s after it was recorded', () => {
     expect(NOTIFICATION_IDLE_GATE_DEFAULTS).toEqual({ maxWaitMs: 120_000, quietMs: 2_000, answerQuietMs: 30_000 });
+  });
+});
+
+describe('NOTIFICATION_ENTER_DEFAULTS', () => {
+  const { minMs, quietMs, noEchoMs, echoCapMs } = NOTIFICATION_ENTER_DEFAULTS;
+
+  it('holds the specified times', () => {
+    expect(NOTIFICATION_ENTER_DEFAULTS).toEqual({ minMs: 150, quietMs: 300, noEchoMs: 15_000, echoCapMs: 10_000 });
+  });
+
+  it('never writes Enter sooner than the fixed delay used where output is not watched', () => {
+    expect(minMs).toBeGreaterThanOrEqual(NOTIFICATION_ENTER_DELAY_MS);
+    // The quiet window alone already covers the minimum.
+    expect(quietMs).toBeGreaterThanOrEqual(minMs);
+  });
+
+  it('waits for a first output well past the slowest one measured, and ends a never-quiet one after it too', () => {
+    // The latest a notice's text was shown after its write, measured with Claude Code on a CPU-limited host.
+    const slowestEchoMs = 4_400;
+    expect(noEchoMs).toBeGreaterThan(2 * slowestEchoMs);
+    expect(echoCapMs).toBeGreaterThan(2 * slowestEchoMs);
   });
 });
 

@@ -39,6 +39,7 @@ import {
   WORKER_READY_SETTLE_MS,
 } from '../session-manager.js';
 import { MAX_DEFERRED_NOTIFICATIONS_PER_SESSION } from '../pause-disposition.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
 
@@ -147,6 +148,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
     );
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       ...(opts.deferredRepository ? { deferredNotificationRepository: opts.deferredRepository } : {}),
@@ -254,7 +256,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       await settle();
       expect(ptyOfWorker(terminal.id).writtenData.length).toBe(terminalBefore);
       expect(ptyOfWorker(agent.id).writtenData.join('')).toContain('[internal:message]');
-      expect(await rowsOf(session.id)).toHaveLength(0);
+      // The row goes once the Enter has been written.
+      await until(async () => (await rowsOf(session.id)).length === 0);
     });
 
     it('a paused session: an internal-message to its agent worker is stored with sender and source, and reported deferred', async () => {
@@ -519,7 +522,8 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const result = await manager.deliverWorkerNotification(session.id, agent.id, messageParams());
 
       expect(result).toEqual({ ok: true });
-      expect(await rowsOf(session.id)).toHaveLength(0);
+      // The row goes once the Enter has been written.
+      await until(async () => (await rowsOf(session.id)).length === 0);
     });
   });
 
@@ -1311,6 +1315,7 @@ describe('SessionManager: auto-resume at server start flushes deferred notificat
     const agentManager = await AgentManager.create(new SqliteAgentRepository(getDatabase()));
 
     await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: await createTestSessionRepository(),
       deferredNotificationRepository: repository,
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
@@ -1423,6 +1428,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const loops = fakeLoops();
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager: SessionManager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       ...(deferredNotificationRepository ? { deferredNotificationRepository } : {}),
