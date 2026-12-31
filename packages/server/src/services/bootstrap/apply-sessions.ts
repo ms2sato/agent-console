@@ -1,7 +1,7 @@
 /**
  * The bootstrap's session pass: make the listed sessions, their child sessions and their timers exist, and
  * send each running session that already existed its restart prompt.
- * Spec: docs/design/bootstrap-config.md (rules R1-R9, B3, and the PR 2 decisions of section 8).
+ * Spec: docs/design/bootstrap-config.md (rules R1-R9, B3, and the PR 2 decisions of section 9).
  *
  * It runs after the repositories and endpoints pass, from `index.ts` once the server is listening (a
  * new agent calls the MCP server), and never throws. Nothing here updates an existing resource (R2),
