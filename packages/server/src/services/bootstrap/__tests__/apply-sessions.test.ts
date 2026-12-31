@@ -310,13 +310,14 @@ describe('runBootstrapSessions', () => {
     opts: { dryRun?: boolean; multiUser?: boolean; repository?: { decision: 'exists' | 'create' | 'failed'; resourceId?: string } } = {},
   ) {
     logs = [];
-    await runBootstrapSessions({
+    const managed = await runBootstrapSessions({
       handoff: await handoffFor(sessions, opts),
       multiUser: opts.multiUser ?? false,
       deps: world.deps(bindings, timers),
       logger,
     });
     allLogs.push(...logs);
+    return managed;
   }
 
   const lines = (msg: string) => logs.filter((l) => l.msg === msg);
@@ -1578,6 +1579,33 @@ describe('runBootstrapSessions', () => {
       expect(restartFlags()).toEqual({ restartPromptSent: true });
       expect(world.activations).toEqual([]);
       expect(world.orchestratorMarks).toEqual([]);
+    });
+
+    it('is skipped when this start delivered the initial prompt to that worker', async () => {
+      await bound('watch', { workers: [{ id: 'agent', type: 'agent' }] });
+      world.attachedInitialPrompts.add('agent');
+
+      await run([session(WITH_PROMPT)]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({ restartPromptSkipped: true });
+      expect(lines('Bootstrap: restart prompt skipped, this start delivered the initial prompt').map((l) => l.level)).toEqual(['info']);
+    });
+
+    it('the pass hands over the managed sessions with their restart prompts', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)])).toEqual([{ key: 'watch', sessionId: 'old-watch', onRestart: RESTART }]);
+      expect(await run([session()])).toEqual([{ key: 'watch', sessionId: 'old-watch' }]);
+    });
+
+    it('the pass hands over nothing on a dry run or in multi-user mode, also with no sessions listed', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)], { dryRun: true })).toBeNull();
+      expect(await run([session(WITH_PROMPT)], { multiUser: true })).toBeNull();
+      expect(await run([], { multiUser: true })).toBeNull();
+      expect(await run([], { dryRun: true })).toBeNull();
     });
 
     it('an embedded agent session is sent it through the same carrier, without an activation of its own', async () => {

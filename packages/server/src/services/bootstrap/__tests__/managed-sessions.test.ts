@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, jest } from 'bun:test';
 import { AgentExitRelay, type UnexpectedAgentExit } from '../agent-exit-relay.js';
 import { ManagedSessionKeeper } from '../managed-session-keeper.js';
 import { ManagedSessions } from '../managed-sessions.js';
@@ -71,6 +71,38 @@ describe('ManagedSessions', () => {
 
     expect(managed.getKeeper()).toBeNull();
     expect(seen).toEqual([]);
+  });
+
+  it.each([
+    ['startable', 1],
+    ['running', 0],
+  ] as const)('an exit from during the pass is handled by the normal rules (worker %s: %i starts)', async (state, starts) => {
+    jest.useFakeTimers();
+    try {
+      const managed = new ManagedSessions();
+      let started = 0;
+      managed.relay.push(event('w1', 1));
+      managed.start([{ key: 'watch', sessionId: 's1' }], (records) => {
+        return new ManagedSessionKeeper(records, {
+          sessions: {
+            managedStartState: () => state,
+            restoreWorker: async () => {
+              started += 1;
+              return { success: true, worker: { type: 'agent' }, wasRestored: true, initialPromptAttached: false };
+            },
+            sessionExists: async () => true,
+          },
+          notices: { deliverRestartNotice: async () => ({ ok: true }) },
+        });
+      });
+
+      jest.advanceTimersByTime(5000);
+      await managed.getKeeper()!.whenIdle();
+
+      expect(started).toBe(starts);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('stops the keeper', () => {

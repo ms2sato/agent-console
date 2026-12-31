@@ -3,7 +3,9 @@
  * agent worker leaves in the database (Issue #2571). Uses the SQLite session
  * repository, because the stored row is the thing under test.
  */
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, setSystemTime, spyOn } from 'bun:test';
+import { createRestartNotices } from '../bootstrap/session-ports.js';
+import type { UnexpectedAgentExit } from '../bootstrap/agent-exit-relay.js';
 import type { Session } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
@@ -51,13 +53,17 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function createManager(provider = ptyFactory.provider) {
+  async function createManager(
+    provider = ptyFactory.provider,
+    onUnexpectedAgentExit?: (event: UnexpectedAgentExit) => void,
+  ) {
     const module = (await import(`../session-manager.js?v=agent-exit-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository,
       db: getDatabase(),
       jobQueue,
+      onUnexpectedAgentExit,
       userMode: new SingleUserMode(provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
@@ -79,8 +85,8 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     return { manager };
   }
 
-  async function setup() {
-    const { manager } = await createManager();
+  async function setup(onUnexpectedAgentExit?: (event: UnexpectedAgentExit) => void) {
+    const { manager } = await createManager(ptyFactory.provider, onUnexpectedAgentExit);
     const onSessionUpdated = mock((_session: Session) => {});
     manager.setSessionLifecycleCallbacks({ onSessionUpdated });
 
@@ -160,6 +166,92 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     const goneSession = [first.session, other].find((s) => s.workers.some((w) => w.id === gone[0]!.id))!;
     await savesSettled(manager, goneSession.id);
     expect(await storedPid(gone[0]!.id)).toBeNull();
+  });
+
+  describe('what the exit tells the session keeper', () => {
+    const START = new Date('2026-01-01T00:00:00.000Z').getTime();
+    afterEach(() => setSystemTime());
+
+    it('how long the terminal was up and when a person last typed', async () => {
+      const exits: UnexpectedAgentExit[] = [];
+      setSystemTime(new Date(START));
+      const { manager, session, worker, pty } = await setup((event) => exits.push(event));
+      setSystemTime(new Date(START + 60_000));
+      manager.writeWorkerInput(session.id, worker.id, 'q');
+      setSystemTime(new Date(START + 70_000));
+
+      await pty.simulateExit(137, 'SIGKILL');
+      await savesSettled(manager, session.id);
+
+      expect(exits).toEqual([
+        {
+          sessionId: session.id,
+          workerId: worker.id,
+          exit: expect.objectContaining({
+            exitCode: 137,
+            exitedAt: START + 70_000,
+            uptimeMs: 70_000,
+            lastHumanInputAt: START + 60_000,
+          }),
+        },
+      ]);
+    });
+
+    it('does not count a notification typed by the server as a person', async () => {
+      const exits: UnexpectedAgentExit[] = [];
+      const { manager, session, worker, pty } = await setup((event) => exits.push(event));
+      pty.simulateData('x'.repeat(200));
+      await createRestartNotices(manager).deliverRestartNotice(session.id, worker.id, 'watch', 'go on', 'agent-relaunch');
+      for (let i = 0; i < 600 && !pty.writtenData.join('').includes('\r[internal') && !pty.writtenData.join('').includes('internal:restart-prompt'); i++) {
+        await Bun.sleep(5);
+      }
+      expect(pty.writtenData.join('')).toContain('internal:restart-prompt');
+
+      await pty.simulateExit(1);
+      await savesSettled(manager, session.id);
+
+      expect(exits[0]!.exit.lastHumanInputAt).toBeNull();
+    });
+  });
+
+  describe('whether the server may act on a worker on its own', () => {
+    it('a restart in flight and a conversion hold leave the save poll as it was, and refuse a start', async () => {
+      const { manager, session, worker, pty } = await setup();
+      expect(manager.managedStartState(session.id, worker.id)).toBe('running');
+      await pty.simulateExit(1);
+      await savesSettled(manager, session.id);
+      expect(manager.managedStartState(session.id, worker.id)).toBe('startable');
+
+      const restart = spyOn(manager['workerLifecycleManager'], 'isRestartInFlight').mockReturnValue(true);
+      expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
+      expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
+      restart.mockRestore();
+
+      Object.assign(manager, { conversionHolds: { isHeld: () => true, dispose: () => {} } });
+      expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
+      expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
+    });
+
+    it('a held lifecycle lock refuses both, and unknown ids are told apart', async () => {
+      const { manager, session, worker } = await setup();
+      expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
+      expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
+      expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(false);
+      manager.releaseSessionLifecycleLock(session.id);
+
+      expect(manager.managedStartState(session.id, 'gone')).toBe('worker-gone');
+      expect(manager.managedStartState('gone', worker.id)).toBe('session-not-loaded');
+    });
+  });
+
+  it('tells a session-deleted listener after the session is deleted', async () => {
+    const { manager, session } = await setup();
+    const deleted: string[] = [];
+    manager.addSessionDeletedListener((id) => deleted.push(id));
+
+    await manager.deleteSession(session.id);
+
+    expect(deleted).toEqual([session.id]);
   });
 
   it('stores a NULL pid and broadcasts the worker as not activated', async () => {

@@ -1,3 +1,4 @@
+import { createRestartNotices } from '../bootstrap/session-ports.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime } from 'bun:test';
 import * as fs from 'fs';
 import * as fsPromises from 'fs/promises';
@@ -1592,6 +1593,23 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       expect(removeMessageFile).not.toHaveBeenCalled();
       await until(() => onSubmitted.mock.calls.length === 1);
     });
+  });
+
+  it('keeps one waiting restart instruction however often the agent is started before it can take it', async () => {
+    const { manager } = await setup({ readiness: { capMs: 60_000, quietUnderFloorMs: 60_000 } });
+    const session = await createSession(manager);
+    const agent = workerOfType(session, 'agent');
+    const notices = createRestartNotices(manager);
+
+    await notices.deliverRestartNotice(session.id, agent.id, 'watch', 'FIRST', 'server-restart');
+    for (const prompt of ['SECOND', 'THIRD', 'FOURTH']) {
+      await notices.deliverRestartNotice(session.id, agent.id, 'watch', prompt, 'agent-relaunch');
+    }
+
+    const rows = await rowsOf(session.id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows[0])).toContain('FOURTH');
+    expect(JSON.stringify(rows[0])).toContain('sent because the agent ended unexpectedly and was started again');
   });
 });
 
