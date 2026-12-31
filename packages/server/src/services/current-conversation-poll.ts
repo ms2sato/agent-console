@@ -15,11 +15,16 @@ export const CURRENT_CONVERSATION_POLL_INTERVAL_MS = 60_000;
 /** A person's input this long before a read, or less, leaves the worker due: the CLI may not have acted on it yet. */
 const UNSETTLED_INPUT_MS = 5_000;
 
+/** `refused` or `unreadable` answers in a row, with no new input, after which a worker is no longer due. */
+const MAX_FAILED_READS = 3;
+
 /** Runs `tick` every `intervalMs` until the returned function is called. */
 export type StartCurrentConversationPoll = (tick: () => Promise<void>, intervalMs: number) => () => void;
 
 const startIntervalTimer: StartCurrentConversationPoll = (tick, intervalMs) => {
   const handle = setInterval(() => void tick(), intervalMs);
+  // A process that never disposes its manager, a script for one, can still end.
+  handle.unref();
   return () => clearInterval(handle);
 };
 
@@ -33,6 +38,8 @@ export interface CurrentConversationPollDeps<S extends { id: string; workers: Ma
     worker: InternalAgentWorker,
     shouldWarn: (reason: string) => boolean,
   ) => Promise<CurrentConversation | null>;
+  /** Save again an id that could not be saved. Never rejects. */
+  save: (session: S, worker: InternalAgentWorker) => Promise<void>;
   intervalMs?: number;
   startTimer?: StartCurrentConversationPoll;
 }
@@ -61,9 +68,11 @@ export class CurrentConversationPoll<S extends { id: string; workers: Map<string
     try {
       for (const session of [...this.deps.sessions()]) {
         for (const worker of [...session.workers.values()]) {
-          if (worker.type === 'agent' && isDue(worker) && this.deps.mayRead(session, worker)) {
-            await this.readWorker(session, worker);
+          if (worker.type !== 'agent') continue;
+          if (worker.conversationPoll?.unsaved && this.deps.mayRead(session, worker)) {
+            await this.deps.save(session, worker);
           }
+          if (isDue(worker) && this.deps.mayRead(session, worker)) await this.readWorker(session, worker);
         }
       }
     } finally {
@@ -74,6 +83,7 @@ export class CurrentConversationPoll<S extends { id: string; workers: Map<string
   private async readWorker(session: S, worker: InternalAgentWorker): Promise<void> {
     const state = (worker.conversationPoll ??= { warned: new Set<string>() });
     const readFrom = Date.now() - UNSETTLED_INPUT_MS;
+    const inputAt = worker.lastHumanInputAt!;
     const answer = await this.deps.read(session, worker, (reason) => {
       if (state.warned.has(reason)) return false;
       state.warned.add(reason);
@@ -90,7 +100,14 @@ export class CurrentConversationPoll<S extends { id: string; workers: Map<string
       );
     }
     state.unknownReason = unknownReason;
-    if (unknownReason !== 'refused' && unknownReason !== 'unreadable') state.readFrom = readFrom;
+    if (unknownReason !== 'refused' && unknownReason !== 'unreadable') {
+      state.failures = undefined;
+      state.readFrom = readFrom;
+      return;
+    }
+    const count = (state.failures?.inputAt === inputAt ? state.failures.count : 0) + 1;
+    state.failures = { count, inputAt };
+    if (count >= MAX_FAILED_READS) state.readFrom = readFrom;
   }
 }
 

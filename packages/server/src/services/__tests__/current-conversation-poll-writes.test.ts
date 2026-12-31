@@ -98,7 +98,7 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
     expect(await savedId(sessionId, workerId)).toBe(storedId);
   });
 
-  it.each(['conversion', 'deletion'] as const)('neither reads nor applies while a %s holds the session', async (holder) => {
+  it.each(['conversion', 'deletion', 'resume', 'prepare', 'parameters'] as const)('neither reads nor applies while a %s holds the session', async (holder) => {
     const { manager, worker, storedId, release, tick } = await reading();
     const locks = manager['sessionPauseResumeService'];
     const held = spyOn(locks, 'peekLifecycleLockHolder').mockReturnValue(holder);
@@ -166,6 +166,26 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
     await tick();
 
     expect(h.asked).toHaveLength(2);
+  });
+
+  it('saves at the next tick an id whose save failed, without asking again', async () => {
+    const { manager, sessionId, workerId, worker, storedId, tick } = await setupPolled();
+    typeInto(manager, sessionId, workerId);
+    const save = spyOn(h.sessionRepository, 'save').mockRejectedValueOnce(new Error('disk full'));
+    at(60);
+    await tick();
+    expect(worker.sdkSessionId).toBe(LIVE_ID);
+    expect(await savedId(sessionId, workerId)).toBe(storedId);
+
+    at(120);
+    await tick();
+    expect(await savedId(sessionId, workerId)).toBe(LIVE_ID);
+
+    at(180);
+    await tick();
+    expect(h.asked).toHaveLength(1);
+    expect(save).toHaveBeenCalledTimes(2);
+    save.mockRestore();
   });
 
   it('starts no read while the session is pausing', async () => {

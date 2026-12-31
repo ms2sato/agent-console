@@ -747,6 +747,7 @@ export class SessionManager {
       sessions: () => this.sessions.values(),
       mayRead: (session, worker) => worker.pty !== null && this.mayPoll(session, worker, worker.pty),
       read: (session, worker, shouldWarn) => this.adoptCurrentConversation(session, worker, 'poll', shouldWarn),
+      save: (session, worker) => this.saveAdoptedConversation(session, worker),
       intervalMs: options.currentConversationPollIntervalMs,
       startTimer: options.startCurrentConversationPoll,
     });
@@ -1471,27 +1472,33 @@ export class SessionManager {
     worker.sdkSessionId = answer.id;
 
     if (trigger === 'pause') return answer;
-    await this.persistSession(session).catch((err: unknown) => {
-      logger.warn({ ...context, err }, 'Could not save the current conversation');
-    });
+    await this.saveAdoptedConversation(session, worker);
     return answer;
+  }
+
+  /** Save the session for an adopted id; a failure is remembered for the poll to repeat. Never rejects. */
+  private async saveAdoptedConversation(session: InternalSession, worker: InternalAgentWorker): Promise<void> {
+    let failed = false;
+    await this.persistSession(session).catch((err: unknown) => {
+      failed = true;
+      logger.warn({ sessionId: session.id, workerId: worker.id, err }, 'Could not save the current conversation');
+    });
+    if (worker.conversationPoll) worker.conversationPoll.unsaved = failed;
   }
 
   /**
    * Whether the poll may ask about this worker's terminal, and apply what it is
-   * told: not after dispose, nor while the session pauses, is deleted (the lock
-   * covers a worktree removal) or is being converted.
+   * told: not after dispose, nor while the session pauses or is deleted, or any
+   * operation holds its lifecycle lock (a resume, a conversion, a removal).
    */
   private mayPoll(session: InternalSession, worker: InternalAgentWorker, pty: InternalAgentWorker['pty']): boolean {
-    const holder = this.sessionPauseResumeService.peekLifecycleLockHolder(session.id);
     return (
       !this.disposed &&
       this.sessions.get(session.id)?.workers.get(worker.id) === worker &&
       worker.pty === pty &&
       !this.isDeleting(session.id) &&
-      holder !== 'deletion' &&
       !this.isPausing(session.id) &&
-      !this.isConverting(session.id)
+      this.sessionPauseResumeService.peekLifecycleLockHolder(session.id) === undefined
     );
   }
 

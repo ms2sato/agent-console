@@ -171,6 +171,10 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
     /** A person's input at or after this time makes the worker due. */
     readFrom?: number;
     unknownReason?: string;
+    /** The id in memory could not be saved; the next tick saves it again. */
+    unsaved?: boolean;
+    /** `refused` or `unreadable` answers in a row since the input at `inputAt`. */
+    failures?: { count: number; inputAt: number };
     warned: Set<string>;
   };
   pendingCommand?: string;

@@ -402,12 +402,12 @@ A CLI can leave the conversation it was started with (`/clear`, `/resume`), and 
 
 A restart of the server does not ask, so what it brings back is the last answer. The question is also asked while workers run: one server-wide 60 s timer, started after the server start has restored the sessions and stopped on dispose. Each tick asks, one at a time, the agent workers that had a person's input after the start of their last such read; a tick still running is not started again.
 
-1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing, being deleted or being converted. The read holds nothing a pause waits for: a pause during a read asks its own question.
+1. A server that is disposing asks no further worker and applies no answer in flight. No read starts, and no answer is applied, for a session that is pausing or being deleted, or whose lifecycle lock is held (resume, conversion, prepare, parameters, deletion). The read holds nothing a pause waits for: a pause during a read asks its own question.
 2. An unknown answer is logged only when the worker's reason changes; a known answer resets that. Pause and restart log every unknown answer.
 3. The line carries the reason only, not which part of the question failed.
 4. Only the timer's reads count as a worker's last read, and only they limit the warning of a failed record read to once per worker and reason until a read succeeds.
 5. An agent that cannot be asked is recognised before the question is built (no user name or environment is looked up), for pause and restart too. It is not due again until the next input.
-6. An input 5 s or less before a read starts keeps the worker due for the next tick. So do a `refused` or `unreadable` answer and a dropped one.
+6. An input 5 s or less before a read starts keeps the worker due for the next tick. So does a dropped answer, and so does a `refused` or `unreadable` one until the third in a row with no new input: the worker is then not due until the next input. Pause and restart ask every time. A save that fails is repeated at the next tick, without asking again.
 7. An input during a read keeps the worker due.
 
 Known limit: a restart or crash of the server within 60 s after `/clear` or `/resume` still brings the old conversation back.

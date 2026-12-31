@@ -66,6 +66,19 @@ describe('CurrentConversationPoll: what it asks', () => {
       }
     });
 
+    it('does not keep a process alive by itself', async () => {
+      const set = spyOn(globalThis, 'setInterval');
+      try {
+        await setup(undefined, undefined, undefined, { currentConversationPollIntervalMs: 987_654 });
+        const index = set.mock.calls.findIndex((call) => call[1] === 987_654);
+        const handle = set.mock.results[index]!.value as unknown as ReturnType<typeof setInterval>;
+
+        expect((handle as Extract<typeof handle, { hasRef(): boolean }>).hasRef()).toBe(false);
+      } finally {
+        set.mockRestore();
+      }
+    });
+
     it('asks nothing when it fires after dispose', async () => {
       const { manager, sessionId, workerId, tick } = await setupPolled();
       typeInto(manager, sessionId, workerId);
@@ -238,6 +251,26 @@ describe('CurrentConversationPoll: what it asks', () => {
       h.answer = async () => known(LIVE_ID);
       expect(await tickAt(180)).toBe(3);
       expect(await tickAt(240)).toBe(3);
+    });
+
+    it.each(['refused', 'unreadable'] as const)('gives up after three %s answers until the next input', async (reason) => {
+      const { type, tickAt } = await typed();
+      h.answer = async () => unknown(reason);
+      type();
+      expect(await tickAt(60)).toBe(1);
+      expect(await tickAt(120)).toBe(2);
+
+      // An input restarts the count.
+      at(150);
+      type();
+      expect(await tickAt(180)).toBe(3);
+      expect(await tickAt(240)).toBe(4);
+      expect(await tickAt(300)).toBe(5);
+      expect(await tickAt(360)).toBe(5);
+
+      at(390);
+      type();
+      expect(await tickAt(420)).toBe(6);
     });
 
     it.each(['no-record', 'elsewhere', 'unsupported'] as const)('clears a worker after %s until the next input', async (reason) => {
