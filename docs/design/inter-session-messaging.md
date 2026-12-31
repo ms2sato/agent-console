@@ -200,7 +200,7 @@ One operation: the sender learns whether the notice reached the target.
 
 #### Known limits
 
-- An embedded-agent worker in the middle of a turn answers `delivered` while the notice still waits in the worker's own queue (see "Mid-turn notification queue" in the [glossary](../glossary.md)).
+- `delivered` for an embedded-agent worker means the notice was written to its process. A process that crashes before it takes the notice into a turn loses it. (A worker in the middle of a turn answers `queued`.)
 - A conversion hold that ends without delivery (the terminal exits while held, the restart is aborted, or the session is paused) leaves the notice stored until the next restart of the worker or resume of the session, although the sender was told `queued`.
 - The answer describes the moment it is given. A `queued` message whose session is paused afterwards (or whose pause began while it was being recorded) waits for the resume like a `paused` one; in both cases it is stored and must not be sent again.
 - When the call is an error because the notice could not be stored, the message file that was written stays, but nobody is told about it. Sending again makes a second file, which is harmless.

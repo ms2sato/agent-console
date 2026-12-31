@@ -983,6 +983,38 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
   });
 
+  describe('an attempt by the outbox', () => {
+    // Mutation: the drain not setting `whenBusy` fails this test.
+    it('tells the worker to refuse while busy instead of keeping its own copy: the row is the queue', async () => {
+      const attempts: Array<string | undefined> = [];
+      const rows: DeferredWorkerNotificationRecord[] = [];
+      const outbox = new NotificationOutbox({
+        repository: {
+          insert: async (row) => { rows.push(row); },
+          listBySession: async () => rows,
+          countBySession: async () => rows.length,
+          deleteByIds: async () => 0,
+        },
+        attempt: async (_sessionId, _workerId, _params, opts) => {
+          attempts.push(opts.whenBusy);
+          return { ok: true };
+        },
+        canDrain: () => true,
+        workerKind: () => 'embedded',
+        isPtyAttached: () => false,
+        typingGate: () => 'go',
+        lastActivityAt: () => null,
+        lastLeftAskingAt: () => null,
+        answerQuietUntil: () => null,
+        submitSettleMs: 0,
+      });
+      expect(await outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams('BUSY') })).toEqual({ ok: true });
+
+      expect(attempts).toEqual(['refuse']);
+      outbox.clearSession('s');
+    });
+  });
+
   describe('ownership', () => {
     /** An outbox that may not drain, over a repository whose insert can be made to fail. */
     function heldOutbox(failInsert: boolean) {

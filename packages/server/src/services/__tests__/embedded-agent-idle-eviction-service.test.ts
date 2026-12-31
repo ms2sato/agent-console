@@ -325,6 +325,7 @@ function setup(opts?: {
     deliverWorkerNotification: deliverWorkerNotification as never,
     isSessionPausing: () => false,
     onWorkerReady: () => {},
+    onWorkerIdle: () => {},
     storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs ?? 50,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs ?? 50,

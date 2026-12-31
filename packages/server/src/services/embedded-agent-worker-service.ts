@@ -265,7 +265,8 @@ const VERSION_LINE_BUFFER_CAP = 128;
 const STDERR_TAIL_CAP = 2048;
 /**
  * R3, mid-turn notification queue: cap on `Runtime.pendingNotifications`
- * per worker. A notification that arrives while the queue is already at
+ * per worker. The queue holds only notices that have no stored row in the
+ * notification outbox. A notification that arrives while the queue is already at
  * this size drops the OLDEST entry (FIFO) to make room for the new one,
  * logging a warning naming the dropped entry's kind -- bounds memory for a
  * pathological producer (e.g. a short-interval timer whose target worker
@@ -398,6 +399,12 @@ export interface EmbeddedAgentWorkerServiceDeps {
    * outbox uses it to deliver what waited for the worker to start.
    */
   onWorkerReady: (sessionId: string, workerId: string) => void;
+  /**
+   * Called when a turn ended and the worker is still free and not being stopped. REQUIRED: the notification
+   * outbox uses it to deliver a notice this worker refused while busy. Not awaited: it is called from the
+   * stdout reader.
+   */
+  onWorkerIdle: (sessionId: string, workerId: string) => void;
   /**
    * True while the session is being deleted. `activate` refuses (rejects with
    * `SessionDeletingError`) so a socket accepted during the deletion's awaited
@@ -841,10 +848,10 @@ interface Runtime {
   /** The `claude-sdk` subprocess has already reported its credential source. */
   credentialSourceLogged: boolean;
   /**
-   * R3, mid-turn notification queue: system notifications (timers,
-   * conditional wakeups, inter-session messages) that arrived while
-   * `turnActive` was true or the process took no more input (see
-   * {@link takesNoInput}), in FIFO arrival order. Delivered ONE per
+   * R3, mid-turn notification queue: system notifications with no stored row
+   * in the notification outbox (a kind that is not kept, or a single-attempt
+   * delivery) that arrived while `turnActive` was true or the process took no
+   * more input (see {@link takesNoInput}), in FIFO arrival order. Delivered ONE per
    * `state: idle` event, as an ordinary system-notification turn -- never
    * merged into the turn that was active when they arrived. Capped at
    * {@link MAX_PENDING_NOTIFICATIONS}; overflow drops the oldest entry.
@@ -2195,25 +2202,33 @@ export class EmbeddedAgentWorkerService {
    * internally; callers never hand over a pre-composed string. See
    * SessionManager.sendEmbeddedAgentSystemNotification.
    *
-   * R3, mid-turn notification queue: unlike `sendUserMessage`, a busy worker
-   * does NOT reject this call with TURN_IN_PROGRESS -- `deliverUserTurn` is
-   * told (via `queueOnBusy`) to park it on the worker's pending-notification
-   * queue instead, and this resolves `{ ok: true, queued: true }`. The
+   * R3, mid-turn notification queue: unless `opts.whenBusy` is `'refuse'`, a
+   * busy worker does NOT reject this call with TURN_IN_PROGRESS --
+   * `deliverUserTurn` is told (via `queueOnBusy`) to park it on the worker's
+   * pending-notification queue instead, and this resolves
+   * `{ ok: true, queued: true }`. The
    * queued entry is delivered as the next turn on the worker's next
    * `state: 'idle'` event (see {@link handleLoopLine}). A process that takes
    * no more input (see {@link takesNoInput}) queues it too, and the exit
    * handling settles the queue.
+   *
+   * With `whenBusy: 'refuse'` (a notice the outbox holds in its stored row)
+   * nothing is queued: a worker mid-turn, or still holding an inherited
+   * queue, answers `TURN_IN_PROGRESS`, and a process that takes no more input
+   * answers `STOPPING`.
    */
   async sendSystemNotification(
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: QueuedNotificationOptions = {},
+    opts: QueuedNotificationOptions & { whenBusy?: 'refuse' } = {},
   ): Promise<SendUserMessageResult> {
     const { text, notification } = this.composeSystemNotificationTurn(params, opts);
     return this.deliverUserTurn(sessionId, workerId, text, {
       notification,
-      queueOnBusy: { params, opts: { replyToSessionId: opts.replyToSessionId, sourceId: opts.sourceId } },
+      ...(opts.whenBusy === 'refuse'
+        ? { refuseBehindInheritedQueue: true as const }
+        : { queueOnBusy: { params, opts: { replyToSessionId: opts.replyToSessionId, sourceId: opts.sourceId } } }),
     });
   }
 
@@ -2366,6 +2381,11 @@ export class EmbeddedAgentWorkerService {
        * in both cases.
        */
       queueOnBusy?: Omit<QueuedNotification, 'queuedAt'>;
+      /**
+       * A stored notice: it is not queued, and it must not overtake the
+       * inherited entries, so it is refused while they are held.
+       */
+      refuseBehindInheritedQueue?: true;
     } = {},
   ): Promise<SendUserMessageResult> {
     const failure = await this.ensureDeliverable(sessionId, workerId);
@@ -2398,7 +2418,7 @@ export class EmbeddedAgentWorkerService {
       });
       return { ok: true, queued: true };
     }
-    if (runtime.turnActive) {
+    if (runtime.turnActive || (opts.refuseBehindInheritedQueue && runtime.holdsInheritedQueue)) {
       return { ok: false, code: 'TURN_IN_PROGRESS', error: 'turn in progress' };
     }
     if (noInput) {
@@ -3197,6 +3217,14 @@ export class EmbeddedAgentWorkerService {
         // written into it, and the queue is left for `handleExit`.
         if (!runtime.shutdownRequested && !runtime.holdsInheritedQueue) {
           await this.flushPendingNotification(runtime, ctx.sessionId, ctx.workerId);
+        }
+        // Still free after that step: a notice refused while this turn ran can go now.
+        if (!runtime.turnActive && !runtime.shutdownRequested) {
+          try {
+            this.deps.onWorkerIdle(ctx.sessionId, ctx.workerId);
+          } catch (err) {
+            logger.warn({ sessionId: ctx.sessionId, workerId: ctx.workerId, err }, 'The worker-idle callback threw');
+          }
         }
       }
       // Idle eviction: any state report is the worker being alive, so the
