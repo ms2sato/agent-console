@@ -335,6 +335,8 @@ export class ManagedSessionKeeper {
       return false;
     }
     series.count += 1;
+    // The start is made: a pause during what follows has nothing to set aside.
+    series.due = undefined;
     this.logger.info(
       { event: 'agent_worker_relaunched', ...this.ids(target), attempt: series.count, exitCode: exit.exitCode },
       'Agent worker started again',

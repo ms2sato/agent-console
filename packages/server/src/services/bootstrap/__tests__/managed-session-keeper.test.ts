@@ -364,6 +364,30 @@ describe('ManagedSessionKeeper: what holds a session', () => {
       expect(h.lines).toHaveLength(lines);
     });
 
+    it('is nothing when the start was already made and only its notice was still being delivered', async () => {
+      const h = harness([{ key: 'watch', sessionId: 's1', onRestart: 'go on' }]);
+      h.die();
+      await h.pass(5 * SECOND);
+      h.die();
+      await h.pass(30 * SECOND);
+      h.die();
+      const held = Promise.withResolvers<WorkerNotificationResult>();
+      h.world.notice = () => held.promise;
+      jest.advanceTimersByTime(2 * MINUTE);
+      while (h.notices.length < 3) await Promise.resolve();
+      h.keeper.pauseSession('s1');
+      held.resolve({ ok: true });
+      await h.keeper.whenIdle();
+      const lines = h.lines.length;
+
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+
+      expect(h.lines).toHaveLength(lines);
+      expect(h.keeper.getEntryState('s1')).toEqual({ state: 'ok' });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
     it.each([
       ['deletion', (keeper: ManagedSessionKeeper) => keeper.forgetSession('s1')],
       ['shutdown', (keeper: ManagedSessionKeeper) => keeper.stop()],
