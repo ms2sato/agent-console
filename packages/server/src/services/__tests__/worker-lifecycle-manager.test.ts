@@ -5749,7 +5749,7 @@ describe('WorkerLifecycleManager', () => {
     it('createWorker (terminal) passes the registry session to activateTerminalWorkerPty', async () => {
       const session = createTestSession();
       sessions.set(session.id, session);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => ({ spawned: true }));
       try {
         await lifecycleManager.createWorker(session.id, { type: 'terminal' });
 
@@ -5781,7 +5781,7 @@ describe('WorkerLifecycleManager', () => {
       sessions.set(session.id, session);
       const worker = makeDormantWorker('terminal', 'ctx-restore-terminal');
       session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => ({ spawned: true }));
       try {
         await lifecycleManager.restoreWorker(session.id, worker.id);
 
@@ -5813,7 +5813,7 @@ describe('WorkerLifecycleManager', () => {
       sessions.set(session.id, session);
       const worker = makeDormantWorker('terminal', 'ctx-available-terminal');
       session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => ({ spawned: true }));
       try {
         await lifecycleManager.getAvailableWorker(session.id, worker.id);
 

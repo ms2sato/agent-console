@@ -127,7 +127,7 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
       killWorker: mock(async () => {}),
       restoreWorkersFromPersistence: mock((_workers: unknown[]) => new Map()),
       activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-      activateTerminalWorkerPty: mock(async () => {}),
+      activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
     } satisfies SessionPauseResumeDeps['workerManager'],
     saveGate: new SessionSaveGate(),
     deactivateEmbeddedAgentWorker: mock(async () => {}),
@@ -387,7 +387,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => { calls.push('killWorker'); }),
           restoreWorkersFromPersistence: mock(() => new Map()),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -561,7 +561,7 @@ describe('SessionPauseResumeService', () => {
             worker.pty = {} as InternalAgentWorker['pty'];
             return { spawned: true, startedNewConversation: false };
           }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
         ...overrides,
@@ -684,7 +684,7 @@ describe('SessionPauseResumeService', () => {
               () => new Map<string, InternalWorker>([['e-first', first], ['e-second', second]]),
             ),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           },
           getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
           deactivateEmbeddedAgentWorker: mock(async (_sessionId: string, workerId: string) => {
@@ -1147,7 +1147,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
           activateAgentWorkerPty: activate,
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
       });
@@ -1182,7 +1182,7 @@ describe('SessionPauseResumeService', () => {
       });
 
       const activateAgent = mock(async (_worker: unknown, _params: { session: InternalSession }) => ({ spawned: true, startedNewConversation: false }));
-      const activateTerminal = mock(async (_worker: unknown, _params: { session: InternalSession }) => {});
+      const activateTerminal = mock(async (_worker: unknown, _params: { session: InternalSession }) => ({ spawned: true }));
       const deps = createMockDeps({
         sessionRepository: {
           ...createMockDeps().sessionRepository,
@@ -1236,7 +1236,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => mockPublicSession),
         getSessionLifecycleCallbacks: () => ({ onSessionResumed }),
@@ -1289,7 +1289,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1328,7 +1328,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => mockPublicSession),
         getWorkerActivityState: mock((sessionId: string, workerId: string) =>
@@ -1366,7 +1366,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map()),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1491,7 +1491,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           ...overrides,
         });
@@ -1616,7 +1616,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalAgentWorker({ id: 'w1' })]])),
             activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
 
@@ -1677,7 +1677,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1718,7 +1718,7 @@ describe('SessionPauseResumeService', () => {
             worker.pty = {} as InternalAgentWorker['pty'];
             return { spawned: true, startedNewConversation: false };
           }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1757,7 +1757,7 @@ describe('SessionPauseResumeService', () => {
             if (worker === replaced) throw new ActivationSupersededError();
             return { spawned: true, startedNewConversation: false };
           }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
 
@@ -1805,7 +1805,7 @@ describe('SessionPauseResumeService', () => {
               if (failingStep === 'PTY activation') throw new Error('PTY activation failed');
               return { spawned: true, startedNewConversation: false };
             }),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           },
         });
         const resumedObject = () => (deps.setSession as ReturnType<typeof mock>).mock.calls[0]![1] as InternalSession;
@@ -1909,7 +1909,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
         deactivateEmbeddedAgentWorker,
@@ -1969,7 +1969,7 @@ describe('SessionPauseResumeService', () => {
             worker.pty = {} as InternalAgentWorker['pty'];
             return { spawned: true, startedNewConversation: false };
           }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
         deactivateEmbeddedAgentWorker,
@@ -2009,7 +2009,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: activateAgentMock,
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -2031,7 +2031,7 @@ describe('SessionPauseResumeService', () => {
       });
 
       const activateTerminalMock = mock(
-        async (_worker: unknown, _params: { revived: boolean }) => {},
+        async (_worker: unknown, _params: { revived: boolean }) => ({ spawned: true }),
       );
       const deps = createMockDeps({
         sessionRepository: {
@@ -2080,7 +2080,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -2112,7 +2112,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -2180,6 +2180,7 @@ describe('SessionPauseResumeService', () => {
             }),
             activateTerminalWorkerPty: mock(async (worker: InternalTerminalWorker) => {
               worker.pty = { pid: NEW_TERMINAL_PID } as InternalTerminalWorker['pty'];
+              return { spawned: true };
             }),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
@@ -2229,7 +2230,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
         const service = new SessionPauseResumeService(deps);
@@ -2266,7 +2267,7 @@ describe('SessionPauseResumeService', () => {
               worker.sdkSessionId = 'minted-id';
               return { spawned: true, startedNewConversation: true };
             }),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
 
@@ -2295,7 +2296,7 @@ describe('SessionPauseResumeService', () => {
               killWorker: mock(async () => {}),
               restoreWorkersFromPersistence: mock(() => new Map<string, InternalWorker>([['w1', worker]])),
               activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation })),
-              activateTerminalWorkerPty: mock(async () => {}),
+              activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
             } satisfies SessionPauseResumeDeps['workerManager'],
           });
 
@@ -2334,7 +2335,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
         const service = new SessionPauseResumeService(deps);
@@ -2371,7 +2372,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2408,7 +2409,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2444,7 +2445,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2479,7 +2480,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2515,7 +2516,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2562,7 +2563,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
             activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2601,7 +2602,7 @@ describe('SessionPauseResumeService', () => {
 
         const activateEmbeddedAgentWorker = mock(async () => {});
         const activateAgentWorkerPty = mock(async () => ({ spawned: true, startedNewConversation: false }));
-        const activateTerminalWorkerPty = mock(async () => {});
+        const activateTerminalWorkerPty = mock(async () => ({ spawned: true }));
         const deps = createMockDeps({
           sessionRepository: {
             ...createMockDeps().sessionRepository,
@@ -2657,7 +2658,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalAgentWorker({ id: 'w1' })]])),
             activateAgentWorkerPty,
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         }),
       );

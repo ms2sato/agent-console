@@ -87,6 +87,9 @@ const logger = createLogger('worker-manager');
 /** Bounds each delete of a worker's token or prompt file; an activation can be waiting for it. */
 const WORKER_FILE_DELETE_TIMEOUT_MS = 30_000;
 
+/** Bounds each write of a worker's token or prompt file, so that an activation cannot hang on it. */
+const WORKER_FILE_WRITE_TIMEOUT_MS = 30_000;
+
 /** Name of the env var carrying the MCP token FILE PATH (never the raw token). */
 const MCP_TOKEN_FILE_ENV_VAR = 'AGENT_CONSOLE_MCP_TOKEN_FILE';
 
@@ -361,8 +364,18 @@ export type InputOrigin = 'human' | 'server';
  * restart of it is in flight, whose new object joins the session only after its own activation.
  * Not for a first activation of a new worker, which may not have joined the session yet.
  */
-function isReplacedWorker(worker: InternalAgentWorker, params: AgentActivationParams): boolean {
+function isReplacedWorker(worker: InternalPtyWorker, params: WorkerContext): boolean {
   return params.session.workers.get(worker.id) !== worker || params.isRestarting?.() === true;
+}
+
+/** Resolves to null where the activation gave way: to a restart of its worker, or to the worker's removal from the session. */
+export async function nullIfSuperseded<T>(activation: Promise<T>): Promise<T | null> {
+  try {
+    return await activation;
+  } catch (err) {
+    if (err instanceof ActivationSupersededError) return null;
+    throw err;
+  }
 }
 
 /**
@@ -391,11 +404,11 @@ export class WorkerManager {
    */
   private readonly exitFileCleanups = new Map<string, Promise<void>>();
   /**
-   * The activation in progress of each agent worker object. A second caller waits for it and then
-   * decides for itself, so two never write the same files. Keyed by object, not id: a restart
-   * activates a new object and never waits. No entry ever rejects.
+   * The activation in progress of each PTY worker object. A second caller waits for it and then
+   * decides for itself, so two never start a process or write the same files. Keyed by object, not
+   * id: a restart activates a new object and never waits. No entry ever rejects.
    */
-  private readonly agentActivations = new WeakMap<InternalAgentWorker, Promise<void>>();
+  private readonly ptyActivations = new WeakMap<InternalPtyWorker, Promise<void>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
   private onPtyDetachedCallback?: (workerId: string) => void;
@@ -655,11 +668,20 @@ export class WorkerManager {
     worker: InternalAgentWorker,
     params: AgentActivationParams
   ): Promise<AgentActivationResult> {
-    let running = this.agentActivations.get(worker);
+    return this.runPtyActivationInTurn(worker, params, () => this.runAgentActivation(worker, params));
+  }
+
+  /** Run `run` once no other activation of the worker object is in progress. */
+  private async runPtyActivationInTurn<T>(
+    worker: InternalPtyWorker,
+    params: WorkerContext,
+    run: () => Promise<T>
+  ): Promise<T> {
+    let running = this.ptyActivations.get(worker);
     if (running) {
       do {
         await running;
-      } while ((running = this.agentActivations.get(worker)));
+      } while ((running = this.ptyActivations.get(worker)));
       // What changed during the wait ends it before anything is written: the file paths derive from
       // the id, so they may now belong to another worker object.
       if (params.isSuperseded?.()) throw new ActivationSupersededError();
@@ -669,17 +691,17 @@ export class WorkerManager {
       if (isReplacedWorker(worker, params)) throw new ActivationSupersededError();
     }
     // Nothing may be awaited between the empty lookup above and this entry.
-    const activation = this.runAgentActivation(worker, params);
+    const activation = run();
     const settled = Promise.allSettled([activation]).then(() => {
-      this.agentActivations.delete(worker);
+      this.ptyActivations.delete(worker);
     });
-    this.agentActivations.set(worker, settled);
+    this.ptyActivations.set(worker, settled);
     return activation;
   }
 
   /** @internal Exported for testing. Whether an activation of the worker object is in progress. */
-  hasAgentActivationInProgress(worker: InternalAgentWorker): boolean {
-    return this.agentActivations.has(worker);
+  hasPtyActivationInProgress(worker: InternalPtyWorker): boolean {
+    return this.ptyActivations.has(worker);
   }
 
   /** The body of {@link activateAgentWorkerPty}. Only that method calls it. */
@@ -844,6 +866,7 @@ export class WorkerManager {
           username: params.username,
           filePath,
           content: initialPrompt,
+          timeoutMs: WORKER_FILE_WRITE_TIMEOUT_MS,
           runAsUserImpl: this.runAsUserImpl,
         });
         if (writeResult.exitCode !== 0 || writeResult.timedOut) {
@@ -1025,6 +1048,7 @@ export class WorkerManager {
               username: params.username,
               filePath: tokenFilePath,
               content: token,
+              timeoutMs: WORKER_FILE_WRITE_TIMEOUT_MS,
               runAsUserImpl: this.runAsUserImpl,
             });
             if (writeResult.exitCode !== 0 || writeResult.timedOut) {
@@ -1205,14 +1229,22 @@ export class WorkerManager {
   async activateTerminalWorkerPty(
     worker: InternalTerminalWorker,
     params: TerminalActivationParams
-  ): Promise<void> {
+  ): Promise<{ spawned: boolean }> {
+    return this.runPtyActivationInTurn(worker, params, () => this.runTerminalActivation(worker, params));
+  }
+
+  /** The body of {@link activateTerminalWorkerPty}. Only that method calls it. */
+  private async runTerminalActivation(
+    worker: InternalTerminalWorker,
+    params: TerminalActivationParams
+  ): Promise<{ spawned: boolean }> {
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
       logger.debug(
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Terminal worker PTY already active, skipping activation'
       );
-      return;
+      return { spawned: false };
     }
 
     const { sessionId, locationPath, repositoryEnvVars } = params;
@@ -1257,6 +1289,7 @@ export class WorkerManager {
 
     this.setupWorkerEventHandlers(worker, sessionId, params.resolver);
     this.notifyPtyAttached(sessionId, worker.id);
+    return { spawned: true };
   }
 
   /**
@@ -2065,10 +2098,17 @@ export class WorkerManager {
     worker.mcpToken = null;
     this.mcpTokenRegistry?.revokeByWorker(worker.id);
     try {
-      await rmRecursiveAsUser(token.filePath, token.username, {
+      const { exitCode, timedOut } = await rmRecursiveAsUser(token.filePath, token.username, {
         timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
+      // Returned, not thrown: the file may stay behind.
+      if (timedOut || exitCode !== 0) {
+        logger.warn(
+          { workerId: worker.id, filePath: token.filePath, exitCode, timedOut },
+          'Failed to delete MCP token file',
+        );
+      }
     } catch (err) {
       logger.warn(
         { workerId: worker.id, filePath: token.filePath, err },
@@ -2101,10 +2141,17 @@ export class WorkerManager {
     }
     worker.promptFile = null;
     try {
-      await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
+      const { exitCode, timedOut } = await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
         timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
+      // Returned, not thrown: the file may stay behind.
+      if (timedOut || exitCode !== 0) {
+        logger.warn(
+          { workerId: worker.id, filePath: promptFile.filePath, exitCode, timedOut },
+          'Failed to delete prompt file',
+        );
+      }
     } catch (err) {
       logger.warn(
         { workerId: worker.id, filePath: promptFile.filePath, err },
