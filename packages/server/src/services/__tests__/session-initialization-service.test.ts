@@ -1175,7 +1175,7 @@ describe('SessionInitializationService', () => {
 
   describe('cleanupOrphanProcesses (via initialize)', () => {
     it('counts the rows that hold no server pid on its closing line, with no line for each', async () => {
-      const quick = (id: string, extra: Partial<PersistedSession>) =>
+      const quick = (id: string, extra: { serverPid: number | null; pausedAt?: string }) =>
         buildPersistedQuickSession({ id, locationPath: `/folders/${id}`, ...extra });
       const { service } = createService({
         sessions: [
