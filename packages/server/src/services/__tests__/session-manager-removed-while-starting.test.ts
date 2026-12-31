@@ -541,7 +541,7 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
       initialised.add(args[1]);
       return initialise(...args);
     });
-    const userMode = (workerManager() as unknown as { userMode: { spawnPty: (options: unknown) => MockPty } }).userMode;
+    const userMode = workerManager()['userMode'];
     const spawn = userMode.spawnPty.bind(userMode);
     const seen = Promise.withResolvers<{ inSession: boolean; outputInitCalled: boolean }>();
     spyOn(userMode, 'spawnPty').mockImplementationOnce((options) => {
@@ -560,25 +560,25 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
   const addAgent = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
   const addShell = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'terminal' });
 
-  // Catches: a wait that spans a macrotask, added between the spawn and `session.workers.set`, where the new terminal is in no session
+  // Catches: a wait that spans a turn of the event loop (I/O, a timer), added between the spawn and `session.workers.set`, where the new terminal is in no session
   // that a pause or a deletion could stop it from.
   it.each([
     ['a new agent worker', (s: string) => addAgent(s)],
     ['a new shell worker', (s: string) => addShell(s)],
     ['a restarted agent worker', (s: string, a: string) => h.manager.restartAgentWorker(s, a, 'continue')],
-  ] as const)('has %s in the session before the next macrotask after its spawn', async (_name, start) => {
+  ] as const)('has %s in the session before the next turn of the event loop', async (_name, start) => {
     const { sessionId, agentId } = await sessionWithBoth();
     const seen = lookAfterNextSpawn(sessionId);
     await start(sessionId, agentId);
     expect((await seen).inSession).toBe(true);
   });
 
-  // Catches: a wait that spans a macrotask, added before the output initialisation is called, where a deletion's cleanup could run
+  // Catches: a wait that spans a turn of the event loop, added before the output initialisation is called, where a deletion's cleanup could run
   // ahead of it and the initialisation then leave files behind.
   it.each([
     ['agent', addAgent],
     ['shell', addShell],
-  ] as const)('has called the output initialisation of a new %s worker before the next macrotask', async (_name, add) => {
+  ] as const)('has called the output initialisation of a new %s worker before the next turn of the event loop', async (_name, add) => {
     const { sessionId } = await sessionWithBoth();
     const seen = lookAfterNextSpawn(sessionId);
     await add(sessionId);
@@ -593,16 +593,24 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
       const outputs = lifecycleDeps().workerOutputFileManager;
       const runCleanupJobs = captureCleanupJobs();
       // `ensureWorkerDir` is the first thing done while the lock is held.
-      const held = hold(outputs as unknown as { ensureWorkerDir: () => Promise<void> }, 'ensureWorkerDir');
+      const ensureWorkerDir = outputs['ensureWorkerDir'].bind(outputs);
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      beforeClose.push(async () => gate.resolve());
+      outputs['ensureWorkerDir'] = async (...args) => {
+        reached.resolve();
+        await gate.promise;
+        return ensureWorkerDir(...args);
+      };
       const starting = h.manager.createWorker(sessionId, { type: 'terminal' }).catch(() => null);
-      await held.reached;
+      await reached.promise;
       const workerId = [...h.manager['sessions'].get(sessionId)!.workers.keys()].at(-1)!;
       if (deleted === 'session') expect(await h.manager.deleteSession(sessionId)).toBe(true);
       else expect(await h.manager.deleteWorker(sessionId, workerId)).toBe(true);
       const cleaning = runCleanupJobs();
       // Long enough for a cleanup that does not wait for the lock to finish.
       await new Promise((resolve) => setTimeout(resolve, 20));
-      held.release();
+      gate.resolve();
       await cleaning;
       await starting;
 
