@@ -547,14 +547,30 @@ A custom agent keeps the stored id outside a conversion. Server shutdown asks no
 - A conversion that fails before the pause (a look-up failure or a refusal) leaves the stored conversation id as it was. A failure after the pause stores, before the resume, the id that was carried, else the one read from the running CLI, so after a `/clear` or `/resume` the resume as the previous owner opens that conversation. A worker nothing was read or carried for keeps its stored id, and what was only read never replaces the fresh-start marker.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
-- The folder-trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
+- The trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
 
-**The folder-trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+**The trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.358 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+
+The CLI has two dialogs, both with "No, exit" preselected:
+
+- "Trust this folder?", answered yes with "Yes, I trust this folder". It names the folder.
+- "Trust this repository?", answered yes with "Yes, I trust this repository". It names the main repository, then the worktree it was "Opened from".
+
+Which one appears (measured with 2.1.358):
+
+| Started in | Trust recorded | Dialog |
+|---|---|---|
+| a new folder | none | folder |
+| a git repository that is not a worktree | none | folder |
+| a git worktree | none, or only on the worktree's parent or grandparent, or on the main repository's parent | repository |
+| a git worktree | on the worktree, or on its main repository | no dialog |
+
+The repository dialog therefore appears for any untrusted worktree, not only for one with trust on its parent.
 
 | # | Question | Measured |
 |---|---|---|
 | M1 | `--resume` in an untrusted folder, dialog shown: is there a `sessions/<pid>.json`? | No (polled for 10 s), so there is no `status` or `waitingFor`. Only a `<pid>.<hash>.key` file is there. The conversion's record reader answers `none`. In the trusted folder the same `--resume` writes a record with `status: "idle"` |
-| M2 | After answering yes | The record appears after the Enter without a `status` and then has `status: "idle"` (timings observed, not asserted: about 80 to 170 ms for the record, 190 to 340 ms for the status). The activity detector reports `asking` while the dialog is shown and `idle` from the Enter that answers it (`check-startup-question.ts`, 2.1.358, both dialogs); that `idle` says only that a key was pressed, not that the CLI has started. The CLI then shows the carried conversation |
+| M2 | After answering yes | The record appears after the Enter without a `status` and then has `status: "idle"` (timings observed, not asserted, with 2.1.358: about 30 to 75 ms for the record, 85 to 220 ms for the status). The activity detector reports `asking` while the dialog is shown and `idle` from the Enter that answers it (`check-startup-question.ts`, 2.1.358, both dialogs); that `idle` says only that a key was pressed, not that the CLI has started. The CLI then shows the carried conversation |
 | M3 | Trust on an ancestor, plain directory | Trust on the parent or the grandparent covers the child: no dialog |
 | M3 | Trust on an ancestor, git worktree | An ancestor of the worktree does not count (parent and grandparent: dialog), nor does the parent of the main repository. Trust on the worktree path or on the **main repository** counts. Answering yes in a worktree records the main repository, not the worktree |
 | M4 | Detector state while the dialog is shown | `asking`, 250 to 276 ms after the option text is received, for the folder and the repository dialog (`check-startup-question.ts`, 2.1.358, five runs; see [Start-up question](session-pause-resume.md#start-up-question)). A notice sent then was not typed for 15 s and the CLI was still asking. `waitForWorkerReady` does resolve, long before its cap, with the dialog still shown: the dialog is 1273 bytes of output (measured 2026-12-27), over the 1024-byte floor. Readiness therefore says nothing about the dialog; the record does |
@@ -565,7 +581,7 @@ Not measured: a plain directory inside a git repository, a bare repository, macO
 
 ### Holding the completion message
 
-When the shared account has not trusted the repository, the CLI shows the folder-trust dialog on `--resume` with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
+When the shared account has not trusted the repository, the CLI shows a trust dialog on `--resume` (in a worktree, the repository one) with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
 
 **Where the gate applies.** It sits in the flush of deferred notifications (`SessionManager.flushDeferredNotifications`), per worker, for terminal workers of the builtin Claude Code agent, when either:
 

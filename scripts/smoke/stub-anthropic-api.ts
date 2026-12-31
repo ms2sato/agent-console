@@ -26,7 +26,7 @@ export interface StubAnthropicApi {
   stop: () => Promise<void>;
 }
 
-function reply(model: string, stream: boolean): Response {
+function reply(model: string, stream: boolean, text: string): Response {
   const message = {
     id: 'msg_stub',
     type: 'message',
@@ -38,12 +38,12 @@ function reply(model: string, stream: boolean): Response {
     usage: { input_tokens: 1, output_tokens: 1 },
   };
   if (!stream) {
-    return Response.json({ ...message, content: [{ type: 'text', text: STUB_REPLY }], stop_reason: 'end_turn' });
+    return Response.json({ ...message, content: [{ type: 'text', text }], stop_reason: 'end_turn' });
   }
   const events: Array<[string, unknown]> = [
     ['message_start', { type: 'message_start', message }],
     ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
-    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: STUB_REPLY } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }],
     ['content_block_stop', { type: 'content_block_stop', index: 0 }],
     ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
     ['message_stop', { type: 'message_stop' }],
@@ -56,6 +56,8 @@ function reply(model: string, stream: boolean): Response {
 export interface StubAnthropicApiOptions {
   /** How long to hold the reply to a Messages request, by its body. */
   replyDelayMs?: (body: string) => number;
+  /** The reply to a Messages request, by its body. `STUB_REPLY` when absent or `undefined`. */
+  replyText?: (body: string) => string | undefined;
 }
 
 /** Listens on loopback on a free port. */
@@ -73,7 +75,7 @@ export function startStubAnthropicApi(options: StubAnthropicApiOptions = {}): St
       const parsed = JSON.parse(body) as { model: string; stream?: boolean };
       const delayMs = options.replyDelayMs?.(body) ?? 0;
       if (delayMs > 0) await Bun.sleep(delayMs);
-      return reply(parsed.model, parsed.stream === true);
+      return reply(parsed.model, parsed.stream === true, options.replyText?.(body) ?? STUB_REPLY);
     },
   });
   return {
