@@ -21,7 +21,6 @@ import { CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { rootLogger } from '../../lib/logger.js';
 import { resolveSpawnUsername } from '../resolve-spawn-username.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
-import type { SessionManager } from '../session-manager.js';
 import type { CurrentConversation } from '../agents/current-conversation.js';
 
 describe('SessionPauseResumeService: the current conversation', () => {
@@ -195,9 +194,10 @@ describe('SessionPauseResumeService: the current conversation', () => {
     };
     manager.setWebSocketCallbacks({
       notifySessionPaused: () => events.push('told'),
+      notifySessionDeleted: () => {},
       stopWorkerWatching: () => {},
       broadcastToApp: () => {},
-    } as unknown as Parameters<SessionManager['setWebSocketCallbacks']>[0]);
+    });
 
     await manager.pauseSession(sessionId);
 

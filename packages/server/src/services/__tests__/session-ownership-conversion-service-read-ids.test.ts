@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
-import { buildPersistedAgentWorker, buildPersistedWorktreeSession } from '../../__tests__/utils/build-test-data.js';
+import { buildPersistedAgentWorker, buildPersistedWorktreeSession, buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
   SessionOwnershipConversionService,
@@ -121,10 +121,11 @@ describe('SessionOwnershipConversionService: the conversation read, when the con
   const convert = (conversion: SessionOwnershipConversionService) =>
     conversion.convert(SID, { id: PREV, username: 'alice' });
 
-  type Failing = 'readSnapshot' | 'a worker was added' | 'the carry';
+  type Failing = 'the snapshot read' | 'a worker was added' | 'the carry';
 
   async function failingAt(point: Failing, overrides: Partial<SessionOwnershipConversionDeps> = {}) {
     let paused = false;
+    let snapshotReadFailed = false;
     const conversion = service({
       ...overrides,
       ...(point === 'a worker was added'
@@ -148,16 +149,26 @@ describe('SessionOwnershipConversionService: the conversation read, when the con
             },
           }
         : {}),
+      ...(point === 'the snapshot read'
+        ? {
+            isSessionLive: () => !paused,
+            pauseSession: async () => {
+              paused = true;
+              // The first query after the pause is the snapshot's.
+              spyOn(getDatabase(), 'selectFrom').mockImplementationOnce(() => {
+                snapshotReadFailed = true;
+                throw new Error('snapshot failed');
+              });
+              return { paused: true };
+            },
+          }
+        : {}),
     });
-    if (point === 'readSnapshot') {
-      spyOn(conversion as unknown as { readSnapshot: () => Promise<never> }, 'readSnapshot').mockRejectedValue(
-        new Error('snapshot failed'),
-      );
-    }
     await expect(convert(conversion)).rejects.toThrow();
+    expect(snapshotReadFailed).toBe(point === 'the snapshot read');
   }
 
-  it.each(['readSnapshot', 'a worker was added', 'the carry'] as const)(
+  it.each(['the snapshot read', 'a worker was added', 'the carry'] as const)(
     'stores the id it read, before the resume, when %s fails',
     async (point) => {
       await store({ w1: 'stored-1' });
@@ -254,16 +265,17 @@ describe('SessionOwnershipConversionService: the conversation read, when the con
     read = { w1: 'b', w2: 'a' };
     let given: Array<[string, string | null, string | undefined]> = [];
 
-    await convert(
+    const result = await convert(
       service({
         carryOverConversations: async (input) => {
           given = input.workers.map((w) => [w.id, w.sdkSessionId, w.liveSessionId]);
           return { sdkSessionIds: new Map(Object.entries(read)), remove: async () => {}, keep: async () => {} };
         },
-        resumeSession: async () => ({ session: { id: SID } as never }),
+        resumeSession: async () => ({ session: buildWorktreeSession({ id: SID }) }),
       }),
     );
 
+    expect(result.outcome).toBe('converted');
     expect(given).toEqual([['w1', 'a', 'b'], ['w2', 'b', 'a']]);
     expect(await storedIds()).toEqual({ w1: 'b', w2: 'a' });
   });

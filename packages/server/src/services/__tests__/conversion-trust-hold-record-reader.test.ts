@@ -4,7 +4,6 @@
  */
 import {
   installConversionHoldHarness,
-  h,
   resumed,
   held,
   rowsOf,
@@ -17,9 +16,9 @@ import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as elevation from '../privilege-elevation.js';
 import { SCRIPT_END_MARKER } from '../claude-conversation-tip.js';
 import { rootLogger } from '../../lib/logger.js';
-import type { ConversionTrustHoldSeams } from '../conversion-trust-hold.js';
 
 const READER_WARNING = "Could not read the CLI's session records";
+const REAL_RUN_AS_USER = elevation.runAsUser;
 
 /** What the record script prints for a CLI that is the PTY's root process. */
 function printedRecord(command: string): string {
@@ -29,19 +28,19 @@ function printedRecord(command: string): string {
 }
 
 describe('holding the completion message with the default record reader', () => {
-  installConversionHoldHarness();
+  installConversionHoldHarness({ defaultRecordReader: true });
 
   let readable: boolean;
   let reads: number;
   let runs: ReturnType<typeof spyOn<typeof elevation, 'runAsUser'>>;
 
   beforeEach(() => {
-    // The harness always injects a reader; take it out so that the default one is used.
-    const holds = h.manager['conversionHolds'] as unknown as { deps: ConversionTrustHoldSeams };
-    delete holds.deps.readLive;
     readable = true;
     reads = 0;
+    expect(elevation.runAsUser).toBe(REAL_RUN_AS_USER);
     runs = spyOn(elevation, 'runAsUser').mockImplementation(async (opts) => {
+      // Only the record script is answered here; any other caller gets the real runner.
+      if (!opts.command.includes('awk -v r=')) return REAL_RUN_AS_USER(opts);
       reads++;
       return {
         stdout: readable ? printedRecord(opts.command) : '',
@@ -55,6 +54,7 @@ describe('holding the completion message with the default record reader', () => 
 
   afterEach(() => {
     runs.mockRestore();
+    expect(elevation.runAsUser).toBe(REAL_RUN_AS_USER);
   });
 
   it('delivers once the record it reads is live', async () => {
@@ -63,7 +63,8 @@ describe('holding the completion message with the default record reader', () => 
     await until(async () => (await rowsOf(session.id)).length === 0);
     expect(typed(pty, from)[0]).toContain('CONVERSION-NOTICE');
     expect(reads).toBeGreaterThan(0);
-    expect(runs.mock.calls[0]![0]).toMatchObject({ username: 'shared1', timeoutMs: 30_000 });
+    const recordRead = runs.mock.calls.find(([opts]) => opts.command.includes('awk -v r='));
+    expect(recordRead?.[0]).toMatchObject({ username: 'shared1', timeoutMs: 30_000 });
   });
 
   it('warns once about a read that keeps failing', async () => {

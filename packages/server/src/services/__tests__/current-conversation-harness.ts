@@ -114,8 +114,15 @@ export async function settled(manager: SessionManager, sessionId: string) {
   while (manager.hasSessionSaveEntry(sessionId)) await Bun.sleep(1);
 }
 
-export const agentWorker = (manager: SessionManager, sessionId: string, workerId: string) =>
-  manager['sessions'].get(sessionId)!.workers.get(workerId) as InternalAgentWorker & { claudeConfigDir?: string };
+export function agentWorker(
+  manager: SessionManager,
+  sessionId: string,
+  workerId: string,
+): InternalAgentWorker & { claudeConfigDir?: string } {
+  const worker = manager.getWorker(sessionId, workerId);
+  if (!worker || worker.type !== 'agent') throw new Error('no agent worker');
+  return worker;
+}
 
 export async function savedId(sessionId: string, workerId: string) {
   const row = await h.sessionRepository.findById(sessionId);

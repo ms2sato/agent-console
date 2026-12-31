@@ -104,7 +104,7 @@ export const readLive = mock<NonNullable<ConversionTrustHoldSeams['readLive']>>(
 export const beforeClose: Array<() => Promise<unknown>> = [];
 
 /** Set up and tear down a manager for each test of the calling suite. */
-export function installConversionHoldHarness(): void {
+export function installConversionHoldHarness(options: { defaultRecordReader?: boolean } = {}): void {
   beforeEach(async () => {
     await closeDatabase();
     setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
@@ -163,7 +163,13 @@ export function installConversionHoldHarness(): void {
       // As in production, a terminal that is ready is quiet enough to type into: the settle above stands for the
       // production one, which exceeds the gate's quiet time.
       notificationIdleGate: { quietMs: 0, answerQuietMs: 0 },
-      conversionTrustHold: { canLook, readConfigDir, readLive, quietMs: QUIET_MS, submitSettleMs: 200 },
+      conversionTrustHold: {
+        canLook,
+        readConfigDir,
+        readLive: options.defaultRecordReader ? undefined : readLive,
+        quietMs: QUIET_MS,
+        submitSettleMs: 200,
+      },
     });
   });
 
