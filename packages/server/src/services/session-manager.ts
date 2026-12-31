@@ -82,6 +82,7 @@ import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
 import { StartupQuestionTodo } from './startup-question-todo.js';
+import { AgentWaitingLog } from './agent-waiting-log.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
 import { msUntilReady, underFloor, type ReadinessRule } from './worker-readiness.js';
 import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS, NOTIFICATION_ENTER_DEFAULTS } from './pause-disposition.js';
@@ -595,6 +596,7 @@ export class SessionManager {
   private webSocketCallbacks: WebSocketCallbacks | null = null;
   private readonly conversionHolds: ConversionTrustHolds | null;
   private readonly startupQuestionTodo: StartupQuestionTodo;
+  private readonly agentWaitingLog: AgentWaitingLog;
   private workerManager: WorkerManager;
   private workerLifecycleManager: WorkerLifecycleManager;
   private embeddedAgentWorkerService: EmbeddedAgentWorkerService;
@@ -846,6 +848,12 @@ export class SessionManager {
       isConversionHeld: (sessionId, workerId) => this.conversionHolds?.isHeld(sessionId, workerId) ?? false,
       broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
     });
+    this.agentWaitingLog = new AgentWaitingLog({
+      getAgentId: (sessionId, workerId) => {
+        const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+        return worker?.type === 'agent' ? worker.agentId : undefined;
+      },
+    });
 
     this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.idleGate = { ...NOTIFICATION_IDLE_GATE_DEFAULTS, ...options.notificationIdleGate };
@@ -908,9 +916,18 @@ export class SessionManager {
         state,
         worker?.type === 'agent' && (worker.activityDetector?.isStartupQuestion() ?? false),
       );
+      this.agentWaitingLog.observe(
+        sessionId,
+        workerId,
+        state,
+        () => worker?.type === 'agent' && (worker.activityDetector?.isStartupQuestion() ?? false),
+      );
       this.globalActivityCallback?.(sessionId, workerId, state);
     });
-    this.workerManager.setOnPtyDetached((workerId) => this.startupQuestionTodo.cancel(workerId));
+    this.workerManager.setOnPtyDetached((workerId) => {
+      this.startupQuestionTodo.cancel(workerId);
+      this.agentWaitingLog.cancel(workerId);
+    });
     // A terminal that attached may be able to take what waited for it.
     this.workerManager.setOnPtyAttached((sessionId, workerId) => this.onPtyAttached(sessionId, workerId));
 
@@ -3490,6 +3507,7 @@ export class SessionManager {
     this.currentConversationPoll.stop();
     this.workerManager.markServerShuttingDown();
     this.startupQuestionTodo.dispose();
+    this.agentWaitingLog.dispose();
     this.disposeConversionHolds();
     this.disposeNotificationOutbox();
     this.cancelReadinessWaits();

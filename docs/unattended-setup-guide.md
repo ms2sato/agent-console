@@ -108,6 +108,8 @@ Write the server's log to a place where a pattern can raise an alarm.
 |---|---|
 | `Bootstrap: config rejected` | The config was not applied at all |
 | `event: "agent_worker_exited"` | An agent ended although nobody stopped it. Match the `event` only: after a kill, `signal` is `null` and `exitCode` is 137. The server does not start it again by itself yet ([#2571](https://github.com/ms2sato/agent-console/issues/2571)) |
+| `event: "agent_worker_waiting"` | An agent has been waiting for a person (a permission prompt or a question) for 5 minutes; the line repeats every further 5 minutes. Answer it in the session's terminal. `startupQuestion: true` marks a question asked at start-up. The line follows what the server reads on the screen, so an agent without prompt patterns, or one stopped for another reason such as an expired sign-in, does not give it |
+| `event: "agent_worker_waiting_ended"` | A wait that was reported is over: `ended` says whether the agent's state changed (`state-changed`) or its terminal ended (`terminal-ended`). It is an info line, so the log level must include info |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
