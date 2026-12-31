@@ -1197,7 +1197,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'terminal agent the text is typed and the Enter follows); `queued` means it is stored and AgentConsole ' +
         'delivers it when the worker can take it; `paused` means it is stored until someone resumes the session. ' +
         'Do not send a `queued` or `paused` message again. A second message to a terminal agent whose earlier ' +
-        'one still waits for its Enter is `queued`. An error means nothing is stored and sending again is safe.',
+        'one still waits for its Enter is `queued`. A delivery error means the notification was neither accepted nor stored for later, so sending again is safe.',
       {
         toSessionId: z.string().describe('Target session ID'),
         toWorkerId: z.string().optional().describe(

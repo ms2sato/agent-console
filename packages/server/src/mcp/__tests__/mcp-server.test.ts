@@ -447,6 +447,7 @@ const RUN_PROCESS_INLINE_WINDOW_MS = 1500;
 describe('MCP Server Tools', () => {
   let app: Hono;
   let sessionManager: SessionManager;
+  let sessionRepositoryForManager: JsonSessionRepository;
   let agentManager: AgentManager;
   let repositoryManager: RepositoryManager;
   let timerManager: TimerManager;
@@ -536,6 +537,39 @@ describe('MCP Server Tools', () => {
     mcpSessionId = await initializeMcp(app, initializeHeaders);
   }
 
+  /** The SessionManager under test; `beforeEach` builds it, and a test may rebuild it with overrides. */
+  function createSessionManager(
+    overrides: Partial<Parameters<typeof SessionManager.create>[0]> = {},
+  ): Promise<SessionManager> {
+    return SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
+      deferredNotificationRepository: deferredRepository,
+      // Resolve the agent-worker output-quiet gate immediately so the resume
+      // digest does not wait on real output/settle timers.
+      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 50 },
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      sessionRepository: sessionRepositoryForManager,
+      jobQueue: testJobQueue,
+      agentManager,
+      annotationService,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      runAsUserImpl: fakeRunAsUserAlwaysSuccess,
+      spawnAsUserFn: fakeEmbeddedSpawn.fn,
+      repositoryLookup: repositoryLookupFromSlug(async (id: string) => repositoryManager?.getRepositorySlug(id)),
+      repositoryEnvLookup: {
+        getRepositoryInfo: (id: string) => {
+          const r = repositoryManager?.getRepository(id);
+          return r ? { name: r.name, path: r.path, envVars: r.envVars } : undefined;
+        },
+        getWorktreeIndexNumber: async () => 0,
+      },
+      embeddedAgentManager: testEmbeddedAgentManagerStub,
+      usernameLookup: { getUsername: (userId: string) => TEST_USERNAMES_BY_ID[userId] ?? null },
+      ...overrides,
+    });
+  }
+
   beforeEach(async () => {
     await closeDatabase();
 
@@ -619,32 +653,8 @@ describe('MCP Server Tools', () => {
     deferredRepository = new InMemoryDeferredRepository();
 
     // Create SessionManager directly
-    sessionManager = await SessionManager.create({
-      notificationEnter: TEST_NOTIFICATION_ENTER,
-      deferredNotificationRepository: deferredRepository,
-      // Resolve the agent-worker output-quiet gate immediately so the resume
-      // digest does not wait on real output/settle timers.
-      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 50 },
-      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
-      pathExists: async () => true,
-      sessionRepository,
-      jobQueue: testJobQueue,
-      agentManager,
-      annotationService,
-      mcpTokenRegistry: new McpTokenRegistry(),
-      runAsUserImpl: fakeRunAsUserAlwaysSuccess,
-      spawnAsUserFn: fakeEmbeddedSpawn.fn,
-      repositoryLookup: repositoryLookupFromSlug(async (id: string) => repositoryManager?.getRepositorySlug(id)),
-      repositoryEnvLookup: {
-        getRepositoryInfo: (id: string) => {
-          const r = repositoryManager?.getRepository(id);
-          return r ? { name: r.name, path: r.path, envVars: r.envVars } : undefined;
-        },
-        getWorktreeIndexNumber: async () => 0,
-      },
-      embeddedAgentManager: testEmbeddedAgentManagerStub,
-      usernameLookup: { getUsername: (userId: string) => TEST_USERNAMES_BY_ID[userId] ?? null },
-    });
+    sessionRepositoryForManager = sessionRepository;
+    sessionManager = await createSessionManager();
 
     // Create RepositoryManager (initially empty). Tests that create worktree
     // sessions via sessionManager must call `registerRepoForTests('repo-1')`
@@ -3032,6 +3042,11 @@ describe('MCP Server Tools', () => {
     // No pending Enter or outbox timer may reach the next test.
     afterEach(() => sessionManager.disposeNotificationOutbox());
 
+    async function rebuildSessionManager(overrides: Parameters<typeof createSessionManager>[0]) {
+      sessionManager = await createSessionManager(overrides);
+      await remountMcpApp();
+    }
+
     async function createTarget(options: { embedded?: true } = {}) {
       const ptyIndex = ptyFactory.instances.length;
       const session = await sessionManager.createSession(
@@ -3078,7 +3093,7 @@ describe('MCP Server Tools', () => {
 
     it('a second message while the first waits for its Enter: queued, not typed', async () => {
       // The terminal prints nothing, so the first Enter cannot arrive during the test.
-      (sessionManager as unknown as { enterTiming: { noEchoMs: number } }).enterTiming = { noEchoMs: 60_000 };
+      await rebuildSessionManager({ notificationEnter: { noEchoMs: 60_000 } });
       const target = await createTarget();
       await send(target);
       expect(target.pty.writtenData).not.toContain('\r');
@@ -3123,15 +3138,14 @@ describe('MCP Server Tools', () => {
       expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
     });
 
+    // The seam's own answer for a held worker is covered in session-manager-conversion-hold.test.ts.
     it('a held worker: queued', async () => {
       const target = await createTarget();
-      const holds = (sessionManager as unknown as { conversionHolds: { storesNotifications: () => boolean } }).conversionHolds;
-      spyOn(holds, 'storesNotifications').mockReturnValue(true);
+      spyOn(sessionManager, 'deliverWorkerNotification').mockResolvedValue({ ok: true, deferred: 'held' });
 
       const response = await send(target);
 
       expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
-      expect(typedInto(target.pty)).toBe(0);
     });
 
     it('a session whose pause is in flight: paused', async () => {
@@ -3168,11 +3182,11 @@ describe('MCP Server Tools', () => {
     });
 
     it('a terminal agent with no terminal and no outbox: an error, nothing stored', async () => {
+      // Without a notification store there is no outbox: nothing records the notice.
+      await rebuildSessionManager({ deferredNotificationRepository: undefined });
       const target = await createTarget();
       target.pty.simulateExit(0);
       await waitFor(() => (sessionManager.getWorker(target.session.id, target.worker.id) as { pty: unknown }).pty === null);
-      // As a manager built without a notification store: nothing records the notice.
-      (sessionManager as unknown as { notificationOutbox: null }).notificationOutbox = null;
 
       const response = await send(target);
 
