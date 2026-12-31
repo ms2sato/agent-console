@@ -21,10 +21,8 @@
  * NOT an entry point (`test-trigger.md`'s "Exceptions to the reachability
  * rule"): it has no top-level entry-point guard and no `main()`, and
  * running it directly does nothing. It is a shared library, reachable
- * through its consumer, `check-mcp-pause-resume.ts`.
- *
- * Deliberately NOT wired into `check-webhook-issue-label-routing.ts` --
- * that migration is tracked separately as Issue #2317.
+ * through its consumers, among them `check-mcp-pause-resume.ts` and
+ * `check-webhook-issue-label-routing.ts`.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
