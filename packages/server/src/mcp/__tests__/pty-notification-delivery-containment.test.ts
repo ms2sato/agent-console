@@ -1,10 +1,91 @@
 import { describe, it, expect } from 'bun:test';
-import * as fs from 'fs';
-import * as path from 'path';
+import ts from 'typescript';
+import { readServerSourceFiles } from '../../__tests__/utils/server-source-files.js';
+
+const BUILD_FUNCTION = 'buildPtyNotificationText';
+
+function calleeName(call: ts.CallExpression): string | undefined {
+  if (ts.isPropertyAccessExpression(call.expression)) return call.expression.name.text;
+  return ts.isIdentifier(call.expression) ? call.expression.text : undefined;
+}
+
+function isUserMessageSend(call: ts.CallExpression): boolean {
+  const name = calleeName(call);
+  if (name === 'sendEmbeddedAgentUserMessage') return true;
+  return name === 'sendUserMessage' && ts.isPropertyAccessExpression(call.expression);
+}
+
+function someNode(node: ts.Node, match: (candidate: ts.Node) => boolean): boolean {
+  return match(node) || (ts.forEachChild(node, (child) => someNode(child, match) || undefined) ?? false);
+}
+
+function callsBuild(node: ts.Node): boolean {
+  return someNode(node, (n) => ts.isCallExpression(n) && calleeName(n) === BUILD_FUNCTION);
+}
+
+/** A property name (`a.text`, `{ text: x }`) is not a reference to a variable called `text`. */
+function isVariableReference(node: ts.Node): node is ts.Identifier {
+  if (!ts.isIdentifier(node)) return false;
+  const parent = node.parent;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  return !(ts.isPropertyAssignment(parent) && parent.name === node);
+}
+
+/** Whether `name`, as seen from `from`, is a variable of an enclosing scope made from the build function. */
+function isBoundFromBuild(name: string, from: ts.Node): boolean {
+  for (let scope: ts.Node | undefined = from.parent; scope; scope = scope.parent) {
+    if (!ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isModuleBlock(scope) && !ts.isCaseOrDefaultClause(scope)) {
+      continue;
+    }
+    for (const statement of scope.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+          return declaration.initializer !== undefined && callsBuild(declaration.initializer);
+        }
+      }
+    }
+  }
+  return false;
+}
 
 /**
- * Containment test (Issue #1351, grep-based -- modeled on
- * mcp-auth.test.ts's `McpCallerIdentity containment` block). Guards the
+ * Lines of the user-message sends that carry notification text: the innermost enclosing function
+ * (nested callbacks included) builds it, or an argument is the build call or a variable made from it
+ * in an enclosing scope.
+ *
+ * Limits, not detected: text built in one function and passed as a parameter into another function
+ * that sends it; text assigned after its declaration (`let t; t = build()`) and sent from a nested
+ * callback; and text bound by destructuring (`const { text } = build...`) and sent from a nested
+ * callback.
+ */
+function findNotificationSentAsUserMessage(fileName: string, text: string): number[] {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const lines: number[] = [];
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && isUserMessageSend(node)) {
+      let enclosing: ts.Node | undefined = node.parent;
+      while (enclosing && !ts.isFunctionLike(enclosing)) enclosing = enclosing.parent;
+
+      const sendsBuiltText = node.arguments.some(
+        (argument) =>
+          callsBuild(argument) ||
+          someNode(argument, (n) => isVariableReference(n) && isBoundFromBuild(n.text, node)),
+      );
+      if (sendsBuiltText || (enclosing !== undefined && callsBuild(enclosing))) {
+        lines.push(source.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(source);
+  return lines;
+}
+
+/**
+ * Containment test (Issue #1351, over the parsed source). Guards the
  * structural migration this Issue performed: composing a PTY notification
  * via `buildPtyNotificationText` and then handing the result to a plain
  * `sendUserMessage`/`sendEmbeddedAgentUserMessage` call is exactly the
@@ -19,49 +100,46 @@ import * as path from 'path';
  * marker. `pty-notification.ts` itself is excluded because it's the
  * function's own defining file.
  */
-describe('PTY-notification-to-plain-user-message containment (Issue #1351, grep-based)', () => {
-  const SERVER_SRC = path.resolve(__dirname, '../..');
+describe('PTY-notification-to-plain-user-message containment (Issue #1351, source check)', () => {
+  const ALLOWED_FILES = new Set(['services/embedded-agent-worker-service.ts', 'lib/pty-notification.ts']);
 
-  const ALLOWED_FILES = new Set([
-    path.join('services', 'embedded-agent-worker-service.ts'),
-    path.join('lib', 'pty-notification.ts'),
-  ]);
+  it('no file outside the notification method itself sends buildPtyNotificationText output as a user message', async () => {
+    const files = await readServerSourceFiles(['services/session-manager.ts', 'mcp/mcp-server.ts']);
 
-  function walkFiles(dir: string, acc: string[] = []): string[] {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return acc;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === '__tests__') continue;
-        if (entry.name === 'node_modules') continue;
-        walkFiles(fullPath, acc);
-      } else if (entry.isFile() && /\.ts$/.test(entry.name)) {
-        acc.push(fullPath);
-      }
-    }
-    return acc;
-  }
-
-  it('no file outside the notification method itself combines buildPtyNotificationText with a plain user-message send', () => {
-    const buildTextPattern = /\bbuildPtyNotificationText\b/;
-    const sendPattern = /\.sendUserMessage\(|\bsendEmbeddedAgentUserMessage\(/;
-
-    const offenders: string[] = [];
-    for (const file of walkFiles(SERVER_SRC)) {
-      const relative = path.relative(SERVER_SRC, file);
-      if (ALLOWED_FILES.has(relative)) continue;
-      const content = fs.readFileSync(file, 'utf-8');
-      if (buildTextPattern.test(content) && sendPattern.test(content)) {
-        offenders.push(relative);
-      }
-    }
+    const offenders = files
+      .filter((file) => !ALLOWED_FILES.has(file.path))
+      .flatMap((file) => findNotificationSentAsUserMessage(file.path, file.text).map((line) => `${file.path}:${line}`));
 
     expect(offenders).toEqual([]);
+  });
+
+  describe('detector', () => {
+    const detect = (text: string) => findNotificationSentAsUserMessage('fixture.ts', text);
+
+    it('reports a send in the function that builds the text, including from a nested callback', () => {
+      expect(detect('function f() { log(buildPtyNotificationText(p)); s.sendUserMessage(other); }')).toEqual([1]);
+      expect(
+        detect('async function f() { const t = buildPtyNotificationText(p); await m.sendEmbeddedAgentUserMessage(a, b, t); }'),
+      ).toEqual([1]);
+      expect(
+        detect('function f() {\n  queue(() => w(buildPtyNotificationText(p)));\n  s.sendUserMessage(x);\n}'),
+      ).toEqual([3]);
+    });
+
+    it('reports a send of a const made from the text in an enclosing scope', () => {
+      expect(detect('const t = buildPtyNotificationText(p); const go = () => s.sendUserMessage(t);')).toEqual([1]);
+      expect(detect('const t = buildPtyNotificationText(p); function go() { s.sendUserMessage({ t }); }')).toEqual([1]);
+      expect(detect('s.sendUserMessage(buildPtyNotificationText(p));')).toEqual([1]);
+    });
+
+    it('does not report building and sending in separate functions', () => {
+      expect(
+        detect('function a() { w(buildPtyNotificationText(p)); }\nfunction b() { s.sendUserMessage(x); }'),
+      ).toEqual([]);
+      expect(
+        detect('const t = buildPtyNotificationText(p);\nfunction b() { s.sendUserMessage(message.t); }'),
+      ).toEqual([]);
+    });
   });
 });
 
@@ -91,89 +169,28 @@ describe('PTY-notification-to-plain-user-message containment (Issue #1351, grep-
  * caller set against a fixed expected list catches ANY new direct caller,
  * which is the actual invariant R1 wants enforced.
  */
-describe('writePtyNotification direct-caller exact-set (Issue #1574, R1, grep-based)', () => {
-  const SERVER_SRC = path.resolve(__dirname, '../..');
-  const DEFINING_FILE = path.join('lib', 'pty-notification.ts');
+describe('writePtyNotification direct-caller exact-set (Issue #1574, R1, source check)', () => {
+  const DEFINING_FILE = 'lib/pty-notification.ts';
   // The seam's own implementation (SessionManager.deliverWorkerNotification's
   // PTY-backed branch) -- "outside the seam's own implementation" is the
   // scope this exact-set governs, so this file is excluded the same way
   // DEFINING_FILE is, not counted as a fifth expected entry.
-  const SEAM_FILE = path.join('services', 'session-manager.ts');
+  const SEAM_FILE = 'services/session-manager.ts';
 
   // `services/conversion-trust-hold.ts` releases what was stored for a held
   // worker. It has to write directly: the seam stores whatever arrives for a
   // held worker, so a release through it would store the digest again instead
   // of typing it.
-  const EXPECTED_DIRECT_CALLERS = [
-    path.join('services', 'conversion-trust-hold.ts'),
-  ];
-
-  /**
-   * Runs the real-fs directory walk in a FRESH subprocess rather than this
-   * test process's own `fs` module. Other test files in the same `bun test`
-   * run mock `fs`/`node:fs` process-globally via `mock.module` (see
-   * `__tests__/utils/mock-fs-helper.ts`), and `mock.module` is permanent for
-   * the life of the process (bun:test has no unmock) -- so a plain
-   * `fs.readdirSync` here would silently walk memfs's (emptied-by-cleanup)
-   * virtual filesystem instead of the real repo tree whenever this file runs
-   * after any memfs-using suite in the full `bun test` invocation, producing
-   * a vacuous empty `actual` list rather than a thrown error. Spawning a
-   * subprocess sidesteps the mock entirely, mirroring
-   * `build-output.test.ts`'s `inspectDist` probe (same rationale, same
-   * `Bun.spawn(['bun', '-e', ...])` shape).
-   */
-  async function findDirectCallers(serverSrc: string, excluded: string[]): Promise<string[]> {
-    const probe = `
-      const fs = require('fs');
-      const path = require('path');
-      const SERVER_SRC = ${JSON.stringify(serverSrc)};
-      const EXCLUDED = new Set(${JSON.stringify(excluded)});
-      function walkFiles(dir, acc) {
-        acc = acc || [];
-        let entries;
-        try {
-          entries = fs.readdirSync(dir, { withFileTypes: true });
-        } catch {
-          return acc;
-        }
-        for (const entry of entries) {
-          const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            if (entry.name === '__tests__') continue;
-            if (entry.name === 'node_modules') continue;
-            walkFiles(fullPath, acc);
-          } else if (entry.isFile() && /\\.ts$/.test(entry.name)) {
-            acc.push(fullPath);
-          }
-        }
-        return acc;
-      }
-      const callPattern = /\\bwritePtyNotification\\(/;
-      const actual = [];
-      for (const file of walkFiles(SERVER_SRC)) {
-        const relative = path.relative(SERVER_SRC, file);
-        if (EXCLUDED.has(relative)) continue;
-        const content = fs.readFileSync(file, 'utf-8');
-        if (callPattern.test(content)) {
-          actual.push(relative);
-        }
-      }
-      actual.sort();
-      process.stdout.write(JSON.stringify(actual));
-    `;
-    const proc = Bun.spawn(['bun', '-e', probe], { stdout: 'pipe', stderr: 'pipe' });
-    const exitCode = await proc.exited;
-    const stdout = await new Response(proc.stdout).text();
-    if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
-      throw new Error(`findDirectCallers probe failed (exit ${exitCode}): ${stderr}`);
-    }
-    return JSON.parse(stdout) as string[];
-  }
+  const EXPECTED_DIRECT_CALLERS = ['services/conversion-trust-hold.ts'];
 
   it('the full set of direct writePtyNotification callers outside its own defining file is EXACTLY the one file that must bypass the seam -- no more, no fewer', async () => {
     const expected = [...EXPECTED_DIRECT_CALLERS].sort();
-    const actual = await findDirectCallers(SERVER_SRC, [DEFINING_FILE, SEAM_FILE]);
+    const files = await readServerSourceFiles([DEFINING_FILE, SEAM_FILE, ...EXPECTED_DIRECT_CALLERS]);
+    const actual = files
+      .filter((file) => file.path !== DEFINING_FILE && file.path !== SEAM_FILE)
+      .filter((file) => /\bwritePtyNotification\(/.test(file.text))
+      .map((file) => file.path)
+      .sort();
 
     expect(actual).toEqual(expected);
   });
