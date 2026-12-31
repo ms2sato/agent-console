@@ -626,7 +626,7 @@ A worktree/session created with an embedded-agent worker and a non-empty `initia
 
 The CLI also sends a `result` for work the person did not ask for, such as its reply to a finished or stopped background task. `SdkEngine` sends every message with a fresh `uuid` and keeps the ones sent for the pending turn (the message, and an injected `/compact`). A `result` is another's, and ends nothing, when its `user_message_uuid` is present and not one of those (also after a cancel), or when it has none, its `origin.kind` is `task-notification` and no cancel was asked for the turn. Neither half works alone: a message the CLI folds into a task's reply gets one `result` with the task origin and our `uuid`, and an error `result` may carry no `uuid`.
 
-After ignoring a result the engine waits 30 s for any further SDK message. The CLI sends `system:init` before it calls the API for its next turn, so this silence means it has nothing more to send, not that it is slow. The turn then ends, with "The agent did not answer this message. Send it again." if no output followed an ignored result. `cancel()` leaves the wait running, because an idle CLI answers `interrupt()` with nothing.
+After ignoring a result the engine waits 30 s for any further SDK message. The CLI sends `system:init` before it calls the API for its next turn, so this silence means it has nothing more to send, not that it is slow. The turn then ends with "The agent sent no end for this turn. If its answer is not shown above, send the message again.", or with "turn canceled" when a cancel was asked for. `cancel()` leaves the wait running, because an idle CLI answers `interrupt()` with nothing.
 
 Measured with Claude Code 2.1.358 and a stub API (`scripts/smoke/check-claude-sdk-background-result.ts`); 2.1.238 is not measured with this rule.
 
@@ -634,7 +634,9 @@ Known limits:
 - The text of a task's reply is shown under the turn in flight.
 - A turn the CLI starts by itself is shown while the agent is idle (#2627).
 - Cancel stops only what the CLI is running: a cancelled message that was still queued can be answered, and its text is shown under the turn in flight (#2627).
-- A CLI that sends no `user_message_uuid` and folds a message into a task's reply leaves the turn to the 30 s wait, which then reports no answer although one was shown.
+- A CLI that sends no `user_message_uuid` and folds a message into a task's reply leaves the turn to the 30 s wait, which then ends it with that error below the answer.
+
+A compaction booked in a turn the wait ended stays booked and runs at the end of the next turn; a cancel discards it.
 
 ## WebSocket & client protocol
 

@@ -8,12 +8,15 @@ import { describe, it, expect, afterEach, spyOn } from 'bun:test';
 import type { EmbeddedAgentEvent, EmbeddedAgentServerOnlyEvent } from '@agent-console/shared';
 import type { Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { SdkEngine, type SdkEngineDeps } from '../sdk-engine.js';
+import * as attachmentContent from '../attachment-content.js';
 
 /** Long enough that a timer never fires between two fed messages. */
 const SILENCE_MS = 200;
 const pastSilence = () => Bun.sleep(SILENCE_MS * 2);
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-const NO_ANSWER = 'turn-error:The agent did not answer this message. Send it again.';
+const NO_END =
+  'turn-error:The agent sent no end for this turn. If its answer is not shown above, send the message again.';
+const CANCELED = 'turn-error:turn canceled';
 
 const asMessage = (value: Record<string, unknown>): SDKMessage => value as unknown as SDKMessage;
 
@@ -397,7 +400,7 @@ describe('SdkEngine — cancel and another result', () => {
     expect(h.timeline.slice(h.timeline.indexOf('settled:t1') + 1)).toEqual([
       'state:active',
       '> canceled-message-result',
-      NO_ANSWER,
+      CANCELED,
       ...settled('t2'),
     ]);
   });
@@ -411,29 +414,11 @@ describe('SdkEngine — the silence timer after an ignored result', () => {
     return h;
   }
 
-  it('fires with no output since: turn-error, idle, settled', async () => {
+  it('fires: turn-error, idle, settled', async () => {
     const h = await ignored();
     await pastSilence();
 
-    expect(h.timeline).toEqual(['state:active', '> task-result', NO_ANSWER, ...settled('t1')]);
-  });
-
-  it('fires with output since: idle and settled, no turn-error', async () => {
-    const h = await ignored();
-    await h.feed('delta', delta('TEXT'));
-    await h.feed('stop', stop());
-    await h.feed('task-result', result(TASK));
-    await pastSilence();
-
-    expect(h.timeline).toEqual([
-      'state:active',
-      '> task-result',
-      '> delta',
-      '> stop',
-      'assistant:TEXT',
-      '> task-result',
-      ...settled('t1'),
-    ]);
+    expect(h.timeline).toEqual(['state:active', '> task-result', NO_END, ...settled('t1')]);
   });
 
   it('is canceled by any later message and not re-armed', async () => {
@@ -444,12 +429,36 @@ describe('SdkEngine — the silence timer after an ignored result', () => {
     expect(h.timeline).toEqual(['state:active', '> task-result', '> init']);
   });
 
-  it('stays armed through cancel()', async () => {
+  it("stays armed through cancel(), and then reports 'turn canceled'", async () => {
     const h = await ignored();
     h.engine.cancel();
     await pastSilence();
 
-    expect(h.timeline).toEqual(['state:active', '> task-result', NO_ANSWER, ...settled('t1')]);
+    expect(h.timeline).toEqual(['state:active', '> task-result', CANCELED, ...settled('t1')]);
+  });
+
+  it.each([
+    ['before the next turn is sent', false],
+    ['after the next turn is sent', true],
+  ])('sends nothing for a turn it ended while its attachments resolved, %s', async (_when, nextSentFirst) => {
+    let release = () => {};
+    const resolving = spyOn(attachmentContent, 'resolveImageAttachments').mockImplementation(
+      () => new Promise((resolve) => (release = () => resolve([]))),
+    );
+    try {
+      const h = harness({ silenceTimeoutMs: SILENCE_MS });
+      void h.engine.runTurn('t1', 't1', [{ path: '/nonexistent/a.png', mimeType: 'image/png' }]);
+      await h.feed('task-result', result(TASK));
+      await pastSilence();
+      if (nextSentFirst) await h.send('t2');
+      release();
+      await flush();
+      if (!nextSentFirst) await h.send('t2');
+
+      expect(h.pushed.map((m) => m.message.content)).toEqual(['t2']);
+    } finally {
+      resolving.mockRestore();
+    }
   });
 
   it('never fires after the turn settled', async () => {

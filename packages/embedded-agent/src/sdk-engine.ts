@@ -285,12 +285,6 @@ export function createSdkTodoWriteTool() {
   });
 }
 
-/** Text, a tool call or a tool result: something the pending turn shows. */
-function isTurnOutput(message: SDKMessage): boolean {
-  if (message.type === 'stream_event') return message.event.type === 'content_block_delta';
-  return message.type === 'assistant' || message.type === 'user';
-}
-
 /**
  * Streaming-input queue backing `query()`'s `prompt: AsyncIterable<SDKUserMessage>`.
  * A pushed message is delivered to the next waiting `stream()` consumer
@@ -721,8 +715,6 @@ export class SdkEngine implements ClaudeSdkEngine {
   private readonly turnMessageUuids = new Set<string>();
   /** Running since another's result was ignored, until the next SDK message. */
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
-  /** `null` until this turn ignores a result; then whether output followed. */
-  private outputSinceIgnoredResult: boolean | null = null;
 
   /**
    * Finding #1 (#1572): has a real `content_block_delta` `text_delta`
@@ -1161,7 +1153,6 @@ export class SdkEngine implements ClaudeSdkEngine {
     this.iterationText = '';
     this.cancelRequested = false;
     this.turnMessageUuids.clear();
-    this.outputSinceIgnoredResult = null;
     this.deps.emit({ v: 1, type: 'state', state: 'active' });
 
     // A turn with no attachments must keep pushing onto the queue
@@ -1184,6 +1175,9 @@ export class SdkEngine implements ClaudeSdkEngine {
       this.currentTurnDeferred = { resolve };
       void (async () => {
         const resolved = await resolveImageAttachments(attachments, this.deps.attachmentRoots ?? []);
+        // The turn can end while its attachments resolve; its message must not
+        // be sent then.
+        if (this.currentTurnId !== id || this.currentTurnDeferred === null) return;
         // A cancel that lands while the resolve above was still pending has
         // nothing live on `query` to interrupt (nothing was pushed yet), so
         // `cancel()` records it here instead. Without this check the push
@@ -1609,7 +1603,6 @@ export class SdkEngine implements ClaudeSdkEngine {
   private async handleMessage(message: SDKMessage): Promise<void> {
     // Any message shows the CLI is still going.
     this.clearSilenceTimer();
-    if (this.outputSinceIgnoredResult === false && isTurnOutput(message)) this.outputSinceIgnoredResult = true;
     switch (message.type) {
       case 'system':
         if (message.subtype === 'init') this.handleSystemInit(message);
@@ -2227,7 +2220,6 @@ export class SdkEngine implements ClaudeSdkEngine {
 
   private armSilenceTimer(): void {
     this.clearSilenceTimer();
-    this.outputSinceIgnoredResult ??= false;
     this.silenceTimer = setTimeout(
       () => this.giveUpOnSilentTurn(),
       this.deps.silenceTimeoutMs ?? IGNORED_RESULT_SILENCE_MS,
@@ -2244,14 +2236,14 @@ export class SdkEngine implements ClaudeSdkEngine {
   private giveUpOnSilentTurn(): void {
     this.silenceTimer = null;
     console.warn('[sdk-engine] the CLI sent nothing after an ignored result; ending the waiting turn');
-    if (this.outputSinceIgnoredResult !== true) {
-      this.deps.emit({
-        v: 1,
-        type: 'turn-error',
-        turnId: this.requireTurnId(),
-        message: 'The agent did not answer this message. Send it again.',
-      });
-    }
+    this.deps.emit({
+      v: 1,
+      type: 'turn-error',
+      turnId: this.requireTurnId(),
+      message: this.cancelRequested
+        ? 'turn canceled'
+        : 'The agent sent no end for this turn. If its answer is not shown above, send the message again.',
+    });
     this.deps.emit({ v: 1, type: 'state', state: 'idle' });
     this.settlePendingTurn();
   }
