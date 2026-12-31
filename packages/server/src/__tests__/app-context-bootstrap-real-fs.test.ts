@@ -84,8 +84,14 @@ describe('bootstrap config call site (createAppContext only)', () => {
     const context = await createAppContext({ dbPath: ':memory:' });
     appContext = context;
     expect(context.managedSessions?.getKeeper()).toBeNull();
+    const pauseParticipant = spyOn(context.sessionManager, 'registerPauseParticipant');
+    const deletedListener = spyOn(context.sessionManager, 'addSessionDeletedListener');
 
     await context.startBootstrapSessions?.();
+
+    // A pause and a deletion reach the keeper.
+    expect(pauseParticipant.mock.calls.map((call) => call[0])).toEqual(['managed-session-keeper']);
+    expect(deletedListener).toHaveBeenCalledTimes(1);
 
     expect(context.managedSessions?.getKeeper()).not.toBeNull();
     const order: string[] = [];

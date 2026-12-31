@@ -17,6 +17,17 @@
  *   5. after the worker is activated again (the continue template), the
  *      notification reaches the agent and the stored row is gone.
  *
+ * Then the server is started again with a bootstrap config, and the session
+ * keeper is checked. Only the keeper's waits are shortened, by starting the
+ * server through this file's `--serve` mode; the server has no setting for them.
+ *   6. a hand-made session's ended agent stays down;
+ *   7. a managed session's agent ended right after a person typed stays down;
+ *   8. a managed session's agent is started again after each of three ends,
+ *      and gets the entry's restart prompt once each time;
+ *   9. the fourth end leaves it down; after it is started by hand, its next end
+ *      leaves it down too;
+ *  10. the server log has the four lines of the keeper with their fields.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
@@ -26,11 +37,17 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
 import { openSmokeDatabase } from './smoke-database.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const NOTICE_TAG = 'internal:message';
 const BANNER = 'STUB-AGENT-READY';
+const SERVE_FLAG = '--serve';
+const RESTART_MARKER = 'smoke-restart-prompt';
+const KEEPER_DELAYS_MS = [500, 1000, 2000];
+/** Longer than any shortened delay of the keeper: an agent still down after this stays down. */
+const STAYS_DOWN_MS = 6000;
 
 class SetupError extends Error {}
 
@@ -103,6 +120,7 @@ async function attachWorker(baseUrl: string, sessionId: string, workerId: string
   });
   socket.send(JSON.stringify({ type: 'request-history' }));
   return {
+    type: (data: string) => socket.send(JSON.stringify({ type: 'input', data })),
     output: () => history + live,
     exitCode: () => exitCode,
     close: () => socket.close(),
@@ -128,7 +146,7 @@ echo "$*" >> '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".args
 printf '${BANNER}\\n'
 head -c 4096 /dev/zero | tr '\\0' '.'
 printf '\\n'
-exec cat
+exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
 `,
   );
   chmodSync(stubPath, 0o700);
@@ -324,6 +342,135 @@ exec cat
       again.close();
     }
 
+    for (const id of sessionIds.splice(0)) await json('DELETE', `/api/sessions/${id}`);
+    server.kill('SIGTERM');
+    await server.exited;
+    server = undefined;
+
+    console.log('==> the server is started again with a bootstrap config');
+    const repo = await createScratchGitRepo({ parentDir: root, name: 'repo-' });
+    await repo.git(['branch', '-M', 'main']);
+    const configPath = path.join(root, 'bootstrap.yaml');
+    const entry = (key: string) => `  - key: ${key}
+    repository: app
+    branch: ops/${key}
+    agent: ${agent.id}
+    prompts:
+      onRestart: ${RESTART_MARKER}
+`;
+    writeFileSync(
+      configPath,
+      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed')}`,
+    );
+    const keeperLog = path.join(root, 'server-keeper.log');
+    server = Bun.spawn({
+      cmd: ['bun', fileURLToPath(import.meta.url), SERVE_FLAG],
+      cwd: REPO_ROOT,
+      env: { ...childEnv, LOG_LEVEL: 'info', AGENT_CONSOLE_BOOTSTRAP_FILE: configPath },
+      stdout: Bun.file(keeperLog),
+      stderr: Bun.file(path.join(root, 'server-keeper.err.log')),
+    });
+    await waitFor('the server', () => fetch(`${baseUrl}/health`).then((r) => r.ok, () => false), 30_000);
+    await waitFor('the bootstrap session pass', () => readFileSync(keeperLog, 'utf-8').includes('Bootstrap: sessions report'), 60_000);
+
+    const managed = (key: string) => {
+      const db = database();
+      try {
+        const row = db
+          .query<{ sessionId: string; workerId: string }, [string]>(
+            "SELECT b.resource_id AS sessionId, w.id AS workerId FROM bootstrap_bindings b JOIN workers w ON w.session_id = b.resource_id AND w.type = 'agent' WHERE b.kind = 'session' AND b.key = ?",
+          )
+          .get(key);
+        if (!row) throw new SetupError(`no managed session "${key}"`);
+        sessionIds.push(row.sessionId);
+        return row;
+      } finally {
+        db.close();
+      }
+    };
+    const watch = managed('watch');
+    const typed = managed('typed');
+    const handMade = await createSession();
+
+    type Target = { sessionId: string; workerId: string };
+    const activated = async ({ sessionId, workerId }: Target) => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as {
+        session: { workers: { id: string; activated?: boolean }[] };
+      };
+      return session.workers.find((w) => w.id === workerId)?.activated;
+    };
+    const notices = (sessionId: string): number => {
+      const file = path.join(stubState, `${sessionId}.input`);
+      return existsSync(file) ? readFileSync(file, 'utf-8').split(RESTART_MARKER).length - 1 : 0;
+    };
+    /** Ends the stub agent this smoke's server started, by the pid the stub recorded. */
+    const endAgent = async (target: Target): Promise<number> => {
+      await waitFor('the stub agent', () => stubPid(target.sessionId) !== undefined, 30_000);
+      const pid = stubPid(target.sessionId)!;
+      process.kill(pid, 'SIGKILL');
+      await waitFor('the worker to end', async () => !(await activated(target)) || stubPid(target.sessionId) !== pid, 30_000);
+      return pid;
+    };
+    const startedAgain = (target: Target, pid: number) =>
+      within(async () => stubPid(target.sessionId) !== pid && (await activated(target)) === true, 30_000);
+    const staysDown = async (target: Target, pid: number) => {
+      await Bun.sleep(STAYS_DOWN_MS);
+      return stubPid(target.sessionId) === pid && (await activated(target)) === false;
+    };
+
+    console.log('==> a hand-made session and a session a person typed into');
+    check(await staysDown(handMade, await endAgent(handMade)), '6: the hand-made session stays down');
+    const typedWorker = await attachWorker(baseUrl, typed.sessionId, typed.workerId);
+    await waitFor('the stub agent', () => typedWorker.output().includes(BANNER), 30_000);
+    typedWorker.type('q\r');
+    await waitFor('the typed line', () => typedWorker.output().includes('q'), 10_000);
+    check(await staysDown(typed, await endAgent(typed)), '7: an agent ended right after a person typed stays down');
+    typedWorker.close();
+
+    console.log('==> the agent of a managed session is ended four times');
+    for (let n = 1; n <= 3; n += 1) {
+      const pid = await endAgent(watch);
+      check(await startedAgain(watch, pid), `8: end ${n}: the agent is running again`);
+      await within(() => notices(watch.sessionId) >= n, 90_000);
+      await Bun.sleep(1000);
+      check(notices(watch.sessionId) === n, `8: end ${n}: it got the restart prompt once more`, {
+        received: notices(watch.sessionId),
+      });
+    }
+    check(await staysDown(watch, await endAgent(watch)), '9: the fourth end leaves it down');
+    await json('POST', `/api/sessions/${watch.sessionId}/workers/${watch.workerId}/restart`, { continueConversation: true });
+    await waitFor('the agent started by hand', async () => (await activated(watch)) === true, 30_000);
+    await Bun.sleep(1000);
+    check(await staysDown(watch, await endAgent(watch)), '9: and so does the next end, after a start by hand');
+    check(notices(watch.sessionId) === 3, '9: no further restart prompt was sent', { received: notices(watch.sessionId) });
+
+    const keeperLines = (event: string) =>
+      logEntriesWithEvent(readFileSync(keeperLog, 'utf-8'), event).map((fields) => {
+        const ids = fields.key === 'watch' && fields.sessionId === watch.sessionId && fields.workerId === watch.workerId;
+        const { attempt, attempts, exitCode, reason, outcome } = fields;
+        return JSON.parse(JSON.stringify({ ids, attempt, attempts, exitCode, reason, outcome })) as Record<string, unknown>;
+      });
+    const relaunched = keeperLines('agent_worker_relaunched');
+    check(
+      relaunched.length === 3 && relaunched.every((line, i) => line.ids === true && line.attempt === i + 1 && line.exitCode === 137),
+      '10: three agent_worker_relaunched lines',
+      relaunched,
+    );
+    const gaveUp = keeperLines('agent_worker_relaunch_gave_up');
+    check(
+      gaveUp.length === 1 && gaveUp[0]!.ids === true && gaveUp[0]!.attempts === 3 && gaveUp[0]!.exitCode === 137 && gaveUp[0]!.reason === 'limit',
+      '10: one agent_worker_relaunch_gave_up line',
+      gaveUp,
+    );
+    const still = keeperLines('agent_worker_relaunch_still_given_up');
+    check(still.length === 1 && still[0]!.ids === true && still[0]!.exitCode === 137, '10: one agent_worker_relaunch_still_given_up line', still);
+    const noticeLines = keeperLines('agent_worker_restart_notice');
+    check(
+      noticeLines.every((line) => line.ids === true) && noticeLines.filter((line) => line.outcome === 'sent').length === 3,
+      '10: three agent_worker_restart_notice lines with outcome sent',
+      noticeLines,
+    );
+
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;
   } catch (err) {
@@ -340,7 +487,16 @@ exec cat
   }
 }
 
-if (import.meta.main) {
+/** The server itself, with the keeper's waits shortened. Runs in the child this smoke spawns. */
+async function serve(): Promise<void> {
+  const { KEEPER_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-keeper.js');
+  KEEPER_TIMING_DEFAULTS.delaysMs = KEEPER_DELAYS_MS;
+  await import('../../packages/server/src/index.js');
+}
+
+if (import.meta.main && process.argv.includes(SERVE_FLAG)) {
+  await serve();
+} else if (import.meta.main) {
   try {
     process.exit(await main());
   } catch (err) {

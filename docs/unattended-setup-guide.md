@@ -89,7 +89,7 @@ Set `AGENT_CONSOLE_BOOTSTRAP_FILE`. Run once with `AGENT_CONSOLE_BOOTSTRAP_DRY_R
 In each session's prompts:
 
 - `prompts.onCreate` is the first instruction, delivered once.
-- `prompts.onRestart` is sent after each server restart to a session that is running. A paused session does not get it, and a failed send is not repeated (section 3). Without this prompt, an agent that was in the middle of something waits for the next timer or message. It can arrive more than once, so write "if it is not done yet" where a repetition would hurt.
+- `prompts.onRestart` is sent after each server restart to a session that is running, and after the server starts an ended agent again (section 4). A paused session does not get it, and a failed send is not repeated (section 3). Without this prompt, an agent that was in the middle of something waits for the next timer or message. It can arrive more than once, so write "if it is not done yet" where a repetition would hurt.
 
 ## 3. Check before you leave it alone
 
@@ -107,7 +107,11 @@ Write the server's log to a place where a pattern can raise an alarm.
 | In the log | Meaning |
 |---|---|
 | `Bootstrap: config rejected` | The config was not applied at all |
-| `event: "agent_worker_exited"` | An agent ended although nobody stopped it. Match the `event` only: after a kill, `signal` is `null` and `exitCode` is 137. The server does not start it again by itself yet ([#2571](https://github.com/ms2sato/agent-console/issues/2571)) |
+| `event: "agent_worker_exited"` | An agent ended although nobody stopped it. Match the `event` only: after a kill, `signal` is `null` and `exitCode` is 137. In a session of the config the server starts it again (see the next rows) |
+| `event: "agent_worker_relaunched"` | The server started the ended agent of a config session again; `attempt` counts the starts of the series |
+| `event: "agent_worker_relaunch_gave_up"` | It stays down: three starts did not keep it up (`reason: "limit"`), or its command cannot run (`reason: "cannot-run"`). Start it by hand |
+| `event: "agent_worker_relaunch_still_given_up"` | An agent the server had given up on ran and ended again within ten minutes; it stays down |
+| `event: "agent_worker_restart_notice"` | What happened to `prompts.onRestart` after a start by the server: `outcome` is `sent`, `queued` (a later line says `sent`), `skipped` or `failed` |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
