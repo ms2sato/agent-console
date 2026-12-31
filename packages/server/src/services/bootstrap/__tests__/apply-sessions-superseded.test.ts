@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import type { Kysely } from 'kysely';
-import type { Repository } from '@agent-console/shared';
+import type { Repository, Worker } from '@agent-console/shared';
 import type { Database } from '../../../database/schema.js';
 import { initializeDatabase } from '../../../database/connection.js';
 import { SqliteBootstrapBindingRepository } from '../../../repositories/sqlite-bootstrap-binding-repository.js';
@@ -39,10 +39,29 @@ describe('runBootstrapSessions: an embedded start that gave way', () => {
     );
     if (!loaded.ok) throw new Error(`fixture config rejected: ${loaded.reason}`);
     let activations = 0;
+    const repository: Repository = {
+      id: 'repo-1',
+      name: 'app',
+      path: '/srv/app',
+      createdAt: '2026-12-20T10:00:00.000Z',
+      orchestratorSessionIds: [],
+      clonedSourceRepoPath: null,
+    };
+    const worker: Worker = {
+      id: 'worker-1',
+      type: 'embedded-agent',
+      name: 'Helper',
+      createdAt: '2026-12-20T10:00:00.000Z',
+      embeddedAgentId: 'embedded-helper',
+      activated: false,
+      autoCompaction: true,
+      reasoningEffort: null,
+      hasParameterOverride: false,
+    };
     const deps: BootstrapSessionDeps = {
       bindings: new SqliteBootstrapBindingRepository(db),
       repositories: {
-        getRepository: () => ({ id: 'repo-1', path: '/srv/app', orchestratorSessionIds: [] }) as unknown as Repository,
+        getRepository: () => repository,
         addOrchestratorSession: async () => {},
       },
       sessions: {
@@ -52,7 +71,7 @@ describe('runBootstrapSessions: an embedded start that gave way', () => {
           activations += 1;
           throw error;
         },
-        getLiveSession: () => ({ id: 'session-1', workers: [{ id: 'worker-1', type: 'embedded-agent' }] }) as never,
+        getLiveSession: () => ({ id: 'session-1', workers: [worker] }),
       },
       notices: { deliverRestartNotice: async () => ({ ok: true }) },
       branchExists: async () => false,

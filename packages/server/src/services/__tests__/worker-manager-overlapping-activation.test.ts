@@ -385,6 +385,8 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     const exitWork = manager.pendingExitWork(worker.id);
     expect(exitWork).toBeDefined();
     const next = manager.activateAgentWorkerPty(successor, params);
+    // A turn of the event loop, so that a start that does not wait would have written by now.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(arranged.writes.token).toBe(1);
     removal.release();
 
