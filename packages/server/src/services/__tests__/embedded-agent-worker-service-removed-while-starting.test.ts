@@ -655,8 +655,7 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
   });
 
   // Reach: fails without the `unsentToken` record, without the stop giving way a spawned start, without the
-  // token revoke in the stop, without the release in the stop, and without the stdin end in the start's
-  // cancelled branch.
+  // token revoke in the stop, without the release in the stop, and without the stdin end in the release.
   it('refuses the message and attach callers of a start stopped before init', async () => {
     // The message begins the start: one sent after the spawn does not join it.
     let message!: ReturnType<typeof h.manager.sendEmbeddedAgentUserMessage>;
@@ -669,11 +668,12 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
     expect(running(sessionId, workerId)).toBe(false);
     expect(alive.size).toBe(0);
     expect(validTokens()).toEqual([]);
+    // Ended by the stop: the start is still held, and may stay so.
+    expect(stdinEnds).toBeGreaterThan(0);
     held.release();
     expect(await attach).toBeInstanceOf(ActivationSupersededError);
     expect(await message).toMatchObject({ ok: false, code: 'STOPPING' });
     expect(inits()).toEqual([]);
-    expect(stdinEnds).toBeGreaterThan(0);
   });
 
   // Reach: fails without the `unsentToken` record, without the stop giving way a spawned start, and without

@@ -2924,6 +2924,7 @@ export class EmbeddedAgentWorkerService {
   /** Clear the worker's process fields, unless a later start has put its own process there. */
   private releaseSubprocess(worker: InternalEmbeddedAgentWorker, subprocess: PipedSubprocess): void {
     if (worker.subprocess !== subprocess) return;
+    this.endStdinSafely(worker.stdin);
     worker.subprocess = null;
     worker.stdin = null;
   }
