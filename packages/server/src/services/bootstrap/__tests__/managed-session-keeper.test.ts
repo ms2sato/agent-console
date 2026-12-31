@@ -364,6 +364,14 @@ describe('ManagedSessionKeeper: what holds a session', () => {
       expect(h.lines).toHaveLength(lines);
     });
 
+    it('is kept through a second suspend', async () => {
+      const h = await suspended();
+      h.keeper.pauseSession('s1');
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(attempts(h)).toEqual([1, 2]);
+    });
+
     it('is nothing when the start was already made and only its notice was still being delivered', async () => {
       const h = harness([{ key: 'watch', sessionId: 's1', onRestart: 'go on' }]);
       h.die();

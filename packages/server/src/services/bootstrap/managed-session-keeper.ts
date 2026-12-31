@@ -150,9 +150,11 @@ export class ManagedSessionKeeper {
   /** A pause: no start that is waiting is made, and it is set aside. The count of a series is kept. */
   pauseSession(sessionId: string): void {
     for (const series of this.entries.get(sessionId)?.workers.values() ?? []) {
-      const cancelled = series.pending ?? (series.timer !== undefined || series.busy ? series.due : undefined);
+      const waiting = series.timer !== undefined || series.busy;
+      // Read before the cancel, which clears it: a second suspend keeps what the first one set aside.
+      const kept = series.pending ?? (waiting ? series.due : undefined) ?? series.aside;
       this.cancel(series);
-      series.aside = cancelled ?? series.aside;
+      series.aside = kept;
     }
   }
 
