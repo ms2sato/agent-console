@@ -20,6 +20,7 @@ import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
+import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import type { EmbeddedAgentDefinition } from '@agent-console/shared';
 import { getPtyProvider } from '../lib/pty-provider.js';
 import { serverConfig } from '../lib/server-config.js';
@@ -804,6 +805,77 @@ describe('AppContext', () => {
       expect((intervalParams.fields as { timerId: string }).timerId).toBe(interval.id);
       expect(intervalOptions).toEqual({ sourceId: `timer:${interval.id}`, replaceSourceId: true });
       expect(once.id).not.toBe(interval.id);
+    });
+
+    /** An interval tick whose notice is held inside its insert, fired through the shipping timer callback. */
+    async function tickHeldInInsert() {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      await sessionRepository.save(
+        buildPersistedWorktreeSession({
+          id: 'late-tick-session',
+          locationPath: os.tmpdir(),
+          serverPid: null,
+          workers: [dormantEmbeddedWorker('w1')],
+          dataScope: 'repository',
+          dataScopeSlug: 'late-tick-repo',
+        }),
+      );
+      expect(await sessionManager.resumeSession('late-tick-session')).not.toBeNull();
+      const gate = createDeferred<void>();
+      const insert = SqliteDeferredWorkerNotificationRepository.prototype.insert;
+      let inserting = false;
+      const insertSpy = spyOn(SqliteDeferredWorkerNotificationRepository.prototype, 'insert').mockImplementation(
+        async function (this: SqliteDeferredWorkerNotificationRepository, ...args) {
+          inserting = true;
+          await gate.promise;
+          return insert.apply(this, args);
+        },
+      );
+      const deliverSpy = jest.spyOn(sessionManager, 'deliverWorkerNotification');
+      let timer!: { id: string };
+      jest.useFakeTimers();
+      try {
+        timer = timerManager.createTimer({ sessionId: 'late-tick-session', workerId: 'w1', intervalSeconds: 60, action: 'tick' });
+        jest.advanceTimersByTime(60_000);
+      } finally {
+        jest.useRealTimers();
+      }
+      await waitForCondition(() => inserting);
+      const sources = async () =>
+        (await db.selectFrom('deferred_worker_notifications').select('source_id').execute()).map((r) => r.source_id);
+      return {
+        timerManager,
+        timerId: timer.id,
+        sources,
+        finish: async () => {
+          gate.resolve();
+          await deliverSpy.mock.results[0]!.value;
+          insertSpy.mockRestore();
+        },
+      };
+    }
+
+    // Without the discard in the timer callback this fails.
+    it('leaves no waiting tick of an interval timer deleted while the tick was being recorded', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      expect(timerManager.deleteTimer(timerId)).toBe(true);
+
+      await finish();
+
+      for (let i = 0; i < 100 && (await sources()).length > 0; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([]);
+    });
+
+    it('keeps the waiting tick of an interval timer that still exists', async () => {
+      const { timerId, sources, finish } = await tickHeldInInsert();
+
+      await finish();
+
+      expect(await sources()).toEqual([`timer:${timerId}`]);
     });
 
     // Mutations caught: the timer tick not asking SessionManager, asking about another worker, the answer

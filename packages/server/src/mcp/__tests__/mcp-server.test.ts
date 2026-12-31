@@ -6767,6 +6767,77 @@ describe('MCP Server Tools', () => {
         }
       });
 
+      async function intervalTimer() {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const tick = {
+          id: 'late-tick', sessionId, workerId, kind: 'internal-timer' as const, paramsJson: '{}',
+          sourceId: `timer:${created.timerId}`, replyToSessionId: null, createdAt: new Date().toISOString(),
+        };
+        return { sessionId, workerId, timerId: created.timerId, tick };
+      }
+
+      // Without the second discard this fails, and so does 'reports deleted when the second discard
+      // fails, with one warning'.
+      it('removes a tick that was recorded between the discard and the removal of the timer', async () => {
+        const { timerId, tick } = await intervalTimer();
+        let release!: () => void;
+        const inserted = new Promise<void>((resolve) => { release = resolve; }).then(() => deferredRepository.insert(tick));
+        const read = spyOn(deferredRepository, 'listBySession').mockImplementationOnce(async (id) => {
+          // What the first discard sees was read before the insert commits.
+          const seen = deferredRepository.rows.filter((r) => r.sessionId === id);
+          release();
+          await inserted;
+          return seen;
+        });
+        try {
+          const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId }, nextId++);
+
+          expect(parseToolResult(response)).toEqual({ deleted: true });
+          expect(deferredRepository.rows).toEqual([]);
+        } finally {
+          read.mockRestore();
+        }
+      });
+
+      it('reports deleted when the second discard fails, with one warning', async () => {
+        const { sessionId, timerId } = await intervalTimer();
+        const read = spyOn(deferredRepository, 'listBySession')
+          .mockImplementationOnce(async () => deferredRepository.rows.filter((r) => r.sessionId === sessionId))
+          .mockImplementationOnce(async () => { throw new Error('database is locked'); });
+        const warn = spyOn(rootLogger, 'warn');
+        warn.mockClear();
+        try {
+          const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId }, nextId++);
+
+          expect(response.result?.isError).toBeUndefined();
+          expect(parseToolResult(response)).toEqual({ deleted: true });
+          expect(warn.mock.calls.filter((c) => String(c[1]) === 'Could not discard a waiting tick of the deleted timer')).toHaveLength(1);
+          expect(timerManager.getTimer(timerId)).toBeUndefined();
+        } finally {
+          warn.mockRestore();
+          read.mockRestore();
+        }
+      });
+
+      it('discards nothing for a one-shot', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, fireAt: new Date(Date.now() + 3_600_000).toISOString(), action: 'x',
+        }, nextId++)) as { timerId: string };
+        await deferredRepository.insert({
+          id: 'fired', sessionId, workerId, kind: 'internal-timer', paramsJson: '{}', sourceId: `timer:${created.timerId}`,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+
+        const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+        expect(parseToolResult(response)).toEqual({ deleted: true });
+        expect(deferredRepository.rows.map((r) => r.id)).toEqual(['fired']);
+      });
+
       it('should return error for non-existent timer', async () => {
         const response = await callTool(app, mcpSessionId, 'delete_timer', {
           timerId: 'non-existent-timer-id',

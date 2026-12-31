@@ -2412,6 +2412,15 @@ export function createMcpApp(deps: McpDependencies): Hono {
           if (!timerManager.deleteTimer(timerId)) {
             return errorResult(`Timer not found: ${timerId}`);
           }
+          // Once more: a tick that was already being recorded may have committed behind the first discard.
+          // The timer is gone by now, so a failure here has nothing to undo or retry.
+          if (timer.kind !== 'once') {
+            try {
+              await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timerId}`);
+            } catch (err) {
+              logger.warn({ err, timerId }, 'Could not discard a waiting tick of the deleted timer');
+            }
+          }
           return textResult({ deleted: true });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Unknown error';

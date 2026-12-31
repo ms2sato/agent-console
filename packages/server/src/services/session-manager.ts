@@ -1926,6 +1926,10 @@ export class SessionManager {
    * Store a notification for a worker of a session that is pausing, if the
    * disposition table says to. `null` when nothing was stored (not a
    * notification-capable worker, a kind that is not deferred, or no store).
+   *
+   * Recorded through the outbox, which owns the row: it delivers nothing while the pause is in flight,
+   * delivers the notice itself if the pause fails, and a completed pause ends that ownership so the
+   * resume digest carries it.
    */
   private async storeForPausingSession(
     sessionId: string,
@@ -1942,7 +1946,22 @@ export class SessionManager {
       );
       return null;
     }
-    return this.deferWorkerNotification(sessionId, workerId, params, opts, undefined);
+    const outbox = this.notificationOutbox;
+    if (!outbox) return null;
+    const recorded = await outbox.submit({
+      sessionId,
+      workerId,
+      params,
+      replyToSessionId: opts.replyToSessionId,
+      sourceId: opts.sourceId,
+      queuedAt: opts.queuedAt,
+    });
+    if (!recorded.ok) return recorded;
+    logger.info(
+      { sessionId, workerId, kind: params.kind, pausing: this.isPausing(sessionId) },
+      'Deferred a notification for a pausing session',
+    );
+    return { ok: true, deferred: 'paused' };
   }
 
   /**

@@ -93,6 +93,8 @@ export interface OutboxSubmit {
   params: PtyNotificationParams;
   replyToSessionId?: string;
   sourceId?: string;
+  /** When the notice was queued, if that was before now. */
+  queuedAt?: string;
   /** Replace this worker's waiting rows with the same `sourceId` instead of adding another. */
   replaceSourceId?: boolean;
   /** Called when the Enter of THIS notification's delivery was written. */
@@ -196,6 +198,7 @@ export class NotificationOutbox {
       const row = newDeferredRow(entry.sessionId, entry.workerId, entry.params, {
         replyToSessionId: entry.replyToSessionId,
         sourceId: entry.sourceId,
+        queuedAt: entry.queuedAt,
       });
       // Claimed before the insert: the resume flush can list the row as soon as it is committed, and
       // must already see it as this outbox's. Nothing drains it earlier: this worker's chain is ours.
@@ -267,12 +270,14 @@ export class NotificationOutbox {
 
   /** {@link kick}, only when this outbox holds something for the worker: for signals that arrive often. */
   kickIfWaiting(sessionId: string, workerId: string): void {
+    if (this.ownsRowOf(sessionId, workerId)) this.kick(sessionId, workerId);
+  }
+
+  private ownsRowOf(sessionId: string, workerId: string): boolean {
     for (const owner of this.owned.values()) {
-      if (owner.sessionId === sessionId && owner.workerId === workerId) {
-        this.kick(sessionId, workerId);
-        return;
-      }
+      if (owner.sessionId === sessionId && owner.workerId === workerId) return true;
     }
+    return false;
   }
 
   kickSession(sessionId: string, workerIds: readonly string[]): void {
@@ -557,9 +562,12 @@ export class NotificationOutbox {
     return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
   }
 
-  /** A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply. */
+  /**
+   * A drain that threw (a failed read, say) must not end the retries; the usual bounds and gates apply.
+   * With nothing owned for the worker (it was removed, say) there is nothing to retry.
+   */
   private armRetryAfterFailure(sessionId: string, workerId: string): void {
-    if (this.disposed || !this.deps.canDrain(sessionId, workerId)) return;
+    if (this.disposed || !this.deps.canDrain(sessionId, workerId) || !this.ownsRowOf(sessionId, workerId)) return;
     this.armRetry(sessionId, workerId);
   }
 
