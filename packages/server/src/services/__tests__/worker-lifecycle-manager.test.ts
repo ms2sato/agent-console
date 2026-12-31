@@ -4194,21 +4194,21 @@ describe('WorkerLifecycleManager', () => {
         ],
       ] as const) {
         it(`answers ${label}`, async () => {
-          const manager = new WorkerLifecycleManager(createDeps({
-            workerManager: {
-              activateAgentWorkerPty: mock(async () => { throw error; }),
-            } as unknown as WorkerManager,
-          }));
-          const session = createTestSession();
-          sessions.set(session.id, session);
-          const worker = buildAgentWorker('w-message');
-          session.workers.set(worker.id, worker);
+          const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => { throw error; });
+          try {
+            const session = createTestSession();
+            sessions.set(session.id, session);
+            const worker = buildAgentWorker('w-message');
+            session.workers.set(worker.id, worker);
 
-          expect(await manager.restoreWorker(session.id, worker.id)).toEqual({
-            success: false,
-            errorCode: 'ACTIVATION_FAILED',
-            message,
-          });
+            expect(await lifecycleManager.restoreWorker(session.id, worker.id)).toEqual({
+              success: false,
+              errorCode: 'ACTIVATION_FAILED',
+              message,
+            });
+          } finally {
+            spy.mockRestore();
+          }
         });
       }
 

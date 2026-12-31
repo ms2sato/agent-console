@@ -557,7 +557,10 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
@@ -668,6 +671,41 @@ describe('SessionPauseResumeService', () => {
           expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
         });
       }
+
+      it('refuses new spawns first, then stops every embedded agent of the session before it leaves memory', async () => {
+        const first = buildInternalEmbeddedAgentWorker({ id: 'e-first' });
+        const second = buildInternalEmbeddedAgentWorker({ id: 'e-second' });
+        let session: InternalSession | undefined;
+        const calls: string[] = [];
+        const deps = buildResumeDeps({
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(
+              () => new Map<string, InternalWorker>([['e-first', first], ['e-second', second]]),
+            ),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+            activateTerminalWorkerPty: mock(async () => {}),
+          },
+          getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
+          deactivateEmbeddedAgentWorker: mock(async (_sessionId: string, workerId: string) => {
+            calls.push(`deactivate:${workerId}:${session?.endedBy}`);
+          }),
+        });
+        const setSession = deps.setSession;
+        deps.setSession = (id, value) => {
+          session = value;
+          setSession(id, value);
+        };
+        const deleteSession = deps.deleteSession;
+        deps.deleteSession = (id) => {
+          calls.push('delete-session');
+          deleteSession(id);
+        };
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+
+        expect(calls).toEqual(['deactivate:e-first:pause', 'deactivate:e-second:pause', 'delete-session']);
+      });
 
       it('still answers null when the row does not exist', async () => {
         const service = new SessionPauseResumeService(createMockDeps());
@@ -1676,7 +1714,10 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
@@ -1694,7 +1735,7 @@ describe('SessionPauseResumeService', () => {
       });
     });
 
-    it('leaves a worker that a restart replaced out of the rollback, and goes on with the others', async () => {
+    it('stops the terminal of a worker a restart took over, along with the others, when the resume rolls back', async () => {
       const replaced = buildInternalAgentWorker({ id: 'w1' });
       const other = buildInternalAgentWorker({ id: 'w2' });
       const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
@@ -1712,6 +1753,7 @@ describe('SessionPauseResumeService', () => {
           killWorker,
           restoreWorkersFromPersistence: mock(() => new Map([['w1', replaced], ['w2', other]])),
           activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
             if (worker === replaced) throw new ActivationSupersededError();
             return { spawned: true, startedNewConversation: false };
           }),
@@ -1723,7 +1765,7 @@ describe('SessionPauseResumeService', () => {
         .rejects.toMatchObject({ code: 'session_start_failed' });
 
       expect(appendRestoreBoundaryMarker.mock.calls).toHaveLength(1);
-      expect(killWorker.mock.calls as unknown[][]).toEqual([[other, 'session-1']]);
+      expect(killWorker.mock.calls as unknown[][]).toEqual([[replaced, 'session-1'], [other, 'session-1']]);
     });
 
     // Both rollback paths restore the row through the save gate. `failingStep`
@@ -1923,7 +1965,10 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false })),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false };
+          }),
           activateTerminalWorkerPty: mock(async () => {}),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
