@@ -1564,6 +1564,11 @@ export class SessionManager {
         throw new EmbeddedMessageDeliveryError(AGENT_STOPPING_MESSAGE, 'STOPPING');
       }
 
+      // The start may have ended at another worker under this id: deliver by that one's rules and name.
+      const current = this.sessions.get(sessionId)?.workers.get(toWorkerId);
+      if (!current) return null;
+      if (current.type !== 'embedded-agent') throw new EmbeddedMessageDeliveryError(AGENT_STOPPING_MESSAGE, 'STOPPING');
+
       // Embedded delivery has no file-attachment concept; fold the
       // attachments into the text as a labelled block (best-effort parity
       // with the PTY branch's typed-lines behavior) so a same-session
@@ -1576,7 +1581,7 @@ export class SessionManager {
       // the path-omission below only ever triggers for a KNOWN openai-api
       // definition that has explicitly declared it cannot see images --
       // never as a side effect of a lookup miss.
-      const targetDefinition = this.embeddedAgentDefinitions.getEmbeddedAgent(targetWorker.embeddedAgentId);
+      const targetDefinition = this.embeddedAgentDefinitions.getEmbeddedAgent(current.embeddedAgentId);
       const supportsImages =
         targetDefinition?.engine === 'openai-api' ? targetDefinition.provider.supportsImages === true : true;
       const deliveryText = composeEmbeddedAgentDeliveryText(content, attachments ?? [], supportsImages);
@@ -1595,7 +1600,7 @@ export class SessionManager {
         fromWorkerId: effectiveFromWorkerId,
         fromWorkerName,
         toWorkerId,
-        toWorkerName: targetWorker.name,
+        toWorkerName: current.name,
         content,
         timestamp: new Date().toISOString(),
       };

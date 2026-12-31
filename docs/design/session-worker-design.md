@@ -594,7 +594,7 @@ Stopping the worker (deletion, pause, restart, conversion) sets the cancel and d
 
 | Caller of the start | Worker deleted | Replaced by a terminal agent, or stopped with no later start |
 |---|---|---|
-| WebSocket attach | "Worker not found" | the "agent is stopping" text; the restart closes the socket and the client attaches again |
+| WebSocket attach | "Worker not found" | the "agent is stopping" text; either the restart has closed the socket and the client attaches again, or the socket gets the text and the client offers Retry |
 | Restart, conversion | "not found" | not reachable: one restart of a worker runs at a time |
 | Restart all | skipped | not reachable, as above |
 | Resume | logged only | logged only |
