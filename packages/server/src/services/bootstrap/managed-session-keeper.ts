@@ -186,6 +186,13 @@ export class ManagedSessionKeeper {
       series.count = 0;
       series.gaveUp = null;
     }
+    if (exit.lastHumanInputAt !== null && exit.exitedAt - exit.lastHumanInputAt <= HUMAN_INPUT_WINDOW_MS) {
+      this.logger.info(
+        { event: 'agent_worker_relaunch_skipped', ...this.ids(target), exitCode: exit.exitCode, reason: 'recent-input' },
+        'Agent worker is not started again: a person had just typed',
+      );
+      return;
+    }
     if (series.gaveUp !== null) {
       this.logger.warn(
         { event: 'agent_worker_relaunch_still_given_up', ...this.ids(target), exitCode: exit.exitCode },
@@ -193,7 +200,6 @@ export class ManagedSessionKeeper {
       );
       return;
     }
-    if (exit.lastHumanInputAt !== null && exit.exitedAt - exit.lastHumanInputAt <= HUMAN_INPUT_WINDOW_MS) return;
     if (CANNOT_RUN_EXIT_CODES.has(exit.exitCode)) return this.giveUp(target, 'cannot-run', 0, exit);
     if (series.count >= this.timing.maxStarts) return this.giveUp(target, 'limit', series.count, exit);
     this.schedule(target, exit);
@@ -250,8 +256,9 @@ export class ManagedSessionKeeper {
       case 'not-now':
         return true;
       case 'session-not-loaded': {
-        if (await this.deps.sessions.sessionExists(entry.sessionId)) return true;
-        if (current()) this.forgetSession(entry.sessionId);
+        // Not retried while the row is there: whatever loads the session again starts its workers itself.
+        const exists = await this.deps.sessions.sessionExists(entry.sessionId);
+        if (!exists && current()) this.forgetSession(entry.sessionId);
         return false;
       }
       case 'running':

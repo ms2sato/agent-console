@@ -43,6 +43,7 @@ function harness(records: ManagedSessionRecord[] = [{ key: 'watch', sessionId: '
   const world = {
     state: 'startable' as ManagedStartState,
     exists: true,
+    existsReads: 0,
     restore: async (): Promise<RestoreWorkerResult> => restored(),
     notice: async (): Promise<WorkerNotificationResult> => ({ ok: true }),
   };
@@ -54,7 +55,10 @@ function harness(records: ManagedSessionRecord[] = [{ key: 'watch', sessionId: '
         restores.push(`${sessionId}/${workerId}`);
         return world.restore();
       },
-      sessionExists: async () => world.exists,
+      sessionExists: async () => {
+        world.existsReads += 1;
+        return world.exists;
+      },
     },
     notices: {
       deliverRestartNotice: (sessionId, workerId, key, prompt, cause, onSubmitted) => {
@@ -111,6 +115,24 @@ describe('ManagedSessionKeeper: what is started again', () => {
     await h.pass(10 * MINUTE);
     expect(h.restores).toHaveLength(starts);
     expect(h.lines.filter((line) => line.level !== 'info')).toEqual([]);
+  });
+
+  it('says that an exit was left alone because a person had just typed', async () => {
+    const h = harness();
+    h.die({ exitCode: 0, lastHumanInputAt: NOW - SECOND });
+    expect(h.lines).toEqual([
+      {
+        level: 'info',
+        fields: {
+          event: 'agent_worker_relaunch_skipped',
+          key: 'watch',
+          sessionId: 's1',
+          workerId: 'w1',
+          exitCode: 0,
+          reason: 'recent-input',
+        },
+      },
+    ]);
   });
 
   it.each([126, 127])('gives up at once on exit code %i', async (exitCode) => {
@@ -171,6 +193,16 @@ describe('ManagedSessionKeeper: the limit', () => {
     expect(h.events('agent_worker_relaunch_still_given_up')).toEqual([
       { event: 'agent_worker_relaunch_still_given_up', key: 'watch', sessionId: 's1', workerId: 'w1', exitCode: 1 },
     ]);
+  });
+
+  it('reports a person ending an agent of a given-up series as recent input', async () => {
+    const h = harness();
+    await threeStarts(h);
+    h.die();
+    h.die({ lastHumanInputAt: NOW - SECOND });
+    expect(h.events('agent_worker_relaunch_skipped')).toHaveLength(1);
+    expect(h.events('agent_worker_relaunch_still_given_up')).toEqual([]);
+    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'gave-up', reason: 'limit' });
   });
 
   it.each([
@@ -305,15 +337,24 @@ describe('ManagedSessionKeeper: what holds a session', () => {
     expect(h.restores).toEqual([]);
   });
 
-  it('keeps the record of a session that is paused', async () => {
+  it('leaves a session that was unloaded without a pause alone: one read, no timer, the count kept', async () => {
     const h = harness();
-    h.world.state = 'session-not-loaded';
     h.die();
     await h.pass(5 * SECOND);
-    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'restoring' });
+    h.die();
+    h.world.state = 'session-not-loaded';
+    await h.pass(30 * SECOND);
+    expect(h.world.existsReads).toBe(1);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'ok' });
+    await h.pass(10 * MINUTE);
+    expect(h.world.existsReads).toBe(1);
+    expect(h.lines.filter((line) => line.level !== 'debug')).toHaveLength(1);
+
     h.world.state = 'startable';
-    await h.pass(5 * SECOND);
-    expect(h.restores).toHaveLength(1);
+    h.die();
+    await h.pass(30 * SECOND);
+    expect(h.events('agent_worker_relaunched').map((line) => line.attempt)).toEqual([1, 2]);
   });
 
   it('does not report a start that a pause cancelled while it ran', async () => {

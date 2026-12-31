@@ -109,6 +109,7 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `Bootstrap: config rejected` | The config was not applied at all |
 | `event: "agent_worker_exited"` | An agent ended although nobody stopped it. Match the `event` only: after a kill, `signal` is `null` and `exitCode` is 137. In a session of the config the server starts it again (see the next rows) |
 | `event: "agent_worker_relaunched"` | The server started the ended agent of a config session again; `attempt` counts the starts of the series |
+| `event: "agent_worker_relaunch_skipped"` | The server left an ended agent of a config session down because a person had typed into it just before (`reason: "recent-input"`) |
 | `event: "agent_worker_relaunch_gave_up"` | It stays down: three starts did not keep it up (`reason: "limit"`), or its command cannot run (`reason: "cannot-run"`). Start it by hand |
 | `event: "agent_worker_relaunch_still_given_up"` | An agent the server had given up on ran and ended again within ten minutes; it stays down |
 | `event: "agent_worker_restart_notice"` | What happened to `prompts.onRestart` after a start by the server: `outcome` is `sent`, `queued` (a later line says `sent`), `skipped` or `failed` |

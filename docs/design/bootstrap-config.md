@@ -203,6 +203,8 @@ Otherwise the exit code plays no part. Opening the worker, a reload or a reconne
 
 Before a start, the keeper asks one predicate. The base is `SessionManager`'s, also used by the conversation poll: not disposed, the worker is still that session's live worker, the session is not being deleted or paused, and no operation holds its lifecycle lock. The keeper adds: no restart of the worker in flight and no conversion hold on it. A refusal, or `SessionPausingError` / `SessionDeletingError` from the start, leaves the session alone: the attempt is not counted and nothing is logged as an error. The keeper tries again after the same delay; a pause or a delete cancels it.
 
+A session that is not in memory is not tried again: the count of the series is kept and nothing is logged above debug, because whatever loads the session again starts its workers itself. When its row is gone, the record is dropped.
+
 A start that throws or fails gives no exit signal, so the keeper itself schedules the next attempt of the series.
 
 ### Limits
@@ -226,6 +228,7 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `event` | Level | Fields | When |
 |---|---|---|---|
 | `agent_worker_relaunched` | info | `key`, `sessionId`, `workerId`, `attempt`, `exitCode` | a start produced a terminal |
+| `agent_worker_relaunch_skipped` | info | `key`, `sessionId`, `workerId`, `exitCode`, `reason` (`recent-input`) | an exit is left alone because a person had typed in the 30 s before it, also in a series that was given up |
 | `agent_worker_relaunch_gave_up` | warn | `key`, `sessionId`, `workerId`, `attempts`, `exitCode`, `reason` (`limit`, or `cannot-run` for 126/127 with `attempts` 0) | once, when nothing more is tried |
 | `agent_worker_relaunch_still_given_up` | warn | `key`, `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
 | `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
