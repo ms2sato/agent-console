@@ -82,7 +82,6 @@ describe('SessionManager: an agent that ended before its conversation began', ()
         return answer;
       },
     });
-    manager.setupPtyExitCallback();
 
     const session = await manager.createSession({
       type: 'worktree',

@@ -51,14 +51,14 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function setup() {
+  async function createManager(provider = ptyFactory.provider) {
     const module = (await import(`../session-manager.js?v=agent-exit-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository,
       db: getDatabase(),
       jobQueue,
-      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      userMode: new SingleUserMode(provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
       mcpTokenRegistry: new McpTokenRegistry(),
@@ -76,7 +76,11 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
         raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
       }),
     });
-    manager.setupPtyExitCallback();
+    return { manager };
+  }
+
+  async function setup() {
+    const { manager } = await createManager();
     const onSessionUpdated = mock((_session: Session) => {});
     manager.setSessionLifecycleCallbacks({ onSessionUpdated });
 
@@ -122,6 +126,41 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
 
   const exitSave = (persisted: PersistedSession) =>
     !persisted.pausedAt && persisted.workers.some((w) => w.type === 'agent' && w.pid === null);
+
+  it('saves an exit that happens during the automatic resume: the stored pid is NULL', async () => {
+    const first = await setup();
+    const other = await first.manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'other',
+      agentId: 'claude-code',
+    });
+    first.manager.dispose();
+    // Both rows are a dead server's: the next start resumes them.
+    await getDatabase().updateTable('sessions').set({ server_pid: 999_999 }).execute();
+
+    // While the second session is being resumed, the first one's agent ends.
+    const resumedFrom = ptyFactory.instances.length;
+    let ended: Promise<void> | undefined;
+    const provider = {
+      spawn: (...args: Parameters<typeof ptyFactory.provider.spawn>) => {
+        if (ptyFactory.instances.length === resumedFrom + 1) {
+          ended = ptyFactory.instances[resumedFrom]!.simulateExit(137, 'SIGKILL');
+        }
+        return ptyFactory.provider.spawn(...args);
+      },
+    };
+    const { manager } = await createManager(provider);
+    await ended;
+
+    const resumed = [first.session, other].flatMap((s) => manager.getSession(s.id)!.workers);
+    const gone = resumed.filter((w) => w.type === 'agent' && !w.activated);
+    expect(gone).toHaveLength(1);
+    const goneSession = [first.session, other].find((s) => s.workers.some((w) => w.id === gone[0]!.id))!;
+    await savesSettled(manager, goneSession.id);
+    expect(await storedPid(gone[0]!.id)).toBeNull();
+  });
 
   it('stores a NULL pid and broadcasts the worker as not activated', async () => {
     const { manager, session, worker, pty, onSessionUpdated } = await setup();

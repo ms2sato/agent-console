@@ -252,7 +252,8 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
 
       expect(agentWorkerOf(manager.getSession(session.id)!)).not.toHaveProperty('model');
       expect((await persistedWorker(session.id, workerId)).model).toBeNull();
-      expect(onSessionUpdated).not.toHaveBeenCalled();
+      // The pause's managed stop may broadcast; nothing carries the refused model.
+      expect(JSON.stringify(onSessionUpdated.mock.calls)).not.toContain('opus-x');
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
       manager.releaseSessionLifecycleLock(session.id);
       held.release();

@@ -265,7 +265,6 @@ const REQUIRED_INIT_STEPS = [
   'setGlobalWorkerExitCallback',
   'setSessionLifecycleCallbacks',
   'setWebSocketCallbacks',
-  'setupPtyExitCallback',
   'setAgentLifecycleCallbacks',
   'setEmbeddedAgentLifecycleCallbacks',
   'setRepositoryLifecycleCallbacks',
@@ -463,10 +462,6 @@ export async function setupWebSocketRoutes(
     },
   });
   completedSteps.add('setWebSocketCallbacks');
-
-  // Set up PTY exit callback to broadcast session activation state changes
-  sessionManager.setupPtyExitCallback();
-  completedSteps.add('setupPtyExitCallback');
 
   // Set up agent lifecycle callbacks to broadcast to all app clients
   agentManager.setLifecycleCallbacks({

@@ -173,7 +173,9 @@ describe('SessionManager: the lifetime of a conversion prepare entry', () => {
 
       await settle();
       expect(setup.state.read(setup.sessionId)).toBeNull();
-      expect(setup.updates.map((update) => update.prepareForConversion)).toEqual([null]);
+      // The old terminal's managed stop broadcasts first; the end of the entry is the one null, and last.
+      expect(setup.updates.filter((update) => update.prepareForConversion === null)).toHaveLength(1);
+      expect(setup.updates.at(-1)?.prepareForConversion).toBeNull();
     });
 
     it('ends when the embedded activation fails after the worker was replaced', async () => {

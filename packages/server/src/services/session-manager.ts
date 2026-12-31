@@ -780,6 +780,7 @@ export class SessionManager {
       this.askConversationExistence,
       (sessionId, workerId) => this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
     );
+    this.registerPtyExitCallback();
     this.workerManager.setOnInitialPromptInjected((sessionId, workerId) => {
       // Fire-and-forget: this callback is invoked synchronously from a PTY
       // onData event listener (see WorkerManager.setupWorkerEventHandlers) and
@@ -1369,10 +1370,11 @@ export class SessionManager {
   }
 
   /**
-   * Set up the PTY exit callback to update session activation state when workers exit.
-   * This broadcasts session-updated events to keep clients in sync.
+   * What an exit of a PTY worker means for its session: broadcast the new activation state and, for an
+   * unexpected exit of an agent, save it. Registered by the constructor, before the automatic resume,
+   * so that an agent that ends during it is saved too.
    */
-  setupPtyExitCallback(): void {
+  private registerPtyExitCallback(): void {
     this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason, agentExit) => {
       const session = this.sessions.get(sessionId);
       if (session) {
