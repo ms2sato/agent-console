@@ -963,9 +963,11 @@ export function hasUndeliveredInitialPrompt(
 
 export const AGENT_STOPPING_MESSAGE = 'The agent is stopping. Send the message again in a moment.';
 
-/** One start of a worker. A stop asked before its spawn makes it give way; a later start is unaffected. */
+/** One start of a worker. A stop asked before its `init` makes it give way; a later start is unaffected. */
 interface PendingStart {
   stopAsked: boolean;
+  /** The token of a process spawned and not yet sent `init`; a stop revokes it. */
+  unsentToken?: string;
 }
 
 export class EmbeddedAgentWorkerService {
@@ -1723,6 +1725,7 @@ export class EmbeddedAgentWorkerService {
       spawnedStdin = stdin;
       worker.subprocess = subprocess;
       worker.stdin = stdin;
+      start.unsentToken = token;
 
       const ctx: StreamContext = { sessionId, workerId, worker, resolver };
 
@@ -1908,6 +1911,7 @@ export class EmbeddedAgentWorkerService {
               sandboxConfig: wireSandboxConfig,
             };
       this.writeCommand(stdin, initCommand);
+      start.unsentToken = undefined;
 
       // Step 7: start readers, register the exit observer, and mark idle.
       const runtime: Runtime = {
@@ -2029,9 +2033,14 @@ export class EmbeddedAgentWorkerService {
     } catch (err) {
       const sessionEnding = err instanceof SessionDeletingError || err instanceof SessionPausingError;
       if (start.stopAsked) {
-        // Never spawned: only the token and, after a finished deletion, the output are this start's to undo.
-        // The worker's fields and runtime may already belong to a later start.
+        // No `init` was sent: only what this start made is its to undo. The worker's fields and runtime may
+        // already belong to a later start.
         this.deps.mcpTokenRegistry.revoke(token);
+        if (spawned) {
+          this.safeKill(spawned, 9);
+          this.releaseSubprocess(worker, spawned);
+        }
+        this.endStdinSafely(spawnedStdin);
         await this.deleteOutputOfDeletedWorker(session, workerId);
         throw sessionEnding ? err : new ActivationSupersededError();
       }
@@ -2811,15 +2820,14 @@ export class EmbeddedAgentWorkerService {
     const session = this.deps.getSession(sessionId);
     const worker = session?.workers.get(workerId);
     if (!worker || worker.type !== 'embedded-agent') return;
-    if (worker.subprocess === null) {
-      // A start that has not spawned yet gives way. It is not waited for, so a pause never hangs on it.
-      const pending = this.activations.get(workerId);
-      if (pending?.worker === worker) {
-        pending.start.stopAsked = true;
-        this.activations.delete(workerId);
-      }
-      return;
+    const pending = this.activations.get(workerId);
+    const start = pending?.worker === worker ? pending.start : undefined;
+    // A start that has not sent `init` gives way. It is not waited for, so a pause never hangs on it.
+    if (start && (worker.subprocess === null || start.unsentToken !== undefined)) {
+      start.stopAsked = true;
+      this.activations.delete(workerId);
     }
+    if (worker.subprocess === null) return;
     const runtime = this.runtimes.get(workerId);
     const subprocess = worker.subprocess;
 
@@ -2844,6 +2852,12 @@ export class EmbeddedAgentWorkerService {
         logger.warn({ sessionId, workerId }, 'Embedded-agent did not exit on SIGTERM; sending SIGKILL');
         this.safeKill(subprocess, 9);
       }
+    }
+
+    // No exit observer exists before `init`, so this stop releases what the start would otherwise leave.
+    if (start?.unsentToken !== undefined) {
+      this.deps.mcpTokenRegistry.revoke(start.unsentToken);
+      this.releaseSubprocess(worker, subprocess);
     }
 
     if (runtime) {
@@ -2906,6 +2920,13 @@ export class EmbeddedAgentWorkerService {
   }
 
   // ========== Internals ==========
+
+  /** Clear the worker's process fields, unless a later start has put its own process there. */
+  private releaseSubprocess(worker: InternalEmbeddedAgentWorker, subprocess: PipedSubprocess): void {
+    if (worker.subprocess !== subprocess) return;
+    worker.subprocess = null;
+    worker.stdin = null;
+  }
 
   /** Serialize a command as a single NDJSON line and flush it to stdin. */
   private writeCommand(stdin: FileSink, command: EmbeddedAgentCommand): void {

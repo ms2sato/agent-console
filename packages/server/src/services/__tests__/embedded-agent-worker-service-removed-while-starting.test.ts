@@ -34,6 +34,7 @@ let written: string[];
 /** The subprocesses the service spawned and has not killed. */
 let alive: Set<number>;
 let spawns: number;
+let stdinEnds: number;
 let tokens: string[];
 
 function fakeSpawn(): SpawnAsUserFn {
@@ -53,7 +54,7 @@ function fakeSpawn(): SpawnAsUserFn {
       exited.resolve(0);
     };
     beforeClose.push(async () => end());
-    const stdin = { write: (data: string) => written.push(data), end: () => 0, flush: () => 0 };
+    const stdin = { write: (data: string) => written.push(data), end: () => ++stdinEnds, flush: () => 0 };
     return toSpawnAsUserResult({
       subprocess: { pid: id, exited: exited.promise, stdin, stdout, stderr, kill: end },
       stdin,
@@ -123,6 +124,7 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
   beforeEach(() => {
     alive = new Set();
     spawns = 0;
+    stdinEnds = 0;
     tokens = [];
     written = [];
     Reflect.set(service(), 'spawnAsUserFn', fakeSpawn());
@@ -609,6 +611,142 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
     await start;
 
     expect(position()).toEqual(current);
+  });
+
+  /** A start held between its spawn and its `init` command. */
+  async function heldBeforeInit(
+    begin = (sessionId: string, workerId: string): Promise<unknown> =>
+      h.manager.activateEmbeddedAgentWorker(sessionId, workerId),
+  ) {
+    const ids = await embeddedWorker();
+    spyOn(service()['deps'], 'getEmbeddedAgent').mockImplementation(() => CLAUDE_DEF);
+    const held = holdFirstCall(service()['deps'], 'resolveDisableClaudeAiConnectors');
+    const activations: Promise<void>[] = [];
+    const activate = service().activate.bind(service());
+    spyOn(service(), 'activate').mockImplementation((...args) => {
+      const activation = activate(...args);
+      activations.push(activation);
+      return activation;
+    });
+    const start = settled(begin(ids.sessionId, ids.workerId));
+    await held.reached;
+    expect(spawns).toBe(1);
+    return { ...ids, held, start, activations };
+  }
+
+  const inits = () => written.filter((line) => line.includes('"type":"init"'));
+
+  // Reach, measured by removing one line of the service at a time: fails without the `unsentToken` record at the
+  // spawn, without the stop giving way a spawned start, without the release in the stop, and without the check
+  // that the fields still hold the stopped process.
+  it('starts again for a restart of a start that has spawned and not sent init', async () => {
+    const { sessionId, workerId, held, start, activations } = await heldBeforeInit();
+    const restart = h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, EMBEDDED_DEF.id);
+    await until(() => activations.length === 2);
+    expect(activations[1]).not.toBe(activations[0]);
+    await restart;
+    held.release();
+
+    expect(await start).toBe('started');
+    expect(running(sessionId, workerId)).toBe(true);
+    expect(alive.size).toBe(1);
+    expect(validTokens()).toHaveLength(1);
+    expect(inits()).toHaveLength(1);
+  });
+
+  // Reach: fails without the `unsentToken` record, without the stop giving way a spawned start, without the
+  // token revoke in the stop, without the release in the stop, and without the stdin end in the start's
+  // cancelled branch.
+  it('refuses the message and attach callers of a start stopped before init', async () => {
+    // The message begins the start: one sent after the spawn does not join it.
+    let message!: ReturnType<typeof h.manager.sendEmbeddedAgentUserMessage>;
+    const { sessionId, workerId, held } = await heldBeforeInit(
+      (session, worker) => (message = h.manager.sendEmbeddedAgentUserMessage(session, worker, 'hello')),
+    );
+    const attach = settled(h.manager.activateEmbeddedAgentWorker(sessionId, workerId));
+    await h.manager.deactivateEmbeddedAgentWorker(sessionId, workerId);
+
+    expect(running(sessionId, workerId)).toBe(false);
+    expect(alive.size).toBe(0);
+    expect(validTokens()).toEqual([]);
+    held.release();
+    expect(await attach).toBeInstanceOf(ActivationSupersededError);
+    expect(await message).toMatchObject({ ok: false, code: 'STOPPING' });
+    expect(inits()).toEqual([]);
+    expect(stdinEnds).toBeGreaterThan(0);
+  });
+
+  // Reach: fails without the `unsentToken` record, without the stop giving way a spawned start, and without
+  // the kill or the release in the start's cancelled branch.
+  it('reports no success for a start that resumes while its process is being stopped', async () => {
+    const { sessionId, workerId, held, start } = await heldBeforeInit();
+    const stop = h.manager.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    held.release();
+
+    expect(await start).toBeInstanceOf(ActivationSupersededError);
+    // Killed by the start itself, not later by the stop's escalation.
+    expect(alive.size).toBe(0);
+    await stop;
+    expect(validTokens()).toEqual([]);
+    expect(inits()).toEqual([]);
+  });
+
+  // Reach: fails without the `unsentToken` record, without the stop giving way a spawned start, without the
+  // check that the fields still hold the stopped process, and without the release in the start's cancelled branch.
+  it('leaves a later start alone when the stop returns after it', async () => {
+    const { sessionId, workerId, held, start } = await heldBeforeInit();
+    const wait = holdFirstCall(service(), 'raceExit', { after: true });
+    const stop = h.manager.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    await wait.reached;
+    held.release();
+    await start;
+    await h.manager.activateEmbeddedAgentWorker(sessionId, workerId);
+    wait.release();
+    await stop;
+
+    expect(running(sessionId, workerId)).toBe(true);
+    expect(alive.size).toBe(1);
+    expect(validTokens()).toHaveLength(1);
+  });
+
+  // Reach: fails without the `unsentToken` record and without the token revoke in the stop.
+  it('stays paused, without waiting, for a pause before init', async () => {
+    const { sessionId, held, start } = await heldBeforeInit();
+    await h.manager.pauseSession(sessionId);
+
+    expect(alive.size).toBe(0);
+    expect(validTokens()).toEqual([]);
+    held.release();
+    expect(await start).toBeInstanceOf(SessionPausingError);
+    expect(h.manager.getSession(sessionId)).toBeUndefined();
+    expect(spawns).toBe(1);
+    expect(inits()).toEqual([]);
+  });
+
+  // Reach: fails without the `unsentToken` record and without the token revoke in the stop.
+  it('keeps no process, token or output for a deletion before init', async () => {
+    const { sessionId, workerId, held, start } = await heldBeforeInit();
+    await h.manager.deleteWorker(sessionId, workerId);
+
+    expect(alive.size).toBe(0);
+    expect(validTokens()).toEqual([]);
+    held.release();
+    expect(await start).toBeInstanceOf(ActivationSupersededError);
+    expect(inits()).toEqual([]);
+    expect(outputFiles(sessionId, workerId)).toEqual([]);
+  });
+
+  // Holds with and without the cancel of a spawned start. Reach: fails without the clearing of `unsentToken`
+  // after `init`.
+  it('does not cancel a start that has sent init, which still reports its failed save', async () => {
+    const { sessionId, workerId } = await embeddedWorker();
+    const save = holdFirstCall(service()['deps'], 'persistSession', { fail: true });
+    const start = settled(h.manager.activateEmbeddedAgentWorker(sessionId, workerId));
+    await save.reached;
+    await h.manager.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    save.release();
+
+    expect(await start).toMatchObject({ message: 'held call failed' });
   });
 
   // Control: passes with and without the deletion checks.
