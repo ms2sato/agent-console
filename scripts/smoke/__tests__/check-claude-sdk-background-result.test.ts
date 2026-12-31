@@ -17,6 +17,11 @@ describe('background-result smoke checks', () => {
     expect(passes([...sent, answer, taskResult, idle])).toEqual([true, false, true, true]);
   });
 
+  it("does not count a task result that arrives after the turn's idle", () => {
+    expect(hasTaskResult([...sent, answer, ownResult, idle, taskResult], 't2')).toBe(false);
+    expect(hasTaskResult([...sent, taskResult, answer, ownResult, idle], 't2')).toBe(true);
+  });
+
   it('does not count a task result that appears only in the next turn', () => {
     const timeline: Entry[] = [...sent, answer, ownResult, idle, { kind: 'sent', turn: 't3' }, taskResult];
 

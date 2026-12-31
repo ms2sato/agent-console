@@ -189,12 +189,14 @@ function checkTurn(timeline: Entry[], turn: string, marker: string): void {
 }
 
 /**
- * Whether a background task's own result arrived while `turn` was the latest
- * one sent. In both orders here that is where it falls, so without it the order
+ * Whether a background task's own result arrived while `turn` was running,
+ * that is, before its `state: idle`. In both orders here that is where it falls, so without it the order
  * under test never happened.
  */
 export function hasTaskResult(timeline: Entry[], turn: string): boolean {
-  return turnEntries(timeline, turn).some((e) => e.kind === 'result' && e.fromTask && e.messageUuid === undefined);
+  const own = turnEntries(timeline, turn);
+  const idle = own.findIndex((e) => e.kind === 'idle');
+  return own.slice(0, idle === -1 ? undefined : idle).some((e) => e.kind === 'result' && e.fromTask && e.messageUuid === undefined);
 }
 
 function requireTaskResult(timeline: Entry[], turn: string): void {
