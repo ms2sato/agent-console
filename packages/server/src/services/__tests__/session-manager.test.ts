@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime, jest } from 'bun:test';
 import * as fs from 'fs';
 import { JOB_TYPES } from '@agent-console/shared';
 import type { AgentWorker, CreateSessionRequest, CreateWorkerParams, Session, Worker } from '@agent-console/shared';
@@ -3872,6 +3872,13 @@ describe('SessionManager', () => {
   });
 
   describe('sendMessage', () => {
+    // Longer than every delayed write of one message (150ms apart), shorter than the PTY exit timeout.
+    const ALL_DELAYED_WRITES_MS = 1000;
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
     it('should inject content only when no files provided', async () => {
       const manager = await getSessionManager();
       const session = await manager.createSession({
@@ -3935,6 +3942,9 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
+      const pty = ptyFactory.instances[0];
+      const writtenBefore = pty.writtenData.length;
+      jest.useFakeTimers();
 
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
@@ -3943,13 +3953,16 @@ describe('SessionManager', () => {
       expect(message).not.toBeNull();
 
       // First part is sent immediately
-      const pty = ptyFactory.instances[0];
-      expect(pty.writtenData).toContain('check these');
+      expect(pty.writtenData.slice(writtenBefore)).toEqual(['check these']);
 
-      // Wait for delayed parts (150ms * 3 = content, file1, file2, enter)
-      await new Promise(resolve => setTimeout(resolve, 700));
-      expect(pty.writtenData).toContain('\r/tmp/file1.txt');
-      expect(pty.writtenData).toContain('\r/tmp/file2.txt');
+      // A live worker gets every delayed part, in order, then the final Enter
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+      expect(pty.writtenData.slice(writtenBefore)).toEqual([
+        'check these',
+        '\r/tmp/file1.txt',
+        '\r/tmp/file2.txt',
+        '\r',
+      ]);
     });
 
     it('should inject files only when content is empty', async () => {
@@ -3961,6 +3974,8 @@ describe('SessionManager', () => {
       });
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
+      jest.useFakeTimers();
+
       const message = await manager.sendMessage(session.id, null, agentWorker.id, '', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
       ]);
@@ -3970,8 +3985,9 @@ describe('SessionManager', () => {
       const pty = ptyFactory.instances[0];
       expect(pty.writtenData).toContain('/tmp/file1.txt');
 
-      // Wait for final Enter
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // Final Enter follows
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+      expect(pty.writtenData.at(-1)).toBe('\r');
     });
 
     it('should return null for non-existent session', async () => {
@@ -3992,6 +4008,7 @@ describe('SessionManager', () => {
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
       // Send a message with file paths, which schedules delayed writes via setTimeout
+      jest.useFakeTimers();
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
         { path: '/tmp/file2.txt', mimeType: 'text/plain' },
@@ -4004,8 +4021,7 @@ describe('SessionManager', () => {
       // Immediately delete the session before the delayed writes fire
       await manager.deleteSession(session.id);
 
-      // Wait long enough for all delayed writes to have fired (150ms * 4 parts = 600ms)
-      await new Promise(resolve => setTimeout(resolve, 800));
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
 
       // No additional PTY writes should have occurred after deletion
       expect(pty.writtenData.length).toBe(writtenCountBeforeDelete);
@@ -4027,6 +4043,7 @@ describe('SessionManager', () => {
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
       // Send a message with file paths targeting the agent worker, which schedules delayed writes
+      jest.useFakeTimers();
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
         { path: '/tmp/file2.txt', mimeType: 'text/plain' },
@@ -4042,12 +4059,63 @@ describe('SessionManager', () => {
       // Session should still exist (the terminal worker remains)
       expect(manager.getSession(session.id)).toBeDefined();
 
-      // Wait long enough for all delayed writes to have fired (150ms * 4 parts = 600ms)
-      await new Promise(resolve => setTimeout(resolve, 800));
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
 
       // No additional PTY writes should have occurred after the worker was deleted
       expect(pty.writtenData.length).toBe(writtenCountBeforeDelete);
     });
+
+    // The worker stays in the session until its PTY has exited, so delayed writes must also
+    // be dropped while an operation that ends the worker is still waiting for that exit.
+    const endingOperations: Array<{
+      name: string;
+      end: (manager: SessionManager, sessionId: string, workerId: string) => Promise<unknown>;
+    }> = [
+      { name: 'the worker is being deleted', end: (m, s, w) => m.deleteWorker(s, w) },
+      { name: 'the session is being deleted', end: (m, s) => m.deleteSession(s) },
+      { name: 'the session is being force-deleted', end: (m, s) => m.forceDeleteSession(s) },
+      { name: 'the session is being paused', end: (m, s) => m.pauseSession(s) },
+      {
+        // Worktree removal kills the workers under the deletion lock, before any deletion has started.
+        name: "the session's worktree is being removed",
+        end: (m, s) => {
+          m.acquireSessionDeletionLock(s);
+          return m.killSessionWorkers(s).finally(() => m.releaseSessionDeletionLock(s));
+        },
+      },
+    ];
+
+    for (const { name, end } of endingOperations) {
+      it(`should drop delayed writes while ${name} and its PTY has not exited`, async () => {
+        const manager = await getSessionManager();
+        const session = await manager.createSession({
+          type: 'worktree',
+          locationPath: '/test/path',
+          repositoryId: 'repo-1',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        });
+        const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
+        const pty = ptyFactory.instances[0];
+        const killCalled = new Promise<void>((resolve) => {
+          pty.kill = () => resolve();
+        });
+        const writtenBefore = pty.writtenData.length;
+        jest.useFakeTimers();
+
+        await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
+          { path: '/tmp/file1.txt', mimeType: 'text/plain' },
+        ]);
+        const ending = end(manager, session.id, agentWorker.id);
+        await killCalled;
+        jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+
+        expect(pty.writtenData.slice(writtenBefore)).toEqual(['check these']);
+
+        await pty.simulateExit(0);
+        await ending;
+      });
+    }
 
     it('should use injected PtyMessageInjectionService when provided', async () => {
       const injectCalls: Array<{ sessionId: string; workerId: string; content: string; filePaths?: string[]; isAsking?: boolean }> = [];
