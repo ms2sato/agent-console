@@ -118,10 +118,14 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
     const writes = { prompt: 0, token: 0 };
     let tokenInFile: string | undefined;
     let deletes = 0;
+    /** Token writes and finished removals, in the order they happened. */
+    const fileEvents: ('token written' | 'file removed')[] = [];
     const runAsUserImpl: typeof runAsUser = async (opts) => {
       if (opts.command.startsWith('rm -rf')) {
         deletes += 1;
-        if (deletes === 1) await holdRemoval?.arrive();
+        // The token file's removal, the second one: the start that follows must wait for the last removal.
+        if (deletes === 2) await holdRemoval?.arrive();
+        fileEvents.push('file removed');
       }
       if (opts.command.includes('cat >')) {
         if (opts.command.includes('.prompt')) {
@@ -129,6 +133,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
           await hold('prompt file write');
         } else {
           writes.token += 1;
+          fileEvents.push('token written');
           tokenInFile = String(opts.stdin);
           await hold('MCP token file write');
         }
@@ -209,6 +214,7 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
 
     return {
       manager,
+      fileEvents,
       worker,
       params,
       gate,
@@ -392,7 +398,8 @@ describe('WorkerManager: overlapping activations of one agent worker', () => {
 
     expect(await refused).toBeInstanceOf(ActivationSupersededError);
     expect((await next).spawned).toBe(true);
-    expect(arranged.writes.token).toBe(2);
+    // The refused start's prompt and token are both gone before the next start writes its token.
+    expect(arranged.fileEvents).toEqual(['token written', 'file removed', 'file removed', 'token written']);
   });
 
   // Catches: a shell activation that does not ask before its spawn.
