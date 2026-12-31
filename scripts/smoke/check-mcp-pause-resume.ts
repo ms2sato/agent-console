@@ -98,7 +98,7 @@
  *   2  bad usage / the smoke could not run (server failed to boot, git
  *      commands failed, etc.)
  */
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -325,7 +325,8 @@ async function main(): Promise<void> {
 
   process.chdir(REPO_ROOT);
 
-  const scratchRoot = mkdtempSync(path.join(os.tmpdir(), 'agent-console-mcp-pause-resume-smoke-'));
+  // The physical path: an agent records its cwd resolved, and the temp folder can be a symlink.
+  const scratchRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'agent-console-mcp-pause-resume-smoke-')));
   const disposableHome = path.join(scratchRoot, 'home');
   const worktreePDir = path.join(scratchRoot, 'worktree-p');
   // C's worktree, unlike P's and U's, is removed via `remove_worktree` in

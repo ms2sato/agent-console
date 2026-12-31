@@ -30,8 +30,9 @@ describe('findDigestInTranscripts', () => {
   });
 
   it('gives no path when the header has none', () => {
-    transcript(user('[internal:paused-digest] timestamp=t count=1\nframing path=/other'));
-    expect(findDigestInTranscripts(configDir, CWD)?.readMorePath).toBeUndefined();
+    const header = '[internal:paused-digest] timestamp=t count=1';
+    transcript(user(`${header}\nframing path=/other`));
+    expect(findDigestInTranscripts(configDir, CWD)).toStrictEqual({ header, readMorePath: undefined });
   });
 
   it('finds nothing when no agent wrote a transcript, as when the text was typed into a shell', () => {
