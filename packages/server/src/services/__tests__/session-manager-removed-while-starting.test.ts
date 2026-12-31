@@ -525,3 +525,96 @@ describe('SessionManager: rolling back a resume when one terminal cannot be stop
     expect(row?.serverPid ?? null).toBeNull();
   });
 });
+
+describe('SessionManager: no pause or deletion can fall between a start\'s spawn and its place in the session', () => {
+  installConversionHoldHarness();
+
+  /**
+   * Look from the first macrotask after the next spawn: the earliest point at which a request, a timer or an
+   * I/O completion could begin a pause or a deletion.
+   */
+  function lookAfterNextSpawn(sessionId: string) {
+    const initialised = new Set<string>();
+    const outputs = lifecycleDeps().workerOutputFileManager;
+    const initialise = outputs.initializeWorkerOutput.bind(outputs);
+    spyOn(outputs, 'initializeWorkerOutput').mockImplementation((...args) => {
+      initialised.add(args[1]);
+      return initialise(...args);
+    });
+    const userMode = workerManager()['userMode'];
+    const spawn = userMode.spawnPty.bind(userMode);
+    const seen = Promise.withResolvers<{ inSession: boolean; outputInitCalled: boolean }>();
+    spyOn(userMode, 'spawnPty').mockImplementationOnce((options) => {
+      const pty = spawn(options);
+      setImmediate(() => {
+        const worker = [...h.manager['sessions'].get(sessionId)!.workers.values()].find(
+          (w) => (w.type === 'agent' || w.type === 'terminal') && w.pty === pty,
+        );
+        seen.resolve({ inSession: worker !== undefined, outputInitCalled: worker !== undefined && initialised.has(worker.id) });
+      });
+      return pty;
+    });
+    return seen.promise;
+  }
+
+  const addAgent = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
+  const addShell = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'terminal' });
+
+  // Catches: a wait that spans a turn of the event loop (I/O, a timer), added between the spawn and `session.workers.set`, where the new terminal is in no session
+  // that a pause or a deletion could stop it from.
+  it.each([
+    ['a new agent worker', (s: string) => addAgent(s)],
+    ['a new shell worker', (s: string) => addShell(s)],
+    ['a restarted agent worker', (s: string, a: string) => h.manager.restartAgentWorker(s, a, 'continue')],
+  ] as const)('has %s in the session before the next turn of the event loop', async (_name, start) => {
+    const { sessionId, agentId } = await sessionWithBoth();
+    const seen = lookAfterNextSpawn(sessionId);
+    await start(sessionId, agentId);
+    expect((await seen).inSession).toBe(true);
+  });
+
+  // Catches: a wait that spans a turn of the event loop, added before the output initialisation is called, where a deletion's cleanup could run
+  // ahead of it and the initialisation then leave files behind.
+  it.each([
+    ['agent', addAgent],
+    ['shell', addShell],
+  ] as const)('has called the output initialisation of a new %s worker before the next turn of the event loop', async (_name, add) => {
+    const { sessionId } = await sessionWithBoth();
+    const seen = lookAfterNextSpawn(sessionId);
+    await add(sessionId);
+    expect((await seen).outputInitCalled).toBe(true);
+  });
+
+  // Catches: an output cleanup that does not queue behind an initialisation already holding the worker's lock.
+  it.each(['session', 'worker'] as const)(
+    'leaves no output file when the %s is deleted while a new worker\'s output is being initialised',
+    async (deleted) => {
+      const { sessionId } = await sessionWithBoth();
+      const outputs = lifecycleDeps().workerOutputFileManager;
+      const runCleanupJobs = captureCleanupJobs();
+      // `ensureWorkerDir` is the first thing done while the lock is held.
+      const ensureWorkerDir = outputs['ensureWorkerDir'].bind(outputs);
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      beforeClose.push(async () => gate.resolve());
+      outputs['ensureWorkerDir'] = async (...args) => {
+        reached.resolve();
+        await gate.promise;
+        return ensureWorkerDir(...args);
+      };
+      const starting = h.manager.createWorker(sessionId, { type: 'terminal' }).catch(() => null);
+      await reached.promise;
+      const workerId = [...h.manager['sessions'].get(sessionId)!.workers.keys()].at(-1)!;
+      if (deleted === 'session') expect(await h.manager.deleteSession(sessionId)).toBe(true);
+      else expect(await h.manager.deleteWorker(sessionId, workerId)).toBe(true);
+      const cleaning = runCleanupJobs();
+      // Long enough for a cleanup that does not wait for the lock to finish.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate.resolve();
+      await cleaning;
+      await starting;
+
+      expect(outputFilesOf(workerId)).toEqual([]);
+    },
+  );
+});
