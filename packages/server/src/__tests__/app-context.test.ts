@@ -870,6 +870,20 @@ describe('AppContext', () => {
       expect(await sources()).toEqual([]);
     });
 
+    // Without the shutdown check in the timer callback this fails.
+    it('keeps the waiting tick of an interval timer whose delivery returns after the timers were disposed', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      timerManager.disposeAll();
+
+      await finish();
+
+      // As long as the deleted case takes to see its row go.
+      for (let i = 0; i < 100; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([`timer:${timerId}`]);
+    });
+
     it('keeps the waiting tick of an interval timer that still exists', async () => {
       const { timerId, sources, finish } = await tickHeldInInsert();
 

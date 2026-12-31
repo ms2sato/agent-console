@@ -93,13 +93,17 @@ export interface OutboxSubmit {
   params: PtyNotificationParams;
   replyToSessionId?: string;
   sourceId?: string;
-  /** When the notice was queued, if that was before now. */
-  queuedAt?: string;
   /** Replace this worker's waiting rows with the same `sourceId` instead of adding another. */
   replaceSourceId?: boolean;
   /** Called when the Enter of THIS notification's delivery was written. */
   onSubmitted?: () => void;
 }
+
+/** A notice to record without delivering it now. */
+export type OutboxRecord = Omit<OutboxSubmit, 'replaceSourceId'> & {
+  /** When the notice was queued, if that was before now. */
+  queuedAt?: string;
+};
 
 /** The row every deferral writes, whether the session is paused or the worker is refusing. */
 export function newDeferredRow(
@@ -198,7 +202,6 @@ export class NotificationOutbox {
       const row = newDeferredRow(entry.sessionId, entry.workerId, entry.params, {
         replyToSessionId: entry.replyToSessionId,
         sourceId: entry.sourceId,
-        queuedAt: entry.queuedAt,
       });
       // Claimed before the insert: the resume flush can list the row as soon as it is committed, and
       // must already see it as this outbox's. Nothing drains it earlier: this worker's chain is ours.
@@ -248,6 +251,40 @@ export class NotificationOutbox {
       if (outcome.own === 'gone') return outcome.status === 'gone' ? outcome.result : { ok: true, queued: true };
       return { ok: true, queued: true } as const;
     });
+  }
+
+  /**
+   * Record without delivering, and without waiting on the worker's chain: a delivery in flight to the
+   * worker does not delay the caller. The row is owned only if `stillOwned` says so once the insert is
+   * done; nothing is delivered until the caller's next {@link kick} (or another signal). Ownership comes
+   * after the insert, because a drain drops an owned row that the table does not hold yet.
+   */
+  async recordWaiting(
+    entry: OutboxRecord,
+    stillOwned: () => boolean,
+  ): Promise<{ ok: true } | Extract<WorkerNotificationResult, { ok: false }>> {
+    const row = newDeferredRow(entry.sessionId, entry.workerId, entry.params, {
+      replyToSessionId: entry.replyToSessionId,
+      sourceId: entry.sourceId,
+      queuedAt: entry.queuedAt,
+    });
+    try {
+      await this.deps.repository.insert(row, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, this.deps.neverEvictFrom);
+    } catch (err) {
+      logger.error(
+        { sessionId: entry.sessionId, workerId: entry.workerId, kind: entry.params.kind, err },
+        'Failed to record a notification',
+      );
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to store the notification',
+        reason: 'deferral-failed',
+      };
+    }
+    if (!this.disposed && stillOwned()) {
+      this.owned.set(row.id, { sessionId: row.sessionId, workerId: row.workerId, onSubmitted: entry.onSubmitted });
+    }
+    return { ok: true };
   }
 
   /**

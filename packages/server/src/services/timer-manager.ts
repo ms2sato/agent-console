@@ -162,6 +162,7 @@ export type TimerTick = (timer: TimerInfo, fire: TimerFire) => void | Promise<On
 
 export class TimerManager {
   private timers = new Map<string, StoredTimer>();
+  private disposed = false;
   private onTick: TimerTick;
 
   constructor(
@@ -519,7 +520,13 @@ export class TimerManager {
     return count;
   }
 
+  /** True after {@link disposeAll}: a timer missing from then on was not deleted, the server is stopping. */
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
   disposeAll(): void {
+    this.disposed = true;
     for (const stored of this.timers.values()) {
       clearTimeout(stored.handle);
     }
