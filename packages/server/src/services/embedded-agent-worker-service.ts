@@ -970,6 +970,9 @@ interface PendingStart {
 
 export class EmbeddedAgentWorkerService {
   private readonly runtimes = new Map<string, Runtime>();
+  /** Worker objects a conversion is replacing: no start of them goes on meanwhile. */
+  private readonly replacing = new WeakSet<InternalWorker>();
+
   /**
    * In-flight activations keyed by workerId, joined only by a caller for the same worker object. Guards against two concurrent
    * `activate()` calls for the same worker (e.g. two WS clients hitting
@@ -1140,7 +1143,18 @@ export class EmbeddedAgentWorkerService {
 
   /** Whether the worker was deleted, or another worker object has taken its id over. */
   private isStartOvertaken(session: InternalSession, worker: InternalWorker): boolean {
+    if (this.replacing.has(worker)) return true;
     return this.deps.deletionMark.isWorkerDeleted(session, worker.id) || session.workers.get(worker.id) !== worker;
+  }
+
+  /** Run the part of a conversion that stops this worker object and puts another in its place. */
+  async whileReplacing<T>(worker: InternalWorker, run: () => Promise<T>): Promise<T> {
+    this.replacing.add(worker);
+    try {
+      return await run();
+    } finally {
+      this.replacing.delete(worker);
+    }
   }
 
   /**
@@ -1398,6 +1412,7 @@ export class EmbeddedAgentWorkerService {
       if (!everActivated) {
         // First-ever activation: nothing to restore, proceed with today's v1 reset unconditionally.
         const newEpoch = await this.deps.workerOutputFileManager.resetWorkerOutput(sessionId, workerId, resolver);
+        this.assertStartMayProceed(session, worker, start);
         worker.epoch = newEpoch;
         worker.outputOffset = 0;
       } else {
@@ -1474,6 +1489,7 @@ export class EmbeddedAgentWorkerService {
           // independent of the manifest's actual current generation), so it
           // must be explicitly synced to the manifest's real current
           // coordinates here rather than assumed already correct.
+          this.assertStartMayProceed(session, worker, start);
           worker.epoch = currentEpoch;
           worker.outputOffset = currentOffset;
         } catch (err) {
@@ -1521,6 +1537,7 @@ export class EmbeddedAgentWorkerService {
             // currently is on disk -- sync from the marker append's own
             // manifest read, the same pattern the success branch's
             // `currentEpoch`/`currentOffset` sync uses.
+            this.assertStartMayProceed(session, worker, start);
             worker.epoch = preserved.epoch;
             worker.outputOffset = preserved.offset;
             restoreInfo = {
@@ -1554,6 +1571,7 @@ export class EmbeddedAgentWorkerService {
                 ...(declarationLine !== undefined ? { persistentMarkerLine: declarationLine } : {}),
               },
             );
+            this.assertStartMayProceed(session, worker, start);
             worker.epoch = newEpoch;
             worker.outputOffset =
               declarationLine !== undefined ? Buffer.byteLength(`${declarationLine}\n`, 'utf-8') : 0;

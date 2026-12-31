@@ -970,6 +970,7 @@ export class SessionManager {
         this.embeddedAgentWorkerService.discardHeldNotifications(workerId),
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
+      whileReplacingEmbeddedAgentWorker: (worker, run) => this.embeddedAgentWorkerService.whileReplacing(worker, run),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
       getWebSocketCallbacks: () => this.webSocketCallbacks,

@@ -61,20 +61,20 @@ function fakeSpawn(): SpawnAsUserFn {
   };
 }
 
-/** Make the first call of `target[method]` wait until released; `fail` makes it reject then. */
-function holdFirstCall(target: object, method: string, { fail = false } = {}) {
+/** Make the first call of `target[method]` wait until released (`after`: once it has run); `fail` makes it reject. */
+function holdFirstCall(target: object, method: string, { fail = false, after = false } = {}) {
   const original = Reflect.get(target, method) as (...args: unknown[]) => unknown;
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   beforeClose.push(async () => gate.resolve());
   let calls = 0;
   Reflect.set(target, method, async (...args: unknown[]) => {
-    if (++calls === 1) {
-      reached.resolve();
-      await gate.promise;
-      if (fail) throw new Error('held call failed');
-    }
-    return original.apply(target, args);
+    if (++calls !== 1) return original.apply(target, args);
+    const result = after ? await original.apply(target, args) : undefined;
+    reached.resolve();
+    await gate.promise;
+    if (fail) throw new Error('held call failed');
+    return after ? result : original.apply(target, args);
   });
   return { reached: reached.promise, release: () => gate.resolve() };
 }
@@ -498,6 +498,100 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
 
     expect(spawns).toBe(1);
     expect(validTokens()).toHaveLength(1);
+  });
+
+  // Catches: a start of the old worker, asked after the conversion stopped it, spawning before the new worker
+  // is in the session.
+  it.each([
+    ['another embedded agent', true, 1],
+    ['a terminal agent', false, 0],
+  ] as const)('starts nothing for a start asked during the conversion to %s', async (_name, toEmbedded, successors) => {
+    const { sessionId, workerId } = await embeddedWorker();
+    useOtherDefinition();
+    await h.manager.activateEmbeddedAgentWorker(sessionId, workerId);
+    spawns = 0;
+    const wipe = holdFirstCall(service()['deps'].workerOutputFileManager, 'deleteWorkerOutput');
+    const conversion = toEmbedded
+      ? h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id)
+      : h.manager.restartAgentWorker(sessionId, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
+    await wipe.reached;
+    expect(await settled(h.manager.activateEmbeddedAgentWorker(sessionId, workerId))).toBeInstanceOf(ActivationSupersededError);
+    expect(spawns).toBe(0);
+    wipe.release();
+    await conversion;
+
+    expect(spawns).toBe(successors);
+    expect(alive.size).toBe(successors);
+    expect(validTokens()).toHaveLength(successors);
+  });
+
+  // Catches: a start asked once the old process has exited, while the conversion's stop has not returned.
+  it('starts nothing for a start asked while the conversion is still stopping the old process', async () => {
+    const { sessionId, workerId } = await embeddedWorker();
+    useOtherDefinition();
+    await h.manager.activateEmbeddedAgentWorker(sessionId, workerId);
+    spawns = 0;
+    const flush = holdFirstCall(service()['deps'].workerOutputFileManager, 'forceFlush');
+    const conversion = h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id);
+    await flush.reached;
+    expect(running(sessionId, workerId)).toBe(false);
+    expect(await settled(h.manager.activateEmbeddedAgentWorker(sessionId, workerId))).toBeInstanceOf(ActivationSupersededError);
+    flush.release();
+    await conversion;
+
+    expect(spawns).toBe(1);
+    expect(alive.size).toBe(1);
+    expect(validTokens()).toHaveLength(1);
+  });
+
+  // Catches: a conversion that fails leaving the old worker marked as being replaced.
+  it.each([
+    ['another embedded agent', 'initializeEmbeddedAgentWorker'],
+    ['a terminal agent', 'initializeAgentWorker'],
+  ] as const)('can start the old worker after a failed conversion to %s', async (_name, step) => {
+    const { sessionId, workerId } = await embeddedWorker();
+    useOtherDefinition();
+    spyOn(h.manager['workerManager'], step).mockImplementationOnce(() => {
+      throw new Error('conversion failed');
+    });
+    const conversion =
+      step === 'initializeAgentWorker'
+        ? h.manager.restartAgentWorker(sessionId, workerId, 'fresh', CLAUDE_CODE_AGENT_ID)
+        : h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, OTHER_DEF.id);
+    await expect(conversion).rejects.toThrow('conversion failed');
+    await h.manager.activateEmbeddedAgentWorker(sessionId, workerId);
+
+    expect(running(sessionId, workerId)).toBe(true);
+  });
+
+  // Catches: a cancelled start that resumes after an output write of its own and moves the worker's output
+  // coordinates back under the start that replaced it.
+  it.each([
+    ['first output reset', false, 'resetWorkerOutput', []],
+    ['restore read', true, 'readHistoryForRestore', []],
+    ['restore failure marker', true, 'appendRestoreFailureMarker', ['readHistoryWithOffset']],
+    ['restore failure reset', true, 'resetWorkerOutput', ['readHistoryWithOffset', 'appendRestoreFailureMarker']],
+  ] as const)('leaves the output position to the new start when held after the %s', async (_name, before, step, failing) => {
+    const { sessionId, workerId } = await workerWithHistory(before);
+    for (const method of failing) {
+      spyOn(outputs(), method).mockImplementationOnce(async () => {
+        throw new Error('restore failed');
+      });
+    }
+    const held = holdFirstCall(outputs(), step, { after: true });
+    const start = settled(h.manager.activateEmbeddedAgentWorker(sessionId, workerId));
+    await held.reached;
+    await h.manager.restartAgentWorkerAsEmbedded(sessionId, workerId, EMBEDDED_DEF.id);
+    await h.manager.sendEmbeddedAgentUserMessage(sessionId, workerId, 'x'.repeat(500));
+    const position = () => {
+      const worker = h.manager.getWorker(sessionId, workerId);
+      return worker?.type === 'embedded-agent' ? [worker.epoch, worker.outputOffset] : [];
+    };
+    const current = position();
+    held.release();
+    await start;
+
+    expect(position()).toEqual(current);
   });
 
   // Control: passes with and without the deletion checks.
