@@ -312,6 +312,80 @@ describe('ManagedSessionKeeper: what holds a session', () => {
     expect(h.events('agent_worker_relaunched')).toEqual([expect.objectContaining({ attempt: 1 })]);
   });
 
+  describe('a start set aside by a pause', () => {
+    /** One start made, the next one waiting, then the pause's suspend. */
+    async function suspended() {
+      const h = harness();
+      h.die();
+      await h.pass(5 * SECOND);
+      h.die();
+      h.keeper.pauseSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(h.restores).toHaveLength(1);
+      return h;
+    }
+    const attempts = (h: ReturnType<typeof harness>) => h.events('agent_worker_relaunched').map((line) => line.attempt);
+
+    it('is made after the series delay when the pause failed, and the attempt number continues', async () => {
+      const h = await suspended();
+      h.keeper.resumeSession('s1');
+      await h.pass(30 * SECOND - 1);
+      expect(h.restores).toHaveLength(1);
+      await h.pass(1);
+      expect(attempts(h)).toEqual([1, 2]);
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(h.restores).toHaveLength(2);
+    });
+
+    it('is made again when it was running at the suspend', async () => {
+      const h = harness();
+      const held = Promise.withResolvers<RestoreWorkerResult>();
+      h.world.restore = () => held.promise;
+      h.die();
+      jest.advanceTimersByTime(5 * SECOND);
+      await Promise.resolve();
+      h.keeper.pauseSession('s1');
+      held.resolve({ success: false, errorCode: 'ACTIVATION_FAILED', message: '' });
+      await h.keeper.whenIdle();
+      h.world.restore = async () => restored();
+      h.keeper.resumeSession('s1');
+      await h.pass(5 * SECOND);
+      expect(attempts(h)).toEqual([1]);
+    });
+
+    it('is not made when the worker has a terminal at the resume, and nothing is logged', async () => {
+      const h = await suspended();
+      const lines = h.lines.length;
+      h.world.state = 'running';
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(h.restores).toHaveLength(1);
+      expect(h.lines).toHaveLength(lines);
+    });
+
+    it.each([
+      ['deletion', (keeper: ManagedSessionKeeper) => keeper.forgetSession('s1')],
+      ['shutdown', (keeper: ManagedSessionKeeper) => keeper.stop()],
+    ])('is dropped by a %s', async (_name, drop) => {
+      const h = await suspended();
+      drop(h.keeper);
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(h.restores).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('is replaced by a later exit', async () => {
+      const h = await suspended();
+      h.die({ exitCode: 1 });
+      h.keeper.resumeSession('s1');
+      await h.pass(10 * MINUTE);
+      expect(h.restores).toHaveLength(2);
+      expect(h.events('agent_worker_relaunched').at(-1)).toMatchObject({ exitCode: 1, attempt: 2 });
+    });
+  });
+
   it.each([
     ['pause', (keeper: ManagedSessionKeeper) => keeper.pauseSession('s1')],
     ['deletion', (keeper: ManagedSessionKeeper) => keeper.forgetSession('s1')],

@@ -81,6 +81,10 @@ interface Series {
   count: number;
   gaveUp: GiveUpReason | null;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** The exit of the start that is waiting, queued or running. */
+  due: AgentExit | undefined;
+  /** The exit whose start a pause cancelled, until the session is resumed or the pause fails. */
+  aside: AgentExit | undefined;
   /** A start is queued or running. */
   busy: boolean;
   /** The latest exit that arrived while `busy`. */
@@ -123,9 +127,19 @@ export class ManagedSessionKeeper {
     if (entry === undefined) return;
     let series = entry.workers.get(workerId);
     if (series === undefined) {
-      series = { count: 0, gaveUp: null, timer: undefined, busy: false, pending: undefined, generation: 0 };
+      series = {
+        count: 0,
+        gaveUp: null,
+        timer: undefined,
+        due: undefined,
+        aside: undefined,
+        busy: false,
+        pending: undefined,
+        generation: 0,
+      };
       entry.workers.set(workerId, series);
     }
+    series.aside = undefined;
     if (series.busy) {
       series.pending = exit;
       return;
@@ -133,16 +147,35 @@ export class ManagedSessionKeeper {
     this.apply({ entry, workerId, series }, exit);
   }
 
-  /** A pause: no start that is waiting is made. The count of a series is kept. */
+  /** A pause: no start that is waiting is made, and it is set aside. The count of a series is kept. */
   pauseSession(sessionId: string): void {
-    for (const series of this.entries.get(sessionId)?.workers.values() ?? []) this.cancel(series);
+    for (const series of this.entries.get(sessionId)?.workers.values() ?? []) {
+      const cancelled = series.pending ?? (series.timer !== undefined || series.busy ? series.due : undefined);
+      this.cancel(series);
+      series.aside = cancelled ?? series.aside;
+    }
+  }
+
+  /**
+   * The session was resumed, or a pause of it failed: judge each set-aside exit again. After a resume the
+   * worker has a terminal, which ends the series when the delay is over.
+   */
+  resumeSession(sessionId: string): void {
+    const entry = this.entries.get(sessionId);
+    if (this.stopped || entry === undefined) return;
+    for (const [workerId, series] of entry.workers) {
+      const exit = series.aside;
+      if (exit === undefined) continue;
+      series.aside = undefined;
+      this.apply({ entry, workerId, series }, exit);
+    }
   }
 
   /** The session was deleted: cancel and drop its record. */
   forgetSession(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (entry === undefined) return;
-    this.pauseSession(sessionId);
+    for (const series of entry.workers.values()) this.cancel(series);
     this.entries.delete(sessionId);
     this.logger.debug({ key: entry.key, sessionId }, 'Managed session record dropped');
   }
@@ -150,7 +183,9 @@ export class ManagedSessionKeeper {
   /** No waiting start is made after this, and none begins. */
   stop(): void {
     this.stopped = true;
-    for (const sessionId of this.entries.keys()) this.pauseSession(sessionId);
+    for (const entry of this.entries.values()) {
+      for (const series of entry.workers.values()) this.cancel(series);
+    }
   }
 
   getEntryState(sessionId: string): ManagedEntryState | undefined {
@@ -174,6 +209,7 @@ export class ManagedSessionKeeper {
     series.timer = undefined;
     series.busy = false;
     series.pending = undefined;
+    series.aside = undefined;
     series.generation += 1;
   }
 
@@ -216,6 +252,7 @@ export class ManagedSessionKeeper {
   private schedule(target: Target, exit: AgentExit): void {
     const { series } = target;
     const { delaysMs } = this.timing;
+    series.due = exit;
     series.timer = setTimeout(() => {
       series.timer = undefined;
       series.busy = true;

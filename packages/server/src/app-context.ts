@@ -1030,8 +1030,8 @@ export async function createAppContext(
             });
             sessionManager.registerPauseParticipant('managed-session-keeper', {
               suspend: (sessionId) => keeper.pauseSession(sessionId),
-              // The resume starts the workers itself.
-              resume: () => {},
+              // Also called when a pause fails.
+              resume: (sessionId) => keeper.resumeSession(sessionId),
             });
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
             return keeper;

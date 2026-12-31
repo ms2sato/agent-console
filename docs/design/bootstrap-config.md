@@ -172,7 +172,7 @@ Two passes, one config read:
 
 The first pass runs before sessions are resumed or restored by anything else, and the second pass runs after the timers have been restored from the database (`restoreTimers` runs in `createAppContext`), so "is this timer present" reads the same state a running server would.
 
-**I-11 (session lifecycle participation):** the two passes are one-shot and hold nothing per session. The keeper (section "Keeping managed sessions running") holds a pending delay per worker: **pause** cancels it (a pause participant named `managed-session-keeper`), **delete** cancels it and drops the record, **resume** does nothing (the resume starts the workers itself), **server restart** loses it (a known limit).
+**I-11 (session lifecycle participation):** the two passes are one-shot and hold nothing per session. The keeper (section "Keeping managed sessions running") holds a pending delay per worker: **pause** sets it aside (a pause participant named `managed-session-keeper`), **delete** cancels it and drops the record, **resume**, or a pause that fails, judges the set-aside exit again (after a resume the worker has a terminal, so nothing is started), **server restart** loses it (a known limit).
 
 ## 8. Keeping managed sessions running
 
@@ -201,7 +201,7 @@ Otherwise the exit code plays no part. Opening the worker, a reload or a reconne
 
 ### "May touch"
 
-Before a start, the keeper asks one predicate. The base is `SessionManager`'s, also used by the conversation poll: not disposed, the worker is still that session's live worker, the session is not being deleted or paused, and no operation holds its lifecycle lock. The keeper adds: no restart of the worker in flight and no conversion hold on it. A refusal, or `SessionPausingError` / `SessionDeletingError` from the start, leaves the session alone: the attempt is not counted and nothing is logged as an error. The keeper tries again after the same delay; a pause or a delete cancels it.
+Before a start, the keeper asks one predicate. The base is `SessionManager`'s, also used by the conversation poll: not disposed, the worker is still that session's live worker, the session is not being deleted or paused, and no operation holds its lifecycle lock. The keeper adds: no restart of the worker in flight and no conversion hold on it. A refusal, or `SessionPausingError` / `SessionDeletingError` from the start, leaves the session alone: the attempt is not counted and nothing is logged as an error. The keeper tries again after the same delay; a delete cancels it; a pause sets it aside until the session is resumed or the pause fails.
 
 A session that is not in memory is not tried again: the count of the series is kept and nothing is logged above debug, because whatever loads the session again starts its workers itself. When its row is gone, the record is dropped.
 
@@ -283,6 +283,7 @@ PR 2 decisions:
 - **A child that has not yet received its initial prompt when its parent is created again receives that prompt later with the old parent's ids; its reports then fail until it is told again (the next re-link, or a person).**
 - **A running child keeps the old parent ids in its environment until its next start.**
 - **A re-link message that could not be sent is not sent again.** The link is already written, so the next start finds nothing to do. (A link that could not be written is tried again at the next start.)
+- **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
 - **The keeper's counts and states are lost on a server restart.**
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
