@@ -11,6 +11,7 @@
  * Every reason in a report is a fixed phrase naming keys at most (R9): a prompt, an action or the
  * details of a git error never reach a log line from here.
  */
+import { nullIfSuperseded } from '../worker-manager.js';
 import { canReceiveNotifications } from '@agent-console/shared';
 import type { Repository, Session } from '@agent-console/shared';
 import { createLogger } from '../../lib/logger.js';
@@ -442,7 +443,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     try {
       const worker = deps.sessions.getLiveSession(created.sessionId)?.workers.find((w) => w.type === 'embedded-agent');
       if (worker === undefined) throw new Error('no embedded agent worker');
-      await deps.sessions.activateEmbeddedAgentWorker(created.sessionId, worker.id);
+      await nullIfSuperseded(deps.sessions.activateEmbeddedAgentWorker(created.sessionId, worker.id));
     } catch (error) {
       embeddedActivationFailed = true;
       ctx.logger.warn(

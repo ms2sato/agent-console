@@ -66,6 +66,7 @@ import {
   EmbeddedAgentActivationError,
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
+import { nullIfSuperseded } from '../services/worker-manager.js';
 import { resolveEmbeddedAgentSandboxConfig } from '../services/embedded-agent-sandbox-config.js';
 import { sessionSettingsSubject, type SandboxSettingsCheck } from '../services/sandbox-settings-check.js';
 import {
@@ -1764,7 +1765,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
           // (worker-lifecycle-manager.ts).
           if (agentWorker.type === 'embedded-agent') {
             try {
-              await sessionManager.activateEmbeddedAgentWorker(session.id, agentWorker.id);
+              await nullIfSuperseded(sessionManager.activateEmbeddedAgentWorker(session.id, agentWorker.id));
+              if (!sessionManager.getWorker(session.id, agentWorker.id)) {
+                return errorResult(`Worker ${agentWorker.id} not found in session ${session.id}`);
+              }
             } catch (err) {
               // Only the enumerable, developer-authored reasons (marked by
               // EmbeddedAgentActivationError) are safe to forward verbatim --

@@ -299,6 +299,7 @@ interface Harness {
   session: InternalSession;
   fake: FakeSpawn;
   mint: ReturnType<typeof mock>;
+  revoke: ReturnType<typeof mock>;
   revokeByWorker: ReturnType<typeof mock>;
   resetWorkerOutput: ReturnType<typeof mock>;
   bufferOutput: ReturnType<typeof mock>;
@@ -441,6 +442,7 @@ function setup(opts?: {
   const fake = makeFakeSpawn({ endThrows: opts?.spawnEndThrows });
 
   const mint = mock(() => TOKEN);
+  const revoke = mock(() => {});
   const revokeByWorker = mock(() => {});
   const resetWorkerOutput = mock(
     async (
@@ -546,10 +548,12 @@ function setup(opts?: {
     // so every pre-existing test in this file stays hermetic.
     resolveAsrtCliPathFn:
       opts?.resolveAsrtCliPathFnOverride ?? (() => ({ path: '/fake/asrt/cli.js', source: 'env' as const })),
-    mcpTokenRegistry: { mint: mint as never, revokeByWorker: revokeByWorker as never },
+    mcpTokenRegistry: { mint: mint as never, revoke: revoke as never, revokeByWorker: revokeByWorker as never },
+    deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
     mcpServerPermissionRepository: { listByScope: listByScope as never },
     workerOutputFileManager: opts?.realWorkerOutputFileManager ?? {
       forceFlush: forceFlush as never,
+      deleteWorkerOutput: (async () => {}) as never,
       resetWorkerOutput: resetWorkerOutput as never,
       bufferOutput: bufferOutput as never,
       hasEverBeenActivated: hasEverBeenActivated as never,
@@ -584,6 +588,7 @@ function setup(opts?: {
     session,
     fake,
     mint,
+    revoke,
     revokeByWorker,
     resetWorkerOutput,
     bufferOutput,
