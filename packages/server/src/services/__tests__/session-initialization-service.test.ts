@@ -19,6 +19,7 @@ import {
   buildPersistedAgentWorker,
   buildPersistedTerminalWorker,
   buildPersistedGitDiffWorker,
+  buildPersistedEmbeddedAgentWorker,
   buildPersistedFileViewerWorker,
 } from '../../__tests__/utils/build-test-data.js';
 
@@ -343,6 +344,20 @@ describe('SessionInitializationService', () => {
           ]);
         });
       }
+
+      it('saves an embedded-agent worker of a paused session with no pid', async () => {
+        const session = buildPersistedQuickSession({
+          id: 's1',
+          locationPath: '/folders/s1',
+          serverPid: 12345,
+          workers: [buildPersistedEmbeddedAgentWorker({ id: 's1-embedded', pid: 3333 })],
+        });
+
+        const result = await run([session], { '/folders/s1': { outcome: 'missing' } });
+
+        const saved = await result.sessionRepository.findById('s1');
+        expect(saved?.workers.map((w) => ('pid' in w ? w.pid : 'none'))).toEqual([null]);
+      });
 
       it('keeps every row when the parent of all folders is missing', async () => {
         const sessions = ['s1', 's2', 's3'].map((id) => deadSession(id));
@@ -1159,6 +1174,35 @@ describe('SessionInitializationService', () => {
   });
 
   describe('cleanupOrphanProcesses (via initialize)', () => {
+    it('counts the rows that hold no server pid on its closing line, with no line for each', async () => {
+      const quick = (id: string, extra: { serverPid: number | null; pausedAt?: string }) =>
+        buildPersistedQuickSession({ id, locationPath: `/folders/${id}`, ...extra });
+      const { service } = createService({
+        sessions: [
+          quick('inherited', { serverPid: 12345 }),
+          quick('paused', { serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' }),
+          quick('cleared-by-shutdown', { serverPid: null }),
+        ],
+      });
+      const warnSpy = spyOn(rootLogger, 'warn');
+      const infoSpy = spyOn(rootLogger, 'info');
+      warnSpy.mockClear();
+      infoSpy.mockClear();
+
+      try {
+        await service.initialize();
+
+        expect(warnSpy.mock.calls).toEqual([]);
+        const closing = infoSpy.mock.calls.filter((call) => call[1] === 'Orphan cleanup completed');
+        expect(closing.map((call) => call[0] as unknown)).toEqual([
+          expect.objectContaining({ withoutServerPid: 3 }),
+        ]);
+      } finally {
+        warnSpy.mockRestore();
+        infoSpy.mockRestore();
+      }
+    });
+
     // A session reaches the second branch when initializeSessions left it
     // untouched (another live server owned it) and its owner has ended since.
     it('saves a session whose owner server ended during the start as paused, and deletes nothing', async () => {

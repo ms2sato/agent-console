@@ -502,6 +502,49 @@ describe('AppContext', () => {
       }
     });
 
+    // Fails when the call is removed, or moved after the database closes.
+    it('saves the sessions after disposing the session manager and before closing the database', async () => {
+      const context = await createTestContext();
+      const order: string[] = [];
+      const originalDispose = context.sessionManager.dispose.bind(context.sessionManager);
+      const originalPersist = context.sessionManager.persistSessionsForShutdown.bind(context.sessionManager);
+      const originalDestroy = context.db.destroy.bind(context.db);
+      spyOn(context.sessionManager, 'dispose').mockImplementation(() => {
+        order.push('sessionManager.dispose');
+        originalDispose();
+      });
+      spyOn(context.sessionManager, 'persistSessionsForShutdown').mockImplementation(async () => {
+        order.push('persistSessionsForShutdown');
+        await originalPersist();
+      });
+      spyOn(context.db, 'destroy').mockImplementation(async () => {
+        order.push('db.destroy');
+        await originalDestroy();
+      });
+
+      await shutdownAppContext(context);
+
+      expect(order).toEqual(['sessionManager.dispose', 'persistSessionsForShutdown', 'db.destroy']);
+    });
+
+    // Fails when the call is removed, or when its failure is not caught.
+    it('logs a failed session write once and still closes the database', async () => {
+      const context = await createTestContext();
+      spyOn(context.sessionManager, 'persistSessionsForShutdown').mockRejectedValue(new Error('disk full'));
+      const destroy = spyOn(context.db, 'destroy');
+      const errorSpy = spyOn(rootLogger, 'error');
+
+      try {
+        await shutdownAppContext(context);
+
+        const logged = errorSpy.mock.calls.filter((call) => call[1] === 'Failed to save sessions at shutdown');
+        expect(logged).toHaveLength(1);
+        expect(destroy).toHaveBeenCalledTimes(1);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
     it('P4: logs flush failures once as an aggregate and continues teardown (Issue #1730)', async () => {
       appContext = await createTestContext();
 
