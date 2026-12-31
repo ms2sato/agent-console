@@ -35,7 +35,7 @@ import type {
 } from './worker-types.js';
 import { isInternalPtyWorker, isStreamWorker } from './worker-types.js';
 import type { InternalSession } from './internal-types.js';
-import { ActivationSupersededError, type AgentActivationResult, type InputOrigin, type WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, nullIfSuperseded, type InputOrigin, type WorkerManager } from './worker-manager.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { JobQueue } from '../jobs/index.js';
@@ -532,6 +532,7 @@ export class WorkerLifecycleManager {
     const username = await this.deps.resolveSpawnUsername(session.createdBy);
 
     // Activate PTY based on worker type
+    let activation: { spawned: boolean } | null;
     if (worker.type === 'agent') {
       const effectiveAgentId = this.resolveEffectiveAgentId(worker.agentId, { sessionId, workerId });
       // Reviving an already-existing worker (not a fresh start): the
@@ -541,41 +542,29 @@ export class WorkerLifecycleManager {
         initialPrompt: session.initialPrompt,
         initialPromptDelivered: session.initialPromptDelivered,
       });
-      let activation: AgentActivationResult;
-      try {
-        activation = await this.deps.workerManager.activateAgentWorkerPty(worker, {
-          session,
-          sessionId,
-          locationPath: session.locationPath,
-          repositoryEnvVars,
-          username,
-          resolver,
-          agentId: effectiveAgentId,
-          startupIntent,
-          repositoryId,
-          context: {
-            parentSessionId: session.parentSessionId,
-            parentWorkerId: session.parentWorkerId,
-            templateVars: session.templateVars,
-            // Re-emit the SSH_AUTH_SOCK fallback on lazy activation.
-            sshAuthSockFallback: session.sshAuthSockFallback,
-          },
-          revived: true,
-          createdByUserId: session.createdBy,
-          isRestarting: () => this.isRestartInFlight(sessionId, workerId),
-        });
-      } catch (err) {
-        if (!(err instanceof ActivationSupersededError)) throw err;
-        // A restart took the worker over: let it settle and hand out what runs then, activating nothing.
-        let running: RestartInFlight | undefined;
-        while ((running = this.restartsInFlight.get(restartKey(sessionId, workerId)))) await running.settled;
-        const current = this.deps.getSession(sessionId)?.workers.get(workerId);
-        return current && isInternalPtyWorker(current) && current.pty ? current : null;
-      }
-      // Whoever started the terminal saves and announces it.
-      if (!activation.spawned) return worker;
+      activation = await nullIfSuperseded(this.deps.workerManager.activateAgentWorkerPty(worker, {
+        session,
+        sessionId,
+        locationPath: session.locationPath,
+        repositoryEnvVars,
+        username,
+        resolver,
+        agentId: effectiveAgentId,
+        startupIntent,
+        repositoryId,
+        context: {
+          parentSessionId: session.parentSessionId,
+          parentWorkerId: session.parentWorkerId,
+          templateVars: session.templateVars,
+          // Re-emit the SSH_AUTH_SOCK fallback on lazy activation.
+          sshAuthSockFallback: session.sshAuthSockFallback,
+        },
+        revived: true,
+        createdByUserId: session.createdBy,
+        isRestarting: () => this.isRestartInFlight(sessionId, workerId),
+      }));
     } else {
-      await this.deps.workerManager.activateTerminalWorkerPty(worker, {
+      activation = await nullIfSuperseded(this.deps.workerManager.activateTerminalWorkerPty(worker, {
         session,
         sessionId,
         locationPath: session.locationPath,
@@ -583,8 +572,17 @@ export class WorkerLifecycleManager {
         username,
         resolver,
         revived: true,
-      });
+      }));
     }
+    if (!activation) {
+      // A restart took the worker over: let it settle and hand out what runs then, activating nothing.
+      let running: RestartInFlight | undefined;
+      while ((running = this.restartsInFlight.get(restartKey(sessionId, workerId)))) await running.settled;
+      const current = this.deps.getSession(sessionId)?.workers.get(workerId);
+      return current && isInternalPtyWorker(current) && current.pty ? current : null;
+    }
+    // Whoever started the terminal saves and announces it.
+    if (!activation.spawned) return worker;
 
     await this.deps.persistSession(session);
     logger.info({ workerId, sessionId, workerType: worker.type }, 'Worker PTY activated');
@@ -1884,7 +1882,7 @@ export class WorkerLifecycleManager {
         if (!activation.spawned) return { success: true, worker: existingWorker, wasRestored: false };
         freshConversation = activation.startedNewConversation;
       } else {
-        await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
+        const { spawned } = await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
           session,
           sessionId,
           locationPath: session.locationPath,
@@ -1894,6 +1892,7 @@ export class WorkerLifecycleManager {
           revived: true,
           isSuperseded,
         });
+        if (!spawned) return { success: true, worker: existingWorker, wasRestored: false };
       }
     } catch (err) {
       // A restart took the worker over: not a failure, restoreWorker starts over.

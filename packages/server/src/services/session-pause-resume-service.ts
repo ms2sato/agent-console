@@ -19,7 +19,7 @@ import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { InternalSession } from './internal-types.js';
 import type { InternalPtyWorker } from './worker-types.js';
 import type { SessionRepository } from '../repositories/index.js';
-import { ActivationSupersededError, type AgentActivationResult, type WorkerManager } from './worker-manager.js';
+import { nullIfSuperseded, type WorkerManager } from './worker-manager.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import type { SessionLifecycleCallbacks, PauseParticipant } from './session-lifecycle-types.js';
 import type { WebSocketCallbacks } from './session-manager.js';
@@ -513,40 +513,35 @@ export class SessionPauseResumeService {
             initialPrompt: internalSession.initialPrompt,
             initialPromptDelivered: internalSession.initialPromptDelivered,
           });
-          let activation: AgentActivationResult;
-          try {
-            activation = await this.deps.workerManager.activateAgentWorkerPty(worker, {
-              session: internalSession,
-              sessionId: id,
-              locationPath: persisted.locationPath,
-              repositoryEnvVars,
-              username,
-              resolver,
-              agentId: worker.agentId,
-              startupIntent,
-              repositoryId,
-              context: {
-                parentSessionId: internalSession.parentSessionId,
-                parentWorkerId: internalSession.parentWorkerId,
-              },
-              revived: true,
-              createdByUserId: internalSession.createdBy,
-              isRestarting: () => this.deps.isWorkerRestarting(id, worker.id),
-            });
-          } catch (err) {
-            // A restart took the worker over while this waited. It may still be running, or may
-            // fail and leave this object without a terminal for a later attach or restart. Either
-            // way the resume does not mark it.
-            if (err instanceof ActivationSupersededError) continue;
-            throw err;
-          }
+          const activation = await nullIfSuperseded(this.deps.workerManager.activateAgentWorkerPty(worker, {
+            session: internalSession,
+            sessionId: id,
+            locationPath: persisted.locationPath,
+            repositoryEnvVars,
+            username,
+            resolver,
+            agentId: worker.agentId,
+            startupIntent,
+            repositoryId,
+            context: {
+              parentSessionId: internalSession.parentSessionId,
+              parentWorkerId: internalSession.parentWorkerId,
+            },
+            revived: true,
+            createdByUserId: internalSession.createdBy,
+            isRestarting: () => this.deps.isWorkerRestarting(id, worker.id),
+          }));
+          // A restart took the worker over while this waited. It may still be running, or may
+          // fail and leave this object without a terminal for a later attach or restart. Either
+          // way the resume does not mark it.
+          if (!activation) continue;
           const { spawned, startedNewConversation } = activation;
           // An attach that started the terminal first has marked it.
           if (spawned) {
             await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt, startedNewConversation);
           }
         } else if (worker.type === 'terminal') {
-          await this.deps.workerManager.activateTerminalWorkerPty(worker, {
+          const activation = await nullIfSuperseded(this.deps.workerManager.activateTerminalWorkerPty(worker, {
             session: internalSession,
             sessionId: id,
             locationPath: persisted.locationPath,
@@ -554,8 +549,11 @@ export class SessionPauseResumeService {
             username,
             resolver,
             revived: true,
-          });
-          await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt);
+          }));
+          if (!activation) continue;
+          if (activation.spawned) {
+            await this.deps.appendRestoreBoundaryMarker(worker, id, resolver, restoredAt);
+          }
         } else if (worker.type === 'embedded-agent') {
           if (hasUndeliveredInitialPrompt(worker, internalSession)) {
             try {
