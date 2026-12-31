@@ -181,7 +181,8 @@ A managed session is a session of a `sessions[]` or `children[]` entry. While th
 ### What it holds, when it starts and stops
 
 - One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand has no record and is never touched.
-- It is created only when the session pass ran for real, after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
+- It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
+- The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
 - It stops first at shutdown: no pending delay fires and no start begins afterwards.
 - Work runs in one queue. A trigger for a worker that is already waiting or being started is merged into it.
 - A record whose session is deleted is dropped (info at most).
@@ -202,6 +203,8 @@ Otherwise the exit code plays no part. Opening the worker, a reload or a reconne
 
 Before a start, the keeper asks one predicate. The base is `SessionManager`'s, also used by the conversation poll: not disposed, the worker is still that session's live worker, the session is not being deleted or paused, and no operation holds its lifecycle lock. The keeper adds: no restart of the worker in flight and no conversion hold on it. A refusal, or `SessionPausingError` / `SessionDeletingError` from the start, leaves the session alone: the attempt is not counted and nothing is logged as an error. The keeper tries again after the same delay; a pause or a delete cancels it.
 
+A start that throws or fails gives no exit signal, so the keeper itself schedules the next attempt of the series.
+
 ### Limits
 
 - Delays of 5 s, 30 s and 2 min before the first, second and third start of a series.
@@ -218,14 +221,14 @@ After a start that the keeper made, the entry's `prompts.onRestart` is sent thro
 
 ### Log lines (a contract)
 
-Ids only, never a title, path, command or prompt text.
+Ids and the entry's `key` only, never a title, path, command or prompt text.
 
 | `event` | Level | Fields | When |
 |---|---|---|---|
-| `agent_worker_relaunched` | info | `sessionId`, `workerId`, `attempt`, `exitCode` | a start produced a terminal |
-| `agent_worker_relaunch_gave_up` | warn | `sessionId`, `workerId`, `attempts`, `exitCode` | once, when nothing more is tried |
-| `agent_worker_relaunch_still_given_up` | warn | `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
-| `agent_worker_restart_notice` | info (`failed`: warn) | `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
+| `agent_worker_relaunched` | info | `key`, `sessionId`, `workerId`, `attempt`, `exitCode` | a start produced a terminal |
+| `agent_worker_relaunch_gave_up` | warn | `key`, `sessionId`, `workerId`, `attempts`, `exitCode`, `reason` (`limit`, or `cannot-run` for 126/127 with `attempts` 0) | once, when nothing more is tried |
+| `agent_worker_relaunch_still_given_up` | warn | `key`, `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
+| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
 
 The second line comes from the notification's submitted callback, which lives in memory: a server restart in between loses the line, and a notice that waits for a paused session's resume digest has none.
 
@@ -278,7 +281,6 @@ PR 2 decisions:
 - **A running child keeps the old parent ids in its environment until its next start.**
 - **A re-link message that could not be sent is not sent again.** The link is already written, so the next start finds nothing to do. (A link that could not be written is tried again at the next start.)
 - **The keeper's counts and states are lost on a server restart.**
-- **An agent that ends while the start-up pass is still running is not started again by the server.** The keeper listens only after the pass.
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.
