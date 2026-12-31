@@ -6,6 +6,8 @@ An agent that waits for an answer looks healthy: its process runs, and nothing f
 
 It describes Claude Code as a terminal agent (`claude-code-builtin`) with `AUTH_MODE=none`. Settings of Claude Code were read in its documentation on 2026-12-31; follow the links for the current state.
 
+**Close the network first.** With `AUTH_MODE=none` there is no login: whoever reaches the port has a terminal on the host. The server listens on all interfaces unless `HOST` is set. Set `HOST=127.0.0.1`, or, where that is not possible (inside a container, for example), let only trusted machines reach the port. Never put it on the public internet.
+
 ## 1. Before the first start
 
 Do all of this as the OS user that runs the agents.
@@ -82,7 +84,7 @@ Enable the models at your provider first. One successful call is not proof: acce
 
 ## 2. Start
 
-Set `AGENT_CONSOLE_BOOTSTRAP_FILE`. Run once with `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1`: the log says what would be created, and nothing is written. Then remove that variable and start again.
+Set `AGENT_CONSOLE_BOOTSTRAP_FILE`. Run once with `AGENT_CONSOLE_BOOTSTRAP_DRY_RUN=1`: the log says what would be created, and the bootstrap writes nothing. The rest of the server starts as usual and can write to its data directory. Then remove that variable and start again.
 
 In each session's prompts:
 
@@ -92,10 +94,11 @@ In each session's prompts:
 ## 3. Check before you leave it alone
 
 1. The log has `Bootstrap: start report` and `Bootstrap: sessions report`, and no `Bootstrap: config rejected`. Look for `Bootstrap: entry failed`, `Bootstrap: entry skipped` and `Bootstrap: entry deferred` too: both reports are written even when a part was not set up.
-2. Every session has acted on its first prompt. A session shown as "asking" is waiting for a person: see section 1.
-3. A message from one session to another arrives (section 1.4).
-4. Stop the server normally and start it again: every session comes back and acts on `prompts.onRestart`. For one that does not, look for `Bootstrap: restart prompt skipped, session is not running` and `Bootstrap: restart prompt failed`.
-5. A call that is not on your list is refused, and the agent goes on.
+2. If a session has `orchestrator: true`, the log has neither `Bootstrap: orchestrator mark failed` nor `Bootstrap: orchestrator mark absent, not changed`. The mark is not tried again at a later start; let the agent of that session call `set_orchestrator_session`.
+3. Every session has acted on its first prompt. A session shown as "asking" is waiting for a person: see section 1.
+4. A message from one session to another arrives (section 1.4).
+5. Stop the server normally and start it again: every session comes back and acts on `prompts.onRestart`. For one that does not, look for `Bootstrap: restart prompt skipped, session is not running` and `Bootstrap: restart prompt failed`.
+6. A call that is not on your list is refused, and the agent goes on.
 
 ## 4. What to watch
 
