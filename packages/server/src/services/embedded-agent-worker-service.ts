@@ -760,7 +760,7 @@ interface CredentialLogSubject {
 /** Per-worker runtime state kept OFF the worker object (subprocess-lifecycle-scoped). */
 interface Runtime {
   ctx: StreamContext;
-  /** True from user-message admission until the loop reports `state: idle` (or exit). */
+  /** True from user-message admission until the loop reports `state: idle` after `ready` (or exit). */
   turnActive: boolean;
   /**
    * The id of the turn currently admitted (the same `id` the pending
@@ -3201,7 +3201,10 @@ export class EmbeddedAgentWorkerService {
     if (event.type === 'state') {
       ctx.worker.activityState = event.state;
       this.broadcastActivity(ctx, event.state);
-      if (event.state === 'idle') {
+      // The process reads no command until it reports `ready`, so an `idle`
+      // before that (the restore-boundary compaction's) ends no turn: a
+      // message already written to it has not run.
+      if (event.state === 'idle' && runtime.readyHandled) {
         runtime.turnActive = false;
         runtime.activeTurnId = null;
         // Ending a fatal chain: a turn that reached its own end is the engine
