@@ -314,9 +314,9 @@ A server start never deletes a session because its folder is not visible: an unm
 
 | Folder check at start | Row and output files | Processes | State after start |
 |---|---|---|---|
-| `ok` | kept (unchanged) | swept (unchanged) | resumed automatically (unchanged) |
-| `missing` | kept | swept, same calls | paused; resume by hand |
-| `unknown` (permission, I/O) | kept | swept, same calls | paused; resume by hand; code in the warning |
+| `ok` | do: kept (unchanged) | do: swept (unchanged) | resumed automatically (unchanged) |
+| `missing` | do: kept | do: swept, same calls | paused; resume by hand |
+| `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; resume by hand; code in the warning |
 | already paused / orphaned / other live server | unchanged | unchanged | unchanged |
 
 The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. The pause command does not run and no notification is sent.
@@ -330,8 +330,8 @@ Resume is refused and the session stays paused, unchanged, also for a session th
 
 | Operation | REST | UI | MCP |
 |---|---|---|---|
-| Resume, folder `missing` | `POST .../resume` answers 409, code `session_folder_missing`, the sentence | worktree and quick show the sentence in the resume-failed dialog | `resume_session` returns an error result with the sentence |
-| Resume, folder `unknown` | 409, code `session_folder_unreadable`, the sentence with the code | same dialog | same |
+| Resume, folder `missing` | do: `POST .../resume` answers 409, code `session_folder_missing`, the sentence | do: worktree and quick show the sentence in the resume-failed dialog | do: `resume_session` returns an error result with the sentence |
+| Resume, folder `unknown` | do: 409, code `session_folder_unreadable`, the sentence with the code | do: same dialog | do: same |
 | Resume, folder `ok` | unchanged | unchanged | unchanged |
 | Resume, no row in the database | unchanged (404) | unchanged | unchanged |
 | Delete / End of a paused session without a folder | unchanged ("End" works) | not here: the message of the worktree "Delete" action is Issue #2585 | unchanged |

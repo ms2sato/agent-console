@@ -762,6 +762,7 @@ export class SessionManager {
       });
     });
     this.pathExists = options?.pathExists ?? defaultPathExists;
+    // The adapter is only for tests that inject `pathExists`; it goes away when they inject `checkFolder`.
     this.checkFolder = options.checkFolder
       ?? (options.pathExists ? folderCheckerFrom(options.pathExists) : checkFolder);
     this.sessionRepository = options.sessionRepository;
