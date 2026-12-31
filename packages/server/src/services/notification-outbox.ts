@@ -20,6 +20,7 @@ import type {
   NewDeferredWorkerNotification,
 } from '../repositories/deferred-worker-notification-repository.js';
 import type { WorkerNotificationResult } from './session-manager.js';
+import type { WrittenNoticeOutcome } from './worker-types.js';
 import {
   MAX_DEFERRED_NOTIFICATIONS_PER_SESSION,
   NOTIFICATION_IDLE_GATE_DEFAULTS,
@@ -31,7 +32,7 @@ const logger = createLogger('notification-outbox');
 /** A notification that waited at least this long is delivered with `late=true`. */
 export const LATE_AFTER_MS = 60_000;
 
-/** A row written this many times to an embedded worker whose process never took it is given up. */
+/** A row written this many times to an embedded worker whose process exited unasked without taking it is given up. */
 export const MAX_NOT_TAKEN = 3;
 
 export interface NotificationRetryOptions {
@@ -61,8 +62,8 @@ export interface OutboxAttemptOptions {
   onEnterPending?: (written: Promise<boolean>) => void;
   /** A busy embedded worker refuses the attempt instead of queueing a copy in memory: the row is the queue. */
   whenBusy?: 'refuse';
-  /** Given when the notice was written to an embedded worker; resolves with whether its process took it. */
-  onTakenPending?: (taken: Promise<boolean>) => void;
+  /** Given when the notice was written to an embedded worker; resolves with what became of it. */
+  onTakenPending?: (taken: Promise<WrittenNoticeOutcome>) => void;
 }
 
 export interface NotificationOutboxDeps {
@@ -144,7 +145,8 @@ type DrainOutcome =
  * process took it), before the row's deletion is awaited: if that deletion fails, only the deletion is retried and the notice
  * is never sent again in this run. The entry (and with it the flag, the count and the callback) ends with the row's
  * deletion, `clearWorker`, `clearSession`, `dispose`, when the table no longer holds the row, or when the
- * row is given up after {@link MAX_NOT_TAKEN} writes that were not taken (the row then stays in the table).
+ * row is given up after {@link MAX_NOT_TAKEN} writes to processes that exited unasked without taking it
+ * (the row then stays in the table).
  */
 interface OwnedRow {
   sessionId: string;
@@ -152,8 +154,10 @@ interface OwnedRow {
   /** Called when the Enter of this row's delivery was written, whichever drain delivers it. */
   onSubmitted?: () => void;
   accepted?: true;
-  /** How often the notice was written to an embedded worker whose process exited without taking it. */
-  notTaken?: number;
+  /** Set once the notice was written to an embedded worker whose process did not take it. */
+  writtenNotTaken?: true;
+  /** How often such a process exited without a stop being requested. */
+  exits?: number;
 }
 
 interface RetryState {
@@ -450,24 +454,28 @@ export class NotificationOutbox {
 
   /**
    * Nothing more is written into the embedded worker until its process took this notice or exited. Taken
-   * removes the row; otherwise the row stays and is delivered again, until it is given up.
+   * removes the row; otherwise the row stays and is delivered again. Exits nobody asked for count toward
+   * giving it up.
    */
   private holdUntilTaken(
     sessionId: string,
     workerId: string,
     row: DeferredWorkerNotificationRecord,
-    taken: Promise<boolean>,
+    taken: Promise<WrittenNoticeOutcome>,
   ): void {
     const hold = this.openHold(sessionId, workerId, row.id);
-    void taken.then(async (wasTaken) => {
+    void taken.then(async (outcome) => {
       // Released already: the worker, session or server went away.
       if (hold.released) return;
       // Gone when a newer tick replaced the row, or the table no longer holds it.
       const owner = this.owned.get(row.id);
-      if (!wasTaken) {
+      if (outcome !== 'taken') {
         // No drain at once, also when one was asked for: it would start the process again right away.
         hold.release();
-        if (owner) this.countNotTaken(owner, row);
+        if (owner) {
+          owner.writtenNotTaken = true;
+          if (outcome === 'exited') this.countExit(owner, row);
+        }
         this.armRetryAfterFailure(sessionId, workerId);
         return;
       }
@@ -483,12 +491,12 @@ export class NotificationOutbox {
     });
   }
 
-  private countNotTaken(owner: OwnedRow, row: DeferredWorkerNotificationRecord): void {
-    owner.notTaken = (owner.notTaken ?? 0) + 1;
-    if (owner.notTaken < MAX_NOT_TAKEN) return;
+  private countExit(owner: OwnedRow, row: DeferredWorkerNotificationRecord): void {
+    owner.exits = (owner.exits ?? 0) + 1;
+    if (owner.exits < MAX_NOT_TAKEN) return;
     const { sessionId, workerId } = owner;
     logger.error(
-      { sessionId, workerId, rowId: row.id, kind: row.kind, count: owner.notTaken },
+      { sessionId, workerId, rowId: row.id, kind: row.kind, count: owner.exits },
       'Giving up a notification the worker never took; it stays stored for the next resume digest',
     );
     this.owned.delete(row.id);
@@ -671,10 +679,10 @@ export class NotificationOutbox {
     return { ...params, fields: { ...fields, late: 'true', queuedAt: row.createdAt } } as unknown as PtyNotificationParams;
   }
 
-  /** A notice written before to a process that exited without taking it says so. An existing `redelivered` is kept. */
+  /** A notice written before to a process that did not take it says so. An existing `redelivered` is kept. */
   private withRedeliveredMark(owner: OwnedRow, params: PtyNotificationParams): PtyNotificationParams {
     const fields = params.fields as Record<string, string>;
-    if (!owner.notTaken || 'redelivered' in fields) return params;
+    if (!owner.writtenNotTaken || 'redelivered' in fields) return params;
     // The cast goes through unknown for the reason given in `withLateMark`.
     return { ...params, fields: { ...fields, redelivered: 'true' } } as unknown as PtyNotificationParams;
   }

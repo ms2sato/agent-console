@@ -24,6 +24,7 @@ import type { SpawnAsUserFn } from '../privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager, WorkerReadinessConfig } from '../session-manager.js';
+import type { WrittenNoticeOutcome } from '../worker-types.js';
 import type { NotificationEnterTiming } from '../../lib/enter-after-text-settled.js';
 import { NotificationOutbox } from '../notification-outbox.js';
 import { SUBMIT_SETTLE_MS } from '../conversion-trust-hold.js';
@@ -1135,13 +1136,15 @@ describe('notification outbox: the live path of the delivery seam', () => {
     function writingOutbox() {
       const rows: DeferredWorkerNotificationRecord[] = [];
       const deleted: string[] = [];
-      const writes: Array<{ rowId: string; params: PtyNotificationParams; take: (taken: boolean) => void }> = [];
+      const writes: Array<{ rowId: string; params: PtyNotificationParams; take: (outcome: WrittenNoticeOutcome) => void }> = [];
+      const repositoryCalls: string[] = [];
       const outbox = new NotificationOutbox({
         repository: {
-          insert: async (row) => { rows.push(row); },
-          listBySession: async () => [...rows],
+          insert: async (row) => { repositoryCalls.push('insert'); rows.push(row); },
+          listBySession: async () => { repositoryCalls.push('list'); return [...rows]; },
           countBySession: async () => rows.length,
           deleteByIds: async (ids) => {
+            repositoryCalls.push('delete');
             const before = rows.length;
             deleted.push(...ids);
             rows.splice(0, rows.length, ...rows.filter((r) => !ids.includes(r.id)));
@@ -1149,8 +1152,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
           },
         },
         attempt: async (_sessionId, _workerId, params, opts) => {
-          let take!: (taken: boolean) => void;
-          opts.onTakenPending?.(new Promise<boolean>((resolve) => { take = resolve; }));
+          let take!: (outcome: WrittenNoticeOutcome) => void;
+          opts.onTakenPending?.(new Promise<WrittenNoticeOutcome>((resolve) => { take = resolve; }));
           writes.push({ rowId: opts.rowId!, params, take });
           return { ok: true };
         },
@@ -1168,8 +1171,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
         outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams(action, extra) });
       const fieldsOf = (index: number) => writes[index].params.fields as Record<string, string>;
       /** The outcome of `take` is handled in promise callbacks only. */
-      const take = async (index: number, taken: boolean) => {
-        writes[index].take(taken);
+      const take = async (index: number, outcome: WrittenNoticeOutcome) => {
+        writes[index].take(outcome);
         await settle(5);
       };
       /** Another trigger for the worker (its next `ready`, say). */
@@ -1177,7 +1180,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         outbox.kick('s', 'w');
         await settle(5);
       };
-      return { outbox, rows, deleted, writes, submit, fieldsOf, take, trigger };
+      return { outbox, rows, deleted, writes, repositoryCalls, submit, fieldsOf, take, trigger };
     }
 
     it('answers delivered at the write and keeps the row; taken deletes it once, with no settle time', async () => {
@@ -1189,7 +1192,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await c.trigger();
       expect(c.writes).toHaveLength(1);
 
-      await c.take(0, true);
+      await c.take(0, 'taken');
       expect(c.rows).toHaveLength(0);
       expect(c.deleted).toEqual([c.writes[0].rowId]);
       expect(c.outbox.pendingRetryCount()).toBe(0);
@@ -1202,7 +1205,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(await c.submit('B')).toEqual({ ok: true, queued: true });
       expect(c.writes).toHaveLength(1);
 
-      await c.take(0, true);
+      await c.take(0, 'taken');
       expect(c.writes).toHaveLength(2);
       expect(c.fieldsOf(1).action).toBe('B');
       c.outbox.dispose();
@@ -1213,7 +1216,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await c.submit('A');
       await c.trigger();
 
-      await c.take(0, false);
+      await c.take(0, 'exited');
 
       expect(c.rows).toHaveLength(1);
       expect(c.outbox.owns(c.rows[0].id)).toBe(true);
@@ -1228,7 +1231,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
     it('keeps a redelivered field the notice already has', async () => {
       const c = writingOutbox();
       await c.submit('A', { redelivered: 'earlier' });
-      await c.take(0, false);
+      await c.take(0, 'exited');
       await c.trigger();
 
       expect(c.fieldsOf(1).redelivered).toBe('earlier');
@@ -1239,12 +1242,12 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const c = writingOutbox();
       await c.submit('A');
       for (const index of [0, 1]) {
-        await c.take(index, false);
+        await c.take(index, 'exited');
         await c.trigger();
       }
       expect(c.writes).toHaveLength(3);
 
-      await c.take(2, true);
+      await c.take(2, 'taken');
 
       expect(c.rows).toHaveLength(0);
       c.outbox.dispose();
@@ -1259,13 +1262,13 @@ describe('notification outbox: the live path of the delivery seam', () => {
         await c.submit('BEHIND');
         const rowId = c.writes[0].rowId;
         for (const index of [0, 1]) {
-          await c.take(index, false);
+          await c.take(index, 'exited');
           expect(c.outbox.owns(rowId)).toBe(true);
           expect(errorSpy).not.toHaveBeenCalled();
           await c.trigger();
         }
 
-        await c.take(2, false);
+        await c.take(2, 'exited');
 
         expect(c.outbox.owns(rowId)).toBe(false);
         expect(c.rows.map((r) => r.id)).toContain(rowId);
@@ -1284,7 +1287,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
     });
 
     it('a newer tick replaces a written one: the late answer of the old hold changes nothing', async () => {
-      for (const taken of [true, false]) {
+      for (const outcome of ['taken', 'exited', 'stopped'] as const) {
         const c = writingOutbox();
         const tick = (action: string) =>
           c.outbox.submit({ sessionId: 's', workerId: 'w', params: timerParams(action), sourceId: 'timer:t1', replaceSourceId: true });
@@ -1293,8 +1296,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
         expect(await tick('NEW')).toEqual({ ok: true, queued: true });
         expect(c.rows.map((r) => r.id)).not.toContain(oldId);
 
-        await c.take(0, taken);
-        if (!taken) await c.trigger();
+        await c.take(0, outcome);
+        if (outcome !== 'taken') await c.trigger();
 
         expect(c.deleted).toEqual([oldId]);
         expect(c.writes).toHaveLength(2);
@@ -1305,23 +1308,68 @@ describe('notification outbox: the live path of the delivery seam', () => {
       }
     });
 
+    it('stopped: the row stays, a retry is armed, nothing counts toward giving up, and every later write says redelivered', async () => {
+      const c = writingOutbox();
+      const errorSpy = spyOn(rootLogger, 'error');
+      errorSpy.mockClear();
+      try {
+        await c.submit('A');
+        for (const index of [0, 1, 2]) {
+          await c.take(index, 'stopped');
+          expect(c.outbox.pendingRetryCount()).toBe(1);
+          await c.trigger();
+        }
+
+        expect(c.outbox.owns(c.writes[0].rowId)).toBe(true);
+        expect(c.writes).toHaveLength(4);
+        expect(c.fieldsOf(3).redelivered).toBe('true');
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+        c.outbox.dispose();
+      }
+    });
+
+    it('counts only the exits nobody asked for toward giving up', async () => {
+      const c = writingOutbox();
+      await c.submit('A');
+      const rowId = c.writes[0].rowId;
+      for (const [index, outcome] of (['exited', 'stopped', 'exited'] as const).entries()) {
+        await c.take(index, outcome);
+        await c.trigger();
+      }
+      expect(c.outbox.owns(rowId)).toBe(true);
+
+      await c.take(3, 'exited');
+
+      expect(c.outbox.owns(rowId)).toBe(false);
+      c.outbox.dispose();
+    });
+
     for (const [name, clear] of [
       ['the worker is cleared', (o: NotificationOutbox) => o.clearWorker('s', 'w')],
       ['the session is cleared', (o: NotificationOutbox) => o.clearSession('s')],
       ['the server shuts down', (o: NotificationOutbox) => o.dispose()],
     ] as const) {
-      it(`releases the hold when ${name}: a late answer arms no retry and deletes nothing`, async () => {
-        const c = writingOutbox();
-        await c.submit('A');
+      for (const outcome of ['taken', 'exited', 'stopped'] as const) {
+        it(`does nothing with a '${outcome}' answered after ${name}`, async () => {
+          const c = writingOutbox();
+          await c.submit('A');
+          // A drain was asked for while the hold stood: the end of the hold would start one.
+          await c.trigger();
 
-        clear(c.outbox);
-        expect(c.outbox['typingHolds'].size).toBe(0);
-        await c.take(0, false);
+          clear(c.outbox);
+          expect(c.outbox['typingHolds'].size).toBe(0);
+          const calls = c.repositoryCalls.length;
+          const kick = spyOn(c.outbox, 'kick');
+          await c.take(0, outcome);
 
-        expect(c.outbox.pendingRetryCount()).toBe(0);
-        expect(c.deleted).toEqual([]);
-        c.outbox.dispose();
-      });
+          expect(c.repositoryCalls).toHaveLength(calls);
+          expect(kick).not.toHaveBeenCalled();
+          expect(c.outbox.pendingRetryCount()).toBe(0);
+          c.outbox.dispose();
+        });
+      }
     }
   });
 

@@ -8682,8 +8682,8 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
     if (readyFirst) h.fake.pushStdout(READY_LINE);
     const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE);
     if (!result.ok || !('id' in result) || !result.taken) throw new Error('expected a written stored notice');
-    const answers: boolean[] = [];
-    void result.taken.then((taken) => answers.push(taken));
+    const answers: string[] = [];
+    void result.taken.then((outcome) => answers.push(outcome));
     let marks = 0;
     /** Lines are handled in order: once the marker is appended, the given lines were handled. */
     const handled = async (...lines: readonly string[]) => {
@@ -8701,7 +8701,7 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
 
       await handled(`${JSON.stringify({ v: 1, type, turnId: id, text: '' })}\n`);
 
-      expect(answers).toEqual([true]);
+      expect(answers).toEqual(['taken']);
     });
   }
 
@@ -8710,7 +8710,7 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
 
     await handled(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: id, message: 'x' })}\n`);
 
-    expect(answers).toEqual([true]);
+    expect(answers).toEqual(['taken']);
   });
 
   it('is taken at an idle after ready, once', async () => {
@@ -8718,7 +8718,7 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
 
     await handled(IDLE_LINE, IDLE_LINE);
 
-    expect(answers).toEqual([true]);
+    expect(answers).toEqual(['taken']);
   });
 
   it('is not answered by state active, another turn, or an idle before ready', async () => {
@@ -8729,7 +8729,7 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
 
     h.fake.simulateExit(1);
     await waitFor(() => answers.length > 0);
-    expect(answers).toEqual([false]);
+    expect(answers).toEqual(['exited']);
   });
 
   it('is taken when its event is still unread as the process exits', async () => {
@@ -8739,16 +8739,40 @@ describe('EmbeddedAgentWorkerService — whether a written stored notice was tak
     h.fake.simulateExit(1);
 
     await waitFor(() => answers.length > 0);
-    expect(answers).toEqual([true]);
+    expect(answers).toEqual(['taken']);
   });
 
+  it('is not taken by the turn-error and idle of a stop: the exit answers stopped', async () => {
+    const { h, id, answers, handled } = await written();
+    let shutdownSeen = false;
+    h.fake.setOnStdinWrite((chunk) => {
+      if (chunk.includes('"shutdown"')) shutdownSeen = true;
+    });
+    const stopped = h.service.deactivate(h.sessionId, h.workerId);
+    await waitFor(() => shutdownSeen);
+
+    await handled(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: id, message: 'turn canceled' })}\n`, IDLE_LINE);
+    expect(answers).toEqual([]);
+
+    h.fake.simulateExit(0);
+    await stopped;
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['stopped']);
+  });
+
+  // Mutation: recording the notice for every delivery, not only a stored one, fails this test.
   it('gives no answer to wait for on a person\'s message or a notice that may be queued', async () => {
     const h = setup({ everActivated: true });
     await h.service.activate(h.sessionId, h.workerId);
     h.fake.pushStdout(READY_LINE);
 
-    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).not.toHaveProperty('taken');
+    expect(await h.service.sendUserMessage(h.sessionId, h.workerId, 'person')).not.toHaveProperty('taken');
     expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).toEqual({ ok: true, queued: true });
+    h.fake.pushStdout(IDLE_LINE);
+    await waitFor(() => h.fake.stdinWrites.filter((w) => w.includes('user-message')).length === 2);
+    h.fake.pushStdout(IDLE_LINE);
+    await waitFor(() => getRuntimesForTest(h.service).get(h.workerId)!.turnActive === false);
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).not.toHaveProperty('taken');
   });
 });
 

@@ -1704,10 +1704,10 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
   const OTHER_DEF = { ...EMBEDDED_DEF, id: 'other-embedded-agent', name: 'Other Model' };
 
-  /** Loop processes that cancel their turn (`idle`) and exit when told to shut down. */
+  /** Loop processes that cancel their turn (`turn-error`, `idle`) and exit when told to shut down. */
   function fakeLoops() {
     /** While `holdExit` is true a shutdown is only recorded; `release` then completes it. */
-    const stop: { holdExit: boolean; release?: () => void; silent?: true } = { holdExit: false };
+    const stop: { holdExit: boolean; release?: () => void } = { holdExit: false };
     const children: Array<{ texts: string[]; ids: string[]; push: (event: object) => void; exit: () => void }> = [];
     const spawn: SpawnAsUserFn = () => {
       let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
@@ -1736,7 +1736,9 @@ describe('SessionManager: a queued notification of an embedded worker across a s
           }
           if (command.type === 'shutdown') {
             const finish = () => {
-              if (!stop.silent) push({ v: 1, type: 'state', state: 'idle' });
+              const turnId = ids.at(-1);
+              if (turnId !== undefined) push({ v: 1, type: 'turn-error', turnId, message: 'turn canceled' });
+              push({ v: 1, type: 'state', state: 'idle' });
               exit();
             };
             if (stop.holdExit) stop.release = finish;
@@ -2336,6 +2338,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         expect(written(c, '/messages/taken.md')).toBe(1);
       });
 
+      // Mutation: an `idle` after `ready` not settling the notice fails this test.
       it('deletes the row at an idle after ready that no event of the turn came before', async () => {
         const c = await freeWorker();
         await send(c, '/messages/thrown.md');
@@ -2429,10 +2432,9 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         expect(c.loops.children[4].texts[0].split('/messages/loop.md')).toHaveLength(2);
       });
 
-      it('has exactly one row when the session pauses before the process says anything, and the digest carries it once', async () => {
+      it('has exactly one row when the session pauses during the turn of the notice, and the digest carries it once', async () => {
         const c = await freeWorker();
         await send(c, '/messages/paused-written.md');
-        c.loops.stop.silent = true;
 
         await c.manager.pauseSession(c.sessionId);
         expect(await rowsOf(c.sessionId)).toHaveLength(1);
@@ -2447,23 +2449,45 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         expect(c.loops.children[1].texts[0].split('/messages/paused-written.md')).toHaveLength(2);
       });
 
-      for (const [name, remove] of [
-        ['worker', (c: Context) => c.manager.deleteWorker(c.sessionId, c.workerId)],
-        ['session', (c: Context) => c.manager.deleteSession(c.sessionId)],
-      ] as const) {
-        it(`releases the hold when the ${name} is deleted: no retry and no row left`, async () => {
-          const c = await freeWorker();
-          await send(c, '/messages/deleted.md');
-          c.loops.stop.silent = true;
+      it('keeps the row through a requested stop and writes it again marked redelivered', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/stopped.md');
+        const child = c.loops.children[0];
+        c.loops.stop.holdExit = true;
+        const stopped = c.manager.deactivateEmbeddedAgentWorker(c.sessionId, c.workerId);
+        await until(() => c.loops.stop.release !== undefined);
 
-          expect(await remove(c)).toBe(true);
-          await settle();
+        // What the stopping loop answers for the turn it cuts, handled while the process still runs.
+        child.push({ v: 1, type: 'turn-error', turnId: child.ids[1], message: 'turn canceled' });
+        child.push(IDLE);
+        await handled(c);
+        expect(c.manager['notificationOutbox']!['typingHolds'].size).toBe(1);
+        expect(await rowsOf(c.sessionId)).toHaveLength(1);
 
-          expect(await rowsOf(c.sessionId)).toHaveLength(0);
-          expect(pendingRetries(c)).toBe(0);
-          expect(c.manager['notificationOutbox']!['typingHolds'].size).toBe(0);
-        });
-      }
+        c.loops.stop.release!();
+        await stopped;
+        await settle();
+        const [row] = await rowsOf(c.sessionId);
+        expect(await owns(c)).toBe(true);
+        expect(c.manager['notificationOutbox']!['owned'].get(row.id)!.exits).toBeUndefined();
+        expect(pendingRetries(c)).toBe(1);
+
+        await restart(c, 1);
+        expect(c.loops.children[1].texts[0]).toContain('/messages/stopped.md');
+        expect(c.loops.children[1].texts[0]).toContain('redelivered=true');
+      });
+
+      it('deletes the row of a notice taken before the stop was requested', async () => {
+        const c = await freeWorker();
+        await send(c, '/messages/taken-then-stopped.md');
+        c.loops.children[0].push({ v: 1, type: 'assistant-delta', turnId: c.loops.children[0].ids[1], text: 'x' });
+        await handled(c);
+
+        await c.manager.deactivateEmbeddedAgentWorker(c.sessionId, c.workerId);
+
+        await until(async () => (await rowsOf(c.sessionId)).length === 0);
+        expect(pendingRetries(c)).toBe(0);
+      });
     });
   });
 });
