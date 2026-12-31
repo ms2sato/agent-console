@@ -39,6 +39,7 @@ import {
   type SyncHookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as v from 'valibot';
 import { z } from 'zod';
 import {
@@ -284,6 +285,12 @@ export function createSdkTodoWriteTool() {
   });
 }
 
+/** Text, a tool call or a tool result: something the pending turn shows. */
+function isTurnOutput(message: SDKMessage): boolean {
+  if (message.type === 'stream_event') return message.event.type === 'content_block_delta';
+  return message.type === 'assistant' || message.type === 'user';
+}
+
 /**
  * Streaming-input queue backing `query()`'s `prompt: AsyncIterable<SDKUserMessage>`.
  * A pushed message is delivered to the next waiting `stream()` consumer
@@ -357,6 +364,10 @@ export function spawnClaudeCodeProcess(options: SpawnOptions): SpawnedProcess {
 
 /** Bound on `Query.accountInfo()` for the `credential-source` event. */
 const ACCOUNT_INFO_TIMEOUT_MS = 5000;
+
+/** How long the CLI may stay silent after another's result was ignored
+ * before the waiting turn is given up on. */
+const IGNORED_RESULT_SILENCE_MS = 30_000;
 
 /** `accountInfo()` did not answer within its bound. */
 class AccountInfoTimeoutError extends Error {}
@@ -445,6 +456,8 @@ export interface SdkEngineDeps {
    * {@link ACCOUNT_INFO_TIMEOUT_MS}.
    */
   accountInfoTimeoutMs?: number;
+  /** DI seam for tests; defaults to {@link IGNORED_RESULT_SILENCE_MS}. */
+  silenceTimeoutMs?: number;
   /**
    * Compaction: the WORKER's auto-compaction toggle, composed into the SDK's
    * own `autoCompactEnabled` setting. Probe #1400 P1a confirmed the setting
@@ -698,15 +711,18 @@ export class SdkEngine implements ClaudeSdkEngine {
    */
   private liveWritesChain: Promise<void> = Promise.resolve();
   /**
-   * Set by `cancel()` when a `runTurn` with attachments is still awaiting
-   * `resolveImageAttachments` -- at that point nothing has been pushed onto
-   * `queue` yet, so `query.interrupt()` has nothing live to interrupt, and
-   * without this flag the pending push would land on the queue anyway once
-   * the resolve settles, silently swallowing the cancel. Reset at the top of
-   * every `runTurn` so a stale flag from a PREVIOUS turn's cancel can never
-   * affect a new one.
+   * Set by `cancel()`, reset at the top of every `runTurn`. Two readers: a
+   * turn still resolving its attachments has pushed nothing for `interrupt()`
+   * to act on, so it must not push afterwards; and a canceled turn takes the
+   * next result that names no message (see {@link isAnothersResult}).
    */
-  private turnCanceledBeforeAttachmentPush = false;
+  private cancelRequested = false;
+  /** The uuids pushed for the pending turn: its message and any `/compact`. */
+  private readonly turnMessageUuids = new Set<string>();
+  /** Running since another's result was ignored, until the next SDK message. */
+  private silenceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** `null` until this turn ignores a result; then whether output followed. */
+  private outputSinceIgnoredResult: boolean | null = null;
 
   /**
    * Finding #1 (#1572): has a real `content_block_delta` `text_delta`
@@ -1143,7 +1159,9 @@ export class SdkEngine implements ClaudeSdkEngine {
     }
     this.currentTurnId = id;
     this.iterationText = '';
-    this.turnCanceledBeforeAttachmentPush = false;
+    this.cancelRequested = false;
+    this.turnMessageUuids.clear();
+    this.outputSinceIgnoredResult = null;
     this.deps.emit({ v: 1, type: 'state', state: 'active' });
 
     // A turn with no attachments must keep pushing onto the queue
@@ -1159,7 +1177,7 @@ export class SdkEngine implements ClaudeSdkEngine {
     if (attachments === undefined || attachments.length === 0) {
       return new Promise<void>((resolve) => {
         this.currentTurnDeferred = { resolve };
-        this.queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
+        this.pushUserMessage(text);
       });
     }
     return new Promise<void>((resolve) => {
@@ -1171,17 +1189,23 @@ export class SdkEngine implements ClaudeSdkEngine {
         // `cancel()` records it here instead. Without this check the push
         // below would still land on the queue and the SDK would process the
         // (should-have-been-canceled) message as an ordinary turn.
-        if (this.turnCanceledBeforeAttachmentPush) {
-          this.turnCanceledBeforeAttachmentPush = false;
+        if (this.cancelRequested) {
           this.deps.emit({ v: 1, type: 'turn-error', turnId: this.requireTurnId(), message: 'turn canceled' });
           this.deps.emit({ v: 1, type: 'state', state: 'idle' });
           this.settlePendingTurn();
           return;
         }
         const content = buildClaudeSdkUserContent(text, resolved);
-        this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+        this.pushUserMessage(content);
       })();
     });
+  }
+
+  /** Every message this engine sends goes through here, so that its result can be told apart. */
+  private pushUserMessage(content: SDKUserMessage['message']['content']): void {
+    const uuid = randomUUID();
+    this.turnMessageUuids.add(uuid);
+    this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid });
   }
 
   /**
@@ -1516,10 +1540,9 @@ export class SdkEngine implements ClaudeSdkEngine {
     // was part of what was being done.
     this.pendingCompactCommand = false;
     if (this.dead) return;
-    // See `turnCanceledBeforeAttachmentPush`'s doc comment: this covers the
-    // window where an attachment-bearing turn has not pushed anything onto
-    // `query` yet, so `interrupt()` below has nothing live to act on.
-    this.turnCanceledBeforeAttachmentPush = true;
+    // The silence timer stays armed: an idle CLI answers `interrupt()` with
+    // nothing at all.
+    this.cancelRequested = true;
     void this.query.interrupt().catch(() => {
       // Best-effort: the pending turn's eventual settlement happens via the
       // `result` message the interrupt triggers (or, on transport failure,
@@ -1538,6 +1561,7 @@ export class SdkEngine implements ClaudeSdkEngine {
   dispose(): void {
     this.dead = true;
     this.pendingCompactCommand = false;
+    this.clearSilenceTimer();
     try {
       this.query.close();
     } catch {
@@ -1583,6 +1607,9 @@ export class SdkEngine implements ClaudeSdkEngine {
   }
 
   private async handleMessage(message: SDKMessage): Promise<void> {
+    // Any message shows the CLI is still going.
+    this.clearSilenceTimer();
+    if (this.outputSinceIgnoredResult === false && isTurnOutput(message)) this.outputSinceIgnoredResult = true;
     switch (message.type) {
       case 'system':
         if (message.subtype === 'init') this.handleSystemInit(message);
@@ -2186,6 +2213,49 @@ export class SdkEngine implements ClaudeSdkEngine {
     }
   }
 
+  /**
+   * Whether a `result` ends something other than the pending turn: it names a
+   * message this turn did not send, or it names none and comes from a
+   * background task while no cancel was asked for.
+   */
+  private isAnothersResult(message: ResultMessage): boolean {
+    if (this.currentTurnDeferred === null) return false;
+    const uuid = 'user_message_uuid' in message ? message.user_message_uuid : undefined;
+    if (typeof uuid === 'string') return !this.turnMessageUuids.has(uuid);
+    return message.origin?.kind === 'task-notification' && !this.cancelRequested;
+  }
+
+  private armSilenceTimer(): void {
+    this.clearSilenceTimer();
+    this.outputSinceIgnoredResult ??= false;
+    this.silenceTimer = setTimeout(
+      () => this.giveUpOnSilentTurn(),
+      this.deps.silenceTimeoutMs ?? IGNORED_RESULT_SILENCE_MS,
+    );
+    this.silenceTimer.unref?.();
+  }
+
+  private clearSilenceTimer(): void {
+    if (this.silenceTimer === null) return;
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = null;
+  }
+
+  private giveUpOnSilentTurn(): void {
+    this.silenceTimer = null;
+    console.warn('[sdk-engine] the CLI sent nothing after an ignored result; ending the waiting turn');
+    if (this.outputSinceIgnoredResult !== true) {
+      this.deps.emit({
+        v: 1,
+        type: 'turn-error',
+        turnId: this.requireTurnId(),
+        message: 'The agent did not answer this message. Send it again.',
+      });
+    }
+    this.deps.emit({ v: 1, type: 'state', state: 'idle' });
+    this.settlePendingTurn();
+  }
+
   /** The turn's terminal signal: success emits no `turn-error` (matches
    * native) UNLESS dangling text was flushed below; every error subtype
    * maps to a labeled `turn-error` message, with the dangling-text note
@@ -2197,9 +2267,12 @@ export class SdkEngine implements ClaudeSdkEngine {
    * context usage (S1), and -- unless a booked `Compact` is drained here,
    * which holds the turn open until that injected command's own result
    * arrives -- composes and emits the turn's single `turn-error` (if any),
-   * then `state: idle` and settles the pending turn. */
+   * then `state: idle` and settles the pending turn. Another's result
+   * ({@link isAnothersResult}) gets the flushes and the poll only. */
   private async handleResult(message: ResultMessage): Promise<void> {
     const turnId = this.requireTurnId();
+    // Judged on arrival: a cancel during the poll below is for a later result.
+    const anothers = this.isAnothersResult(message);
     this.flushOrphanedToolResults(turnId);
 
     // A `result` arrived (this method was reached at all) but `message_stop`
@@ -2231,6 +2304,15 @@ export class SdkEngine implements ClaudeSdkEngine {
       // any) was already flushed as an assistant-message; no turn-error
       // for THIS ending is composed at all, matching the EOF/fatal path's
       // own "no result to classify" shape.
+      return;
+    }
+    if (anothers) {
+      if (message.subtype !== 'success' || message.is_error || dangling > 0) {
+        console.warn(
+          `[sdk-engine] ignored another's result: subtype=${message.subtype} is_error=${message.is_error} danglingChars=${dangling}`,
+        );
+      }
+      this.armSilenceTimer();
       return;
     }
     // Composes the turn's single `turn-error`, folding the dangling-text
@@ -2338,11 +2420,7 @@ export class SdkEngine implements ClaudeSdkEngine {
     // would be waiting for -- report false so it settles the turn instead of
     // holding it open forever.
     if (this.dead) return false;
-    this.queue.push({
-      type: 'user',
-      message: { role: 'user', content: COMPACT_SLASH_COMMAND },
-      parent_tool_use_id: null,
-    });
+    this.pushUserMessage(COMPACT_SLASH_COMMAND);
     return true;
   }
 
@@ -2431,6 +2509,8 @@ export class SdkEngine implements ClaudeSdkEngine {
   }
 
   private settlePendingTurn(): void {
+    this.clearSilenceTimer();
+    this.turnMessageUuids.clear();
     if (this.currentTurnDeferred) {
       const { resolve } = this.currentTurnDeferred;
       this.currentTurnDeferred = null;

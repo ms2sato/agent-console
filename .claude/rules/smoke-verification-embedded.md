@@ -380,3 +380,11 @@ Re-running:
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun).
 
+## Additional Verification: `claude-sdk` Background-Task Result Smoke
+
+PRs touching which `result` ends a turn in `packages/embedded-agent/src/sdk-engine.ts` (`isAnothersResult`, the silence timer, `pushUserMessage`), or bumping the SDK or the supported CLI version, must run `bun scripts/smoke/check-claude-sdk-background-result.ts` locally before pushing. A real `SdkEngine` drives the real CLI against the stub API: a resume with a stopped background task, and a message sent while the CLI writes its reply to a finished task. Each later message must get its own answer and that answer's result before `state: idle`; a run in which the CLI sends no result of its own for the task exits 2.
+
+**Free (stub API, not billed; needs `claude` on `PATH`).** The CLI runs with an allowlisted environment and a scratch HOME; request bodies and paths are never printed.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and the CLI).
+

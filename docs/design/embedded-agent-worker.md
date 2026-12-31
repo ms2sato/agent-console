@@ -622,6 +622,20 @@ A worktree/session created with an embedded-agent worker and a non-empty `initia
 - v1 emits only `'active'` / `'idle'`; `'asking'` is post-v1 (the union in `worker.ts:26-30` is unchanged, so no schema work when it lands).
 - Initial state after activation is `'idle'` (explicitly emitted, mirroring `worker-manager.ts:417-421`).
 
+### `claude-sdk`: which `result` ends the turn
+
+The CLI also sends a `result` for work the person did not ask for, such as its reply to a finished or stopped background task. `SdkEngine` sends every message with a fresh `uuid` and keeps the ones sent for the pending turn (the message, and an injected `/compact`). A `result` is another's, and ends nothing, when its `user_message_uuid` is present and not one of those (also after a cancel), or when it has none, its `origin.kind` is `task-notification` and no cancel was asked for the turn. Neither half works alone: a message the CLI folds into a task's reply gets one `result` with the task origin and our `uuid`, and an error `result` may carry no `uuid`.
+
+After ignoring a result the engine waits 30 s for any further SDK message. The CLI sends `system:init` before it calls the API for its next turn, so this silence means it has nothing more to send, not that it is slow. The turn then ends, with "The agent did not answer this message. Send it again." if no output followed an ignored result. `cancel()` leaves the wait running, because an idle CLI answers `interrupt()` with nothing.
+
+Measured with Claude Code 2.1.358 and a stub API (`scripts/smoke/check-claude-sdk-background-result.ts`); 2.1.238 is not measured with this rule.
+
+Known limits:
+- The text of a task's reply is shown under the turn in flight.
+- A turn the CLI starts by itself is shown while the agent is idle (#2627).
+- Cancel stops only what the CLI is running: a cancelled message that was still queued can be answered, and its text is shown under the turn in flight (#2627).
+- A CLI that sends no `user_message_uuid` and folds a message into a task's reply leaves the turn to the 30 s wait, which then reports no answer although one was shown.
+
 ## WebSocket & client protocol
 
 **Reuse decision:** the worker WS channel's byte-offset / epoch / history machinery is content-agnostic (it streams an append-only log; nothing in `output` / `history` / `history-range` messages assumes ANSI). Embedded-agent workers reuse it as-is, with NDJSON event lines as the byte content. This is what makes reconnect-with-history work in v1 without a second history mechanism: on reconnect the client requests history from its cached offset exactly like a terminal tab does, and parses the replayed bytes into events.
