@@ -560,25 +560,25 @@ describe('SessionManager: no pause or deletion can fall between a start\'s spawn
   const addAgent = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
   const addShell = (sessionId: string) => h.manager.createWorker(sessionId, { type: 'terminal' });
 
-  // Catches: a wait added between the spawn and `session.workers.set`, where the new terminal is in no session
+  // Catches: a wait that spans a macrotask, added between the spawn and `session.workers.set`, where the new terminal is in no session
   // that a pause or a deletion could stop it from.
   it.each([
     ['a new agent worker', (s: string) => addAgent(s)],
     ['a new shell worker', (s: string) => addShell(s)],
     ['a restarted agent worker', (s: string, a: string) => h.manager.restartAgentWorker(s, a, 'continue')],
-  ] as const)('has %s in the session before anything else can run after its spawn', async (_name, start) => {
+  ] as const)('has %s in the session before the next macrotask after its spawn', async (_name, start) => {
     const { sessionId, agentId } = await sessionWithBoth();
     const seen = lookAfterNextSpawn(sessionId);
     await start(sessionId, agentId);
     expect((await seen).inSession).toBe(true);
   });
 
-  // Catches: a wait added before the output initialisation is called, where a deletion's cleanup could run
+  // Catches: a wait that spans a macrotask, added before the output initialisation is called, where a deletion's cleanup could run
   // ahead of it and the initialisation then leave files behind.
   it.each([
     ['agent', addAgent],
     ['shell', addShell],
-  ] as const)('has called the output initialisation of a new %s worker before anything else can run', async (_name, add) => {
+  ] as const)('has called the output initialisation of a new %s worker before the next macrotask', async (_name, add) => {
     const { sessionId } = await sessionWithBoth();
     const seen = lookAfterNextSpawn(sessionId);
     await add(sessionId);
