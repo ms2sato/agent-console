@@ -723,8 +723,10 @@ export async function createAppContext(
   // 6.5. Create timer manager with persistence
   const timerRepository = new SqliteTimerRepository(db);
   const timerManager = new TimerManagerClass(async (timer, fire) => {
-    // A one-shot removes itself on 'delivered', 'gone' or 'unsupported' and tries again on 'retry'; an
-    // interval timer is removed on 'unsupported' only.
+    // A one-shot removes itself on 'delivered', 'gone', 'worker-removed' or 'unsupported' and tries again on
+    // 'retry'; an interval timer is removed on 'worker-removed' or 'unsupported' only. The removal check runs
+    // before any await, so it reads the session as it is at the tick.
+    if (sessionManager.isWorkerRemovedFromLiveSession(timer.sessionId, timer.workerId)) return 'worker-removed';
     try {
       const result = await sessionManager.deliverWorkerNotification(
         timer.sessionId,
