@@ -181,6 +181,8 @@ export function buildInternalAgentWorker(
     activityDetector: null,
     postInjectionOutputBytes: 0,
     typedInitialPrompt: false,
+    initialPromptAttached: false,
+    activatedAt: null,
     commandInjected: false,
     commandInjectedAt: null,
     lastOutputAt: null,

@@ -27,6 +27,7 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | Send a prompt after a server restart | do: `prompts.onRestart`, delivered inline (newlines become spaces, at most 4000 characters) | not here | not here | not here |
 | See or remove a binding | not here: the start report in the log lists every key and decision; removal is R5 | not here | not here | not here |
 | Update an existing resource from the config | not here: R2 | not here: R2 | not here: R2 | not here: R2 |
+| Start a managed session's terminal agent again after it ended unexpectedly (`owner-confirmed 2027-01-01`) | do: every session and child entry, no field | not here: nothing to call; always on for a managed session | not here: no control; a person keeps an agent down by pausing the session | not here: same as UI |
 | Point a child at its parent's new session | do: automatic, for `sessions[].children[]` | not here: a server rule, no tool | not here: no control | not here: no route |
 
 Every "do" cell is built.
@@ -36,7 +37,7 @@ Every "do" cell is built.
 - **R1** Match by key, never by name or title.
 - **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link").
 - **R3** Missing: created.
-- **R4** A binding exists but its resource is gone: created again and the binding repointed, one warn line. When that resource is a parent session, its existing children are linked to the new session and told (see "A child's parent link"). (When a session of the repository already uses the branch, it is adopted instead: reported `adopt`, binding repointed, info line.) A session whose old worktree is still there is recreated on it, else on its old branch if that is still there (see section 8).
+- **R4** A binding exists but its resource is gone: created again and the binding repointed, one warn line. When that resource is a parent session, its existing children are linked to the new session and told (see "A child's parent link"). (When a session of the repository already uses the branch, it is adopted instead: reported `adopt`, binding repointed, info line.) A session whose old worktree is still there is recreated on it, else on its old branch if that is still there (see section 9).
 - **R5** In the database but no longer in the config: one info line, nothing deleted, the binding kept.
 - **R6** A resource with no binding and no key match is never touched.
 - **R7** A failed entry is logged and skipped together with what depends on it; the other entries proceed.
@@ -77,7 +78,7 @@ Owner-approved 2026-12-22:
 
 1. Sent only to a session that already existed at this start (the entry's decision is `exists`) and is live. A session created or recreated at this start gets `onCreate` only; an adopted one gets neither.
 2. A paused (or orphaned) session is not resumed and gets no restart prompt: nothing is written, the entry carries `restartPromptSkipped: true` and one info line is logged.
-3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself. Readiness is judged from terminal output and has a time cap, so it does not cover an agent that waits at a dialog (see Known limits, section 9).
+3. Delivery goes through the notification outbox, so an agent that is not ready yet gets the prompt when it is, and an embedded agent is started by the delivery itself. Readiness is judged from terminal output and has a time cap, so it does not cover an agent that waits at a dialog (see Known limits, section 10).
 4. The prompt text is delivered inline, as operator text, under a fixed summary (owner-approved 2026-12-26, replacing the earlier file reference): "Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt."
 5. `prompts.onRestart` is sent to a managed session after each server restart.
 
@@ -171,9 +172,70 @@ Two passes, one config read:
 
 The first pass runs before sessions are resumed or restored by anything else, and the second pass runs after the timers have been restored from the database (`restoreTimers` runs in `createAppContext`), so "is this timer present" reads the same state a running server would.
 
-**I-11 (session lifecycle participation) does not apply:** the bootstrap is a one-shot pass at start, with no per-session scheduler or long-lived per-session resource of its own.
+**I-11 (session lifecycle participation):** the two passes are one-shot and hold nothing per session. The keeper (section "Keeping managed sessions running") holds a pending delay per worker: **pause** sets it aside (a pause participant named `managed-session-keeper`), **delete** cancels it and drops the record, **resume**, or a pause that fails, judges the set-aside exit again (after a resume the worker has a terminal, so nothing is started), **server restart** loses it (a known limit).
 
-## 8. Decision log
+## 8. Keeping managed sessions running
+
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does one kind of repair: **a terminal agent that ended unexpectedly is started again**. Workers, timers, deleted sessions and folders are later steps of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent is not covered (it is started by the next message delivered to it).
+
+### What it holds, when it starts and stops
+
+- One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand has no record and is never touched.
+- It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
+- The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
+- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal is spawned once shutdown has begun, including for a start that was already under way.
+- Work runs in one queue. A trigger for a worker that is already waiting or being started is merged into it.
+- A record whose session is deleted is dropped (info at most).
+
+### The trigger and what is not started again
+
+The only trigger is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read at the moment the terminal ends.
+
+Not started again automatically by the server:
+
+- a person's input (`lastHumanInputAt`: input of origin `human`) reached that terminal in the 30 s before the exit;
+- exit code 126 or 127 (the command cannot run): the series is given up at once;
+- the worker already has a terminal when the delay ends.
+
+Otherwise the exit code plays no part. Opening the worker, a reload or a reconnecting tab starts it as before.
+
+### "May touch"
+
+Before a start, the keeper asks one predicate. The base is `SessionManager`'s, also used by the conversation poll: not disposed, the worker is still that session's live worker, the session is not being deleted or paused, and no operation holds its lifecycle lock. The keeper adds: no restart of the worker in flight and no conversion hold on it. A refusal, or `SessionPausingError` / `SessionDeletingError` from the start, leaves the session alone: the attempt is not counted and nothing is logged as an error. The keeper tries again after the same delay; a delete cancels it; a pause sets it aside until the session is resumed or the pause fails.
+
+A session that is not in memory is not tried again: the count of the series is kept and nothing is logged above debug, because whatever loads the session again starts its workers itself. When its row is gone, the record is dropped.
+
+A start that throws or fails gives no exit signal, so the keeper itself schedules the next attempt of the series.
+
+### Limits
+
+- Delays of 5 s, 30 s and 2 min before the first, second and third start of a series.
+- A series starts over when the ended terminal had been up 10 minutes or more. This is decided once, when the exit arrives: judging it again after a pause keeps the count and a give-up.
+- When the third start fails or ends again, nothing more is tried: the state is `gave-up`. While given up, an exit after less than 10 minutes is left alone; one after 10 minutes or more starts a new series. A person starting the agent by hand changes nothing in this rule.
+- A start that fails (an error, or a result that is not success) counts. An answer that someone else had started the terminal, or that the session or worker is gone, ends the series: not counted, no give-up.
+- Delays, window and limit are constructor options for tests; there is no setting.
+
+The keeper adds no rule about how an agent is started: it calls `SessionManager.restoreWorker`, and activation decides the template, the conversation and whether the initial prompt is attached. The initial prompt is delivered at most once across a series.
+
+### `prompts.onRestart` after a start
+
+After a start that the keeper made, the entry's `prompts.onRestart` is sent through the same notice as after a server restart (same kind, same `sourceId`, a waiting one is replaced), with this fixed summary: "Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt." Nothing is sent when the text is empty, on give-up, when someone else had started the terminal, or when this activation attached the initial prompt (activation reports that). The same predicate makes the start-up pass report `restartPromptSkipped` when this server start attached the initial prompt. The notice is not a person's input.
+
+### Log lines (a contract)
+
+Ids and the entry's `key` only, never a title, path, command or prompt text.
+
+| `event` | Level | Fields | When |
+|---|---|---|---|
+| `agent_worker_relaunched` | info | `key`, `sessionId`, `workerId`, `attempt`, `exitCode` | a start produced a terminal |
+| `agent_worker_relaunch_skipped` | info | `key`, `sessionId`, `workerId`, `exitCode`, `reason` (`recent-input`) | an exit is left alone because a person had typed in the 30 s before it, also in a series that was given up |
+| `agent_worker_relaunch_gave_up` | warn | `key`, `sessionId`, `workerId`, `attempts`, `exitCode`, `reason` (`limit`, or `cannot-run` for 126/127 with `attempts` 0) | once, when nothing more is tried |
+| `agent_worker_relaunch_still_given_up` | warn | `key`, `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
+| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
+
+The second line comes from the notification's submitted callback, which lives in memory: a server restart in between loses the line, and a notice that waits for a paused session's resume digest has none.
+
+## 9. Decision log
 
 - An endpoint that already exists is not touched, and its secret file is not read (R2).
 - A repository whose path is missing or is not a git repository fails its entry; the endpoints that name it are skipped (R7).
@@ -213,7 +275,7 @@ PR 2 decisions:
 - **Logs.** `session` and `timer` entries and their notices use the same lines as PR 1; the session pass ends with `Bootstrap: sessions report` (counts and decisions, no text). R5 lists bindings of kinds `session` and `timer` whose key left the config, and leaves them and their resources alone.
 - **The default file reader opens the path once.** It opens with `O_RDONLY | O_NONBLOCK`, reads the file type from the opened handle, refuses anything that is not a regular file, reads through that same handle and closes it on every path, so a file swapped for a FIFO between a check and a read can no longer block the start-up.
 
-## 9. Known limits
+## 10. Known limits
 
 - **Trust the repository for the agent before using `prompts.onRestart`.** Once per repository, as the OS user that runs the sessions: open the agent of one of its worktrees (for example the first managed session's) and answer its trust dialog. The trust is kept for the repository's location, not per worktree, so every later worktree of that repository starts without the dialog; rely on the restart prompt only after that. A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
@@ -221,3 +283,8 @@ PR 2 decisions:
 - **A child that has not yet received its initial prompt when its parent is created again receives that prompt later with the old parent's ids; its reports then fail until it is told again (the next re-link, or a person).**
 - **A running child keeps the old parent ids in its environment until its next start.**
 - **A re-link message that could not be sent is not sent again.** The link is already written, so the next start finds nothing to do. (A link that could not be written is tried again at the next start.)
+- **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
+- **The keeper's counts and states are lost on a server restart.**
+- **An agent waiting at a dialog has not exited and is not repaired.**
+- **An agent that took the restart instruction and then ended gets it again**, at most once per start.
+- **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.

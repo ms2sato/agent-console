@@ -8666,6 +8666,160 @@ describe('EmbeddedAgentWorkerService — a notice that must not be queued, and t
   });
 });
 
+describe('EmbeddedAgentWorkerService — whether a written stored notice was taken', () => {
+  const PARAMS: PtyNotificationParams = {
+    kind: 'internal-timer',
+    tag: 'internal:timer',
+    fields: { timerId: 'w', action: 'check', fireCount: '1' },
+    intent: 'inform',
+  };
+  const REFUSE = { whenBusy: 'refuse' as const };
+  const ACTIVE_LINE = `${JSON.stringify({ v: 1, type: 'state', state: 'active' })}\n`;
+
+  async function written(readyFirst = true) {
+    const h = setup({ everActivated: true });
+    await h.service.activate(h.sessionId, h.workerId);
+    if (readyFirst) h.fake.pushStdout(READY_LINE);
+    const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE);
+    if (!result.ok || !('id' in result) || !result.taken) throw new Error('expected a written stored notice');
+    const answers: string[] = [];
+    void result.taken.then((outcome) => answers.push(outcome));
+    let marks = 0;
+    /** Lines are handled in order: once the marker is appended, the given lines were handled. */
+    const handled = async (...lines: readonly string[]) => {
+      for (const line of lines) h.fake.pushStdout(line);
+      const mark = `mark-${++marks}`;
+      h.fake.pushStdout(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: mark, message: mark })}\n`);
+      await waitFor(() => appendedLines(h.bufferOutput).some((l) => l.includes(mark)));
+    };
+    return { h, id: result.id, answers, handled };
+  }
+
+  for (const type of ['assistant-delta', 'assistant-thinking-delta', 'assistant-message'] as const) {
+    it(`is taken at the first ${type} of its turn, also before ready`, async () => {
+      const { id, answers, handled } = await written(false);
+
+      await handled(`${JSON.stringify({ v: 1, type, turnId: id, text: '' })}\n`);
+
+      expect(answers).toEqual(['taken']);
+    });
+  }
+
+  it('is taken at a turn-error of its turn', async () => {
+    const { id, answers, handled } = await written();
+
+    await handled(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: id, message: 'x' })}\n`);
+
+    expect(answers).toEqual(['taken']);
+  });
+
+  it('is taken at an idle after ready, once', async () => {
+    const { answers, handled } = await written();
+
+    await handled(IDLE_LINE, IDLE_LINE);
+
+    expect(answers).toEqual(['taken']);
+  });
+
+  it('is not answered by state active, another turn, or an idle before ready', async () => {
+    const { h, answers, handled } = await written(false);
+
+    await handled(ACTIVE_LINE, IDLE_LINE);
+    expect(answers).toEqual([]);
+
+    h.fake.simulateExit(1);
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['exited']);
+  });
+
+  it('is taken when its event is still unread as the process exits', async () => {
+    const { h, id, answers } = await written();
+
+    h.fake.pushStdout(`${JSON.stringify({ v: 1, type: 'assistant-message', turnId: id, text: '' })}\n`);
+    h.fake.simulateExit(1);
+
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['taken']);
+  });
+
+  it('is not taken by the turn-error and idle of a stop: the exit answers stopped', async () => {
+    const { h, id, answers, handled } = await written();
+    let shutdownSeen = false;
+    h.fake.setOnStdinWrite((chunk) => {
+      if (chunk.includes('"shutdown"')) shutdownSeen = true;
+    });
+    const stopped = h.service.deactivate(h.sessionId, h.workerId);
+    await waitFor(() => shutdownSeen);
+
+    await handled(`${JSON.stringify({ v: 1, type: 'turn-error', turnId: id, message: 'turn canceled' })}\n`, IDLE_LINE);
+    expect(answers).toEqual([]);
+
+    h.fake.simulateExit(0);
+    await stopped;
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['stopped']);
+  });
+
+  /** A written notice on a `claude-sdk` worker, whose fatal leaves the harness alive until it is stopped. */
+  async function writtenToSdk() {
+    const fake = makeMultiChildFakeSpawn();
+    const h = setup({
+      definition: SDK_DEFINITION,
+      everActivated: true,
+      readHistoryWithOffsetResult: { data: COMPLETED_TURN_STREAM },
+      spawnAsUserFnOverride: fake.fn,
+      shutdownGraceMs: 10,
+      sigtermTimeoutMs: 10,
+    });
+    await h.service.activate(h.sessionId, h.workerId);
+    const child = fake.children[0];
+    child.pushStdout(READY_LINE);
+    const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS, REFUSE);
+    if (!result.ok || !('id' in result) || !result.taken) throw new Error('expected a written stored notice');
+    const answers: string[] = [];
+    void result.taken.then((outcome) => answers.push(outcome));
+    return { h, child, answers };
+  }
+
+  it('answers exited when an engine fatal, with no event of the turn, ends the process', async () => {
+    const { child, answers } = await writtenToSdk();
+    child.setOnKill(() => child.simulateExit(137));
+
+    child.pushStdout(FATAL_LINE);
+
+    await waitFor(() => answers.length > 0, 3000);
+    expect(answers).toEqual(['exited']);
+  });
+
+  it('answers stopped for a fatal that arrives during a requested stop', async () => {
+    const { h, child, answers } = await writtenToSdk();
+    child.setOnKill(() => {
+      child.pushStdout(FATAL_LINE);
+      setTimeout(() => child.simulateExit(143), 5);
+    });
+
+    await h.service.deactivate(h.sessionId, h.workerId);
+
+    await waitFor(() => answers.length > 0);
+    expect(answers).toEqual(['stopped']);
+  });
+
+  // Mutation: recording the notice for every delivery, not only a stored one, fails this test.
+  it('gives no answer to wait for on a person\'s message or a notice that may be queued', async () => {
+    const h = setup({ everActivated: true });
+    await h.service.activate(h.sessionId, h.workerId);
+    h.fake.pushStdout(READY_LINE);
+
+    expect(await h.service.sendUserMessage(h.sessionId, h.workerId, 'person')).not.toHaveProperty('taken');
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).toEqual({ ok: true, queued: true });
+    h.fake.pushStdout(IDLE_LINE);
+    await waitFor(() => h.fake.stdinWrites.filter((w) => w.includes('user-message')).length === 2);
+    h.fake.pushStdout(IDLE_LINE);
+    await waitFor(() => getRuntimesForTest(h.service).get(h.workerId)!.turnActive === false);
+    expect(await h.service.sendSystemNotification(h.sessionId, h.workerId, PARAMS)).not.toHaveProperty('taken');
+  });
+});
+
 describe('EmbeddedAgentWorkerService — an idle before ready ends no turn (#2641)', () => {
   const ACTIVE_LINE = `${JSON.stringify({ v: 1, type: 'state', state: 'active' })}\n`;
   const COMPACTED_LINE = '{"v":1,"type":"context-compacted","source":"auto"}\n';
@@ -8766,12 +8920,14 @@ describe('EmbeddedAgentWorkerService — an idle before ready ends no turn (#264
     const attempts: Array<Awaited<ReturnType<typeof h.service.sendSystemNotification>>> = [];
     let pending: Promise<unknown> = Promise.resolve();
     let delivered = false;
+    const send = async () => {
+      const result = await h.service.sendSystemNotification(h.sessionId, h.workerId, timer('stored'), REFUSE);
+      attempts.push(result);
+      delivered = result.ok;
+    };
     const attempt = () => {
       if (delivered) return;
-      pending = h.service.sendSystemNotification(h.sessionId, h.workerId, timer('stored'), REFUSE).then((result) => {
-        attempts.push(result);
-        delivered = result.ok;
-      });
+      pending = send();
     };
     h.deps.onWorkerReady = attempt;
     h.deps.onWorkerIdle = attempt;

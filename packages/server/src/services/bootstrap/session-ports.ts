@@ -17,7 +17,7 @@ import type { SessionManager } from '../session-manager.js';
 import type { UserMode } from '../user-mode.js';
 import type { WorktreeService } from '../worktree-service.js';
 import type { CreateWorktreeWithSessionFn } from '../worktree-creation-service.js';
-import type { BootstrapSessionDeps } from './apply-sessions.js';
+import type { BootstrapSessionDeps, RestartNoticeCause } from './apply-sessions.js';
 
 async function isDirectory(path: string): Promise<boolean> {
   try {
@@ -37,9 +37,13 @@ async function sessionExistsAtPath(sessionManager: SessionManager, path: string)
   return false;
 }
 
-/** The summary of a restart prompt notice; the operator's text is its `prompt` field. */
-const RESTART_PROMPT_SUMMARY =
-  'Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt.';
+/** The summary of a restart prompt notice, by what caused it; the operator's text is its `prompt` field. */
+const RESTART_PROMPT_SUMMARIES: Record<RestartNoticeCause, string> = {
+  'server-restart':
+    'Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt.',
+  'agent-relaunch':
+    'Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt.',
+};
 
 /** The base branch used when neither the entry nor the repository names one (as `delegate_to_worktree`). */
 const FALLBACK_BASE_BRANCH = 'main';
@@ -63,18 +67,18 @@ export function createRestartNotices(
   sessionManager: Pick<SessionManager, 'deliverWorkerNotification'>,
 ): BootstrapSessionDeps['notices'] {
   return {
-    deliverRestartNotice: (sessionId, workerId, sessionKey, prompt) =>
+    deliverRestartNotice: (sessionId, workerId, sessionKey, prompt, cause, onSubmitted) =>
       sessionManager.deliverWorkerNotification(
         sessionId,
         workerId,
         {
           kind: 'internal-restart-prompt',
           tag: 'internal:restart-prompt',
-          fields: { source: 'bootstrap', summary: RESTART_PROMPT_SUMMARY, prompt },
+          fields: { source: 'bootstrap', summary: RESTART_PROMPT_SUMMARIES[cause], prompt },
           intent: 'inform',
         },
         // A prompt still waiting from an earlier start is replaced by this one.
-        { sourceId: `bootstrap:onRestart:${sessionKey}`, replaceSourceId: true },
+        { sourceId: `bootstrap:onRestart:${sessionKey}`, replaceSourceId: true, onSubmitted },
       ),
   };
 }
@@ -117,6 +121,7 @@ export function createBootstrapSessionDeps(source: BootstrapSessionPortsSource):
           .filter((ref) => ref.worktreeId === branch)
           .map((ref) => ref.id),
       getLiveSession: (sessionId) => sessionManager.getSession(sessionId),
+      initialPromptAttached: (sessionId, workerId) => sessionManager.initialPromptAttached(sessionId, workerId),
       activateEmbeddedAgentWorker: (sessionId, workerId) => sessionManager.activateEmbeddedAgentWorker(sessionId, workerId),
       findSession: async (sessionId) =>
         sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)) ?? undefined,

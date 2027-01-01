@@ -243,6 +243,10 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * Reset on each activation.
    */
   typedInitialPrompt: boolean;
+  /** In memory only: the current activation attached the session's initial prompt to the command. */
+  initialPromptAttached: boolean;
+  /** In memory only: when the current terminal was spawned; null before the first activation. */
+  activatedAt: number | null;
   /**
    * This worker's model override (agent-surface.md Ruling 3), or `null` when no
    * override is set. A worker's override beats its agent definition's own
@@ -466,3 +470,9 @@ export function isStreamWorker(
 ): w is InternalPtyWorker | InternalEmbeddedAgentWorker {
   return w.type === 'agent' || w.type === 'terminal' || w.type === 'embedded-agent';
 }
+
+/**
+ * What became of a stored notice written to an embedded worker: the process took it into a turn, it exited
+ * without taking it, or a stop was requested first and it has exited. Server-internal, never on the wire.
+ */
+export type WrittenNoticeOutcome = 'taken' | 'exited' | 'stopped';
