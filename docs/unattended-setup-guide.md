@@ -123,7 +123,7 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
-An agent cannot close, remove or pause a session that the config declares: `close_session`, `remove_worktree` and `pause_session` refuse it. A person still can, in the UI. To stop one for good, remove it from the config file **and then** delete or pause it in the UI.
+`close_session`, `remove_worktree` and `pause_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file **and then** delete or pause it in the UI.
 
 The log does not show an agent that runs without getting anywhere. For a job that repeats, let the agent send a sign to a place outside the server each time it has finished, and raise an alarm when the sign stays away.
 
