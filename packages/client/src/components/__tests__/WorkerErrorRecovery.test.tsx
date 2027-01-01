@@ -2,6 +2,7 @@ import { describe, it, expect, mock, afterEach } from 'bun:test';
 import { render, screen, cleanup, fireEvent } from '@testing-library/react';
 import type { WorkerErrorCode } from '@agent-console/shared';
 import { WorkerErrorRecovery, type WorkerErrorRecoveryProps } from '../WorkerErrorRecovery';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../sessions/ManagedSessionNotice';
 
 function renderComponent(props: Partial<WorkerErrorRecoveryProps> & { errorMessage: string }) {
   return render(<WorkerErrorRecovery {...props} />);
@@ -10,6 +11,31 @@ function renderComponent(props: Partial<WorkerErrorRecoveryProps> & { errorMessa
 describe('WorkerErrorRecovery', () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it.each([
+    ['PATH_NOT_FOUND' as const],
+    ['ACTIVATION_FAILED' as const],
+  ])('%s: says next to Delete Session that a managed session comes back, and the button still deletes', (errorCode) => {
+    const onDeleteSession = mock(() => {});
+    renderComponent({ errorCode, errorMessage: 'x', onDeleteSession, managedByConfig: true });
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Session' }));
+    expect(onDeleteSession).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    renderComponent({ errorCode, errorMessage: 'x', onDeleteSession });
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
+  });
+
+  it.each([
+    ['SESSION_PAUSED' as const, mock(() => {})],
+    ['ACTIVATION_FAILED' as const, undefined],
+  ])('%s: says nothing when no Delete Session button is shown', (errorCode, onDeleteSession) => {
+    renderComponent({ errorCode, errorMessage: 'x', onDeleteSession, managedByConfig: true });
+
+    expect(screen.queryByRole('button', { name: 'Delete Session' })).toBeNull();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
   });
 
   describe('error code to title and description', () => {

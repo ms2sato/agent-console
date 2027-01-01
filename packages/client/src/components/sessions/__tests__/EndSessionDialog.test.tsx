@@ -5,6 +5,7 @@ import { EndSessionDialog, runStopSession, type EndSessionDialogProps } from '..
 import { SessionStopTasksContext } from '../../../contexts/root-contexts';
 import { useSessionStopTasks, type UseSessionStopTasksReturn } from '../../../hooks/useSessionStopTasks';
 import { renderWithRouter } from '../../../test/renderWithRouter';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../ManagedSessionNotice';
 import type { Session, Worker, AgentActivityState } from '@agent-console/shared';
 
 const originalFetch = globalThis.fetch;
@@ -94,9 +95,23 @@ function renderDialog(props: Partial<EndSessionDialogProps> = {}, sessionStopTas
   );
 }
 
+// NOTE: Tests here that set `managedByConfig` inject it directly via a mock
+// factory and DO NOT exercise the WebSocket/valibot parse path.
+// Schema-level wire validation lives in packages/integration/src/.
+// Adding a new derived field requires updating BOTH places.
 const WARNING_TEXT = 'Warning: This session has active workers. Ending will stop all work in progress.';
 
 describe('EndSessionDialog', () => {
+  it('says a managed session comes back, and says nothing for a hand-made one', () => {
+    renderDialog({ session: { ...createMockSession([]), managedByConfig: true } });
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    renderDialog({ session: createMockSession([]) });
+    expect(screen.getByRole('button', { name: 'End Session' })).toBeTruthy();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
+  });
+
   it('shows the active-worker warning when an embedded-agent worker is active', () => {
     const session = createMockSession([embeddedAgentWorker('worker-1')]);
     const workerActivityStates: Record<string, AgentActivityState> = { 'worker-1': 'active' };
