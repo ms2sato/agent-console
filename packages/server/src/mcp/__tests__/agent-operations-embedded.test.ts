@@ -79,4 +79,11 @@ describe('EMBEDDED_AGENT_OPERATIONS', () => {
       reason: expect.stringContaining('embedded-agent worker'),
     });
   });
+
+  it("exposes 'restartOne' to embedded agents through the shared restart_agent tool", () => {
+    expect(EMBEDDED_AGENT_OPERATIONS.restartOne).toEqual({
+      exposed: true,
+      via: 'MCP endpoint (shared) — restart_agent',
+    });
+  });
 });
