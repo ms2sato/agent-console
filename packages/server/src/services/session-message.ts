@@ -91,6 +91,8 @@ export interface SessionMessageParams {
   content: string;
   /** The data path of the target session. */
   resolver: SessionDataPathResolver;
+  /** No reply is asked for: no reply instructions are given. */
+  noReply?: true;
 }
 
 /**
@@ -101,7 +103,7 @@ export interface SessionMessageParams {
  * activates a dormant worker on delivery, so no separate
  * activateEmbeddedAgentWorker call is needed here). The seam records the
  * notice, retries a refusal itself and writes the reply instructions from
- * `replyToSessionId`.
+ * `replyToSessionId`, which is omitted under `noReply`.
  */
 export async function sendSessionMessage(
   deps: SessionMessageDeps,
@@ -129,7 +131,7 @@ export async function sendSessionMessage(
       },
       intent: 'triage',
     },
-    { replyToSessionId: from.id, sourceId: written.path },
+    { ...(params.noReply ? {} : { replyToSessionId: from.id }), sourceId: written.path },
   );
   return { ...written, delivery };
 }

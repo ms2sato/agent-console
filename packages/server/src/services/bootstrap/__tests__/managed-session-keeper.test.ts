@@ -5,6 +5,7 @@ import type { RestoreWorkerResult } from '../../session-manager.js';
 import type { AgentExit } from '../../worker-manager.js';
 import {
   ManagedSessionKeeper,
+  type KeeperTrouble,
   type ManagedSessionRecord,
   type ManagedStartState,
 } from '../managed-session-keeper.js';
@@ -669,5 +670,96 @@ describe('ManagedSessionKeeper: the restart instruction', () => {
     await relaunch(h);
     expect(h.notices).toEqual([]);
     expect(outcomes(h)).toEqual([]);
+  });
+});
+
+describe('ManagedSessionKeeper: reporting a trouble', () => {
+  /** End the agent until the series is given up: three starts and one more end. */
+  async function exhaust(h: ReturnType<typeof harness>, workerId = 'w1') {
+    for (let n = 0; n < 3; n += 1) {
+      h.die({}, workerId);
+      await h.pass(2 * MINUTE);
+    }
+    h.die({}, workerId);
+  }
+
+  function listening(records?: Parameters<typeof harness>[0]) {
+    const h = harness(records);
+    const troubles: KeeperTrouble[] = [];
+    h.keeper.onTrouble((trouble) => void troubles.push(trouble));
+    return { ...h, troubles };
+  }
+
+  it('reports agent-down once, when the limit is reached and not for later exits', async () => {
+    const h = listening();
+    await exhaust(h);
+    h.die();
+
+    expect(h.troubles).toEqual([{ kind: 'agent-down', key: 'watch', sessionId: 's1', workerId: 'w1', reason: 'limit' }]);
+  });
+
+  it('reports a command that cannot run', () => {
+    const h = listening();
+    h.die({ exitCode: 127 });
+
+    expect(h.troubles).toEqual([{ kind: 'agent-down', key: 'watch', sessionId: 's1', workerId: 'w1', reason: 'cannot-run' }]);
+  });
+
+  // Mutation: reporting every give-up fails this one.
+  it('reports two given-up workers of one entry once, naming the first', () => {
+    const h = listening();
+    h.die({ exitCode: 127 }, 'w1');
+    h.die({ exitCode: 127 }, 'w2');
+
+    expect(h.troubles).toEqual([{ kind: 'agent-down', key: 'watch', sessionId: 's1', workerId: 'w1', reason: 'cannot-run' }]);
+  });
+
+  it('reports again once the series has started over', () => {
+    const h = listening();
+    h.die({ exitCode: 127 });
+    h.die({ exitCode: 127, uptimeMs: 10 * MINUTE });
+
+    expect(h.troubles).toHaveLength(2);
+  });
+
+  it.each([
+    ['throws', () => { throw new TypeError('no'); }],
+    ['rejects', async () => { throw new TypeError('no'); }],
+  ])('a listener that %s changes nothing of the give-up', async (_how, listener) => {
+    const h = harness();
+    h.keeper.onTrouble(listener);
+    await exhaust(h);
+    await h.pass(2 * MINUTE);
+
+    expect(h.restores).toHaveLength(3);
+    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'gave-up', reason: 'limit' });
+    expect(h.events('agent_worker_relaunch_gave_up')).toHaveLength(1);
+  });
+
+  it('reports a start-up question of a declared session only', () => {
+    const h = listening();
+    h.keeper.reportStartupQuestion('hand-made', 'w1');
+    expect(h.troubles).toEqual([]);
+
+    h.keeper.reportStartupQuestion('s1', 'w1');
+    expect(h.troubles).toEqual([{ kind: 'startup-question', key: 'watch', sessionId: 's1', workerId: 'w1' }]);
+  });
+
+  it('reports the links the start-up pass could not write when the listener is attached', () => {
+    const h = listening([
+      { key: 'watch', sessionId: 's1' },
+      { key: 'helper', sessionId: 's2', unlinkedParentSessionId: 's1' } as never,
+    ]);
+
+    expect(h.troubles).toEqual([{ kind: 'child-link', key: 'helper', sessionId: 's2', parentSessionId: 's1' }]);
+    expect(h.keeper.record('helper')?.parentLinkNotUpdated).toBe(true);
+  });
+
+  it('reports nothing once stopped', () => {
+    const h = listening();
+    h.keeper.stop();
+    h.keeper.report({ kind: 'session-still-missing', key: 'watch' });
+
+    expect(h.troubles).toEqual([]);
   });
 });

@@ -1,0 +1,285 @@
+/**
+ * The keeper's listener over the real TODO repository. Spec: docs/design/bootstrap-config.md,
+ * "Telling a person".
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import type { Kysely } from 'kysely';
+import type { AppServerMessage, Session } from '@agent-console/shared';
+import type { Database } from '../../../database/schema.js';
+import { createDatabaseForTest } from '../../../database/connection.js';
+import { SqliteTodoRepository } from '../../../repositories/sqlite-todo-repository.js';
+import { validateId } from '../../inter-session-message-service.js';
+import type { WorkerNotificationResult } from '../../session-manager.js';
+import type { BootstrapEntryPlan } from '../apply-sessions.js';
+import type { KeeperTrouble, KeptRecord } from '../managed-session-keeper.js';
+import { createManagedSessionTelling, type ManagedSessionTellingDeps } from '../managed-session-telling.js';
+
+const NOW = new Date('2027-01-01T00:00:00.000Z');
+const AGENT_DOWN: KeeperTrouble = { kind: 'agent-down', key: 'watch', sessionId: 's-watch', workerId: 'w1', reason: 'limit' };
+const ADVICE = 'What you can do: start the agent by hand, pause the session, or fix the bootstrap config.';
+
+type Sent = Parameters<ManagedSessionTellingDeps['ports']['sendSessionMessage']>[0];
+
+const agentSession = (id: string, type: 'agent' | 'embedded-agent' | 'terminal' = 'agent') =>
+  ({ id, title: `title of ${id}`, type: 'quick', workers: [{ id: `${id}-w`, type }] }) as unknown as Session;
+
+describe('createManagedSessionTelling', () => {
+  let db: Kysely<Database>;
+  let todos: SqliteTodoRepository;
+  let sessions: Map<string, Session>;
+  let orchestrators: string[];
+  let records: Map<string, KeptRecord>;
+  let sent: Sent[];
+  let broadcasts: AppServerMessage[];
+  let lines: Array<{ level: string; fields: Record<string, unknown> }>;
+  let answer: () => Promise<WorkerNotificationResult>;
+
+  const plan = (key: string, parentKey?: string) =>
+    ({ key, repository: 'app', ...(parentKey !== undefined ? { parentKey } : {}) }) as BootstrapEntryPlan;
+
+  function telling(over: Partial<ManagedSessionTellingDeps> = {}) {
+    const record = (level: string) => (fields: unknown) => void lines.push({ level, fields: fields as Record<string, unknown> });
+    return createManagedSessionTelling({
+      keeper: { record: (key) => records.get(key) },
+      entries: new Map([['watch', plan('watch')], ['helper', plan('helper', 'watch')]]),
+      ports: {
+        bindings: { find: async () => ({ resourceId: 'repo-1' }) } as unknown as ManagedSessionTellingDeps['ports']['bindings'],
+        repositories: { getRepository: () => ({ orchestratorSessionIds: orchestrators }) as never },
+        sessions: { findSession: async (id) => sessions.get(id) },
+        sendSessionMessage: async (params) => {
+          sent.push(params);
+          return answer();
+        },
+        now: () => NOW,
+      },
+      todos,
+      serverUserId: () => 'server-user',
+      broadcast: (msg) => broadcasts.push(msg),
+      logger: { warn: record('warn'), debug: record('debug') },
+      ...over,
+    });
+  }
+
+  const open = () => todos.list({ status: 'open' });
+  const events = (name: string) => lines.filter((line) => line.fields.event === name);
+
+  beforeEach(async () => {
+    db = await createDatabaseForTest();
+    todos = new SqliteTodoRepository(db);
+    sessions = new Map(['s-watch', 's-orc', 's-orc2', 's-helper'].map((id) => [id, agentSession(id)]));
+    orchestrators = ['s-orc', 's-orc2'];
+    records = new Map([
+      ['watch', { key: 'watch', sessionId: 's-watch', gone: false, parentLinkNotUpdated: false, sessionGaveUp: false }],
+    ]);
+    sent = [];
+    broadcasts = [];
+    lines = [];
+    answer = async () => ({ ok: true });
+  });
+
+  afterEach(async () => {
+    await db.destroy();
+  });
+
+  it('leaves one global TODO of the server user and sends one message that asks for no reply', async () => {
+    await telling()(AGENT_DOWN);
+
+    const sentence =
+      'The agent of config entry watch (session s-watch, worker w1) ended and the server does not start it again (limit).';
+    const [todo, ...more] = await open();
+    expect(more).toEqual([]);
+    expect(todo!.id).toStartWith('managed-session:watch:agent-down:');
+    expect(todo).toMatchObject({
+      kind: 'action',
+      scope: 'global',
+      sessionId: 's-watch',
+      createdBy: { userId: 'server-user' },
+      title: 'A managed agent is not started again',
+      body: `At ${NOW.toISOString()}: ${sentence}\n\n${ADVICE}`,
+    });
+    expect(broadcasts).toEqual([{ type: 'todos-updated', sessionId: 's-watch' }]);
+    expect(sent).toEqual([
+      {
+        from: sessions.get('s-watch')!,
+        toSessionId: 's-orc',
+        toWorkerId: 's-orc-w',
+        content: `Sent by the server: ${sentence} A person may need to act; see the TODO list.`,
+        noReply: true,
+      },
+    ]);
+  });
+
+  const SENTENCES: Array<[KeeperTrouble, string]> = [
+    [
+      { kind: 'worker-not-created', key: 'watch', sessionId: 's-watch', reason: 'agent-unresolved' },
+      'A deleted agent worker of config entry watch (session s-watch) is not created again (agent-unresolved).',
+    ],
+    [
+      { kind: 'session-not-created', key: 'watch', previousSessionId: 'old' },
+      'The deleted session of config entry watch (session old) is not created again: it was already created twice in 24 hours. The session no longer exists.',
+    ],
+    [
+      { kind: 'session-still-missing', key: 'watch' },
+      'The session of config entry watch has been missing for 20 minutes and could not be created yet; the server keeps trying.',
+    ],
+    [
+      { kind: 'child-link', key: 'watch', sessionId: 's-watch', parentSessionId: 'p2' },
+      'The session of config entry watch (session s-watch) still names another parent than session p2; its reports may not arrive.',
+    ],
+  ];
+
+  it.each(SENTENCES)('%o has its fixed sentence in the TODO and the message', async (trouble, sentence) => {
+    await telling()(trouble);
+
+    expect((await open())[0]!.body).toBe(`At ${NOW.toISOString()}: ${sentence}\n\n${ADVICE}`);
+    expect(sent[0]!.content).toBe(`Sent by the server: ${sentence} A person may need to act; see the TODO list.`);
+  });
+
+  it('a start-up question sends the message and leaves no TODO of its own', async () => {
+    await telling()({ kind: 'startup-question', key: 'watch', sessionId: 's-watch', workerId: 'w1' });
+
+    expect(await open()).toEqual([]);
+    expect(sent[0]!.content).toBe(
+      'Sent by the server: The agent of config entry watch (session s-watch, worker w1) has been waiting for more than a minute at a question it asks on start-up. A person may need to act; see the TODO list.',
+    );
+  });
+
+  it('keeps the TODO when the broken session is deleted, and makes no second one', async () => {
+    await telling()(AGENT_DOWN);
+    await todos.withdrawOpenSessionScoped('s-watch');
+    await telling()({ ...AGENT_DOWN, sessionId: 's-next' });
+
+    expect((await open()).map((todo) => todo.sessionId)).toEqual(['s-watch']);
+    // The message is sent again: the state was entered again.
+    expect(sent).toHaveLength(2);
+  });
+
+  it('makes a second TODO for another kind, another entry, and after the first is closed', async () => {
+    const tell = telling();
+    await tell(AGENT_DOWN);
+    await tell({ kind: 'worker-not-created', key: 'watch', sessionId: 's-watch', reason: 'limit' });
+    await tell({ ...AGENT_DOWN, key: 'helper' });
+    expect(await open()).toHaveLength(3);
+
+    const first = (await open()).find((todo) => todo.id.startsWith('managed-session:watch:agent-down:'))!;
+    await todos.withdrawOpenById(first.id);
+    await tell(AGENT_DOWN);
+    expect(await open()).toHaveLength(3);
+  });
+
+  it('a TODO without a session has none', async () => {
+    await telling()({ kind: 'session-still-missing', key: 'watch' });
+
+    expect((await open())[0]!.sessionId).toBeNull();
+  });
+
+  it('only sends the message without a TODO repository', async () => {
+    await telling({ todos: null })(AGENT_DOWN);
+
+    expect(sent).toHaveLength(1);
+    expect(lines).toEqual([]);
+  });
+
+  it('a TODO that cannot be written is one warn line and the message still goes', async () => {
+    const failing = {
+      list: async () => [],
+      create: async () => {
+        throw new RangeError('no');
+      },
+    };
+    await telling({ todos: failing })(AGENT_DOWN);
+
+    expect(events('managed_telling_failed')).toEqual([
+      {
+        level: 'warn',
+        fields: { event: 'managed_telling_failed', key: 'watch', kind: 'agent-down', part: 'todo', errorName: 'RangeError' },
+      },
+    ]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('without the server user no TODO is made, with a warn line', async () => {
+    await telling({ serverUserId: () => null })(AGENT_DOWN);
+
+    expect(await open()).toEqual([]);
+    expect(events('managed_telling_failed')).toHaveLength(1);
+  });
+
+  it.each(['refused', 'thrown'] as const)('a %s message is one warn line', async (how) => {
+    answer = async () => {
+      if (how === 'thrown') throw new TypeError('no');
+      return { ok: false, error: 'no', reason: 'pty-inactive' };
+    };
+    await telling()(AGENT_DOWN);
+
+    expect(events('managed_telling_failed').map((line) => line.fields.part)).toEqual(['message']);
+    expect(sent).toHaveLength(1);
+    expect(await open()).toHaveLength(1);
+  });
+
+  describe('the recipient', () => {
+    it('of a child is its parent entry session', async () => {
+      await telling()({ ...AGENT_DOWN, key: 'helper', sessionId: 's-helper' });
+
+      expect(sent.map((m) => m.toSessionId)).toEqual(['s-watch']);
+    });
+
+    it('of a child whose parent entry holds no session is nobody', async () => {
+      records.set('watch', { ...records.get('watch')!, gone: true });
+      await telling()({ ...AGENT_DOWN, key: 'helper', sessionId: 's-helper' });
+
+      expect(sent).toEqual([]);
+      expect(await open()).toHaveLength(1);
+      expect(events('managed_telling_no_recipient')).toEqual([
+        { level: 'debug', fields: { event: 'managed_telling_no_recipient', key: 'helper', kind: 'agent-down' } },
+      ]);
+    });
+
+    it('is the next mark when the first is the affected session itself', async () => {
+      orchestrators = ['s-watch', 's-orc2'];
+      await telling()(AGENT_DOWN);
+
+      expect(sent.map((m) => m.toSessionId)).toEqual(['s-orc2']);
+    });
+
+    it('is the next mark when the first is deleted or has no agent worker', async () => {
+      orchestrators = ['gone', 's-orc', 's-orc2'];
+      sessions.set('s-orc', agentSession('s-orc', 'terminal'));
+      await telling()(AGENT_DOWN);
+
+      expect(sent.map((m) => m.toSessionId)).toEqual(['s-orc2']);
+    });
+
+    it('may be an embedded agent', async () => {
+      sessions.set('s-orc', agentSession('s-orc', 'embedded-agent'));
+      await telling()(AGENT_DOWN);
+
+      expect(sent.map((m) => m.toSessionId)).toEqual(['s-orc']);
+    });
+
+    it.each([[[] as string[]], [['s-watch']]])('with the marks %j there is none: a TODO and a debug line only', async (marks) => {
+      orchestrators = marks;
+      await telling()(AGENT_DOWN);
+
+      expect(sent).toEqual([]);
+      expect(await open()).toHaveLength(1);
+      expect(events('managed_telling_no_recipient')).toHaveLength(1);
+    });
+  });
+
+  describe('the sender of a session that does not exist', () => {
+    it('carries the last id and the entry label', async () => {
+      await telling()({ kind: 'session-not-created', key: 'watch', previousSessionId: 'old' });
+
+      expect(sent[0]!.from).toMatchObject({ id: 'old', title: 'config entry watch' });
+    });
+
+    it.each(['watch', 'a', '0.x_y-z', `a${'.'.repeat(63)}`])('for the key %s it has an id a message accepts', async (key) => {
+      orchestrators = ['s-orc'];
+      await telling({ entries: new Map([[key, plan(key)]]) })({ kind: 'session-still-missing', key });
+
+      expect(sent[0]!.from.id).toBe(`config-entry-${key}`);
+      expect(() => validateId(sent[0]!.from.id, 'fromSessionId')).not.toThrow();
+    });
+  });
+});

@@ -408,6 +408,7 @@ PR 2 decisions:
 - **The keeper's counts and states are lost on a server restart.**
 - **A person is told only in the TODO list and by the message to one session.** Nothing leaves the server.
 - **An expired sign-in and a permission prompt are not detected,** and a creation that keeps failing or being blocked is told only as `session-still-missing`.
+- **A start-up question whose minute ends before the keeper has started is not told to the parent session** (its own TODO is made as before). It is told once the agent has left the question and asks again.
 - **A deleted worker or timer is back after up to about 65 s** (the period plus the second look).
 - **The count of created sessions is lost on a server restart,** and the restart itself creates a missing session.
 - **A session that is created again does not continue the old conversation.**

@@ -340,6 +340,8 @@ interface SessionManagerOptions {
   conversionTrustHold?: ConversionTrustHoldSeams;
   /** Which sessions the bootstrap config declares; none when omitted. */
   isManagedSession?: IsManagedSession;
+  /** Told of an agent that has waited a minute at a question it asks on start-up. */
+  onStartupQuestionWaiting?: (sessionId: string, workerId: string) => void;
   /**
    * Human TODO list repository. Session deletion withdraws the session's open
    * session-scoped items through it. Optional: callers that never hold TODO items omit it.
@@ -860,6 +862,7 @@ export class SessionManager {
       isDeleting: (id) => this.isDeleting(id),
       isConversionHeld: (sessionId, workerId) => this.conversionHolds?.isHeld(sessionId, workerId) ?? false,
       broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
+      onStillWaiting: options.onStartupQuestionWaiting,
     });
     this.agentWaitingLog = new AgentWaitingLog({
       getAgentId: (sessionId, workerId) => {

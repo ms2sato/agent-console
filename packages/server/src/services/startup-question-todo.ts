@@ -31,6 +31,11 @@ export interface StartupQuestionTodoDeps {
   isDeleting: (sessionId: string) => boolean;
   isConversionHeld: (sessionId: string, workerId: string) => boolean;
   broadcast: (msg: AppServerMessage) => void;
+  /**
+   * The wait is over and the question is still shown, whether or not a TODO is open. Called once per
+   * session until every worker it was called for has left the question.
+   */
+  onStillWaiting?: (sessionId: string, workerId: string) => void;
 }
 
 /** The identity of one armed wait: a fire that is no longer the worker's entry was cancelled. */
@@ -40,6 +45,8 @@ interface Wait {
 
 export class StartupQuestionTodo {
   private readonly waits = new Map<string, Wait>();
+  /** Workers found still waiting, with their session, until they leave the question. */
+  private readonly reported = new Map<string, string>();
   private disposed = false;
 
   constructor(private readonly deps: StartupQuestionTodoDeps) {}
@@ -59,6 +66,7 @@ export class StartupQuestionTodo {
   cancel(workerId: string): void {
     clearTimeout(this.waits.get(workerId)?.timer);
     this.waits.delete(workerId);
+    this.reported.delete(workerId);
   }
 
   /** Server shutdown. No timer is armed afterwards. */
@@ -78,9 +86,10 @@ export class StartupQuestionTodo {
   }
 
   private async createTodo(sessionId: string, workerId: string, stillWaiting: () => boolean): Promise<void> {
+    if (!this.waitingWorker(sessionId, workerId)) return;
+    this.report(sessionId, workerId);
     const todos = this.deps.todoRepository;
     if (!todos) return;
-    if (!this.waitingWorker(sessionId, workerId)) return;
     if ((await this.openTodos(todos, sessionId, workerId)).length > 0) return;
     if (!stillWaiting()) return;
     const found = this.waitingWorker(sessionId, workerId);
@@ -102,6 +111,17 @@ export class StartupQuestionTodo {
       assigneeUserId: null,
     });
     emitTodosUpdated(this.deps.broadcast, sessionId);
+  }
+
+  private report(sessionId: string, workerId: string): void {
+    const sessionReported = [...this.reported.values()].includes(sessionId);
+    this.reported.set(workerId, sessionId);
+    if (sessionReported) return;
+    try {
+      this.deps.onStillWaiting?.(sessionId, workerId);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'Reporting a waiting agent failed');
+    }
   }
 
   /** The session and worker, only while the worker's terminal still shows its start-up question. */

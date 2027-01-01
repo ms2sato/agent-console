@@ -54,3 +54,25 @@ describe('sendSessionMessage', () => {
     expect(truncateTitle('short')).toBe('short');
   });
 });
+
+describe('sendSessionMessage with noReply', () => {
+  it('gives the delivery no session to reply to', async () => {
+    const opts: unknown[] = [];
+    await sendSessionMessage(
+      {
+        interSessionMessageService: { sendMessage: async () => ({ messageId: 'm1', path: '/data/m1.md' }) },
+        sessionManager: { deliverWorkerNotification: async (...args) => (opts.push(args[3]), { ok: true }) },
+      },
+      {
+        from: buildQuickSession({ id: '12345678-abcd' }),
+        toSessionId: 'target',
+        toWorkerId: 'worker',
+        content: 'body',
+        resolver: new SessionDataPathResolver('/data/base', '/data'),
+        noReply: true,
+      },
+    );
+
+    expect(opts).toEqual([{ sourceId: '/data/m1.md' }]);
+  });
+});

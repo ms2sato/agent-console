@@ -50,6 +50,13 @@
  *      the give-up line;
  *  21. a hand-made session that is deleted stays deleted.
  *
+ * What the server gives up on is told to a person:
+ *  22. the agent ended four times leaves exactly one managed-session TODO and one
+ *      message to the repository's Orchestrator session, also after later ends;
+ *  23. a hand-made session's ended agent leaves neither;
+ *  24. an entry whose repository is not registered is told by a TODO once it has
+ *      been without a session for the (shortened) time.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
@@ -76,6 +83,8 @@ const TIMER_SECONDS = 30;
 const TIMER_ACTION = 'smoke-timer-action';
 const CREATE_MARKER = 'smoke-create-prompt';
 const RECREATE_WAIT_MS = 1000;
+/** Longer than any re-creation of a session here takes. */
+const STILL_MISSING_MS = 20_000;
 /** Longer than any shortened delay of the keeper: an agent still down after this stays down. */
 const STAYS_DOWN_MS = 6000;
 
@@ -403,7 +412,7 @@ ${extra}    repository: app
 `;
     writeFileSync(
       configPath,
-      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed', '    orchestrator: true\n')}${entry('repair')}    timers:
+      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\n  - key: absent\n    path: ${path.join(root, 'no-such-repository')}\nsessions:\n${entry('watch')}${entry('typed', '    orchestrator: true\n')}${entry('repair')}    timers:
       - key: tick
         intervalSeconds: ${TIMER_SECONDS}
         action: ${TIMER_ACTION}
@@ -421,6 +430,10 @@ ${extra}    repository: app
       - key: helper
         branch: ops/helper
         agent: ${agent.id}
+  - key: broken
+    repository: absent
+    branch: ops/broken
+    agent: ${agent.id}
 `,
     );
     const keeperLog = path.join(root, 'server-keeper.log');
@@ -488,6 +501,30 @@ ${extra}    repository: app
     await waitFor('the typed line', () => typedWorker.output().includes('q'), 10_000);
     check(await staysDown(typed, await endAgent(typed)), '7: an agent ended right after a person typed stays down');
     typedWorker.close();
+    // It is the marked session of the repository: it must run to receive what the server tells.
+    await json('POST', `/api/sessions/${typed.sessionId}/workers/${typed.workerId}/restart`, { continueConversation: true });
+    check(await within(async () => (await activated(typed)) === true, 30_000), '7: and is started by hand');
+
+    /** The managed-session TODOs of one entry. */
+    const toldTodos = (key: string) => {
+      const db = database();
+      try {
+        return db
+          .query<{ id: string; sessionId: string | null; scope: string }, [string]>(
+            'SELECT id, session_id AS sessionId, scope FROM todos WHERE id LIKE ?',
+          )
+          .all(`managed-session:${key}:%`);
+      } finally {
+        db.close();
+      }
+    };
+    /** The server's messages about one entry in the marked session's message files. */
+    const toldMessages = (key: string): number =>
+      [...new Bun.Glob(`**/messages/${typed.sessionId}/**/*.md`).scanSync({ cwd: acHome, absolute: true, dot: true })].filter(
+        (file) => readFileSync(file, 'utf-8').startsWith(`Sent by the server: The agent of config entry ${key} `),
+      ).length;
+    const typedInput = () => readFileSync(path.join(stubState, `${typed.sessionId}.input`), 'utf-8');
+    check(toldTodos('%').length === 0 && toldMessages('watch') === 0, 'control: nothing is told before a give-up');
 
     console.log('==> the agent of a managed session is ended four times');
     for (let n = 1; n <= 3; n += 1) {
@@ -506,6 +543,38 @@ ${extra}    repository: app
     check(await startedAgain(watch, fourthPid), '9: the agent started by hand has a new pid');
     check(await staysDown(watch, await endAgent(watch)), '9: and so does the next end, after a start by hand');
     check(notices(watch.sessionId) === 3, '9: no further restart prompt was sent', { received: notices(watch.sessionId) });
+
+    const watchTodos = toldTodos('watch');
+    check(
+      watchTodos.length === 1 &&
+        watchTodos[0]!.id.startsWith('managed-session:watch:agent-down:') &&
+        watchTodos[0]!.sessionId === watch.sessionId &&
+        watchTodos[0]!.scope === 'global',
+      '22: exactly one TODO for the agent that is left down',
+      watchTodos,
+    );
+    const arrived = () => typedInput().split(`from=${watch.sessionId}`).length - 1;
+    await within(() => arrived() >= 1, 90_000);
+    check(toldMessages('watch') === 1 && arrived() === 1, "22: and one message in the repository's Orchestrator session", {
+      files: toldMessages('watch'),
+      notices: arrived(),
+    });
+    // Only the entry that is never there may have one by now, beside the one above.
+    const others = toldTodos('%').filter((todo) => !todo.id.startsWith('managed-session:broken:'));
+    check(
+      others.length === 1 && others[0]!.sessionId !== handMade.sessionId,
+      '23: a hand-made session is told of by nothing',
+      others,
+    );
+    await within(() => toldTodos('broken').length > 0, STILL_MISSING_MS + 30_000);
+    const brokenTodos = toldTodos('broken');
+    check(
+      brokenTodos.length === 1 &&
+        brokenTodos[0]!.id.startsWith('managed-session:broken:session-still-missing:') &&
+        brokenTodos[0]!.sessionId === null,
+      '24: an entry without a registered repository is told as still missing',
+      brokenTodos,
+    );
 
     const keeperLines = (event: string) =>
       logEntriesWithEvent(readFileSync(keeperLog, 'utf-8'), event).map((fields) => {
@@ -815,6 +884,7 @@ async function serve(): Promise<void> {
   CHECK_TIMING_DEFAULTS.confirmMs = CHECK_CONFIRM_MS;
   const { RECREATION_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-recreation.js');
   RECREATION_TIMING_DEFAULTS.waitMs = RECREATE_WAIT_MS;
+  RECREATION_TIMING_DEFAULTS.stillMissingMs = STILL_MISSING_MS;
   await import('../../packages/server/src/index.js');
 }
 
