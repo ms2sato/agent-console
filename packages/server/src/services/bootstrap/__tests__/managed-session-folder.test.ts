@@ -41,6 +41,8 @@ function harness(ids: string[] = ['s1']) {
     states: [] as ManagedFolderState[],
     obstacle: null as WorktreeObstacle | null,
     gitFails: false,
+    /** Whose pause the repair's own becomes, by someone joining it. */
+    joinedBy: 'server' as 'server' | 'user',
     unregistered: false,
     added: 'created' as RecreateWorktreeResult['outcome'],
     setUpOk: true,
@@ -84,7 +86,7 @@ function harness(ids: string[] = ['s1']) {
       pause: async (id) => {
         calls.push(`pause ${id}`);
         world.loaded.delete(id);
-        patch(id, { pausedAt: new Date(world.now + (pauses += 1)).toISOString(), pausedOrigin: 'server' });
+        patch(id, { pausedAt: new Date(world.now + (pauses += 1)).toISOString(), pausedOrigin: world.joinedBy });
         return true;
       },
       hold: (id) => {
@@ -508,6 +510,18 @@ describe('ManagedSessionFolder', () => {
     h.lose();
     await h.lookTwice();
     expect(h.done('add')).toHaveLength(2);
+  });
+
+  it('neither adds nor resumes when a person joined the pause it was making', async () => {
+    const h = harness();
+    h.world.joinedBy = 'user';
+    h.lose();
+
+    await h.lookTwice();
+    await h.look();
+
+    expect(h.calls).toEqual(['pause s1']);
+    expect(h.troubles).toMatchObject([{ kind: 'folder-not-recreated', reason: 'paused-by-person' }]);
   });
 
   it('tells a second loss within 24 hours and repairs again after them', async () => {

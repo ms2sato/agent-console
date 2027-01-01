@@ -581,6 +581,9 @@ function isPausedRow(persisted: PersistedSession): boolean {
   return (persisted.serverPid === null || persisted.serverPid === undefined) && persisted.recoveryState !== 'orphaned';
 }
 
+/** Whose pause stands when several join one: a person's over an agent's, an agent's over the server's. */
+const PAUSE_ORIGIN_RANK: Record<PauseOrigin, number> = { server: 0, agent: 1, user: 2 };
+
 /** Write the read-more file atomically, creating its directory through the trusted-dir walker. */
 async function writeDeferredReadMore(resolver: SessionDataPathResolver, filePath: string, content: string): Promise<void> {
   await writeFileInTrustedDir(resolver.getTrustedRoot(), filePath, content);
@@ -600,7 +603,7 @@ export class SessionManager {
    * path that would re-activate a worker can refuse while the session is still
    * in memory with its PTYs cleared.
    */
-  private readonly pausing = new Map<string, Promise<PauseSessionOutcome>>();
+  private readonly pausing = new Map<string, { outcome: Promise<PauseSessionOutcome>; origin: PauseOrigin }>();
   /** Sessions whose deletion is in flight (set before the deletion service's first statement). */
   private readonly deleting = new Map<string, DeletionInFlight>();
   private webSocketCallbacks: WebSocketCallbacks | null = null;
@@ -3261,9 +3264,13 @@ export class SessionManager {
     callerSessionId?: string,
     options?: PauseOptions,
   ): Promise<PauseSessionOutcome> {
-    // A second pause joins the one in flight: same outcome, no second hook run.
+    // A second pause joins the one in flight: same outcome, no second hook run. Whose pause it is follows
+    // PAUSE_ORIGIN_RANK, and is written before the outcome is given to anyone.
     const inFlight = this.pausing.get(id);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      if (PAUSE_ORIGIN_RANK[origin] > PAUSE_ORIGIN_RANK[inFlight.origin]) inFlight.origin = origin;
+      return inFlight.outcome;
+    }
 
     // The lock covers a worktree removal, during which `deleting` is still empty.
     if (this.isDeleting(id) || this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'deletion') {
@@ -3281,10 +3288,18 @@ export class SessionManager {
     // The first caller sees the failure through its own promise; this keeps an
     // unjoined rejection from surfacing as an unhandled one.
     joinable.catch(() => {});
-    this.pausing.set(id, joinable);
+    const pause = { outcome: joinable, origin };
+    this.pausing.set(id, pause);
 
     try {
       const outcome = await this.sessionPauseResumeService.pauseSession(id, origin, callerSessionId, options);
+      // A loop, and in this function: nothing may come between its last look and the end of the pause,
+      // or a caller that joins in that gap is lost.
+      let recorded = origin;
+      while (outcome.paused && pause.origin !== recorded) {
+        recorded = pause.origin;
+        await this.recordJoinedPauseOrigin(id, recorded);
+      }
       resolveOutcome(outcome);
       return outcome;
     } catch (err) {
@@ -3296,6 +3311,16 @@ export class SessionManager {
       // deliver while the pause was in flight, is its to deliver again.
       const live = this.sessions.get(id);
       if (live) this.notificationOutbox?.kickSession(id, [...live.workers.keys()]);
+    }
+  }
+
+  /** Write whose pause the one just made is. A failure is logged: the session is paused either way. */
+  private async recordJoinedPauseOrigin(id: string, origin: PauseOrigin): Promise<void> {
+    try {
+      const pausedAt = (await this.sessionRepository.findById(id))?.pausedAt;
+      if (pausedAt) await this.sessionRepository.setPauseOrigin(id, pausedAt, origin);
+    } catch (err) {
+      logger.error({ sessionId: id, origin, err }, 'Failed to record who paused the session');
     }
   }
 

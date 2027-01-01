@@ -451,6 +451,25 @@ describe('JsonSessionRepository', () => {
       });
     }
 
+    it('setPauseOrigin changes who paused, over the pause named and no other', async () => {
+      const pausedAt = '2025-01-01T00:00:00.000Z';
+      await repository.save(
+        buildPersistedQuickSession({ id: 'joined', serverPid: 4242, pausedAt, pausedOrigin: 'server' }),
+      );
+      await repository.save(buildPersistedQuickSession({ id: 'running', serverPid: 4242 }));
+
+      expect(await repository.setPauseOrigin('joined', '2024-01-01T00:00:00.000Z', 'user')).toBe(false);
+      expect(await repository.setPauseOrigin('running', pausedAt, 'user')).toBe(false);
+      expect(await repository.setPauseOrigin('non-existent', pausedAt, 'user')).toBe(false);
+      expect((await repository.findById('joined'))?.pausedOrigin).toBe('server');
+      const running = await repository.findById('running');
+      expect([running?.serverPid, running?.pausedAt, running?.pausedOrigin]).toEqual([4242, undefined, undefined]);
+
+      expect(await repository.setPauseOrigin('joined', pausedAt, 'user')).toBe(true);
+      const row = await repository.findById('joined');
+      expect([row?.serverPid, row?.pausedAt, row?.pausedOrigin]).toEqual([4242, pausedAt, 'user']);
+    });
+
     it('restorePause answers false for a session that is not there', async () => {
       const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
 

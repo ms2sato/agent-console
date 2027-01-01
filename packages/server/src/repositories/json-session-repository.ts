@@ -7,7 +7,7 @@
 import { promises as fsPromises } from 'fs';
 import * as crypto from 'crypto';
 import type { Kysely } from 'kysely';
-import type { PersistedSession, SessionPause } from './persisted-types.js';
+import type { PersistedSession, SessionPause, PauseOrigin } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
 import { createLogger } from '../lib/logger.js';
@@ -119,6 +119,16 @@ export class JsonSessionRepository implements SessionRepository {
       serverPid: undefined,
       ...(restorable && { pausedAt: pause.pausedAt, pausedOrigin: pause.origin ?? undefined }),
     };
+    await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
+    return true;
+  }
+
+  async setPauseOrigin(id: string, pausedAt: string, origin: PauseOrigin): Promise<boolean> {
+    const sessions = await this.findAll();
+    const index = sessions.findIndex((s) => s.id === id && s.pausedAt === pausedAt);
+    if (index < 0) return false;
+
+    sessions[index] = { ...sessions[index], pausedOrigin: origin };
     await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
     return true;
   }

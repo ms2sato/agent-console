@@ -124,6 +124,7 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
       findPaused: mock(async () => []),
       findAllSessionRefs: mock(async () => []),
       restorePause: mock(async () => true),
+      setPauseOrigin: mock(async () => true),
       findSessionRefsByRepositoryId: mock(async () => []),
     },
     workerManager: {

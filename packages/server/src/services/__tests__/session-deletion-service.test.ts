@@ -98,6 +98,7 @@ function createMockDeps(overrides?: Partial<SessionDeletionDeps>): SessionDeleti
       findPaused: mock(async () => []),
       findAllSessionRefs: mock(async () => []),
       restorePause: mock(async () => true),
+      setPauseOrigin: mock(async () => true),
       findSessionRefsByRepositoryId: mock(async () => []),
     },
     workerManager: asWorkerManager({
@@ -377,6 +378,7 @@ describe('SessionDeletionService', () => {
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
           restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
       });
@@ -621,6 +623,7 @@ describe('SessionDeletionService', () => {
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
           restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
         getSessionLifecycleCallbacks: () => ({ onSessionDeleted }),
@@ -661,6 +664,7 @@ describe('SessionDeletionService', () => {
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
           restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
       });
@@ -687,6 +691,7 @@ describe('SessionDeletionService', () => {
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
           restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
         memoService: asMemoService({
