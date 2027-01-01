@@ -1174,6 +1174,7 @@ export function ActiveSessionsSidebar({
           onOpenChange={(open) => !open && setEndingPausedSession(null)}
           sessionId={endingPausedSession.id}
           sessionTitle={endingPausedSession.title}
+          session={endingPausedSession}
         />
       )}
 
