@@ -120,6 +120,53 @@ describe('WebSocket routes notifications', () => {
     );
   });
 
+  it.each([
+    ['exits', async (_sessionId: string) => { await ptyFactory.instances[0].simulateExit(1); }],
+    ['is paused', async (sessionId: string) => { await sessionManager.pauseSession(sessionId); }],
+    ['is deleted', async (sessionId: string) => { await sessionManager.deleteSession(sessionId); }],
+  ])('sends no idle notification when the session of an asking agent %s', async (_name, end) => {
+    const manager = new NotificationManager(
+      new SlackHandler(new RepositorySlackIntegrationService(getDatabase())),
+      {
+        debounceSeconds: 0.02,
+        triggers: {
+          'agent:waiting': true,
+          'agent:idle': true,
+          'agent:active': true,
+          'worker:exited': true,
+          'worker:error': true,
+        },
+      },
+    );
+    const sent: string[] = [];
+    manager['sendNotification'] = async (_session, _worker, event) => { sent.push(event.type); };
+    appContext.notificationManager = manager;
+    await setupWebSocketRoutes(new Hono(), createUpgradeWebSocketStub(), appContext);
+
+    // A worktree session: a quick session cannot be paused.
+    const session = await sessionManager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'main',
+      agentId: 'claude-code',
+    });
+    const worker = session.workers.find((w: Worker) => w.type === 'agent')!;
+    ptyFactory.instances[0].simulateData('Do you want to proceed?');
+    // The idle notification of the activation may go first.
+    for (let i = 0; i < 300 && !sent.includes('agent:waiting'); i++) await Bun.sleep(5);
+    expect(sent).toContain('agent:waiting');
+    sent.length = 0;
+    const onActivityChange = spyOn(manager, 'onActivityChange');
+
+    await end(session.id);
+
+    expect(onActivityChange).not.toHaveBeenCalled();
+    expect(manager.hasPendingDebounceForTest(session.id, worker.id)).toBe(false);
+    await Bun.sleep(60);
+    expect(sent).toEqual(['worker:exited']);
+  });
+
   /**
    * Idle eviction: an evicted worker's subprocess exit is a deliberate resource
    * decision the user is meant not to notice (the next message wakes it), so it

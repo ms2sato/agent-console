@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { ActivityDetector } from '../activity-detector.js';
+import { ActivityDetector, KEY_REREAD_DELAY_MS } from '../activity-detector.js';
 import type { AgentActivityState, AgentActivityPatterns } from '@agent-console/shared';
 import { travel } from '../../test/time-travel.js';
 
@@ -36,6 +36,7 @@ describe('ActivityDetector', () => {
     detector = new ActivityDetector({
       onStateChange: (state) => stateChanges.push(state),
       activityPatterns: CLAUDE_CODE_PATTERNS,
+      terminalSize: { cols: 120, rows: 30 },
       ...TEST_TIMEOUTS,
     });
   });
@@ -275,7 +276,7 @@ describe('ActivityDetector', () => {
       });
     });
 
-    it('should transition from asking to idle when user responds, keeping the buffer', () => {
+    it('should transition from asking to idle when user responds, reading the screen again after it', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
         // First enter asking state
         detector.processOutput('Do you want to proceed?');
@@ -287,8 +288,7 @@ describe('ActivityDetector', () => {
 
         expect(detector.getState()).toBe('idle');
 
-        // The question is still in the buffer, so a partial repaint that does
-        // not include it again reads as asking
+        // The question is still on the screen
         detector.processOutput('next');
         c.tick(TEST_TIMEOUTS.debounceMs + 50);
         expect(detector.getState()).toBe('asking');
@@ -395,34 +395,183 @@ describe('ActivityDetector', () => {
     });
   });
 
-  describe('buffer management', () => {
-    it('should truncate buffer when exceeding size limit', () => {
-      const detector = new ActivityDetector({ bufferSize: 100 });
+  describe('screen', () => {
+    function show(tick: (ms: number) => void, target: ActivityDetector, text: string): void {
+      target.processOutput(text);
+      tick(TEST_TIMEOUTS.debounceMs + 50);
+    }
 
-      // Add more than buffer size
-      detector.processOutput('a'.repeat(150));
+    const question = 'Do you want to proceed?';
 
-      // Internal buffer should be truncated (we can't check directly,
-      // but it shouldn't crash)
-      expect(detector.getState()).toBe('idle');
+    it('reads a question that a cursor move left on the screen, far from the end of the output', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        const repaint = '\x1b[3;1H' + 'spinner '.repeat(10);
+        show((ms) => c.tick(ms), detector, question + repaint.repeat(20));
 
-      detector.dispose();
+        expect(detector.getState()).toBe('asking');
+      });
+    });
+
+    it('reads a question drawn high on a tall screen', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        const tall = new ActivityDetector({
+          activityPatterns: CLAUDE_CODE_PATTERNS,
+          terminalSize: { cols: 120, rows: 100 },
+          ...TEST_TIMEOUTS,
+        });
+        show((ms) => c.tick(ms), tall, '\x1b[2J\x1b[H' + question);
+
+        expect(tall.getState()).toBe('asking');
+        tall.dispose();
+      });
+    });
+
+    it.each([
+      [11, 'asking'],
+      [12, 'idle'],
+    ] as const)('with %i later rows below an old question, reads %s', (later, expected) => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), detector, question + '\r\nx'.repeat(later));
+
+        expect(detector.getState()).toBe(expected);
+      });
+    });
+
+    it('follows a resize made between two chunks', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        // The question mark goes to column 100, then the question is written from column 1. Where column 100
+        // exists the mark ends the question's line; a 20-column screen clamps it to column 20, and the
+        // question written over it wraps and loses it.
+        const drawn = '\x1b[2J\x1b[1;100H?\x1b[1;1HDo you want to proceed';
+        show((ms) => c.tick(ms), detector, 'x');
+        detector.resize(20, 30);
+        show((ms) => c.tick(ms), detector, drawn);
+
+        expect(detector.getState()).toBe('idle');
+        detector.resize(120, 30);
+        show((ms) => c.tick(ms), detector, drawn);
+        expect(detector.getState()).toBe('asking');
+      });
+    });
+
+    it('holds no screen without asking patterns', () => {
+      const plain = new ActivityDetector({ terminalSize: { cols: 80, rows: 24 } });
+
+      expect(plain['screen']).toBeNull();
+      expect(detector['screen']).not.toBeNull();
+      plain.dispose();
     });
   });
 
-  describe('reset', () => {
-    it('should reset all state', () => {
-      // Set up some state
-      for (let i = 0; i < 25; i++) {
-        detector.processOutput('output');
-      }
-      expect(detector.getState()).toBe('active');
+  describe('after Enter or Esc', () => {
+    const keys = [
+      ['Enter', false],
+      ['Esc', true],
+    ] as const;
 
-      // Reset
-      detector.reset();
-
+    function askThenPress(tick: (ms: number) => void, fromEsc: boolean): void {
+      detector.processOutput('Do you want to proceed?');
+      tick(TEST_TIMEOUTS.debounceMs + 50);
+      expect(detector.getState()).toBe('asking');
+      detector.clearUserTyping(fromEsc);
       expect(detector.getState()).toBe('idle');
-      expect(detector.getTimeSinceLastOutput()).toBeGreaterThan(0);
+    }
+
+    it.each(keys)('%s with no output reads a dialog that is still shown as asking again', (_key, fromEsc) => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        askThenPress((ms) => c.tick(ms), fromEsc);
+
+        c.tick(KEY_REREAD_DELAY_MS - 1);
+        expect(detector.getState()).toBe('idle');
+        // The read waits for the screen on a timer of its own
+        c.tick(2);
+
+        expect(detector.getState()).toBe('asking');
+      });
+    });
+
+    it.each(keys)('%s stays idle when the dialog is erased', (_key, fromEsc) => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        askThenPress((ms) => c.tick(ms), fromEsc);
+
+        // No visible text, so only the read that the key scheduled sees it
+        detector.processOutput('\x1b[2J\x1b[H');
+        c.tick(KEY_REREAD_DELAY_MS + 50);
+
+        expect(detector.getState()).toBe('idle');
+        expect(stateChanges).toEqual(['asking', 'idle']);
+      });
+    });
+
+    it.each(keys)('%s schedules no read for an agent without asking patterns', (_key, fromEsc) => {
+      const plain = new ActivityDetector({ terminalSize: { cols: 80, rows: 24 }, ...TEST_TIMEOUTS });
+
+      plain.clearUserTyping(fromEsc);
+
+      expect(plain['debounceTimer']).toBeNull();
+      plain.dispose();
+    });
+  });
+
+  describe('the end of the terminal', () => {
+    it('leaves asking once the process has ended, and reads nothing afterwards', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+
+        detector.processEnded();
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+
+        expect(stateChanges).toEqual(['asking', 'idle']);
+        expect(detector['screen']).toBeNull();
+      });
+    });
+
+    it('leaves no timer once the process has ended', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+        // A key leaves a read waiting, and typing its own timeout
+        detector.clearUserTyping(false);
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+        detector.setUserTyping();
+
+        detector.processEnded();
+        detector.clearUserTyping(false);
+
+        expect(detector.getState()).toBe('idle');
+        expect([detector['debounceTimer'], detector['idleCheckTimer'], detector['userTypingTimer']]).toEqual([null, null, null]);
+      });
+    });
+
+    it('does not move a state other than asking when the process ends', () => {
+      detector.processEnded();
+
+      expect(stateChanges).toEqual([]);
+    });
+
+    // The first tick runs the debounce, which leaves a read waiting for the writes.
+    it('reports nothing after dispose, whether the analysis is waiting for its timer or for the screen', () => {
+      for (const ticked of [0, TEST_TIMEOUTS.debounceMs]) {
+        travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+          const target = new ActivityDetector({
+            activityPatterns: CLAUDE_CODE_PATTERNS,
+            terminalSize: { cols: 120, rows: 30 },
+            onStateChange: (state) => stateChanges.push(state),
+            ...TEST_TIMEOUTS,
+          });
+          target.processOutput('Do you want to proceed?');
+          c.tick(ticked);
+          target.dispose();
+          c.tick(TEST_TIMEOUTS.debounceMs + 50);
+
+          expect(target['screen']).toBeNull();
+        });
+      }
+
+      expect(stateChanges).toEqual([]);
     });
   });
 
@@ -433,6 +582,7 @@ describe('ActivityDetector', () => {
       startup = new ActivityDetector({
         activityPatterns: { askingPatterns: ['Trust it now', 'Continue anyway'] },
         startupQuestionPatterns: ['Trust it now'],
+        terminalSize: { cols: 120, rows: 30 },
         ...TEST_TIMEOUTS,
       });
     });
@@ -453,42 +603,38 @@ describe('ActivityDetector', () => {
         expect(startup.isStartupQuestion()).toBe(false);
 
         // A screen positioned by cursor moves loses the spaces between words.
-        startup.reset();
-        show((ms) => c.tick(ms), 'Trustitnow');
+        show((ms) => c.tick(ms), '\x1b[2J\x1b[HTrustitnow');
         expect(startup.getState()).toBe('asking');
         expect(startup.isStartupQuestion()).toBe(true);
       });
     });
 
-    it('is false once the question is left or the detector is reset', () => {
+    it('is false once the question is left', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
         show((ms) => c.tick(ms), 'Trust it now');
         startup.clearUserTyping(false);
-        expect(startup.isStartupQuestion()).toBe(false);
-
-        show((ms) => c.tick(ms), 'Trust it now');
-        startup.reset();
         expect(startup.isStartupQuestion()).toBe(false);
       });
     });
 
-    it('forgets the question on Enter, so a short tail does not read as asking again', () => {
+    it.each(['Trust it now', 'Continue anyway'])('reads %s as asking again while it stays on the screen after Enter', (text) => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
-        show((ms) => c.tick(ms), 'Trust it now');
+        show((ms) => c.tick(ms), text);
         startup.clearUserTyping(false);
-        show((ms) => c.tick(ms), '\r\n$ ');
-
         expect(startup.getState()).toBe('idle');
-      });
-    });
-
-    it('keeps another question in the buffer on Enter, as a multi-question dialog needs', () => {
-      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
-        show((ms) => c.tick(ms), 'Continue anyway');
-        startup.clearUserTyping(false);
         show((ms) => c.tick(ms), '\r\n$ ');
 
         expect(startup.getState()).toBe('asking');
+      });
+    });
+
+    it('reads as idle once the screen no longer shows the question', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        show((ms) => c.tick(ms), 'Trust it now');
+        startup.clearUserTyping(false);
+        show((ms) => c.tick(ms), '\x1b[2J\x1b[H$ ');
+
+        expect(startup.getState()).toBe('idle');
       });
     });
   });

@@ -346,7 +346,10 @@ export async function setupWebSocketRoutes(
     const session = sessionManager.getSession(sessionId);
     if (session) {
       const worker = session.workers.find(w => w.id === workerId);
-      if (worker) {
+      // A worker whose terminal has ended goes `idle` to clear `asking`; there is no agent to report
+      // as idle, and its exit has its own notification.
+      const terminalEnded = worker?.type === 'agent' && !worker.activated;
+      if (worker && !terminalEnded) {
         notificationManager.onActivityChange(
           {
             id: sessionId,

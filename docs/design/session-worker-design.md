@@ -471,6 +471,17 @@ elevation path).
 See also: [Login-Shell Sentinel](../glossary.md#login-shell-sentinel),
 `scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294.
 
+### Reading the screen for `asking`
+
+A terminal program repaints only the cells that changed, so a dialog that is on the screen can be absent from the end of the output stream. The asking patterns are therefore matched against the screen, not the stream.
+
+- **Screen model.** An agent terminal worker whose agent has asking patterns holds one terminal model (`@xterm/headless`, the version the client locks, no scrollback), owned by its activity detector. It is made at activation with the terminal's size, resized wherever the terminal is resized, and disposed wherever the detector is disposed: when the terminal ends (exit, pause, delete, restart, shutdown). Other workers have none.
+- **What is read.** The 12 rows ending at the last non-empty row of the screen. A row that the terminal wrapped is joined to the row before it, so one pattern matches a question that wraps; real lines are separated by a newline, and trailing spaces are cut at the end of a line only. A wide (two-column) character that did not fit at the end of a wrapped row can leave a space at the join, so a custom pattern that spans that point can miss the question; this never produces a false `asking`. The count is one constant: the recorded dialogs of the built-in agent match within the last 6 rows, and a small window lets old text leave.
+- **When.** 300 ms after output with visible text, as before. Writes to the model are queued; the check waits for the queued writes before it reads, not once per chunk.
+- **How `asking` ends.** No pattern matches in those rows any more, or the terminal's process has ended (the worker then reads `idle`). There is no timer, and no key press clears what is read. Enter and Esc still move the state to `idle` at once; if the dialog is still on the screen at the next check, it is `asking` again. Enter and Esc also schedule such a check themselves, so a key that leaves the dialog up with nothing new printed does not leave the worker `idle`.
+- **`active` and `idle`** timing stays on the output stream.
+- **Full write buffer.** The library throws from `write` once more than 50 MB of writes are pending; the detector catches it and that chunk is missing from the screen until the program repaints.
+
 ### Noticing that the agent ended
 
 `pty.onExit` is the only signal. On an exit of an agent worker that no managed
@@ -485,8 +496,8 @@ managed):
 - The session is persisted, so `workers.pid` is NULL for that worker.
 - Clients get `activated: false` through the session-updated broadcast, and the
   MCP tools `get_session_status` and `list_sessions` return `activated`.
-  `activityState` keeps its last value after the exit; `activated` is what tells
-  whether the process runs.
+  `activityState` keeps its last value after the exit, except that `asking`
+  becomes `idle`; `activated` is what tells whether the process runs.
 - Nothing is typed into a worker without a terminal. A notice is kept by the
   [notification outbox](./session-pause-resume.md#notification-outbox) and
   delivered after the next activation and the readiness gate.

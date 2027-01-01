@@ -100,6 +100,9 @@ const PTY_EXIT_TIMEOUT_MS = 5000;
 // forever with no other signal. This bounds that silence.
 const SENTINEL_WATCHDOG_TIMEOUT_MS = 15000;
 
+/** The size an agent terminal starts with, shared by its PTY and its screen model. */
+const AGENT_TERMINAL_SIZE = { cols: 120, rows: 30 } as const;
+
 /**
  * Format a Date as ISO-8601 with the LOCAL UTC offset (e.g.
  * `2026-10-09T15:00:00+09:00`), not `Date.prototype.toISOString()`'s
@@ -1171,8 +1174,7 @@ export class WorkerManager {
         username: params.username,
         cwd: locationPath,
         additionalEnvVars,
-        cols: 120,
-        rows: 30,
+        ...AGENT_TERMINAL_SIZE,
         command,
         agentConsoleContext,
         sentinel,
@@ -1193,6 +1195,7 @@ export class WorkerManager {
         },
         activityPatterns: agent.activityPatterns,
         startupQuestionPatterns: startupQuestionPatternsFor(agent),
+        terminalSize: AGENT_TERMINAL_SIZE,
       });
 
       worker.pty = ptyProcess;
@@ -1617,15 +1620,13 @@ export class WorkerManager {
       // Mark worker as deactivated (PTY no longer running)
       this.detachPty(worker);
 
-      if (worker.type === 'agent' && worker.activityDetector) {
-        worker.activityDetector.dispose();
-        worker.activityDetector = null;
-      }
-
       if (worker.type === 'agent') {
         worker.loginShellSentinel = undefined;
         worker.pendingCommand = undefined;
         this.settleReadinessInputs(worker);
+        // After the detach: leaving `asking` must not find a terminal to type into.
+        this.endActivityDetection(worker, sessionId);
+        worker.activityDetector = null;
         // This callback is a synchronous PTY event listener and cannot be
         // awaited by its caller; the next activation of this id waits instead.
         this.startExitFileCleanup(worker);
@@ -1892,6 +1893,7 @@ export class WorkerManager {
     }
 
     worker.pty.resize(cols, rows);
+    if (worker.type === 'agent') worker.activityDetector?.resize(cols, rows);
     return true;
   }
 
@@ -2198,6 +2200,19 @@ export class WorkerManager {
     await this.deleteSecretFile(worker.id, token, 'Failed to delete MCP token file');
   }
 
+  /**
+   * Tell the detector that the terminal's process ended. It reports a state
+   * change to listeners; a listener that throws must not stop the exit or kill
+   * that is cleaning up after the process.
+   */
+  private endActivityDetection(worker: InternalAgentWorker, sessionId: string): void {
+    try {
+      worker.activityDetector?.processEnded();
+    } catch (err) {
+      logger.error({ sessionId, workerId: worker.id, err }, 'Activity state callback failed as the agent process ended');
+    }
+  }
+
   /** Delete a prompt or token file. Never throws: a failure is logged. */
   private async deleteSecretFile(workerId: string, file: WorkerSecretFile, failureMessage: string): Promise<void> {
     try {
@@ -2383,9 +2398,9 @@ export class WorkerManager {
         }
       }
 
-      // Dispose activity detector for agent workers
+      // Dispose activity detector for agent workers; the process has ended.
       if (worker.type === 'agent' && worker.activityDetector) {
-        worker.activityDetector.dispose();
+        this.endActivityDetection(worker, sessionId);
       }
 
       // MCP token cleanup runs LAST (and only for agent workers). Deliberately

@@ -3543,7 +3543,16 @@ export class SessionManager {
     this.disposeConversionHolds();
     this.disposeNotificationOutbox();
     this.cancelReadinessWaits();
+    this.disposeActivityDetectors();
     unregisterLiveSessionManager(this);
+  }
+
+  private disposeActivityDetectors(): void {
+    for (const session of this.sessions.values()) {
+      for (const worker of session.workers.values()) {
+        if (worker.type === 'agent') worker.activityDetector?.dispose();
+      }
+    }
   }
 
   /**

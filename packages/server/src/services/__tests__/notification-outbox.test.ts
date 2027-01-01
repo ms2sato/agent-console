@@ -2055,6 +2055,13 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await until(() => stateOf(manager, sessionId, workerId) === 'asking');
     }
 
+    /**
+     * Take the dialog off the screen, as the program does when a key answers it, so that the read after
+     * the key finds none however late the test runs. Control sequences only: the worker stays `asking`
+     * until the key, and sent before the key this adds no fresher output for the gate to wait out.
+     */
+    const eraseDialog = (pty: MockPty) => pty.simulateData('\x1b[2J\x1b[H');
+
     async function started(opts: { idleGate?: { maxWaitMs?: number; quietMs?: number; answerQuietMs?: number } | 'production' } = {}) {
       const { manager } = await setup({ retry: NO_TIMED_RETRY, idleGate: opts.idleGate });
       const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
@@ -2141,6 +2148,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const answeredAt = recordedAt + 130_000;
       setSystemTime(new Date(answeredAt));
 
+      eraseDialog(pty);
       manager.writeWorkerInput(session.id, agent.id, '\r');
       await settle(100);
       expect(allWrites()).not.toContain('action=LONG_PROMPT');
@@ -2162,6 +2170,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const context = await started({ idleGate: 'production' });
       const { manager, session, agent, pty } = context;
       await makeAsking(manager, session.id, agent.id, pty);
+      eraseDialog(pty);
       const t0 = Date.now();
       setSystemTime(new Date(t0));
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams(action));
@@ -2218,8 +2227,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await makeAsking(manager, session.id, agent.id, pty);
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('BY_OUTPUT'));
 
-      // Enough to push the prompt out of the analysed tail.
-      pty.simulateData(`${'y'.repeat(600)}\n`);
+      // Enough rows to push the prompt out of the part of the screen that is read.
+      pty.simulateData('\r\ny'.repeat(12));
       await until(() => stateOf(manager, session.id, agent.id) === 'idle');
 
       await until(() => allWrites().includes('action=BY_OUTPUT'), 800);
@@ -2267,6 +2276,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('WINDOW_TIMER'));
       const gateSpy = spyOn(outboxOf(manager)['deps'], 'typingGate');
 
+      eraseDialog(pty);
       const pressedAt = Date.now();
       manager.writeWorkerInput(session.id, agent.id, '\r');
       await until(() => allWrites().includes('action=WINDOW_TIMER'));
@@ -2298,6 +2308,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       setSystemTime();
 
       // The human answers the prompt: the detector leaves asking for idle.
+      eraseDialog(pty);
       manager.writeWorkerInput(session.id, agent.id, '\r');
 
       await until(() => allWrites().includes('action=PROMPTED'));
@@ -2309,7 +2320,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const agent = session.workers.find((w) => w.type === 'agent')!;
       const pty = ptyFactory.instances.at(-1)!;
       const { chunks }: { chunks: string[] } = await Bun.file(
-        `${import.meta.dir}/../agents/__tests__/fixtures/startup-trust-folder.json`,
+        `${import.meta.dir}/../agents/__tests__/fixtures/screen-trustfolder-no-120x30.json`,
       ).json();
       for (const chunk of chunks) pty.simulateData(chunk);
 
@@ -2325,6 +2336,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(await rowsOf(session.id)).toHaveLength(1);
       setSystemTime();
 
+      eraseDialog(pty);
       manager.writeWorkerInput(session.id, agent.id, '\r');
 
       await until(() => allWrites().includes('action=TRUST'));
@@ -2361,6 +2373,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
         const { manager, session, agent, pty } = await started({ idleGate: { quietMs: 2_000, answerQuietMs: 0 } });
         await makeAsking(manager, session.id, agent.id, pty);
         await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_KEY'));
+        // Before the wait, so that the output is old when the key is pressed.
+        eraseDialog(pty);
         await settle(2_100);
 
         const gateSpy = spyOn(outboxOf(manager)['deps'], 'typingGate');
@@ -2836,6 +2850,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(t.worker.postInjectionOutputWaiters.size).toBe(0);
 
       // A person dismisses it: the worker leaves `asking`, which kicks the outbox.
+      // The question leaves the screen, by control sequences only.
+      t.pty.simulateData('\x1b[2J\x1b[H');
       t.manager.writeWorkerInput(t.session.id, t.agent.id, '\x1b');
       await until(() => t.textsOf('ASKED') === 2);
       t.pty.simulateData('the text');
