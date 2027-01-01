@@ -471,6 +471,17 @@ elevation path).
 See also: [Login-Shell Sentinel](../glossary.md#login-shell-sentinel),
 `scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294.
 
+### Reading the screen for `asking`
+
+A terminal program repaints only the cells that changed, so a dialog that is on the screen can be absent from the end of the output stream. The asking patterns are therefore matched against the screen, not the stream.
+
+- **Screen model.** An agent terminal worker whose agent has asking patterns holds one terminal model (`@xterm/headless`, the version the client locks, no scrollback), owned by its activity detector. It is made at activation with the terminal's size, resized wherever the terminal is resized, and disposed wherever the detector is disposed: when the terminal ends (exit, pause, delete, restart, shutdown). Other workers have none.
+- **What is read.** The 12 rows ending at the last non-empty row of the screen, trailing spaces cut, joined by a newline. The count is one constant: the recorded dialogs of the built-in agent match within the last 6 rows, and a small window lets old text leave.
+- **When.** 300 ms after output with visible text, as before. Writes to the model are queued; the check waits for the queued writes before it reads, not once per chunk.
+- **How `asking` ends.** No pattern matches in those rows any more, or the terminal's process has ended. There is no timer, and no key press clears what is read. Enter and Esc still move the state to `idle` at once; if the dialog is still on the screen at the next check, it is `asking` again.
+- **`active` and `idle`** timing stays on the output stream.
+- **Full write buffer.** The library throws from `write` once more than 50 MB of writes are pending; the detector catches it and that chunk is missing from the screen until the program repaints.
+
 ### Noticing that the agent ended
 
 `pty.onExit` is the only signal. On an exit of an agent worker that no managed
