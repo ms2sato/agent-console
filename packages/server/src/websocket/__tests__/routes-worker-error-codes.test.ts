@@ -920,15 +920,17 @@ describe('Worker WebSocket connection error codes', () => {
     const agentWorker = session.workers.find((w) => w.type === 'agent')!;
     spyOn(sessionManager, 'restoreWorker').mockRejectedValue(new ServerStoppingError());
     const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      const { ws } = openWorkerSocket(session.id, agentWorker.id);
+      await untilClosed(ws);
 
-    const { ws } = openWorkerSocket(session.id, agentWorker.id);
-    await untilClosed(ws);
-
-    expect(ws.sentMessages).toEqual([]);
-    expect(ws.closeCalls).toEqual([{ code: 1011, reason: 'Server is shutting down' }]);
-    expect(isRegistered(session.id, agentWorker.id, ws)).toBe(false);
-    expect(errorSpy).not.toHaveBeenCalled();
-    errorSpy.mockRestore();
+      expect(ws.sentMessages).toEqual([]);
+      expect(ws.closeCalls).toEqual([{ code: 1011, reason: 'Server is shutting down' }]);
+      expect(isRegistered(session.id, agentWorker.id, ws)).toBe(false);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('an embedded-agent activation rejected with SessionPausingError closes the socket with SESSION_PAUSED and unregisters it', async () => {

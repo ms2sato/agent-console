@@ -101,9 +101,12 @@ describe('bootstrap config call site (createAppContext only)', () => {
       order.push('sessions');
       dispose();
     });
-    await shutdownAppContext(context);
-    appContext = null;
-    stop.mockRestore();
+    try {
+      await shutdownAppContext(context);
+      appContext = null;
+    } finally {
+      stop.mockRestore();
+    }
     expect(order.slice(0, 2)).toEqual(['keeper', 'sessions']);
   }, BOOT_TIMEOUT_MS);
 

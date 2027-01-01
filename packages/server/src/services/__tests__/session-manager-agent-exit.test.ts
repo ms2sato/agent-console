@@ -20,6 +20,7 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { rootLogger } from '../../lib/logger.js';
+import { ServerStoppingError } from '../../lib/errors.js';
 import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
 import type { AskConversationExistence } from '../agents/conversation-existence.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
@@ -274,25 +275,27 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       await savesSettled(manager, session.id);
       const spawned = ptyFactory.instances.length;
       const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        // The agent's start waits for the conversation question; a terminal asks nothing.
+        let restore: Promise<unknown>;
+        if (type === 'agent') {
+          restore = manager.restoreWorker(session.id, worker.id);
+          restore.catch(() => {});
+          await asked.promise;
+          manager.dispose();
+          answer.resolve('unknown');
+        } else {
+          manager.dispose();
+          restore = manager.restoreWorker(session.id, worker.id);
+        }
 
-      // The agent's start waits for the conversation question; a terminal asks nothing.
-      let restore: Promise<unknown>;
-      if (type === 'agent') {
-        restore = manager.restoreWorker(session.id, worker.id);
-        restore.catch(() => {});
-        await asked.promise;
-        manager.dispose();
-        answer.resolve('unknown');
-      } else {
-        manager.dispose();
-        restore = manager.restoreWorker(session.id, worker.id);
+        await expect(restore).rejects.toThrow('The server is shutting down');
+        expect(ptyFactory.instances).toHaveLength(spawned);
+        expect(questions).toBe(type === 'agent' ? 1 : 0);
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
       }
-
-      await expect(restore).rejects.toThrow('The server is shutting down');
-      expect(ptyFactory.instances).toHaveLength(spawned);
-      expect(questions).toBe(type === 'agent' ? 1 : 0);
-      expect(errorSpy).not.toHaveBeenCalled();
-      errorSpy.mockRestore();
     });
   });
 
@@ -315,18 +318,20 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     expect(await manager.pauseSession(session.id)).toBeTruthy();
     const spawned = ptyFactory.instances.length;
     const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      const resume = manager.resumeSession(session.id);
+      resume.catch(() => {});
+      await asked.promise;
+      manager.dispose();
+      answer.resolve('unknown');
 
-    const resume = manager.resumeSession(session.id);
-    resume.catch(() => {});
-    await asked.promise;
-    manager.dispose();
-    answer.resolve('unknown');
-
-    await expect(resume).rejects.toThrow();
-    expect(ptyFactory.instances).toHaveLength(spawned);
-    expect(errorSpy).not.toHaveBeenCalled();
-    expect((await sessionRow(session.id))?.paused_at).toEqual(expect.any(String));
-    errorSpy.mockRestore();
+      await expect(resume).rejects.toBeInstanceOf(ServerStoppingError);
+      expect(ptyFactory.instances).toHaveLength(spawned);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect((await sessionRow(session.id))?.paused_at).toEqual(expect.any(String));
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   describe('whether the server may act on a worker on its own', () => {
@@ -348,13 +353,17 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
           return reset.apply(this, args);
         },
       );
-      const restart = manager.restartAgentWorker(session.id, worker.id, 'continue');
-      await reached.promise;
-      expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
-      expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
-      release.resolve();
-      await restart;
-      held.mockRestore();
+      try {
+        const restart = manager.restartAgentWorker(session.id, worker.id, 'continue');
+        await reached.promise;
+        expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
+        expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
+        release.resolve();
+        await restart;
+      } finally {
+        release.resolve();
+        held.mockRestore();
+      }
       expect(manager.managedStartState(session.id, worker.id)).toBe('running');
 
       await ptyFactory.instances.at(-1)!.simulateExit(1);
@@ -493,11 +502,11 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     const spawnedBefore = ptyFactory.instances.length;
     const agentExits = () => ptyFactory.instances[spawnedBefore]!.simulateExit(1);
 
+    let spawnSpy: { mockRestore(): void } | undefined;
     if (failingStep === 'activation of a later worker') {
       const spawn = ptyFactory.provider.spawn;
-      const spawnSpy = spyOn(ptyFactory.provider, 'spawn').mockImplementation((command, args, options) => {
+      spawnSpy = spyOn(ptyFactory.provider, 'spawn').mockImplementation((command, args, options) => {
         if (ptyFactory.instances.length === spawnedBefore) return spawn.call(ptyFactory.provider, command, args, options);
-        spawnSpy.mockRestore();
         void agentExits();
         throw new Error('terminal spawn failed');
       });
@@ -514,10 +523,14 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       };
     }
 
-    const resuming = manager.resumeSession(session.id).catch((error: unknown) => error);
-    await Bun.sleep(50);
-    held.release();
-    expect(await resuming).toMatchObject({ code: 'session_start_failed' });
+    try {
+      const resuming = manager.resumeSession(session.id).catch((error: unknown) => error);
+      await Bun.sleep(50);
+      held.release();
+      expect(await resuming).toMatchObject({ code: 'session_start_failed' });
+    } finally {
+      spawnSpy?.mockRestore();
+    }
     await savesSettled(manager, session.id);
 
     expect(held.wasHeld()).toBe(true);
