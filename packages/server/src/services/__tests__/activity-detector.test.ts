@@ -3,7 +3,7 @@ import { ActivityDetector, KEY_REREAD_DELAY_MS } from '../activity-detector.js';
 import type { AgentActivityState, AgentActivityPatterns } from '@agent-console/shared';
 import { travel } from '../../test/time-travel.js';
 
-// Claude Code asking patterns (same as in claude-code.ts)
+// Sample asking patterns for the detector; not the built-in agent's list
 const CLAUDE_CODE_PATTERNS: AgentActivityPatterns = {
   askingPatterns: [
     'Enter to select.*to navigate.*Esc to cancel',
