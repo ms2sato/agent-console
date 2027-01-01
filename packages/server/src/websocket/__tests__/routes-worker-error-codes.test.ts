@@ -933,6 +933,26 @@ describe('Worker WebSocket connection error codes', () => {
     }
   });
 
+  it('an embedded-agent activation refused because the server is shutting down closes for a reconnect, with no error frame', async () => {
+    const definition = await embeddedAgentManager.createEmbeddedAgent(
+      { engine: 'openai-api', name: 'Local model', provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' } },
+      'test-user-id',
+    );
+    const session = await createWorktreeSession();
+    const embeddedWorker = await sessionManager.createWorker(session.id, {
+      type: 'embedded-agent',
+      embeddedAgentId: definition.id,
+    });
+    spyOn(sessionManager, 'activateEmbeddedAgentWorker').mockRejectedValue(new ServerStoppingError());
+
+    const { ws } = openWorkerSocket(session.id, embeddedWorker!.id);
+    await untilClosed(ws);
+
+    expect(ws.sentMessages).toEqual([]);
+    expect(ws.closeCalls).toEqual([{ code: 1011, reason: 'Server is shutting down' }]);
+    expect(isRegistered(session.id, embeddedWorker!.id, ws)).toBe(false);
+  });
+
   it('an embedded-agent activation rejected with SessionPausingError closes the socket with SESSION_PAUSED and unregisters it', async () => {
     const definition = await embeddedAgentManager.createEmbeddedAgent(
       { engine: 'openai-api', name: 'Local model', provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' } },

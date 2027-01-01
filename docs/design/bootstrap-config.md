@@ -200,14 +200,14 @@ The first pass runs before sessions are resumed or restored by anything else, an
 
 ## 8. Keeping managed sessions running
 
-A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does three repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again** and **a deleted config timer is created again**. Deleted sessions and folders are later steps of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered (it is started by the next message delivered to it).
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does three repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again** and **a deleted config timer is created again**. Deleted sessions and folders are later steps of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
 
 ### What it holds, when it starts and stops
 
 - One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand that the pass did not adopt for an entry has no record and is never touched.
 - It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
 - The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
-- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal is spawned once shutdown has begun, including for a start that was already under way.
+- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal and no embedded agent process is spawned once shutdown has begun, including for a start that was already under way. Such a refusal is not a failure: a resume answers it as its own error and leaves the session paused, and an opened worker's connection is closed so that the client connects again.
 - Work runs in one queue. A trigger for a worker that is already waiting or being started is merged into it.
 - A record whose session is deleted is dropped (info at most).
 
@@ -228,7 +228,7 @@ A worker is missing when the live session of an entry has no worker that can rec
 
 - One agent worker of the entry's agent and `model` is created in the same session, resolved as the pass resolves them and through the function the UI uses to add a worker. It starts a new conversation and gets no `onCreate`. It is started as the pass leaves a new one: a terminal agent at creation, an embedded agent by `activateEmbeddedAgentWorker` right after it; a failed activation keeps the worker.
 - An agent that no longer resolves: `gave-up`, one error line.
-- A creation that a pause or a delete refuses is not counted.
+- A creation that a pause, a delete or the server's shutdown refuses is not counted, and is not logged. Nothing is created or counted while the entry's repository is not registered.
 - At most 3 creations in a row per entry. A series ends when the worker it made has existed 10 minutes; a fourth is not tried (`gave-up`). That `gave-up` is cleared when an agent worker that a person added has existed 10 minutes, or by a server restart. It is its own state, apart from the series of ended terminals; the series of a worker that no longer exists is dropped.
 - `prompts.onRestart` goes to the new worker with the fixed summary "Operator instruction from the bootstrap config (prompts.onRestart), sent because the session's agent worker was deleted and created again. Carry out the instruction in prompt." Nothing is sent when the text is empty or the creation attached the initial prompt. A failed notice does not undo the worker and is not counted.
 
@@ -280,8 +280,7 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `agent_worker_relaunch_skipped` | info | `key`, `sessionId`, `workerId`, `exitCode`, `reason` (`recent-input`) | an exit is left alone because a person had typed in the 30 s before it, also in a series that was given up |
 | `agent_worker_relaunch_gave_up` | warn | `key`, `sessionId`, `workerId`, `attempts`, `exitCode`, `reason` (`limit`, or `cannot-run` for 126/127 with `attempts` 0) | once, when nothing more is tried |
 | `agent_worker_relaunch_still_given_up` | warn | `key`, `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
-| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
-
+| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start or after a worker was created again; for `queued`, a second line with `sent` when the text is typed into the terminal |
 | `managed_worker_recreated` | info | `key`, `sessionId`, `workerId`, `attempt` | a deleted agent worker was created again |
 | `managed_worker_recreate_gave_up` | warn; an agent that does not resolve: error | `key`, `sessionId`, `attempts`, `reason` (`limit` or `agent-unresolved`) | once, when nothing more is tried |
 | `managed_timer_recreated` | info | `key` (the timer's), `sessionId`, `timerId` | a deleted config timer was created again |

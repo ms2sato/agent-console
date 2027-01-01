@@ -583,6 +583,8 @@ export class SessionPauseResumeService {
                 'Auto-activated embedded-agent worker with undelivered initial-prompt obligation on revival',
               );
             } catch (err) {
+              // The shutdown refuses the resume as a whole, as it does for a terminal.
+              if (err instanceof ServerStoppingError) throw err;
               logger.warn(
                 { sessionId: id, workerId: worker.id, err },
                 'Failed to auto-activate embedded-agent worker on revival; leaving deactivated',

@@ -6,6 +6,7 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import { createRestartNotices } from '../bootstrap/session-ports.js';
+import { ServerStoppingError } from '../../lib/errors.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
 import {
@@ -1477,17 +1478,51 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       );
       const embedded = workerOfType(session, 'embedded-agent');
       const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        const start = manager.activateEmbeddedAgentWorker(session.id, embedded.id);
+        start.catch(() => {});
+        await asked.promise;
+        manager.dispose();
+        memory.resolve(undefined);
 
-      const start = manager.activateEmbeddedAgentWorker(session.id, embedded.id);
-      start.catch(() => {});
+        await expect(start).rejects.toBeInstanceOf(ServerStoppingError);
+        expect(spawn).not.toHaveBeenCalled();
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('a resume whose embedded start meets the shutdown answers with the shutdown and leaves the session paused', async () => {
+      const asked = Promise.withResolvers<void>();
+      const memory = Promise.withResolvers<undefined>();
+      const spawn = mock<SpawnAsUserFn>(() => {
+        throw new Error('a process was spawned');
+      });
+      const { manager } = await setup({
+        spawnAsUserFn: spawn,
+        ensureMemoryDirFn: () => {
+          asked.resolve();
+          return memory.promise;
+        },
+      });
+      const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(9603, 'resuming-owner', '/home/resuming-owner');
+      // The prompt is not delivered yet, so the resume starts the embedded agent.
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'resumed', embeddedAgentId: EMBEDDED_DEF.id, initialPrompt: 'begin' },
+        { createdBy: owner.id },
+      );
+      await manager.pauseSession(session.id);
+
+      const resume = manager.resumeSession(session.id);
+      resume.catch(() => {});
       await asked.promise;
       manager.dispose();
       memory.resolve(undefined);
 
-      await expect(start).rejects.toThrow('The server is shutting down');
+      await expect(resume).rejects.toBeInstanceOf(ServerStoppingError);
       expect(spawn).not.toHaveBeenCalled();
-      expect(errorSpy).not.toHaveBeenCalled();
-      errorSpy.mockRestore();
+      expect(manager.getSession(session.id)).toBeUndefined();
     });
 
     it('answers deferral-failed when the record during a pause fails', async () => {
