@@ -439,14 +439,17 @@ describe('ActivityDetector', () => {
 
     it('follows a resize made between two chunks', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        // The question mark goes to column 100, then the question is written from column 1. Where column 100
+        // exists the mark ends the question's line; a 20-column screen clamps it to column 20, and the
+        // question written over it wraps and loses it.
+        const drawn = '\x1b[2J\x1b[1;100H?\x1b[1;1HDo you want to proceed';
         show((ms) => c.tick(ms), detector, 'x');
         detector.resize(20, 30);
-        // Written at column 100, which the narrower screen clamps to its last column
-        show((ms) => c.tick(ms), detector, '\x1b[2J\x1b[1;100HDo you want to proceed?');
+        show((ms) => c.tick(ms), detector, drawn);
 
         expect(detector.getState()).toBe('idle');
         detector.resize(120, 30);
-        show((ms) => c.tick(ms), detector, '\x1b[2J\x1b[1;90HDo you want to proceed?');
+        show((ms) => c.tick(ms), detector, drawn);
         expect(detector.getState()).toBe('asking');
       });
     });
