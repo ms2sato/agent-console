@@ -28,7 +28,9 @@ import {
   LATEST_SCHEMA_VERSION,
 } from '../connection.js';
 import { getDbPath } from '../../lib/config.js';
+import { JobQueue } from '../../jobs/job-queue.js';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
+import { readWithSqliteTool } from './helpers/second-process.js';
 
 // Above the 5 s default: these run the whole migration chain on a real file, whose time follows the disk.
 const MIGRATION_TIMEOUT_MS = 30_000;
@@ -79,6 +81,33 @@ describe('database/connection', () => {
       const result = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
       expect(result.rows[0]?.user_version).toBe(LATEST_SCHEMA_VERSION);
     }, MIGRATION_TIMEOUT_MS);
+
+    test('opens the database file in WAL', async () => {
+      const db = await initializeDatabase();
+
+      const result = await sql<{ journal_mode: string }>`PRAGMA journal_mode`.execute(db);
+      expect(result.rows[0]?.journal_mode).toBe('wal');
+    });
+
+    // Closing any descriptor of data.db in this process releases its locks, and
+    // another process could then remove -wal while the server keeps writing to it.
+    test('after start-up, another process that reads and closes cannot remove -wal', async () => {
+      // A new data folder runs every migration, including those that take a backup.
+      const db = await initializeDatabase();
+      expect(fs.readdirSync(testDir).filter((name) => name.startsWith('data.db.bak.'))).toHaveLength(3);
+      const jobQueue = new JobQueue(db, { concurrency: 1 });
+      await jobQueue.start();
+      await sql`CREATE TABLE probe (value INTEGER)`.execute(db);
+
+      try {
+        expect(readWithSqliteTool(getDbPath(), 'SELECT count(*) FROM probe')).toBe('0');
+        expect(fs.existsSync(`${getDbPath()}-wal`)).toBe(true);
+        await sql`INSERT INTO probe VALUES (1)`.execute(db);
+        expect(readWithSqliteTool(getDbPath(), 'SELECT count(*) FROM probe')).toBe('1');
+      } finally {
+        await jobQueue.stop();
+      }
+    });
 
     test('creates sessions and workers tables', async () => {
       const db = await initializeDatabase();

@@ -140,8 +140,15 @@ describe('database while another process holds a lock', () => {
     expect(result.rows[0]?.user_version).toBe(LATEST_SCHEMA_VERSION);
   }, TEST_TIMEOUT_MS);
 
-  test("a write during a read lock shorter than the wait succeeds", async () => {
+  /** Only outside WAL does a reader hold up a writer. */
+  async function openInOldJournalMode(): Promise<Kysely<Database>> {
     const database = await openWithProbeTable();
+    await sql`PRAGMA journal_mode = DELETE`.execute(database);
+    return database;
+  }
+
+  test("a write during a read lock shorter than the wait succeeds", async () => {
+    const database = await openInOldJournalMode();
     await holdLock('read', SHORT_HOLD_MS);
 
     await sql`INSERT INTO probe VALUES (1)`.execute(database);
@@ -150,7 +157,7 @@ describe('database while another process holds a lock', () => {
   }, TEST_TIMEOUT_MS);
 
   test('a write during a longer read lock fails after about the wait and says why', async () => {
-    const database = await openWithProbeTable();
+    const database = await openInOldJournalMode();
     await holdLock('read', LONG_HOLD_MS);
 
     expectLockFailure(await failureOf(() => sql`INSERT INTO probe VALUES (1)`.execute(database)));

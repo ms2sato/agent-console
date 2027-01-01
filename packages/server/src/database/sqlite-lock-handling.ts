@@ -26,18 +26,29 @@ const defaultTiming: StatementTiming = {
   warn: (fields, message) => logger.warn(fields, message),
 };
 
-type DatabaseBusyError = Error & { code: string; busyWaitedMs?: number };
+type CodedError = Error & { code: string };
+type DatabaseBusyError = CodedError & { busyWaitedMs?: number };
 
-/** The `SQLITE_BUSY*` error in `err` or its `cause` chain. */
-export function findDatabaseBusyError(err: unknown): DatabaseBusyError | undefined {
+/** The first error in `err` or its `cause` chain whose `code` starts with `prefix`. */
+function findByCodePrefix(err: unknown, prefix: string): CodedError | undefined {
   const seen = new Set<unknown>();
   for (let current = err; current instanceof Error && !seen.has(current); current = current.cause) {
     seen.add(current);
-    if ('code' in current && typeof current.code === 'string' && current.code.startsWith('SQLITE_BUSY')) {
-      return current as DatabaseBusyError;
+    if ('code' in current && typeof current.code === 'string' && current.code.startsWith(prefix)) {
+      return current as CodedError;
     }
   }
   return undefined;
+}
+
+/** The `SQLITE_BUSY*` error in `err` or its `cause` chain. */
+export function findDatabaseBusyError(err: unknown): DatabaseBusyError | undefined {
+  return findByCodePrefix(err, 'SQLITE_BUSY');
+}
+
+/** The `SQLITE_READONLY*` error in `err` or its `cause` chain. */
+export function findDatabaseReadonlyError(err: unknown): CodedError | undefined {
+  return findByCodePrefix(err, 'SQLITE_READONLY');
 }
 
 export function isDatabaseBusyError(err: unknown): boolean {

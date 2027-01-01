@@ -1377,7 +1377,7 @@ constraint.
 If the server fails to start after an upgrade with an error containing
 `Migration to v43 aborted: N sessions row(s) carry a non-ISO8601
 created_at/updated_at`, find the offending rows first (read-only, safe to
-run at any time, while the server is stopped):
+run at any time; while the server is stopped, run it as the service account):
 
 ```sql
 SELECT id, created_at, updated_at FROM sessions
@@ -1411,23 +1411,79 @@ server -- migration v43 will proceed on the next startup.
 
 ## Reading or Backing Up `data.db` While the Server Runs
 
-Another process that opens `data.db` (a backup, the `sqlite3` CLI, any SQL tool)
-takes a lock on it. While that lock is held, the server waits for up to 2
-seconds for each blocked statement, then fails that statement with
-`database is locked`.
+The database runs in SQLite's WAL mode, so it is **three files**: `data.db`,
+`data.db-wal` and `data.db-shm`. Rows written recently can be in `data.db-wal`
+only. The data directory must be on a local disk: WAL does not work on a network
+file system. If the switch to WAL is refused, the server logs one warning
+(`database_journal_mode`) and runs with the previous journal mode.
 
+### Taking a backup
+
+- **While the server runs,** never copy `data.db` with a file tool: the copy can
+  miss rows. Use the `sqlite3` CLI's `.backup` (or `VACUUM INTO`):
+
+  ```bash
+  sqlite3 /var/lib/agent-console/data.db ".backup '/path/to/backup.db'"
+  ```
+
+  Use `sqlite3` 3.51.3 or newer on the live files (`sqlite3 --version`). With an
+  older one, stop the server and copy the files instead.
+- **After a clean stop,** `data.db` alone is complete. Check that no
+  `data.db-wal` is left; if one is, copy all three files together.
+- **After a crash,** copy all three files together.
+
+### Restoring a backup
+
+1. Stop the server.
+2. Move `data.db-wal` and `data.db-shm` out of the data directory. An old `-wal`
+   left there is replayed into the restored file.
+3. Put the backup in place as `data.db`, owned by the service account.
+4. Start the server.
+
+Opening a backup made with `.backup` can create `-wal` and `-shm` files beside it.
+
+### Other processes
+
+- While the server runs, a tool that only reads is fine: it does not block the
+  server's writes. A tool that **writes** takes a lock. The server waits for up
+  to 2 seconds for each blocked statement, then fails it with
+  `database is locked`.
 - The whole server stands still while it waits: terminals and every request stop
   for up to 2 seconds per blocked write.
-- A process that only reads `data.db` blocks the server's writes, not its reads.
-  A process that writes to it can block both.
 - A statement that took 200 ms or more is logged as `Slow database statement`,
   with its duration and first keyword.
-- The wait does not make writes succeed during a long lock. **Back up a large
-  database with the server stopped.**
+- **While the server is stopped,** open the database only as the service account,
+  or work on a copy. A tool run by another account can leave `data.db-wal` or
+  `data.db-shm` owned by that account, and the server then cannot write. Do not
+  delete these files: they can hold data. Give them back to the service account.
 
 If another process still holds the database when the server starts, and the wait
-runs out, the server exits and says so. Close that process and start the server
+runs out, the server can exit and say so. Close that process and start the server
 again. Do not delete `data.db`: it holds every session.
+
+### Going back to the previous journal mode
+
+Reverting the code alone leaves the file in WAL mode, and an older version's copy
+taken before a migration would then be incomplete. To go back:
+
+1. Stop the server.
+2. As the service account, with nothing else connected:
+   `sqlite3 /var/lib/agent-console/data.db 'PRAGMA journal_mode=DELETE;'`
+3. Deploy the previous version.
+
+### Known limits
+
+- In a session whose folder contains the data directory, do not open `data.db`
+  in the file viewer or the diff view: the server would lose its lock on the file,
+  and a tool run afterwards could remove `data.db-wal` with rows in it
+  ([#2657](https://github.com/ms2sato/agent-console/issues/2657)).
+- A database too damaged to be read fully cannot be backed up before a
+  migration, and the migration stops.
+- `data.db-wal` grows while a reader never lets go. It is removed when every
+  connection is closed.
+- A second writer that holds its lock for more than 2 seconds still makes the
+  server's write fail.
+- Do not use a `sqlite3` older than 3.51.3 on the live files.
 
 ## Embedded-Agent Credentials (provider keys, MCP tokens)
 
