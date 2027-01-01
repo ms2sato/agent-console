@@ -32,6 +32,7 @@ import {
   SessionFolderUnavailableError,
   SessionOrphanedError,
   SessionStartFailedError,
+  ServerStoppingError,
 } from '../lib/errors.js';
 import { TemplateExpansionError } from '../lib/template.js';
 import type { FolderChecker } from '../lib/folder-check.js';
@@ -358,6 +359,7 @@ export class SessionPauseResumeService {
    * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
    * @throws SessionBusyError while another operation holds the session
    * @throws TemplateExpansionError when the agent command is refused
+   * @throws ServerStoppingError when server shutdown began before a terminal was started
    * @throws SessionStartFailedError when a worker cannot start for another
    *   reason, or the resumed state cannot be saved
    */
@@ -592,7 +594,11 @@ export class SessionPauseResumeService {
       }
     } catch (err) {
       // PTY activation failed - clean up and throw
-      logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
+      if (err instanceof ServerStoppingError) {
+        logger.info({ sessionId: id }, 'Session not resumed: the server is shutting down');
+      } else {
+        logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
+      }
 
       await this.rollBackResume(
         internalSession,
@@ -600,8 +606,8 @@ export class SessionPauseResumeService {
         'Failed to restore paused state after resume failure',
       );
 
-      // The refusal's message is safe to show; any other cause stays in the log.
-      if (err instanceof TemplateExpansionError) throw err;
+      // These two messages are safe to show; any other cause stays in the log.
+      if (err instanceof TemplateExpansionError || err instanceof ServerStoppingError) throw err;
       throw new SessionStartFailedError();
     }
 

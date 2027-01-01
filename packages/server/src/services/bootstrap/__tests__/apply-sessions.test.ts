@@ -55,6 +55,8 @@ interface FakeSession {
 
 /** The part of the server the pass touches: sessions that exist, branches that exist, what gets created. */
 class FakeWorld {
+  /** Workers whose current activation attached the session's initial prompt. */
+  attachedInitialPrompts = new Set<string>();
   sessions = new Map<string, FakeSession>();
   branches = new Set<string>();
   created: BootstrapCreateSessionInput[] = [];
@@ -130,6 +132,7 @@ class FakeWorld {
         },
         findIdsByBranch: async (repositoryId, branch) =>
           [...this.sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+        initialPromptAttached: (_sessionId, workerId) => this.attachedInitialPrompts.has(workerId),
         activateEmbeddedAgentWorker: async (sessionId, workerId) => {
           this.activations.push({ sessionId, workerId });
           if (this.failActivation) throw new Error('ACTIVATION-ERROR-TEXT');
@@ -307,13 +310,14 @@ describe('runBootstrapSessions', () => {
     opts: { dryRun?: boolean; multiUser?: boolean; repository?: { decision: 'exists' | 'create' | 'failed'; resourceId?: string } } = {},
   ) {
     logs = [];
-    await runBootstrapSessions({
+    const managed = await runBootstrapSessions({
       handoff: await handoffFor(sessions, opts),
       multiUser: opts.multiUser ?? false,
       deps: world.deps(bindings, timers),
       logger,
     });
     allLogs.push(...logs);
+    return managed;
   }
 
   const lines = (msg: string) => logs.filter((l) => l.msg === msg);
@@ -1085,6 +1089,22 @@ describe('runBootstrapSessions', () => {
       expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
     });
 
+    it('dry run: a parent with no agent worker is reported as the real run would report it', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      const helper = await bound('helper');
+      // Another session already on the parent's branch: the pass would adopt it, and it has no agent worker.
+      world.addSession({ id: 'other-parent', branch: stored(helper).branch.replace('helper', 'watch'), workers: [] });
+      world.events = [];
+
+      await run(config(child('helper')), { dryRun: true });
+
+      const line = entryLine('Bootstrap: exists', 'helper')!;
+      expect(line.obj).toMatchObject({ parentLinkFailed: true });
+      expect(line.obj).not.toHaveProperty('parentLinkWouldChange');
+      expect(stored(helper).parentSessionId).toBe(oldParent);
+      expect(world.events).toEqual([]);
+    });
+
     it('dry run: nothing is written or sent and the report says the link would change', async () => {
       const oldParent = await startThenDeleteParent(config(child('helper')));
       const helper = await bound('helper');
@@ -1559,6 +1579,33 @@ describe('runBootstrapSessions', () => {
       expect(restartFlags()).toEqual({ restartPromptSent: true });
       expect(world.activations).toEqual([]);
       expect(world.orchestratorMarks).toEqual([]);
+    });
+
+    it('is skipped when this start delivered the initial prompt to that worker', async () => {
+      await bound('watch', { workers: [{ id: 'agent', type: 'agent' }] });
+      world.attachedInitialPrompts.add('agent');
+
+      await run([session(WITH_PROMPT)]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({ restartPromptSkipped: true });
+      expect(lines('Bootstrap: restart prompt skipped, this start delivered the initial prompt').map((l) => l.level)).toEqual(['info']);
+    });
+
+    it('the pass hands over the managed sessions with their restart prompts', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)])).toEqual([{ key: 'watch', sessionId: 'old-watch', onRestart: RESTART }]);
+      expect(await run([session()])).toEqual([{ key: 'watch', sessionId: 'old-watch' }]);
+    });
+
+    it('the pass hands over nothing on a dry run or in multi-user mode, also with no sessions listed', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)], { dryRun: true })).toBeNull();
+      expect(await run([session(WITH_PROMPT)], { multiUser: true })).toBeNull();
+      expect(await run([], { multiUser: true })).toBeNull();
+      expect(await run([], { dryRun: true })).toBeNull();
     });
 
     it('an embedded agent session is sent it through the same carrier, without an activation of its own', async () => {

@@ -43,6 +43,9 @@ export async function findDeadParentLink(
   return (await sessionExists(linked)) ? null : linked;
 }
 
+/** The fixed reason of a parent that cannot take a child's reports. */
+export const PARENT_WITHOUT_WORKER_REASON = 'parent session has no agent worker';
+
 type Why = { reason: string } | { errorName: string };
 
 export type RelinkOutcome =
@@ -80,7 +83,7 @@ export async function relinkChild(child: Session, parent: Session, deps: RelinkC
     if (dead === null) return { kind: 'unchanged' };
     previousParentSessionId = dead;
     const parentWorker = parent.workers.find(canReceiveNotifications);
-    if (parentWorker === undefined) return { kind: 'failed', why: { reason: 'parent session has no agent worker' } };
+    if (parentWorker === undefined) return { kind: 'failed', why: { reason: PARENT_WITHOUT_WORKER_REASON } };
     // The stored link is written before anything is sent to the child.
     const written = await deps.setParentLink(child.id, { parentSessionId: parent.id, parentWorkerId: parentWorker.id });
     if (!written) return { kind: 'failed', why: { reason: 'the link could not be written' } };

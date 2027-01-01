@@ -188,7 +188,9 @@ describe('SessionManager: saves that race with a pause', () => {
     expect(row.paused_at).not.toBeNull();
     expect((await workerRows(session.id)).find((w) => w.id === worker.id)?.name).toBe(worker.name);
     expect(renameOutcome).toBeInstanceOf(SessionPausingError);
-    expect(onSessionUpdated).not.toHaveBeenCalled();
+    // The pause's managed stops broadcast; none of them carries the refused name.
+    const names = onSessionUpdated.mock.calls.flatMap(([updated]) => updated.workers.map((w) => w.name));
+    expect(names).not.toContain('renamed');
   });
 
   // Failed on unmodified main (9c309d2b): the removal reported success and its

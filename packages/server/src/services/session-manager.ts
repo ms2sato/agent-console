@@ -42,6 +42,8 @@ import {
   type CurrentConversation,
 } from './agents/current-conversation.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
+import type { UnexpectedAgentExit } from './bootstrap/agent-exit-relay.js';
+import type { ManagedStartState } from './bootstrap/managed-session-keeper.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
@@ -68,6 +70,7 @@ import {
   SessionDeletingError,
   SessionLifecycleBusyError,
   SessionPausingError,
+  ServerStoppingError,
   WorkerRestartInProgressError,
 } from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
@@ -304,6 +307,8 @@ const CURRENT_CONVERSATION_TIMEOUT_MS = 5_000;
 
 interface SessionManagerOptions {
   userMode: UserMode;
+  /** Told of every unexpected exit of a terminal agent, from before the automatic resume on. */
+  onUnexpectedAgentExit?: (exit: UnexpectedAgentExit) => void;
   pathExists?: (path: string) => Promise<boolean>;
   /** Folder check for server start and resume. Defaults to `pathExists` when that is injected. */
   checkFolder?: FolderChecker;
@@ -677,6 +682,8 @@ export class SessionManager {
   private sharedAccountLookup: SharedAccountLookup;
   private timerCleanupCallback?: (sessionId: string) => void;
   private pauseParticipants = new Map<string, PauseParticipant>();
+  private readonly sessionDeletedListeners: ((sessionId: string) => void)[] = [];
+  private readonly onUnexpectedAgentExit: ((exit: UnexpectedAgentExit) => void) | undefined;
   private conditionalWakeupCleanupCallback?: (sessionId: string) => Promise<void>;
   private persistedTimerCleanupCallback?: (sessionId: string) => Promise<void>;
   private processCleanupCallback?: (sessionId: string) => void;
@@ -765,6 +772,8 @@ export class SessionManager {
       (id) => embeddedAgentManager.getEmbeddedAgent(id),
       options.assertSpawnCwdFn,
       (id, session) => {
+        // No terminal is started once shutdown has begun: nothing would stop it or record it.
+        if (this.disposed) return new ServerStoppingError();
         if (this.isDeleting(id)) return new SessionDeletingError(id);
         if (this.isPausing(id)) return new SessionPausingError(id);
         // Neither marker is set, so the captured session can only have changed by a run that has already finished:
@@ -780,6 +789,8 @@ export class SessionManager {
       this.askConversationExistence,
       (sessionId, workerId) => this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
     );
+    this.onUnexpectedAgentExit = options.onUnexpectedAgentExit;
+    this.registerPtyExitCallback();
     this.workerManager.setOnInitialPromptInjected((sessionId, workerId) => {
       // Fire-and-forget: this callback is invoked synchronously from a PTY
       // onData event listener (see WorkerManager.setupWorkerEventHandlers) and
@@ -1369,10 +1380,11 @@ export class SessionManager {
   }
 
   /**
-   * Set up the PTY exit callback to update session activation state when workers exit.
-   * This broadcasts session-updated events to keep clients in sync.
+   * What an exit of a PTY worker means for its session: broadcast the new activation state and, for an
+   * unexpected exit of an agent, save it. Registered by the constructor, before the automatic resume,
+   * so that an agent that ends during it is saved too.
    */
-  setupPtyExitCallback(): void {
+  private registerPtyExitCallback(): void {
     this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason, agentExit) => {
       const session = this.sessions.get(sessionId);
       if (session) {
@@ -1380,7 +1392,9 @@ export class SessionManager {
         this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
         // A managed stop saves the session itself; nothing else records an unexpected exit.
         if (reason === 'unexpected' && !this.disposed && session.workers.get(workerId)?.type === 'agent') {
+          // The save comes first: it registers the work that the next activation waits for.
           this.persistAfterAgentExit(session, workerId, agentExit);
+          if (agentExit) this.onUnexpectedAgentExit?.({ sessionId, workerId, exit: agentExit });
         }
       }
     });
@@ -1506,12 +1520,16 @@ export class SessionManager {
     return worker.pty === pty && this.mayPollSave(session, worker);
   }
 
-  /**
-   * Whether the poll may write for this worker: not after dispose, nor while the
-   * session pauses or is deleted, or any operation holds its lifecycle lock (a
-   * resume, a conversion, a removal).
-   */
+  /** Whether the poll may write for this worker. */
   private mayPollSave(session: InternalSession, worker: InternalAgentWorker): boolean {
+    return this.mayTouchWorker(session, worker);
+  }
+
+  /**
+   * Whether the server may act on this worker on its own: not after dispose, nor while the session
+   * pauses or is deleted, or any operation holds its lifecycle lock (a resume, a conversion, a removal).
+   */
+  private mayTouchWorker(session: InternalSession, worker: InternalWorker): boolean {
     return (
       !this.disposed &&
       this.sessions.get(session.id)?.workers.get(worker.id) === worker &&
@@ -3097,6 +3115,7 @@ export class SessionManager {
           this.conversionHolds?.forgetSession(id);
           // The row is gone (its notices went with it through the foreign keys): nothing is left to deliver.
           this.notificationOutbox?.clearSession(id);
+          for (const listener of this.sessionDeletedListeners) listener(id);
         }
         return deleted;
       } finally {
@@ -3746,6 +3765,43 @@ export class SessionManager {
       this.remindInBackground(sessionId, workerId, async () => {});
     }
     return worker;
+  }
+
+  /**
+   * Whether a terminal agent worker may be started by the server on its own: the rule of
+   * {@link mayTouchWorker}, and also no restart in flight and no conversion hold.
+   */
+  managedStartState(sessionId: string, workerId: string): ManagedStartState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return 'session-not-loaded';
+    const worker = session.workers.get(workerId);
+    if (worker?.type !== 'agent') return 'worker-gone';
+    if (
+      !this.mayTouchWorker(session, worker) ||
+      this.workerLifecycleManager.isRestartInFlight(sessionId, workerId) ||
+      (this.conversionHolds?.isHeld(sessionId, workerId) ?? false)
+    ) {
+      return 'not-now';
+    }
+    return worker.pty === null ? 'startable' : 'running';
+  }
+
+  /** @internal Exported for testing. {@link mayPollSave} for a worker named by id. */
+  mayPollSaveWorker(sessionId: string, workerId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    const worker = session?.workers.get(workerId);
+    return session !== undefined && worker?.type === 'agent' && this.mayPollSave(session, worker);
+  }
+
+  /** Whether the current activation of the worker attached the session's initial prompt. */
+  initialPromptAttached(sessionId: string, workerId: string): boolean {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    return worker?.type === 'agent' && worker.initialPromptAttached;
+  }
+
+  /** Call `listener` after a session has been deleted. */
+  addSessionDeletedListener(listener: (sessionId: string) => void): void {
+    this.sessionDeletedListeners.push(listener);
   }
 
   /** Restore a PTY worker, activating its PTY if needed after server restart. */

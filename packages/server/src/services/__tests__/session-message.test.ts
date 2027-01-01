@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import type { Session } from '@agent-console/shared';
+import { buildQuickSession } from '../../__tests__/utils/build-test-data.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { MAX_TITLE_LENGTH, sendSessionMessage, truncateTitle } from '../session-message.js';
 
@@ -18,7 +18,7 @@ describe('sendSessionMessage', () => {
         },
       },
       {
-        from: { id: '12345678-abcd', type: 'quick', title: '\x01 Watch ' } as unknown as Session,
+        from: buildQuickSession({ id: '12345678-abcd', title: '\x01 Watch ' }),
         toSessionId: 'target',
         toWorkerId: 'worker',
         content: 'body',

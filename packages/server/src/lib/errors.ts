@@ -220,6 +220,17 @@ export class SessionDeletingError extends ApiError {
 }
 
 /**
+ * 503 Service Unavailable - A terminal was about to start after server shutdown
+ * had begun.
+ */
+export class ServerStoppingError extends ApiError {
+  constructor() {
+    super('The server is shutting down', 503, 'server_stopping');
+    this.name = 'ServerStoppingError';
+  }
+}
+
+/**
  * 409 Conflict - A deletion was requested while a resume or an ownership
  * conversion holds the session's lifecycle lock. Nothing was deleted; the
  * caller retries once that operation finishes.

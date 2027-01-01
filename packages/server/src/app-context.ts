@@ -55,7 +55,9 @@ import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
 import { runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
-import { createBootstrapSessionDeps } from './services/bootstrap/session-ports.js';
+import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
+import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
+import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
 import { createWorktreeWithSession } from './services/worktree-creation-service.js';
 import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
 import { initializeDatabase, createDatabaseForTest, closeDatabase, getGlobalDatabase } from './database/connection.js';
@@ -262,6 +264,8 @@ export interface AppContext {
    * throws. See docs/design/bootstrap-config.md section 7.
    */
   startBootstrapSessions: (() => Promise<void>) | null;
+  /** The session keeper's life in this run; null where there can be none. */
+  managedSessions: ManagedSessions | null;
 
   /** Broadcast a message to all connected app WebSocket clients */
   broadcastToApp: (msg: AppServerMessage) => void;
@@ -650,7 +654,16 @@ export async function createAppContext(
   const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier });
   worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
 
+  // Made only where a session keeper can be: an unexpected agent exit is held for it from here on, since
+  // the automatic resume and the session pass come before it.
+  const managedSessions =
+    serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE &&
+    !serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN &&
+    serverConfig.AUTH_MODE !== 'multi-user'
+      ? new ManagedSessions()
+      : null;
   const sessionManager = await SessionManagerClass.create({
+    onUnexpectedAgentExit: managedSessions ? (exit) => managedSessions.relay.push(exit) : undefined,
     sandboxSettingsCheck,
     userMode,
     askCurrentConversation: createCurrentConversationReader({
@@ -979,13 +992,15 @@ export async function createAppContext(
     bindings: bootstrapBindings,
     endpoints: inboundWebhookEndpointRepository,
   });
+  // A rejected file: there will be no keeper, so nothing is held for one.
+  if (bootstrapHandoff === null) managedSessions?.stop();
   // The session pass needs the listening server (a new agent calls the MCP server), so it is not run
   // here: `index.ts` starts it after `Bun.serve`. Null when there is nothing for it to do.
   const startBootstrapSessions =
     bootstrapHandoff === null
       ? null
-      : () =>
-          runBootstrapSessions({
+      : async () => {
+          const records = await runBootstrapSessions({
             handoff: bootstrapHandoff,
             multiUser: serverConfig.AUTH_MODE === 'multi-user',
             // Built inside the pass's own try block, so a failure here is logged and not thrown.
@@ -1003,6 +1018,25 @@ export async function createAppContext(
                 createWorktreeWithSession,
               }),
           });
+          managedSessions?.start(records, (managed) => {
+            const keeper = new ManagedSessionKeeper(managed, {
+              sessions: {
+                managedStartState: (sessionId, workerId) => sessionManager.managedStartState(sessionId, workerId),
+                restoreWorker: (sessionId, workerId) => sessionManager.restoreWorker(sessionId, workerId),
+                sessionExists: async (sessionId) =>
+                  (await sessionRepository.findAllSessionRefs()).some((ref) => ref.id === sessionId),
+              },
+              notices: createRestartNotices(sessionManager),
+            });
+            sessionManager.registerPauseParticipant('managed-session-keeper', {
+              suspend: (sessionId) => keeper.pauseSession(sessionId),
+              // Also called when a pause fails.
+              resume: (sessionId) => keeper.resumeSession(sessionId),
+            });
+            sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
+            return keeper;
+          });
+        };
 
   logger.info('All services initialized');
 
@@ -1034,6 +1068,7 @@ export async function createAppContext(
     interactiveProcessManager,
     inboundIntegration,
     startBootstrapSessions,
+    managedSessions,
     broadcastToApp: options?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,
@@ -1495,6 +1530,7 @@ export async function createTestContext(
     interactiveProcessManager,
     inboundIntegration,
     startBootstrapSessions: null,
+    managedSessions: null,
     broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,
@@ -1540,6 +1576,8 @@ export async function createTestContext(
 export async function shutdownAppContext(
   context: AppContext,
 ): Promise<void> {
+  // Before anything else: no managed agent is started while the server goes down.
+  context.managedSessions?.stop();
   // Stops the reply watches. First, so the disposals below broadcast no count change.
   context.conversionPrepareState.dispose();
   // Ends the held conversion messages (their rows are kept, their timers and output listeners stop), the

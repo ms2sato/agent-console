@@ -53,7 +53,7 @@ import { unknownConversationExistence, type AskConversationExistence } from './a
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
-import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError, ServerStoppingError } from '../lib/errors.js';
 import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
 import { startupQuestionPatternsFor } from './agents/startup-question-patterns.js';
@@ -285,6 +285,8 @@ export interface AgentActivationResult {
    * earlier one. False when nothing was spawned.
    */
   startedNewConversation: boolean;
+  /** This activation attached the session's initial prompt. False when nothing was spawned. */
+  initialPromptAttached: boolean;
 }
 
 /** What an unexpected agent exit looked like, for the listener that decides what it means. */
@@ -293,6 +295,11 @@ export interface AgentExit {
   typedInitialPrompt: boolean;
   exitCode: number;
   signal: string | null;
+  exitedAt: number;
+  /** How long the ended terminal had been up. */
+  uptimeMs: number;
+  /** When a person's input last reached that terminal; null when none did. */
+  lastHumanInputAt: number | null;
 }
 
 /**
@@ -430,9 +437,9 @@ export class WorkerManager {
     /** Test seam for the pre-spawn cwd existence check. Defaults to the real implementation. */
     private assertSpawnCwdFn: typeof assertSpawnCwdExists = assertSpawnCwdExists,
     /**
-     * The error to refuse a spawn with when the captured session was deleted, is pausing or was replaced while
-     * activation was parked on its awaits (null when the spawn may proceed). Read synchronously right before
-     * `spawnPty`.
+     * The error to refuse a spawn with when the server is stopping, or the captured session was deleted, is
+     * pausing or was replaced while activation was parked on its awaits (null when the spawn may proceed).
+     * Read synchronously right before `spawnPty`.
      */
     private getSpawnRefusal?: (sessionId: string, session: InternalSession) => Error | null,
     /** Whether a conversation exists on the agent's side. Defaults to "unknown", which changes nothing. */
@@ -581,6 +588,8 @@ export class WorkerManager {
       activityDetector: null,
       postInjectionOutputBytes: 0,
       typedInitialPrompt: false,
+      initialPromptAttached: false,
+      activatedAt: null,
       commandInjected: false,
       commandInjectedAt: null,
       lastOutputAt: null,
@@ -776,7 +785,7 @@ export class WorkerManager {
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Agent worker PTY already active, skipping activation'
       );
-      return { spawned: false, startedNewConversation: false };
+      return { spawned: false, startedNewConversation: false, initialPromptAttached: false };
     }
 
     const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
@@ -1191,6 +1200,8 @@ export class WorkerManager {
       // A new conversation that did not get the prompt ends the obligation to deliver it.
       if (mintsConversationId && promptFilePath === undefined) worker.deliverInitialPromptOnActivation = false;
       worker.typedInitialPrompt = false;
+      worker.initialPromptAttached = promptFilePath !== undefined;
+      worker.activatedAt = Date.now();
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
@@ -1236,7 +1247,11 @@ export class WorkerManager {
           );
         }
       }
-      return { spawned: true, startedNewConversation: conversationAbsent || freshStartMarked };
+      return {
+        spawned: true,
+        startedNewConversation: conversationAbsent || freshStartMarked,
+        initialPromptAttached: promptFilePath !== undefined,
+      };
     } catch (err) {
       if (err instanceof ActivationSupersededError || this.isActivationOvertaken(worker, params)) {
         const deleted = this.isWorkerDeleted(params.session, worker.id);
@@ -1263,7 +1278,8 @@ export class WorkerManager {
         if (
           err instanceof ActivationSupersededError ||
           err instanceof SessionDeletingError ||
-          err instanceof SessionPausingError
+          err instanceof SessionPausingError ||
+          err instanceof ServerStoppingError
         ) {
           throw err;
         }
@@ -1510,6 +1526,10 @@ export class WorkerManager {
 
     const pty = worker.pty;
     const onExitDisposable = pty.onExit(async ({ exitCode, signal }) => {
+      // Read before any await below: the facts of the exit are those of this moment.
+      const exitedAt = Date.now();
+      const { activatedAt, lastHumanInputAt } =
+        worker.type === 'agent' ? worker : { activatedAt: null, lastHumanInputAt: null };
       const signalStr = signal !== undefined ? String(signal) : null;
       logger.info({ workerId: worker.id, pid: pty.pid, exitCode, signal: signalStr }, 'Worker exited');
 
@@ -1623,7 +1643,14 @@ export class WorkerManager {
         worker.id,
         'unexpected',
         worker.type === 'agent' && !this.serverShuttingDown
-          ? { typedInitialPrompt: worker.typedInitialPrompt, exitCode, signal: signalStr }
+          ? {
+              typedInitialPrompt: worker.typedInitialPrompt,
+              exitCode,
+              signal: signalStr,
+              exitedAt,
+              uptimeMs: exitedAt - (activatedAt ?? exitedAt),
+              lastHumanInputAt,
+            }
           : undefined,
       );
     });
@@ -1906,6 +1933,8 @@ export class WorkerManager {
             activityDetector: null,
             postInjectionOutputBytes: 0,
             typedInitialPrompt: false,
+            initialPromptAttached: false,
+            activatedAt: null,
             commandInjected: false,
             commandInjectedAt: null,
             lastOutputAt: null,

@@ -6629,8 +6629,8 @@ describe('SessionManager', () => {
 
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh', customAgent.id);
 
-      // onSessionUpdated should be called for agent switch
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // One for the old terminal's managed stop, one for the agent switch.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,
@@ -6658,8 +6658,8 @@ describe('SessionManager', () => {
 
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh');
 
-      // onSessionUpdated should NOT be called when agent stays the same
-      expect(onSessionUpdated).not.toHaveBeenCalled();
+      // Only the old terminal's managed stop: the restart itself broadcasts nothing for the same agent.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
     });
 
     it('should rename branch when branch parameter is provided for worktree session', async () => {
@@ -6743,7 +6743,8 @@ describe('SessionManager', () => {
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh', undefined, 'new-branch');
 
       // onSessionUpdated should be called for branch rename
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // The managed stop of the old terminal, then the restart's own.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,
@@ -6810,7 +6811,8 @@ describe('SessionManager', () => {
       }
 
       // onSessionUpdated should broadcast the updated worktreeId
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // The managed stop of the old terminal, then the restart's own.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,

@@ -18,6 +18,8 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { ConversationExistence } from '../agents/conversation-existence.js';
+import { AgentExitRelay, type UnexpectedAgentExit } from '../bootstrap/agent-exit-relay.js';
+import { ManagedSessionKeeper } from '../bootstrap/managed-session-keeper.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const WARN_EVENT = 'agent_started_fresh_without_prompt';
@@ -55,12 +57,13 @@ describe('SessionManager: an agent that ended before its conversation began', ()
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function setup() {
+  async function setup(onUnexpectedAgentExit?: (event: UnexpectedAgentExit) => void) {
     const module = (await import(`../session-manager.js?v=conversation-existence-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       sessionRepository,
       db: getDatabase(),
       jobQueue,
+      onUnexpectedAgentExit,
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       assertSpawnCwdFn: async () => {},
@@ -82,7 +85,6 @@ describe('SessionManager: an agent that ended before its conversation began', ()
         return answer;
       },
     });
-    manager.setupPtyExitCallback();
 
     const session = await manager.createSession({
       type: 'worktree',
@@ -225,6 +227,72 @@ describe('SessionManager: an agent that ended before its conversation began', ()
     await agentEnds(manager, sessionId, workerId);
 
     expect(asked).toBe(0);
+  });
+
+  it('a session keeper that starts the agent at once delivers the unreceived prompt once across its starts', async () => {
+    const relay = new AgentExitRelay();
+    const { manager, sessionId, workerId } = await setup((event) => relay.push(event));
+    const sent: string[] = [];
+    const keeper = new ManagedSessionKeeper(
+      [{ key: 'watch', sessionId, onRestart: 'go on' }],
+      {
+        sessions: {
+          managedStartState: (s, w) => manager.managedStartState(s, w),
+          restoreWorker: (s, w) => manager.restoreWorker(s, w),
+          sessionExists: async () => true,
+        },
+        notices: {
+          deliverRestartNotice: async (_s, _w, _key, prompt) => {
+            sent.push(prompt);
+            return { ok: true };
+          },
+        },
+      },
+      { delaysMs: [0] },
+    );
+    relay.connect((event) => keeper.handleExit(event));
+    const answered = Promise.withResolvers<ConversationExistence>();
+    answer = answered.promise;
+    const started = async (count: number) => {
+      while (ptyFactory.instances.length < count) await Bun.sleep(1);
+      await keeper.whenIdle();
+      await settled(manager, sessionId);
+    };
+
+    const first = ptyFactory.instances.length;
+    await lastPty().simulateExit(1);
+    // The start is due while the question about the ended agent is still open.
+    await Bun.sleep(5);
+    answer = 'absent';
+    answered.resolve('absent');
+    await started(first + 1);
+    expect(carriesPrompt(lastPty())).toBe(true);
+    expect(manager.initialPromptAttached(sessionId, workerId)).toBe(true);
+    expect(sent).toEqual([]);
+    expect(await delivered(sessionId)).toBe(1);
+
+    answer = 'exists';
+    await lastPty().simulateExit(1);
+    await started(first + 2);
+    expect(carriesPrompt(lastPty())).toBe(false);
+    expect(manager.initialPromptAttached(sessionId, workerId)).toBe(false);
+    expect(sent).toEqual(['go on']);
+    keeper.stop();
+  });
+
+  it('a start by the keeper and a browser attaching at the same moment leave one terminal', async () => {
+    const { manager, sessionId, workerId } = await setup();
+    await agentEnds(manager, sessionId, workerId);
+    const before = ptyFactory.instances.length;
+
+    const results = await Promise.all([
+      manager.restoreWorker(sessionId, workerId),
+      manager.restoreWorker(sessionId, workerId),
+    ]);
+
+    expect(ptyFactory.instances).toHaveLength(before + 1);
+    expect(results.filter((result) => result.success && result.wasRestored)).toHaveLength(1);
+    await settled(manager, sessionId);
   });
 
   it('asks nothing for a pause', async () => {
