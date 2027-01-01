@@ -68,6 +68,7 @@ describe('list_todos global', () => {
     broadcastToApp?: (msg: AppServerMessage) => void;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

@@ -72,6 +72,7 @@ describe('comment_todo', () => {
     todoRepository?: SqliteTodoRepository;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

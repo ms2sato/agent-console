@@ -572,6 +572,7 @@ async function main(): Promise<void> {
     app.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

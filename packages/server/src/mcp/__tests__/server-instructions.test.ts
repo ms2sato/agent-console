@@ -64,6 +64,7 @@ describe('MCP server instructions (Issue #2318)', () => {
 
   async function mountMcpApp(): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

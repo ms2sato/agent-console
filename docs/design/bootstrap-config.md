@@ -83,7 +83,7 @@ So a child with no parent link, or linked to a session that is still there, is n
 
 ### Refusals for declared sessions
 
-A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that; it is created in `createAppContext` and handed to its two users, the MCP tools and the session converter. It answers `false` for every id until it is connected to the start-up session pass.
+A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that from the records of the session keeper (section "Keeping managed sessions running"); `createAppContext` makes it and hands it to its two users, the MCP tools and the session converter. It answers `false` for every id while there is no keeper: until the start-up session pass has returned, on a dry run, in multi-user mode, without a config file and with a rejected one. A deleted session's record is dropped, so it answers `false` for it too. Once the keeper is made, the server sends each recorded session to the connected clients once (`session-updated` for a running one, `session-paused` for a paused one), so they get `managedByConfig`.
 
 - The MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
 - The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file."
@@ -309,5 +309,4 @@ PR 2 decisions:
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.
-- **Until the start-up session pass has returned, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field through one `session-updated` per recorded id after the pass.
-- **A session deleted while the server runs leaves a recorded id that matches no session.**
+- **Until the start-up session pass has returned, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field when the server sends it again after the pass.

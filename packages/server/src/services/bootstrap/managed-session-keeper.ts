@@ -192,6 +192,11 @@ export class ManagedSessionKeeper {
     }
   }
 
+  /** Whether the config declares the session. False for a deleted one: its record is dropped. */
+  isManagedSession(sessionId: string): boolean {
+    return this.entries.has(sessionId);
+  }
+
   getEntryState(sessionId: string): ManagedEntryState | undefined {
     const entry = this.entries.get(sessionId);
     if (entry === undefined) return undefined;

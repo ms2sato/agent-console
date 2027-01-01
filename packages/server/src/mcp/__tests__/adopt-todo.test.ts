@@ -73,6 +73,7 @@ describe('adopt_todo', () => {
     todoRepository?: TodoRepository;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

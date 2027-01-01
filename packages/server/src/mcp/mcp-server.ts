@@ -445,8 +445,8 @@ export function buildArtifactToolResult(
 
 export interface McpDependencies {
   sessionManager: SessionManager;
-  /** Which sessions the bootstrap config declares; none when omitted. */
-  isManagedSession?: IsManagedSession;
+  /** Which sessions the bootstrap config declares. Required, so that no caller can leave the refusals off. */
+  isManagedSession: IsManagedSession;
   repositoryManager: RepositoryManager;
   agentManager: AgentManager;
   /**
@@ -556,7 +556,7 @@ const MANAGED_SESSION_REFUSAL =
  * All MCP tool handlers use the provided dependencies instead of singleton getters.
  */
 export function createMcpApp(deps: McpDependencies): Hono {
-  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook, sandboxSettingsCheck, isManagedSession = () => false } = deps;
+  const { sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService, suggestSessionMetadata, createWorktreeWithSession, deleteWorktree, userRepository, artifactRepository, bookmarkRepository, sharedAccountRegistry = NO_SHARED_ACCOUNTS, todoRepository, broadcastToApp, findOpenPullRequest, replyToInboundWebhook, sandboxSettingsCheck, isManagedSession } = deps;
 
   /**
    * Message when no scheduler entry may be created for the session now: the

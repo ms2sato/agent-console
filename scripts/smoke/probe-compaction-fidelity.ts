@@ -397,6 +397,7 @@ async function main(): Promise<number> {
   const ctx = await createAppContext({ broadcastToApp: () => {} });
 
   const mcpDeps: McpDependencies = {
+    isManagedSession: () => false,
     sessionManager: ctx.sessionManager,
     repositoryManager: ctx.repositoryManager,
     agentManager: ctx.agentManager,

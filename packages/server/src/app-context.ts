@@ -669,7 +669,9 @@ export async function createAppContext(
     serverConfig.AUTH_MODE !== 'multi-user'
       ? new ManagedSessions()
       : null;
-  const isManagedSession: IsManagedSession = () => false;
+  // False until the session pass has made the keeper.
+  const isManagedSession: IsManagedSession = (sessionId) =>
+    managedSessions?.getKeeper()?.isManagedSession(sessionId) ?? false;
 
   const sessionManager = await SessionManagerClass.create({
     isManagedSession,
@@ -1046,6 +1048,14 @@ export async function createAppContext(
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
             return keeper;
           });
+          if (!managedSessions?.getKeeper()) return;
+          // Clients may hold these sessions as they were before there was a keeper: send each again.
+          for (const { sessionId } of records ?? []) {
+            await sessionManager.broadcastSession(sessionId).catch((error: unknown) => {
+              const errorName = error instanceof Error ? error.name : 'unknown';
+              logger.warn({ sessionId, errorName }, 'Failed to send a managed session to the clients');
+            });
+          }
         };
 
   logger.info('All services initialized');

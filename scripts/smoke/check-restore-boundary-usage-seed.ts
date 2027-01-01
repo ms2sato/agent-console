@@ -364,6 +364,7 @@ async function main(): Promise<void> {
   checkpoint('after createAppContext');
 
   const mcpDeps: McpDependencies = {
+    isManagedSession: () => false,
     sessionManager: ctx.sessionManager,
     repositoryManager: ctx.repositoryManager,
     agentManager: ctx.agentManager,
