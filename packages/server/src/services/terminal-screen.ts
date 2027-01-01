@@ -61,7 +61,13 @@ export class TerminalScreen {
     const terminal = this.terminal;
     if (!terminal) return;
     const runUnlessDisposed = (): void => {
-      if (this.terminal === terminal) run(terminal);
+      if (this.terminal !== terminal) return;
+      // The library stops processing writes for good when its callback throws.
+      try {
+        run(terminal);
+      } catch (err) {
+        logger.error({ err }, 'A queued terminal model operation failed');
+      }
     };
     try {
       terminal.write('', runUnlessDisposed);

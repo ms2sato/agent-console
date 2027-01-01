@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'bun:test';
+import { describe, it, expect, spyOn } from 'bun:test';
+import { rootLogger } from '../../lib/logger.js';
 import { travel } from '../../test/time-travel.js';
 import { SCREEN_TAIL_ROWS, TerminalScreen } from '../terminal-screen.js';
 
@@ -97,6 +98,33 @@ describe('TerminalScreen', () => {
       expect(liveReads).toEqual(['text']);
       expect(disposedReads).toEqual([]);
       live.dispose();
+    });
+  });
+
+  it.each([
+    ['a read callback throws', (screen: TerminalScreen) => screen.readTail(() => {
+      throw new Error('reader failed');
+    })],
+    ['a resize is refused', (screen: TerminalScreen) => screen.resize(Number.NaN, 5)],
+  ])('logs an error and keeps processing writes when %s', (_name, fail) => {
+    travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+      const errorSpy = spyOn(rootLogger, 'error');
+      const screen = new TerminalScreen({ cols: 20, rows: 5 });
+      try {
+        const reads: string[] = [];
+
+        fail(screen);
+        c.tick(20);
+        screen.write('later');
+        screen.readTail((text) => reads.push(text));
+        c.tick(20);
+
+        expect(reads).toEqual(['later']);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        errorSpy.mockRestore();
+        screen.dispose();
+      }
     });
   });
 
