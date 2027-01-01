@@ -23,6 +23,8 @@ const fixture = async (name: string): Promise<string[]> => {
 };
 
 const DETECTOR_DEBOUNCE_MS = 300;
+// The screen read behind the debounce waits for the terminal model's queued writes, on a timer.
+const SCREEN_READ_MS = 10;
 const spells = () => h.manager['agentWaitingLog']['spells'].size;
 
 describe('SessionManager: the agent-waiting log', () => {
@@ -50,14 +52,14 @@ describe('SessionManager: the agent-waiting log', () => {
   const ended = () => linesOf(info, 'agent_worker_waiting_ended');
 
   /** A session whose agent terminal shows the given screen, read by the real detector, with fake timers on. */
-  async function asking(screen = 'dialog-number-permission') {
+  async function asking(screen = 'screen-bash-120x30') {
     const session = await createSession();
     const workerId = workerOfType(session, 'agent').id;
     const chunks = await fixture(screen);
     const pty = ptyOf(session.id, workerId);
     jest.useFakeTimers();
     for (const chunk of chunks) pty.simulateData(chunk);
-    jest.advanceTimersByTime(DETECTOR_DEBOUNCE_MS);
+    jest.advanceTimersByTime(DETECTOR_DEBOUNCE_MS + SCREEN_READ_MS);
     expect(spells()).toBe(1);
     return { session, workerId, pty };
   }
@@ -82,7 +84,7 @@ describe('SessionManager: the agent-waiting log', () => {
   });
 
   it('marks a start-up question', async () => {
-    await asking('startup-trust-folder');
+    await asking('screen-trustfolder-no-120x30');
 
     jest.advanceTimersByTime(AGENT_WAITING_PERIOD_MS);
 
@@ -141,14 +143,14 @@ describe('SessionManager: the agent-waiting log', () => {
   it('logs nothing for a terminal worker', async () => {
     const session = await createSession();
     const terminal = await h.manager.createWorker(session.id, { type: 'terminal' });
-    const chunks = await fixture('dialog-number-permission');
+    const chunks = await fixture('screen-bash-120x30');
     const worker = h.manager.getWorker(session.id, terminal!.id);
     if (worker?.type !== 'terminal') throw new Error('no terminal worker');
     const pty = worker.pty as MockPty;
     jest.useFakeTimers();
 
     for (const chunk of chunks) pty.simulateData(chunk);
-    jest.advanceTimersByTime(DETECTOR_DEBOUNCE_MS + AGENT_WAITING_PERIOD_MS);
+    jest.advanceTimersByTime(DETECTOR_DEBOUNCE_MS + SCREEN_READ_MS + AGENT_WAITING_PERIOD_MS);
 
     expect(waiting()).toEqual([]);
   });
