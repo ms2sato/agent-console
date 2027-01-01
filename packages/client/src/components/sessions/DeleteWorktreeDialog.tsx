@@ -9,6 +9,7 @@ import {
   AlertDialogCancel,
 } from '../ui/alert-dialog';
 import { ErrorDialog, useErrorDialog } from '../ui/error-dialog';
+import { ManagedSessionNotice, useHasManagedSessionAt } from './ManagedSessionNotice';
 import { deleteWorktreeAsync } from '../../lib/api';
 import { useWorktreeDeletionTasksContext } from '../../routes/__root';
 import { logger } from '../../lib/logger';
@@ -33,6 +34,7 @@ export function DeleteWorktreeDialog({
   const navigate = useNavigate();
   const { addTask } = useWorktreeDeletionTasksContext();
   const { errorDialogProps, showError } = useErrorDialog();
+  const hasManagedSession = useHasManagedSessionAt(worktreePath);
 
   const handleDeleteWorktree = async (force: boolean = false) => {
     // Close the dialog immediately -- UX stays snappy. Do NOT navigate yet:
@@ -83,6 +85,7 @@ export function DeleteWorktreeDialog({
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <ManagedSessionNotice managedByConfig={hasManagedSession} />
           <AlertDialogFooter>
             <AlertDialogCancel>
               Cancel

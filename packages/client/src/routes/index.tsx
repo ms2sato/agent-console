@@ -29,6 +29,7 @@ import { Spinner, ButtonSpinner } from '../components/ui/Spinner';
 import { CreatorBadge } from '../components/sessions/CreatorBadge';
 import { HookCommandFailureDialog } from '../components/repositories/HookCommandFailureDialog';
 import { EndSessionDialog } from '../components/sessions/EndSessionDialog';
+import { ManagedSessionNotice, useHasManagedSessionAt } from '../components/sessions/ManagedSessionNotice';
 import { hasVSCode } from '../lib/capabilities';
 import {
   AlertDialog,
@@ -904,6 +905,7 @@ export function WorktreeRow({ worktree, session, pausedSession, repositoryId, is
   const [endSessionOpen, setEndSessionOpen] = useState(false);
   // End applies to whichever session this worktree has, live or paused.
   const endableSession = session ?? pausedSession;
+  const hasManagedSession = useHasManagedSessionAt(worktree.path);
   const { errorDialogProps, showError } = useErrorDialog();
   const { tasks: deletionTasks, addTask } = useWorktreeDeletionTasksContext();
   const isDeleting = deletionTasks.some(
@@ -1137,13 +1139,16 @@ export function WorktreeRow({ worktree, session, pausedSession, repositoryId, is
         confirmLabel={deleteConfirmType === 'force' ? 'Force Delete' : 'Delete'}
         variant="danger"
         onConfirm={() => executeDelete(deleteConfirmType === 'force' || session !== undefined)}
-      />
+      >
+        <ManagedSessionNotice managedByConfig={hasManagedSession} />
+      </ConfirmDialog>
       {endableSession && (
         <EndSessionDialog
           open={endSessionOpen}
           onOpenChange={setEndSessionOpen}
           sessionId={endableSession.id}
           sessionTitle={endableSession.title || worktree.branch}
+          session={endableSession}
         />
       )}
       <ErrorDialog {...errorDialogProps} />
@@ -1265,7 +1270,9 @@ export function SessionCard({ session }: SessionCardProps) {
         confirmLabel="Stop"
         variant="danger"
         onConfirm={handleConfirmStop}
-      />
+      >
+        <ManagedSessionNotice managedByConfig={session.managedByConfig} />
+      </ConfirmDialog>
     </>
   );
 }

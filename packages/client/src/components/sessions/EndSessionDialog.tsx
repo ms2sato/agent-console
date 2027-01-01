@@ -8,6 +8,7 @@ import {
   AlertDialogFooter,
   AlertDialogCancel,
 } from '../ui/alert-dialog';
+import { ManagedSessionNotice } from './ManagedSessionNotice';
 import { deleteSession } from '../../lib/api';
 import { useSessionStopTasksContext } from '../../contexts/root-contexts';
 import type { Session, AgentActivityState } from '@agent-console/shared';
@@ -109,6 +110,7 @@ export function EndSessionDialog({
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <ManagedSessionNotice managedByConfig={session?.managedByConfig} />
         <AlertDialogFooter>
           <AlertDialogCancel>
             Cancel

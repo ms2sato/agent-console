@@ -49,6 +49,7 @@ import { useIsMobile } from '../../hooks/useIsMobile';
 import { useSessionStopTasksContext } from '../../routes/__root';
 import { runPauseSession } from './PauseSessionDialog';
 import { runStopSession } from './EndSessionDialog';
+import { ManagedSessionNotice } from './ManagedSessionNotice';
 import { reportIfHookFailed, type SessionStopTask } from '../../hooks/useSessionStopTasks';
 import { Spinner } from '../ui/Spinner';
 import { logger } from '../../lib/logger';
@@ -610,6 +611,7 @@ function SessionPageBody({
                 {orphanDeleteError}
               </p>
             )}
+            <ManagedSessionNotice managedByConfig={state.session.managedByConfig} />
             <div className="flex gap-3 justify-center">
               <button
                 onClick={handleDeleteOrphan}

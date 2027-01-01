@@ -4,6 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { renderWithRouter } from '../../test/renderWithRouter';
 import { WorktreeDeletionTasksContext, SessionStopTasksContext } from '../../contexts/root-contexts';
 import { setCapabilities } from '../../lib/capabilities';
+import { SessionDataProvider } from '../../test/session-data';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../../components/sessions/ManagedSessionNotice';
 import { WorktreeRow, type WorktreeRowProps, type SessionWithActivity } from '../../routes/index';
 import type { UseWorktreeDeletionTasksReturn } from '../../hooks/useWorktreeDeletionTasks';
 import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks';
@@ -139,7 +141,8 @@ function createMockSessionStopTasks(
 async function renderWorktreeRow(
   props: Partial<WorktreeRowProps> = {},
   deletionContext?: UseWorktreeDeletionTasksReturn,
-  sessionStopTasks?: UseSessionStopTasksReturn
+  sessionStopTasks?: UseSessionStopTasksReturn,
+  sessions: Session[] = []
 ) {
   const defaultProps: WorktreeRowProps = {
     worktree: createTestWorktree(),
@@ -152,12 +155,16 @@ async function renderWorktreeRow(
   const ctx = deletionContext ?? createMockDeletionContext();
   const stopTasksCtx = sessionStopTasks ?? createMockSessionStopTasks();
 
+  // NOTE: `sessions` is handed to the context directly, so the WebSocket/valibot
+  // parse of `managedByConfig` is not exercised here; packages/integration/src/ does that.
   return renderWithRouter(
-    <WorktreeDeletionTasksContext.Provider value={ctx}>
-      <SessionStopTasksContext.Provider value={stopTasksCtx}>
-        <WorktreeRow {...defaultProps} />
-      </SessionStopTasksContext.Provider>
-    </WorktreeDeletionTasksContext.Provider>
+    <SessionDataProvider sessions={sessions}>
+      <WorktreeDeletionTasksContext.Provider value={ctx}>
+        <SessionStopTasksContext.Provider value={stopTasksCtx}>
+          <WorktreeRow {...defaultProps} />
+        </SessionStopTasksContext.Provider>
+      </WorktreeDeletionTasksContext.Provider>
+    </SessionDataProvider>
   );
 }
 
@@ -216,6 +223,16 @@ describe('WorktreeRow', () => {
   });
 
   describe('Delete button', () => {
+    it('says in the confirmation that a managed session at the path comes back', async () => {
+      const user = userEvent.setup();
+      const managed = createTestSession({ managedByConfig: true });
+      await renderWorktreeRow({ session: managed }, undefined, undefined, [managed]);
+
+      await user.click(screen.getByText('Delete'));
+
+      expect(within(screen.getByRole('alertdialog')).getByText(MANAGED_SESSION_DELETE_NOTICE)).not.toBeNull();
+    });
+
     it('is shown for non-main worktrees', async () => {
       await renderWorktreeRow({ worktree: createTestWorktree({ isMain: false }) });
 
