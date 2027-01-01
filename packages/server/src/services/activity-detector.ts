@@ -19,7 +19,8 @@ const logger = createLogger('activity-detector');
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]{0,16}[ -/]{0,4}[@-~])/g;
 
 /** How long after Enter or Esc the screen is read again. */
-export const KEY_REREAD_DELAY_MS = 300;
+// Measured 2027-01-01 over 62 dialog endings on a loaded host: the longest took 331 ms to leave the rows.
+export const KEY_REREAD_DELAY_MS = 500;
 
 export interface ActivityDetectorOptions {
   terminalSize: TerminalSize; // The size of the terminal whose output is processed

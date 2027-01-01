@@ -2361,6 +2361,9 @@ describe('notification outbox: the live path of the delivery seam', () => {
         const { manager, session, agent, pty } = await started({ idleGate: { quietMs: 2_000, answerQuietMs: 0 } });
         await makeAsking(manager, session.id, agent.id, pty);
         await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AFTER_KEY'));
+        // The dialog leaves the screen, so the read after the key finds none. Control sequences only, and
+        // before the wait: the worker stays `asking`, and its output is old when the key is pressed.
+        pty.simulateData('\x1b[2J\x1b[H');
         await settle(2_100);
 
         const gateSpy = spyOn(outboxOf(manager)['deps'], 'typingGate');
