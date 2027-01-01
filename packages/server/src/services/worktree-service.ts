@@ -54,6 +54,9 @@ import type { WorktreeObstacle } from './bootstrap/managed-session-keeper.js';
 
 const logger = createLogger('worktree-service');
 
+/** What git exits with when it refuses or gives up (`die`). */
+const GIT_FATAL_EXIT_CODE = 128;
+
 /**
  * Actionable, user-facing message returned when the source repository has
  * no commits yet (unborn HEAD). The `git worktree add <path> main` call in
@@ -818,9 +821,10 @@ export class WorktreeService {
 
   /**
    * Add a lost worktree again at its path on its branch, as `requestUsername`.
-   * Only this worktree's registration is removed, never with a force option and
-   * never by pruning, and only right after the path was seen absent:
-   * `git worktree remove` deletes a folder that is there.
+   * git keeps the lost folder registered, so the add goes over that registration
+   * with a single `-f`, which deletes no file. Nothing is removed or pruned.
+   * `-f` also lets git add a branch that is checked out elsewhere, so the
+   * registrations read right before the add are the only guard against that.
    *
    * `not-lost`: nothing was done, because the folder is there or can no longer be
    * told to be missing.
@@ -832,20 +836,28 @@ export class WorktreeService {
     requestUsername: string | null,
   ): Promise<RecreateWorktreeResult> {
     const run = await this.gitRunner(repoPath, requestUsername);
-    const { own } = await this.worktreeRegistrations(run, worktreePath);
-    const obstacle = own ? registrationObstacle(own, branch) : null;
-    if (obstacle) return { outcome: 'obstacle', obstacle };
-
-    // The last look, directly before the registration is removed.
+    // The last look at the folder.
     const stillLost =
       (await isFolderMissing(checkFolder, worktreePath)) &&
       (await checkFolder(repoPath)).outcome === 'ok' &&
       (await entryAt(worktreePath)) === 'absent';
     if (!stillLost) return { outcome: 'not-lost' };
 
-    if (own) assertGit(await run(['worktree', 'remove', own.path]));
+    const { own, others } = await this.worktreeRegistrations(run, worktreePath);
+    if (others.some((registration) => registration.branch === branch)) {
+      return { outcome: 'obstacle', obstacle: 'branch-in-use' };
+    }
+    const obstacle = own ? registrationObstacle(own, branch) : null;
+    if (obstacle) return { outcome: 'obstacle', obstacle };
+
     try {
-      await this.invokeGitWorktreeAdd({ repoPath, worktreePath, branch, requestUsername });
+      await this.invokeGitWorktreeAdd({
+        repoPath,
+        worktreePath,
+        branch,
+        requestUsername,
+        overMissingRegistration: own !== undefined,
+      });
     } catch (error) {
       return this.afterFailedAdd(run, worktreePath, branch, error);
     }
@@ -854,7 +866,8 @@ export class WorktreeService {
 
   /**
    * A failed add may still have checked the folder out (a failing checkout hook),
-   * which counts as created. Otherwise no registration is left behind.
+   * which counts as created. git's own fatal status does not: it is also how git
+   * refuses a folder that came back, whose files no set-up may be run over.
    */
   private async afterFailedAdd(
     run: GitRunner,
@@ -863,17 +876,13 @@ export class WorktreeService {
     error: unknown,
   ): Promise<RecreateWorktreeResult> {
     logger.warn({ worktreePath, err: error }, 'git worktree add failed');
+    if (error instanceof WorktreeAddGitError && error.exitCode === GIT_FATAL_EXIT_CODE) {
+      return { outcome: 'failed' };
+    }
     const { own } = await this.worktreeRegistrations(run, worktreePath);
-    if (own && !registrationObstacle(own, branch) && (await checkFolder(worktreePath)).outcome === 'ok') {
-      return { outcome: 'created' };
-    }
-    if (own && (await entryAt(worktreePath)) === 'absent') {
-      const removed = await run(['worktree', 'remove', own.path]);
-      if (removed.exitCode !== 0) {
-        logger.warn({ worktreePath, stderr: removed.stderr.trim() }, 'A registration is left after a failed add');
-      }
-    }
-    return { outcome: 'failed' };
+    const checkedOut =
+      own !== undefined && !registrationObstacle(own, branch) && (await checkFolder(worktreePath)).outcome === 'ok';
+    return { outcome: checkedOut ? 'created' : 'failed' };
   }
 
   private async gitRunner(repoPath: string, requestUsername: string | null): Promise<GitRunner> {
@@ -926,6 +935,8 @@ export class WorktreeService {
     repoPath: string;
     baseBranch?: string;
     requestUsername: string | null;
+    /** Only for adding a lost worktree again: one `-f`, over the registration of its missing folder. */
+    overMissingRegistration?: boolean;
   }): Promise<void> {
     // Build the git invocation as a shell command. Every interpolated value
     // is shell-escaped — branch names and worktree paths originate from
@@ -933,6 +944,7 @@ export class WorktreeService {
     // `shellEscape` keeps the contract uniform (no value reaches sh -c
     // unquoted).
     const args = ['git', 'worktree', 'add'];
+    if (opts.overMissingRegistration) args.push('-f');
     if (opts.baseBranch !== undefined) {
       args.push('-b', opts.branch, opts.worktreePath, opts.baseBranch);
     } else {

@@ -1,6 +1,6 @@
 /**
  * Real-git test of adding a lost worktree again (topic-split sibling of `worktree-service.test.ts`). What
- * `git worktree remove` does to a folder that is there, and what stays registered, are git's behaviour and
+ * `git worktree add -f` does to a folder that is there, and what stays registered, are git's behaviour and
  * cannot be seen on a mock.
  *
  * It runs in `packages/server`'s second (real-fs) `bun test` invocation, must not load a module that calls
@@ -48,8 +48,18 @@ async function scratch(label: string) {
   await repo.git(['worktree', 'add', '-b', 'other-work', other]);
 
   const commands: string[] = [];
+  /** Runs once, right before the first git command holding `match` runs. */
+  let pending: { match: string; run: () => Promise<unknown> } | undefined;
+  const before = (match: string, run: () => Promise<unknown>) => {
+    pending = { match, run };
+  };
   const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
     commands.push(opts.command);
+    if (pending && opts.command.includes(pending.match)) {
+      const { run } = pending;
+      pending = undefined;
+      await run();
+    }
     const proc = Bun.spawn(['sh', '-c', opts.command], {
       cwd: opts.cwd,
       env: { ...process.env, ...repo.env },
@@ -74,7 +84,8 @@ async function scratch(label: string) {
   const registered = async () => await repo.git(['worktree', 'list', '--porcelain']);
   const obstacle = () => service.findLostWorktreeObstacle(repo.dir, wt, 'work', null);
   const recreate = () => service.recreateLostWorktree(repo.dir, wt, 'work', null);
-  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands };
+  const adds = () => commands.filter((command) => command.includes("'worktree' 'add'"));
+  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands, adds, before };
 }
 
 describe('WorktreeService: a lost worktree against real git', () => {
@@ -90,15 +101,24 @@ describe('WorktreeService: a lost worktree against real git', () => {
     const registered = await s.registered();
     expect(registered).toContain('branch refs/heads/work');
     expect(registered).toContain(`worktree ${s.other}\n`);
-    expect(s.commands.filter((command) => /prune|--force|'-f'/.test(command))).toEqual([]);
+    expect(s.adds()).toEqual([`'git' 'worktree' 'add' '-f' '${s.wt}' 'work'`]);
+    expect(s.commands.filter((command) => /'remove'|prune|--force/.test(command))).toEqual([]);
+  });
+
+  it('uses no force option when git has no registration of the folder', async () => {
+    const s = await scratch('no registration');
+    await s.lose(s.wt);
+    await fsPromises.rename(path.join(s.repo.dir, '.git', 'worktrees', 'wt'), path.join(s.root, 'registration'));
+
+    expect(await s.recreate()).toEqual({ outcome: 'created' });
+    expect(s.adds()).toEqual([`'git' 'worktree' 'add' '${s.wt}' 'work'`]);
   });
 
   for (const [file, why] of [
     ['uncommitted.txt', 'an uncommitted file'],
-    // git would remove this folder without a force option: only the last look keeps it.
     ['ignored.txt', 'nothing but an ignored file'],
   ] as const) {
-    it(`does not touch a folder that came back before the removal, holding ${why}`, async () => {
+    it(`does nothing for a folder that came back before the last look, holding ${why}`, async () => {
       const s = await scratch(`came back ${file}`);
       const aside = await s.lose(s.wt);
       expect(await s.obstacle()).toBeNull();
@@ -108,7 +128,20 @@ describe('WorktreeService: a lost worktree against real git', () => {
       expect(await s.recreate()).toEqual({ outcome: 'not-lost' });
 
       expect(await exists(path.join(s.wt, file))).toBe(true);
-      expect(s.commands.filter((command) => command.includes("'remove'"))).toEqual([]);
+      expect(s.adds()).toEqual([]);
+    });
+
+    it(`keeps a folder that came back right before the add, holding ${why}`, async () => {
+      const s = await scratch(`came back late ${file}`);
+      const aside = await s.lose(s.wt);
+      await Bun.write(path.join(aside, file), 'keep me');
+      s.before("'worktree' 'add'", () => fsPromises.rename(aside, s.wt));
+
+      // Not `created`: a set-up would then be run over these files.
+      expect(await s.recreate()).toEqual({ outcome: 'failed' });
+
+      expect(s.adds()).toHaveLength(1);
+      expect(await Bun.file(path.join(s.wt, file)).text()).toBe('keep me');
     });
   }
 
@@ -152,6 +185,16 @@ describe('WorktreeService: a lost worktree against real git', () => {
     expect(await s.obstacle()).toBe('branch-in-use');
   });
 
+  it('refuses a branch that was checked out elsewhere right before the add', async () => {
+    const s = await scratch('branch taken late');
+    await s.lose(s.wt);
+    expect(await s.obstacle()).toBeNull();
+    s.before("'worktree' 'list'", () => s.repo.git(['-C', s.other, 'checkout', '--ignore-other-worktrees', 'work']));
+
+    expect(await s.recreate()).toEqual({ outcome: 'obstacle', obstacle: 'branch-in-use' });
+    expect(s.adds()).toEqual([]);
+  });
+
   it('reports worktree-locked and leaves the registration', async () => {
     const s = await scratch('locked');
     await s.repo.git(['worktree', 'lock', s.wt]);
@@ -162,7 +205,7 @@ describe('WorktreeService: a lost worktree against real git', () => {
     expect(await s.registered()).toContain(`worktree ${s.wt}\n`);
   });
 
-  it('does not remove a registration that is on another branch', async () => {
+  it('does not add over a registration that is on another branch', async () => {
     const s = await scratch('other branch');
     await s.repo.git(['-C', s.wt, 'checkout', '-b', 'elsewhere']);
     await s.lose(s.wt);
@@ -172,7 +215,7 @@ describe('WorktreeService: a lost worktree against real git', () => {
     expect(await s.registered()).toContain('branch refs/heads/elsewhere');
   });
 
-  it('leaves no registration after a failed add', async () => {
+  it('leaves at most the registration of the missing folder after a failed add, which the next one replaces', async () => {
     const s = await scratch('failed add');
     await s.lose(s.wt);
     await fsPromises.chmod(s.parent, 0o555);
@@ -182,9 +225,9 @@ describe('WorktreeService: a lost worktree against real git', () => {
       await fsPromises.chmod(s.parent, 0o755);
     }
 
-    expect(await s.registered()).not.toContain(`worktree ${s.wt}\n`);
-    // The next attempt needs no registration to remove.
+    expect((await s.registered()).split(`worktree ${s.wt}\n`).length).toBeLessThanOrEqual(2);
     expect(await s.recreate()).toEqual({ outcome: 'created' });
+    expect((await s.registered()).split(`worktree ${s.wt}\n`)).toHaveLength(2);
   });
 
   it('counts a folder that was checked out although the checkout hook failed', async () => {

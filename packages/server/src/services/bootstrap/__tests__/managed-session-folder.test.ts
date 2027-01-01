@@ -359,7 +359,7 @@ describe('ManagedSessionFolder', () => {
     expect(h.done('notice')).toEqual([]);
   });
 
-  it('resumes without an add when the folder came back right before the removal', async () => {
+  it('resumes without an add when the folder came back right before the add', async () => {
     const h = harness();
     h.lose();
     h.world.added = 'not-lost';
