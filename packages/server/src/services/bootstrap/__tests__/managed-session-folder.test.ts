@@ -164,7 +164,13 @@ function harness(ids: string[] = ['s1']) {
   const hold = (held: boolean) => {
     for (const kept of keeper.records()) Object.assign(kept, { gone: !held });
   };
-  return { world, calls, troubles, look, lookTwice, lose, events, done, patch, hold };
+  /** Another session takes the first entry's place, between two checks. */
+  const replace = (id: string) => {
+    for (const kept of keeper.records()) Object.assign(kept, { sessionId: id });
+    world.rows.set(id, buildPersistedWorktreeSession({ id, locationPath: folderOf(id), worktreeId: `branch-${id}` }));
+    world.loaded.add(id);
+  };
+  return { world, calls, troubles, look, lookTwice, lose, events, done, patch, hold, replace };
 }
 
 const ADD = 'add /worktrees/s1 branch-s1 owner';
@@ -522,6 +528,18 @@ describe('ManagedSessionFolder', () => {
 
     expect(h.calls).toEqual(['pause s1']);
     expect(h.troubles).toMatchObject([{ kind: 'folder-not-recreated', reason: 'paused-by-person' }]);
+  });
+
+  it('starts the 24 hours over when another session takes the entry between two checks', async () => {
+    const h = harness();
+    h.lose();
+    await h.lookTwice();
+    h.replace('s2');
+    h.lose('s2');
+
+    await h.lookTwice();
+
+    expect(h.done('add')).toEqual([ADD, 'add /worktrees/s2 branch-s2 owner']);
   });
 
   it('tells a second loss within 24 hours and repairs again after them', async () => {

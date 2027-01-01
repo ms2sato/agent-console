@@ -15,6 +15,7 @@ import {
   getDefaultBranch as gitGetDefaultBranch,
   refreshDefaultBranch as gitRefreshDefaultBranch,
   GitError,
+  GIT_UNSET_LOCATION_ENV,
   resolveGitDir,
   resolveSourceReadRef,
   exportRepoTreeAtRef,
@@ -904,6 +905,7 @@ export class WorktreeService {
         username,
         command: ['git', ...args].map(shellEscape).join(' '),
         cwd: repoPath,
+        env: GIT_UNSET_LOCATION_ENV,
         timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
       });
   }
@@ -967,6 +969,7 @@ export class WorktreeService {
       username: opts.requestUsername,
       command,
       cwd: opts.repoPath,
+      env: GIT_UNSET_LOCATION_ENV,
       timeoutMs: WORKTREE_ADD_TIMEOUT_MS,
     });
 

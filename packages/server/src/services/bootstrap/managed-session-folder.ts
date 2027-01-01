@@ -82,6 +82,8 @@ export class ManagedSessionFolder {
   private readonly repairedAt = new Map<string, number>();
   private readonly failedAdds = new Map<string, { count: number; nextAt: number }>();
   private readonly told = new Map<string, Set<FolderRefusal>>();
+  /** By entry key: the session the entry held at the last check. */
+  private sessionOfKey = new Map<string, string>();
   private allAway = false;
   private readonly logger: NonNullable<ManagedSessionFolderDeps['logger']>;
 
@@ -114,17 +116,20 @@ export class ManagedSessionFolder {
     return { allAway };
   }
 
-  /** Drop what is kept for a session or an entry that no record holds any more. */
+  /** Drop what is kept for a session no record holds any more, and for an entry whose session is not the same. */
   private forgetUnheld(records: readonly KeptRecord[]): void {
     const held = records.filter(holdsSession);
     const sessionIds = new Set(held.map((record) => record.sessionId));
-    const keys = new Set(held.map((record) => record.key));
+    const sameSession = new Set(
+      held.filter(({ key, sessionId }) => this.sessionOfKey.get(key) === sessionId).map((record) => record.key),
+    );
     for (const map of [this.lostSince, this.pausedByRepair, this.notices]) {
       for (const sessionId of map.keys()) if (!sessionIds.has(sessionId)) map.delete(sessionId);
     }
     for (const map of [this.repairedAt, this.failedAdds, this.told]) {
-      for (const key of map.keys()) if (!keys.has(key)) map.delete(key);
+      for (const key of map.keys()) if (!sameSession.has(key)) map.delete(key);
     }
+    this.sessionOfKey = new Map(held.map(({ key, sessionId }) => [key, sessionId]));
   }
 
   /** Whether the resume of the session's pause is to run the repository's resume command. */

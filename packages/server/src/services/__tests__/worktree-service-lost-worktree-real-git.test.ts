@@ -4,10 +4,9 @@
  * cannot be seen on a mock.
  *
  * It runs in `packages/server`'s second (real-fs) `bun test` invocation, must not load a module that calls
- * `mock.module`, and calls `assertRealFs` first. A lost folder is one that was moved aside: nothing here
- * deletes.
+ * `mock.module`, and calls `assertRealFs` first. A lost folder is one that was moved aside.
  */
-import { describe, expect, it } from 'bun:test';
+import { afterAll, describe, expect, it } from 'bun:test';
 import * as fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -33,10 +32,16 @@ const exists = async (target: string) => {
   }
 };
 
+const roots: string[] = [];
+afterAll(async () => {
+  await Promise.all(roots.map((root) => fsPromises.rm(root, { recursive: true, force: true })));
+});
+
 /** A repository with two worktrees, `wt` on `work` and `other` on `other-work`. */
 async function scratch(label: string) {
   await assertRealFs(`worktree-service-lost-worktree-real-git: ${label}`);
   const root = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(os.tmpdir(), 'lost-worktree-')));
+  roots.push(root);
   const repo = await createScratchGitRepo({ parentDir: root });
   await Bun.write(path.join(repo.dir, '.gitignore'), 'ignored.txt\n');
   await repo.git(['add', '.gitignore']);
@@ -58,6 +63,8 @@ async function scratch(label: string) {
   const stopTheAdd = (locked: boolean) => {
     stopped = { locked };
   };
+  /** What the server's own environment would add; `opts.env` is laid over it as `runAsUser` does. */
+  const inherited: Record<string, string> = {};
   const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
     commands.push(opts.command);
     if (pending && opts.command.includes(pending.match)) {
@@ -67,7 +74,7 @@ async function scratch(label: string) {
     }
     const proc = Bun.spawn(['sh', '-c', opts.command], {
       cwd: opts.cwd,
-      env: { ...process.env, ...repo.env },
+      env: { ...repo.env, ...inherited, ...opts.env },
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -97,7 +104,7 @@ async function scratch(label: string) {
   const obstacle = () => service.findLostWorktreeObstacle(repo.dir, wt, 'work', null);
   const recreate = () => service.recreateLostWorktree(repo.dir, wt, 'work', null);
   const adds = () => commands.filter((command) => command.includes("'worktree' 'add'"));
-  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands, adds, before, stopTheAdd };
+  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands, adds, before, stopTheAdd, inherited };
 }
 
 describe('WorktreeService: a lost worktree against real git', () => {
@@ -115,6 +122,15 @@ describe('WorktreeService: a lost worktree against real git', () => {
     expect(registered).toContain(`worktree ${s.other}\n`);
     expect(s.adds()).toEqual([`'git' 'worktree' 'add' '-f' '${s.wt}' 'work'`]);
     expect(s.commands.filter((command) => /'remove'|prune|--force/.test(command))).toEqual([]);
+  });
+
+  it('is not led to another repository by a git location variable of the server', async () => {
+    const s = await scratch('location variable');
+    await s.lose(s.wt);
+    s.inherited.GIT_DIR = path.join(s.root, 'no-repository-here');
+
+    expect(await s.obstacle()).toBeNull();
+    expect(await s.recreate()).toEqual({ outcome: 'created' });
   });
 
   it('uses no force option when git has no registration of the folder', async () => {

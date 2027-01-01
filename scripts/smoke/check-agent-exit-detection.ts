@@ -71,7 +71,7 @@
  *      agent runs;
  *  31. a file watch opened before the loss is released by the repair (the server closes its socket), and the
  *      same file viewer reports changes again;
- *  32. a person is told, and the session's own agent gets one message;
+ *  32. a person is told, and the session's own agent gets one message, which reaches its terminal;
  *  33. with every declared session's folder moved aside at once, nothing is created.
  *
  * The scratch directory is left in place; its path is printed.
@@ -974,6 +974,9 @@ ${extra}    repository: app
     const watchedBefore = await watchFiles(watch.sessionId, viewer.id);
     check(await watchedBefore.reports('before-loss.txt'), 'control: the file watch reports a change before the loss');
     const agentBefore = stubPid(watch.sessionId)!;
+    const watchInput = path.join(stubState, `${watch.sessionId}.input`);
+    const typedIntoWatch = () => (existsSync(watchInput) ? readFileSync(watchInput, 'utf-8') : '');
+    const inputBefore = typedIntoWatch().length;
     const lost = `${folder}.lost`;
     renameSync(folder, lost);
     const recreatedLines = () =>
@@ -1008,9 +1011,15 @@ ${extra}    repository: app
     const ownMessages = () =>
       [...new Bun.Glob(`**/messages/${watch.sessionId}/**/*.md`).scanSync({ cwd: acHome, absolute: true, dot: true })].filter(
         (file) => readFileSync(file, 'utf-8').startsWith('Sent by the server: The folder of config entry watch '),
-      ).length;
-    await within(() => ownMessages() >= 1, 30_000);
-    check(ownMessages() === 1, "32: the session's own agent got one message about it", { files: ownMessages() });
+      );
+    await within(() => ownMessages().length >= 1, 30_000);
+    const [message] = ownMessages();
+    check(ownMessages().length === 1, "32: the session's own agent got one message about it", { files: ownMessages().length });
+    check(
+      message !== undefined && (await within(() => typedIntoWatch().slice(inputBefore).includes(message), 90_000)),
+      '32: and the notification naming its file is typed into the agent',
+      { message, newInput: typedIntoWatch().slice(inputBefore).slice(-600) },
+    );
 
     console.log('==> the folders of all declared sessions are lost at once');
     const declared = (() => {
