@@ -1438,18 +1438,15 @@ file system. If the switch to WAL is refused, the server logs one warning
   The backup is readable by the service account only. Keep it in a folder other
   users cannot write.
 
-  Use a new file name in a folder the service account can write. Success prints
-  `backup written`. If a file with data is already there, it is not touched and
-  the command fails with `output file already exists`. An empty file is written
-  over.
+  Always use a new file name, in a folder the service account can write. Do not
+  create the file beforehand: an empty file is written over and keeps the
+  permissions it had. Success prints `backup written`. If a file with data is
+  already there, it is not touched and the command fails with
+  `output file already exists`.
 
-  With `sqlite3` 3.51.3 or newer (`sqlite3 --version`), `.backup` works too:
-
-  ```bash
-  (umask 077 && sqlite3 /var/lib/agent-console/data.db ".backup '/path/to/backup.db'")
-  ```
-
-  With an older `sqlite3`, do not point it at the live files.
+  The `.backup` command of `sqlite3` works too, if it is version 3.51.3 or newer
+  (`sqlite3 --version`). Run it as the service account, under `umask 077`, with a
+  new file name. Do not point an older `sqlite3` at the live files.
 - **Before copying the files of a stopped server,** make sure no other program
   has the database open (an SQL tool you left running, for example). If one may,
   use `.backup` or `VACUUM INTO` instead.
