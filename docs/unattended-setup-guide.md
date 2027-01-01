@@ -141,6 +141,7 @@ The log does not show an agent that runs without getting anywhere. For a job tha
 - While the server is stopped, do not open its database under another account, not even to read: that can leave files the server cannot write, and it then does not start ([other processes](multi-user-setup-guide.md#other-processes)).
 - Keep the worktrees and the data directory together. A session whose folder is not visible at start is paused, not deleted; attach the folder and resume it.
 - After starting from a copy in a new container or on a new machine, process ids stored in the copy are ignored.
+- When the server gives up on a session of the config, cannot create one for 20 minutes, or an agent waits at a start-up question, look in the TODO list; the parent session, or an Orchestrator session of the repository, gets one message too ([what is told](design/bootstrap-config.md#telling-a-person)). Nothing leaves the server.
 
 ## 6. What this does not cover
 
