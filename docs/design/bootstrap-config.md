@@ -226,7 +226,7 @@ A deleted worker or timer sends no signal, so the keeper looks at every record e
 
 A worker is missing when the live session of an entry has no worker that can receive notifications. A worker of another kind or another agent than the entry's is not missing.
 
-- One agent worker of the entry's agent and `model` is created in the same session, resolved as the pass resolves them and through the function the UI uses to add a worker. It starts a new conversation and gets no `onCreate`. A terminal agent starts at once; an embedded agent is started by its next message, which is the restart notice when `onRestart` is set.
+- One agent worker of the entry's agent and `model` is created in the same session, resolved as the pass resolves them and through the function the UI uses to add a worker. It starts a new conversation and gets no `onCreate`. It is started as the pass leaves a new one: a terminal agent at creation, an embedded agent by `activateEmbeddedAgentWorker` right after it; a failed activation keeps the worker.
 - An agent that no longer resolves: `gave-up`, one error line.
 - A creation that a pause or a delete refuses is not counted.
 - At most 3 creations in a row per entry. A series ends when the worker it made has existed 10 minutes; a fourth is not tried (`gave-up`). That `gave-up` is cleared when an agent worker that a person added has existed 10 minutes, or by a server restart. It is its own state, apart from the series of ended terminals; the series of a worker that no longer exists is dropped.
