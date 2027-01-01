@@ -56,7 +56,7 @@ import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
 import { bootstrapEntryPlans, runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
-import { ManagedSessionCheck } from './services/bootstrap/managed-session-check.js';
+import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
 import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
@@ -1032,6 +1032,19 @@ export async function createAppContext(
             // Built inside the pass's own try block, so a failure here is logged and not thrown.
             deps: buildSessionDeps,
           });
+          // What the periodic check needs is built before the keeper is made or anything is registered: a
+          // failure there leaves no keeper and lets the start-up go on.
+          let checkParts: Pick<ManagedSessionCheckDeps, 'entries' | 'ports'>;
+          try {
+            checkParts = { entries: bootstrapEntryPlans(bootstrapHandoff), ports: buildSessionDeps() };
+          } catch (error) {
+            logger.error(
+              { errorName: error instanceof Error ? error.name : 'unknown' },
+              'The session keeper could not be started',
+            );
+            managedSessions?.stop();
+            return;
+          }
           managedSessions?.start(records, (managed) => {
             const keeper = new ManagedSessionKeeper(managed, {
               sessions: {
@@ -1050,8 +1063,7 @@ export async function createAppContext(
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
             const check = new ManagedSessionCheck({
               keeper,
-              entries: bootstrapEntryPlans(bootstrapHandoff),
-              ports: buildSessionDeps(),
+              ...checkParts,
               sessions: {
                 managedSessionState: (sessionId) => sessionManager.managedSessionState(sessionId),
                 createWorker: (sessionId, params) => sessionManager.createWorker(sessionId, params),

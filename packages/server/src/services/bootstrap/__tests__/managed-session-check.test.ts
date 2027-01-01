@@ -486,13 +486,29 @@ describe('ManagedSessionCheck: a deleted worker', () => {
     ]);
   });
 
-  it('creates and counts nothing while the repository is not registered', async () => {
+  it('creates and counts nothing while the repository is not registered, and says so once until it changes', async () => {
     const h = harness();
     h.world.repository = false;
     h.removeAll();
     await h.cycle();
+    await h.cycle();
     expect(h.created).toEqual([]);
     expect(h.keeper.recreationOf('s1')).toEqual({ count: 0, gaveUp: null });
+    const line = {
+      event: 'managed_worker_recreate_skipped',
+      key: 'watch',
+      sessionId: 's1',
+      reason: 'repository-not-registered',
+    };
+    expect(h.noisy()).toEqual([{ level: 'warn', fields: line }]);
+
+    // A worker exists again, and is deleted again: news once more.
+    h.world.workers = [h.worker('by-hand')];
+    await h.look();
+    h.removeAll();
+    await h.cycle();
+    await h.cycle();
+    expect(h.events('managed_worker_recreate_skipped')).toEqual([line, line]);
   });
 
   it('starts a re-created embedded agent after its creation, then hands over the instruction', async () => {

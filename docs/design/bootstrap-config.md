@@ -283,6 +283,7 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start or after a worker was created again; for `queued`, a second line with `sent` when the text is typed into the terminal |
 | `managed_worker_recreated` | info | `key`, `sessionId`, `workerId`, `attempt` | a deleted agent worker was created again |
 | `managed_worker_recreate_gave_up` | warn; an agent that does not resolve: error | `key`, `sessionId`, `attempts`, `reason` (`limit` or `agent-unresolved`) | once, when nothing more is tried |
+| `managed_worker_recreate_skipped` | warn | `key`, `sessionId`, `reason` (`repository-not-registered`) | once, until a worker exists again or the repository is registered |
 | `managed_timer_recreated` | info | `key` (the timer's), `sessionId`, `timerId` | a deleted config timer was created again |
 | `managed_timer_recreate_failed` | warn | `key` (the timer's), `sessionId`, `reason` | once per change of reason |
 
@@ -337,6 +338,7 @@ PR 2 decisions:
 - **A running child keeps the old parent ids in its environment until its next start.**
 - **A re-link message that could not be sent is not sent again.** The link is already written, so the next start finds nothing to do. (A link that could not be written is tried again at the next start.)
 - **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
+- **A start or creation that never returns stops the repairs until the server is restarted**; the entry's state stays `restoring`.
 - **The keeper's counts and states are lost on a server restart.**
 - **A deleted worker or timer is back after up to about 65 s** (the period plus the second look).
 - **A worker created again starts a new conversation** and gets `onRestart`, not `onCreate`.

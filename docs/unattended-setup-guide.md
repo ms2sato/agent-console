@@ -117,6 +117,7 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "agent_worker_waiting_ended"` | A wait that was reported is over: `ended` says whether the agent's state changed (`state-changed`) or its terminal ended (`terminal-ended`). It is an info line, so the log level must include info |
 | `event: "managed_worker_recreated"` | Someone had deleted the agent worker of a config session; the server created it again (within about a minute). It starts a new conversation and gets `prompts.onRestart` |
 | `event: "managed_worker_recreate_gave_up"` | It stays deleted: three new workers in a row did not last (`reason: "limit"`), or the entry's agent no longer exists (`reason: "agent-unresolved"`) |
+| `event: "managed_worker_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered (`reason: "repository-not-registered"`). Logged once until that changes |
 | `event: "managed_timer_recreated"` | A deleted timer of the config was created again. To stop a timer, remove it from the config and restart |
 | `event: "managed_timer_recreate_failed"` | A timer of the config could not be created; `reason` says why. Logged once per change of reason |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |

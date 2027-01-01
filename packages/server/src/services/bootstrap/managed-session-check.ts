@@ -95,6 +95,8 @@ export class ManagedSessionCheck {
   private readonly confirming = new Map<string, ReturnType<typeof setTimeout>>();
   /** The last reason each config timer could not be created for, so that one reason is logged once. */
   private readonly timerFailures = new Map<string, string>();
+  /** Entries whose unregistered repository has been logged, until a worker exists again. */
+  private readonly repositoryMissing = new Set<string>();
   private looking: Promise<void> | null = null;
   private stopped = false;
 
@@ -151,10 +153,11 @@ export class ManagedSessionCheck {
     const plan = this.deps.entries.get(record.key);
     if (live === undefined || plan === undefined) return null;
     this.settleSeries(record.sessionId, live);
+    const hasWorker = live.workers.some(canReceiveNotifications);
+    if (hasWorker) this.repositoryMissing.delete(record.key);
 
     const missing: Missing = {
-      worker:
-        !live.workers.some(canReceiveNotifications) && this.deps.keeper.recreationOf(record.sessionId)?.gaveUp === null,
+      worker: !hasWorker && this.deps.keeper.recreationOf(record.sessionId)?.gaveUp === null,
       timers: new Set(),
     };
     for (const timer of plan.timers) {
@@ -230,7 +233,16 @@ export class ManagedSessionCheck {
 
     // Not there: which agent is meant cannot be told, so nothing is made and nothing counted.
     const repository = plan.repositoryId === undefined ? undefined : ports.repositories.getRepository(plan.repositoryId);
-    if (repository === undefined) return;
+    if (repository === undefined) {
+      if (this.repositoryMissing.has(key)) return;
+      this.repositoryMissing.add(key);
+      this.logger.warn(
+        { event: 'managed_worker_recreate_skipped', key, sessionId, reason: 'repository-not-registered' },
+        'A deleted agent worker cannot be created again: the repository is not registered',
+      );
+      return;
+    }
+    this.repositoryMissing.delete(key);
     const agent = ports.resolveAgent(plan.agent, repository);
     if (!agent.ok) return this.giveUp(record, recreation, 'agent-unresolved');
     const model = plan.model !== undefined ? { model: plan.model } : {};
