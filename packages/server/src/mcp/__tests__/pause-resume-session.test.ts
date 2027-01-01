@@ -253,7 +253,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     describe('a session declared in the bootstrap config', () => {
       const MANAGED_REFUSAL =
         "This session is declared in the server's bootstrap config and is kept running by the server. " +
-        'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file.';
+        'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
       async function parentAndChild() {
         const parent = await createWorktreeSession(9201, 'managed-parent', 'main');

@@ -41,6 +41,15 @@
  *  16. a hand-made session's deleted worker stays gone;
  *  17. the server log has the check's lines.
  *
+ * Then a managed session itself is deleted:
+ *  18. it is back with a new id, on its old worktree, with `prompts.onCreate`
+ *      once, and its config timer fires once per period;
+ *  19. its child session names the new parent, is told so, and its report
+ *      reaches the new parent;
+ *  20. it is back after a second deletion and stays gone after the third, with
+ *      the give-up line;
+ *  21. a hand-made session that is deleted stays deleted.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
@@ -65,6 +74,8 @@ const CHECK_CONFIRM_MS = 2000;
 /** The shortest interval a timer may have. */
 const TIMER_SECONDS = 30;
 const TIMER_ACTION = 'smoke-timer-action';
+const CREATE_MARKER = 'smoke-create-prompt';
+const RECREATE_WAIT_MS = 1000;
 /** Longer than any shortened delay of the keeper: an agent still down after this stays down. */
 const STAYS_DOWN_MS = 6000;
 
@@ -396,6 +407,20 @@ ${extra}    repository: app
       - key: tick
         intervalSeconds: ${TIMER_SECONDS}
         action: ${TIMER_ACTION}
+  - key: lead
+    repository: app
+    branch: ops/lead
+    agent: ${agent.id}
+    prompts:
+      onCreate: ${CREATE_MARKER}
+    timers:
+      - key: pulse
+        intervalSeconds: ${TIMER_SECONDS}
+        action: ${TIMER_ACTION}
+    children:
+      - key: helper
+        branch: ops/helper
+        agent: ${agent.id}
 `,
     );
     const keeperLog = path.join(root, 'server-keeper.log');
@@ -658,6 +683,113 @@ ${extra}    repository: app
       timersMade.map(({ key }) => key),
     );
 
+    console.log('==> a managed session is deleted');
+    const lead = managed('lead');
+    const helper = managed('helper');
+    const count = (sessionId: string, file: 'input' | 'args', text: string): number => {
+      const recorded = path.join(stubState, `${sessionId}.${file}`);
+      return existsSync(recorded) ? readFileSync(recorded, 'utf-8').split(text).length - 1 : 0;
+    };
+    const boundSession = (key: string): string | undefined => {
+      const db = database();
+      try {
+        return db
+          .query<{ id: string }, [string]>(
+            "SELECT s.id AS id FROM bootstrap_bindings b JOIN sessions s ON s.id = b.resource_id WHERE b.kind = 'session' AND b.key = ?",
+          )
+          .get(key)?.id;
+      } finally {
+        db.close();
+      }
+    };
+    /** Deletes the entry's session and answers the one made in its place, once its agent runs. */
+    const deleteAndAwait = async (sessionId: string): Promise<Target | undefined> => {
+      await json('DELETE', `/api/sessions/${sessionId}`);
+      const back = await within(async () => {
+        const id = boundSession('lead');
+        return id !== undefined && id !== sessionId && stubPid(id) !== undefined;
+      }, 60_000);
+      return back ? managed('lead') : undefined;
+    };
+    const folderOf = async (sessionId: string): Promise<string> => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as { session: { locationPath: string } };
+      return session.locationPath;
+    };
+    const parentOf = async (sessionId: string): Promise<string | undefined> => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as { session: { parentSessionId?: string } };
+      return session.parentSessionId;
+    };
+    check((await parentOf(helper.sessionId)) === lead.sessionId, 'control: the child names the first parent');
+    const toldBefore = count(helper.sessionId, 'input', NOTICE_TAG);
+
+    const folderBefore = await folderOf(lead.sessionId);
+    const next = await deleteAndAwait(lead.sessionId);
+    check(next !== undefined && next.sessionId !== lead.sessionId, '18: the deleted session is back with a new id');
+    if (next === undefined) return 1;
+    const folderAfter = await folderOf(next.sessionId);
+    check(folderAfter === folderBefore && existsSync(folderAfter), '18: on its old worktree', { folderBefore, folderAfter });
+    const fired = () => count(next.sessionId, 'input', '[internal:timer]');
+    check(count(next.sessionId, 'args', CREATE_MARKER) === 1, '18: it got prompts.onCreate once', {
+      received: count(next.sessionId, 'args', CREATE_MARKER),
+    });
+    for (let period = 1; period <= 2; period += 1) {
+      await within(() => fired() >= period, (TIMER_SECONDS + 30) * 1000);
+      await Bun.sleep(5000);
+      check(fired() === period, `18: its config timer fired once in period ${period}`, { fired: fired() });
+    }
+
+    check(await within(async () => (await parentOf(helper.sessionId)) === next.sessionId, 10_000), '19: the child names the new parent');
+    check(await within(() => count(helper.sessionId, 'input', NOTICE_TAG) > toldBefore, 90_000), '19: and is told so');
+    const reportsBefore = count(next.sessionId, 'input', NOTICE_TAG);
+    await (await connectMcp(baseUrl)).callTool('send_session_message', {
+      toSessionId: next.sessionId,
+      toWorkerId: next.workerId,
+      fromSessionId: helper.sessionId,
+      content: 'smoke report',
+    });
+    check(
+      await within(() => count(next.sessionId, 'input', NOTICE_TAG) > reportsBefore, 90_000),
+      "19: the child's report reaches the new parent",
+    );
+
+    const second2 = await deleteAndAwait(next.sessionId);
+    check(second2 !== undefined, '20: back after a second deletion');
+    if (second2 === undefined) return 1;
+    await json('DELETE', `/api/sessions/${second2.sessionId}`);
+    await Bun.sleep(STAYS_DOWN_MS);
+    check(boundSession('lead') === undefined, '20: the third deletion leaves it gone');
+    const sessionLines = (event: string) =>
+      logEntriesWithEvent(readFileSync(keeperLog, 'utf-8'), event).filter((fields) => fields.key === 'lead');
+    const madeSessions = sessionLines('managed_session_recreated');
+    check(
+      madeSessions.length === 2 && madeSessions.every((line) => line.decision === 'recreate'),
+      '20: two managed_session_recreated lines',
+      madeSessions,
+    );
+    const sessionGaveUp = sessionLines('managed_session_recreate_gave_up');
+    check(
+      sessionGaveUp.length === 1 && sessionGaveUp[0]!.previousSessionId === second2.sessionId && sessionGaveUp[0]!.count === 2,
+      '20: one managed_session_recreate_gave_up line',
+      sessionGaveUp,
+    );
+
+    // There is no route that lists sessions: read their ids from the database.
+    const stored = (): string[] => {
+      const db = database();
+      try {
+        return db.query<{ id: string }, []>('SELECT id FROM sessions ORDER BY id').all().map((row) => row.id);
+      } finally {
+        db.close();
+      }
+    };
+    const all = stored();
+    check(all.includes(handMade.sessionId), 'control: the hand-made session is there');
+    const before = all.filter((id) => id !== handMade.sessionId);
+    await json('DELETE', `/api/sessions/${handMade.sessionId}`);
+    await Bun.sleep(STAYS_DOWN_MS);
+    const after = stored();
+    check(JSON.stringify(after) === JSON.stringify(before), '21: a deleted hand-made session stays deleted', { before, after });
+
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;
   } catch (err) {
@@ -681,6 +813,8 @@ async function serve(): Promise<void> {
   const { CHECK_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-check.js');
   CHECK_TIMING_DEFAULTS.periodMs = CHECK_PERIOD_MS;
   CHECK_TIMING_DEFAULTS.confirmMs = CHECK_CONFIRM_MS;
+  const { RECREATION_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-recreation.js');
+  RECREATION_TIMING_DEFAULTS.waitMs = RECREATE_WAIT_MS;
   await import('../../packages/server/src/index.js');
 }
 

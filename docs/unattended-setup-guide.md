@@ -120,10 +120,17 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "managed_worker_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered (`reason: "repository-not-registered"`). Logged once until that changes |
 | `event: "managed_timer_recreated"` | A deleted timer of the config was created again. To stop a timer, remove it from the config and restart |
 | `event: "managed_timer_recreate_failed"` | A timer of the config could not be created; `reason` says why. Logged once per change of reason |
+| `event: "managed_session_recreated"` | Someone had deleted a session of the config, and the server created it again (`decision: "recreate"`, a new conversation with `prompts.onCreate`) or took over another session on its branch (`decision: "adopt"`). `decision: "create"` is the first creation of an entry that the server start could not complete. To keep one stopped, pause it; to remove it, remove it from the config, restart the server, then delete it |
+| `event: "managed_session_recreate_gave_up"` | It stays deleted: it had already been created twice in 24 hours (only creations that made a session count). The server tries again once 24 hours have passed since the first of the two |
+| `event: "managed_session_recreate_failed"` | It stays deleted for now: a creation made nothing (`errorName`). The server tries again after 1, 5 and 15 minutes, then every hour. Logged once per change of reason |
+| `event: "managed_session_recreate_blocked"` | It stays deleted for now: something is in the way, and `reason` says what. The server tries again after 1, 5 and 15 minutes, then every hour. Logged once per change of reason |
+| `event: "managed_session_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered |
+| `event: "managed_child_message_failed"` | A child session was linked to its parent's new session but could not be told |
+| `event: "managed_child_link_not_updated"` | A child session still names another parent than its parent's new session; its reports may not arrive |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
-`close_session`, `remove_worktree` and `pause_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file **and then** delete or pause it in the UI.
+`close_session`, `remove_worktree` and `pause_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as for about a minute after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file, restart the server (which reads the file only at start-up), **and then** delete or pause it in the UI.
 
 The log does not show an agent that runs without getting anywhere. For a job that repeats, let the agent send a sign to a place outside the server each time it has finished, and raise an alarm when the sign stays away.
 

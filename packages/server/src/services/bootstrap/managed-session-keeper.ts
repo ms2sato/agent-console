@@ -38,11 +38,29 @@ export const KEEPER_TIMING_DEFAULTS: KeeperTiming = {
   maxStarts: 3,
 };
 
-/** One entry of the config whose session the pass found or made. */
-export interface ManagedSessionRecord {
+/** One session or child entry of the config, as the pass left it. */
+export interface PassRecord {
   key: string;
-  sessionId: string;
+  /** Absent when the pass ended without a session for the entry (a failed read, a deferred or failed entry). */
+  sessionId?: string;
   onRestart?: string;
+  /** Where the session's files are. Never logged. */
+  folder?: string;
+}
+
+/** A record of an entry that has a session. */
+export interface ManagedSessionRecord extends PassRecord {
+  sessionId: string;
+}
+
+/** A record as the keeper holds it: it outlives its session. */
+export interface KeptRecord extends PassRecord {
+  /** The entry has no session: it was deleted, or the pass ended without one. */
+  gone: boolean;
+  /** A child whose parent link could not be pointed at the parent's new session. */
+  parentLinkNotUpdated: boolean;
+  /** Creating the deleted session again is given up for now. */
+  sessionGaveUp: boolean;
 }
 
 /** Whether the keeper may start a worker's terminal right now. */
@@ -109,9 +127,11 @@ interface Series {
   generation: number;
 }
 
-interface Entry extends ManagedSessionRecord {
+interface Entry extends KeptRecord {
   workers: Map<string, Series>;
   recreation: WorkerRecreation;
+  /** Sessions a failed creation left behind, and their exits (latest per worker), until one is taken. */
+  leftover?: { sessionIds: ReadonlySet<string>; exits: Map<string, UnexpectedAgentExit> };
 }
 
 interface Target {
@@ -120,8 +140,20 @@ interface Target {
   series: Series;
 }
 
+/** A record whose entry has a session now. */
+export type HeldRecord = KeptRecord & { sessionId: string };
+
+export function holdsSession(record: KeptRecord): record is HeldRecord {
+  return !record.gone && record.sessionId !== undefined;
+}
+
 export class ManagedSessionKeeper {
+  /** By entry key, in the pass's order: a parent before its children. */
   private readonly entries = new Map<string, Entry>();
+  private readonly goneListeners: Array<(record: KeptRecord) => void> = [];
+  /** While a session is being created: exits of sessions no record has yet, the latest per worker. */
+  private held: Map<string, UnexpectedAgentExit> | null = null;
+  private recreationQueued = false;
   private readonly timing: KeeperTiming;
   private readonly logger: NonNullable<ManagedSessionKeeperDeps['logger']>;
   private queue: Promise<void> = Promise.resolve();
@@ -131,22 +163,36 @@ export class ManagedSessionKeeper {
   private readonly stopListeners: Array<() => void> = [];
 
   constructor(
-    records: readonly ManagedSessionRecord[],
+    records: readonly PassRecord[],
     private readonly deps: ManagedSessionKeeperDeps,
     timing: Partial<KeeperTiming> = {},
   ) {
     for (const record of records) {
-      this.entries.set(record.sessionId, { ...record, workers: new Map(), recreation: { count: 0, gaveUp: null } });
+      this.entries.set(record.key, {
+        ...record,
+        gone: record.sessionId === undefined,
+        parentLinkNotUpdated: false,
+        sessionGaveUp: false,
+        workers: new Map(),
+        recreation: { count: 0, gaveUp: null },
+      });
     }
     this.timing = { ...KEEPER_TIMING_DEFAULTS, ...timing };
     this.logger = deps.logger ?? defaultLogger;
   }
 
   /** An unexpected exit of a terminal agent. A session with no record is not touched. */
-  handleExit({ sessionId, workerId, exit }: UnexpectedAgentExit): void {
+  handleExit(event: UnexpectedAgentExit): void {
+    const { sessionId, workerId, exit } = event;
     if (this.stopped) return;
-    const entry = this.entries.get(sessionId);
-    if (entry === undefined) return;
+    const entry = this.bySession(sessionId);
+    if (entry === undefined) {
+      this.held?.set(`${sessionId}/${workerId}`, event);
+      for (const { leftover } of this.entries.values()) {
+        if (leftover?.sessionIds.has(sessionId)) leftover.exits.set(`${sessionId}/${workerId}`, event);
+      }
+      return;
+    }
     let series = entry.workers.get(workerId);
     if (series === undefined) {
       series = {
@@ -171,7 +217,7 @@ export class ManagedSessionKeeper {
 
   /** A pause: no start that is waiting is made, and it is set aside. The count of a series is kept. */
   pauseSession(sessionId: string): void {
-    for (const series of this.entries.get(sessionId)?.workers.values() ?? []) {
+    for (const series of this.bySession(sessionId)?.workers.values() ?? []) {
       const waiting = series.timer !== undefined || series.busy;
       // Read before the cancel, which clears it: a second suspend keeps what the first one set aside.
       const kept = series.pending ?? (waiting ? series.due : undefined) ?? series.aside;
@@ -187,7 +233,7 @@ export class ManagedSessionKeeper {
    * and a give-up. After a resume the worker has a terminal, which ends the series when the delay is over.
    */
   resumeSession(sessionId: string): void {
-    const entry = this.entries.get(sessionId);
+    const entry = this.bySession(sessionId);
     if (this.stopped || entry === undefined) return;
     for (const [workerId, series] of entry.workers) {
       const exit = series.aside;
@@ -197,17 +243,81 @@ export class ManagedSessionKeeper {
     }
   }
 
-  /** The session was deleted: cancel and drop its record. */
+  /**
+   * The session was deleted: cancel what waits for it and forget the session. The record stays, marked
+   * gone, until a session takes its place.
+   */
   forgetSession(sessionId: string): void {
-    const entry = this.entries.get(sessionId);
+    const entry = this.bySession(sessionId);
     if (entry === undefined) return;
     for (const series of entry.workers.values()) this.cancel(series);
-    this.entries.delete(sessionId);
-    this.logger.debug({ key: entry.key, sessionId }, 'Managed session record dropped');
+    entry.gone = true;
+    this.logger.debug({ key: entry.key, sessionId }, 'Managed session is gone');
+    for (const listener of this.goneListeners) listener(entry);
   }
 
-  records(): ManagedSessionRecord[] {
+  /** Call `listener` for each record that is marked gone. */
+  onSessionGone(listener: (record: KeptRecord) => void): void {
+    this.goneListeners.push(listener);
+  }
+
+  /**
+   * The entry has a session again. What belonged to the old one is dropped, and an exit of the new one
+   * that arrived before this call, during a creation or for a session a failed one left behind, is judged
+   * now, with the values read when it ended.
+   */
+  takeSession(key: string, sessionId: string): void {
+    const entry = this.entries.get(key);
+    if (entry === undefined) return;
+    for (const series of entry.workers.values()) this.cancel(series);
+    entry.workers = new Map();
+    entry.recreation = { count: 0, gaveUp: null };
+    entry.sessionId = sessionId;
+    entry.folder = undefined;
+    entry.gone = false;
+    entry.parentLinkNotUpdated = false;
+    entry.sessionGaveUp = false;
+    const waiting = new Map([...(entry.leftover?.exits ?? []), ...(this.held ?? [])]);
+    entry.leftover = undefined;
+    for (const [id, event] of waiting) {
+      if (event.sessionId !== sessionId) continue;
+      this.held?.delete(id);
+      this.handleExit(event);
+    }
+  }
+
+  /**
+   * A creation of the entry failed and left these sessions behind: keep their exits, those held so far
+   * and later ones, until the entry takes a session. To be called inside `holdingExits`.
+   */
+  leaveSessions(key: string, sessionIds: readonly string[]): void {
+    const entry = this.entries.get(key);
+    if (entry === undefined || this.stopped) return;
+    const left = new Set(sessionIds);
+    const exits = new Map([...(this.held ?? [])].filter(([, event]) => left.has(event.sessionId)));
+    entry.leftover = { sessionIds: left, exits };
+  }
+
+  /** Run `create`, keeping the exits of sessions that have no record until it ends. */
+  async holdingExits<T>(create: () => Promise<T>): Promise<T> {
+    this.held = new Map();
+    try {
+      return await create();
+    } finally {
+      this.held = null;
+    }
+  }
+
+  record(key: string): KeptRecord | undefined {
+    return this.entries.get(key);
+  }
+
+  records(): KeptRecord[] {
     return [...this.entries.values()];
+  }
+
+  get isStopped(): boolean {
+    return this.stopped;
   }
 
   /** The limit and the window of a series, shared by both kinds of series. */
@@ -216,26 +326,27 @@ export class ManagedSessionKeeper {
   }
 
   recreationOf(sessionId: string): WorkerRecreation | undefined {
-    return this.entries.get(sessionId)?.recreation;
+    return this.bySession(sessionId)?.recreation;
   }
 
   /** Drop the exit series of workers the session no longer has. */
   dropMissingWorkers(sessionId: string, present: ReadonlySet<string>): void {
-    for (const [workerId, series] of this.entries.get(sessionId)?.workers ?? []) {
+    const workers = this.bySession(sessionId)?.workers;
+    for (const [workerId, series] of workers ?? []) {
       if (present.has(workerId)) continue;
       this.cancel(series);
-      this.entries.get(sessionId)?.workers.delete(workerId);
+      workers?.delete(workerId);
     }
   }
 
   /**
    * Run one repair of a session in the queue. A session whose repair is already waiting or running is not
-   * queued again. `current` turns false when the keeper stops or the record is dropped.
+   * queued again. `current` turns false when the keeper stops or the session is gone.
    */
   enqueue(sessionId: string, task: (current: () => boolean) => Promise<void>): void {
-    const entry = this.entries.get(sessionId);
+    const entry = this.bySession(sessionId);
     if (this.stopped || entry === undefined || this.repairing.has(sessionId)) return;
-    const current = (): boolean => !this.stopped && this.entries.get(sessionId) === entry;
+    const current = (): boolean => !this.stopped && !entry.gone && entry.sessionId === sessionId;
     this.repairing.add(sessionId);
     this.queue = this.queue.then(async () => {
       try {
@@ -251,6 +362,26 @@ export class ManagedSessionKeeper {
     });
   }
 
+  /**
+   * Run one pass over the records that are gone in the queue. A pass that has not begun yet covers a
+   * second request.
+   */
+  enqueueRecreation(task: () => Promise<void>): void {
+    if (this.stopped || this.recreationQueued) return;
+    this.recreationQueued = true;
+    this.queue = this.queue.then(async () => {
+      this.recreationQueued = false;
+      try {
+        if (!this.stopped) await task();
+      } catch (error) {
+        this.logger.warn(
+          { errorName: error instanceof Error ? error.name : 'unknown' },
+          'Creating managed sessions again failed unexpectedly',
+        );
+      }
+    });
+  }
+
   /** Call `listener` when the keeper stops. */
   onStop(listener: () => void): void {
     this.stopListeners.push(listener);
@@ -262,17 +393,19 @@ export class ManagedSessionKeeper {
     for (const listener of this.stopListeners) listener();
     for (const entry of this.entries.values()) {
       for (const series of entry.workers.values()) this.cancel(series);
+      entry.leftover = undefined;
     }
   }
 
-  /** Whether the config declares the session. False for a deleted one: its record is dropped. */
+  /** Whether an entry of the config holds the session. False for a deleted one. */
   isManagedSession(sessionId: string): boolean {
-    return this.entries.has(sessionId);
+    return this.bySession(sessionId) !== undefined;
   }
 
   getEntryState(sessionId: string): ManagedEntryState | undefined {
-    const entry = this.entries.get(sessionId);
+    const entry = this.records().find((record) => record.sessionId === sessionId) as Entry | undefined;
     if (entry === undefined) return undefined;
+    if (entry.gone) return entry.sessionGaveUp ? { state: 'gave-up', reason: 'limit' } : { state: 'restoring' };
     const workers = [...entry.workers.values()];
     const reason = entry.recreation.gaveUp ?? workers.find((series) => series.gaveUp !== null)?.gaveUp;
     if (reason) return { state: 'gave-up', reason };
@@ -284,6 +417,14 @@ export class ManagedSessionKeeper {
   /** @internal Exported for testing. Resolves when the queued starts have run. */
   whenIdle(): Promise<void> {
     return this.queue;
+  }
+
+  /** The record whose session this is; none for a session that is gone. */
+  private bySession(sessionId: string): Entry | undefined {
+    for (const entry of this.entries.values()) {
+      if (!entry.gone && entry.sessionId === sessionId) return entry;
+    }
+    return undefined;
   }
 
   private cancel(series: Series): void {
@@ -378,14 +519,16 @@ export class ManagedSessionKeeper {
   /** Start the worker if it may be. True when it has to be tried again. */
   private async start(target: Target, exit: AgentExit, current: () => boolean): Promise<boolean> {
     const { entry, workerId, series } = target;
-    const state = this.deps.sessions.managedStartState(entry.sessionId, workerId);
+    const { sessionId } = entry;
+    if (sessionId === undefined) return false;
+    const state = this.deps.sessions.managedStartState(sessionId, workerId);
     switch (state) {
       case 'not-now':
         return true;
       case 'session-not-loaded': {
         // Not retried while the row is there: whatever loads the session again starts its workers itself.
-        const exists = await this.deps.sessions.sessionExists(entry.sessionId);
-        if (!exists && current()) this.forgetSession(entry.sessionId);
+        const exists = await this.deps.sessions.sessionExists(sessionId);
+        if (!exists && current()) this.forgetSession(sessionId);
         return false;
       }
       case 'running':
@@ -402,7 +545,7 @@ export class ManagedSessionKeeper {
 
     let result: RestoreWorkerResult;
     try {
-      result = await this.deps.sessions.restoreWorker(entry.sessionId, workerId);
+      result = await this.deps.sessions.restoreWorker(sessionId, workerId);
     } catch (error) {
       // Taken by a pause, a deletion or the server's shutdown since the check: not an attempt.
       if (
@@ -437,7 +580,7 @@ export class ManagedSessionKeeper {
       { event: 'agent_worker_relaunched', ...this.ids(target), attempt: series.count, exitCode: exit.exitCode },
       'Agent worker started again',
     );
-    await this.sendRestartNotice(entry.sessionId, workerId, 'agent-relaunch', result.initialPromptAttached);
+    await this.sendRestartNotice(sessionId, workerId, 'agent-relaunch', result.initialPromptAttached);
     return false;
   }
 
@@ -457,7 +600,7 @@ export class ManagedSessionKeeper {
     cause: Exclude<RestartNoticeCause, 'server-restart'>,
     initialPromptAttached: boolean,
   ): Promise<void> {
-    const entry = this.entries.get(sessionId);
+    const entry = this.bySession(sessionId);
     const prompt = entry?.onRestart;
     if (entry === undefined || prompt === undefined || prompt.trim() === '') return;
     const log = (outcome: 'sent' | 'queued' | 'skipped' | 'failed'): void => {
@@ -472,7 +615,7 @@ export class ManagedSessionKeeper {
     let typed = false;
     try {
       const delivered = await this.deps.notices.deliverRestartNotice(
-        entry.sessionId,
+        sessionId,
         workerId,
         entry.key,
         prompt,
@@ -493,7 +636,7 @@ export class ManagedSessionKeeper {
     }
   }
 
-  private ids({ entry, workerId }: Target): { key: string; sessionId: string; workerId: string } {
+  private ids({ entry, workerId }: Target): { key: string; sessionId: string | undefined; workerId: string } {
     return { key: entry.key, sessionId: entry.sessionId, workerId };
   }
 }
