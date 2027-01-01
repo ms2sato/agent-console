@@ -20,6 +20,8 @@ export const STARTUP_QUESTION_PATTERNS: string[] = [
  * Claude Code specific asking patterns for activity detection
  * These patterns indicate when Claude is waiting for user input
  */
+// A pattern must match something only a dialog draws.
+// A sentence that an answer can contain is not a pattern.
 const ASKING_PATTERNS: string[] = [
   // Selection menu footer (most reliable - appears on all permission prompts)
   // Both footer orders are matched.
@@ -33,16 +35,6 @@ const ASKING_PATTERNS: string[] = [
   // Bash command confirmation footer (different format from general prompts)
   // Matches "Esc to cancel · Tab to add additional instructions"
   'Esc to cancel.*Tab to add',
-
-  // Permission prompts - Claude Code style
-  'Do you want to.*\\?', // "Do you want to create/edit/run..." prompts
-  '\\[y\\].*\\[n\\]', // Yes/No selection
-  '\\[a\\].*always', // Always allow option
-  'Allow.*\\?', // "Allow X?" prompts
-
-  // AskUserQuestion patterns
-  '\\[A\\].*\\[B\\]', // A/B selection
-  '\\[1\\].*\\[2\\]', // Numbered selection
 
   // Numbered selection menu with cursor indicator (permission prompts)
   '❯\\s+\\d+\\.\\s', // "❯ 1. Yes" style selection menu
