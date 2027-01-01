@@ -829,11 +829,11 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
           await waitFor(() => expect(screen.getByRole('tab', { name: newName })).toBeTruthy());
 
           // The LAST scroll-into-view of the selected tab happened after edit mode ended.
+          // It comes from an effect, which may not have run when the input is gone.
           const viewerWrapper = wrapperOf('File Viewer');
-          const viewerCalls = calls.filter((c) => c.el === viewerWrapper);
-          expect(viewerCalls.length).toBeGreaterThan(0);
-          const last = viewerCalls[viewerCalls.length - 1];
-          expect(last.editing).toBe(false);
+          const viewerCalls = () => calls.filter((c) => c.el === viewerWrapper);
+          await waitFor(() => expect(viewerCalls().at(-1)?.editing).toBe(false));
+          const last = viewerCalls().at(-1)!;
           expect(last.options).toEqual(NEAREST);
           // And it is the very last scroll call of any element.
           expect(calls[calls.length - 1]).toBe(last);

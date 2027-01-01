@@ -579,7 +579,9 @@ describe('ConversationCarryOver', () => {
     await seedConversation();
     const size = 24 * 1024 * 1024;
     const line = transcriptLine(ID, { message: { role: 'user', content: 'x'.repeat(1024 * 1024) } }) + '\n';
-    await homes.write(FROM, transcriptPathOf(ID), line.repeat(24));
+    // Small entries last: the check after the copy reads the last 20 entries
+    // line by line in the shell, which for entries this large outlasts any limit here.
+    await homes.write(FROM, transcriptPathOf(ID), line.repeat(24) + `${transcriptLine(ID)}\n`.repeat(20));
     const binary = new Uint8Array([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]);
     const binaryPath = `file-history/${ID}/binary@v1`;
     await Bun.write(path.join(homes.homeOf(FROM), binaryPath), binary);
