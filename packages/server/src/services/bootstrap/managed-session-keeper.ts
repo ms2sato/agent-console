@@ -8,7 +8,7 @@
  */
 import { createLogger } from '../../lib/logger.js';
 import { toDeliveryStatus } from '../../lib/notification-delivery-status.js';
-import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import { ServerStoppingError, SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import type { AgentExit } from '../worker-manager.js';
 import type { RestoreWorkerResult } from '../session-manager.js';
 import type { UnexpectedAgentExit } from './agent-exit-relay.js';
@@ -144,7 +144,7 @@ export class ManagedSessionKeeper {
       series.pending = exit;
       return;
     }
-    this.apply({ entry, workerId, series }, exit);
+    this.arrive({ entry, workerId, series }, exit);
   }
 
   /** A pause: no start that is waiting is made, and it is set aside. The count of a series is kept. */
@@ -153,14 +153,16 @@ export class ManagedSessionKeeper {
       const waiting = series.timer !== undefined || series.busy;
       // Read before the cancel, which clears it: a second suspend keeps what the first one set aside.
       const kept = series.pending ?? (waiting ? series.due : undefined) ?? series.aside;
+      // An exit still waiting behind a start has arrived all the same.
+      if (series.pending !== undefined) this.startOverIfStable(series, series.pending);
       this.cancel(series);
       series.aside = kept;
     }
   }
 
   /**
-   * The session was resumed, or a pause of it failed: judge each set-aside exit again. After a resume the
-   * worker has a terminal, which ends the series when the delay is over.
+   * The session was resumed, or a pause of it failed: judge each set-aside exit again, keeping the count
+   * and a give-up. After a resume the worker has a terminal, which ends the series when the delay is over.
    */
   resumeSession(sessionId: string): void {
     const entry = this.entries.get(sessionId);
@@ -215,15 +217,23 @@ export class ManagedSessionKeeper {
     series.generation += 1;
   }
 
+  /** What an exit does once, when it arrives, and not each time it is judged. */
+  private startOverIfStable(series: Series, exit: AgentExit): void {
+    if (exit.uptimeMs < this.timing.stableUptimeMs) return;
+    series.count = 0;
+    series.gaveUp = null;
+  }
+
+  private arrive(target: Target, exit: AgentExit): void {
+    this.startOverIfStable(target.series, exit);
+    this.apply(target, exit);
+  }
+
   /** Decide what one exit means. A newer exit replaces a start that is still waiting. */
   private apply(target: Target, exit: AgentExit): void {
     const { series } = target;
     clearTimeout(series.timer);
     series.timer = undefined;
-    if (exit.uptimeMs >= this.timing.stableUptimeMs) {
-      series.count = 0;
-      series.gaveUp = null;
-    }
     if (exit.lastHumanInputAt !== null && exit.exitedAt - exit.lastHumanInputAt <= HUMAN_INPUT_WINDOW_MS) {
       this.logger.info(
         { event: 'agent_worker_relaunch_skipped', ...this.ids(target), exitCode: exit.exitCode, reason: 'recent-input' },
@@ -283,7 +293,7 @@ export class ManagedSessionKeeper {
     series.busy = false;
     const newer = series.pending;
     series.pending = undefined;
-    if (newer !== undefined) this.apply(target, newer);
+    if (newer !== undefined) this.arrive(target, newer);
     else if (again) this.schedule(target, exit);
   }
 
@@ -316,8 +326,14 @@ export class ManagedSessionKeeper {
     try {
       result = await this.deps.sessions.restoreWorker(entry.sessionId, workerId);
     } catch (error) {
-      // Taken by a pause or a deletion since the check: not an attempt.
-      if (error instanceof SessionPausingError || error instanceof SessionDeletingError) return true;
+      // Taken by a pause, a deletion or the server's shutdown since the check: not an attempt.
+      if (
+        error instanceof SessionPausingError ||
+        error instanceof SessionDeletingError ||
+        error instanceof ServerStoppingError
+      ) {
+        return true;
+      }
       this.logger.warn(
         { ...this.ids(target), errorName: error instanceof Error ? error.name : 'unknown' },
         'Starting a managed agent worker failed',

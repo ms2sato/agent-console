@@ -1,4 +1,3 @@
-import { createRestartNotices } from '../bootstrap/session-ports.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime } from 'bun:test';
 import * as fs from 'fs';
 import * as fsPromises from 'fs/promises';
@@ -6,6 +5,7 @@ import type { Worker } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { createRestartNotices } from '../bootstrap/session-ports.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
 import {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
-import { SessionDeletingError, SessionPausingError } from '../../../lib/errors.js';
+import { ServerStoppingError, SessionDeletingError, SessionPausingError } from '../../../lib/errors.js';
 import type { WorkerNotificationResult } from '../../session-manager.js';
 import type { RestoreWorkerResult } from '../../session-manager.js';
 import type { AgentExit } from '../../worker-manager.js';
@@ -301,7 +301,7 @@ describe('ManagedSessionKeeper: what holds a session', () => {
     expect(h.lines).toHaveLength(1);
   });
 
-  it.each([SessionPausingError, SessionDeletingError])('does not count %p and logs no error', async (ErrorClass) => {
+  it.each([SessionPausingError, SessionDeletingError, ServerStoppingError])('does not count %p and logs no error', async (ErrorClass) => {
     const h = harness();
     h.world.restore = async () => Promise.reject(new ErrorClass('s1'));
     h.die();
@@ -415,6 +415,74 @@ describe('ManagedSessionKeeper: what holds a session', () => {
       await h.pass(10 * MINUTE);
       expect(h.restores).toHaveLength(2);
       expect(h.events('agent_worker_relaunched').at(-1)).toMatchObject({ exitCode: 1, attempt: 2 });
+    });
+  });
+
+  describe('the count across a pause', () => {
+    const attempts = (h: ReturnType<typeof harness>) => h.events('agent_worker_relaunched').map((line) => line.attempt);
+    const failed: RestoreWorkerResult = { success: false, errorCode: 'ACTIVATION_FAILED', message: '' };
+
+    it('keeps the failed starts of an exit that is judged again at the resume', async () => {
+      const h = harness();
+      h.world.restore = async () => failed;
+      h.die({ uptimeMs: 10 * MINUTE });
+      await h.pass(5 * SECOND);
+      await h.pass(30 * SECOND);
+      h.keeper.pauseSession('s1');
+      h.keeper.resumeSession('s1');
+      h.world.restore = async () => restored();
+      await h.pass(2 * MINUTE);
+
+      expect(h.restores).toHaveLength(3);
+      expect(attempts(h)).toEqual([3]);
+    });
+
+    it('allows exactly two more starts after one failed start, a pause and a resume', async () => {
+      const h = harness();
+      h.world.restore = async () => failed;
+      h.die({ uptimeMs: 10 * MINUTE });
+      await h.pass(5 * SECOND);
+      h.keeper.pauseSession('s1');
+      h.keeper.resumeSession('s1');
+      for (let i = 0; i < 10; i += 1) await h.pass(2 * MINUTE);
+
+      expect(h.restores).toHaveLength(3);
+      expect(h.events('agent_worker_relaunch_gave_up')).toEqual([expect.objectContaining({ attempts: 3 })]);
+    });
+
+    /** One start made, the next one in flight, and a long-lived exit waiting behind it. */
+    async function stableExitBehindAStart() {
+      const h = harness();
+      h.die();
+      await h.pass(5 * SECOND);
+      const held = Promise.withResolvers<RestoreWorkerResult>();
+      h.world.restore = () => held.promise;
+      h.die();
+      jest.advanceTimersByTime(30 * SECOND);
+      await Promise.resolve();
+      h.die({ uptimeMs: 10 * MINUTE });
+      const settle = async (result: RestoreWorkerResult) => {
+        held.resolve(result);
+        await h.keeper.whenIdle();
+        h.world.restore = async () => restored();
+      };
+      return { h, settle };
+    }
+
+    it('starts a new series for a long-lived exit handled after a start', async () => {
+      const { h, settle } = await stableExitBehindAStart();
+      await settle(restored());
+      await h.pass(5 * SECOND);
+      expect(attempts(h)).toEqual([1, 2, 1]);
+    });
+
+    it('starts a new series for a long-lived exit that a pause set aside before it was handled', async () => {
+      const { h, settle } = await stableExitBehindAStart();
+      h.keeper.pauseSession('s1');
+      await settle(failed);
+      h.keeper.resumeSession('s1');
+      await h.pass(5 * SECOND);
+      expect(attempts(h)).toEqual([1, 1]);
     });
   });
 

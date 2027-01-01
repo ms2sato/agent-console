@@ -437,10 +437,11 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
         received: notices(watch.sessionId),
       });
     }
-    check(await staysDown(watch, await endAgent(watch)), '9: the fourth end leaves it down');
+    const fourthPid = await endAgent(watch);
+    check(await staysDown(watch, fourthPid), '9: the fourth end leaves it down');
     await json('POST', `/api/sessions/${watch.sessionId}/workers/${watch.workerId}/restart`, { continueConversation: true });
-    await waitFor('the agent started by hand', async () => (await activated(watch)) === true, 30_000);
-    await Bun.sleep(1000);
+    // The route answers before the new stub has recorded its pid; the next end must not use the old one.
+    check(await startedAgain(watch, fourthPid), '9: the agent started by hand has a new pid');
     check(await staysDown(watch, await endAgent(watch)), '9: and so does the next end, after a start by hand');
     check(notices(watch.sessionId) === 3, '9: no further restart prompt was sent', { received: notices(watch.sessionId) });
 

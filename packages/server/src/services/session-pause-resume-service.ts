@@ -32,6 +32,7 @@ import {
   SessionFolderUnavailableError,
   SessionOrphanedError,
   SessionStartFailedError,
+  ServerStoppingError,
 } from '../lib/errors.js';
 import { TemplateExpansionError } from '../lib/template.js';
 import type { FolderChecker } from '../lib/folder-check.js';
@@ -592,7 +593,11 @@ export class SessionPauseResumeService {
       }
     } catch (err) {
       // PTY activation failed - clean up and throw
-      logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
+      if (err instanceof ServerStoppingError) {
+        logger.info({ sessionId: id }, 'Session not resumed: the server is shutting down');
+      } else {
+        logger.error({ sessionId: id, err }, 'Failed to activate PTY workers during session resume');
+      }
 
       await this.rollBackResume(
         internalSession,

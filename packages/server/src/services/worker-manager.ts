@@ -53,7 +53,7 @@ import { unknownConversationExistence, type AskConversationExistence } from './a
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
-import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError, ServerStoppingError } from '../lib/errors.js';
 import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
 import { startupQuestionPatternsFor } from './agents/startup-question-patterns.js';
@@ -437,9 +437,9 @@ export class WorkerManager {
     /** Test seam for the pre-spawn cwd existence check. Defaults to the real implementation. */
     private assertSpawnCwdFn: typeof assertSpawnCwdExists = assertSpawnCwdExists,
     /**
-     * The error to refuse a spawn with when the captured session was deleted, is pausing or was replaced while
-     * activation was parked on its awaits (null when the spawn may proceed). Read synchronously right before
-     * `spawnPty`.
+     * The error to refuse a spawn with when the server is stopping, or the captured session was deleted, is
+     * pausing or was replaced while activation was parked on its awaits (null when the spawn may proceed).
+     * Read synchronously right before `spawnPty`.
      */
     private getSpawnRefusal?: (sessionId: string, session: InternalSession) => Error | null,
     /** Whether a conversation exists on the agent's side. Defaults to "unknown", which changes nothing. */
@@ -1278,7 +1278,8 @@ export class WorkerManager {
         if (
           err instanceof ActivationSupersededError ||
           err instanceof SessionDeletingError ||
-          err instanceof SessionPausingError
+          err instanceof SessionPausingError ||
+          err instanceof ServerStoppingError
         ) {
           throw err;
         }
@@ -1525,6 +1526,10 @@ export class WorkerManager {
 
     const pty = worker.pty;
     const onExitDisposable = pty.onExit(async ({ exitCode, signal }) => {
+      // Read before any await below: the facts of the exit are those of this moment.
+      const exitedAt = Date.now();
+      const { activatedAt, lastHumanInputAt } =
+        worker.type === 'agent' ? worker : { activatedAt: null, lastHumanInputAt: null };
       const signalStr = signal !== undefined ? String(signal) : null;
       logger.info({ workerId: worker.id, pid: pty.pid, exitCode, signal: signalStr }, 'Worker exited');
 
@@ -1633,7 +1638,6 @@ export class WorkerManager {
 
       // Notify listeners about worker exit
       this.globalWorkerExitCallback?.(sessionId, worker.id, exitCode, 'unexpected');
-      const exitedAt = Date.now();
       this.globalPtyExitCallback?.(
         sessionId,
         worker.id,
@@ -1644,8 +1648,8 @@ export class WorkerManager {
               exitCode,
               signal: signalStr,
               exitedAt,
-              uptimeMs: exitedAt - (worker.activatedAt ?? exitedAt),
-              lastHumanInputAt: worker.lastHumanInputAt,
+              uptimeMs: exitedAt - (activatedAt ?? exitedAt),
+              lastHumanInputAt,
             }
           : undefined,
       );

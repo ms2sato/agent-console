@@ -25,7 +25,7 @@ import { createLogger, rootLogger } from '../lib/logger.js';
 import { crossSiteRefusal, CROSS_SITE_REFUSED_ERROR } from '../middleware/same-origin-guard.js';
 import { getServerPid } from '../lib/config.js';
 import { serverConfig } from '../lib/server-config.js';
-import { ForbiddenError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { ForbiddenError, ServerStoppingError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import { sendSessionsSync, createAppMessageHandler } from './app-handler.js';
 import { BufferedWebSocketSender } from './buffered-ws-sender.js';
 import { liveReadyState } from './socket-key.js';
@@ -1146,6 +1146,12 @@ export async function setupWebSocketRoutes(
             }
             if (err instanceof SessionPausingError) {
               refuseOpenedSocket(ws, 'Session is pausing', 'SESSION_PAUSED');
+              return;
+            }
+            if (err instanceof ServerStoppingError) {
+              // The worker has not ended: no exit message, and a close code the client reconnects after.
+              registry.removeWorkerConnection(sessionId, workerId, ws);
+              ws.close(WS_CLOSE_CODE.INTERNAL_ERROR, 'Server is shutting down');
               return;
             }
             logger.error({ sessionId, workerId, err }, 'Error restoring PTY worker');

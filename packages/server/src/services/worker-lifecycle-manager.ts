@@ -42,7 +42,7 @@ import { JOB_TYPES } from '../jobs/index.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
-import { ValidationError, SessionDeletingError, SessionPausingError, WorkerRestartInProgressError } from '../lib/errors.js';
+import { ValidationError, SessionDeletingError, SessionPausingError, ServerStoppingError, WorkerRestartInProgressError } from '../lib/errors.js';
 import { TemplateExpansionError } from '../lib/template.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import {
@@ -1883,8 +1883,12 @@ export class WorkerLifecycleManager {
     } catch (err) {
       // A restart or deletion took the worker over: not a failure, restoreWorker starts over.
       if (err instanceof ActivationSupersededError) throw err;
-      // The session is ending: surface the typed error so the caller can answer the socket accordingly.
-      if (err instanceof SessionDeletingError || err instanceof SessionPausingError) {
+      // The session or the server is ending: surface the typed error so the caller can answer the socket accordingly.
+      if (
+        err instanceof SessionDeletingError ||
+        err instanceof SessionPausingError ||
+        err instanceof ServerStoppingError
+      ) {
         throw err;
       }
       logger.error({ sessionId, workerId, err }, 'Failed to activate PTY for worker');

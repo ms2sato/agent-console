@@ -70,6 +70,7 @@ import {
   SessionDeletingError,
   SessionLifecycleBusyError,
   SessionPausingError,
+  ServerStoppingError,
   WorkerRestartInProgressError,
 } from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
@@ -771,6 +772,8 @@ export class SessionManager {
       (id) => embeddedAgentManager.getEmbeddedAgent(id),
       options.assertSpawnCwdFn,
       (id, session) => {
+        // No terminal is started once shutdown has begun: nothing would stop it or record it.
+        if (this.disposed) return new ServerStoppingError();
         if (this.isDeleting(id)) return new SessionDeletingError(id);
         if (this.isPausing(id)) return new SessionPausingError(id);
         // Neither marker is set, so the captured session can only have changed by a run that has already finished:

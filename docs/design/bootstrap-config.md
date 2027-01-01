@@ -183,13 +183,13 @@ A managed session is a session of a `sessions[]` or `children[]` entry. While th
 - One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand has no record and is never touched.
 - It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
 - The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
-- It stops first at shutdown: no pending delay fires and no start begins afterwards.
+- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal is spawned once shutdown has begun, including for a start that was already under way.
 - Work runs in one queue. A trigger for a worker that is already waiting or being started is merged into it.
 - A record whose session is deleted is dropped (info at most).
 
 ### The trigger and what is not started again
 
-The only trigger is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read before the worker's fields are reset.
+The only trigger is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read at the moment the terminal ends.
 
 Not started again automatically by the server:
 
@@ -210,7 +210,7 @@ A start that throws or fails gives no exit signal, so the keeper itself schedule
 ### Limits
 
 - Delays of 5 s, 30 s and 2 min before the first, second and third start of a series.
-- A series starts over when the ended terminal had been up 10 minutes or more.
+- A series starts over when the ended terminal had been up 10 minutes or more. This is decided once, when the exit arrives: judging it again after a pause keeps the count and a give-up.
 - When the third start fails or ends again, nothing more is tried: the state is `gave-up`. While given up, an exit after less than 10 minutes is left alone; one after 10 minutes or more starts a new series. A person starting the agent by hand changes nothing in this rule.
 - A start that fails (an error, or a result that is not success) counts. An answer that someone else had started the terminal, or that the session or worker is gone, ends the series: not counted, no give-up.
 - Delays, window and limit are constructor options for tests; there is no setting.

@@ -4,12 +4,12 @@
  * repository, because the stored row is the thing under test.
  */
 import { describe, it, expect, beforeEach, afterEach, mock, setSystemTime, spyOn } from 'bun:test';
-import { createRestartNotices } from '../bootstrap/session-ports.js';
 import type { UnexpectedAgentExit } from '../bootstrap/agent-exit-relay.js';
 import type { Session } from '@agent-console/shared';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
+import { createRestartNotices } from '../bootstrap/session-ports.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { defaultRepositoryLookup, makeRepositoryEnvLookup } from '../../__tests__/utils/repository-lookup-mock.js';
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
@@ -20,6 +20,8 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { rootLogger } from '../../lib/logger.js';
+import { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
+import type { AskConversationExistence } from '../agents/conversation-existence.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
 import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
@@ -56,6 +58,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
   async function createManager(
     provider = ptyFactory.provider,
     onUnexpectedAgentExit?: (event: UnexpectedAgentExit) => void,
+    options: { askConversationExistence?: AskConversationExistence } = {},
   ) {
     const module = (await import(`../session-manager.js?v=agent-exit-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
@@ -64,6 +67,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       db: getDatabase(),
       jobQueue,
       onUnexpectedAgentExit,
+      askConversationExistence: options.askConversationExistence,
       userMode: new SingleUserMode(provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
@@ -214,6 +218,117 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     });
   });
 
+  describe('the facts of an exit whose diagnostic is still being written', () => {
+    const START = new Date('2026-01-01T00:00:00.000Z').getTime();
+    afterEach(() => setSystemTime());
+
+    it('are those of the moment the terminal ended', async () => {
+      const exits: UnexpectedAgentExit[] = [];
+      setSystemTime(new Date(START));
+      const { manager, session, worker, pty } = await setup((event) => exits.push(event));
+      setSystemTime(new Date(START + 60_000));
+      manager.writeWorkerInput(session.id, worker.id, 'q');
+      setSystemTime(new Date(START + 89_900));
+
+      const flushing = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      const flush = spyOn(WorkerOutputFileManager.prototype, 'forceFlush').mockImplementation(async () => {
+        flushing.resolve();
+        await released.promise;
+      });
+      try {
+        const ended = pty.simulateExit(127);
+        await flushing.promise;
+        setSystemTime(new Date(START + 95_000));
+        manager.writeWorkerInput(session.id, worker.id, 'x');
+        released.resolve();
+        await ended;
+        await savesSettled(manager, session.id);
+      } finally {
+        flush.mockRestore();
+      }
+
+      expect(exits.map((event) => event.exit)).toEqual([
+        expect.objectContaining({ exitedAt: START + 89_900, uptimeMs: 89_900, lastHumanInputAt: START + 60_000 }),
+      ]);
+    });
+  });
+
+  describe('a start that is still under way when the server shuts down', () => {
+    it.each(['agent', 'terminal'] as const)('spawns no %s terminal after dispose, and logs no error', async (type) => {
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<'unknown'>();
+      let questions = 0;
+      const { manager } = await createManager(ptyFactory.provider, undefined, {
+        askConversationExistence: async () => {
+          questions += 1;
+          asked.resolve();
+          return answer.promise;
+        },
+      });
+      const session = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
+      const worker = type === 'agent'
+        ? session.workers.find((w) => w.type === 'agent')!
+        : (await manager.createWorker(session.id, { type: 'terminal' }))!;
+      await ptyFactory.instances.at(-1)!.simulateExit(1);
+      await savesSettled(manager, session.id);
+      const spawned = ptyFactory.instances.length;
+      const errorSpy = spyOn(rootLogger, 'error');
+
+      // The agent's start waits for the conversation question; a terminal asks nothing.
+      let restore: Promise<unknown>;
+      if (type === 'agent') {
+        restore = manager.restoreWorker(session.id, worker.id);
+        restore.catch(() => {});
+        await asked.promise;
+        manager.dispose();
+        answer.resolve('unknown');
+      } else {
+        manager.dispose();
+        restore = manager.restoreWorker(session.id, worker.id);
+      }
+
+      await expect(restore).rejects.toThrow('The server is shutting down');
+      expect(ptyFactory.instances).toHaveLength(spawned);
+      expect(questions).toBe(type === 'agent' ? 1 : 0);
+      expect(errorSpy).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+  });
+
+  it('a resume still under way at shutdown spawns nothing, logs no error and leaves the session paused', async () => {
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<'unknown'>();
+    const { manager } = await createManager(ptyFactory.provider, undefined, {
+      askConversationExistence: async () => {
+        asked.resolve();
+        return answer.promise;
+      },
+    });
+    const session = await manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'feature',
+      agentId: 'claude-code',
+    });
+    expect(await manager.pauseSession(session.id)).toBeTruthy();
+    const spawned = ptyFactory.instances.length;
+    const errorSpy = spyOn(rootLogger, 'error');
+
+    const resume = manager.resumeSession(session.id);
+    resume.catch(() => {});
+    await asked.promise;
+    manager.dispose();
+    answer.resolve('unknown');
+
+    await expect(resume).rejects.toThrow();
+    expect(ptyFactory.instances).toHaveLength(spawned);
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect((await sessionRow(session.id))?.paused_at).toEqual(expect.any(String));
+    errorSpy.mockRestore();
+  });
+
   describe('whether the server may act on a worker on its own', () => {
     it('a restart in flight and a conversion hold leave the save poll as it was, and refuse a start', async () => {
       const { manager, session, worker, pty } = await setup();
@@ -222,11 +337,28 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       await savesSettled(manager, session.id);
       expect(manager.managedStartState(session.id, worker.id)).toBe('startable');
 
-      const restart = spyOn(manager['workerLifecycleManager'], 'isRestartInFlight').mockReturnValue(true);
+      // A real restart, held where it saves the output it has just reset.
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const reset = WorkerOutputFileManager.prototype.resetWorkerOutput;
+      const held = spyOn(WorkerOutputFileManager.prototype, 'resetWorkerOutput').mockImplementation(
+        async function (this: WorkerOutputFileManager, ...args: Parameters<typeof reset>) {
+          reached.resolve();
+          await release.promise;
+          return reset.apply(this, args);
+        },
+      );
+      const restart = manager.restartAgentWorker(session.id, worker.id, 'continue');
+      await reached.promise;
       expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
       expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
-      restart.mockRestore();
+      release.resolve();
+      await restart;
+      held.mockRestore();
+      expect(manager.managedStartState(session.id, worker.id)).toBe('running');
 
+      await ptyFactory.instances.at(-1)!.simulateExit(1);
+      await savesSettled(manager, session.id);
       Object.assign(manager, { conversionHolds: { isHeld: () => true, dispose: () => {} } });
       expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
       expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
