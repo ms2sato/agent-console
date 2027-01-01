@@ -137,7 +137,8 @@ The log does not show an agent that runs without getting anywhere. For a job tha
 ## 5. Restart, backup and restore
 
 - Stop the server normally whenever you can.
-- Take a copy of the data directory while the server is stopped.
+- Take a copy of the data directory while the server is stopped and no other program has its database open, and copy all of it (`data.db` may have `-wal`, `-shm` or `-journal` files beside it). To put a copy back, the same applies, and side files left from before must go first: [restoring a backup](multi-user-setup-guide.md#restoring-a-backup).
+- While the server is stopped, do not open its database under another account, not even to read: that can leave files the server cannot write, and it then does not start ([other processes](multi-user-setup-guide.md#other-processes)).
 - Keep the worktrees and the data directory together. A session whose folder is not visible at start is paused, not deleted; attach the folder and resume it.
 - After starting from a copy in a new container or on a new machine, process ids stored in the copy are ignored.
 
