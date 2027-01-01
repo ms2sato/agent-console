@@ -192,6 +192,7 @@ describe('shared index exports', () => {
       'addWorkerToSession',
       'manageDefinitions',
       'restart',
+      'restartOne',
       'setWorkerParameters',
       'decideMcpServerPermissions',
     ]);

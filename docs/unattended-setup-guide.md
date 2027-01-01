@@ -134,6 +134,17 @@ Write the server's log to a place where a pattern can raise an alarm.
 
 The log does not show an agent that runs without getting anywhere. For a job that repeats, let the agent send a sign to a place outside the server each time it has finished, and raise an alarm when the sign stays away.
 
+### An agent that is stuck
+
+When a child agent's process is alive but makes no progress, its parent session (or the repository's designated Orchestrator) can restart it with the MCP tool `restart_agent`. It continues its conversation if it had one; if it was still at its first prompt, send that again. It does not help in these cases:
+
+- The agent is showing a question. The restart is refused; a person answers in the UI.
+- The agent had its first prompt typed but had written no conversation yet. It starts fresh, without that prompt; send it again.
+- A message sent to it shortly before the restart may not have been processed: send again what matters.
+- The server does not confirm that the old process ended, and a restart does not reset a start that the server had given up on.
+
+The full list is in [the design](design/session-worker-design.md#restarting-one-other-sessions-agent-restart_agent).
+
 ## 5. Restart, backup and restore
 
 - Stop the server normally whenever you can.

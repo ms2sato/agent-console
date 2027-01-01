@@ -3741,6 +3741,11 @@ export class SessionManager {
     return this.workerLifecycleManager.getCurrentOutputOffset(sessionId, workerId);
   }
 
+  /** Whether a restart of the worker is in flight, so that another one would be refused. */
+  isWorkerRestartInFlight(sessionId: string, workerId: string): boolean {
+    return this.workerLifecycleManager.isRestartInFlight(sessionId, workerId);
+  }
+
   /** Restart an agent worker, optionally changing agent or branch. */
   async restartAgentWorker(
     sessionId: string,

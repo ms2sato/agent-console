@@ -37,6 +37,11 @@ describe('MCP_AGENT_OPERATIONS', () => {
     expect(MCP_AGENT_OPERATIONS.restart).toEqual({ exposed: true, via: 'restart_all_agents' });
   });
 
+  it("exposes 'restartOne' via restart_agent, a registered tool", async () => {
+    expect(MCP_AGENT_OPERATIONS.restartOne).toEqual({ exposed: true, via: 'restart_agent' });
+    expect((await getRegisteredMcpToolNames()).has('restart_agent')).toBe(true);
+  });
+
   it("exposes 'setWorkerParameters' via set_agent_parameters (agent-surface.md Phase 3)", () => {
     expect(MCP_AGENT_OPERATIONS.setWorkerParameters).toEqual({
       exposed: true,

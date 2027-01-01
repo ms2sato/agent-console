@@ -297,6 +297,8 @@ A start that throws or fails gives no exit signal, so the keeper itself schedule
 
 The keeper adds no rule about how an agent is started: it calls `SessionManager.restoreWorker`, and activation decides the template, the conversation and whether the initial prompt is attached. The initial prompt is delivered at most once across a series.
 
+A restart requested through `restart_agent` ([session-worker-design.md](session-worker-design.md), "Restarting one other session's agent") is not an exit: it does not count, sends no `prompts.onRestart`, and does not reset a series that had given up. If it replaces a terminal the keeper had already spawned for a start still in progress, that start still counts and still sends its notice.
+
 ### `prompts.onRestart` after a start
 
 After a start that the keeper made, the entry's `prompts.onRestart` is sent through the same notice as after a server restart (same kind, same `sourceId`, a waiting one is replaced), with this fixed summary: "Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt." Nothing is sent when the text is empty, on give-up, when someone else had started the terminal, or when this activation attached the initial prompt (activation reports that). The same predicate makes the start-up pass report `restartPromptSkipped` when this server start attached the initial prompt. The notice is not a person's input.
