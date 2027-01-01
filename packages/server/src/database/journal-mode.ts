@@ -98,6 +98,9 @@ export function switchToWal(
       mode,
       ...(versionTooOld && { reason: 'sqlite_version' }),
     },
-    'WAL was not switched on; the database stays in its old journal mode until the next start',
+    // Only an old SQLite leaves a file that is already in WAL on this path.
+    mode === 'wal'
+      ? 'The database file is in WAL mode and this SQLite is older than the supported version'
+      : 'WAL was not switched on; the database stays in its old journal mode until the next start',
   );
 }

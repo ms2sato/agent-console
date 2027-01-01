@@ -218,6 +218,9 @@ describe('database in WAL mode', () => {
 
       expect(read(database, 'PRAGMA journal_mode')).toBe('wal');
       expectOneLine(notSwitched('wal', 'sqlite_version'));
+      expect(lines[0]?.message).toBe(
+        'The database file is in WAL mode and this SQLite is older than the supported version',
+      );
     });
 
     test('a file that cannot be written is thrown, not taken for a lock', () => {
@@ -473,6 +476,8 @@ describe('database in WAL mode', () => {
       }, () => backupOf(db!));
 
       expect(await writer!.exited).toBe(0);
+      // Reach: a plain file copy fails here only because the rows are still in
+      // -wal, not because a half-written backup gets produced.
       const values = probeValuesInLoneCopy(backup);
       expect(values).toHaveLength(6000);
       expect(new Set(values).size).toBe(1);
