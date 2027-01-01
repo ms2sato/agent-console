@@ -104,7 +104,9 @@ export const readLive = mock<NonNullable<ConversionTrustHoldSeams['readLive']>>(
 export const beforeClose: Array<() => Promise<unknown>> = [];
 
 /** Set up and tear down a manager for each test of the calling suite. */
-export function installConversionHoldHarness(options: { defaultRecordReader?: boolean } = {}): void {
+export function installConversionHoldHarness(
+  options: { defaultRecordReader?: boolean; onStartupQuestionWaiting?: (sessionId: string, workerId: string) => void } = {},
+): void {
   beforeEach(async () => {
     await closeDatabase();
     setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
@@ -145,6 +147,7 @@ export function installConversionHoldHarness(options: { defaultRecordReader?: bo
     const module = await import(`../session-manager.js?v=trust-${++importCounter}`) as typeof import('../session-manager.js');
     h.manager = await module.SessionManager.create({
       notificationEnter: TEST_NOTIFICATION_ENTER,
+      onStartupQuestionWaiting: options.onStartupQuestionWaiting,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       deferredNotificationRepository: repository,

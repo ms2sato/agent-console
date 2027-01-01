@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'bun:test';
+import type { Session } from '@agent-console/shared';
+import type { SessionDataPathResolver } from '../../../lib/session-data-path-resolver.js';
 import type { SessionManager } from '../../session-manager.js';
-import { createRestartNotices } from '../session-ports.js';
+import { createRestartNotices, createSessionMessagePort } from '../session-ports.js';
 
 type Delivery = Parameters<SessionManager['deliverWorkerNotification']>;
 
@@ -34,5 +36,46 @@ describe('createRestartNotices', () => {
       prompt: 'go on',
     });
     expect(options).toEqual({ sourceId: 'bootstrap:onRestart:watch', replaceSourceId: true, onSubmitted });
+  });
+});
+
+describe('createSessionMessagePort', () => {
+  const from: Session = {
+    id: 'from-session',
+    type: 'quick',
+    locationPath: '/work',
+    status: 'active',
+    activationState: 'running',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    workers: [],
+    recoveryState: 'healthy',
+    isShared: false,
+    prepareForConversion: null,
+  };
+
+  async function deliveryOptions(noReply?: true) {
+    const calls: Delivery[] = [];
+    const port = createSessionMessagePort(
+      {
+        deliverWorkerNotification: async (...args: Delivery) => {
+          calls.push(args);
+          return { ok: true };
+        },
+        getPathResolverForSessionId: () => ({}) as SessionDataPathResolver,
+        resolvePausedMessageTarget: async () => null,
+      },
+      { sendMessage: async () => ({ messageId: 'm1', path: '/messages/m1.md' }) },
+    );
+    await port({ from, toSessionId: 's1', toWorkerId: 'w1', content: 'hello', ...(noReply ? { noReply } : {}) });
+    expect(calls).toHaveLength(1);
+    return calls[0]![3];
+  }
+
+  it('passes noReply on, so the delivery has no session to reply to', async () => {
+    expect(await deliveryOptions(true)).toEqual({ sourceId: '/messages/m1.md' });
+  });
+
+  it('gives the delivery the sender to reply to without noReply', async () => {
+    expect(await deliveryOptions()).toEqual({ replyToSessionId: 'from-session', sourceId: '/messages/m1.md' });
   });
 });
