@@ -3,6 +3,15 @@
  * `restart_agent` tool's call) against the managed-session keeper's own start of
  * the same worker, and what such a restart leaves of the keeper's series. Real
  * manager, real keeper, mock PTY; each side is held on a promise.
+ *
+ * Measured reach, by test name:
+ * - `restoreWorker` no longer waits for a restart: none fails, because an
+ *   overtaken activation still gives way.
+ * - that, and a revived activation is never overtaken: "restart first" and
+ *   "keeper first, not spawned".
+ * - only the latter: "keeper first, not spawned".
+ * - a restart does not kill the old terminal: "keeper first, spawned".
+ * - the keeper sends its notice for a running worker: "a waiting series ends".
  */
 import { describe, it, expect, spyOn } from 'bun:test';
 import {
