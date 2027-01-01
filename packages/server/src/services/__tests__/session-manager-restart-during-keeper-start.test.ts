@@ -28,6 +28,12 @@ import {
 } from './conversion-hold-harness.js';
 import { ManagedSessionKeeper } from '../bootstrap/managed-session-keeper.js';
 
+/** Awaited before the database closes, also when an assertion failed before the test awaited it. */
+function tracked<T>(work: Promise<T>): Promise<T> {
+  beforeClose.push(() => work);
+  return work;
+}
+
 function gatedOnce() {
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
@@ -87,7 +93,10 @@ async function endedManagedAgent(options: { delayMs?: number; exitCode?: number 
     },
     { delaysMs: [options.delayMs ?? 0] },
   );
-  beforeClose.push(async () => keeper.stop());
+  beforeClose.push(async () => {
+    keeper.stop();
+    await keeper.whenIdle();
+  });
   const end = () =>
     keeper.handleExit({
       sessionId: session.id,
@@ -119,11 +128,11 @@ describe("SessionManager: a restart during the keeper's start of the same worker
       await hold.stop();
       return original(worker, params);
     });
-    const restarted = restart(t.sessionId, t.workerId);
+    const restarted = tracked(restart(t.sessionId, t.workerId));
     await hold.reached;
 
     expect(h.manager.managedStartState(t.sessionId, t.workerId)).toBe('not-now');
-    const restore = h.manager.restoreWorker(t.sessionId, t.workerId);
+    const restore = tracked(h.manager.restoreWorker(t.sessionId, t.workerId));
     hold.release();
 
     expect(await restarted).not.toBeNull();

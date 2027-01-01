@@ -27,6 +27,8 @@ import { createScratchGitRepo } from '../../packages/server/src/__tests__/utils/
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 /** Every wait is bounded generously, for a loaded host. */
 const WAIT_MS = 60_000;
+/** A request's deadline, through the reading of its body. */
+const deadline = () => AbortSignal.timeout(WAIT_MS);
 
 class SetupError extends Error {}
 
@@ -72,6 +74,7 @@ async function connectMcp(baseUrl: string) {
   const mcp = async (method: string, params: unknown, mcpSessionId?: string) =>
     fetch(`${baseUrl}/mcp`, {
       method: 'POST',
+      signal: deadline(),
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
@@ -88,8 +91,14 @@ async function connectMcp(baseUrl: string) {
   const mcpSessionId = initialized.headers.get('mcp-session-id') ?? '';
   await mcp('notifications/initialized', {}, mcpSessionId);
   return async (name: string, args: unknown) => {
-    const res = await mcp('tools/call', { name, arguments: args }, mcpSessionId);
-    const body = (await res.json()) as { result?: { isError?: boolean; content?: { text?: string }[] } };
+    let body: { result?: { isError?: boolean; content?: { text?: string }[] } };
+    try {
+      const res = await mcp('tools/call', { name, arguments: args }, mcpSessionId);
+      body = (await res.json()) as typeof body;
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'TimeoutError')) throw err;
+      return { isError: true, text: `${name} did not answer within ${WAIT_MS} ms` };
+    }
     if (!body.result) throw new SetupError(`${name} failed: ${JSON.stringify(body)}`);
     return { isError: body.result.isError === true, text: body.result.content?.[0]?.text ?? '' };
   };
@@ -160,11 +169,12 @@ exec sleep 3600
       stdout: Bun.file(path.join(root, 'server.log')),
       stderr: Bun.file(path.join(root, 'server.err.log')),
     });
-    await waitFor('the server', () => fetch(`${baseUrl}/health`).then((r) => r.ok, () => false));
+    await waitFor('the server', () => fetch(`${baseUrl}/health`, { signal: deadline() }).then((r) => r.ok, () => false));
 
     const json = async (method: string, url: string, body?: unknown): Promise<unknown> => {
       const res = await fetch(`${baseUrl}${url}`, {
         method,
+        signal: deadline(),
         headers: { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
@@ -213,7 +223,11 @@ exec sleep 3600
     check(alive(oldPid) && alive(parentPid), 'control: both agent processes run', { oldPid, parentPid });
 
     const self = await callTool('restart_agent', { sessionId: parent.id, fromSessionId: parent.id });
-    check(self.isError && alive(parentPid), 'a caller naming its own session is refused', self.text);
+    check(
+      self.isError && self.text.includes('cannot restart itself') && alive(parentPid),
+      'a caller naming its own session is refused',
+      self.text,
+    );
 
     const answer = await callTool('restart_agent', { sessionId: childId, fromSessionId: parent.id });
     check(!answer.isError && answer.text.includes('restarted'), 'the parent restarts the child', answer.text);
@@ -227,7 +241,7 @@ exec sleep 3600
     check(alive(parentPid) && pidsOf(parent.id).length === 1, "the caller's process is untouched", { parentPid });
   } finally {
     for (const id of started.reverse()) {
-      await fetch(`${baseUrl}/api/sessions/${id}`, { method: 'DELETE' }).catch(() => {});
+      await fetch(`${baseUrl}/api/sessions/${id}`, { method: 'DELETE', signal: deadline() }).catch(() => {});
     }
     server?.kill('SIGTERM');
     await server?.exited;

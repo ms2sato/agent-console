@@ -118,6 +118,7 @@ describe('restart_agent', () => {
     const old = ptyOf(child.id, child.workerId);
     const conversation = internalAgent(child.id, child.workerId).sdkSessionId;
     const info = spyOn(rootLogger, 'info');
+    beforeClose.push(async () => info.mockRestore());
 
     const result = await call({ sessionId: child.id, fromSessionId: parent.id });
 
@@ -141,7 +142,6 @@ describe('restart_agent', () => {
     const lines = info.mock.calls
       .map((args) => args as unknown[])
       .filter(([fields]) => (fields as { event?: string }).event === 'agent_worker_restart_requested');
-    info.mockRestore();
     expect(lines.map(([fields]) => fields)).toEqual([
       {
         event: 'agent_worker_restart_requested',
@@ -259,8 +259,10 @@ describe('restart_agent', () => {
       return original(worker, params);
     });
     const first = h.manager.restartAgentWorker(child.id, child.workerId, 'system');
+    beforeClose.push(async () => first);
     await reached.promise;
     const info = spyOn(rootLogger, 'info');
+    beforeClose.push(async () => info.mockRestore());
 
     await expectRefused(call, child.id, { sessionId: child.id, fromSessionId: parent.id }, IN_PROGRESS);
 
@@ -269,7 +271,6 @@ describe('restart_agent', () => {
         (args) => ((args as unknown[])[0] as { event?: string }).event === 'agent_worker_restart_requested',
       ),
     ).toEqual([]);
-    info.mockRestore();
     gate.resolve();
     await first;
   });

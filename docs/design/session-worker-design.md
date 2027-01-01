@@ -249,7 +249,7 @@ Decision table (`owner-confirmed 2027-01-01`):
 | Operation | MCP | Embedded-visible | UI | REST |
 |---|---|---|---|---|
 | restart (bulk) | do: `restart_all_agents` | do: same tool | do: sidebar restart-all | not here: no bulk route |
-| restartOne, terminal agent | do: `restart_agent` | do: shared MCP endpoint, `restart_agent`, same rules | do: the worker's restart control | do: `POST /api/sessions/:sessionId/workers/:workerId/restart` |
+| restartOne, terminal agent | do: `restart_agent` | do: shared MCP endpoint, `restart_agent`, same rules | do: existing: "Restart Session" in the session settings menu (the first agent or embedded-agent worker) and the terminal's restart and error recovery (the first agent worker); neither restarts a selected worker | do: `POST /api/sessions/:sessionId/workers/:workerId/restart` |
 | restartOne, embedded-agent worker | not here: it has no terminal that hangs | not here: same | do: existing | do: existing |
 | restartOne while the target is `asking` | not here: refused, a person is needed | not here: same | do: existing, a person sees the screen | do: existing, a REST caller is treated as a person |
 | restartOne of the caller itself | not here: refused | not here: refused | not here: a person is not a session | not here: a REST caller is treated as a person |
