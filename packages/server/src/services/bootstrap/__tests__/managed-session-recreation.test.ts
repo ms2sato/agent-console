@@ -9,7 +9,9 @@ import type { BootstrapBinding } from '../../../repositories/bootstrap-binding-r
 import type { TimerRepository } from '../../../repositories/timer-repository.js';
 import type { AgentExit } from '../../worker-manager.js';
 import { TimerManager } from '../../timer-manager.js';
+import type { BootstrapHandoff } from '../apply.js';
 import { bootstrapEntryPlans, type BootstrapSessionDeps } from '../apply-sessions.js';
+import type { BootstrapSessionEntry } from '../config.js';
 import { ManagedSessionCheck } from '../managed-session-check.js';
 import { ManagedSessionKeeper } from '../managed-session-keeper.js';
 import { ManagedSessionRecreation } from '../managed-session-recreation.js';
@@ -36,11 +38,11 @@ interface Line {
 
 const TICK = { key: 'tick', intervalSeconds: 3600, action: 'ACTION TEXT' };
 
-const SINGLE = [{ key: 'watch', repository: 'app', branch: 'ops/watch', timers: [TICK], prompts: { onCreate: 'CREATE TEXT' } }];
-const FAMILY = [{ ...SINGLE[0], children: [{ key: 'helper', branch: 'ops/helper' }] }];
+const SINGLE: BootstrapSessionEntry[] = [{ key: 'watch', repository: 'app', branch: 'ops/watch', timers: [TICK], prompts: { onCreate: 'CREATE TEXT' } }];
+const FAMILY: BootstrapSessionEntry[] = [{ ...SINGLE[0]!, children: [{ key: 'helper', branch: 'ops/helper' }] }];
 
 /** `unapplied`: entries the start-up pass ended without a session for. */
-function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = []) {
+function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly string[] = []) {
   const lines: Line[] = [];
   const record = (level: Line['level']) => (fields: unknown) => void lines.push({ level, fields: fields as Line['fields'] });
   const logger = { info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') };
@@ -79,12 +81,13 @@ function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = [])
     return full;
   };
 
-  const timers = new TimerManager(() => {}, {
+  const timerRepository: TimerRepository = {
     save: async () => {},
     delete: async () => {},
-    deleteBySessionId: async () => {},
+    deleteBySessionId: async () => 0,
     findAll: async () => [],
-  } as unknown as TimerRepository);
+  };
+  const timers = new TimerManager(() => {}, timerRepository);
 
   const bind = (kind: BootstrapBinding['kind'], key: string, resourceId: string) =>
     void bindings.set(`${kind}:${key}`, { kind, key, resourceId, createdAt: '' });
@@ -165,11 +168,12 @@ function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = [])
     now: () => new Date(clock),
   };
 
-  const plans = bootstrapEntryPlans({
+  const handoff: BootstrapHandoff = {
     dryRun: false,
-    repositories: new Map([['app', { key: 'app', decision: 'exists', resourceId: 'repo-1' }]]),
-    config: { sessions: entries },
-  } as unknown as Parameters<typeof bootstrapEntryPlans>[0]);
+    repositories: new Map([['app', { decision: 'exists', resourceId: 'repo-1' }]]),
+    config: { repositories: [], inboundWebhooks: [], sessions: entries },
+  };
+  const plans = bootstrapEntryPlans(handoff);
 
   // What a server start leaves: each entry's session, bound, and the keeper's records.
   bind('repository', 'app', 'repo-1');
@@ -501,6 +505,60 @@ describe('what arrives while the session is being created', () => {
     };
     h.destroy(h.id());
     await h.pass(30 * SECOND);
+    expect(h.restores).toEqual([]);
+  });
+
+  /** A creation that fails after its session is there; `during` runs for that session inside the call. */
+  async function leaveASession(during: (sessionId: string) => void = () => {}) {
+    const h = harness();
+    h.world.create = 'fails-after';
+    let leftover = '';
+    h.world.onCreate = (sessionId) => {
+      leftover = sessionId;
+      during(sessionId);
+    };
+    const endAgent = (sessionId: string) => h.keeper.handleExit({ sessionId, workerId: `${sessionId}-w0`, exit });
+    h.destroy(h.id());
+    await h.pass(5 * SECOND);
+    expect(h.keeper.isManagedSession(leftover)).toBe(false);
+    h.world.create = 'ok';
+    h.world.onCreate = () => {};
+    return { h, leftover, endAgent };
+  }
+
+  it('starts the agent of a left-behind session once when it ended during the failed creation', async () => {
+    const h = harness();
+    h.world.create = 'fails-after';
+    h.world.onCreate = (sessionId) => h.keeper.handleExit({ sessionId, workerId: `${sessionId}-w0`, exit });
+    h.destroy(h.id());
+    await h.pass(2 * MINUTE);
+    expect(h.events('managed_session_recreated')).toMatchObject([{ decision: 'adopt' }]);
+    expect(h.restores).toEqual([`${h.id()}/${h.id()}-w0`]);
+  });
+
+  it('starts nothing in a left-behind session whose agent did not end', async () => {
+    const { h, leftover } = await leaveASession();
+    await h.pass(2 * MINUTE);
+    expect(h.id()).toBe(leftover);
+    expect(h.restores).toEqual([]);
+  });
+
+  it('starts the agent once when it ended after the failed creation, before the session was adopted', async () => {
+    const { h, leftover, endAgent } = await leaveASession();
+    endAgent(leftover);
+    expect(h.keeper.isManagedSession(leftover)).toBe(false);
+    await h.pass(2 * MINUTE);
+    expect(h.id()).toBe(leftover);
+    expect(h.restores).toEqual([`${leftover}/${leftover}-w0`]);
+  });
+
+  it('drops the exit of a left-behind session that is gone when the entry takes another', async () => {
+    const { h, leftover, endAgent } = await leaveASession();
+    endAgent(leftover);
+    h.sessions.delete(leftover);
+    await h.pass(2 * MINUTE);
+    expect(h.id()).not.toBe(leftover);
+    expect(h.id()).not.toBe('old-watch');
     expect(h.restores).toEqual([]);
   });
 });

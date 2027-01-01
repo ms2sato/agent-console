@@ -130,6 +130,8 @@ interface Series {
 interface Entry extends KeptRecord {
   workers: Map<string, Series>;
   recreation: WorkerRecreation;
+  /** Sessions a failed creation left behind, and their exits (latest per worker), until one is taken. */
+  leftover?: { sessionIds: ReadonlySet<string>; exits: Map<string, UnexpectedAgentExit> };
 }
 
 interface Target {
@@ -186,6 +188,9 @@ export class ManagedSessionKeeper {
     const entry = this.bySession(sessionId);
     if (entry === undefined) {
       this.held?.set(`${sessionId}/${workerId}`, event);
+      for (const { leftover } of this.entries.values()) {
+        if (leftover?.sessionIds.has(sessionId)) leftover.exits.set(`${sessionId}/${workerId}`, event);
+      }
       return;
     }
     let series = entry.workers.get(workerId);
@@ -258,7 +263,8 @@ export class ManagedSessionKeeper {
 
   /**
    * The entry has a session again. What belonged to the old one is dropped, and an exit of the new one
-   * that arrived before this call is judged now, with the values read when it ended.
+   * that arrived before this call, during a creation or for a session a failed one left behind, is judged
+   * now, with the values read when it ended.
    */
   takeSession(key: string, sessionId: string): void {
     const entry = this.entries.get(key);
@@ -271,11 +277,25 @@ export class ManagedSessionKeeper {
     entry.gone = false;
     entry.parentLinkNotUpdated = false;
     entry.sessionGaveUp = false;
-    for (const [id, event] of this.held ?? []) {
+    const waiting = new Map([...(entry.leftover?.exits ?? []), ...(this.held ?? [])]);
+    entry.leftover = undefined;
+    for (const [id, event] of waiting) {
       if (event.sessionId !== sessionId) continue;
       this.held?.delete(id);
       this.handleExit(event);
     }
+  }
+
+  /**
+   * A creation of the entry failed and left these sessions behind: keep their exits, those held so far
+   * and later ones, until the entry takes a session. To be called inside `holdingExits`.
+   */
+  leaveSessions(key: string, sessionIds: readonly string[]): void {
+    const entry = this.entries.get(key);
+    if (entry === undefined || this.stopped) return;
+    const left = new Set(sessionIds);
+    const exits = new Map([...(this.held ?? [])].filter(([, event]) => left.has(event.sessionId)));
+    entry.leftover = { sessionIds: left, exits };
   }
 
   /** Run `create`, keeping the exits of sessions that have no record until it ends. */
@@ -373,6 +393,7 @@ export class ManagedSessionKeeper {
     for (const listener of this.stopListeners) listener();
     for (const entry of this.entries.values()) {
       for (const series of entry.workers.values()) this.cancel(series);
+      entry.leftover = undefined;
     }
   }
 

@@ -253,7 +253,7 @@ Nothing of the old session carries over. Its timers, wakeups and waiting notices
 
 **After a failure.** A creation that made nothing, and a blocked result, are tried again no sooner than 1, 5 and 15 minutes after the first, second and third in a row, then every 60 minutes, without giving up. The state stays `restoring`, one warn line is written per change of reason, and a success starts the distance over.
 
-**An exit during the creation.** An unexpected exit of the new session's agent that arrives before the record has its id is kept, and judged by the normal rules once the record has it, with the values read when it ended. It is dropped when no session was made.
+**An exit during the creation.** An unexpected exit of the new session's agent that arrives before the record has its id is kept, and judged by the normal rules once the record has it, with the values read when it ended. It is dropped when no session was made. When the call failed after the session was there, that session's exits, also those that arrive before it is adopted, are kept and judged the same way when the entry takes it; they are dropped when the entry takes another session.
 
 **What is left alone.** When the old work cannot be reused, or the entry fails for another reason, nothing is made and nothing is removed. While the entry's repository is not registered nothing is made, and that is logged once.
 

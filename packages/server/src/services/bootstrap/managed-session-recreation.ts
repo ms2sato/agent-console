@@ -160,6 +160,7 @@ export class ManagedSessionRecreation {
     let madeSessionId: string | undefined;
     let outcome: SessionOutcome | undefined;
     let thrown: unknown;
+    let leftASession = false;
     await keeper.holdingExits(async () => {
       try {
         outcome = await ensureEntrySession(
@@ -187,6 +188,12 @@ export class ManagedSessionRecreation {
       // Another session took the entry's place: its held exits are judged like a new one's.
       const taken = outcome?.decision === 'adopt' || outcome?.decision === 'exists' ? outcome.resourceId : undefined;
       if (madeSessionId === undefined && taken !== undefined) keeper.takeSession(key, taken);
+      // A creation that failed can have left its session behind; the next look adopts it.
+      if (tried && !holdsSession(record) && outcome?.decision !== 'deferred') {
+        const leftIds = await this.sessionIdsOn(repositoryId, plan.entry.branch);
+        leftASession = leftIds.length > 0;
+        if (leftASession) keeper.leaveSessions(key, leftIds);
+      }
     });
     if (keeper.isStopped) return;
 
@@ -213,8 +220,7 @@ export class ManagedSessionRecreation {
       else this.failed(record, 'blocked', outcome?.reason ?? 'unknown');
       return;
     }
-    // A creation that failed can have left its session behind; the next look adopts it.
-    if (await this.leftASession(repositoryId, plan.entry.branch)) {
+    if (leftASession) {
       this.countCreation(history);
       return;
     }
@@ -243,11 +249,12 @@ export class ManagedSessionRecreation {
     return parentSessionId !== undefined && this.deps.isSessionTouchable(parentSessionId);
   }
 
-  private async leftASession(repositoryId: string, branch: string): Promise<boolean> {
+  /** None when they cannot be read. */
+  private async sessionIdsOn(repositoryId: string, branch: string): Promise<readonly string[]> {
     try {
-      return (await this.deps.ports.sessions.findIdsByBranch(repositoryId, branch)).length > 0;
+      return await this.deps.ports.sessions.findIdsByBranch(repositoryId, branch);
     } catch {
-      return false;
+      return [];
     }
   }
 
