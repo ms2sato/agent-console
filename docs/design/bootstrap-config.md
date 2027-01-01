@@ -32,7 +32,7 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | Create a deleted config timer again | do: every `timers[]` entry, no field | not here: automatic; `delete_timer` answers as before and the timer returns | not here: no control | not here: same as UI |
 | Start an ended agent whose worker exists, from the periodic check | not here: the exit signal is the only trigger, so a deliberate quit by a person stays | not here | not here | not here |
 | Point a child at its parent's new session | do: automatic, for `sessions[].children[]` | not here: a server rule, no tool | not here: no control | not here: no route |
-| Create a deleted managed session again (`owner-confirmed 2027-01-01`) | do: every session and child entry, no field | not here: automatic, nothing to call | not here: no control here; a warning in the delete dialogs is a later change of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571) | not here: same as UI |
+| Create a deleted managed session again (`owner-confirmed 2027-01-01`) | do: every session and child entry, no field | not here: automatic, nothing to call | not here: no control; the places where a person deletes the session say that it comes back (next table) | not here: same as UI |
 
 Every "do" cell is built.
 
@@ -40,10 +40,10 @@ Declared sessions against delete, pause and resume (`owner-confirmed 2027-01-01`
 
 | Operation | Config file | MCP | UI | REST |
 |---|---|---|---|---|
-| Delete a managed session | not here: remove the entry and restart the server so that it is not created again; the running session goes on until someone pauses or deletes it | not here: `close_session` and `remove_worktree` refuse | not here: unchanged; a paragraph in the delete dialogs is a later change of #2571 | do: existing routes, unchanged (a REST caller is not told apart from a person) |
+| Delete a managed session | not here: remove the entry and restart the server so that it is not created again; the running session goes on until someone pauses or deletes it | not here: `close_session` and `remove_worktree` refuse | do: the delete itself is unchanged; the delete dialogs and the two inline delete buttons show the notice below (section 4, "Notice where a person deletes"). Not here: the Maintenance page and the forced worktree deletion (section 10) | do: existing routes, unchanged (a REST caller is not told apart from a person) |
 | Pause a managed session | not here: no field | not here: `pause_session` refuses | do: existing, unchanged | do: existing route, unchanged |
 | Resume a managed session | not here: no field | not here: nothing is added; refusing `resume_session` is a later change of #2571 | do: existing, unchanged | do: existing route, unchanged |
-| See that a session is managed | not here: the file itself is the declaration | do: `managedByConfig` in `get_session_status` / `list_sessions` | not here: no badge; the delete dialogs' paragraph is a later change of #2571 | do: `managedByConfig` on the session |
+| See that a session is managed | not here: the file itself is the declaration | do: `managedByConfig` in `get_session_status` / `list_sessions` | not here: no badge; only the notice where a person deletes | do: `managedByConfig` on the session |
 
 Telling a person when a declared session cannot be kept complete (`owner-confirmed 2027-01-01`, Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571); the rules are in section 8):
 
@@ -104,6 +104,14 @@ A **managed session** is a session, parent or child, that the config declares. O
 - No clean-up deletes or pauses a session without a person today: start-up only marks sessions orphaned and kills stray processes, data clean-up removes directories that belong to no session, unregistering a repository is refused while it has sessions, and idle eviction only stops a worker. A future clean-up that deletes or pauses a session on its own must ask `isManagedSession` first.
 
 The public session carries `managedByConfig: true` for a managed session, live or paused, and no such field otherwise (never `false`). `get_session_status` and `list_sessions` return it.
+
+### Notice where a person deletes
+
+For a session with `managedByConfig`, every place where a person deletes it shows one paragraph, the same string everywhere (`MANAGED_SESSION_DELETE_NOTICE` in `packages/client/src/components/sessions/ManagedSessionNotice.tsx`): "This session is declared in the server's config file, so the server creates it again shortly after it is deleted, with a new conversation (at most twice in 24 hours). To stop it for now, pause it. To remove it for good, remove it from the config file, restart the server, then delete it."
+
+- Above the buttons of a dialog: End Session (session settings, quick settings, sidebar paused row, Dashboard paused and running rows), the Dashboard quick session card's Stop confirmation, and the two Delete Worktree dialogs. A worktree dialog shows it when any session at the worktree path has the field.
+- Inline next to a delete button that has no confirmation: the unrecoverable-session view's "Delete Session" and the terminal recovery view's "Delete Session". The buttons behave as before.
+- For a session without the field nothing changes. There is no badge.
 
 ### Restart prompt (`prompts.onRestart`)
 
@@ -297,6 +305,8 @@ A start that throws or fails gives no exit signal, so the keeper itself schedule
 
 The keeper adds no rule about how an agent is started: it calls `SessionManager.restoreWorker`, and activation decides the template, the conversation and whether the initial prompt is attached. The initial prompt is delivered at most once across a series.
 
+A restart requested through `restart_agent` ([session-worker-design.md](session-worker-design.md), "Restarting one other session's agent") is not an exit: it does not count, sends no `prompts.onRestart`, and does not reset a series that had given up. If it replaces a terminal the keeper had already spawned for a start still in progress, that start still counts and still sends its notice.
+
 ### `prompts.onRestart` after a start
 
 After a start that the keeper made, the entry's `prompts.onRestart` is sent through the same notice as after a server restart (same kind, same `sourceId`, a waiting one is replaced), with this fixed summary: "Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt." Nothing is sent when the text is empty, on give-up, when someone else had started the terminal, or when this activation attached the initial prompt (activation reports that). The same predicate makes the start-up pass report `restartPromptSkipped` when this server start attached the initial prompt. The notice is not a person's input.
@@ -429,6 +439,9 @@ PR 2 decisions:
 - **A worktree deletion that starts while a session is being created on the same folder is not held back.** Creating a session takes no lock against it, for a person's creation too. The new session can be left without its folder; tracked in Issue [#2655](https://github.com/ms2sato/agent-console/issues/2655).
 - **A worker created again starts a new conversation** and gets `onRestart`, not `onCreate`.
 - **Deleting a managed session's worker in the UI gives no warning yet.**
+- **The Maintenance page's "Delete Invalid Session" dialogs do not say that a managed session comes back:** the page holds validation results, not sessions.
+- **The forced deletion of a worktree after a failed deletion (the task page's "Force Delete") does not say it:** the task holds no session object.
+- **A delete button shows the notice only when the client's copy of that session carries `managedByConfig`.** A copy received before the start-up session pass returned does not carry it until the server sends the session again, and a dialog already open keeps the copy it was opened with (the sidebar's paused row).
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.

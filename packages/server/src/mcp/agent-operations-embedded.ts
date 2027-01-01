@@ -35,6 +35,7 @@ export const EMBEDDED_AGENT_OPERATIONS = {
       'not-exposed via MCP: definition CRUD is an owner/console concern, not a delegation concern (same MCP endpoint, same restriction)',
   },
   restart: { exposed: true, via: 'MCP endpoint (shared) — restart_all_agents' },
+  restartOne: { exposed: true, via: 'MCP endpoint (shared) — restart_agent' },
   setWorkerParameters: { exposed: true, via: 'MCP endpoint (shared) — set_agent_parameters' },
   decideMcpServerPermissions: {
     exposed: false,

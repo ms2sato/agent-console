@@ -230,6 +230,40 @@ Limits:
 - A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it does not put the deleted worker back, except in the pause-and-resume case under [One activation at a time](#one-activation-at-a-time). Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
 - In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
 
+#### Restarting one other session's agent (`restart_agent`)
+
+A parent session repairs a child whose agent process is alive but makes no progress. `restart_agent({ sessionId, fromSessionId?, workerId? })` restarts one terminal agent worker of another session; it continues its conversation if it had one.
+
+- **Which worker**: `workerId`, or the session's only terminal agent worker. None, or two or more without `workerId` (the error lists their ids), or a `workerId` of another worker type, is an error.
+- **Who may call**: the sequence of `pause_session` / `resume_session` ([session-pause-resume.md](session-pause-resume.md), MCP Surface): the target is found, the caller's identity owns it, the caller session exists, and the caller is its parent or a designated Orchestrator of its repository. A caller naming its own session is refused.
+- **Refused with nothing killed, written or queued**: a paused or pausing target; a worker that is not a terminal agent; a target that is `asking` (a restart would lose the question); a restart already in progress.
+- A session declared in the bootstrap config is not refused: it neither disappears nor rests.
+- **Operation**: the restart of the bulk tool (startup preference `system`): it continues the conversation when there is one, delivers an initial prompt that was never delivered, and changes neither agent nor branch.
+- **Keeper** ([bootstrap-config.md](bootstrap-config.md) section 8): this restart is not an exit for the keeper (no count, no `prompts.onRestart`). A series that was waiting to start ends as after any successful start; a series that had given up stays given up.
+- A call during the keeper's own start of the same worker succeeds: the keeper's start gives way, or its terminal is replaced. One terminal is left.
+- No rate limit. Each accepted call logs `agent_worker_restart_requested` with the caller session id, the target session id and the worker id.
+- **Answer**: `{ sessionId, workerId, outcome: 'restarted', message }`.
+
+Decision table (`owner-confirmed 2027-01-01`):
+
+| Operation | MCP | Embedded-visible | UI | REST |
+|---|---|---|---|---|
+| restart (bulk) | do: `restart_all_agents` | do: same tool | do: sidebar restart-all | not here: no bulk route |
+| restartOne, terminal agent | do: `restart_agent` | do: shared MCP endpoint, `restart_agent`, same rules | do: existing: "Restart Session" in the session settings menu (the first agent or embedded-agent worker) and the terminal's restart and error recovery (the first agent worker); neither restarts a selected worker | do: `POST /api/sessions/:sessionId/workers/:workerId/restart` |
+| restartOne, embedded-agent worker | not here: it has no terminal that hangs | not here: same | do: existing | do: existing |
+| restartOne while the target is `asking` | not here: refused, a person is needed | not here: same | do: existing, a person sees the screen | do: existing, a REST caller is treated as a person |
+| restartOne of the caller itself | not here: refused | not here: refused | not here: a person is not a session | not here: a REST caller is treated as a person |
+
+Known limits of `restart_agent`:
+
+- An `asking` agent needs a person.
+- `asking` is checked before the restart begins: a question that appears while the restart is starting is lost.
+- The keeper's give-up state is not reset.
+- The end of the old process is not confirmed. Where the server owns the processes, the forced end is sent to every process seen before the kill; a failed read of the process tree (logged as a warning) or a process started after it can outlive the restart.
+- A message delivered to the agent shortly before the restart may not have been processed.
+- An agent that had its first prompt typed but had written no conversation yet starts fresh, without that prompt; send it again.
+- When the keeper's start has already spawned and not yet returned, the keeper's `onRestart` notice is still sent, once, although a person or a parent asked for the restart.
+
 #### Surfaces: worker name
 
 Renaming changes `worker.name`, which is persisted and broadcast as a session update. The client follows the broadcast; there is no dedicated WebSocket frame.

@@ -1,4 +1,5 @@
 import type { WorkerErrorCode } from '@agent-console/shared';
+import { ManagedSessionNotice } from './sessions/ManagedSessionNotice';
 import { AlertCircleIcon, PlayIcon, RefreshIcon, TrashIcon } from './Icons';
 
 export interface WorkerErrorRecoveryProps {
@@ -9,6 +10,8 @@ export interface WorkerErrorRecoveryProps {
   onGoToDashboard?: () => void;
   onRestart?: (continueConversation: boolean) => void;
   onResumeSession?: () => void;
+  /** The session is declared in the server's config, so a delete is undone. */
+  managedByConfig?: boolean;
 }
 
 interface ErrorDetails {
@@ -204,8 +207,11 @@ export function WorkerErrorRecovery({
   onGoToDashboard,
   onRestart,
   onResumeSession,
+  managedByConfig,
 }: WorkerErrorRecoveryProps) {
   const { title, description, primaryAction } = getErrorDetails(errorCode);
+  const offersDelete =
+    primaryAction === 'delete-session' || (primaryAction === 'retry' && onDeleteSession !== undefined);
 
   return (
     <div className="absolute inset-0 flex items-center justify-center bg-slate-800/95 z-10">
@@ -216,6 +222,7 @@ export function WorkerErrorRecovery({
         <h2 className="text-red-400 text-xl font-semibold mb-2">{title}</h2>
         <p className="text-gray-300 mb-2">{description}</p>
         <p className="text-gray-500 text-sm mb-6 break-words">{errorMessage}</p>
+        <ManagedSessionNotice managedByConfig={offersDelete && managedByConfig} />
         <div className="flex justify-center gap-3">
           {renderActions(primaryAction, { onRetry, onDeleteSession, onGoToDashboard, onRestart, onResumeSession })}
         </div>
