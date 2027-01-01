@@ -24,6 +24,13 @@
  *      "yes". What continuing the never-started conversation does is recorded
  *      for one run; it is not a pass condition.
  *
+ * In the "folder, yes" run it also checks the agent-waiting log, its period
+ * shortened to 20 s by a preload (`fixtures/short-agent-waiting-period.ts`):
+ *   6. one `agent_worker_waiting` line after one period at the question and a
+ *      second after two, with `startupQuestion: true`;
+ *   7. after the answer one `agent_worker_waiting_ended` line, and no further
+ *      `agent_worker_waiting` line for more than a period.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
@@ -42,6 +49,8 @@ const DOWN = '\x1b[B';
 const ESC = '\x1b';
 const ENTER = '\r';
 const NOTICE_TAG = 'internal:message';
+/** Keep equal to the preload's period; it is not imported so that this file does not patch anything. */
+const WAITING_PERIOD_MS = 20_000;
 
 class SetupError extends Error {}
 
@@ -84,6 +93,26 @@ function getFreePort(): number {
   server.stop(true);
   if (port === undefined) throw new SetupError('no free port');
   return port;
+}
+
+/** The pretty-printed log entries with this `event`, each as its `key: value` fields. */
+function logEntriesWithEvent(log: string, event: string): Record<string, unknown>[] {
+  // eslint-disable-next-line no-control-regex
+  const plain = log.replace(/\x1b\[[0-9;]*m/g, '');
+  return plain
+    .split(/^(?=\[)/m)
+    .map((entry) =>
+      Object.fromEntries(
+        [...entry.matchAll(/^ {4}(\w+): (.*)$/gm)].map(([, key, value]) => {
+          try {
+            return [key, JSON.parse(value) as unknown];
+          } catch {
+            return [key, value];
+          }
+        }),
+      ),
+    )
+    .filter((fields) => fields.event === event);
 }
 
 /** One agent worker's WebSocket: its output, its activity changes, and input to it. */
@@ -163,7 +192,8 @@ async function main(): Promise<number> {
     AUTH_MODE: 'none',
     HOST: '127.0.0.1',
     PORT: String(port),
-    LOG_LEVEL: 'warn',
+    // The agent-waiting log's ended line is an info line.
+    LOG_LEVEL: 'info',
     CLAUDE_CONFIG_DIR: configDir,
     GIT_SSH_COMMAND: 'false',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -210,7 +240,7 @@ async function main(): Promise<number> {
     observe('CLI (API key accepted by the stub, no account login)', version);
 
     server = Bun.spawn({
-      cmd: ['bun', 'packages/server/src/index.ts'],
+      cmd: ['bun', '--preload', './scripts/smoke/fixtures/short-agent-waiting-period.ts', 'packages/server/src/index.ts'],
       cwd: REPO_ROOT,
       env: childEnv,
       stdout: Bun.file(path.join(root, 'server.log')),
@@ -288,6 +318,11 @@ async function main(): Promise<number> {
       return session.workers.find((w) => w.id === target.workerId)?.activated;
     };
 
+    const waitingLines = (target: { workerId: string }, event: string) =>
+      logEntriesWithEvent(readFileSync(path.join(root, 'server.log'), 'utf-8'), event).filter(
+        (line) => line.workerId === target.workerId,
+      );
+
     await Promise.all(
       runs.map(async (run) => {
         const label = (what: string) => `[${run.name}] ${what}`;
@@ -308,6 +343,22 @@ async function main(): Promise<number> {
             !worker.output().includes(NOTICE_TAG) && worker.state() === 'asking' && !squash(worker.output()).includes("didn'tstart"),
             label('2: the notice is not typed for 15 s and the CLI still asks'),
           );
+
+          const checksLog = run.name === 'folder, yes';
+          const checkWaiting = async (periods: number) => {
+            // Half a period after the last line that must be there.
+            await Bun.sleep(Math.max(0, askingAt + (periods + 0.5) * WAITING_PERIOD_MS - Date.now()));
+            const lines = waitingLines(target, 'agent_worker_waiting');
+            check(
+              lines.length === periods && lines.every((line) => line.startupQuestion === true),
+              label(`6: ${periods} waiting line(s) with startupQuestion true after ${periods} period(s)`),
+              lines,
+            );
+          };
+          if (checksLog) {
+            await checkWaiting(1);
+            await checkWaiting(2);
+          }
 
           await Bun.sleep(Math.max(0, askingAt + 50_000 - Date.now()));
           check((await todosFor(target)).length === 0, label('3: no TODO 50 s after asking'));
@@ -338,6 +389,21 @@ async function main(): Promise<number> {
             observe(label('activity after the answer'), activity());
             check(worker.state() !== 'asking', label('does not stay asking'), worker.state());
             check((await todosFor(target)).length === 1, label('the TODO stays open until it is closed by hand'));
+            if (!checksLog) return;
+            const ended = () => waitingLines(target, 'agent_worker_waiting_ended');
+            await within(() => ended().length > 0, 5000);
+            check(
+              ended().length === 1 && ended()[0]?.ended === 'state-changed',
+              label('7: one ended line after the answer'),
+              ended(),
+            );
+            const linesAtEnd = waitingLines(target, 'agent_worker_waiting').length;
+            await Bun.sleep(WAITING_PERIOD_MS + 5000);
+            check(
+              linesAtEnd > 0 && waitingLines(target, 'agent_worker_waiting').length === linesAtEnd,
+              label('7: no further waiting line for more than a period after the answer'),
+              { linesAtEnd, after: waitingLines(target, 'agent_worker_waiting').length, state: worker.state() },
+            );
             return;
           }
 

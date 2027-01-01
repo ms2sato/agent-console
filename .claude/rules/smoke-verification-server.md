@@ -241,11 +241,12 @@ Account B trusts one of three scratch repositories. A REAL `claude` CLI runs in 
 
 ## Additional Verification: Start-up Question Shipping-Path E2E
 
-For changes to how Claude Code's start-up trust question is detected, held or reported (`activity-detector.ts`, the built-in agent's asking patterns, `services/agents/startup-question-patterns.ts`, `services/startup-question-todo.ts`, their wiring, or a CLI upgrade), run `scripts/smoke/check-startup-question.ts`:
+For changes to how Claude Code's start-up trust question is detected, held or reported (`activity-detector.ts`, the built-in agent's asking patterns, `services/agents/startup-question-patterns.ts`, `services/startup-question-todo.ts`, `services/agent-waiting-log.ts`, their wiring, or a CLI upgrade), run `scripts/smoke/check-startup-question.ts`:
 
 - Invocation: `NODE_ENV=development bun scripts/smoke/check-startup-question.ts`. **Manual gate, never a CI job**: it needs the real `claude` CLI. Not billed: a loopback stub model and a made-up API key, in a fresh config directory checked to carry no credential.
 - Verification tier: Unprivileged (no tier-2/3/4 residue; a machine with bun, git and the `claude` CLI).
 - What it verifies, through a real disposable server with an untrusted folder and an untrusted worktree: `asking` within 3 s of the question, a notice not typed while it is shown, exactly one TODO after a minute, `idle` after "yes". It records when the notice is typed after "yes". After "no": the terminal ends with the CLI, the worker is not activated, the notice is typed nowhere, and it reaches the CLI after the next activation with a fresh conversation. It also records what continuing the never-started conversation does (not a pass condition).
+- The agent-waiting log, in the trusted-after-"yes" plain folder run, with its period shortened to 20 s: the smoke preloads `scripts/smoke/fixtures/short-agent-waiting-period.ts` into its own server (the server has no setting for the period). One `agent_worker_waiting` line with `startupQuestion: true` after one period, a second after two, one `agent_worker_waiting_ended` line after the answer, and no further waiting line for more than a period.
 - It leaves its scratch directory in place and prints the path.
 
 ## Additional Verification: Agent Exit Detection Shipping-Path E2E

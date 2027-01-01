@@ -524,6 +524,44 @@ The `agent_worker_exited` line reports an agent that a signal ended with
 `signal: null` and an `exitCode` of 128 plus the signal number (137 for
 SIGKILL, 143 for SIGTERM), because the shell stands between.
 
+### Noticing that an agent waits for a person
+
+A terminal agent that stops at a permission prompt or a question waits without
+limit, and nobody may be looking at its terminal. The server says so in its log
+(`services/agent-waiting-log.ts`). Every terminal agent worker is covered;
+embedded agents and terminal workers are not. Nothing is answered for the
+person, and there is no TODO, notification or client state.
+
+A **spell** starts when the worker's activity state becomes `asking` and ends
+when it becomes any other state, when its terminal ends, or when the server
+shuts down. Further `asking` reports inside a spell do not restart it. Both
+lines are a contract for log watchers. Neither carries a title, path, command,
+screen text or prompt text.
+
+| Line | Level and message | Fields |
+|---|---|---|
+| After 5 minutes of one spell, and after every further 5 minutes while it lasts | warn, `Agent worker waiting for a person` | `event: 'agent_worker_waiting'`, `sessionId`, `workerId`, `agentId`, `minutes` (whole minutes so far: 5, 10, ...), `startupQuestion` (boolean, read when the line is logged) |
+| When a spell that logged the warn line ends | info, `Agent worker no longer waiting` | `event: 'agent_worker_waiting_ended'`, `sessionId`, `workerId`, `agentId`, `minutes` (whole minutes of the spell, rounded down), `ended`: `state-changed` \| `terminal-ended` |
+
+A spell that ends before 5 minutes logs nothing, and a server shutdown logs
+nothing. The 5 minutes are not a setting. After a server restart, an agent that
+is asking starts a new spell when its state is next reported.
+
+| Operation | Server log | UI | MCP | REST |
+|---|---|---|---|---|
+| Learn from outside that an agent has waited for a person for 5 minutes | do: `agent_worker_waiting`, `agent_worker_waiting_ended` | not here: the existing `asking` display is unchanged | not here: `get_session_status` already returns the activity state | not here: an alarm reads the log |
+
+**Known limits.**
+
+1. The lines follow the activity detector. A screen it misreads is reported
+   wrongly in both directions: a wait that is not reported, or a warn line for
+   an agent that waits for nobody.
+2. An agent whose definition has no asking patterns never gives either line.
+3. Sign-in expiry and other stops that do not read as `asking` are not covered.
+4. When the terminal is stopped (pause, delete, restart) within the detector's
+   300 ms debounce after output that pushed the prompt off the analyzed screen,
+   `ended` reads `state-changed`, not `terminal-ended`.
+
 ### Continuing a conversation that does not exist
 
 A terminal agent can end before its conversation has begun, for example on "no"
