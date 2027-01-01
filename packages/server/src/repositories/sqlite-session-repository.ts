@@ -225,6 +225,16 @@ export class SqliteSessionRepository implements SessionRepository {
     return result.numUpdatedRows > 0n;
   }
 
+  async setPauseOrigin(id: string, pausedAt: string, origin: PauseOrigin): Promise<boolean> {
+    const result = await this.db
+      .updateTable('sessions')
+      .set({ updated_at: new Date().toISOString(), paused_origin: origin })
+      .where('id', '=', id)
+      .where('paused_at', '=', pausedAt)
+      .executeTakeFirst();
+    return result.numUpdatedRows > 0n;
+  }
+
   async update(id: string, updates: SessionUpdateFields): Promise<boolean> {
     const now = new Date().toISOString();
 

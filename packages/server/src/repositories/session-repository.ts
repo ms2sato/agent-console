@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import type { PersistedSession, SessionPause } from './persisted-types.js';
+import type { PauseOrigin, PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 
 /**
@@ -122,6 +122,12 @@ export interface SessionRepository {
    * @returns False if there is no such session
    */
   restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean>;
+
+  /**
+   * Change who paused a session, only while its row still holds the pause made at `pausedAt`. Nothing else
+   * of the pause changes. False when no row holds that pause.
+   */
+  setPauseOrigin(id: string, pausedAt: string, origin: PauseOrigin): Promise<boolean>;
 
   /**
    * Find all paused sessions (those with serverPid = null).

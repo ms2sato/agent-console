@@ -162,8 +162,10 @@ export interface SessionPauseResumeDeps {
  * concurrent deletions of one session share it and are serialized or joined by
  * the manager's own in-flight deletion map, not by this lock.
  */
+type SingleHolder = 'resume' | 'conversion' | 'prepare' | 'parameters' | 'server-pause' | 'folder-repair';
+
 type LifecycleLock =
-  | { holder: 'resume' | 'conversion' | 'prepare' | 'parameters' | 'server-pause' }
+  | { holder: SingleHolder }
   | { holder: 'deletion'; count: number };
 
 export class SessionPauseResumeService {
@@ -184,7 +186,7 @@ export class SessionPauseResumeService {
   /** Acquire the shared session-lifecycle exclusion. False when another holder already has it. */
   acquireLifecycleLock(
     id: string,
-    holder: 'resume' | 'conversion' | 'prepare' | 'parameters' | 'server-pause',
+    holder: SingleHolder,
   ): boolean {
     if (this.lifecycleLocks.has(id)) return false;
     this.lifecycleLocks.set(id, { holder });
@@ -362,9 +364,9 @@ export class SessionPauseResumeService {
    *
    * @param id - Session ID to resume
    * @param runResumeCommand - Whether to run the repository's resume command.
-   *   True for a user-initiated resume; false for the resumes the server makes
-   *   by itself (at server start, and of a session it paused), where no pause
-   *   command ran.
+   *   True for a user-initiated resume, and for the server's resume after the
+   *   lost-folder repair paused a running session; false for the other resumes
+   *   the server makes by itself, where no pause command ran.
    * @returns The resumed session (with the resume command's result when one ran),
    *   or null only if it is not found in the database
    * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
@@ -421,12 +423,13 @@ export class SessionPauseResumeService {
    * resume's lock. Null, and nothing done, when it is running, another operation
    * holds it, or the row says otherwise. Fails as {@link resumeSession} does.
    */
-  async resumeSessionPausedByServer(id: string): Promise<ResumeSessionOutcome | null> {
+  async resumeSessionPausedByServer(id: string, runResumeCommand = false): Promise<ResumeSessionOutcome | null> {
     if (this.deps.getSession(id) || !this.acquireLifecycleLock(id, 'resume')) return null;
     try {
-      // No resume command: the server's pause ran no pause command, and this stands
-      // in for the auto-resume at server start, which runs none either.
-      return await this.resumeSessionInternal(id, false, undefined, 'server');
+      // No resume command unless asked: most server pauses ran no pause command, and
+      // this stands in for the auto-resume at server start, which runs none either.
+      // The caller that paused a running session itself asks for it.
+      return await this.resumeSessionInternal(id, runResumeCommand, undefined, 'server');
     } finally {
       this.releaseLifecycleLock(id);
     }

@@ -1,7 +1,11 @@
 import { unresolvedSandboxResolution, type ConditionalWakeupInfo } from '@agent-console/shared';
 import type { FileSink, Subprocess } from 'bun';
-import * as path from 'path';
-import { checkFolder, type FolderChecker } from '../lib/folder-check.js';
+import {
+  checkFolder,
+  FOLDER_MISSING_CONFIRM_MS,
+  isFolderMissing,
+  type FolderChecker,
+} from '../lib/folder-check.js';
 import { createLogger } from '../lib/logger.js';
 import {
   spawnAsUser,
@@ -103,8 +107,7 @@ export const MISSING_FOLDER_WAKEUP_MESSAGE =
   "Conditional wakeup cancelled: The session's working directory no longer exists. " +
   'Create a new conditional wakeup once it is available again.';
 
-/** How long the working directory must keep being missing before it is reported. */
-export const FOLDER_MISSING_CONFIRM_MS = 60_000;
+export { FOLDER_MISSING_CONFIRM_MS };
 
 /** Thrown in place of a spawn whose worker was removed while the check was being prepared. */
 class WorkerRemovedBeforeSpawnError extends Error {}
@@ -1335,7 +1338,7 @@ export class ConditionalWakeupManager {
       const session = this.sessionManager?.getSession(stored.info.sessionId);
 
       if (session) {
-        const folderMissing = await this.isFolderMissing(session.locationPath);
+        const folderMissing = await isFolderMissing(this.checkFolder, session.locationPath);
         // The worker, the session and the wakeup may all have changed meanwhile.
         if (!this.isCurrentCheck(wakeupId, stored, epoch)) return;
         if (this.isWorkerRemoved(stored)) {
@@ -1594,15 +1597,6 @@ export class ConditionalWakeupManager {
     const sessions = this.sessionManager;
     if (!sessions) return false;
     return sessions.isPausing(sessionId) || sessions.isDeleting(sessionId) || sessions.isConverting(sessionId);
-  }
-
-  /**
-   * A missing folder counts only while its parent can be seen: without the
-   * parent, a disk may simply not be mounted.
-   */
-  private async isFolderMissing(folder: string): Promise<boolean> {
-    if ((await this.checkFolder(folder)).outcome !== 'missing') return false;
-    return (await this.checkFolder(path.dirname(folder))).outcome === 'ok';
   }
 
   /** There is nobody left to tell, so no notification is sent. */

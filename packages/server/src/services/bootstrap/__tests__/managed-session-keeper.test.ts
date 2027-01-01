@@ -762,6 +762,22 @@ describe('ManagedSessionKeeper: reporting a trouble', () => {
     expect(h.troubles).toEqual([{ kind: 'session-not-resumed', key: 'watch', sessionId: 's1' }]);
   });
 
+  it('hands both outcomes of a lost folder to the listener', () => {
+    const h = listening();
+    const created = { kind: 'folder-recreated', key: 'watch', sessionId: 's1', setUpFailed: false } as const;
+    const refused = {
+      kind: 'folder-not-recreated',
+      key: 'watch',
+      sessionId: 's1',
+      reason: 'branch-gone',
+      pausedByServer: false,
+    } as const;
+    h.keeper.report(created);
+    h.keeper.report(refused);
+
+    expect(h.troubles).toEqual([created, refused]);
+  });
+
   it('reports nothing once stopped', () => {
     const h = listening();
     h.keeper.stop();

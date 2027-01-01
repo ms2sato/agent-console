@@ -1,4 +1,5 @@
 import * as fsPromises from 'fs/promises';
+import * as path from 'path';
 
 /** A folder that cannot be used. `unknown`: the check could not run, so the folder may well be there. */
 type FolderUnavailable =
@@ -23,6 +24,19 @@ export async function checkFolder(path: string): Promise<FolderCheck> {
   } catch (error) {
     return classifyFsError(error);
   }
+}
+
+/** How long a folder must keep being missing before that is acted on: two looks at least this far apart. */
+export const FOLDER_MISSING_CONFIRM_MS = 60_000;
+
+/**
+ * A missing folder counts only while its parent can be seen: without the
+ * parent, a disk may simply not be mounted. An answer of `unknown` for either
+ * is not missing.
+ */
+export async function isFolderMissing(check: FolderChecker, folder: string): Promise<boolean> {
+  if ((await check(folder)).outcome !== 'missing') return false;
+  return (await check(path.dirname(folder))).outcome === 'ok';
 }
 
 /** A checker over a yes/no existence test, which cannot tell why the answer is no. */

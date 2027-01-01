@@ -22,7 +22,7 @@ import { join } from 'path';
 // Import and re-export the real GitError class from the git module.
 // This ensures instanceof checks work correctly in tests, because both the test code
 // and the mocked module use the same GitError class.
-import { GitError } from '../../lib/git.js';
+import { GIT_UNSET_LOCATION_ENV, GitError } from '../../lib/git.js';
 export { GitError };
 
 // Type definitions for mock functions.
@@ -170,6 +170,7 @@ export const mockGit = {
 
 // Register mock once at module load time
 mock.module('../../lib/git.js', () => ({
+  GIT_UNSET_LOCATION_ENV,
   ...mockGit,
   GitError,
 }));

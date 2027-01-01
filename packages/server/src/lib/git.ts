@@ -49,7 +49,7 @@ const HEAVY_GIT_TIMEOUT_MS = 120000;
  * (which would leave `process.env`'s own value untouched). See `gitExec`'s
  * elevated-branch call site for the full reasoning (CodeRabbit MAJOR, #2364).
  */
-const GIT_UNSET_LOCATION_ENV: Record<string, string | undefined> = Object.fromEntries(
+export const GIT_UNSET_LOCATION_ENV: Record<string, string | undefined> = Object.fromEntries(
   GIT_LOCATION_ENV_VARS.map((key) => [key, undefined]),
 );
 

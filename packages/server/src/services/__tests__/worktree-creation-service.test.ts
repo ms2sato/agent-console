@@ -71,7 +71,7 @@ const mockWorktreeService = {
 // default for `bun test` runs. The real (silent) logger is used directly,
 // avoiding a process-global `mock.module()` of a module other test files
 // import for real (`.claude/rules/testing.md` Anti-Pattern #2).
-const { createWorktreeWithSession } = await import('../worktree-creation-service.js');
+const { createWorktreeWithSession, setUpRecreatedWorktree } = await import('../worktree-creation-service.js');
 
 // --- Helpers ---
 
@@ -725,5 +725,82 @@ describe('createWorktreeWithSession', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toBe('original error');
+  });
+});
+
+describe('setUpRecreatedWorktree', () => {
+  beforeEach(() => {
+    setupMemfs();
+    resetGitMocks();
+  });
+
+  afterEach(() => {
+    cleanupMemfs();
+  });
+
+  function service(over: { index?: number; copyFails?: boolean; commandFails?: boolean } = {}) {
+    const calls: string[] = [];
+    return {
+      calls,
+      getWorktreeIndexNumber: async () => over.index ?? 4,
+      copyTemplates: async (_repo: string, _orgRepo: string, target: { worktreeNum: number; branch: string }) => {
+        calls.push(`copy ${target.worktreeNum} ${target.branch}`);
+        if (over.copyFails) throw new Error('copy failed');
+        return [];
+      },
+      executeHookCommand: async (command: string, worktreePath: string, vars: { worktreeNum: number }) => {
+        calls.push(`run ${command} ${worktreePath} ${vars.worktreeNum}`);
+        return { success: !over.commandFails };
+      },
+    };
+  }
+  const params = {
+    repoPath: '/repos/my-repo',
+    setupCommand: 'setup',
+    worktreePath: '/worktrees/wt',
+    branch: 'work',
+    requestUsername: null,
+  };
+
+  it('copies the templates and then runs the set-up command with the index of the record', async () => {
+    const s = service();
+
+    expect(await setUpRecreatedWorktree(params, s)).toBe(true);
+    expect(s.calls).toEqual(['copy 4 work', 'run setup /worktrees/wt 4']);
+  });
+
+  it('runs nothing and says it failed when there is no record', async () => {
+    const s = service({ index: 0 });
+
+    expect(await setUpRecreatedWorktree(params, s)).toBe(false);
+    expect(s.calls).toEqual([]);
+  });
+
+  for (const over of [{ copyFails: true }, { commandFails: true }]) {
+    it(`says it failed, without throwing: ${Object.keys(over)[0]}`, async () => {
+      expect(await setUpRecreatedWorktree(params, service(over))).toBe(false);
+    });
+  }
+
+  it('gives the set-up command 30 minutes, and says it failed when that is reached', async () => {
+    const limits: Array<number | undefined> = [];
+    const s = {
+      ...service(),
+      executeHookCommand: async (...args: unknown[]) => {
+        const limit = args[5] as number | undefined;
+        limits.push(limit);
+        return { success: false, error: `Command timed out after ${limit} ms` };
+      },
+    };
+
+    expect(await setUpRecreatedWorktree(params, s)).toBe(false);
+    expect(limits).toEqual([30 * 60_000]);
+  });
+
+  it('only copies when the repository has no set-up command', async () => {
+    const s = service();
+
+    expect(await setUpRecreatedWorktree({ ...params, setupCommand: null }, s)).toBe(true);
+    expect(s.calls).toEqual(['copy 4 work']);
   });
 });

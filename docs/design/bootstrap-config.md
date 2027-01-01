@@ -217,7 +217,7 @@ The first pass runs before sessions are resumed or restored by anything else, an
 
 ## 8. Keeping managed sessions running
 
-A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does five repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again**, **a deleted session is created again** and **a session the server paused is resumed**. A deleted folder of a session that is still there is a later step of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does six repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again**, **a deleted session is created again**, **a session the server paused is resumed** and **a lost folder is created again**. An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
 
 ### What it holds, when it starts and stops
 
@@ -288,7 +288,7 @@ The server pauses a session on its own when a start finds its folder not visible
 At each periodic check, for each entry whose session is not in memory, in the keeper's queue:
 
 - **Only `paused_origin = server` is resumed.** `user`, `agent` and no value never are.
-- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks and its refusals, but without the repository's resume command: a server pause ran no pause command. `missing` or `unknown`: nothing is done and nothing is counted.
+- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks and its refusals, but without the repository's resume command: a server pause ran no pause command (the exception is the pause of a running session whose folder was lost, see "A lost folder"). `missing` or `unknown`: nothing is done and nothing is counted.
 - **"May touch" for a session that is not running:** the server is not shutting down, the session is not being deleted or paused, and no operation holds its lifecycle lock. Otherwise it is left for the next check.
 - **A session with no pause time and no owner.** An automatic resume at start that is refused before the session is restored leaves its row with neither. The keeper writes the pause time and `server` on such a row, under the same rule and holding the lifecycle lock, with the row read again under it. So it never marks a session that is being resumed, paused or deleted, and one held by an ownership conversion is looked at again at the next check. A failed write does nothing else and is tried again at the next check. An orphaned row is not marked. A session the config does not declare is not touched. The next check resumes a marked session.
 - **The limit.** At most 3 failed resumes in a row per entry, then `session-not-resumed` is told once and nothing more is tried. A resume refused because something else holds the session, a folder that is not `ok` and a server shutdown are not failures. The series ends when a check sees the session still running 10 minutes after it first saw it running, whoever resumed it. A server restart also clears it.
@@ -296,6 +296,69 @@ At each periodic check, for each entry whose session is not in memory, in the ke
 A person who wants a server-paused declared session to stay down pauses it after it runs again; a paused session cannot be paused.
 
 After a resume the resume digest applies as for any resume; the server sends nothing more, and `prompts.onRestart` is not sent for it.
+
+### A lost folder
+
+A declared session whose worktree folder was removed gets the folder back from its branch. The keeper does it at the periodic check, for sessions the config declares and no others. Every declared session is a worktree session with a branch.
+
+| Operation | Config file | MCP | UI | REST |
+|---|---|---|---|---|
+| Create a declared session's lost folder again from its branch (`owner-confirmed 2027-01-01`) | do: every entry, no field | not here: automatic, nothing to call | not here: no control; the person is told | not here: no route |
+
+**Lost** means: the folder check is `missing`, and the parent directory and the repository's main folder are `ok`, in two looks at least 60 s apart. `unknown` anywhere is never lost. The rule is one shared function, also used by the conditional wakeups.
+
+**Never while everything is away.** When two or more declared sessions exist and the folder of every one of them is `missing` or `unknown` in the same look, nothing is repaired, and one warn line says so each time this starts. With one declared session the parent and repository rule alone decides.
+
+**One path.** Starting only the agent again would leave the old process, the file watch, the diff push and the branch watcher on the folder that is gone, so the session goes through pause, add and resume:
+
+1. A running session is paused by the server (`paused_origin = server`). The repository's pause command runs, as for every pause of a running session, and the session's terminals end.
+2. The folder of a session the server paused is added again at the same path on the session's branch (the branch the session records, which follows what was checked out).
+3. The set-up a creation runs (copied files, then the set-up command) runs, through the same code. A set-up that fails does not stop the resume; the messages then add "the repository's set-up failed".
+4. The session is resumed. The repository's resume command runs when this repair is what paused the session, also when the folder came back by itself. It does not run for a session the server had paused before, or after a server restart between these steps: that is an ordinary server resume.
+
+Nothing is done while the session is being deleted, paused or resumed, is held by an ownership conversion or is being restarted. Right before the pause the folder is asked about again.
+
+**Checked before the pause.** What can refuse without changing anything is checked first, so a running session stays running and untouched. The same reasons are checked again before the add.
+
+| Reason | When |
+|---|---|
+| `paused-by-person` | the session is paused, and not by the server. Its folder is not touched |
+| `branch-gone` | the session records no branch, or the branch does not exist |
+| `branch-in-use` | the branch is checked out in another worktree |
+| `path-taken` | something else is now at the path, or git's registration of the missing folder is on another branch (or detached) than the session records |
+| `worktree-locked` | git holds the registration of the missing worktree as locked |
+| `repeated-loss` | the folder was already created again for this entry within 24 hours |
+| `add-failed` | `git worktree add` failed (not checked before: it is the attempt itself) |
+| `cannot-check` | git cannot be asked about the worktree, or the entry's repository is not registered (then the folder alone is looked at: `missing` with the parent `ok`) |
+
+An orphaned session is left alone.
+
+**Over the one registration.** git keeps the removed folder registered. The server adds over it with `git worktree add -f <path> <branch>`: no `remove`, no `prune`; the only force is the single `-f` of `add`, which git documents for a missing registered worktree and which does not delete a file. Without a registration the add has no `-f`. Right before the add the path is looked at once more (nothing is at it, the parent and the repository's main folder are `ok`) and git's registrations are read again; `-f` also lets git add a branch that is checked out elsewhere, so that reading is the only guard for `branch-in-use`. A folder that comes back between the look and the add is not touched: git refuses it as existing and the add counts as failed. A failed add leaves at most the registration of the missing folder, as before the repair, except one stopped by its 120 s limit (see the known limits), which is never counted as created. A failed add that checked the folder out all the same (a failing checkout hook) counts as created, unless git ended with its fatal status (128), which is also how it refuses a folder that is there.
+
+**Limits.** One repair per entry in 24 hours. The limit starts over when the entry's session is replaced. After a failed add the session stays paused by the server and the add is tried again after 1, 5, 15 and then every 60 minutes, without giving up. A resume that fails after the add is counted by the limit of "A session the server paused". These counts are in memory and a server restart clears them.
+
+**While it works.** The add and the set-up run while holding the session's lifecycle lock, so a person's resume or delete of that session is refused as busy until they end. The set-up command of a repair may run for 30 minutes. At that limit it is stopped and the set-up counts as failed: the session is resumed and the messages say so. Without a limit, a set-up that never returns would keep the session from being resumed or deleted and hold the keeper's queue until a restart, with nobody told. The set-up of a worktree creation has no such limit.
+
+**What is not brought back.** No file is copied, restored or guessed: what was not committed is gone.
+
+**Telling.** Two more kinds of "Telling a person", sent the same way:
+
+| Kind | Told when | Fixed sentence |
+|---|---|---|
+| `folder-recreated` | each time a folder was created again | The folder of config entry <key> (session <sessionId>) was lost and was created again from its branch. Changes that were not committed are lost. |
+| `folder-not-recreated` | once per entry and reason, until the folder is visible again | The folder of config entry <key> (session <sessionId>) was lost and could not be created again (<reason>). |
+
+When the server paused the session, `folder-not-recreated` adds "The session is paused by the server and is tried again." The affected session's own agent also gets one message with the `folder-recreated` sentence after the resume, without reply instructions. When the set-up failed, both messages and the TODO end the sentence with "The repository's set-up failed." The agent's message is sent when the session is seen running, also when a person resumed it.
+
+| Kind (reason) | Title | What you can do |
+|---|---|---|
+| `folder-recreated` | A lost folder of a session of the bootstrap config was created again | check the session's work: what was not committed is gone. |
+| `folder-not-recreated` (`paused-by-person`) | A lost folder of a session of the bootstrap config is not created again | resume the session after restoring the folder, or leave it paused. A resume is refused while the folder is missing. |
+| `folder-not-recreated` (`branch-gone`) | the same | restore the branch; the server then creates the folder. |
+| `folder-not-recreated` (`branch-in-use`, `path-taken`, `worktree-locked`) | the same | free the branch or the path, or unlock the worktree; the server then creates the folder. |
+| `folder-not-recreated` (`repeated-loss`) | the same | find what removes the folder; the server tries again 24 hours after the last repair. |
+| `folder-not-recreated` (`add-failed`) | the same | see the server log; the server keeps trying. If the folder is there afterwards, it may be partly checked out: check it with git status. |
+| `folder-not-recreated` (`cannot-check`) | the same | see the server log; check that the repository is registered. |
 
 ### The trigger and what is not started again
 
@@ -394,6 +457,9 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_child_link_not_updated` | warn | `key` (the child's), `sessionId`, `parentSessionId` | a child that exists was not pointed at its parent's new session |
 | `managed_session_resumed` | info | `key`, `sessionId`, `attempt` | a session the server paused was resumed |
 | `managed_session_resume_gave_up` | warn | `key`, `sessionId`, `attempts` | once, when nothing more is tried |
+| `managed_session_folder_recreated` | info | `key`, `sessionId` | a lost folder was added again |
+| `managed_session_folder_not_recreated` | warn | `key`, `sessionId`, `reason` (as in "A lost folder"), and `errorName` when git cannot be asked | once per entry and reason, until the folder is visible again |
+| `managed_session_folders_all_away` | warn | `count` | each time every declared session's folder starts to be out of sight |
 | `managed_telling_failed` | warn | `key`, `kind`, `part` (`todo` or `message`), `errorName` or `reason` | the TODO could not be written, or the message was refused |
 | `managed_telling_no_recipient` | debug | `key`, `kind` | there is no session to send the message to |
 
@@ -443,6 +509,10 @@ PR 2 decisions:
 
 ## 10. Known limits
 
+- **A lost folder:** uncommitted and ignored files are not recoverable. Terminals of the session end and start again, and the repository's pause and resume commands run when the repair itself paused the running session. After a server restart between the pause and the resume, the pause command has run and the resume command does not, and the set-up may not have run. A session made by hand in the same folder is not paused: its processes stay on the removed folder until it is restarted. Not measured: a real CLI finding its conversation in the folder created again, and multi-user mode.
+- **A partial checkout left by an add that was stopped** (its 120 s limit): the next check finds the folder `ok` and resumes the session in a folder that may be partly checked out. Nothing is deleted and nothing committed is lost; the `add-failed` TODO and message tell the person to check it.
+- **A person's or an agent's pause that arrives while the repair is pausing** joins that pause and the session is recorded as theirs: it is not resumed, and its folder is left alone as for any pause that is not the server's. One asked for after that pause has ended finds the session already paused, changes nothing, and the session is resumed once the folder is added.
+- **When the worktrees' parent directory is itself a mount point and the config declares one session,** an unmounted disk looks like a lost folder, and the folder is added inside the empty mount point.
 - **Trust the repository for the agent before using `prompts.onRestart`.** Once per repository, as the OS user that runs the sessions: open the agent of one of its worktrees (for example the first managed session's) and answer its trust dialog. The trust is kept for the repository's location, not per worktree, so every later worktree of that repository starts without the dialog; rely on the restart prompt only after that. A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.

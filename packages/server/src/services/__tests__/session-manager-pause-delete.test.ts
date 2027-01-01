@@ -32,6 +32,7 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import type { SessionManager } from '../session-manager.js';
+import type { PauseOrigin } from '../../repositories/persisted-types.js';
 import type { AppServerMessage, WorktreeDeletePayload } from '@agent-console/shared';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { deleteWorktree, type DeleteWorktreeDeps } from '../worktree-deletion-service.js';
@@ -296,6 +297,68 @@ describe('SessionManager: a pause and a deletion of one session', () => {
     expect(await deleting).toBe(true);
     expect(refused.error).toBeInstanceOf(SessionDeletingError);
     expectNothingHeld(manager, session.id);
+  });
+
+  describe('a pause that joins one in flight', () => {
+    /** A pause by `first`, held at its pause command until `finish` is called. */
+    async function pauseInFlight(first: PauseOrigin, options: Parameters<typeof createManager>[0] = {}) {
+      const entered = gate();
+      const released = gate();
+      const manager = await createManager({
+        executeHookCommand: async () => {
+          entered.open();
+          await released.opened;
+          return { success: true };
+        },
+        ...options,
+      });
+      const session = await createSession(manager);
+      const pausing = manager.pauseSession(session.id, first);
+      await entered.opened;
+      return { manager, sessionId: session.id, pausing, finish: released.open };
+    }
+
+    for (const [first, joiners, stands] of [
+      ['server', ['user'], 'user'],
+      ['server', ['agent'], 'agent'],
+      ['server', ['server'], 'server'],
+      ['agent', ['user'], 'user'],
+      ['agent', ['server'], 'agent'],
+      ['user', ['agent'], 'user'],
+      ['user', ['server'], 'user'],
+      ['server', ['agent', 'user'], 'user'],
+      ['server', ['user', 'agent'], 'user'],
+    ] as const) {
+      it(`records ${stands} when ${joiners.join(' then ')} joins a pause by ${first}`, async () => {
+        const p = await pauseInFlight(first);
+        const joined = joiners.map((origin) => p.manager.pauseSession(p.sessionId, origin));
+        p.finish();
+
+        // The row says it by the time any of them is answered, the first caller included.
+        await p.pausing;
+        const atFirst = await sessionRow(p.sessionId);
+        await Promise.all(joined);
+
+        expect(atFirst?.paused_origin).toBe(stands);
+        expect((await sessionRow(p.sessionId))?.paused_origin).toBe(stands);
+        expect((await sessionRow(p.sessionId))?.paused_at).toBe(atFirst?.paused_at);
+        expectNothingHeld(p.manager, p.sessionId);
+      });
+    }
+
+    it('writes nothing about a joiner when the pause fails', async () => {
+      const p = await pauseInFlight('server');
+      const save = spyOn(sessionRepository, 'save').mockRejectedValue(new Error('disk full'));
+      const write = spyOn(sessionRepository, 'setPauseOrigin');
+      const joined = outcomeOf(p.manager.pauseSession(p.sessionId, 'user'));
+      p.finish();
+
+      expect((await outcomeOf(p.pausing)).error).toBeInstanceOf(Error);
+      expect((await joined).error).toBeInstanceOf(Error);
+      expect(write).not.toHaveBeenCalled();
+      expect((await sessionRow(p.sessionId))?.paused_origin).toBeNull();
+      save.mockRestore();
+    });
   });
 
   describe('worktree removal', () => {

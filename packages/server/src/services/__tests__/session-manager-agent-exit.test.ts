@@ -357,6 +357,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
         const restart = manager.restartAgentWorker(session.id, worker.id, 'continue');
         await reached.promise;
         expect(manager.managedStartState(session.id, worker.id)).toBe('not-now');
+        expect(manager.managedFolderState(session.id)).toBe('not-now');
         expect(manager.mayPollSaveWorker(session.id, worker.id)).toBe(true);
         release.resolve();
         await restart;
@@ -382,6 +383,24 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
 
       expect(manager.managedStartState(session.id, 'gone')).toBe('worker-gone');
       expect(manager.managedStartState('gone', worker.id)).toBe('session-not-loaded');
+    });
+
+    it('tells whether a session\'s folder may be replaced, and whether it is running', async () => {
+      const { manager, session } = await setup();
+      expect(manager.managedFolderState(session.id)).toBe('running');
+
+      expect(manager.acquireSessionLifecycleLock(session.id, 'folder-repair')).toBe(true);
+      expect(manager.managedFolderState(session.id)).toBe('not-now');
+      manager.releaseSessionLifecycleLock(session.id);
+
+      Object.assign(manager, { conversionHolds: { isHeld: () => true, dispose: () => {} } });
+      expect(manager.managedFolderState(session.id)).toBe('not-now');
+      Object.assign(manager, { conversionHolds: null });
+
+      expect(await manager.pauseSession(session.id, 'server')).toBeTruthy();
+      expect(manager.managedFolderState(session.id)).toBe('stopped');
+      manager.acquireSessionLifecycleLock(session.id, 'folder-repair');
+      expect(manager.managedFolderState(session.id)).toBe('not-now');
     });
 
     it('answers for a session with no worker to name: touchable, held, or not loaded', async () => {

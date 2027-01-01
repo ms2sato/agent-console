@@ -12,7 +12,7 @@ import { validateId } from '../../inter-session-message-service.js';
 import type { WorkerNotificationResult } from '../../session-manager.js';
 import type { BootstrapEntryPlan } from '../apply-sessions.js';
 import type { KeeperTrouble, KeptRecord } from '../managed-session-keeper.js';
-import { createManagedSessionTelling, type ManagedSessionTellingDeps } from '../managed-session-telling.js';
+import { createFolderNotice, createManagedSessionTelling, type ManagedSessionTellingDeps } from '../managed-session-telling.js';
 
 const NOW = new Date('2027-01-01T00:00:00.000Z');
 const AGENT_DOWN: KeeperTrouble = { kind: 'agent-down', key: 'watch', sessionId: 's-watch', workerId: 'w1', reason: 'limit' };
@@ -348,4 +348,78 @@ describe('createManagedSessionTelling', () => {
       expect(() => validateId(sent[0]!.from.id, 'fromSessionId')).not.toThrow();
     });
   });
+
+  const FOLDER_SENTENCE =
+    'The folder of config entry watch (session s-watch) was lost and was created again from its branch. Changes that were not committed are lost.';
+
+  it('tells a folder created again, and that the set-up failed when it did', async () => {
+    await telling()({ kind: 'folder-recreated', key: 'watch', sessionId: 's-watch', setUpFailed: true });
+
+    const [todo] = await open();
+    expect(todo!.title).toBe('A lost folder of a session of the bootstrap config was created again');
+    expect(todo!.body).toContain(`${FOLDER_SENTENCE} The repository's set-up failed.`);
+    expect(todo!.body).toContain("What you can do: check the session's work: what was not committed is gone.");
+    expect(sent[0]!.content).toContain(`${FOLDER_SENTENCE} The repository's set-up failed.`);
+  });
+
+  for (const [reason, pausedByServer, advice] of [
+    [
+      'paused-by-person',
+      false,
+      'resume the session after restoring the folder, or leave it paused. A resume is refused while the folder is missing.',
+    ],
+    ['branch-gone', true, 'restore the branch; the server then creates the folder.'],
+    ['branch-in-use', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
+    ['path-taken', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
+    ['worktree-locked', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
+    ['repeated-loss', false, 'find what removes the folder; the server tries again 24 hours after the last repair.'],
+    [
+      'add-failed',
+      true,
+      'see the server log; the server keeps trying. If the folder is there afterwards, it may be partly checked out: check it with git status.',
+    ],
+    ['cannot-check', false, 'see the server log; check that the repository is registered.'],
+  ] as const) {
+    it(`tells a folder that is not created again (${reason})`, async () => {
+      await telling()({ kind: 'folder-not-recreated', key: 'watch', sessionId: 's-watch', reason, pausedByServer });
+
+      const [todo] = await open();
+      const sentence = `The folder of config entry watch (session s-watch) was lost and could not be created again (${reason}).`;
+      expect(todo!.body).toContain(
+        pausedByServer ? `${sentence} The session is paused by the server and is tried again.` : `${sentence}\n`,
+      );
+      expect(todo!.body).toContain(`What you can do: ${advice}`);
+    });
+  }
+
+  it('sends the session\'s own agent the one message about its folder, asking for no reply', async () => {
+    const notice = createFolderNotice({
+      ports: {
+        sessions: { findSession: async (id) => sessions.get(id) },
+        sendSessionMessage: async (params) => {
+          sent.push(params);
+          return answer();
+        },
+      },
+      logger: { warn: (fields: unknown) => void lines.push({ level: 'warn', fields: fields as Record<string, unknown> }) },
+    });
+
+    await notice('watch', 's-watch', false);
+
+    expect(sent).toEqual([
+      {
+        from: sessions.get('s-watch')!,
+        toSessionId: 's-watch',
+        toWorkerId: 's-watch-w',
+        content: `Sent by the server: ${FOLDER_SENTENCE}`,
+        noReply: true,
+      },
+    ]);
+    expect(lines).toEqual([]);
+
+    await notice('watch', 'gone', false);
+    expect(sent).toHaveLength(1);
+    expect(events('managed_telling_failed')).toHaveLength(1);
+  });
+
 });

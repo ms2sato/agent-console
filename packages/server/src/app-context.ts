@@ -62,9 +62,10 @@ import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bo
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
 import { ManagedSessionResume } from './services/bootstrap/managed-session-resume.js';
-import { createManagedSessionTelling } from './services/bootstrap/managed-session-telling.js';
+import { createFolderNotice, createManagedSessionTelling } from './services/bootstrap/managed-session-telling.js';
+import { ManagedSessionFolder } from './services/bootstrap/managed-session-folder.js';
 import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
-import { createWorktreeWithSession } from './services/worktree-creation-service.js';
+import { createWorktreeWithSession, setUpRecreatedWorktree } from './services/worktree-creation-service.js';
 import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
 import { initializeDatabase, createDatabaseForTest, closeDatabase, getGlobalDatabase } from './database/connection.js';
 import { JobQueue as JobQueueClass } from './jobs/job-queue.js';
@@ -1075,8 +1076,40 @@ export async function createAppContext(
                 mayTouch: (sessionId) => sessionManager.mayTouchStoppedSession(sessionId),
                 findRow: (sessionId) => sessionRepository.findById(sessionId),
                 markPausedByServer: (sessionId) => sessionManager.markSessionPausedByServer(sessionId),
-                resume: (sessionId) => sessionManager.resumeSessionPausedByServer(sessionId),
+                resume: (sessionId, runResumeCommand) =>
+                  sessionManager.resumeSessionPausedByServer(sessionId, runResumeCommand),
               },
+              folder: new ManagedSessionFolder({
+                keeper,
+                sessions: {
+                  findRow: (sessionId) => sessionRepository.findById(sessionId),
+                  folderState: (sessionId) => sessionManager.managedFolderState(sessionId),
+                  pause: async (sessionId) => (await sessionManager.pauseSession(sessionId, 'server')).paused,
+                  hold: (sessionId) =>
+                    sessionManager.acquireSessionLifecycleLock(sessionId, 'folder-repair')
+                      ? () => sessionManager.releaseSessionLifecycleLock(sessionId)
+                      : null,
+                  spawnUsername: (createdBy) => sessionManager.sessionSpawnUsername(createdBy),
+                },
+                repository: (repositoryId) => repositoryManager.getRepository(repositoryId),
+                worktrees: {
+                  findObstacle: ({ repoPath, worktreePath, branch, username }) =>
+                    worktreeService.findLostWorktreeObstacle(repoPath, worktreePath, branch, username),
+                  recreate: async ({ repoPath, worktreePath, branch, username }) =>
+                    // A deletion of this folder may be under way without the session's lock yet.
+                    isDeletionInProgress(worktreePath)
+                      ? { outcome: 'not-lost' }
+                      : worktreeService.recreateLostWorktree(repoPath, worktreePath, branch, username),
+                  setUp: ({ repoPath, worktreePath, branch, username }, setupCommand) =>
+                    setUpRecreatedWorktree(
+                      { repoPath, setupCommand, worktreePath, branch, requestUsername: username },
+                      worktreeService,
+                    ),
+                },
+                notice: createFolderNotice(checkParts),
+                checkFolder: (path) => sessionManager.checkSessionFolder(path),
+                now: () => checkParts.ports.now(),
+              }),
               checkFolder: (path) => sessionManager.checkSessionFolder(path),
               now: () => checkParts.ports.now(),
             });
