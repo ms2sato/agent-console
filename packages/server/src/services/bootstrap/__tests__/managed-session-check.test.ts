@@ -4,13 +4,14 @@
  * running".
  */
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
-import type { CreateWorkerParams, Worker } from '@agent-console/shared';
+import type { CreateWorkerParams, Repository, Worker } from '@agent-console/shared';
 import { ServerStoppingError, SessionDeletingError, SessionPausingError } from '../../../lib/errors.js';
 import type { BootstrapBinding } from '../../../repositories/bootstrap-binding-repository.js';
 import type { TimerRepository } from '../../../repositories/timer-repository.js';
 import type { WorkerNotificationResult } from '../../session-manager.js';
 import { MAX_TIMERS_PER_SESSION, TimerManager } from '../../timer-manager.js';
 import { bootstrapEntryPlans, type BootstrapEntryPlan } from '../apply-sessions.js';
+import type { BootstrapHandoff } from '../apply.js';
 import type { BootstrapTimerEntry } from '../config.js';
 import { ManagedSessionCheck } from '../managed-session-check.js';
 import {
@@ -25,7 +26,38 @@ const NOW = 1_800_000_000_000;
 
 const TICK: BootstrapTimerEntry = { key: 'tick', intervalSeconds: 3600, action: 'ACTION TEXT' };
 
-type FakeWorker = { id: string; type: Worker['type']; createdAt: string };
+type FakeWorkerType = Exclude<Worker['type'], 'file-viewer'>;
+
+function buildWorker(id: string, type: FakeWorkerType, createdAt: string): Worker {
+  const base = { id, name: id, createdAt };
+  switch (type) {
+    case 'agent':
+      return { ...base, type, agentId: 'claude-code', activated: true };
+    case 'terminal':
+      return { ...base, type, activated: true };
+    case 'git-diff':
+      return { ...base, type, baseCommit: 'abc' };
+    case 'embedded-agent':
+      return {
+        ...base,
+        type,
+        embeddedAgentId: 'emb-1',
+        activated: true,
+        autoCompaction: true,
+        reasoningEffort: null,
+        hasParameterOverride: false,
+      };
+  }
+}
+
+const REPOSITORY: Repository = {
+  id: 'repo-1',
+  name: 'app',
+  path: '/repos/app',
+  createdAt: '2027-01-01T00:00:00.000Z',
+  orchestratorSessionIds: [],
+  clonedSourceRepoPath: null,
+};
 
 interface Line {
   level: 'info' | 'warn' | 'error' | 'debug';
@@ -45,11 +77,8 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
   const logger = { info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') };
   let clock = NOW;
   let made = 0;
-  const worker = (id: string, type: Worker['type'] = 'agent', age = 0): FakeWorker => ({
-    id,
-    type,
-    createdAt: new Date(clock - age).toISOString(),
-  });
+  const worker = (id: string, type: FakeWorkerType = 'agent', age = 0): Worker =>
+    buildWorker(id, type, new Date(clock - age).toISOString());
   const world = {
     state: 'touchable' as ManagedSessionState,
     workers: [worker('w1')],
@@ -65,6 +94,7 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
     notice: async (): Promise<WorkerNotificationResult> => ({ ok: true }),
   };
   const created: CreateWorkerParams[] = [];
+  const requestedAgents: (string | undefined)[] = [];
   const restores: string[] = [];
   const steps: string[] = [];
   const notices: unknown[][] = [];
@@ -72,9 +102,9 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
   const timerStore: TimerRepository = {
     save: async () => {},
     delete: async () => {},
-    deleteBySessionId: async () => {},
+    deleteBySessionId: async () => 0,
     findAll: async () => [],
-  } as unknown as TimerRepository;
+  };
   const timers = new TimerManager(() => {}, timerStore);
 
   const records: ManagedSessionRecord[] = [
@@ -128,15 +158,18 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
       },
       timers,
       now: () => new Date(clock),
-      resolveAgent: () => {
+      resolveAgent: (agent) => {
+        requestedAgents.push(agent);
         if (!world.resolves) return { ok: false };
-        return world.embedded ? { ok: true, embeddedAgentId: 'emb-1' } : { ok: true, agentId: 'claude-code' };
+        return world.embedded
+          ? { ok: true, embeddedAgentId: 'emb-1' }
+          : { ok: true, agentId: agent ?? 'claude-code' };
       },
-      repositories: { getRepository: () => (world.repository ? ({ id: 'repo-1' } as never) : undefined) },
+      repositories: { getRepository: () => (world.repository ? REPOSITORY : undefined) },
       sessions: {
         getLiveSession: (sessionId) => {
           if (world.liveFails) throw new TypeError('cannot read');
-          return { id: sessionId, workers: [...world.workers] as unknown as Worker[] };
+          return { id: sessionId, workers: [...world.workers] };
         },
         activateEmbeddedAgentWorker: (_sessionId, workerId) => {
           steps.push(`activate:${workerId}`);
@@ -151,9 +184,9 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
         created.push(params);
         steps.push('create');
         await world.create(params);
-        const next = worker(`made-${(made += 1)}`, params.type as Worker['type']);
+        const next = worker(`made-${(made += 1)}`, params.type === 'embedded-agent' ? 'embedded-agent' : 'agent');
         world.workers.push(next);
-        return next as unknown as Worker;
+        return next;
       },
     },
     logger,
@@ -190,7 +223,7 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
     return info.id;
   };
   return {
-    keeper, check, world, lines, created, restores, steps, notices, bindings, timers,
+    keeper, check, world, lines, created, requestedAgents, restores, steps, notices, bindings, timers,
     worker, pass, look, confirm, cycle, remove, removeAll, events, noisy, boundTimer, bind,
   };
 }
@@ -324,6 +357,42 @@ describe('ManagedSessionCheck: what holds a session', () => {
     expect(h.timers.listTimers('s1')).toEqual([]);
   });
 
+  /** Take the session during the `nth` binding read, counted from now. */
+  const holdDuringRead = (h: ReturnType<typeof harness>, nth: number) => {
+    const reads = { count: 0 };
+    h.world.find = async () => {
+      if ((reads.count += 1) === nth) h.world.state = 'not-now';
+    };
+    return reads;
+  };
+
+  // Measured: fails without the question before the creation.
+  it('creates no timer when a pause begins during the binding read of the creation', async () => {
+    const h = harness({ timers: [TICK] });
+    // Read 1 is the look, 2 the second look, 3 the one right before the creation.
+    const reads = holdDuringRead(h, 3);
+    await h.cycle();
+    expect(reads.count).toBe(3);
+    expect(h.timers.listTimers('s1')).toEqual([]);
+    expect(h.bindings.size).toBe(0);
+    expect(h.lines).toEqual([]);
+
+    h.world.state = 'touchable';
+    await h.cycle();
+    expect(h.timers.listTimers('s1')).toHaveLength(1);
+  });
+
+  // Measured: fails without the question before the deletion.
+  it('keeps an orphaned timer when a pause begins during the binding read before its deletion', async () => {
+    const h = harness({ timers: [TICK] });
+    const old = h.bind('deleted-worker');
+    const reads = holdDuringRead(h, 2);
+    await h.cycle();
+    expect(reads.count).toBe(2);
+    expect(h.timers.listTimers('s1')).toMatchObject([{ id: old }]);
+    expect(h.lines).toEqual([]);
+  });
+
   it('drops nothing and creates nothing for a deleted session', async () => {
     const h = harness();
     h.removeAll();
@@ -346,6 +415,14 @@ describe('ManagedSessionCheck: a deleted worker', () => {
     expect(h.notices).toEqual([['s1', 'made-1', 'watch', 'PROMPT TEXT', 'agent-recreate']]);
     expect(h.events('agent_worker_restart_notice')).toMatchObject([{ workerId: 'made-1', outcome: 'sent' }]);
     expect(JSON.stringify(h.lines)).not.toContain('PROMPT TEXT');
+  });
+
+  it('asks for the agent the entry names, not the default one', async () => {
+    const h = harness({ agent: 'configured-agent' });
+    h.removeAll();
+    await h.cycle();
+    expect(h.requestedAgents).toEqual(['configured-agent']);
+    expect(h.created).toEqual([{ type: 'agent', agentId: 'configured-agent' }]);
   });
 
   it.each([undefined, '  '])('hands over nothing when onRestart is %j', async (onRestart) => {
@@ -658,10 +735,12 @@ describe('ManagedSessionCheck: a deleted config timer', () => {
 
 describe('bootstrapEntryPlans', () => {
   it('lists sessions and children, a child inheriting its parent\'s repository', () => {
-    const plans = bootstrapEntryPlans({
+    const handoff: BootstrapHandoff = {
       dryRun: false,
-      repositories: new Map([['app', { key: 'app', decision: 'exists', resourceId: 'repo-1' }]]),
+      repositories: new Map([['app', { decision: 'exists', resourceId: 'repo-1' }]]),
       config: {
+        repositories: [],
+        inboundWebhooks: [],
         sessions: [
           {
             key: 'parent',
@@ -674,8 +753,8 @@ describe('bootstrapEntryPlans', () => {
           },
         ],
       },
-    } as unknown as Parameters<typeof bootstrapEntryPlans>[0]);
-    expect([...plans]).toEqual([
+    };
+    expect([...bootstrapEntryPlans(handoff)]).toEqual([
       ['parent', { repositoryId: 'repo-1', agent: 'x', model: 'm', timers: [TICK] }],
       ['child', { repositoryId: 'repo-1', timers: [] }],
     ]);
