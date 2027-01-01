@@ -49,9 +49,9 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { WorktreeRepository, WorktreeRecord } from '../repositories/worktree-repository.js';
 import { SqliteWorktreeRepository } from '../repositories/sqlite-worktree-repository.js';
-
 import { checkFolder, classifyFsError, isFolderMissing } from '../lib/folder-check.js';
 import type { WorktreeObstacle } from './bootstrap/managed-session-keeper.js';
+
 const logger = createLogger('worktree-service');
 
 /**

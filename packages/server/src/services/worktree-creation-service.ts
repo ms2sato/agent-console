@@ -95,14 +95,17 @@ export interface CreateWorktreeResult {
 }
 
 /**
- * Orchestrate worktree creation: fetch remote, create worktree, setup command, create session.
- *
- * On failure after worktree creation, rolls back by force-removing the created worktree.
+ * The longest the set-up command of a worktree added again may run. Nobody is waiting at it: one that never
+ * returned would keep the session from being resumed or deleted, and hold the session keeper's queue, until
+ * a restart, with nobody told.
  */
+export const RECREATED_SETUP_TIMEOUT_MS = 30 * 60_000;
+
 /**
  * The set-up a creation runs (copied files, then the set-up command), for a
  * worktree added again at its path. The worktree's index comes from its record.
- * False when any of it failed or there is no record. Never throws.
+ * False when any of it failed, the command reached its time limit or there is no
+ * record. Never throws.
  */
 export async function setUpRecreatedWorktree(
   params: {
@@ -139,6 +142,7 @@ export async function setUpRecreatedWorktree(
       { worktreeNum, branch, repo: resolveRepoTemplateName(repoPath) },
       await hookCallerContextFromOriginSession(null, requestUsername, worktreePath),
       requestUsername,
+      RECREATED_SETUP_TIMEOUT_MS,
     );
     return result.success;
   } catch (error) {
@@ -149,6 +153,11 @@ export async function setUpRecreatedWorktree(
 
 export type CreateWorktreeWithSessionFn = typeof createWorktreeWithSession;
 
+/**
+ * Orchestrate worktree creation: fetch remote, create worktree, setup command, create session.
+ *
+ * On failure after worktree creation, rolls back by force-removing the created worktree.
+ */
 export async function createWorktreeWithSession(
   params: CreateWorktreeParams,
   sessionManager: SessionManager,

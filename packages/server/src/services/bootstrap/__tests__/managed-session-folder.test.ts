@@ -42,6 +42,8 @@ function harness(ids: string[] = ['s1']) {
     obstacle: null as WorktreeObstacle | null,
     added: 'created' as RecreateWorktreeResult['outcome'],
     setUpOk: true,
+    /** What the set-up waits for before it answers. */
+    setUpGate: Promise.resolve(),
     resumeFails: false,
     now: START,
   };
@@ -99,6 +101,7 @@ function harness(ids: string[] = ['s1']) {
       },
       setUp: async (_folder, command) => {
         calls.push(`set-up ${command}`);
+        await world.setUpGate;
         return world.setUpOk;
       },
     },
@@ -413,6 +416,25 @@ describe('ManagedSessionFolder', () => {
     expect(h.done('resume')).toHaveLength(1);
     expect(h.done('notice')).toEqual(['notice k-s1 s1 true']);
     expect(h.troubles).toMatchObject([{ kind: 'folder-recreated', setUpFailed: true }]);
+  });
+
+  it('holds the lock while a set-up has not ended, and resumes once it has timed out', async () => {
+    const h = harness();
+    let timeOut!: () => void;
+    h.world.setUpGate = new Promise<void>((resolve) => {
+      timeOut = resolve;
+    });
+    h.world.setUpOk = false;
+    h.lose();
+    await h.look();
+
+    const looking = h.look();
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+    expect(h.calls).toEqual(['pause s1', 'hold s1', ADD, 'set-up setup']);
+
+    timeOut();
+    await looking;
+    expect(h.calls.slice(4)).toEqual(['release s1', 'resume s1 command=true', 'notice k-s1 s1 true']);
   });
 
   it('tells a second loss within 24 hours and repairs again after them', async () => {

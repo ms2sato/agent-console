@@ -782,6 +782,21 @@ describe('setUpRecreatedWorktree', () => {
     });
   }
 
+  it('gives the set-up command 30 minutes, and says it failed when that is reached', async () => {
+    const limits: Array<number | undefined> = [];
+    const s = {
+      ...service(),
+      executeHookCommand: async (...args: unknown[]) => {
+        const limit = args[5] as number | undefined;
+        limits.push(limit);
+        return { success: false, error: `Command timed out after ${limit} ms` };
+      },
+    };
+
+    expect(await setUpRecreatedWorktree(params, s)).toBe(false);
+    expect(limits).toEqual([30 * 60_000]);
+  });
+
   it('only copies when the repository has no set-up command', async () => {
     const s = service();
 

@@ -336,7 +336,7 @@ An orphaned session is left alone.
 
 **Limits.** One repair per entry in 24 hours. A failed add leaves no registration behind; the session stays paused by the server and the add is tried again after 1, 5, 15 and then every 60 minutes, without giving up. A resume that fails after the add is counted by the limit of "A session the server paused". These counts are in memory and a server restart clears them.
 
-**While it works.** The add and the set-up run while holding the session's lifecycle lock, so a resume or a delete of that session is answered busy until they end.
+**While it works.** The add and the set-up run while holding the session's lifecycle lock, so a person's resume or delete of that session is refused as busy until they end. The set-up command of a repair may run for 30 minutes. At that limit it is stopped and the set-up counts as failed: the session is resumed and the messages say so. Without a limit, a set-up that never returns would keep the session from being resumed or deleted and hold the keeper's queue until a restart, with nobody told. The set-up of a worktree creation has no such limit.
 
 **What is not brought back.** No file is copied, restored or guessed: what was not committed is gone.
 
