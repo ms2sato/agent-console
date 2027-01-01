@@ -66,9 +66,21 @@ The application could not be initialized. The cause is in the log line above.
 Common causes: no free disk space, a permission problem, a damaged database file.
 
 Do not delete data.db to fix this: it holds every session. If the file may be
-damaged, stop here and copy it to another place before trying anything else.
+damaged, stop here. Stop every program that has the database open, then copy
+data.db to another place TOGETHER WITH whichever of data.db-wal, data.db-shm
+and data.db-journal exist beside it: recent rows can be in data.db-wal only.
+Or follow "Taking a backup" or "Restoring a backup" in
+docs/multi-user-setup-guide.md.
 Database file: ${DB_PATH}
 `);
+    }
+  });
+
+  test('the general text names every side file to copy with data.db', () => {
+    const text = describeStartupFailure(new Error('disk I/O error'), DB_PATH).join('\n');
+
+    for (const sideFile of ['data.db-wal', 'data.db-shm', 'data.db-journal']) {
+      expect(text).toContain(sideFile);
     }
   });
 });

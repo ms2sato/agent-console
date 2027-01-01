@@ -77,6 +77,9 @@ function outputOf(argv: string[]): string {
  * close as soon as nothing holds a lock on the database file.
  */
 export function readWithSqliteTool(dbPath: string, query: string): string {
+  if (Bun.which('sqlite3') === null) {
+    throw new Error('This test needs the `sqlite3` command-line tool, and it is not on PATH.');
+  }
   return outputOf(['sqlite3', dbPath, query]);
 }
 

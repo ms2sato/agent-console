@@ -44,6 +44,7 @@ const TEST_TIMEOUT_MS = 30_000;
 setDefaultTimeout(TEST_TIMEOUT_MS);
 
 const REAL_CHMOD = fsPromises.chmod;
+const REAL_RENAME = fsPromises.rename;
 
 interface LogLine {
   level: 'info' | 'warn';
@@ -298,13 +299,56 @@ describe('database in WAL mode', () => {
       // Presence control: a privileged user would write here anyway.
       expect(() => fs.writeFileSync(path.join(testDir, 'probe-file'), '')).toThrow();
 
+      let failure: unknown;
       try {
         db = await createDatabaseForTest(dbPath);
-        expect(await pragmaOf(db, 'journal_mode')).toBeString();
       } catch (err) {
-        expect(err).toBeInstanceOf(Error);
-        expect(describeStartupFailure(err, dbPath).join('\n')).toContain('APPLICATION INITIALIZATION FAILED');
+        failure = err;
       }
+
+      if (failure === undefined) {
+        expect(await pragmaOf(db!, 'journal_mode')).toBe('wal');
+      } else {
+        expect(describeStartupFailure(failure, dbPath).join('\n')).toContain('The server cannot write to the database');
+      }
+    });
+
+    test("a crash backup restored by the guide's steps has the rows that were only in -wal", async () => {
+      const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-console-db-wal-backup-'));
+      const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-console-db-wal-live-'));
+      extraDirs.push(backupDir, liveDir);
+      const livePath = path.join(liveDir, 'data.db');
+      /** Leaves a database as a crashed server does. */
+      const crashedDatabase = async (file: string, rows: number) => {
+        const writer = spawnWalWriter(file, rows);
+        children.push(writer);
+        await waitForOutput(writer, 'written');
+        writer.kill('SIGKILL');
+        await writer.exited;
+      };
+      await crashedDatabase(dbPath, 50);
+      fs.copyFileSync(dbPath, path.join(backupDir, 'data.db'));
+      fs.copyFileSync(`${dbPath}-wal`, path.join(backupDir, 'data.db-wal'));
+      await crashedDatabase(livePath, 10);
+      // Presence controls: an old -wal is in the way, and the backup's data.db alone has no table.
+      expect(fs.statSync(`${livePath}-wal`).size).toBeGreaterThan(0);
+      const alone = path.join(testDir, 'alone.db');
+      fs.copyFileSync(path.join(backupDir, 'data.db'), alone);
+      const lone = new BunDatabase(alone);
+      opened.push(lone);
+      expect(read(lone, "SELECT count(*) FROM sqlite_master WHERE name = 'probe'")).toBe(0);
+
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        if (fs.existsSync(`${livePath}${suffix}`)) {
+          fs.renameSync(`${livePath}${suffix}`, path.join(backupDir, `moved-away${suffix}`));
+        }
+      }
+      fs.copyFileSync(path.join(backupDir, 'data.db'), livePath);
+      fs.copyFileSync(path.join(backupDir, 'data.db-wal'), `${livePath}-wal`);
+      db = await createDatabaseForTest(livePath);
+
+      const result = await sql<{ count: number }>`SELECT count(*) AS count FROM probe`.execute(db);
+      expect(result.rows[0]?.count).toBe(50);
     });
   });
 
@@ -396,6 +440,7 @@ describe('database in WAL mode', () => {
 
     /** Runs `hook` once the temporary file exists, right before SQLite fills it. */
     async function beforeVacuum<T>(hook: () => void | Promise<void>, run: () => Promise<T>): Promise<T> {
+      expect(fsPromises.chmod).toBe(REAL_CHMOD);
       const spy = spyOn(fsPromises, 'chmod').mockImplementation(async (file, mode) => {
         await hook();
         await REAL_CHMOD(file, mode);
@@ -404,6 +449,7 @@ describe('database in WAL mode', () => {
         return await run();
       } finally {
         spy.mockRestore();
+        expect(fsPromises.chmod).toBe(REAL_CHMOD);
       }
     }
 
@@ -492,6 +538,8 @@ describe('database in WAL mode', () => {
       test(`a failing ${step} leaves no file and stops the migration`, async () => {
         db = v18Database();
         let filesAtFailure: string[] = [];
+        const real = step === 'chmod' ? REAL_CHMOD : REAL_RENAME;
+        expect(fsPromises[step]).toBe(real);
         const spy = spyOn(fsPromises, step).mockImplementation(async () => {
           filesAtFailure = backupFiles();
           throw new Error(`${step} refused`);
@@ -501,6 +549,7 @@ describe('database in WAL mode', () => {
           await expect(migrateToV19(db, dbPath)).rejects.toThrow(`${step} refused`);
         } finally {
           spy.mockRestore();
+          expect(fsPromises[step]).toBe(real);
         }
 
         // Presence control: the temporary file was there to be removed.

@@ -1428,24 +1428,35 @@ file system. If the switch to WAL is refused, the server logs one warning
 
   Use `sqlite3` 3.51.3 or newer on the live files (`sqlite3 --version`). With an
   older one, stop the server and copy the files instead.
+- **Before copying the files of a stopped server,** make sure no other program
+  has the database open (an SQL tool you left running, for example). If one may,
+  use `.backup` or `VACUUM INTO` instead.
 - **After a clean stop,** `data.db` alone is complete. Check that no
-  `data.db-wal` is left; if one is, copy all three files together.
-- **After a crash,** copy all three files together.
+  `data.db-wal` or `data.db-journal` is left; if one is, copy it with `data.db`.
+- **After a crash,** copy `data.db` together with whichever of `data.db-wal`,
+  `data.db-shm` and `data.db-journal` exist (the last one appears when the
+  server was not in WAL mode).
 
 ### Restoring a backup
 
 1. Stop the server.
-2. Move `data.db-wal` and `data.db-shm` out of the data directory. An old `-wal`
-   left there is replayed into the restored file.
-3. Put the backup in place as `data.db`, owned by the service account.
+2. Move `data.db-wal`, `data.db-shm` and `data.db-journal` out of the data
+   directory. An old `-wal` or `-journal` left there is replayed into the
+   restored file.
+3. Put the backup in place as `data.db`, owned by the service account. If the
+   same backup set has a `data.db-wal` or `data.db-journal`, put that in place
+   beside it too, with the same owner: it can hold rows, or undo a half-made
+   write. Never take one from another set.
 4. Start the server.
 
 Opening a backup made with `.backup` can create `-wal` and `-shm` files beside it.
 
 ### Other processes
 
-- While the server runs, a tool that only reads is fine: it does not block the
-  server's writes. A tool that **writes** takes a lock. The server waits for up
+- While the server runs in WAL mode (its log has `database_journal_mode` with
+  `mode: 'wal'`), a tool that only reads is fine: it does not block the server's
+  writes. In another mode a long read does block them: close the reader if
+  writes fail. A tool that **writes** takes a lock. The server waits for up
   to 2 seconds for each blocked statement, then fails it with
   `database is locked`.
 - The whole server stands still while it waits: terminals and every request stop
