@@ -115,10 +115,15 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "agent_worker_restart_notice"` | What happened to `prompts.onRestart` after a start by the server: `outcome` is `sent`, `queued` (a later line says `sent`), `skipped` or `failed` |
 | `event: "agent_worker_waiting"` | An agent has been waiting for a person (a permission prompt or a question) for 5 minutes; the line repeats every further 5 minutes. Answer it in the session's terminal. `startupQuestion: true` marks a question asked at start-up. The line follows what the server reads on the screen, so an agent without prompt patterns, or one stopped for another reason such as an expired sign-in, does not give it |
 | `event: "agent_worker_waiting_ended"` | A wait that was reported is over: `ended` says whether the agent's state changed (`state-changed`) or its terminal ended (`terminal-ended`). It is an info line, so the log level must include info |
+| `event: "managed_worker_recreated"` | Someone had deleted the agent worker of a config session; the server created it again (within about a minute). It starts a new conversation and gets `prompts.onRestart` |
+| `event: "managed_worker_recreate_gave_up"` | It stays deleted: three new workers in a row did not last (`reason: "limit"`), or the entry's agent no longer exists (`reason: "agent-unresolved"`) |
+| `event: "managed_worker_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered (`reason: "repository-not-registered"`). Logged once until that changes |
+| `event: "managed_timer_recreated"` | A deleted timer of the config was created again. To stop a timer, remove it from the config and restart |
+| `event: "managed_timer_recreate_failed"` | A timer of the config could not be created; `reason` says why. Logged once per change of reason |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
-An agent cannot close, remove or pause a session that the config declares: `close_session`, `remove_worktree` and `pause_session` refuse it. A person still can, in the UI. To stop one for good, remove it from the config file **and then** delete or pause it in the UI.
+`close_session`, `remove_worktree` and `pause_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file **and then** delete or pause it in the UI.
 
 The log does not show an agent that runs without getting anywhere. For a job that repeats, let the agent send a sign to a place outside the server each time it has finished, and raise an alarm when the sign stays away.
 

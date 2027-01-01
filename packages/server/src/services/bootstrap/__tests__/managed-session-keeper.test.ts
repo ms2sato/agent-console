@@ -580,6 +580,33 @@ describe('ManagedSessionKeeper: what holds a session', () => {
   });
 });
 
+describe('ManagedSessionKeeper: a queued repair', () => {
+  it('is not queued twice for a session, and is no longer current once the record is dropped', async () => {
+    const h = harness();
+    const gate = Promise.withResolvers<void>();
+    let merged = 0;
+    h.keeper.enqueue('s1', () => gate.promise);
+    h.keeper.enqueue('s1', async () => void (merged += 1));
+    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'restoring' });
+    gate.resolve();
+    await h.keeper.whenIdle();
+    expect(merged).toBe(0);
+
+    const dropped = Promise.withResolvers<void>();
+    const seen: boolean[] = [];
+    h.keeper.enqueue('s1', async (current) => {
+      seen.push(current());
+      await dropped.promise;
+      seen.push(current());
+    });
+    await Promise.resolve();
+    h.keeper.forgetSession('s1');
+    dropped.resolve();
+    await h.keeper.whenIdle();
+    expect(seen).toEqual([true, false]);
+  });
+});
+
 describe('ManagedSessionKeeper: the restart instruction', () => {
   const record = [{ key: 'watch', sessionId: 's1', onRestart: 'PROMPT TEXT' }];
   const outcomes = (h: ReturnType<typeof harness>) => h.events('agent_worker_restart_notice').map((line) => line.outcome);

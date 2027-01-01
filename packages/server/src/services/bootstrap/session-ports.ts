@@ -43,6 +43,8 @@ const RESTART_PROMPT_SUMMARIES: Record<RestartNoticeCause, string> = {
     'Operator instruction from the bootstrap config (prompts.onRestart), sent because the server restarted. Carry out the instruction in prompt.',
   'agent-relaunch':
     'Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt.',
+  'agent-recreate':
+    "Operator instruction from the bootstrap config (prompts.onRestart), sent because the session's agent worker was deleted and created again. Carry out the instruction in prompt.",
 };
 
 /** The base branch used when neither the entry nor the repository names one (as `delegate_to_worktree`). */

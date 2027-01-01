@@ -1,7 +1,8 @@
 /**
- * Keeps the sessions of the bootstrap config complete while the server runs. It does one kind of repair:
- * a terminal agent that ended unexpectedly is started again, within limits. Everything it knows is in
- * memory. Spec: docs/design/bootstrap-config.md, "Keeping managed sessions running".
+ * Keeps the sessions of the bootstrap config complete while the server runs. It starts a terminal agent
+ * that ended unexpectedly again, within limits, and it holds the records and the queue that every repair
+ * goes through; what is deleted is seen and made again by `managed-session-check.ts`. Everything it knows
+ * is in memory. Spec: docs/design/bootstrap-config.md, "Keeping managed sessions running".
  *
  * It adds no rule about how an agent is started: activation decides the template, the conversation and
  * whether the initial prompt is attached. Its log lines are a contract (ids and the entry's key only).
@@ -12,7 +13,7 @@ import { ServerStoppingError, SessionDeletingError, SessionPausingError } from '
 import type { AgentExit } from '../worker-manager.js';
 import type { RestoreWorkerResult } from '../session-manager.js';
 import type { UnexpectedAgentExit } from './agent-exit-relay.js';
-import type { BootstrapSessionDeps } from './apply-sessions.js';
+import type { BootstrapSessionDeps, RestartNoticeCause } from './apply-sessions.js';
 
 const defaultLogger = createLogger('bootstrap-keeper');
 
@@ -57,7 +58,22 @@ export type ManagedStartState =
   /** The session is not in memory: paused, or gone. */
   | 'session-not-loaded';
 
-export type GiveUpReason = 'limit' | 'cannot-run';
+/** Whether the server may add to a session right now. */
+export type ManagedSessionState =
+  | 'touchable'
+  /** A pause, deletion or lifecycle operation holds it. */
+  | 'not-now'
+  /** The session is not in memory: paused, or gone. */
+  | 'not-loaded';
+
+export type GiveUpReason = 'limit' | 'cannot-run' | 'agent-unresolved';
+
+/** The creations of deleted agent workers of one entry, apart from the series of ended terminals. */
+export interface WorkerRecreation {
+  /** Creations made in the series so far. */
+  count: number;
+  gaveUp: Extract<GiveUpReason, 'limit' | 'agent-unresolved'> | null;
+}
 
 export type ManagedEntryState =
   | { state: 'ok' }
@@ -95,6 +111,7 @@ interface Series {
 
 interface Entry extends ManagedSessionRecord {
   workers: Map<string, Series>;
+  recreation: WorkerRecreation;
 }
 
 interface Target {
@@ -109,13 +126,18 @@ export class ManagedSessionKeeper {
   private readonly logger: NonNullable<ManagedSessionKeeperDeps['logger']>;
   private queue: Promise<void> = Promise.resolve();
   private stopped = false;
+  /** Sessions whose repair is queued or running. */
+  private readonly repairing = new Set<string>();
+  private readonly stopListeners: Array<() => void> = [];
 
   constructor(
     records: readonly ManagedSessionRecord[],
     private readonly deps: ManagedSessionKeeperDeps,
     timing: Partial<KeeperTiming> = {},
   ) {
-    for (const record of records) this.entries.set(record.sessionId, { ...record, workers: new Map() });
+    for (const record of records) {
+      this.entries.set(record.sessionId, { ...record, workers: new Map(), recreation: { count: 0, gaveUp: null } });
+    }
     this.timing = { ...KEEPER_TIMING_DEFAULTS, ...timing };
     this.logger = deps.logger ?? defaultLogger;
   }
@@ -184,9 +206,60 @@ export class ManagedSessionKeeper {
     this.logger.debug({ key: entry.key, sessionId }, 'Managed session record dropped');
   }
 
+  records(): ManagedSessionRecord[] {
+    return [...this.entries.values()];
+  }
+
+  /** The limit and the window of a series, shared by both kinds of series. */
+  get limits(): Pick<KeeperTiming, 'maxStarts' | 'stableUptimeMs'> {
+    return this.timing;
+  }
+
+  recreationOf(sessionId: string): WorkerRecreation | undefined {
+    return this.entries.get(sessionId)?.recreation;
+  }
+
+  /** Drop the exit series of workers the session no longer has. */
+  dropMissingWorkers(sessionId: string, present: ReadonlySet<string>): void {
+    for (const [workerId, series] of this.entries.get(sessionId)?.workers ?? []) {
+      if (present.has(workerId)) continue;
+      this.cancel(series);
+      this.entries.get(sessionId)?.workers.delete(workerId);
+    }
+  }
+
+  /**
+   * Run one repair of a session in the queue. A session whose repair is already waiting or running is not
+   * queued again. `current` turns false when the keeper stops or the record is dropped.
+   */
+  enqueue(sessionId: string, task: (current: () => boolean) => Promise<void>): void {
+    const entry = this.entries.get(sessionId);
+    if (this.stopped || entry === undefined || this.repairing.has(sessionId)) return;
+    const current = (): boolean => !this.stopped && this.entries.get(sessionId) === entry;
+    this.repairing.add(sessionId);
+    this.queue = this.queue.then(async () => {
+      try {
+        if (current()) await task(current);
+      } catch (error) {
+        this.logger.warn(
+          { key: entry.key, sessionId, errorName: error instanceof Error ? error.name : 'unknown' },
+          'Repairing a managed session failed unexpectedly',
+        );
+      } finally {
+        this.repairing.delete(sessionId);
+      }
+    });
+  }
+
+  /** Call `listener` when the keeper stops. */
+  onStop(listener: () => void): void {
+    this.stopListeners.push(listener);
+  }
+
   /** No waiting start is made after this, and none begins. */
   stop(): void {
     this.stopped = true;
+    for (const listener of this.stopListeners) listener();
     for (const entry of this.entries.values()) {
       for (const series of entry.workers.values()) this.cancel(series);
     }
@@ -201,9 +274,9 @@ export class ManagedSessionKeeper {
     const entry = this.entries.get(sessionId);
     if (entry === undefined) return undefined;
     const workers = [...entry.workers.values()];
-    const reason = workers.find((series) => series.gaveUp !== null)?.gaveUp;
+    const reason = entry.recreation.gaveUp ?? workers.find((series) => series.gaveUp !== null)?.gaveUp;
     if (reason) return { state: 'gave-up', reason };
-    return workers.some((series) => series.timer !== undefined || series.busy)
+    return this.repairing.has(sessionId) || workers.some((series) => series.timer !== undefined || series.busy)
       ? { state: 'restoring' }
       : { state: 'ok' };
   }
@@ -364,7 +437,7 @@ export class ManagedSessionKeeper {
       { event: 'agent_worker_relaunched', ...this.ids(target), attempt: series.count, exitCode: exit.exitCode },
       'Agent worker started again',
     );
-    await this.sendRestartNotice(target, result.initialPromptAttached);
+    await this.sendRestartNotice(entry.sessionId, workerId, 'agent-relaunch', result.initialPromptAttached);
     return false;
   }
 
@@ -377,12 +450,18 @@ export class ManagedSessionKeeper {
     return false;
   }
 
-  private async sendRestartNotice(target: Target, initialPromptAttached: boolean): Promise<void> {
-    const { entry, workerId } = target;
-    const prompt = entry.onRestart;
-    if (prompt === undefined || prompt.trim() === '') return;
+  /** Hand the entry's restart prompt to a worker the keeper has just started. Never rejects. */
+  async sendRestartNotice(
+    sessionId: string,
+    workerId: string,
+    cause: Exclude<RestartNoticeCause, 'server-restart'>,
+    initialPromptAttached: boolean,
+  ): Promise<void> {
+    const entry = this.entries.get(sessionId);
+    const prompt = entry?.onRestart;
+    if (entry === undefined || prompt === undefined || prompt.trim() === '') return;
     const log = (outcome: 'sent' | 'queued' | 'skipped' | 'failed'): void => {
-      const fields = { event: 'agent_worker_restart_notice', ...this.ids(target), outcome };
+      const fields = { event: 'agent_worker_restart_notice', key: entry.key, sessionId, workerId, outcome };
       if (outcome === 'failed') this.logger.warn(fields, 'Restart instruction not handed over');
       else this.logger.info(fields, 'Restart instruction');
     };
@@ -397,7 +476,7 @@ export class ManagedSessionKeeper {
         workerId,
         entry.key,
         prompt,
-        'agent-relaunch',
+        cause,
         () => {
           typed = true;
           if (queued) log('sent');

@@ -55,7 +55,8 @@ import type { BranchWatcherService as BranchWatcherServiceType } from './service
 import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
-import { runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
+import { bootstrapEntryPlans, runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
+import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
 import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
@@ -1012,24 +1013,38 @@ export async function createAppContext(
     bootstrapHandoff === null
       ? null
       : async () => {
+          const buildSessionDeps = () =>
+            createBootstrapSessionDeps({
+              bindings: bootstrapBindings,
+              sessionRepository,
+              sessionManager,
+              interSessionMessageService,
+              repositoryManager,
+              agentDirectory,
+              worktreeService,
+              userMode,
+              timerManager,
+              createWorktreeWithSession,
+            });
           const records = await runBootstrapSessions({
             handoff: bootstrapHandoff,
             multiUser: serverConfig.AUTH_MODE === 'multi-user',
             // Built inside the pass's own try block, so a failure here is logged and not thrown.
-            deps: () =>
-              createBootstrapSessionDeps({
-                bindings: bootstrapBindings,
-                sessionRepository,
-                sessionManager,
-                interSessionMessageService,
-                repositoryManager,
-                agentDirectory,
-                worktreeService,
-                userMode,
-                timerManager,
-                createWorktreeWithSession,
-              }),
+            deps: buildSessionDeps,
           });
+          // What the periodic check needs is built before the keeper is made or anything is registered: a
+          // failure there leaves no keeper and lets the start-up go on.
+          let checkParts: Pick<ManagedSessionCheckDeps, 'entries' | 'ports'>;
+          try {
+            checkParts = { entries: bootstrapEntryPlans(bootstrapHandoff), ports: buildSessionDeps() };
+          } catch (error) {
+            logger.error(
+              { errorName: error instanceof Error ? error.name : 'unknown' },
+              'The session keeper could not be started',
+            );
+            managedSessions?.stop();
+            return;
+          }
           managedSessions?.start(records, (managed) => {
             const keeper = new ManagedSessionKeeper(managed, {
               sessions: {
@@ -1046,6 +1061,16 @@ export async function createAppContext(
               resume: (sessionId) => keeper.resumeSession(sessionId),
             });
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
+            const check = new ManagedSessionCheck({
+              keeper,
+              ...checkParts,
+              sessions: {
+                managedSessionState: (sessionId) => sessionManager.managedSessionState(sessionId),
+                createWorker: (sessionId, params) => sessionManager.createWorker(sessionId, params),
+              },
+            });
+            keeper.onStop(() => check.stop());
+            check.start();
             return keeper;
           });
           if (!managedSessions?.getKeeper()) return;

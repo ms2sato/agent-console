@@ -19,6 +19,7 @@ describe('createRestartNotices', () => {
   it.each([
     ['server-restart', 'sent because the server restarted.'],
     ['agent-relaunch', 'sent because the agent ended unexpectedly and was started again.'],
+    ['agent-recreate', "sent because the session's agent worker was deleted and created again."],
   ] as const)('says in the summary why the prompt is sent (%s)', async (cause, why) => {
     const { calls, notices } = recording();
     const onSubmitted = () => {};

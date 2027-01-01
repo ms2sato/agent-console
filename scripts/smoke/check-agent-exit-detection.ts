@@ -18,8 +18,9 @@
  *      notification reaches the agent and the stored row is gone.
  *
  * Then the server is started again with a bootstrap config, and the session
- * keeper is checked. Only the keeper's waits are shortened, by starting the
- * server through this file's `--serve` mode; the server has no setting for them.
+ * keeper is checked. Only the keeper's waits and its check's period are
+ * shortened, by starting the server through this file's `--serve` mode; the
+ * server has no setting for them.
  *   6. a hand-made session's ended agent stays down;
  *   7. a managed session's agent ended right after a person typed stays down;
  *   8. a managed session's agent is started again after each of three ends,
@@ -30,6 +31,15 @@
  *  11. over MCP a declared session is reported as `managedByConfig` and a
  *      hand-made one is not, and `pause_session`, `close_session` and
  *      `remove_worktree` refuse a declared one, which stays as it was.
+ *
+ * Then what a person or an agent deletes is made again by the periodic check:
+ *  12. a managed session's deleted agent worker is back, gets the restart prompt
+ *      once, and its config timer is back with it and fires;
+ *  13. a deleted config timer is back and fires;
+ *  14. a paused session gets neither back until it is resumed;
+ *  15. a worker deleted a fourth time in a row stays gone, with the give-up line;
+ *  16. a hand-made session's deleted worker stays gone;
+ *  17. the server log has the check's lines.
  *
  * The scratch directory is left in place; its path is printed.
  *
@@ -49,6 +59,12 @@ const BANNER = 'STUB-AGENT-READY';
 const SERVE_FLAG = '--serve';
 const RESTART_MARKER = 'smoke-restart-prompt';
 const KEEPER_DELAYS_MS = [500, 1000, 2000];
+const CHECK_PERIOD_MS = 1000;
+/** Long enough to pause a session between the look that saw a worker gone and the second look. */
+const CHECK_CONFIRM_MS = 2000;
+/** The shortest interval a timer may have. */
+const TIMER_SECONDS = 30;
+const TIMER_ACTION = 'smoke-timer-action';
 /** Longer than any shortened delay of the keeper: an agent still down after this stays down. */
 const STAYS_DOWN_MS = 6000;
 
@@ -128,6 +144,43 @@ async function attachWorker(baseUrl: string, sessionId: string, workerId: string
     exitCode: () => exitCode,
     close: () => socket.close(),
   };
+}
+
+/** An MCP client session with the server now at `baseUrl`. */
+async function connectMcp(baseUrl: string) {
+  let requestId = 0;
+  const mcp = async (method: string, params: unknown, mcpSessionId?: string) =>
+    fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
+      },
+      // A notification carries no id; only a request does.
+      body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(method.startsWith('notifications/') ? {} : { id: ++requestId }) }),
+    });
+  const initialized = await mcp('initialize', {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'agent-exit-smoke', version: '1.0.0' },
+  });
+  const mcpSessionId = initialized.headers.get('mcp-session-id') ?? '';
+  await mcp('notifications/initialized', {}, mcpSessionId);
+  /** A tool's answer, refusals included. */
+  const toolAnswer = async (name: string, args: unknown) => {
+    const res = await mcp('tools/call', { name, arguments: args }, mcpSessionId);
+    const body = (await res.json()) as { result?: { isError?: boolean; content?: { text?: string }[] } };
+    if (!body.result) throw new SetupError(`${name} failed: ${JSON.stringify(body)}`);
+    return { isError: body.result.isError === true, text: body.result.content?.[0]?.text ?? '' };
+  };
+  /** The text of an answer that is not a refusal. */
+  const callTool = async (name: string, args: unknown): Promise<string> => {
+    const { isError, text } = await toolAnswer(name, args);
+    if (isError) throw new SetupError(`${name} failed: ${text}`);
+    return text;
+  };
+  return { toolAnswer, callTool };
 }
 
 async function main(): Promise<number> {
@@ -223,37 +276,7 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
     const worker = await attachWorker(baseUrl, target.sessionId, target.workerId);
     await waitFor('the stub agent', () => stubPid(target.sessionId) !== undefined && worker.output().includes(BANNER), 30_000);
 
-    let requestId = 0;
-    const mcp = async (method: string, params: unknown, mcpSessionId?: string) =>
-      fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
-        },
-        // A notification carries no id; only a request does.
-        body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(method.startsWith('notifications/') ? {} : { id: ++requestId }) }),
-      });
-    const initialized = await mcp('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'agent-exit-smoke', version: '1.0.0' },
-    });
-    const mcpSessionId = initialized.headers.get('mcp-session-id') ?? '';
-    await mcp('notifications/initialized', {}, mcpSessionId);
-    /** A tool's answer, refusals included. `sessionId` is the MCP session of the server that is asked. */
-    const toolAnswer = async (name: string, args: unknown, sessionId = mcpSessionId) => {
-      const res = await mcp('tools/call', { name, arguments: args }, sessionId);
-      const body = (await res.json()) as { result?: { isError?: boolean; content?: { text?: string }[] } };
-      if (!body.result) throw new SetupError(`${name} failed: ${JSON.stringify(body)}`);
-      return { isError: body.result.isError === true, text: body.result.content?.[0]?.text ?? '' };
-    };
-    const callTool = async (name: string, args: unknown): Promise<string> => {
-      const { isError, text } = await toolAnswer(name, args);
-      if (isError) throw new SetupError(`${name} failed: ${text}`);
-      return text;
-    };
+    const { callTool } = await connectMcp(baseUrl);
 
     const activatedByRest = async () => {
       const { session } = (await json('GET', `/api/sessions/${target.sessionId}`)) as {
@@ -369,7 +392,11 @@ ${extra}    repository: app
 `;
     writeFileSync(
       configPath,
-      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed', '    orchestrator: true\n')}`,
+      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed', '    orchestrator: true\n')}${entry('repair')}    timers:
+      - key: tick
+        intervalSeconds: ${TIMER_SECONDS}
+        action: ${TIMER_ACTION}
+`,
     );
     const keeperLog = path.join(root, 'server-keeper.log');
     server = Bun.spawn({
@@ -399,6 +426,7 @@ ${extra}    repository: app
     };
     const watch = managed('watch');
     const typed = managed('typed');
+    const repair = managed('repair');
     const handMade = await createSession();
 
     type Target = { sessionId: string; workerId: string };
@@ -476,37 +504,159 @@ ${extra}    repository: app
     check(still.length === 1 && still[0]!.ids === true && still[0]!.exitCode === 137, '10: one agent_worker_relaunch_still_given_up line', still);
     const noticeLines = keeperLines('agent_worker_restart_notice');
     check(
-      noticeLines.every((line) => line.ids === true) && noticeLines.filter((line) => line.outcome === 'sent').length === 3,
+      noticeLines.filter((line) => line.ids === true && line.outcome === 'sent').length === 3,
       '10: three agent_worker_restart_notice lines with outcome sent',
       noticeLines,
     );
 
     console.log('==> an agent asks about, and tries to end, a declared session');
-    const again11 = await mcp('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'agent-exit-smoke', version: '1.0.0' },
-    });
-    const keeperMcpId = again11.headers.get('mcp-session-id') ?? '';
-    await mcp('notifications/initialized', {}, keeperMcpId);
+    const keeperMcp = await connectMcp(baseUrl);
     const managedByConfig = async ({ sessionId }: Target) => {
-      const { text } = await toolAnswer('get_session_status', { sessionId }, keeperMcpId);
+      const { text } = await keeperMcp.toolAnswer('get_session_status', { sessionId });
       return (JSON.parse(text) as { managedByConfig?: boolean }).managedByConfig;
     };
     check((await managedByConfig(watch)) === true, '11: get_session_status says managedByConfig true');
     check((await managedByConfig(handMade)) === undefined, '11: and nothing for a hand-made session');
+    /** What a refused call must leave as it was. */
+    const stateOf = async ({ sessionId }: Target) => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as {
+        session: { status: string; pausedAt?: string; locationPath: string; workers: { id: string; activated?: boolean }[] };
+      };
+      return {
+        status: session.status,
+        paused: Boolean(session.pausedAt),
+        workers: session.workers.map(({ id, activated }) => ({ id, activated })),
+        folder: existsSync(session.locationPath),
+      };
+    };
     const refused = async (name: string, args: unknown, target: Target) => {
-      const answer = await toolAnswer(name, args, keeperMcpId);
-      const { status } = await fetch(`${baseUrl}/api/sessions/${target.sessionId}`);
+      const before = await stateOf(target);
+      const answer = await keeperMcp.toolAnswer(name, args);
+      const after = await stateOf(target);
       check(
-        answer.isError && answer.text.includes("declared in the server's bootstrap config") && status === 200,
+        answer.isError && answer.text.includes("declared in the server's bootstrap config"),
         `11: ${name} refuses a declared session`,
-        { answer: answer.text.slice(0, 120), status },
+        { answer: answer.text.slice(0, 120) },
+      );
+      check(
+        before.status === 'active' && !before.paused && before.folder && JSON.stringify(after) === JSON.stringify(before),
+        `11: and the session, its workers and its folder are as before ${name}`,
+        { before, after },
       );
     };
     await refused('pause_session', { sessionId: watch.sessionId, fromSessionId: typed.sessionId }, watch);
     await refused('close_session', { sessionId: watch.sessionId }, watch);
     await refused('remove_worktree', { sessionId: typed.sessionId }, typed);
+
+    console.log('==> a deleted worker and a deleted timer of a managed session');
+    const rows = <Row>(sql: string): Row[] => {
+      const db = database();
+      try {
+        return db.query<Row, [string]>(sql).all(repair.sessionId);
+      } finally {
+        db.close();
+      }
+    };
+    const agentWorkers = () => rows<{ id: string }>("SELECT id FROM workers WHERE session_id = ? AND type = 'agent'").map((w) => w.id);
+    const timerRows = () => rows<{ id: string; workerId: string }>('SELECT id, worker_id AS workerId FROM timers WHERE session_id = ?');
+    const typedCount = (text: string): number => {
+      const file = path.join(stubState, `${repair.sessionId}.input`);
+      return existsSync(file) ? readFileSync(file, 'utf-8').split(text).length - 1 : 0;
+    };
+    const deleteAgentWorker = async (): Promise<string> => {
+      const [workerId] = agentWorkers();
+      if (!workerId) throw new SetupError('no agent worker to delete');
+      await json('DELETE', `/api/sessions/${repair.sessionId}/workers/${workerId}`);
+      return workerId;
+    };
+    /** The agent worker made in place of `old`, once it runs; undefined when none appears. */
+    const madeAgain = async (old: string): Promise<string | undefined> => {
+      let made: string | undefined;
+      await within(async () => {
+        made = agentWorkers().find((id) => id !== old);
+        return made !== undefined && (await activated({ sessionId: repair.sessionId, workerId: made })) === true;
+      }, 30_000);
+      return made;
+    };
+    const onlyTimerOn = (workerId: string) => {
+      const timers = timerRows();
+      return timers.length === 1 && timers[0]!.workerId === workerId;
+    };
+    const fires = async () => {
+      const before = typedCount('[internal:timer]');
+      return within(() => typedCount('[internal:timer]') > before, (TIMER_SECONDS + 30) * 1000);
+    };
+
+    const first = await deleteAgentWorker();
+    const second = await madeAgain(first);
+    check(second !== undefined, '12: the deleted agent worker is back');
+    if (second === undefined) return 1;
+    check(await within(() => notices(repair.sessionId) >= 1, 90_000), '12: and got the restart prompt');
+    check(await within(() => onlyTimerOn(second), 10_000), '12: its config timer is back on the new worker', timerRows());
+    check(await fires(), '12: and fires');
+    check(notices(repair.sessionId) === 1, '12: the restart prompt arrived once', { received: notices(repair.sessionId) });
+
+    const deletedTimer = timerRows()[0]!.id;
+    await keeperMcp.callTool('delete_timer', { timerId: deletedTimer });
+    check(
+      await within(() => timerRows().some((timer) => timer.id !== deletedTimer), 30_000),
+      '13: the deleted config timer is back',
+      timerRows(),
+    );
+    check(await fires(), '13: and fires');
+
+    const pausedWorker = await deleteAgentWorker();
+    await json('POST', `/api/sessions/${repair.sessionId}/pause`);
+    // Paused, its timers are kept and suspended: one deleted now is gone too.
+    for (const timer of timerRows()) await keeperMcp.callTool('delete_timer', { timerId: timer.id });
+    await Bun.sleep(STAYS_DOWN_MS);
+    check(
+      agentWorkers().length === 0 && timerRows().length === 0 && notices(repair.sessionId) === 1,
+      '14: a paused session gets nothing',
+      { workers: agentWorkers(), timers: timerRows(), received: notices(repair.sessionId) },
+    );
+    await json('POST', `/api/sessions/${repair.sessionId}/resume`);
+    const third = await madeAgain(pausedWorker);
+    check(third !== undefined && (await within(() => onlyTimerOn(third), 10_000)), '14: and both once it is resumed');
+    check(await within(() => notices(repair.sessionId) >= 2, 90_000), '14: with the restart prompt', {
+      received: notices(repair.sessionId),
+    });
+
+    const fourth = await madeAgain(await deleteAgentWorker());
+    check(fourth !== undefined, '15: the third deletion in a row is repaired');
+    await within(() => notices(repair.sessionId) >= 3, 90_000);
+    await deleteAgentWorker();
+    await Bun.sleep(STAYS_DOWN_MS);
+    check(agentWorkers().length === 0, '15: the fourth leaves it gone', agentWorkers());
+    check(notices(repair.sessionId) === 3, '15: three restart prompts in all', { received: notices(repair.sessionId) });
+
+    await json('DELETE', `/api/sessions/${handMade.sessionId}/workers/${handMade.workerId}`);
+    await Bun.sleep(STAYS_DOWN_MS);
+    const { session: handMadeNow } = (await json('GET', `/api/sessions/${handMade.sessionId}`)) as {
+      session: { workers: { type: string }[] };
+    };
+    check(!handMadeNow.workers.some((w) => w.type === 'agent'), "16: a hand-made session's deleted worker stays gone");
+
+    const checkLines = (event: string) =>
+      logEntriesWithEvent(readFileSync(keeperLog, 'utf-8'), event).filter((fields) => fields.sessionId === repair.sessionId);
+    const recreated = checkLines('managed_worker_recreated');
+    check(
+      recreated.length === 3 && recreated.every((line, i) => line.key === 'repair' && line.attempt === i + 1),
+      '17: three managed_worker_recreated lines',
+      recreated.map(({ key, attempt }) => ({ key, attempt })),
+    );
+    const notRecreated = checkLines('managed_worker_recreate_gave_up');
+    check(
+      notRecreated.length === 1 && notRecreated[0]!.attempts === 3 && notRecreated[0]!.reason === 'limit',
+      '17: one managed_worker_recreate_gave_up line',
+      notRecreated.map(({ key, attempts, reason }) => ({ key, attempts, reason })),
+    );
+    const timersMade = checkLines('managed_timer_recreated');
+    check(
+      timersMade.length >= 3 && timersMade.every((line) => line.key === 'repair/tick'),
+      '17: managed_timer_recreated lines',
+      timersMade.map(({ key }) => key),
+    );
 
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;
@@ -524,10 +674,13 @@ ${extra}    repository: app
   }
 }
 
-/** The server itself, with the keeper's waits shortened. Runs in the child this smoke spawns. */
+/** The server itself, with the keeper's waits and its check's period shortened. Runs in the child this smoke spawns. */
 async function serve(): Promise<void> {
   const { KEEPER_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-keeper.js');
   KEEPER_TIMING_DEFAULTS.delaysMs = KEEPER_DELAYS_MS;
+  const { CHECK_TIMING_DEFAULTS } = await import('../../packages/server/src/services/bootstrap/managed-session-check.js');
+  CHECK_TIMING_DEFAULTS.periodMs = CHECK_PERIOD_MS;
+  CHECK_TIMING_DEFAULTS.confirmMs = CHECK_CONFIRM_MS;
   await import('../../packages/server/src/index.js');
 }
 
