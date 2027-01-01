@@ -49,8 +49,13 @@ import {
   SessionStartFailedError,
   SessionBusyError,
 } from '../lib/errors.js';
+import { WorkerRestartInProgressError } from '../lib/errors.js';
 import { TemplateExpansionError } from '../lib/template.js';
-import { checkPauseResumeRelationship, type PauseResumeTarget } from './pause-resume-authorization.js';
+import {
+  checkPauseResumeRelationship,
+  type PauseResumeTarget,
+  type RelationshipGatedTool,
+} from './pause-resume-authorization.js';
 import { PROCESS_WAKES_ITSELF, TIMER_REFUSED_PROCESS_RUNNING } from '../services/process-output-router.js';
 import {
   emitArtifactCreated,
@@ -548,6 +553,18 @@ const MANAGED_SESSION_REFUSAL =
   "This session is declared in the server's bootstrap config and is kept running by the server. " +
   'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
+/** Fixed refusals of `restart_agent`. */
+const RESTART_PAUSED_REFUSAL = 'The session is paused: it has no process; resume it.';
+const RESTART_NOT_TERMINAL_AGENT_REFUSAL =
+  'restart_agent restarts terminal agents only, not an embedded-agent or a terminal worker.';
+const RESTART_ASKING_REFUSAL =
+  'The agent is waiting for an answer on its screen. A restart would lose the question. Ask a person.';
+
+const RESTARTED_MESSAGE =
+  'The agent is starting and continues its conversation; notices waiting for it are delivered when it is ready; ' +
+  'send it a message to tell it what to do. A message delivered to it shortly before the restart may not have ' +
+  'been processed: send again what matters.';
+
 // ---------- Factory ----------
 
 /**
@@ -707,11 +724,11 @@ export function createMcpApp(deps: McpDependencies): Hono {
   }
 
   /**
-   * Run the full `pause_session` / `resume_session` authorization sequence
+   * Run the full `pause_session` / `resume_session` / `restart_agent` authorization sequence
    * (rules 1-4 of the MCP Surface subsection in
    * docs/design/session-pause-resume.md): resolve the target, ownership, the
    * caller session exists, then the parent-or-designated-Orchestrator
-   * relationship. Shared by both tools so the sequence and its ordering
+   * relationship. Shared by these tools so the sequence and its ordering
    * live in exactly one place.
    *
    * Returns either an error result the caller should return immediately, or
@@ -723,7 +740,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
   async function authorizePauseResumeCall(
     sessionId: string,
     callerSessionId: string,
-    toolName: 'pause_session' | 'resume_session',
+    toolName: RelationshipGatedTool,
     opts: { allowOrphanedFallback: boolean },
   ): Promise<
     | { ok: true; targetInfo: PauseResumeTarget; isLive: boolean; pausedAt?: string }
@@ -760,7 +777,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       targetInfo.type === 'worktree' && targetInfo.repositoryId
         ? repositoryManager.getRepository(targetInfo.repositoryId)?.orchestratorSessionIds ?? []
         : [];
-    const relError = checkPauseResumeRelationship(targetInfo, callerSessionId, orchestratorSessionIds);
+    const relError = checkPauseResumeRelationship(targetInfo, callerSessionId, orchestratorSessionIds, toolName);
     if (relError) return { ok: false, error: errorResult(relError) };
 
     return { ok: true, targetInfo, isLive, pausedAt };
@@ -3133,6 +3150,91 @@ export function createMcpApp(deps: McpDependencies): Hono {
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Unknown error';
           logger.error({ err, sessionId, workerId }, 'clear_review_annotations failed');
+          return errorResult(message);
+        }
+      },
+    );
+
+    // ---------- Tool: restart_agent ----------
+
+    // Session-claiming tool: membership is recorded in `session-claiming-tools.ts` and enforced by its test.
+    mcpServer.tool(
+      'restart_agent',
+      'Restart the terminal agent of one session you may operate (your own delegate, or a worktree session ' +
+        'whose repository you are a designated Orchestrator of), for an agent that no longer makes progress. ' +
+        'Never your own session. The conversation continues. Refused while the agent is waiting for an answer ' +
+        'on its screen, and for a paused session. The restart does not confirm that the old process ended.',
+      {
+        sessionId: z.string().describe('The session whose agent is restarted'),
+        fromSessionId: z.string().optional().describe(
+          "The calling session's ID -- must be the target's parent session, or a designated Orchestrator of " +
+            "the target's repository. Optional for embedded agents (defaults to your own session, proven by " +
+            'your bearer token; a different value is refused). Required for terminal agents: your session id ' +
+            '(AGENT_CONSOLE_SESSION_ID in your environment).',
+        ),
+        workerId: z.string().optional().describe(
+          "The terminal agent worker to restart. May be omitted when the session has exactly one.",
+        ),
+      },
+      async ({ sessionId, fromSessionId: requestedFromSessionId, workerId: requestedWorkerId }) => {
+        const self = resolveSelfIdentity(
+          getMcpCallerIdentity(),
+          { sessionId: requestedFromSessionId },
+          'restart_agent',
+          { sessionId: 'fromSessionId' },
+        );
+        if (!self.ok) return errorResult(self.error);
+        const callerSessionId = self.sessionId;
+
+        try {
+          const auth = await authorizePauseResumeCall(sessionId, callerSessionId, 'restart_agent', {
+            allowOrphanedFallback: false,
+          });
+          if (!auth.ok) return auth.error;
+
+          const session = sessionManager.getSession(sessionId);
+          if (!auth.isLive || !session || sessionManager.isPausing(sessionId)) {
+            return errorResult(RESTART_PAUSED_REFUSAL);
+          }
+
+          let workerId: string;
+          if (requestedWorkerId !== undefined) {
+            const worker = session.workers.find((w) => w.id === requestedWorkerId);
+            if (!worker) return errorResult(`Worker not found in session ${sessionId}: ${requestedWorkerId}`);
+            if (worker.type !== 'agent') return errorResult(RESTART_NOT_TERMINAL_AGENT_REFUSAL);
+            workerId = worker.id;
+          } else {
+            const agents = session.workers.filter((w) => w.type === 'agent');
+            if (agents.length === 0) {
+              return errorResult(`Session ${sessionId} has no terminal agent. ${RESTART_NOT_TERMINAL_AGENT_REFUSAL}`);
+            }
+            if (agents.length > 1) {
+              return errorResult(
+                `Session ${sessionId} has several terminal agents; pass workerId: ${agents.map((w) => w.id).join(', ')}`,
+              );
+            }
+            workerId = agents[0].id;
+          }
+
+          if (sessionManager.getWorkerActivityState(sessionId, workerId) === 'asking') {
+            return errorResult(RESTART_ASKING_REFUSAL);
+          }
+          // The restart below refuses this too; asked here so that a refused call is not logged as accepted.
+          if (sessionManager.isWorkerRestartInFlight(sessionId, workerId)) {
+            return errorResult(new WorkerRestartInProgressError().message);
+          }
+
+          logger.info(
+            { event: 'agent_worker_restart_requested', callerSessionId, sessionId, workerId },
+            'Agent worker restart requested',
+          );
+          const restarted = await sessionManager.restartAgentWorker(sessionId, workerId, 'system');
+          if (!restarted) return errorResult(`Failed to restart the agent of session ${sessionId}`);
+
+          return textResult({ sessionId, workerId, outcome: 'restarted', message: RESTARTED_MESSAGE });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Unknown error';
+          logger.error({ err, sessionId }, 'restart_agent failed');
           return errorResult(message);
         }
       },

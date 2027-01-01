@@ -309,6 +309,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | `pause_session` | Pause a session you may operate (your own delegate, or a repository you are a designated Orchestrator of): kills its PTY workers and frees memory while keeping its data on disk. Refused for a session declared in the bootstrap config |
 | `resume_session` | Resume a paused session you may operate: reloads it from disk, restores its workers, and continues its previous conversation |
 | `close_session` | Close a session and clean up its workers. Refused for a session declared in the bootstrap config |
+| `restart_agent` | Restart the terminal agent of one session you are the parent of (or a designated Orchestrator for), never your own, for an agent that no longer makes progress. The conversation continues. Refused while the agent is showing a question |
 | `restart_all_agents` | Restart all workers with a live process across the sessions you may operate (PTY agent workers and active embedded-agent workers) |
 
 #### Worktree Delegation
