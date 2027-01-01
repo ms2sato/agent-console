@@ -6,6 +6,9 @@
  * boundaries. `dialog-*`, `short-question-1` and `long-question-1` end with a
  * question on screen. `over-*` is the output after that question is answered
  * or dismissed. The `*-number-*` pairs are answered with a number key alone.
+ * The size these were recorded at is not known; they are replayed at the size
+ * an agent terminal starts with. `claude-code-asking-screen.test.ts` uses
+ * recordings that carry their size.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { join } from 'node:path';
@@ -40,6 +43,7 @@ describe('Claude Code asking footer', () => {
       activityPatterns: claudeCodeAgent.activityPatterns,
       startupQuestionPatterns: startupQuestionPatternsFor(claudeCodeAgent),
       debounceMs: DEBOUNCE_MS,
+      terminalSize: { cols: 120, rows: 30 },
       onStateChange: (state) => stateChanges.push(state),
     });
   });
@@ -173,24 +177,26 @@ describe('Claude Code asking footer', () => {
       });
     });
 
-    // The output after "No" is shorter than the analysed window, so text left in the buffer would be re-read.
+    // "No" leaves the question on the screen and ends the program.
     it.each([
       ['folder', 'Enter', false],
       ['repository', 'Enter', false],
       ['folder', 'Esc', true],
       ['repository', 'Esc', true],
-    ] as const)('the %s dialog answered with %s reads as idle and stays idle', async (kind, _key, fromEsc) => {
+    ] as const)('the %s dialog answered with %s reads as asking while the process lives, and not once it has ended', async (kind, _key, fromEsc) => {
       const question = await loadChunks(`startup-trust-${kind}`);
       const after = await loadChunks(`startup-trust-${kind}-no`);
-      expect(after.join('').length).toBeLessThan(500);
 
       withTime((time) => {
         feed(time, question);
         expect(detector.getState()).toBe('asking');
 
         detector.clearUserTyping(fromEsc);
-        expect(detector.isStartupQuestion()).toBe(false);
+        expect(detector.getState()).toBe('idle');
         feed(time, after);
+        expect(detector.getState()).toBe('asking');
+
+        detector.processEnded();
         time.tick(SETTLE_MS);
 
         expect(detector.getState()).toBe('idle');
@@ -256,14 +262,14 @@ describe('Claude Code asking footer', () => {
       await answerThenFeed([], 'idle');
     });
 
-    // Known cost: the answered question's footer is still within the 500
-    // characters analyzed, so it reads as asking until more output comes
+    // The answered question's footer is still on the screen.
     it('reads as asking again after 100 characters and then silence', async () => {
       await answerThenFeed(['x'.repeat(100)], 'asking');
     });
 
-    it('reads as idle after 600 characters without a pattern', async () => {
-      await answerThenFeed(['x'.repeat(600)], 'idle');
+    it('reads as idle after 12 later rows without a pattern', async () => {
+      // From the last row, so that the new rows are below everything shown
+      await answerThenFeed(['\x1b[30;1H' + '\r\nx'.repeat(12)], 'idle');
     });
   });
 
@@ -297,9 +303,9 @@ describe('Claude Code asking footer', () => {
       });
     });
 
-    it('ignores a footer followed by more than 500 other characters', () => {
+    it('ignores a footer followed by 12 other rows', () => {
       withTime((time) => {
-        feed(time, [CURRENT_FOOTER, 'x'.repeat(501)]);
+        feed(time, [CURRENT_FOOTER, '\r\nx'.repeat(12)]);
 
         expect(detector.getState()).toBe('idle');
       });

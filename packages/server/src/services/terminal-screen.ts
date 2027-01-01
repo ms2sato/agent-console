@@ -1,0 +1,91 @@
+/**
+ * A model of what a terminal shows, built from its output stream. A terminal
+ * program repaints only the cells that changed, so what is on the screen cannot
+ * be read from the end of the stream.
+ *
+ * Writes and resizes are queued in order; the terminal library processes them
+ * on a timer.
+ */
+
+import { Terminal } from '@xterm/headless';
+import { createLogger } from '../lib/logger.js';
+
+const logger = createLogger('terminal-screen');
+
+/** How many rows, ending at the last non-empty one, {@link TerminalScreen.readTail} reads. */
+export const SCREEN_TAIL_ROWS = 12;
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+export class TerminalScreen {
+  /** Null once disposed. */
+  private terminal: Terminal | null;
+  private refusedWriteLogged = false;
+
+  constructor({ cols, rows }: TerminalSize) {
+    // `buffer` is a proposed API of the library.
+    this.terminal = new Terminal({ cols, rows, scrollback: 0, allowProposedApi: true });
+  }
+
+  write(data: string): void {
+    try {
+      this.terminal?.write(data);
+    } catch (err) {
+      // The library refuses a write while too much is pending. The data is
+      // missing from the screen until the program repaints.
+      this.logRefusedWrite(err);
+    }
+  }
+
+  resize(cols: number, rows: number): void {
+    this.afterPendingWrites((terminal) => terminal.resize(Math.floor(cols), Math.floor(rows)));
+  }
+
+  /**
+   * Give the last rows of the screen to `onRead` once the writes queued so far
+   * are processed. `onRead` is not called after {@link dispose}.
+   */
+  readTail(onRead: (text: string) => void): void {
+    this.afterPendingWrites((terminal) => onRead(tailOf(terminal)));
+  }
+
+  dispose(): void {
+    this.terminal?.dispose();
+    this.terminal = null;
+  }
+
+  private afterPendingWrites(run: (terminal: Terminal) => void): void {
+    const terminal = this.terminal;
+    if (!terminal) return;
+    const runUnlessDisposed = (): void => {
+      if (this.terminal === terminal) run(terminal);
+    };
+    try {
+      terminal.write('', runUnlessDisposed);
+    } catch (err) {
+      // Nothing can be queued behind the pending writes, so act on the screen as it is.
+      this.logRefusedWrite(err);
+      runUnlessDisposed();
+    }
+  }
+
+  private logRefusedWrite(err: unknown): void {
+    if (this.refusedWriteLogged) return;
+    this.refusedWriteLogged = true;
+    logger.warn({ err }, 'The terminal model refused a write; its screen is incomplete until the next repaint');
+  }
+}
+
+function tailOf(terminal: Terminal): string {
+  const buffer = terminal.buffer.active;
+  const rows: string[] = [];
+  for (let y = 0; y < buffer.length; y++) {
+    rows.push(buffer.getLine(y)?.translateToString(true).trimEnd() ?? '');
+  }
+  let end = rows.length;
+  while (end > 0 && rows[end - 1] === '') end--;
+  return rows.slice(Math.max(0, end - SCREEN_TAIL_ROWS), end).join('\n');
+}

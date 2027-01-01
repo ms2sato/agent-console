@@ -41,6 +41,8 @@ Agent activity state machine that monitors terminal output to detect whether an 
 | active  | asking  | Asking pattern detected in output                          |
 | idle    | asking  | Asking pattern detected in output                          |
 | asking  | idle    | User presses Enter (submit) or ESC (cancel)                |
+| asking  | idle    | No asking pattern on the screen at the next analysis       |
+| asking  | idle    | The terminal's process has ended                           |
 
 ## Start-up question
 
