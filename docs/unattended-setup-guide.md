@@ -136,7 +136,7 @@ The log does not show an agent that runs without getting anywhere. For a job tha
 
 ### An agent that is stuck
 
-When a child agent's process is alive but makes no progress, its parent session (or the repository's designated Orchestrator) can restart it with the MCP tool `restart_agent`. The conversation continues. It does not help in these cases:
+When a child agent's process is alive but makes no progress, its parent session (or the repository's designated Orchestrator) can restart it with the MCP tool `restart_agent`. It continues its conversation if it had one; if it was still at its first prompt, send that again. It does not help in these cases:
 
 - The agent is showing a question. The restart is refused; a person answers in the UI.
 - The agent had its first prompt typed but had written no conversation yet. It starts fresh, without that prompt; send it again.

@@ -232,7 +232,7 @@ Limits:
 
 #### Restarting one other session's agent (`restart_agent`)
 
-A parent session repairs a child whose agent process is alive but makes no progress. `restart_agent({ sessionId, fromSessionId?, workerId? })` restarts one terminal agent worker of another session; the conversation continues.
+A parent session repairs a child whose agent process is alive but makes no progress. `restart_agent({ sessionId, fromSessionId?, workerId? })` restarts one terminal agent worker of another session; it continues its conversation if it had one.
 
 - **Which worker**: `workerId`, or the session's only terminal agent worker. None, or two or more without `workerId` (the error lists their ids), or a `workerId` of another worker type, is an error.
 - **Who may call**: the sequence of `pause_session` / `resume_session` ([session-pause-resume.md](session-pause-resume.md), MCP Surface): the target is found, the caller's identity owns it, the caller session exists, and the caller is its parent or a designated Orchestrator of its repository. A caller naming its own session is refused.

@@ -128,9 +128,10 @@ describe('restart_agent', () => {
         workerId: child.workerId,
         outcome: 'restarted',
         message:
-          'The agent is starting and continues its conversation; notices waiting for it are delivered when it is ' +
-          'ready; send it a message to tell it what to do. A message delivered to it shortly before the restart ' +
-          'may not have been processed: send again what matters.',
+          'The agent is starting and continues its conversation if it had one; if it was still at its first ' +
+          'prompt, send that again. Notices waiting for it are delivered when it is ready. Send it a message to ' +
+          'tell it what to do. A message delivered to it shortly before the restart may not have been processed: ' +
+          'send again what matters.',
       } as never,
     });
     expect(old.killed).toBe(true);

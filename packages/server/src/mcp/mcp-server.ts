@@ -48,8 +48,8 @@ import {
   SessionFolderUnavailableError,
   SessionStartFailedError,
   SessionBusyError,
+  WorkerRestartInProgressError,
 } from '../lib/errors.js';
-import { WorkerRestartInProgressError } from '../lib/errors.js';
 import { TemplateExpansionError } from '../lib/template.js';
 import {
   checkPauseResumeRelationship,
@@ -561,8 +561,9 @@ const RESTART_ASKING_REFUSAL =
   'The agent is waiting for an answer on its screen. A restart would lose the question. Ask a person.';
 
 const RESTARTED_MESSAGE =
-  'The agent is starting and continues its conversation; notices waiting for it are delivered when it is ready; ' +
-  'send it a message to tell it what to do. A message delivered to it shortly before the restart may not have ' +
+  'The agent is starting and continues its conversation if it had one; if it was still at its first prompt, ' +
+  'send that again. Notices waiting for it are delivered when it is ready. ' +
+  'Send it a message to tell it what to do. A message delivered to it shortly before the restart may not have ' +
   'been processed: send again what matters.';
 
 // ---------- Factory ----------
@@ -3162,7 +3163,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
       'restart_agent',
       'Restart the terminal agent of one session you may operate (your own delegate, or a worktree session ' +
         'whose repository you are a designated Orchestrator of), for an agent that no longer makes progress. ' +
-        'Never your own session. The conversation continues. Refused while the agent is waiting for an answer ' +
+        'Never your own session. It continues its conversation if it had one. Refused while the agent is waiting for an answer ' +
         'on its screen, and for a paused session. The restart does not confirm that the old process ended.',
       {
         sessionId: z.string().describe('The session whose agent is restarted'),
