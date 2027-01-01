@@ -73,7 +73,7 @@ describe('UI_AGENT_OPERATIONS', () => {
     }
   });
 
-  it("exposes 'restartOne' through the session settings restart item", () => {
+  test("exposes 'restartOne' through the session settings restart item", () => {
     expect(UI_AGENT_OPERATIONS.restartOne).toEqual({
       exposed: true,
       via: 'SessionSettingsMenu "Restart Session" item (RestartSessionDialog)',
