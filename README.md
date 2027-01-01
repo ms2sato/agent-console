@@ -86,6 +86,8 @@ bun install
 bun dev
 ```
 
+Running the tests (`bun run test`) also needs the `sqlite3` command-line tool.
+
 The development server runs at:
 - Frontend: http://localhost:5173
 - Backend: http://localhost:3457

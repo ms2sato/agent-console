@@ -21,7 +21,14 @@ import { BunSqliteDialect } from 'kysely-bun-sqlite';
 import { Database as BunDatabase } from 'bun:sqlite';
 import * as fsPromises from 'fs/promises';
 import type { Database } from '../schema.js';
-import { closeDatabase, initializeDatabase, migrateToV42, backupDatabaseFile, LATEST_SCHEMA_VERSION } from '../connection.js';
+import {
+  closeDatabase,
+  initializeDatabase,
+  createDatabaseForTest,
+  migrateToV42,
+  backupDatabaseFile,
+  LATEST_SCHEMA_VERSION,
+} from '../connection.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { expectRebuiltTableDdl } from './helpers/ddl-pin.js';
 import { ISO8601_GLOB_PATTERN } from '../schema-helpers.js';
@@ -506,39 +513,9 @@ describe('migration v42 (drop dead repositories.orchestrator_session_id)', () =>
   });
 
   describe('pre-flight database backup', () => {
-    // Mirrors migration-v19.test.ts's backup describe block: the Kysely
-    // database used to drive the migration is independent of the memfs file
-    // at `dbPath` (Bun's native SQLite cannot read memfs paths); the
-    // migration only needs `dbPath` to know WHERE to write the backup.
-    it('takes a backup before migrating and proceeds with migration', async () => {
-      const dbPath = `${TEST_CONFIG_DIR}/agentconsole.db`;
-      const fakeDbBytes = 'SQLITE format 3 -pretend-db-content';
-      setupMemfs({
-        [dbPath]: fakeDbBytes,
-      });
-
-      const db = seedV41Database({ repositories: [FULL_ROW] });
-      await migrateToV42(db, dbPath);
-
-      const versionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
-      expect(versionRes.rows[0]?.user_version).toBe(42);
-
-      const dirEntries = await fsPromises.readdir(TEST_CONFIG_DIR);
-      const backups = dirEntries.filter((name) => name.startsWith('agentconsole.db.bak.v41-to-v42.'));
-      expect(backups).toHaveLength(1);
-
-      const backupName = backups[0];
-      expect(backupName).toMatch(
-        /^agentconsole\.db\.bak\.v41-to-v42\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/
-      );
-
-      const backupContent = await fsPromises.readFile(`${TEST_CONFIG_DIR}/${backupName}`, 'utf-8');
-      expect(backupContent).toBe(fakeDbBytes);
-
-      await db.destroy();
-    });
-
-    it('aborts the migration when the backup copy fails', async () => {
+    // SQLite writes the backup on the real disk, so a backup that succeeds is
+    // covered by the real-fs start-up test (connection-real-fs.test.ts).
+    it('aborts the migration when the backup fails', async () => {
       const dbPath = `${TEST_CONFIG_DIR}/agentconsole.db`;
       setupMemfs({
         [dbPath]: 'irrelevant',
@@ -546,7 +523,7 @@ describe('migration v42 (drop dead repositories.orchestrator_session_id)', () =>
 
       const db = seedV41Database({ repositories: [FULL_ROW] });
 
-      const copySpy = spyOn(fsPromises, 'copyFile').mockImplementation(() => {
+      const openSpy = spyOn(fsPromises, 'open').mockImplementation(() => {
         return Promise.reject(new Error('disk full'));
       });
 
@@ -559,7 +536,7 @@ describe('migration v42 (drop dead repositories.orchestrator_session_id)', () =>
         const columns = await sql<PragmaTableInfoRow>`PRAGMA table_info(repositories)`.execute(db);
         expect(columns.rows.some((c) => c.name === 'orchestrator_session_id')).toBe(true);
       } finally {
-        copySpy.mockRestore();
+        openSpy.mockRestore();
       }
 
       await db.destroy();
@@ -568,30 +545,32 @@ describe('migration v42 (drop dead repositories.orchestrator_session_id)', () =>
     it('skips the backup for in-memory databases', async () => {
       const db = seedV41Database({ repositories: [] });
 
-      const copySpy = spyOn(fsPromises, 'copyFile');
+      const openSpy = spyOn(fsPromises, 'open');
 
       try {
         await migrateToV42(db, ':memory:');
-        expect(copySpy).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
 
         const versionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
         expect(versionRes.rows[0]?.user_version).toBe(42);
       } finally {
-        copySpy.mockRestore();
+        openSpy.mockRestore();
       }
 
       await db.destroy();
     });
 
-    it('backupDatabaseFile returns null and performs no copy for in-memory databases', async () => {
-      const copySpy = spyOn(fsPromises, 'copyFile');
+    it('backupDatabaseFile returns null and creates no file for in-memory databases', async () => {
+      const openSpy = spyOn(fsPromises, 'open');
 
       try {
-        const result = await backupDatabaseFile(':memory:', 41, 42);
+        const db = await createDatabaseForTest();
+        const result = await backupDatabaseFile(db, ':memory:', 41, 42);
         expect(result).toBeNull();
-        expect(copySpy).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+        await db.destroy();
       } finally {
-        copySpy.mockRestore();
+        openSpy.mockRestore();
       }
     });
   });

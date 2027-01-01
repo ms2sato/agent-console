@@ -1810,6 +1810,30 @@ describe('migration', () => {
       await expect(migrateFromJson(db)).rejects.toThrow();
     });
 
+    async function failJsonMigration(databaseFiles: string[]): Promise<void> {
+      for (const file of databaseFiles) fs.writeFileSync(file, 'leftover');
+      fs.writeFileSync(path.join(TEST_CONFIG_DIR, 'sessions.json'), 'not valid json {{{');
+      const db = await initializeDatabase(':memory:');
+      await expect(migrateFromJson(db)).rejects.toThrow();
+    }
+
+    it('should delete the database and its -wal and -shm files after a failed migration', async () => {
+      const dbPath = path.join(TEST_CONFIG_DIR, 'data.db');
+      const files = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+
+      await failJsonMigration(files);
+
+      expect(files.filter((file) => fs.existsSync(file))).toEqual([]);
+    });
+
+    it('should delete the database after a failed migration when there are no -wal and -shm files', async () => {
+      const dbPath = path.join(TEST_CONFIG_DIR, 'data.db');
+
+      await failJsonMigration([dbPath]);
+
+      expect(fs.existsSync(dbPath)).toBe(false);
+    });
+
     it('should handle empty sessions.json as migrated', async () => {
       // Create empty sessions array
       const sessionsJsonPath = path.join(TEST_CONFIG_DIR, 'sessions.json');
