@@ -25,7 +25,7 @@ const fixture = async (): Promise<string[]> => {
 const waits = () => h.manager['startupQuestionTodo']['waits'].size;
 
 function agentWorker(sessionId: string, workerId: string) {
-  const worker = h.manager['sessions'].get(sessionId)?.workers.get(workerId);
+  const worker = h.manager.getWorker(sessionId, workerId);
   if (worker?.type !== 'agent') throw new Error('No agent worker');
   return worker;
 }

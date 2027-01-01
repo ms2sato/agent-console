@@ -2938,7 +2938,7 @@ describe('WorkerManager', () => {
     it('is disposed when the terminal exits', async () => {
       const { detector } = await activated();
 
-      ptyFactory.instances[0].simulateExit(0);
+      await ptyFactory.instances[0].simulateExit(0);
 
       expect(detector['screen']).toBeNull();
     });
@@ -2948,7 +2948,7 @@ describe('WorkerManager', () => {
       expect(detector['screen']).not.toBeNull();
 
       const killed = workerManager.killWorker(worker, 'session-1');
-      ptyFactory.instances[0].simulateExit(0);
+      await ptyFactory.instances[0].simulateExit(0);
       await killed;
 
       expect(detector['screen']).toBeNull();
@@ -4152,6 +4152,49 @@ describe('WorkerManager', () => {
     const defaultLookupOsUserFn: LookupOsUserFn = async (username) => ({
       uid: 1000,
       homeDir: `/home/${username}`,
+    });
+
+    it.each([
+      ['exits', async (_wm: WorkerManager, _worker: InternalAgentWorker) => {
+        await ptyFactory.instances[0].simulateExit(1);
+      }],
+      ['is killed', async (wm: WorkerManager, worker: InternalAgentWorker) => {
+        const killed = wm.killWorker(worker, 'session-1');
+        await ptyFactory.instances[0].simulateExit(0);
+        await killed;
+      }],
+    ])('cleans up when an activity callback throws as an asking agent %s', async (_name, end) => {
+      const registry = createFakeMcpTokenRegistry();
+      const { fake: runAsUserImpl, rmCalls } = createCommandDiscriminatingRunAsUser();
+      const wm = buildManagerWithSeams({ mcpTokenRegistry: registry, runAsUserImpl });
+      const worker = createTestAgentWorker();
+      await wm.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      ptyFactory.instances[0].simulateData('Do you want to proceed?');
+      for (let i = 0; i < 400 && worker.activityState !== 'asking'; i++) await Bun.sleep(5);
+      expect(worker.activityState).toBe('asking');
+      worker.mcpToken = { filePath: '/test/token-file', username: 'testuser' };
+      worker.promptFile = { filePath: '/test/prompt-file', username: 'testuser' };
+      const exitCallback = mock(() => {});
+      wm.setGlobalPtyExitCallback(exitCallback);
+      wm.setGlobalActivityCallback(() => {
+        throw new Error('listener failed');
+      });
+      const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        await end(wm, worker);
+        for (let i = 0; i < 400 && rmCalls.length < 2; i++) await Bun.sleep(5);
+
+        expect(errorSpy.mock.calls.map((call) => String(call[1]))).toContain(
+          'Activity state callback failed as the agent process ended',
+        );
+        expect(exitCallback).toHaveBeenCalledTimes(1);
+        expect(registry.revokedWorkerIds).toContain(worker.id);
+        expect(rmCalls).toHaveLength(2);
+        expect(worker.mcpToken).toBeNull();
+        expect(worker.promptFile).toBeNull();
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
 
     it('multi-user + valid createdByUserId + successful write: injects AGENT_CONSOLE_MCP_TOKEN_FILE, mints correct identity, and never leaks the raw token into argv/env', async () => {
