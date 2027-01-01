@@ -125,7 +125,13 @@ export class ManagedSessionRecreation {
     const previousSessionId = record.sessionId;
     // A deletion is waited out; an entry that never had a session has none to wait for.
     if (previousSessionId !== undefined) {
-      if (history.goneAt === undefined || now - history.goneAt < this.timing.waitMs) return;
+      if (history.goneAt === undefined) return;
+      // Too early, also by the millisecond a timer can fire ahead of the clock: look again when it is due.
+      const left = this.timing.waitMs - (now - history.goneAt);
+      if (left > 0) {
+        this.waitThenRun(key, left);
+        return;
+      }
     }
     // The folder goes first and its sessions after: until that is over, something is still being removed.
     if (record.folder !== undefined && this.deps.isWorktreeDeletionInProgress(record.folder)) {
@@ -263,7 +269,9 @@ export class ManagedSessionRecreation {
     if (decision !== 'exists') {
       this.logger.info(
         { event: 'managed_session_recreated', key, previousSessionId, sessionId, decision },
-        'A deleted session was created again',
+        previousSessionId === undefined
+          ? 'A session was created for a config entry that had none'
+          : 'A deleted session was created again',
       );
     }
     record.folder = await sessionFolder(ports, sessionId);
@@ -275,6 +283,12 @@ export class ManagedSessionRecreation {
     for (const child of keeper.records()) {
       if (!holdsSession(child) || this.deps.entries.get(child.key)?.parentKey !== key) continue;
       await this.relink(child, sessionId);
+    }
+    // A child session that was taken, not created, can still name another parent.
+    const parentKey = this.deps.entries.get(key)?.parentKey;
+    if (parentKey !== undefined && (decision === 'exists' || decision === 'adopt')) {
+      const parentSessionId = this.parentSessionId(parentKey);
+      if (parentSessionId !== undefined) await this.relink(record, parentSessionId);
     }
     await this.deps.timers.repairTimers(record, undefined, () => !keeper.isStopped && holdsSession(record));
   }
@@ -390,14 +404,14 @@ export class ManagedSessionRecreation {
     return history;
   }
 
-  private waitThenRun(key: string): void {
+  private waitThenRun(key: string, delayMs = this.timing.waitMs): void {
     clearTimeout(this.waits.get(key));
     this.waits.set(
       key,
       setTimeout(() => {
         this.waits.delete(key);
         this.requestRun();
-      }, this.timing.waitMs),
+      }, delayMs),
     );
   }
 

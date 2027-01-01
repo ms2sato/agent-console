@@ -238,6 +238,10 @@ function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = [])
       if (left <= 0) return;
     }
   };
+  /** Move the wall clock against the timers. */
+  const skew = (ms: number) => {
+    clock += ms;
+  };
   /** What a deletion does to a session: its row and timers go, and the keeper is told. */
   const destroy = (sessionId: string, told = true) => {
     sessions.delete(sessionId);
@@ -249,7 +253,7 @@ function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = [])
   const noisy = () => lines.filter((line) => line.level === 'warn' || line.level === 'error');
   return {
     keeper, world, sessions, bindings, timers, lines, prompts, broadcasts, messages, restores,
-    add, pass, destroy, id, events, noisy,
+    add, pass, destroy, id, events, noisy, skew,
   };
 }
 
@@ -286,6 +290,16 @@ describe('a deleted managed session is created again', () => {
     await h.pass(4 * SECOND);
     expect(h.prompts).toEqual([]);
     await h.pass(SECOND);
+    expect(h.prompts).toHaveLength(1);
+  });
+
+  it('looks again when it is due after a wait that ended a millisecond early', async () => {
+    const h = harness();
+    h.destroy(h.id());
+    h.skew(-1);
+    await h.pass(5 * SECOND);
+    expect(h.prompts).toEqual([]);
+    await h.pass(1);
     expect(h.prompts).toHaveLength(1);
   });
 
@@ -586,6 +600,28 @@ describe('an entry the start-up pass ended without a session', () => {
     h.bindings.set('session:helper', { kind: 'session', key: 'helper', resourceId: 'child', createdAt: '' });
     await h.pass(MINUTE);
     expect(h.keeper.isManagedSession('child')).toBe(true);
+  });
+});
+
+describe('a child session that is taken, not created', () => {
+  it.each(['bound', 'found on its branch'])('is pointed at its parent when %s with a dead parent link', async (how) => {
+    const h = harness(FAMILY, ['helper']);
+    h.add({ id: 'child', branch: 'ops/helper', parentSessionId: 'dead', parentWorkerId: 'dead-w0' });
+    if (how === 'bound') h.bindings.set('session:helper', { kind: 'session', key: 'helper', resourceId: 'child', createdAt: '' });
+    await h.pass(MINUTE);
+    expect(h.prompts).toEqual([]);
+    expect(h.sessions.get('child')).toMatchObject({ parentSessionId: 'old-watch', parentWorkerId: 'old-watch-w0' });
+    expect(h.messages).toEqual(['child']);
+    expect(h.events('managed_child_relinked')).toMatchObject([{ key: 'helper', previousParentSessionId: 'dead' }]);
+  });
+
+  it('says so when the link cannot be written', async () => {
+    const h = harness(FAMILY, ['helper']);
+    h.add({ id: 'child', branch: 'ops/helper', parentSessionId: 'dead', parentWorkerId: 'dead-w0' });
+    h.world.linkFails = true;
+    await h.pass(MINUTE);
+    expect(h.events('managed_child_link_not_updated')).toMatchObject([{ key: 'helper', sessionId: 'child' }]);
+    expect(h.keeper.record('helper')?.parentLinkNotUpdated).toBe(true);
   });
 });
 

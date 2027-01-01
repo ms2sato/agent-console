@@ -546,7 +546,7 @@ export interface McpDependencies {
 /** What `close_session`, `remove_worktree` and `pause_session` answer for a managed session. */
 const MANAGED_SESSION_REFUSAL =
   "This session is declared in the server's bootstrap config and is kept running by the server. " +
-  'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file and then delete it in the UI.';
+  'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
 // ---------- Factory ----------
 
