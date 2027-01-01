@@ -14,7 +14,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { sql, Kysely } from 'kysely';
 import { Database as BunDatabase } from 'bun:sqlite';
-import { backupDatabaseFile, createDatabaseForTest, migrateToV19 } from '../connection.js';
+import { backupDatabaseFile, createDatabaseForTest, migrateToV19, migrateToV43 } from '../connection.js';
 import { switchToWal, type JournalModeLog } from '../journal-mode.js';
 import { DATABASE_BUSY_TIMEOUT_MS, LockAwareSqliteDialect } from '../sqlite-lock-handling.js';
 import { describeStartupFailure } from '../../lib/startup-failure.js';
@@ -414,6 +414,17 @@ describe('database in WAL mode', () => {
       expect(backupFiles()).toHaveLength(1);
       expect(backupFiles()[0]).toMatch(/^data\.db\.bak\.v18-to-v19\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/);
       expect(probeValuesInLoneCopy(path.join(testDir, backupFiles()[0]!))).toEqual([1, 2, 3]);
+    });
+
+    test('is taken before the v43 data check can reject', async () => {
+      db = walDatabase(
+        'CREATE TABLE sessions (id TEXT, created_at TEXT, updated_at TEXT); PRAGMA user_version = 42;',
+        "INSERT INTO sessions VALUES ('s', 'not a time', 'not a time')",
+      );
+
+      await expect(migrateToV43(db, dbPath)).rejects.toThrow(/1 sessions row\(s\)/);
+
+      expect(backupFiles()).toEqual([expect.stringMatching(/^data\.db\.bak\.v42-to-v43\./)]);
     });
 
     test('works for a database that is not in WAL', async () => {

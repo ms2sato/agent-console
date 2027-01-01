@@ -406,7 +406,7 @@ Every connection to the database is opened by one helper in `packages/server/src
 
 ## Journal Mode: WAL
 
-- **Switching on.** The helper that opens a database sets `PRAGMA journal_mode = WAL` right after `busy_timeout`, for a file database, and reads the returned value. `:memory:` is not asked. One info line `database_journal_mode` says the mode is `wal`. If the switch is refused (another value, or a lock error), one warn line says which mode is in use and the server runs as before; the start never fails because of the switch.
+- **Switching on.** The helper that opens a database sets `PRAGMA journal_mode = WAL` right after `busy_timeout`, for a file database, and reads the returned value. `:memory:` is not asked. One info line `database_journal_mode` says the mode is `wal`. If another process holds a lock past the retries, or SQLite answers another mode, one warn line says which mode is in use and the server runs as before. Any other error from the switch fails the start, with the start-up text for its code.
 - **SQLite version.** Below 3.51.3 the mode is not switched, and the warn line says `reason: 'sqlite_version'`.
 - **Left alone.** `synchronous`, the auto-checkpoint and the page size are not set.
 - **The backup before a migration.** `VACUUM INTO` writes it on the server's own connection to a temporary name beside the target, which is then renamed; a failure leaves no file and the migration does not run. The temporary file is created first with `data.db`'s permission bits. It is one consistent snapshot, and it is never run inside a transaction. `VACUUM INTO` may renumber implicit rowids; only `deferred_worker_notifications` orders by them, it keeps its relative order, and no rowid value is stored.
