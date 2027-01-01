@@ -1426,6 +1426,7 @@ file system. If the switch to WAL is refused, the server logs one warning
   ```bash
   sudo -u agentconsole /usr/local/bin/bun -e '
     import { Database } from "bun:sqlite";
+    process.umask(0o077);
     const db = new Database("/var/lib/agent-console/data.db", { readwrite: true });
     db.run("PRAGMA busy_timeout = 5000");
     db.run("VACUUM INTO ?", ["/path/to/backup.db"]);
@@ -1433,6 +1434,9 @@ file system. If the switch to WAL is refused, the server logs one warning
     console.log("backup written");
   '
   ```
+
+  The backup is readable by the service account only. Keep it in a folder other
+  users cannot write.
 
   Use a new file name in a folder the service account can write. Success prints
   `backup written`. If a file with data is already there, it is not touched and
@@ -1442,7 +1446,7 @@ file system. If the switch to WAL is refused, the server logs one warning
   With `sqlite3` 3.51.3 or newer (`sqlite3 --version`), `.backup` works too:
 
   ```bash
-  sqlite3 /var/lib/agent-console/data.db ".backup '/path/to/backup.db'"
+  (umask 077 && sqlite3 /var/lib/agent-console/data.db ".backup '/path/to/backup.db'")
   ```
 
   With an older `sqlite3`, do not point it at the live files.
@@ -1487,7 +1491,7 @@ Opening a backup made with `.backup` can create `-wal` and `-shm` files beside i
   with its duration and first keyword.
 - **While the server is stopped,** open the database only as the service account,
   or work on a copy. Even a tool that only **reads** the database, run by another
-  account (a member of the shared group, for example), leaves `data.db-wal` and
+  account (a member of the shared group, for example), can leave `data.db-wal` and
   `data.db-shm` of its own behind, and the server then does not start
   (`The server cannot write to the database`). Give the two files back to the
   service account and start again. Do not delete them: they can hold data.
