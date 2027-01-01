@@ -363,13 +363,22 @@ describe('createManagedSessionTelling', () => {
   });
 
   for (const [reason, pausedByServer, advice] of [
-    ['paused-by-person', false, 'resume the session after restoring the folder, or leave it paused.'],
+    [
+      'paused-by-person',
+      false,
+      'resume the session after restoring the folder, or leave it paused. A resume is refused while the folder is missing.',
+    ],
     ['branch-gone', true, 'restore the branch; the server then creates the folder.'],
     ['branch-in-use', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
     ['path-taken', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
     ['worktree-locked', true, 'free the branch or the path, or unlock the worktree; the server then creates the folder.'],
     ['repeated-loss', false, 'find what removes the folder; the server tries again 24 hours after the last repair.'],
-    ['add-failed', true, 'see the server log; the server keeps trying.'],
+    [
+      'add-failed',
+      true,
+      'see the server log; the server keeps trying. If the folder is there afterwards, it may be partly checked out: check it with git status.',
+    ],
+    ['cannot-check', false, 'see the server log; check that the repository is registered.'],
   ] as const) {
     it(`tells a folder that is not created again (${reason})`, async () => {
       await telling()({ kind: 'folder-not-recreated', key: 'watch', sessionId: 's-watch', reason, pausedByServer });

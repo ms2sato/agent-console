@@ -93,7 +93,13 @@ export type ManagedFolderState = 'running' | 'stopped' | 'not-now';
 export type WorktreeObstacle = 'branch-gone' | 'branch-in-use' | 'path-taken' | 'worktree-locked';
 
 /** Why a lost folder is not created again. */
-export type FolderRefusal = WorktreeObstacle | 'paused-by-person' | 'repeated-loss' | 'add-failed';
+export type FolderRefusal =
+  | WorktreeObstacle
+  | 'paused-by-person'
+  | 'repeated-loss'
+  | 'add-failed'
+  /** git cannot be asked, or the repository is not registered. */
+  | 'cannot-check';
 
 export type GiveUpReason = 'limit' | 'cannot-run' | 'agent-unresolved';
 

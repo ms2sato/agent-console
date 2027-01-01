@@ -329,10 +329,11 @@ Nothing is done while the session is being deleted, paused or resumed, is held b
 | `worktree-locked` | git holds the registration of the missing worktree as locked |
 | `repeated-loss` | the folder was already created again for this entry within 24 hours |
 | `add-failed` | `git worktree add` failed (not checked before: it is the attempt itself) |
+| `cannot-check` | git cannot be asked about the worktree, or the entry's repository is not registered (then the folder alone is looked at: `missing` with the parent `ok`) |
 
 An orphaned session is left alone.
 
-**Over the one registration.** git keeps the removed folder registered. The server adds over it with `git worktree add -f <path> <branch>`: no `remove`, no `prune`; the only force is the single `-f` of `add`, which git documents for a missing registered worktree and which does not delete a file. Without a registration the add has no `-f`. Right before the add the path is looked at once more (nothing is at it, the parent and the repository's main folder are `ok`) and git's registrations are read again; `-f` also lets git add a branch that is checked out elsewhere, so that reading is the only guard for `branch-in-use`. A folder that comes back between the look and the add is not touched: git refuses it as existing and the add counts as failed. A failed add leaves at most the registration of the missing folder, as before the repair. A failed add that checked the folder out all the same (a failing checkout hook) counts as created, unless git ended with its fatal status (128), which is also how it refuses a folder that is there.
+**Over the one registration.** git keeps the removed folder registered. The server adds over it with `git worktree add -f <path> <branch>`: no `remove`, no `prune`; the only force is the single `-f` of `add`, which git documents for a missing registered worktree and which does not delete a file. Without a registration the add has no `-f`. Right before the add the path is looked at once more (nothing is at it, the parent and the repository's main folder are `ok`) and git's registrations are read again; `-f` also lets git add a branch that is checked out elsewhere, so that reading is the only guard for `branch-in-use`. A folder that comes back between the look and the add is not touched: git refuses it as existing and the add counts as failed. A failed add leaves at most the registration of the missing folder, as before the repair, except one stopped by its 120 s limit (see the known limits), which is never counted as created. A failed add that checked the folder out all the same (a failing checkout hook) counts as created, unless git ended with its fatal status (128), which is also how it refuses a folder that is there.
 
 **Limits.** One repair per entry in 24 hours. After a failed add the session stays paused by the server and the add is tried again after 1, 5, 15 and then every 60 minutes, without giving up. A resume that fails after the add is counted by the limit of "A session the server paused". These counts are in memory and a server restart clears them.
 
@@ -352,11 +353,12 @@ When the server paused the session, `folder-not-recreated` adds "The session is 
 | Kind (reason) | Title | What you can do |
 |---|---|---|
 | `folder-recreated` | A lost folder of a session of the bootstrap config was created again | check the session's work: what was not committed is gone. |
-| `folder-not-recreated` (`paused-by-person`) | A lost folder of a session of the bootstrap config is not created again | resume the session after restoring the folder, or leave it paused. |
+| `folder-not-recreated` (`paused-by-person`) | A lost folder of a session of the bootstrap config is not created again | resume the session after restoring the folder, or leave it paused. A resume is refused while the folder is missing. |
 | `folder-not-recreated` (`branch-gone`) | the same | restore the branch; the server then creates the folder. |
 | `folder-not-recreated` (`branch-in-use`, `path-taken`, `worktree-locked`) | the same | free the branch or the path, or unlock the worktree; the server then creates the folder. |
 | `folder-not-recreated` (`repeated-loss`) | the same | find what removes the folder; the server tries again 24 hours after the last repair. |
-| `folder-not-recreated` (`add-failed`) | the same | see the server log; the server keeps trying. |
+| `folder-not-recreated` (`add-failed`) | the same | see the server log; the server keeps trying. If the folder is there afterwards, it may be partly checked out: check it with git status. |
+| `folder-not-recreated` (`cannot-check`) | the same | see the server log; check that the repository is registered. |
 
 ### The trigger and what is not started again
 
@@ -456,7 +458,7 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_session_resumed` | info | `key`, `sessionId`, `attempt` | a session the server paused was resumed |
 | `managed_session_resume_gave_up` | warn | `key`, `sessionId`, `attempts` | once, when nothing more is tried |
 | `managed_session_folder_recreated` | info | `key`, `sessionId` | a lost folder was added again |
-| `managed_session_folder_not_recreated` | warn | `key`, `sessionId`, `reason` (as in "A lost folder") | once per entry and reason, until the folder is visible again |
+| `managed_session_folder_not_recreated` | warn | `key`, `sessionId`, `reason` (as in "A lost folder"), and `errorName` when git cannot be asked | once per entry and reason, until the folder is visible again |
 | `managed_session_folders_all_away` | warn | `count` | each time every declared session's folder starts to be out of sight |
 | `managed_telling_failed` | warn | `key`, `kind`, `part` (`todo` or `message`), `errorName` or `reason` | the TODO could not be written, or the message was refused |
 | `managed_telling_no_recipient` | debug | `key`, `kind` | there is no session to send the message to |
@@ -508,6 +510,9 @@ PR 2 decisions:
 ## 10. Known limits
 
 - **A lost folder:** uncommitted and ignored files are not recoverable. Terminals of the session end and start again, and the repository's pause and resume commands run. After a server restart between the pause and the resume, the pause command has run and the resume command does not, and the set-up may not have run. A session made by hand in the same folder is not paused: its processes stay on the removed folder until it is restarted. Not measured: a real CLI finding its conversation in the folder created again, and multi-user mode.
+- **A partial checkout left by an add that was stopped** (its 120 s limit): the next check finds the folder `ok` and resumes the session in a folder that may be partly checked out. Nothing is deleted and nothing committed is lost; the `add-failed` TODO and message tell the person to check it.
+- **A person's pause of a session that arrives while the repair is pausing it joins that pause**, is recorded as the server's and is resumed once the folder is added.
+- **When the worktrees' parent directory is itself a mount point and the config declares one session,** an unmounted disk looks like a lost folder, and the folder is added inside the empty mount point.
 - **Trust the repository for the agent before using `prompts.onRestart`.** Once per repository, as the OS user that runs the sessions: open the agent of one of its worktrees (for example the first managed session's) and answer its trust dialog. The trust is kept for the repository's location, not per worktree, so every later worktree of that repository starts without the dialog; rely on the restart prompt only after that. A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.

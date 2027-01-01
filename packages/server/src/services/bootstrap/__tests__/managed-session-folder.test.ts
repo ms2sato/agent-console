@@ -40,6 +40,8 @@ function harness(ids: string[] = ['s1']) {
     /** The state answers of the next calls, before the world's own. */
     states: [] as ManagedFolderState[],
     obstacle: null as WorktreeObstacle | null,
+    gitFails: false,
+    unregistered: false,
     added: 'created' as RecreateWorktreeResult['outcome'],
     setUpOk: true,
     /** What the set-up waits for before it answers. */
@@ -91,9 +93,12 @@ function harness(ids: string[] = ['s1']) {
       },
       spawnUsername: async () => 'owner',
     },
-    repository: () => ({ path: REPO, setupCommand: 'setup' }),
+    repository: () => (world.unregistered ? undefined : { path: REPO, setupCommand: 'setup' }),
     worktrees: {
-      findObstacle: async () => world.obstacle,
+      findObstacle: async () => {
+        if (world.gitFails) throw new TypeError('git cannot be run');
+        return world.obstacle;
+      },
       recreate: async ({ worktreePath, branch, username }) => {
         calls.push(`add ${worktreePath} ${branch} ${username}`);
         if (world.added === 'created') world.folders.delete(worktreePath);
@@ -153,7 +158,11 @@ function harness(ids: string[] = ['s1']) {
   const lose = (id = 's1') => world.folders.set(folderOf(id), 'missing');
   const events = (name: string) => lines.filter((line) => line.event === name);
   const done = (prefix: string) => calls.filter((call) => call.startsWith(prefix));
-  return { world, calls, troubles, look, lookTwice, lose, events, done, patch };
+  /** Whether the keeper's records still hold their sessions. */
+  const hold = (held: boolean) => {
+    for (const kept of keeper.records()) Object.assign(kept, { gone: !held });
+  };
+  return { world, calls, troubles, look, lookTwice, lose, events, done, patch, hold };
 }
 
 const ADD = 'add /worktrees/s1 branch-s1 owner';
@@ -390,6 +399,7 @@ describe('ManagedSessionFolder', () => {
     expect(h.troubles).toEqual([
       { kind: 'folder-not-recreated', key: 'k-s1', sessionId: 's1', reason: 'add-failed', pausedByServer: true },
     ]);
+    expect(h.done('set-up')).toEqual([]);
   });
 
   it('a resume that fails after the add falls under the limit of three', async () => {
@@ -435,6 +445,69 @@ describe('ManagedSessionFolder', () => {
     timeOut();
     await looking;
     expect(h.calls.slice(4)).toEqual(['release s1', 'resume s1 command=true', 'notice k-s1 s1 true']);
+  });
+
+  for (const [name, arrange, errorName] of [
+    ['git cannot be asked', (world: { gitFails: boolean }) => void (world.gitFails = true), 'TypeError'],
+    ['the repository is not registered', (world: { unregistered: boolean }) => void (world.unregistered = true), undefined],
+  ] as const) {
+    it(`touches nothing and tells once, after 60 s, when ${name}`, async () => {
+      const h = harness();
+      arrange(h.world);
+      h.lose();
+
+      await h.look();
+      expect(h.troubles).toEqual([]);
+      await h.look();
+      await h.look();
+
+      expect(h.calls).toEqual([]);
+      expect(h.troubles).toEqual([
+        { kind: 'folder-not-recreated', key: 'k-s1', sessionId: 's1', reason: 'cannot-check', pausedByServer: false },
+      ]);
+      expect(h.events('managed_session_folder_not_recreated')).toEqual([
+        {
+          event: 'managed_session_folder_not_recreated',
+          key: 'k-s1',
+          sessionId: 's1',
+          reason: 'cannot-check',
+          ...(errorName ? { errorName } : {}),
+        },
+      ]);
+    });
+  }
+
+  it('starts the 60 s over for a session that was not held in between', async () => {
+    const h = harness();
+    h.lose();
+    await h.look();
+    h.hold(false);
+    await h.look();
+    h.hold(true);
+
+    await h.look();
+
+    expect(h.calls).toEqual([]);
+  });
+
+  it('forgets its pause and its repair of a session that was not held in between', async () => {
+    const h = harness();
+    h.world.resumeFails = true;
+    h.lose();
+    await h.lookTwice();
+    h.hold(false);
+    await h.look();
+    h.hold(true);
+    h.world.resumeFails = false;
+    const before = h.calls.length;
+
+    await h.look();
+
+    // No resume command for a pause no longer known as this repair's, and no notice left over.
+    expect(h.calls.slice(before)).toEqual(['resume s1 command=false']);
+    h.lose();
+    await h.lookTwice();
+    expect(h.done('add')).toHaveLength(2);
   });
 
   it('tells a second loss within 24 hours and repairs again after them', async () => {

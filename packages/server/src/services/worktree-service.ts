@@ -373,7 +373,17 @@ async function copyTemplateFiles(
  * `createWorktree` tell it apart from later failures (record save, template
  * copy) so the permission hint is attached only where it can be true.
  */
-class WorktreeAddGitError extends GitError {}
+class WorktreeAddGitError extends GitError {
+  constructor(
+    message: string,
+    exitCode: number,
+    stderr: string,
+    /** The add was stopped by its time limit: the folder may be partly checked out. */
+    readonly timedOut: boolean,
+  ) {
+    super(message, exitCode, stderr);
+  }
+}
 
 /**
  * Extract user-facing error message from a git or generic error.
@@ -867,7 +877,8 @@ export class WorktreeService {
   /**
    * A failed add may still have checked the folder out (a failing checkout hook),
    * which counts as created. git's own fatal status does not: it is also how git
-   * refuses a folder that came back, whose files no set-up may be run over.
+   * refuses a folder that came back, whose files no set-up may be run over. Nor
+   * does an add stopped by its time limit, whatever the folder looks like.
    */
   private async afterFailedAdd(
     run: GitRunner,
@@ -876,7 +887,7 @@ export class WorktreeService {
     error: unknown,
   ): Promise<RecreateWorktreeResult> {
     logger.warn({ worktreePath, err: error }, 'git worktree add failed');
-    if (error instanceof WorktreeAddGitError && error.exitCode === GIT_FATAL_EXIT_CODE) {
+    if (error instanceof WorktreeAddGitError && (error.timedOut || error.exitCode === GIT_FATAL_EXIT_CODE)) {
       return { outcome: 'failed' };
     }
     const { own } = await this.worktreeRegistrations(run, worktreePath);
@@ -962,7 +973,7 @@ export class WorktreeService {
     if (result.timedOut || result.exitCode !== 0) {
       const stderr = result.stderr.trim();
       const detail = stderr || `exit code ${result.exitCode}`;
-      throw new WorktreeAddGitError(`git worktree failed: ${detail}`, result.exitCode, stderr);
+      throw new WorktreeAddGitError(`git worktree failed: ${detail}`, result.exitCode, stderr, result.timedOut);
     }
   }
 

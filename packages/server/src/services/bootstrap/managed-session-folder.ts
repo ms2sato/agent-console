@@ -91,6 +91,7 @@ export class ManagedSessionFolder {
 
   /** Look at every declared session's folder at once. A read that fails counts as unknown. */
   async survey(records: readonly KeptRecord[]): Promise<FolderSurvey> {
+    this.forgetUnheld(records);
     const outcomes = await Promise.all(
       records.filter(holdsSession).map(async ({ sessionId }) => {
         try {
@@ -111,6 +112,19 @@ export class ManagedSessionFolder {
     }
     this.allAway = allAway;
     return { allAway };
+  }
+
+  /** Drop what is kept for a session or an entry that no record holds any more. */
+  private forgetUnheld(records: readonly KeptRecord[]): void {
+    const held = records.filter(holdsSession);
+    const sessionIds = new Set(held.map((record) => record.sessionId));
+    const keys = new Set(held.map((record) => record.key));
+    for (const map of [this.lostSince, this.pausedByRepair, this.notices]) {
+      for (const sessionId of map.keys()) if (!sessionIds.has(sessionId)) map.delete(sessionId);
+    }
+    for (const map of [this.repairedAt, this.failedAdds, this.told]) {
+      for (const key of map.keys()) if (!keys.has(key)) map.delete(key);
+    }
   }
 
   /** Whether the resume of the session's pause is to run the repository's resume command. */
@@ -142,7 +156,11 @@ export class ManagedSessionFolder {
       return 'resume';
     }
     const repository = this.deps.repository(row.repositoryId);
-    if (repository === undefined || !(await this.isLost(row, repository.path))) {
+    // Without the repository there is no main folder to look at: the folder alone says there is something to tell.
+    const lost = repository
+      ? await this.isLost(row, repository.path)
+      : await isFolderMissing(this.deps.checkFolder, row.locationPath);
+    if (!lost) {
       this.lostSince.delete(sessionId);
       return 'stop';
     }
@@ -162,6 +180,10 @@ export class ManagedSessionFolder {
       }
     }
     const paused = state === 'stopped';
+    if (repository === undefined) {
+      this.tell(record, 'cannot-check', paused);
+      return 'stop';
+    }
     if (now < (this.failedAdds.get(key)?.nextAt ?? 0)) return 'stop';
     const repairedAt = this.repairedAt.get(key);
     if (repairedAt !== undefined && now - repairedAt < REPAIR_WINDOW_MS) {
@@ -180,7 +202,7 @@ export class ManagedSessionFolder {
       };
       obstacle = await this.deps.worktrees.findObstacle(folder);
     } catch (error) {
-      this.unknown(record, error);
+      this.tell(record, 'cannot-check', paused, error);
       return 'stop';
     }
     if (obstacle !== null) {
@@ -277,13 +299,19 @@ export class ManagedSessionFolder {
   }
 
   /** Once per entry and reason, until the folder is visible again. */
-  private tell({ key, sessionId }: HeldRecord, reason: FolderRefusal, pausedByServer: boolean): void {
+  private tell({ key, sessionId }: HeldRecord, reason: FolderRefusal, pausedByServer: boolean, error?: unknown): void {
     const reasons = this.told.get(key) ?? new Set<FolderRefusal>();
     if (reasons.has(reason)) return;
     reasons.add(reason);
     this.told.set(key, reasons);
     this.logger.warn(
-      { event: 'managed_session_folder_not_recreated', key, sessionId, reason },
+      {
+        event: 'managed_session_folder_not_recreated',
+        key,
+        sessionId,
+        reason,
+        ...(error instanceof Error ? { errorName: error.name } : {}),
+      },
       'Lost folder of a managed session is not created again',
     );
     this.deps.keeper.report({ kind: 'folder-not-recreated', key, sessionId, reason, pausedByServer });

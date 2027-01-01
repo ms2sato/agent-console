@@ -53,6 +53,11 @@ async function scratch(label: string) {
   const before = (match: string, run: () => Promise<unknown>) => {
     pending = { match, run };
   };
+  /** The add runs, then is reported as stopped by its time limit, with git's lock still on it or not. */
+  let stopped: { locked: boolean } | undefined;
+  const stopTheAdd = (locked: boolean) => {
+    stopped = { locked };
+  };
   const runAsUserImpl = async (opts: RunAsUserOpts): Promise<RunAsUserResult> => {
     commands.push(opts.command);
     if (pending && opts.command.includes(pending.match)) {
@@ -70,7 +75,14 @@ async function scratch(label: string) {
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
     ]);
-    return { stdout, stderr, exitCode: await proc.exited, timedOut: false, cwdFailed: false };
+    const exitCode = await proc.exited;
+    if (stopped && opts.command.includes("'worktree' 'add'")) {
+      const { locked } = stopped;
+      stopped = undefined;
+      if (locked) await repo.git(['worktree', 'lock', '--reason', 'initializing', path.join(root, 'worktrees', 'wt')]);
+      return { stdout, stderr, exitCode: 137, timedOut: true, cwdFailed: false };
+    }
+    return { stdout, stderr, exitCode, timedOut: false, cwdFailed: false };
   };
   const service = new WorktreeService({ worktreeRepository: unusedRepository, runAsUserImpl });
 
@@ -85,7 +97,7 @@ async function scratch(label: string) {
   const obstacle = () => service.findLostWorktreeObstacle(repo.dir, wt, 'work', null);
   const recreate = () => service.recreateLostWorktree(repo.dir, wt, 'work', null);
   const adds = () => commands.filter((command) => command.includes("'worktree' 'add'"));
-  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands, adds, before };
+  return { root, repo, parent, wt, other, lose, registered, obstacle, recreate, commands, adds, before, stopTheAdd };
 }
 
 describe('WorktreeService: a lost worktree against real git', () => {
@@ -229,6 +241,20 @@ describe('WorktreeService: a lost worktree against real git', () => {
     expect(await s.recreate()).toEqual({ outcome: 'created' });
     expect((await s.registered()).split(`worktree ${s.wt}\n`)).toHaveLength(2);
   });
+
+  for (const locked of [false, true]) {
+    it(`never counts an add stopped by its time limit as created (${locked ? 'still locked' : 'on its branch'})`, async () => {
+      const s = await scratch(`stopped add ${locked}`);
+      await s.lose(s.wt);
+      s.stopTheAdd(locked);
+
+      // `failed` runs no set-up and gets a person told.
+      expect(await s.recreate()).toEqual({ outcome: 'failed' });
+
+      expect(await exists(path.join(s.wt, '.gitignore'))).toBe(true);
+      expect(await s.registered()).toContain('branch refs/heads/work');
+    });
+  }
 
   it('counts a folder that was checked out although the checkout hook failed', async () => {
     const s = await scratch('failing hook');

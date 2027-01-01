@@ -43,13 +43,16 @@ const WORKER_NOT_CREATED_ADVICE: Record<TroubleOf<'worker-not-created'>['reason'
 };
 
 const FOLDER_ADVICE: Record<TroubleOf<'folder-not-recreated'>['reason'], string> = {
-  'paused-by-person': 'resume the session after restoring the folder, or leave it paused.',
+  'paused-by-person':
+    'resume the session after restoring the folder, or leave it paused. A resume is refused while the folder is missing.',
   'branch-gone': 'restore the branch; the server then creates the folder.',
   'branch-in-use': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
   'path-taken': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
   'worktree-locked': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
   'repeated-loss': 'find what removes the folder; the server tries again 24 hours after the last repair.',
-  'add-failed': 'see the server log; the server keeps trying.',
+  'add-failed':
+    'see the server log; the server keeps trying. If the folder is there afterwards, it may be partly checked out: check it with git status.',
+  'cannot-check': 'see the server log; check that the repository is registered.',
 };
 
 function folderRecreatedSentence(key: string, sessionId: string, setUpFailed: boolean): string {
