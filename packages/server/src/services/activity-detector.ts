@@ -53,8 +53,6 @@ function matchesAny({ plain, spaceless }: CompiledPatterns, text: string): boole
 }
 
 export class ActivityDetector {
-  private readonly terminalSize: TerminalSize;
-  // Held only when there are asking patterns to match against it.
   private screen: TerminalScreen | null = null;
   private disposed: boolean = false;
   private debounceMs: number;
@@ -92,7 +90,6 @@ export class ActivityDetector {
   private matchedStartupQuestion: boolean = false;
 
   constructor(options: ActivityDetectorOptions) {
-    this.terminalSize = { ...options.terminalSize };
     this.debounceMs = options.debounceMs ?? 300;
     this.onStateChange = options.onStateChange;
     this.rateWindowMs = options.rateWindowMs ?? 2000;
@@ -104,11 +101,8 @@ export class ActivityDetector {
     this.askingPatterns = asking.plain;
     this.spacelessAskingPatterns = asking.spaceless;
     this.startupQuestion = compilePatterns(options.startupQuestionPatterns ?? []);
-    this.screen = this.createScreen();
-  }
-
-  private createScreen(): TerminalScreen | null {
-    return this.askingPatterns.length > 0 ? new TerminalScreen(this.terminalSize) : null;
+    // A terminal is held only when there are asking patterns to match against it.
+    if (this.askingPatterns.length > 0) this.screen = new TerminalScreen(options.terminalSize);
   }
 
   /**
@@ -340,34 +334,6 @@ export class ActivityDetector {
    */
   getTimeSinceLastOutput(): number {
     return Date.now() - this.lastOutputTime;
-  }
-
-  /**
-   * Reset the detector
-   */
-  reset(): void {
-    if (this.screen) {
-      this.screen.dispose();
-      this.screen = this.createScreen();
-    }
-    this.currentState = 'idle';
-    this.matchedStartupQuestion = false;
-    this.lastOutputTime = 0;
-    this.outputHistory = [];
-    this.userTyping = false;
-    this.suppressRateDetection = false;
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    if (this.idleCheckTimer) {
-      clearTimeout(this.idleCheckTimer);
-      this.idleCheckTimer = null;
-    }
-    if (this.userTypingTimer) {
-      clearTimeout(this.userTypingTimer);
-      this.userTypingTimer = null;
-    }
   }
 
   /** Follow the terminal's size. */

@@ -2926,7 +2926,8 @@ describe('WorkerManager', () => {
 
     it('is made at the size of the terminal and follows a resize', async () => {
       const { worker, detector } = await activated();
-      expect(detector['terminalSize']).toEqual({ cols: 120, rows: 30 });
+      const terminal = detector['screen']!['terminal']!;
+      expect([terminal.cols, terminal.rows]).toEqual([120, 30]);
       const resize = spyOn(detector, 'resize');
 
       workerManager.resize(worker, 90, 40);

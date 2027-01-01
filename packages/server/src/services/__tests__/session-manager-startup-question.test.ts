@@ -16,7 +16,7 @@ import { STARTUP_QUESTION_TODO_DELAY_MS } from '../startup-question-todo.js';
 
 const fixture = async (): Promise<string[]> => {
   const { chunks }: { chunks: string[] } = await Bun.file(
-    `${import.meta.dir}/../agents/__tests__/fixtures/startup-trust-folder.json`,
+    `${import.meta.dir}/../agents/__tests__/fixtures/screen-trustfolder-no-120x30.json`,
   ).json();
   expect(chunks.length).toBeGreaterThan(0);
   return chunks;

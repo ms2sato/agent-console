@@ -504,22 +504,6 @@ describe('ActivityDetector', () => {
     });
   });
 
-  describe('reset', () => {
-    it('should reset all state', () => {
-      // Set up some state
-      for (let i = 0; i < 25; i++) {
-        detector.processOutput('output');
-      }
-      expect(detector.getState()).toBe('active');
-
-      // Reset
-      detector.reset();
-
-      expect(detector.getState()).toBe('idle');
-      expect(detector.getTimeSinceLastOutput()).toBeGreaterThan(0);
-    });
-  });
-
   describe('start-up question', () => {
     let startup: ActivityDetector;
 
@@ -548,21 +532,16 @@ describe('ActivityDetector', () => {
         expect(startup.isStartupQuestion()).toBe(false);
 
         // A screen positioned by cursor moves loses the spaces between words.
-        startup.reset();
-        show((ms) => c.tick(ms), 'Trustitnow');
+        show((ms) => c.tick(ms), '\x1b[2J\x1b[HTrustitnow');
         expect(startup.getState()).toBe('asking');
         expect(startup.isStartupQuestion()).toBe(true);
       });
     });
 
-    it('is false once the question is left or the detector is reset', () => {
+    it('is false once the question is left', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
         show((ms) => c.tick(ms), 'Trust it now');
         startup.clearUserTyping(false);
-        expect(startup.isStartupQuestion()).toBe(false);
-
-        show((ms) => c.tick(ms), 'Trust it now');
-        startup.reset();
         expect(startup.isStartupQuestion()).toBe(false);
       });
     });

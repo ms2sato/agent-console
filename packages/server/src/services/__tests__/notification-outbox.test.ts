@@ -2309,7 +2309,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const agent = session.workers.find((w) => w.type === 'agent')!;
       const pty = ptyFactory.instances.at(-1)!;
       const { chunks }: { chunks: string[] } = await Bun.file(
-        `${import.meta.dir}/../agents/__tests__/fixtures/startup-trust-folder.json`,
+        `${import.meta.dir}/../agents/__tests__/fixtures/screen-trustfolder-no-120x30.json`,
       ).json();
       for (const chunk of chunks) pty.simulateData(chunk);
 
