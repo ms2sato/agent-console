@@ -11,6 +11,8 @@ import * as path from 'node:path';
 import { createAppContext, createTestContext, shutdownAppContext, type AppContext } from '../app-context.js';
 import { getConfigDir } from '../lib/config.js';
 import { serverConfig } from '../lib/server-config.js';
+import { rootLogger } from '../lib/logger.js';
+import * as applySessions from '../services/bootstrap/apply-sessions.js';
 import { assertRealFs } from './utils/memfs-detection.js';
 import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.js';
 import { SqliteConditionalWakeupRepository } from '../repositories/sqlite-conditional-wakeup-repository.js';
@@ -146,6 +148,37 @@ describe('bootstrap config call site (createAppContext only)', () => {
     await context.sessionManager.forceDeleteSession('declared-session');
 
     expect(context.isManagedSession('declared-session')).toBe(false);
+  }, BOOT_TIMEOUT_MS);
+
+  it('starts without a session keeper when what its check needs cannot be built', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+    const context = await createAppContext({ dbPath: ':memory:' });
+    appContext = context;
+    const pauseParticipant = spyOn(context.sessionManager, 'registerPauseParticipant');
+    const deletedListener = spyOn(context.sessionManager, 'addSessionDeletedListener');
+    const build = spyOn(applySessions, 'bootstrapEntryPlans').mockImplementation(() => {
+      throw new TypeError('cannot build');
+    });
+    const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      await context.startBootstrapSessions?.();
+
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls.map((call) => call[0] as unknown)).toEqual([{ errorName: 'TypeError' }]);
+    } finally {
+      build.mockRestore();
+      errorSpy.mockRestore();
+    }
+    expect(context.managedSessions?.getKeeper()).toBeNull();
+    expect(pauseParticipant).not.toHaveBeenCalled();
+    expect(deletedListener).not.toHaveBeenCalled();
+    // The relay is closed: a later exit is not held for a keeper that will never be.
+    context.managedSessions!.relay.push({
+      sessionId: 's1',
+      workerId: 'w1',
+      exit: { typedInitialPrompt: false, exitCode: 1, signal: null, exitedAt: 0, uptimeMs: 0, lastHumanInputAt: null },
+    });
+    expect(context.managedSessions!.relay.heldCount()).toBe(0);
   }, BOOT_TIMEOUT_MS);
 
   it.each([

@@ -1089,6 +1089,14 @@ export async function setupWebSocketRoutes(
                   }
                   return;
                 }
+                if (err instanceof ServerStoppingError) {
+                  // As for a terminal: a close code the client reconnects after.
+                  if (!connectionClosed) {
+                    registry.removeWorkerConnection(sessionId, workerId, ws);
+                    ws.close(WS_CLOSE_CODE.INTERNAL_ERROR, 'Server is shutting down');
+                  }
+                  return;
+                }
                 if (err instanceof SessionPausingError) {
                   // Same terminal answer a socket open at pause time gets.
                   if (!connectionClosed) {

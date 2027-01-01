@@ -383,6 +383,19 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       expect(manager.managedStartState(session.id, 'gone')).toBe('worker-gone');
       expect(manager.managedStartState('gone', worker.id)).toBe('session-not-loaded');
     });
+
+    it('answers for a session with no worker to name: touchable, held, or not loaded', async () => {
+      const { manager, session, worker } = await setup();
+      await manager.deleteWorker(session.id, worker.id);
+      expect(manager.managedSessionState(session.id)).toBe('touchable');
+
+      expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
+      expect(manager.managedSessionState(session.id)).toBe('not-now');
+      manager.releaseSessionLifecycleLock(session.id);
+
+      expect(await manager.pauseSession(session.id)).toBeTruthy();
+      expect(manager.managedSessionState(session.id)).toBe('not-loaded');
+    });
   });
 
   it('tells a session-deleted listener after the session is deleted', async () => {

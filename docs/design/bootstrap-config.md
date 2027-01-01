@@ -28,6 +28,9 @@ Every cell is a decision. There is no undecided cell. The operator-facing cells 
 | See or remove a binding | not here: the start report in the log lists every key and decision; removal is R5 | not here | not here | not here |
 | Update an existing resource from the config | not here: R2 | not here: R2 | not here: R2 | not here: R2 |
 | Start a managed session's terminal agent again after it ended unexpectedly (`owner-confirmed 2027-01-01`) | do: every session and child entry, no field | not here: nothing to call; always on for a managed session | not here: no control; a person keeps an agent down by pausing the session | not here: same as UI |
+| Create a managed session's deleted agent worker again | do: every session and child entry, no field | not here: automatic, nothing to call | not here: no control; deleting a worker gives no warning yet | not here: same as UI |
+| Create a deleted config timer again | do: every `timers[]` entry, no field | not here: automatic; `delete_timer` answers as before and the timer returns | not here: no control | not here: same as UI |
+| Start an ended agent whose worker exists, from the periodic check | not here: the exit signal is the only trigger, so a deliberate quit by a person stays | not here | not here | not here |
 | Point a child at its parent's new session | do: automatic, for `sessions[].children[]` | not here: a server rule, no tool | not here: no control | not here: no route |
 
 Every "do" cell is built.
@@ -57,7 +60,7 @@ Keys match `^[a-z0-9][a-z0-9._-]{0,63}$` and are unique per kind. Empty lists an
 
 Behaviours (owner-approved):
 
-- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config. To stop that, remove it from the config. For a session, "someone" is a person: the MCP tools refuse an agent (see "Refusals for declared sessions"). A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
+- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config (a deleted timer or agent worker of a running session: within about a minute, by the session keeper, section 8). To stop that, remove it from the config. For a session, the MCP tools `close_session`, `remove_worktree` and `pause_session` refuse once the start-up session pass has returned; the REST routes are unchanged and do not tell an agent from a person (see "Refusals for declared sessions", and section 10 for where the refusal does not hold). A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
 - **B2** A broken config file does not stop the server: nothing is applied and one error line is logged (`Bootstrap: config rejected`), so an alarm can match it.
 - **B3** Until PR 4, a config with `sessions` is refused when `AUTH_MODE=multi-user` (repositories and endpoints still apply).
 
@@ -83,7 +86,7 @@ So a child with no parent link, or linked to a session that is still there, is n
 
 ### Refusals for declared sessions
 
-A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that from the records of the session keeper (section "Keeping managed sessions running"); `createAppContext` makes it and hands it to its two users, the MCP tools and the session converter. It answers `false` for every id while there is no keeper: until the start-up session pass has returned, on a dry run, in multi-user mode, without a config file and with a rejected one. A deleted session's record is dropped, so it answers `false` for it too. Once the keeper is made, the server sends each recorded session to the connected clients once (`session-updated` for a running one, `session-paused` for a paused one), so they get `managedByConfig`.
+A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that from the records of the session keeper (section "Keeping managed sessions running"); `createAppContext` makes it and hands it to its two users, the MCP tools and the session converter. It answers `false` for every id while there is no keeper: until the start-up session pass has returned, when the keeper could not be started, on a dry run, in multi-user mode, without a config file and with a rejected one. A deleted session's record is dropped, so it answers `false` for it too. Once the keeper is made, the server sends each recorded session to the connected clients once (`session-updated` for a running one, `session-paused` for a paused one), so they get `managedByConfig`.
 
 - The MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
 - The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file."
@@ -193,24 +196,49 @@ Two passes, one config read:
 
 The first pass runs before sessions are resumed or restored by anything else, and the second pass runs after the timers have been restored from the database (`restoreTimers` runs in `createAppContext`), so "is this timer present" reads the same state a running server would.
 
-**I-11 (session lifecycle participation):** the two passes are one-shot and hold nothing per session. The keeper (section "Keeping managed sessions running") holds a pending delay per worker: **pause** sets it aside (a pause participant named `managed-session-keeper`), **delete** cancels it and drops the record, **resume**, or a pause that fails, judges the set-aside exit again (after a resume the worker has a terminal, so nothing is started), **server restart** loses it (a known limit).
+**I-11 (session lifecycle participation):** the two passes are one-shot and hold nothing per session. The keeper (section "Keeping managed sessions running") holds a pending delay per worker, and its periodic check one interval and one pending second look: a pause leaves a session alone at the next look, a delete drops its record, shutdown stops both. For the delay: **pause** sets it aside (a pause participant named `managed-session-keeper`), **delete** cancels it and drops the record, **resume**, or a pause that fails, judges the set-aside exit again (after a resume the worker has a terminal, so nothing is started), **server restart** loses it (a known limit).
 
 ## 8. Keeping managed sessions running
 
-A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does one kind of repair: **a terminal agent that ended unexpectedly is started again**. Workers, timers, deleted sessions and folders are later steps of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent is not covered (it is started by the next message delivered to it).
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does three repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again** and **a deleted config timer is created again**. Deleted sessions and folders are later steps of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
 
 ### What it holds, when it starts and stops
 
-- One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand that the pass did not adopt for an entry has no record and is never touched.
+- One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand has a record only when the pass adopted it for an entry, on this start or an earlier one (an earlier adoption is found through its binding); any other has none and is never touched.
 - It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
 - The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
-- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal is spawned once shutdown has begun, including for a start that was already under way.
+- It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal and no embedded agent process is spawned once shutdown has begun, including for a start that was already under way. Such a refusal is not a failure: a resume answers it as its own error and leaves the session paused, and an opened worker's connection is closed so that the client connects again.
 - Work runs in one queue. A trigger for a worker that is already waiting or being started is merged into it.
 - A record whose session is deleted is dropped (info at most).
 
+### The periodic check
+
+A deleted worker or timer sends no signal, so the keeper looks at every record every 60 s (a constructor option). The check is its own module; the records and the queue stay the keeper's.
+
+- A look only reads. A read that fails is "unknown", never "missing": nothing is repaired and nothing is counted.
+- It starts after the start-up pass and stops first at shutdown. A look still running when the next is due is not run twice.
+- Missing is confirmed: what is seen missing is looked at again 5 s later (an option) and repaired only when it is still missing and may still be touched.
+- Every repair goes through the keeper's queue and the session half of "May touch". A session that is paused, being paused or deleted, or held by a lifecycle operation is left alone and not counted. A session that no longer exists is not repaired.
+- The check never starts an agent whose worker exists.
+- In one look a session's worker is repaired before its timers, so both are back in the same look.
+
+### A deleted worker
+
+A worker is missing when the live session of an entry has no worker that can receive notifications. A worker of another kind or another agent than the entry's is not missing.
+
+- One agent worker of the entry's agent and `model` is created in the same session, resolved as the pass resolves them and through the function the UI uses to add a worker. It starts a new conversation and gets no `onCreate`. It is started as the pass leaves a new one: a terminal agent at creation, an embedded agent by `activateEmbeddedAgentWorker` right after it; a failed activation keeps the worker.
+- An agent that no longer resolves: `gave-up`, one error line.
+- A creation that a pause, a delete or the server's shutdown refuses is not counted, and is not logged. Nothing is created or counted while the entry's repository is not registered.
+- At most 3 creations in a row per entry. A fourth is not tried (`gave-up`). The count and that `gave-up` are reset only when a periodic look sees an agent worker of the session that is 10 minutes old or older, whoever added it; a worker that is deleted before such a look resets nothing, even if it had reached 10 minutes. A server restart also clears both. It is its own state, apart from the series of ended terminals; the series of a worker that no longer exists is dropped.
+- `prompts.onRestart` goes to the new worker with the fixed summary "Operator instruction from the bootstrap config (prompts.onRestart), sent because the session's agent worker was deleted and created again. Carry out the instruction in prompt." Nothing is sent when the text is empty or the creation attached the initial prompt. A failed notice does not undo the worker and is not counted.
+
+### A deleted config timer
+
+The decision is the pass's timer step, called for one entry: a bound timer that exists is not touched whatever the file says (R2), and a session that is not running gives `deferred`. A timer whose worker was deleted stays registered until its next tick; such a timer counts as gone, is deleted and is created for the session's current agent worker. A pause, a delete or a lifecycle operation that begins while the step reads the binding stops the step: no timer is created or deleted after it, nothing is logged, and a later look decides. There is no limit on attempts. A look that ends `failed` for a timer logs one warn line per change of reason. A timer the session made itself has no binding and is never touched (R6).
+
 ### The trigger and what is not started again
 
-The only trigger is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read at the moment the terminal ends.
+The only trigger of a start of an ended agent is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read at the moment the terminal ends.
 
 Not started again automatically by the server:
 
@@ -252,7 +280,12 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `agent_worker_relaunch_skipped` | info | `key`, `sessionId`, `workerId`, `exitCode`, `reason` (`recent-input`) | an exit is left alone because a person had typed in the 30 s before it, also in a series that was given up |
 | `agent_worker_relaunch_gave_up` | warn | `key`, `sessionId`, `workerId`, `attempts`, `exitCode`, `reason` (`limit`, or `cannot-run` for 126/127 with `attempts` 0) | once, when nothing more is tried |
 | `agent_worker_relaunch_still_given_up` | warn | `key`, `sessionId`, `workerId`, `exitCode` | each later exit that is left alone |
-| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start; for `queued`, a second line with `sent` when the text is typed into the terminal |
+| `agent_worker_restart_notice` | info (`failed`: warn) | `key`, `sessionId`, `workerId`, `outcome` | `sent`, `queued`, `skipped` or `failed`, after a start or after a worker was created again; for `queued`, a second line with `sent` when the text is typed into the terminal |
+| `managed_worker_recreated` | info | `key`, `sessionId`, `workerId`, `attempt` | a deleted agent worker was created again |
+| `managed_worker_recreate_gave_up` | warn; an agent that does not resolve: error | `key`, `sessionId`, `attempts`, `reason` (`limit` or `agent-unresolved`) | once, when nothing more is tried |
+| `managed_worker_recreate_skipped` | warn | `key`, `sessionId`, `reason` (`repository-not-registered`) | once, until a worker exists again or the repository is registered |
+| `managed_timer_recreated` | info | `key` (the timer's), `sessionId`, `timerId` | a deleted config timer was created again |
+| `managed_timer_recreate_failed` | warn | `key` (the timer's), `sessionId`, `reason` | once per change of reason |
 
 The second line comes from the notification's submitted callback, which lives in memory: a server restart in between loses the line, and a notice that waits for a paused session's resume digest has none.
 
@@ -305,9 +338,13 @@ PR 2 decisions:
 - **A running child keeps the old parent ids in its environment until its next start.**
 - **A re-link message that could not be sent is not sent again.** The link is already written, so the next start finds nothing to do. (A link that could not be written is tried again at the next start.)
 - **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
+- **A start or creation that never returns stops the repairs until the server is restarted**; the entry's state stays `restoring`.
 - **The keeper's counts and states are lost on a server restart.**
+- **A deleted worker or timer is back after up to about 65 s** (the period plus the second look).
+- **A worker created again starts a new conversation** and gets `onRestart`, not `onCreate`.
+- **Deleting a managed session's worker in the UI gives no warning yet.**
 - **An agent waiting at a dialog has not exited and is not repaired.**
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.
-- **Until the start-up session pass has returned, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field when the server sends it again after the pass.
+- **Until the start-up session pass has returned, and for the whole run when the keeper could not be started, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field when the server sends it again after the pass.
 - **A failed read in the start-up session pass leaves that entry without a record for that run,** so neither the keeper's restart nor the refusal covers its session until the next start.

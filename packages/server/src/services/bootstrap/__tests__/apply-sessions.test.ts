@@ -21,6 +21,7 @@ import type { TimerRecord, TimerRepository } from '../../../repositories/timer-r
 import { MAX_TIMERS_PER_SESSION, TimerManager } from '../../timer-manager.js';
 import type { BootstrapHandoff } from '../apply.js';
 import {
+  applyTimer,
   runBootstrapSessions,
   type BootstrapCreateSessionInput,
   type BootstrapSessionDeps,
@@ -337,6 +338,24 @@ describe('runBootstrapSessions', () => {
   afterEach(async () => {
     timers.disposeAll();
     await db.destroy();
+  });
+
+  describe('the timer step on its own', () => {
+    it('applyTimer under a dry run says a missing timer would be created, and creates and binds nothing', async () => {
+      const live = world.addSession({ id: 'by-hand', branch: 'ops/watch' });
+
+      const outcome = await applyTimer(
+        { key: 'watch' },
+        { decision: 'exists', resourceId: live.id },
+        { key: 'tick', intervalSeconds: 60, action: ACTION },
+        { deps: world.deps(bindings, timers), dryRun: true, logger },
+      );
+
+      expect(outcome).toMatchObject({ kind: 'timer', key: 'watch/tick', decision: 'create' });
+      expect(timers.listTimers(live.id)).toEqual([]);
+      expect(store.saveStarted).toBe(0);
+      expect(await bindingOf('timer', 'watch/tick')).toBeNull();
+    });
   });
 
   describe('sessions', () => {

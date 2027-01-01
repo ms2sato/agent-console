@@ -43,7 +43,7 @@ import {
 } from './agents/current-conversation.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { UnexpectedAgentExit } from './bootstrap/agent-exit-relay.js';
-import type { ManagedStartState } from './bootstrap/managed-session-keeper.js';
+import type { ManagedStartState, ManagedSessionState } from './bootstrap/managed-session-keeper.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
@@ -52,7 +52,7 @@ import {
   AGENT_STOPPING_MESSAGE,
   type SendUserMessageResult,
 } from './embedded-agent-worker-service.js';
-import type { SpawnAsUserFn, runAsUser } from './privilege-elevation.js';
+import { spawnAsUser, type SpawnAsUserFn, type runAsUser } from './privilege-elevation.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { LookupOsUserFn } from './os-user-lookup.js';
 import type { sweepOrphanProcesses } from './orphan-process-sweeper.js';
@@ -965,7 +965,11 @@ export class SessionManager {
       mcpServerPermissionRepository: this.mcpServerPermissionRepository,
       workerOutputFileManager,
       getMcpBaseUrl,
-      spawnAsUserFn: options.spawnAsUserFn,
+      // The embedded agent's process is not started once shutdown has begun either, checked where it is spawned.
+      spawnAsUserFn: (opts) => {
+        if (this.disposed) throw new ServerStoppingError();
+        return (options.spawnAsUserFn ?? spawnAsUser)(opts);
+      },
       ensureMemoryDirFn: options.ensureMemoryDirFn,
       resolveSandboxConfigFn: options.resolveSandboxConfigFn,
       sandboxSettingsCheck: options.sandboxSettingsCheck,
@@ -1550,9 +1554,14 @@ export class SessionManager {
    * pauses or is deleted, or any operation holds its lifecycle lock (a resume, a conversion, a removal).
    */
   private mayTouchWorker(session: InternalSession, worker: InternalWorker): boolean {
+    return this.mayTouchSession(session) && session.workers.get(worker.id) === worker;
+  }
+
+  /** {@link mayTouchWorker}'s rule about the session, for an action that has no worker yet. */
+  private mayTouchSession(session: InternalSession): boolean {
     return (
       !this.disposed &&
-      this.sessions.get(session.id)?.workers.get(worker.id) === worker &&
+      this.sessions.get(session.id) === session &&
       !this.isDeleting(session.id) &&
       !this.isPausing(session.id) &&
       this.sessionPauseResumeService.peekLifecycleLockHolder(session.id) === undefined
@@ -3795,6 +3804,13 @@ export class SessionManager {
       this.remindInBackground(sessionId, workerId, async () => {});
     }
     return worker;
+  }
+
+  /** Whether the server may add to a session on its own, by {@link mayTouchSession}. */
+  managedSessionState(sessionId: string): ManagedSessionState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return 'not-loaded';
+    return this.mayTouchSession(session) ? 'touchable' : 'not-now';
   }
 
   /**
