@@ -1863,3 +1863,14 @@ index abc1234..def5678 100644
     });
   });
 });
+
+// Callers of git outside this module pass this as `env`, so that a location variable of the server's own
+// environment cannot point their command at another repository.
+describe('GIT_UNSET_LOCATION_ENV', () => {
+  it('names every git location variable, each with no value', async () => {
+    const { GIT_UNSET_LOCATION_ENV } = await getGitModule();
+
+    expect(Object.keys(GIT_UNSET_LOCATION_ENV).sort()).toEqual([...GIT_LOCATION_ENV_VARS].sort());
+    expect(Object.values(GIT_UNSET_LOCATION_ENV).filter((value) => value !== undefined)).toEqual([]);
+  });
+});
