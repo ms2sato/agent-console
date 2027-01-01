@@ -2820,6 +2820,18 @@ describe('who paused a session', () => {
     });
   }
 
+  it('the server resume runs no resume command, which a person\'s resume of the same row runs', async () => {
+    const row = pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' });
+    const byServer = setup(row, { hasSessionHookCommand: mock(() => true) });
+    const byPerson = setup(row, { hasSessionHookCommand: mock(() => true) });
+
+    expect(await byServer.service.resumeSessionPausedByServer('session-1')).not.toBeNull();
+    expect(await byPerson.service.resumeSession('session-1')).not.toBeNull();
+
+    expect(byServer.deps.runSessionHookCommand).not.toHaveBeenCalled();
+    expect(byPerson.deps.runSessionHookCommand).toHaveBeenCalledTimes(1);
+  });
+
   it('the server resume does nothing while another operation holds the session', async () => {
     const { service, deps } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }));
     service.acquireLifecycleLock('session-1', 'conversion');

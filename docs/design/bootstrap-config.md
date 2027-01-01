@@ -288,10 +288,12 @@ The server pauses a session on its own when a start finds its folder not visible
 At each periodic check, for each entry whose session is not in memory, in the keeper's queue:
 
 - **Only `paused_origin = server` is resumed.** `user`, `agent` and no value never are.
-- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks, its refusals and the repository's resume command. `missing` or `unknown`: nothing is done and nothing is counted.
+- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks and its refusals, but without the repository's resume command: a server pause ran no pause command. `missing` or `unknown`: nothing is done and nothing is counted.
 - **"May touch" for a session that is not running:** the server is not shutting down, the session is not being deleted or paused, and no operation holds its lifecycle lock. Otherwise it is left for the next check.
 - **A session with no pause time and no owner.** An automatic resume at start that is refused before the session is restored leaves its row with neither. The keeper writes the pause time and `server` on such a row, under the same rule and holding the lifecycle lock, with the row read again under it. So it never marks a session that is being resumed, paused or deleted, and one held by an ownership conversion is looked at again at the next check. A failed write does nothing else and is tried again at the next check. An orphaned row is not marked. A session the config does not declare is not touched. The next check resumes a marked session.
 - **The limit.** At most 3 failed resumes in a row per entry, then `session-not-resumed` is told once and nothing more is tried. A resume refused because something else holds the session, a folder that is not `ok` and a server shutdown are not failures. The series ends when a check sees the session still running 10 minutes after it first saw it running, whoever resumed it. A server restart also clears it.
+
+A person who wants a server-paused declared session to stay down pauses it after it runs again; a paused session cannot be paused.
 
 After a resume the resume digest applies as for any resume; the server sends nothing more, and `prompts.onRestart` is not sent for it.
 
@@ -342,7 +344,7 @@ A repair that is given up is only a log line to someone who reads the log. The s
 | `session-not-created` | it gives up creating a deleted session (the limit of two in 24 hours) | The deleted session of config entry <key> (session <sessionId>) is not created again: the limit of two creations in 24 hours is reached. The session no longer exists. |
 | `session-still-missing` | an entry has had no session for 20 minutes | The session of config entry <key> has been missing for 20 minutes and could not be created yet; the server keeps trying. |
 | `child-link` | a child is not pointed at its parent's new session, while the server runs or in the start-up pass | The session of config entry <key> (session <sessionId>) could not be confirmed to report to session <parentSessionId>; its reports may not arrive. |
-| `session-not-resumed` | it gives up resuming a session the server paused (3 failed resumes in a row) | The session of config entry <key> (session <sessionId>) is paused by the server and could not be resumed after 3 attempts; the server does not try again. |
+| `session-not-resumed` | it gives up resuming a session the server paused (3 failed resumes in a row) | The session of config entry <key> (session <sessionId>) is paused by the server and could not be resumed after repeated attempts; the server does not try again. |
 | `startup-question` | an agent of a declared session has waited a minute at a question it asks on start-up | The agent of config entry <key> (session <sessionId>, worker <workerId>) has been waiting for more than a minute at a question it asks on start-up. |
 
 No title, path, command or prompt text is in a sentence. Nothing is told for a session made by hand, in a dry run or without a keeper.
@@ -451,7 +453,7 @@ PR 2 decisions:
 - **A start or creation that never returns stops the repairs until the server is restarted**; the entry's state stays `restoring`.
 - **The keeper's counts and states are lost on a server restart.**
 - **A session paused before the server recorded who paused it is not resumed;** a person resumes it once.
-- **An older server version started on the same database does not maintain `paused_origin`:** it keeps a stored value when it resumes or pauses a session, so after going back and forth a pause made by a person under the older version can read as the server's and be resumed.
+- **An older server version started on the same database does not maintain `paused_origin`:** it keeps a stored value when it resumes or pauses a session, so after going back and forth a pause made by a person under the older version can read as the server's and be resumed. Before the previous version is started on this database, with the server stopped, run `UPDATE sessions SET paused_origin = NULL` (then nothing is resumed by the server after rolling forward).
 - **A person is told only in the TODO list and by the message to one session.** Nothing leaves the server.
 - **An expired sign-in and a permission prompt are not detected,** and a creation that keeps failing or being blocked is told only as `session-still-missing`.
 - **An agent whose minute at a start-up question ends before the start-up pass has finished is not told to its parent;** the TODO for it is made. It is told once the agent has left the question and asks again.

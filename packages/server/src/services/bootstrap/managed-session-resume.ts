@@ -71,7 +71,10 @@ export class ManagedSessionResume {
   requestRun(): void {
     const { keeper, sessions } = this.deps;
     for (const record of keeper.records()) {
-      if (!holdsSession(record)) continue;
+      if (!holdsSession(record)) {
+        if (record.sessionId !== undefined) this.series.delete(record.sessionId);
+        continue;
+      }
       const series = this.seriesOf(record.sessionId);
       if (sessions.isLoaded(record.sessionId)) {
         this.seenRunning(series);

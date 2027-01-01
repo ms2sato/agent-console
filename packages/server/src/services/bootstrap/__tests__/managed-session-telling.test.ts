@@ -150,7 +150,7 @@ describe('createManagedSessionTelling', () => {
     [
       { kind: 'session-not-resumed', key: 'watch', sessionId: 's-watch' },
       'A paused session of the bootstrap config is not resumed',
-      'The session of config entry watch (session s-watch) is paused by the server and could not be resumed after 3 attempts; the server does not try again.',
+      'The session of config entry watch (session s-watch) is paused by the server and could not be resumed after repeated attempts; the server does not try again.',
       'see in the server log why the resume fails, then resume the session in the UI, or restart the server.',
     ],
   ];

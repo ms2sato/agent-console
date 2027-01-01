@@ -121,7 +121,7 @@ function sentenceOf(trouble: KeeperTrouble): string {
     case 'child-link':
       return `The session of config entry ${key} (session ${trouble.sessionId}) could not be confirmed to report to session ${trouble.parentSessionId}; its reports may not arrive.`;
     case 'session-not-resumed':
-      return `The session of config entry ${key} (session ${trouble.sessionId}) is paused by the server and could not be resumed after 3 attempts; the server does not try again.`;
+      return `The session of config entry ${key} (session ${trouble.sessionId}) is paused by the server and could not be resumed after repeated attempts; the server does not try again.`;
     case 'startup-question':
       return `The agent of config entry ${key} (session ${trouble.sessionId}, worker ${trouble.workerId}) has been waiting for more than a minute at a question it asks on start-up.`;
     default: {

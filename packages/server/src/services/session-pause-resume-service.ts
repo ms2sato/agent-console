@@ -362,8 +362,9 @@ export class SessionPauseResumeService {
    *
    * @param id - Session ID to resume
    * @param runResumeCommand - Whether to run the repository's resume command.
-   *   True for a user-initiated resume; false for the auto-resume at server
-   *   start, where no pause command ran and a restart leaves the containers up.
+   *   True for a user-initiated resume; false for the resumes the server makes
+   *   by itself (at server start, and of a session it paused), where no pause
+   *   command ran.
    * @returns The resumed session (with the resume command's result when one ran),
    *   or null only if it is not found in the database
    * @throws SessionFolderUnavailableError when the session's folder check is not `ok`
@@ -423,7 +424,9 @@ export class SessionPauseResumeService {
   async resumeSessionPausedByServer(id: string): Promise<ResumeSessionOutcome | null> {
     if (this.deps.getSession(id) || !this.acquireLifecycleLock(id, 'resume')) return null;
     try {
-      return await this.resumeSessionInternal(id, true, undefined, 'server');
+      // No resume command: the server's pause ran no pause command, and this stands
+      // in for the auto-resume at server start, which runs none either.
+      return await this.resumeSessionInternal(id, false, undefined, 'server');
     } finally {
       this.releaseLifecycleLock(id);
     }
@@ -553,8 +556,8 @@ export class SessionPauseResumeService {
     // blocks the resume; a failure travels back to the caller in the result.
     if (!runResumeCommand && this.deps.hasSessionHookCommand('resume', internalSession)) {
       logger.info(
-        { sessionId: id, reason: 'server-start' },
-        'Skipping the resume command: auto-resume at server start brings workers back only',
+        { sessionId: id, reason: requiredOrigin === 'server' ? 'server-paused' : 'server-start' },
+        'Skipping the resume command: a resume the server makes by itself brings workers back only',
       );
     }
     const resumeCommandResult = runResumeCommand

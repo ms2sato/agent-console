@@ -22,7 +22,8 @@ import {
   getAgentParameterCapabilities,
 } from '@agent-console/shared';
 import type { PausedSession } from '@agent-console/shared';
-import type { PauseOrigin,
+import type {
+  PauseOrigin,
   PersistedSession,
 } from '../repositories/persisted-types.js';
 import type {
