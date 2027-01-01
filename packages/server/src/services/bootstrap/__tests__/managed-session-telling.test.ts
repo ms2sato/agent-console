@@ -16,7 +16,8 @@ import { createManagedSessionTelling, type ManagedSessionTellingDeps } from '../
 
 const NOW = new Date('2027-01-01T00:00:00.000Z');
 const AGENT_DOWN: KeeperTrouble = { kind: 'agent-down', key: 'watch', sessionId: 's-watch', workerId: 'w1', reason: 'limit' };
-const ADVICE = 'What you can do: start the agent by hand, pause the session, or fix the bootstrap config.';
+const AGENT_DOWN_ADVICE =
+  "What you can do: see in the agent's terminal why it ends, then open the session to start it, or restart the server.";
 
 type Sent = Parameters<ManagedSessionTellingDeps['ports']['sendSessionMessage']>[0];
 
@@ -94,8 +95,8 @@ describe('createManagedSessionTelling', () => {
       scope: 'global',
       sessionId: 's-watch',
       createdBy: { userId: 'server-user' },
-      title: 'A managed agent is not started again',
-      body: `At ${NOW.toISOString()}: ${sentence}\n\n${ADVICE}`,
+      title: 'An agent of a session of the bootstrap config is not started again',
+      body: `At ${NOW.toISOString()}: ${sentence}\n\n${AGENT_DOWN_ADVICE}`,
     });
     expect(broadcasts).toEqual([{ type: 'todos-updated', sessionId: 's-watch' }]);
     expect(sent).toEqual([
@@ -109,30 +110,77 @@ describe('createManagedSessionTelling', () => {
     ]);
   });
 
-  const SENTENCES: Array<[KeeperTrouble, string]> = [
+  const TEXTS: Array<[KeeperTrouble, string, string, string]> = [
+    [
+      { kind: 'agent-down', key: 'watch', sessionId: 's-watch', workerId: 'w1', reason: 'cannot-run' },
+      'An agent of a session of the bootstrap config is not started again',
+      'The agent of config entry watch (session s-watch, worker w1) ended and the server does not start it again (cannot-run).',
+      'fix the command of the agent, then open the session to start it.',
+    ],
+    [
+      { kind: 'worker-not-created', key: 'watch', sessionId: 's-watch', reason: 'limit' },
+      'A deleted agent of a session of the bootstrap config is not created again',
+      'A deleted agent worker of config entry watch (session s-watch) is not created again (limit).',
+      'see why a new agent does not last, then add the agent to the session by hand, or restart the server.',
+    ],
     [
       { kind: 'worker-not-created', key: 'watch', sessionId: 's-watch', reason: 'agent-unresolved' },
+      'A deleted agent of a session of the bootstrap config is not created again',
       'A deleted agent worker of config entry watch (session s-watch) is not created again (agent-unresolved).',
+      'restore the agent the config entry names, or change the entry, then restart the server.',
     ],
     [
       { kind: 'session-not-created', key: 'watch', previousSessionId: 'old' },
+      'A deleted session of the bootstrap config is not created again',
       'The deleted session of config entry watch (session old) is not created again: it was already created twice in 24 hours. The session no longer exists.',
+      'the server tries again 24 hours after the first of the two creations. To have it now, restart the server; to drop it, remove the entry from the config and restart.',
     ],
     [
       { kind: 'session-still-missing', key: 'watch' },
+      'A session of the bootstrap config is still missing',
       'The session of config entry watch has been missing for 20 minutes and could not be created yet; the server keeps trying.',
+      'look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered.',
     ],
     [
       { kind: 'child-link', key: 'watch', sessionId: 's-watch', parentSessionId: 'p2' },
-      'The session of config entry watch (session s-watch) still names another parent than session p2; its reports may not arrive.',
+      'A child session may not report to its parent',
+      'The session of config entry watch (session s-watch) could not be confirmed to report to session p2; its reports may not arrive.',
+      'tell the session to report to session p2, or restart the server, which links it again if the session it still names no longer exists.',
     ],
   ];
 
-  it.each(SENTENCES)('%o has its fixed sentence in the TODO and the message', async (trouble, sentence) => {
+  it.each(TEXTS)('%o has its title, sentence and advice', async (trouble, title, sentence, advice) => {
     await telling()(trouble);
 
-    expect((await open())[0]!.body).toBe(`At ${NOW.toISOString()}: ${sentence}\n\n${ADVICE}`);
+    expect((await open())[0]).toMatchObject({
+      title,
+      body: `At ${NOW.toISOString()}: ${sentence}\n\nWhat you can do: ${advice}`,
+    });
     expect(sent[0]!.content).toBe(`Sent by the server: ${sentence} A person may need to act; see the TODO list.`);
+  });
+
+  it('does not claim which parent a child that could not be read still names', async () => {
+    // The start-up pass reports this when it could not read the child, so what the child names is not known.
+    const findSession = async (id: string) => {
+      if (id === 's-helper') throw new Error('unreadable');
+      return sessions.get(id);
+    };
+    const ports = {
+      bindings: { find: async () => ({ resourceId: 'repo-1' }) } as unknown as ManagedSessionTellingDeps['ports']['bindings'],
+      repositories: { getRepository: () => ({ orchestratorSessionIds: orchestrators }) as never },
+      sessions: { findSession },
+      sendSessionMessage: async (params: Sent) => {
+        sent.push(params);
+        return answer();
+      },
+      now: () => NOW,
+    };
+    await telling({ ports })({ kind: 'child-link', key: 'helper', sessionId: 's-helper', parentSessionId: 's-watch' });
+
+    const body = (await open())[0]!.body;
+    expect(body).toContain('could not be confirmed to report to session s-watch');
+    expect(body).not.toContain('names another parent');
+    expect(sent[0]!.content).not.toContain('names another parent');
   });
 
   it('a start-up question sends the message and leaves no TODO of its own', async () => {

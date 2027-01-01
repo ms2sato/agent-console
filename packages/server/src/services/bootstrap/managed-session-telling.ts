@@ -20,14 +20,43 @@ const defaultLogger = createLogger('bootstrap-keeper');
 type TodoKindOfTrouble = Exclude<KeeperTrouble['kind'], 'startup-question'>;
 
 const TODO_TITLES: Record<TodoKindOfTrouble, string> = {
-  'agent-down': 'A managed agent is not started again',
-  'worker-not-created': 'A deleted agent worker of a managed session is not created again',
-  'session-not-created': 'A deleted managed session is not created again',
-  'session-still-missing': 'A managed session is still missing',
-  'child-link': 'A child session still names another parent',
+  'agent-down': 'An agent of a session of the bootstrap config is not started again',
+  'worker-not-created': 'A deleted agent of a session of the bootstrap config is not created again',
+  'session-not-created': 'A deleted session of the bootstrap config is not created again',
+  'session-still-missing': 'A session of the bootstrap config is still missing',
+  'child-link': 'A child session may not report to its parent',
 };
 
-const TODO_ADVICE = 'What you can do: start the agent by hand, pause the session, or fix the bootstrap config.';
+type TroubleOf<K extends KeeperTrouble['kind']> = Extract<KeeperTrouble, { kind: K }>;
+
+const AGENT_DOWN_ADVICE: Record<TroubleOf<'agent-down'>['reason'], string> = {
+  limit: "see in the agent's terminal why it ends, then open the session to start it, or restart the server.",
+  'cannot-run': 'fix the command of the agent, then open the session to start it.',
+};
+
+const WORKER_NOT_CREATED_ADVICE: Record<TroubleOf<'worker-not-created'>['reason'], string> = {
+  limit: 'see why a new agent does not last, then add the agent to the session by hand, or restart the server.',
+  'agent-unresolved': 'restore the agent the config entry names, or change the entry, then restart the server.',
+};
+
+function adviceOf(trouble: Exclude<KeeperTrouble, { kind: 'startup-question' }>): string {
+  switch (trouble.kind) {
+    case 'agent-down':
+      return AGENT_DOWN_ADVICE[trouble.reason];
+    case 'worker-not-created':
+      return WORKER_NOT_CREATED_ADVICE[trouble.reason];
+    case 'session-not-created':
+      return 'the server tries again 24 hours after the first of the two creations. To have it now, restart the server; to drop it, remove the entry from the config and restart.';
+    case 'session-still-missing':
+      return 'look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered.';
+    case 'child-link':
+      return `tell the session to report to session ${trouble.parentSessionId}, or restart the server, which links it again if the session it still names no longer exists.`;
+    default: {
+      const _exhaustive: never = trouble;
+      throw new Error(`Unhandled trouble: ${JSON.stringify(_exhaustive)}`);
+    }
+  }
+}
 
 export interface ManagedSessionTellingDeps {
   keeper: Pick<ManagedSessionKeeper, 'record'>;
@@ -80,7 +109,7 @@ function sentenceOf(trouble: KeeperTrouble): string {
     case 'session-still-missing':
       return `The session of config entry ${key} has been missing for 20 minutes and could not be created yet; the server keeps trying.`;
     case 'child-link':
-      return `The session of config entry ${key} (session ${trouble.sessionId}) still names another parent than session ${trouble.parentSessionId}; its reports may not arrive.`;
+      return `The session of config entry ${key} (session ${trouble.sessionId}) could not be confirmed to report to session ${trouble.parentSessionId}; its reports may not arrive.`;
     case 'startup-question':
       return `The agent of config entry ${key} (session ${trouble.sessionId}, worker ${trouble.workerId}) has been waiting for more than a minute at a question it asks on start-up.`;
     default: {
@@ -131,6 +160,7 @@ export function createManagedSessionTelling(deps: ManagedSessionTellingDeps): (t
     const { todos } = deps;
     if (trouble.kind === 'startup-question' || todos === null) return;
     try {
+      // An entry key cannot contain ":" (BOOTSTRAP_KEY_PATTERN), so one key and kind's prefix cannot begin another's.
       const prefix = `managed-session:${trouble.key}:${trouble.kind}:`;
       // Not by session: the open one may name an earlier session of the entry.
       if ((await todos.list({ status: 'open' })).some((todo) => todo.id.startsWith(prefix))) return;
@@ -143,7 +173,7 @@ export function createManagedSessionTelling(deps: ManagedSessionTellingDeps): (t
         // Not session-scoped: deleting the broken session must not withdraw it.
         scope: 'global',
         title: TODO_TITLES[trouble.kind],
-        body: `At ${ports.now().toISOString()}: ${sentence}\n\n${TODO_ADVICE}`,
+        body: `At ${ports.now().toISOString()}: ${sentence}\n\nWhat you can do: ${adviceOf(trouble)}`,
         sessionId,
         createdBy: { userId },
         assigneeUserId: null,
