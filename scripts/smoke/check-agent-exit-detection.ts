@@ -982,6 +982,8 @@ ${extra}    repository: app
       !existsSync(path.join(folder, 'before-loss.txt')) && existsSync(path.join(lost, 'before-loss.txt')),
       '30: from its branch, without what was not committed',
     );
+    // The log is written behind the server's own work.
+    await within(() => recreatedLines().length >= 1, 30_000);
     check(
       recreatedLines().length === 1 && recreatedLines()[0]!.sessionId === watch.sessionId && recreatedLines()[0]!.key === 'watch',
       '30: one managed_session_folder_recreated line',
