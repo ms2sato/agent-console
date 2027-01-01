@@ -206,18 +206,15 @@ describe('Client-Server Boundary: cross-type worker restart (agent -> embedded-a
     // session-updated and worker-restarted broadcast frames parse through the
     // ACTUAL client-side schemas -- the whole point of this test.
     //
-    // Two session-updated broadcasts here, both correct and harmless
-    // (Architect ruling on the "lifecycle-manager + embedded-agent
-    // worker-service" double broadcast): frame 1 is
-    // WorkerLifecycleManager.restartAgentWorkerAsEmbedded's existing
-    // broadcast, fired immediately after the worker-type flip persists but
-    // BEFORE activation (measured: worker.activated === false); frame 2 is
-    // EmbeddedAgentWorkerService.activate()'s own broadcast, fired once
-    // activation succeeds and persists (measured: worker.activated ===
-    // true). What matters is the LAST frame reflects the fully-converted,
-    // fully-activated state, not the raw count.
+    // Three session-updated broadcasts, in order: the exit callback's, for the
+    // managed stop of the PTY (registered by the SessionManager constructor, as
+    // in a running server);
+    // WorkerLifecycleManager.restartAgentWorkerAsEmbedded's, right after the
+    // type flip persists and before activation; and
+    // EmbeddedAgentWorkerService.activate()'s, once activation succeeds. What
+    // matters is that the LAST frame reflects the converted, activated state.
     const sessionUpdatedFrames = capturedBroadcasts.filter((m) => m.type === 'session-updated');
-    expect(sessionUpdatedFrames).toHaveLength(2);
+    expect(sessionUpdatedFrames).toHaveLength(3);
     const parsedSessionUpdated = v.safeParse(
       AppServerMessageSchema,
       simulateWireTransmission(sessionUpdatedFrames[sessionUpdatedFrames.length - 1]),
