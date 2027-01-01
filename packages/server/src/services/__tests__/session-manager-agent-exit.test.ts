@@ -255,7 +255,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
   });
 
   describe('a start that is still under way when the server shuts down', () => {
-    it.each(['agent', 'terminal'] as const)('spawns no %s terminal after dispose, and logs no error', async (type) => {
+    it.each(['agent', 'terminal'] as const)('starts no PTY for the %s worker after dispose, and logs no error', async (type) => {
       const asked = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<'unknown'>();
       let questions = 0;
