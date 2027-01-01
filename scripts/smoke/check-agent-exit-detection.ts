@@ -517,13 +517,31 @@ ${extra}    repository: app
     };
     check((await managedByConfig(watch)) === true, '11: get_session_status says managedByConfig true');
     check((await managedByConfig(handMade)) === undefined, '11: and nothing for a hand-made session');
+    /** What a refused call must leave as it was. */
+    const stateOf = async ({ sessionId }: Target) => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as {
+        session: { status: string; pausedAt?: string; locationPath: string; workers: { id: string; activated?: boolean }[] };
+      };
+      return {
+        status: session.status,
+        paused: Boolean(session.pausedAt),
+        workers: session.workers.map(({ id, activated }) => ({ id, activated })),
+        folder: existsSync(session.locationPath),
+      };
+    };
     const refused = async (name: string, args: unknown, target: Target) => {
+      const before = await stateOf(target);
       const answer = await keeperMcp.toolAnswer(name, args);
-      const { status } = await fetch(`${baseUrl}/api/sessions/${target.sessionId}`);
+      const after = await stateOf(target);
       check(
-        answer.isError && answer.text.includes("declared in the server's bootstrap config") && status === 200,
+        answer.isError && answer.text.includes("declared in the server's bootstrap config"),
         `11: ${name} refuses a declared session`,
-        { answer: answer.text.slice(0, 120), status },
+        { answer: answer.text.slice(0, 120) },
+      );
+      check(
+        before.status === 'active' && !before.paused && before.folder && JSON.stringify(after) === JSON.stringify(before),
+        `11: and the session, its workers and its folder are as before ${name}`,
+        { before, after },
       );
     };
     await refused('pause_session', { sessionId: watch.sessionId, fromSessionId: typed.sessionId }, watch);
