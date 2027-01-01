@@ -2218,8 +2218,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await makeAsking(manager, session.id, agent.id, pty);
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('BY_OUTPUT'));
 
-      // Enough to push the prompt out of the analysed tail.
-      pty.simulateData(`${'y'.repeat(600)}\n`);
+      // Enough rows to push the prompt out of the part of the screen that is read.
+      pty.simulateData('\r\ny'.repeat(12));
       await until(() => stateOf(manager, session.id, agent.id) === 'idle');
 
       await until(() => allWrites().includes('action=BY_OUTPUT'), 800);
@@ -2838,7 +2838,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
       // A person dismisses it: the worker leaves `asking`, which kicks the outbox.
       t.manager.writeWorkerInput(t.session.id, t.agent.id, '\x1b');
       await until(() => t.textsOf('ASKED') === 2);
-      t.pty.simulateData('the text');
+      // The dismissed question is painted over.
+      t.pty.simulateData('\x1b[2J\x1b[Hthe text');
       await until(async () => (await t.rows()) === 0);
 
       expect(onSubmitted).toHaveBeenCalledTimes(1);
