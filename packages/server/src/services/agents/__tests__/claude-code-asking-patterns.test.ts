@@ -14,7 +14,6 @@
  * With the menu cursor pattern removed, both plan cases fail.
  */
 import { describe, it, expect } from 'bun:test';
-import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentActivityState } from '@agent-console/shared';
 import { ActivityDetector, type ActivityDetectorOptions } from '../../activity-detector.js';
@@ -117,9 +116,10 @@ describe("Claude Code's asking patterns (recordings of Claude Code 2.1.358)", ()
   });
 
   it('have a case for every recording', () => {
-    const recorded = readdirSync(FIXTURES)
-      .filter((file) => file.startsWith('screen-'))
-      .map((file) => file.slice('screen-'.length, -'.json'.length));
+    // Not node:fs, which is the fake file system once another file in this process has loaded it.
+    const recorded = [...new Bun.Glob('screen-*.json').scanSync(FIXTURES)].map((file) =>
+      file.slice('screen-'.length, -'.json'.length),
+    );
 
     expect(CASES.map((c) => c.name).sort()).toEqual(recorded.sort());
   });
