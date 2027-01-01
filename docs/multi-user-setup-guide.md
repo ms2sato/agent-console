@@ -1439,7 +1439,9 @@ file system. If the switch to WAL is refused, the server logs one warning
 
 ### Restoring a backup
 
-1. Stop the server.
+1. Stop the server and close every other program that has the database open (an
+   SQL tool, for example): one that keeps the old file open can damage the
+   restored one.
 2. Move `data.db-wal`, `data.db-shm` and `data.db-journal` out of the data
    directory. An old `-wal` or `-journal` left there is replayed into the
    restored file.
