@@ -2058,7 +2058,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     /** Output matching a permission prompt, analysed by the real detector. */
     async function makeAsking(manager: SessionManager, sessionId: string, workerId: string, pty: MockPty): Promise<void> {
-      pty.simulateData('\nDo you want to proceed?\n');
+      pty.simulateData('\n❯ 1. Yes\n');
       await until(() => stateOf(manager, sessionId, workerId) === 'asking');
     }
 
@@ -2355,7 +2355,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const session = await manager.createSession({ type: 'quick', locationPath: '/test/path', agentId: 'claude-code' });
       const agent = session.workers.find((w) => w.type === 'agent')!;
       const pty = ptyFactory.instances.at(-1)!;
-      pty.simulateData(`${'x'.repeat(200)}\nDo you want to trust this folder?\n`);
+      pty.simulateData(`${'x'.repeat(200)}\n❯ 1. Yes\n`);
 
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('AT_START'))).toEqual({ ok: true, queued: true });
       await manager.waitForWorkerReady(session.id, agent.id);
@@ -2847,7 +2847,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const onSubmitted = mock(() => {});
 
       await t.manager.deliverWorkerNotification(t.session.id, t.agent.id, timerParams('ASKED'), { onSubmitted });
-      t.pty.simulateData('\nDo you want to proceed?\n');
+      t.pty.simulateData('\n❯ 1. Yes\n');
       await until(() => t.manager.getWorkerActivityState(t.session.id, t.agent.id) === 'asking');
       await until(() => t.worker.postInjectionOutputWaiters.size === 0);
 

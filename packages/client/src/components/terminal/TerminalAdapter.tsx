@@ -3,6 +3,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useMutation } from '@tanstack/react-query';
 import type { TerminalProps } from './terminal-contract';
 import { WorkerErrorRecovery } from '../../components/WorkerErrorRecovery';
+import { useSessionDataContext } from '../../contexts/root-contexts';
 import { TerminalLoadingBar } from '../../components/ui/TerminalLoadingBar';
 import { deleteSession } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
@@ -117,6 +118,7 @@ export function TerminalAdapter({
           transformContext={transformContext}
         />
         <AdapterRecoveryOverlay
+          sessionId={sessionId}
           instance={instance}
           onRetry={handleRetry}
           onDeleteSession={handleDeleteSession}
@@ -235,6 +237,7 @@ function AdapterExitBanner({ instance }: { instance: TerminalInstance }) {
 }
 
 function AdapterRecoveryOverlay({
+  sessionId,
   instance,
   onRetry,
   onDeleteSession,
@@ -242,6 +245,7 @@ function AdapterRecoveryOverlay({
   onRestart,
   onResumeSession,
 }: {
+  sessionId: string;
   instance: TerminalInstance;
   onRetry: () => void;
   onDeleteSession: () => void;
@@ -250,6 +254,7 @@ function AdapterRecoveryOverlay({
   onResumeSession: TerminalProps['onResumeSession'];
 }) {
   const snapshot = useSyncExternalStore(instance.subscribe, instance.getSnapshot);
+  const { sessions } = useSessionDataContext();
   if (!snapshot.workerError) return null;
   return (
     <WorkerErrorRecovery
@@ -260,6 +265,7 @@ function AdapterRecoveryOverlay({
       onGoToDashboard={onGoToDashboard}
       onRestart={onRestart}
       onResumeSession={onResumeSession}
+      managedByConfig={sessions.find((s) => s.id === sessionId)?.managedByConfig}
     />
   );
 }

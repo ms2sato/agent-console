@@ -1908,13 +1908,21 @@ describe('runBootstrapSessions', () => {
       await bindings.create({ kind: 'session', key: 'watch', resourceId: 'x', now: FIXED_NOW.toISOString() });
       logs = [];
 
-      await runBootstrapSessions({
-        handoff: await handoffFor([session(), session({ key: 'two', branch: 'ops/two' })]),
+      const records = await runBootstrapSessions({
+        handoff: await handoffFor([
+          session({ prompts: { onRestart: RESTART } }),
+          session({ key: 'two', branch: 'ops/two' }),
+        ]),
         multiUser: false,
         deps: flaky,
         logger,
       });
 
+      // The entry that failed has a record all the same: the keeper completes it later.
+      expect(records).toEqual([
+        { key: 'watch', onRestart: RESTART },
+        { key: 'two', sessionId: expect.any(String) },
+      ]);
       expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('unexpected error (TypeError)');
       expect(JSON.stringify(logs)).not.toContain('secret');
       expect(entryLine('Bootstrap: created', 'two')).toBeDefined();

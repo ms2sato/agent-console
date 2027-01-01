@@ -4,6 +4,7 @@ import { userEvent } from '@testing-library/user-event';
 import { renderWithRouter } from '../../../test/renderWithRouter';
 import { waitForAbsent } from '../../../test/waitForAbsent';
 import { ActiveSessionsSidebar, formatRestartMessage } from '../ActiveSessionsSidebar';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../../sessions/ManagedSessionNotice';
 import { QUICK_SESSIONS_GROUP_KEY } from '../group-sessions-by-repository';
 import {
   SIDEBAR_COLLAPSED_WIDTH,
@@ -1215,6 +1216,34 @@ describe('ActiveSessionsSidebar', () => {
         expect.objectContaining({ sessionId: 'paused-session-1', action: 'stop' })
       );
       expect(onResumeSession).not.toHaveBeenCalled();
+    });
+
+    // NOTE: `managedByConfig` is injected by a mock factory here; the
+    // WebSocket/valibot parse path is not exercised (see packages/integration/src/).
+    it('the End dialog says a managed paused session comes back, and says nothing for a hand-made one', async () => {
+      const openDialog = async (overrides: Partial<Session>) => {
+        await renderWithRouter(
+          <SessionStopTasksContext.Provider value={createStopTasks()}>
+            <ActiveSessionsSidebar
+              {...defaultProps()}
+              pausedSessions={[createPausedSession({ repositoryName: 'repo-to-end', ...overrides })]}
+              onResumeSession={mock(() => {})}
+            />
+          </SessionStopTasksContext.Provider>
+        );
+        fireEvent.click(screen.getByText('Paused').closest('button')!);
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'End session repo-to-end' }));
+        });
+        await screen.findByRole('button', { name: 'End Session' });
+      };
+
+      await openDialog({ managedByConfig: true });
+      expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+      cleanup();
+      await openDialog({});
+      expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
     });
 
     it('clicking End does not bubble to an enclosing click handler', async () => {

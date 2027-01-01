@@ -541,7 +541,7 @@ describe('MCP Server Tools', () => {
 
   const MANAGED_REFUSAL =
     "This session is declared in the server's bootstrap config and is kept running by the server. " +
-    'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file.';
+    'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
   /** The SessionManager under test; `beforeEach` builds it, and a test may rebuild it with overrides. */
   function createSessionManager(
@@ -3208,7 +3208,7 @@ describe('MCP Server Tools', () => {
 
     it('a terminal agent showing a question: queued, nothing typed', async () => {
       const target = await createTarget();
-      target.pty.simulateData('\nDo you want to proceed?\n');
+      target.pty.simulateData('\n❯ 1. Yes\n');
       await waitFor(() => sessionManager.getWorkerActivityState(target.session.id, target.worker.id) === 'asking', 3000);
 
       const response = await send(target);

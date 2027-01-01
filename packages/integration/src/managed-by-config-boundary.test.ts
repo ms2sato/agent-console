@@ -4,10 +4,12 @@
  * The session schema is a strict object: a field the server sends and the
  * schema does not list makes the client drop the whole frame. This carries the
  * field from the server's `SessionManager` through JSON and the client's
- * parser, for a live and a paused session.
+ * parser, for a live and a paused session, and on to a delete dialog.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import * as v from 'valibot';
+import { createElement } from 'react';
+import { screen, cleanup } from '@testing-library/react';
 
 import {
   setupTestEnvironment,
@@ -18,6 +20,25 @@ import type { AppContext } from '@agent-console/server/src/app-context';
 import { createMockPtyProvider } from '@agent-console/server/src/__tests__/utils/mock-pty';
 
 import { AppServerMessageSchema, type Session } from '@agent-console/shared';
+
+import { EndSessionDialog } from '@agent-console/client/src/components/sessions/EndSessionDialog';
+import { MANAGED_SESSION_DELETE_NOTICE } from '@agent-console/client/src/components/sessions/ManagedSessionNotice';
+import { SessionStopTasksContext } from '@agent-console/client/src/contexts/root-contexts';
+import type { UseSessionStopTasksReturn } from '@agent-console/client/src/hooks/useSessionStopTasks';
+import { renderWithRouter } from '@agent-console/client/src/test/renderWithRouter';
+
+const idleStopTasks: UseSessionStopTasksReturn = {
+  tasks: [],
+  addTask: () => false,
+  removeTask: () => {},
+  getTask: () => undefined,
+  markAsFailed: () => {},
+  markAsSucceeded: () => {},
+  markAsPending: () => {},
+  hookFailure: null,
+  reportHookFailure: () => {},
+  dismissHookFailure: () => {},
+};
 
 describe('Client-Server Boundary: Session.managedByConfig', () => {
   let ctx: AppContext;
@@ -34,6 +55,7 @@ describe('Client-Server Boundary: Session.managedByConfig', () => {
   });
 
   afterEach(async () => {
+    cleanup();
     await shutdownAppContext(ctx);
     await cleanupTestEnvironment();
   });
@@ -79,5 +101,34 @@ describe('Client-Server Boundary: Session.managedByConfig', () => {
     expect(received.get(paused)?.pausedAt).toBeDefined();
     expect(received.get(paused)?.managedByConfig).toBe(true);
     expect('managedByConfig' in received.get(byHand)!).toBe(false);
+  });
+
+  it('makes the End Session dialog say that the declared session comes back, and not for another', async () => {
+    const declared = await createSession();
+    const byHand = await createSession();
+    managedIds.add(declared);
+    const received = parseOverTheWire(ctx.sessionManager.getAllSessions());
+
+    const openDialog = (id: string) =>
+      renderWithRouter(
+        createElement(
+          SessionStopTasksContext.Provider,
+          { value: idleStopTasks },
+          createElement(EndSessionDialog, {
+            open: true,
+            onOpenChange: () => {},
+            sessionId: id,
+            session: received.get(id),
+          }),
+        ),
+      );
+
+    await openDialog(declared);
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    await openDialog(byHand);
+    expect(screen.getByRole('button', { name: 'End Session' })).toBeTruthy();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
   });
 });

@@ -972,6 +972,65 @@ describe('AppContext', () => {
       expect(ids).toEqual([kept.id]);
     });
 
+    // What a session that replaces a deleted one relies on: nothing of the deleted one reaches anybody.
+    it('delivers nothing of a deleted session: its interval timer, its wakeup and a notice stored for it end with it', async () => {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, conditionalWakeupManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      for (const id of ['old-session', 'new-session']) {
+        await sessionRepository.save(
+          buildPersistedWorktreeSession({
+            id,
+            locationPath: os.tmpdir(),
+            worktreeId: id,
+            serverPid: null,
+            workers: [dormantEmbeddedWorker(`${id}-w`)],
+            dataScope: 'repository',
+            dataScopeSlug: 'replaced-session-repo',
+          }),
+        );
+        expect(await sessionManager.resumeSession(id)).not.toBeNull();
+      }
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: true }));
+      await new SqliteDeferredWorkerNotificationRepository(db).insert(
+        {
+          id: 'stored-notice',
+          sessionId: 'old-session',
+          workerId: 'old-session-w',
+          kind: 'internal-timer',
+          sourceId: null,
+          paramsJson: '{}',
+          replyToSessionId: null,
+          createdAt: new Date().toISOString(),
+        },
+        10,
+      );
+      const target = { sessionId: 'old-session', workerId: 'old-session-w' };
+
+      jest.useFakeTimers();
+      try {
+        timerManager.createTimer({ ...target, intervalSeconds: 60, action: 'tick' });
+        await conditionalWakeupManager.createWakeup({
+          ...target,
+          intervalSeconds: 60,
+          conditionScript: 'exit 0',
+          onTrueMessage: 'done',
+        });
+        expect(await sessionManager.deleteSession('old-session')).toBe(true);
+        jest.advanceTimersByTime(3_600_000);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(timerManager.listTimers('old-session')).toEqual([]);
+      expect(conditionalWakeupManager.listWakeups('old-session')).toEqual([]);
+      expect(deliverSpy).not.toHaveBeenCalled();
+      const waiting = await db.selectFrom('deferred_worker_notifications').select('session_id').execute();
+      expect(waiting).toEqual([]);
+    });
+
     it('ends a conditional wakeup blocked by an unresolved Bash permission policy through the real onWakeup -> deliverWorkerNotification wiring (Issue #2376)', async () => {
       // createTestContext() wires ConditionalWakeupManagerClass with a no-op
       // onWakeup callback (see the "Create conditional wakeup manager

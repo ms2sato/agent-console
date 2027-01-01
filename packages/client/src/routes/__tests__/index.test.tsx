@@ -19,7 +19,8 @@ import { useEffect } from 'react';
 
 import { DashboardPage, SessionCard, WorktreeRow, SessionStopResultBanner } from '../index';
 import { SessionDataContext, WorktreeDeletionTasksContext, WorktreeCreationTasksContext, SessionStopTasksContext } from '../../contexts/root-contexts';
-import { renderWithRouter } from '../../test/renderWithRouter';
+import { renderWithRouter as renderRouted } from '../../test/renderWithRouter';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../../components/sessions/ManagedSessionNotice';
 import { waitForAbsent } from '../../test/waitForAbsent';
 import type { Repository, Session } from '@agent-console/shared';
 import type { SessionStopTask } from '../../hooks/useSessionStopTasks';
@@ -202,6 +203,15 @@ globalThis.fetch = Object.assign(mockFetch, { preconnect: () => {} }) as typeof 
 afterAll(() => {
   globalThis.fetch = originalFetch;
 });
+
+/** WorktreeRow reads every session from the root context to judge its path. */
+function renderWithRouter(ui: React.ReactElement, sessions: Session[] = []) {
+  return renderRouted(
+    <SessionDataContext.Provider value={{ sessions, wsInitialized: true, workerActivityStates: {} }}>
+      {ui}
+    </SessionDataContext.Provider>,
+  );
+}
 
 // --- Test data factories ---
 
@@ -1495,5 +1505,104 @@ describe('WorktreeRow / End Session button', () => {
 
     expect(screen.getByRole('button', { name: 'Restore' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'End' })).toBeNull();
+  });
+});
+
+// NOTE: These tests inject `managedByConfig` directly via a mock factory and
+// DO NOT exercise the WebSocket/valibot parse path. Schema-level wire
+// validation lives in packages/integration/src/.
+describe('Dashboard / notice for a config-declared session', () => {
+  function worktreeSession(overrides: Partial<Session> = {}): Session {
+    return {
+      id: 'session-1',
+      type: 'worktree',
+      title: 'Declared',
+      locationPath: '/tmp/worktree-1',
+      status: 'active',
+      activationState: 'running',
+      createdAt: '2026-01-01T00:00:00Z',
+      workers: [],
+      isShared: false,
+      prepareForConversion: null,
+      recoveryState: 'healthy',
+      repositoryId: 'repo-1',
+      repositoryName: 'repo',
+      worktreeId: 'feature/foo',
+      isMainWorktree: false,
+      ...overrides,
+    } as Session;
+  }
+
+  async function openFromRow(
+    button: 'End' | 'Delete',
+    props: { session?: Session; pausedSession?: Session },
+    sessions: Session[],
+  ) {
+    await renderWithRouter(
+      <WorktreeDeletionTasksContext.Provider value={createMockDeletionContext()}>
+        <SessionStopTasksContext.Provider value={createMockSessionStopTasks()}>
+          <WorktreeRow
+            worktree={{ path: '/tmp/worktree-1', branch: 'feature/foo', isMain: false, repositoryId: 'repo-1' } as never}
+            session={props.session as never}
+            pausedSession={props.pausedSession}
+            repositoryId="repo-1"
+            isPulling={false}
+            onPull={() => {}}
+          />
+        </SessionStopTasksContext.Provider>
+      </WorktreeDeletionTasksContext.Provider>,
+      sessions,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: button }));
+    });
+    await screen.findByRole('alertdialog');
+  }
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it.each(['session', 'pausedSession'] as const)('row End dialog (%s): shown only for a managed session', async (slot) => {
+    const managed = worktreeSession({ managedByConfig: true });
+    await openFromRow('End', { [slot]: managed }, [managed]);
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    const handMade = worktreeSession();
+    await openFromRow('End', { [slot]: handMade }, [handMade]);
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
+  });
+
+  it('row Delete Worktree dialog: counts every session at the path, not only the row\'s', async () => {
+    const shown = worktreeSession();
+    await openFromRow('Delete', { session: shown }, [shown, worktreeSession({ id: 'session-2', managedByConfig: true })]);
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    await openFromRow('Delete', { session: shown }, [
+      shown,
+      worktreeSession({ id: 'elsewhere', locationPath: '/tmp/worktree-2', managedByConfig: true }),
+    ]);
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
+  });
+
+  it('quick SessionCard Stop confirmation: shown only for a managed session', async () => {
+    const open = async (managedByConfig?: true) => {
+      await renderWithRouter(
+        <SessionStopTasksContext.Provider value={createMockSessionStopTasks()}>
+          <SessionCard session={{ ...worktreeSession({ managedByConfig }), activityState: 'idle' }} />
+        </SessionStopTasksContext.Provider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+      await screen.findByRole('alertdialog');
+    };
+
+    await open(true);
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    await open();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
   });
 });

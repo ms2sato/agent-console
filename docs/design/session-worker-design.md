@@ -230,6 +230,40 @@ Limits:
 - A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it does not put the deleted worker back, except in the pause-and-resume case under [One activation at a time](#one-activation-at-a-time). Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
 - In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
 
+#### Restarting one other session's agent (`restart_agent`)
+
+A parent session repairs a child whose agent process is alive but makes no progress. `restart_agent({ sessionId, fromSessionId?, workerId? })` restarts one terminal agent worker of another session; it continues its conversation if it had one.
+
+- **Which worker**: `workerId`, or the session's only terminal agent worker. None, or two or more without `workerId` (the error lists their ids), or a `workerId` of another worker type, is an error.
+- **Who may call**: the sequence of `pause_session` / `resume_session` ([session-pause-resume.md](session-pause-resume.md), MCP Surface): the target is found, the caller's identity owns it, the caller session exists, and the caller is its parent or a designated Orchestrator of its repository. A caller naming its own session is refused.
+- **Refused with nothing killed, written or queued**: a paused or pausing target; a worker that is not a terminal agent; a target that is `asking` (a restart would lose the question); a restart already in progress.
+- A session declared in the bootstrap config is not refused: it neither disappears nor rests.
+- **Operation**: the restart of the bulk tool (startup preference `system`): it continues the conversation when there is one, delivers an initial prompt that was never delivered, and changes neither agent nor branch.
+- **Keeper** ([bootstrap-config.md](bootstrap-config.md) section 8): this restart is not an exit for the keeper (no count, no `prompts.onRestart`). A series that was waiting to start ends as after any successful start; a series that had given up stays given up.
+- A call during the keeper's own start of the same worker succeeds: the keeper's start gives way, or its terminal is replaced. One terminal is left.
+- No rate limit. Each accepted call logs `agent_worker_restart_requested` with the caller session id, the target session id and the worker id.
+- **Answer**: `{ sessionId, workerId, outcome: 'restarted', message }`.
+
+Decision table (`owner-confirmed 2027-01-01`):
+
+| Operation | MCP | Embedded-visible | UI | REST |
+|---|---|---|---|---|
+| restart (bulk) | do: `restart_all_agents` | do: same tool | do: sidebar restart-all | not here: no bulk route |
+| restartOne, terminal agent | do: `restart_agent` | do: shared MCP endpoint, `restart_agent`, same rules | do: existing: "Restart Session" in the session settings menu (the first agent or embedded-agent worker) and the terminal's restart and error recovery (the first agent worker); neither restarts a selected worker | do: `POST /api/sessions/:sessionId/workers/:workerId/restart` |
+| restartOne, embedded-agent worker | not here: it has no terminal that hangs | not here: same | do: existing | do: existing |
+| restartOne while the target is `asking` | not here: refused, a person is needed | not here: same | do: existing, a person sees the screen | do: existing, a REST caller is treated as a person |
+| restartOne of the caller itself | not here: refused | not here: refused | not here: a person is not a session | not here: a REST caller is treated as a person |
+
+Known limits of `restart_agent`:
+
+- An `asking` agent needs a person.
+- `asking` is checked before the restart begins: a question that appears while the restart is starting is lost.
+- The keeper's give-up state is not reset.
+- The end of the old process is not confirmed. Where the server owns the processes, the forced end is sent to every process seen before the kill; a failed read of the process tree (logged as a warning) or a process started after it can outlive the restart.
+- A message delivered to the agent shortly before the restart may not have been processed.
+- An agent that had its first prompt typed but had written no conversation yet starts fresh, without that prompt; send it again.
+- When the keeper's start has already spawned and not yet returned, the keeper's `onRestart` notice is still sent, once, although a person or a parent asked for the restart.
+
 #### Surfaces: worker name
 
 Renaming changes `worker.name`, which is persisted and broadcast as a session update. The client follows the broadcast; there is no dedicated WebSocket frame.
@@ -477,6 +511,7 @@ A terminal program repaints only the cells that changed, so a dialog that is on 
 
 - **Screen model.** An agent terminal worker whose agent has asking patterns holds one terminal model (`@xterm/headless`, the version the client locks, no scrollback), owned by its activity detector. It is made at activation with the terminal's size, resized wherever the terminal is resized, and disposed wherever the detector is disposed: when the terminal ends (exit, pause, delete, restart, shutdown). Other workers have none.
 - **What is read.** The 12 rows ending at the last non-empty row of the screen. A row that the terminal wrapped is joined to the row before it, so one pattern matches a question that wraps; real lines are separated by a newline, and trailing spaces are cut at the end of a line only. A wide (two-column) character that did not fit at the end of a wrapped row can leave a space at the join, so a custom pattern that spans that point can miss the question; this never produces a false `asking`. The count is one constant: the recorded dialogs of the built-in agent match within the last 6 rows, and a small window lets old text leave.
+- **What the built-in agent's patterns are.** The signs of the CLI's menu (its footer, the cursor on a numbered option, the option texts of the start-up question), not the wording of a question: a pattern must match something only a dialog draws, and a sentence an answer can contain is not a pattern. Known limits: a dialog of a CLI version that draws none of these signs reads `idle`, and an answer that shows one of them within the rows read still reads `asking`. The test recordings are of Claude Code 2.1.358 and are made again when the CLI's menu changes. A custom agent's patterns are its own.
 - **When.** 300 ms after output with visible text, as before. Writes to the model are queued; the check waits for the queued writes before it reads, not once per chunk.
 - **How `asking` ends.** No pattern matches in those rows any more, or the terminal's process has ended (the worker then reads `idle`). There is no timer, and no key press clears what is read. Enter and Esc still move the state to `idle` at once; if the dialog is still on the screen at the next check, it is `asking` again. Enter and Esc also schedule such a check themselves, so a key that leaves the dialog up with nothing new printed does not leave the worker `idle`.
 - **`active` and `idle`** timing stays on the output stream.

@@ -4169,7 +4169,7 @@ describe('WorkerManager', () => {
       const wm = buildManagerWithSeams({ mcpTokenRegistry: registry, runAsUserImpl });
       const worker = createTestAgentWorker();
       await wm.activateAgentWorkerPty(worker, defaultAgentActivationParams);
-      ptyFactory.instances[0].simulateData('Do you want to proceed?');
+      ptyFactory.instances[0].simulateData('❯ 1. Yes');
       for (let i = 0; i < 400 && worker.activityState !== 'asking'; i++) await Bun.sleep(5);
       expect(worker.activityState).toBe('asking');
       worker.mcpToken = { filePath: '/test/token-file', username: 'testuser' };

@@ -1,5 +1,5 @@
 /**
- * Pure relationship + self check for `pause_session` / `resume_session`
+ * Pure relationship + self check for `pause_session` / `resume_session` / `restart_agent`
  * (rules 3 and 4 of the pause/resume authorization contract; see
  * `docs/design/session-pause-resume.md`'s MCP Surface subsection).
  *
@@ -25,16 +25,24 @@ export interface PauseResumeTarget {
   repositoryId?: string;
 }
 
+/** The tools that share this check. */
+export type RelationshipGatedTool = 'pause_session' | 'resume_session' | 'restart_agent';
+
 /**
  * Returns `null` when the call is authorized, or an error message otherwise.
+ * `toolName` only changes the wording.
  */
 export function checkPauseResumeRelationship(
   target: PauseResumeTarget,
   fromSessionId: string,
   orchestratorSessionIds: readonly string[],
+  toolName: RelationshipGatedTool = 'pause_session',
 ): string | null {
+  const restarting = toolName === 'restart_agent';
   if (target.id === fromSessionId) {
-    return `A session cannot pause or resume itself (session: ${fromSessionId})`;
+    return restarting
+      ? `A session cannot restart itself (session: ${fromSessionId}): use restart_all_agents or ask a person`
+      : `A session cannot pause or resume itself (session: ${fromSessionId})`;
   }
 
   const isParent = target.parentSessionId === fromSessionId;
@@ -43,7 +51,8 @@ export function checkPauseResumeRelationship(
 
   if (!isParent && !isDesignatedOrchestrator) {
     return (
-      `Session ${fromSessionId} may not pause or resume session ${target.id}: it is neither the target's ` +
+      `Session ${fromSessionId} may not ${restarting ? 'restart the agent of' : 'pause or resume'} ` +
+      `session ${target.id}: it is neither the target's ` +
       `parent session nor a designated Orchestrator of the target's repository`
     );
   }

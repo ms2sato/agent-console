@@ -32,7 +32,7 @@ import type {
   BootstrapSessionEntry,
   BootstrapTimerEntry,
 } from './config.js';
-import type { ManagedSessionRecord } from './managed-session-keeper.js';
+import type { PassRecord } from './managed-session-keeper.js';
 import { PARENT_WITHOUT_WORKER_REASON, findDeadParentLink, relinkChild } from './relink-child.js';
 import {
   SESSIONS_REPORT_MESSAGE,
@@ -168,14 +168,14 @@ export interface BootstrapSessionDeps {
 }
 
 /** A parent or a child session with its repository key resolved. */
-interface SessionNode {
+export interface SessionNode {
   key: string;
   repository: string;
   entry: BootstrapSessionEntry | BootstrapChildSessionEntry;
   orchestrator: boolean;
 }
 
-type SessionOutcome = BootstrapEntryResult & { kind: 'session' };
+export type SessionOutcome = BootstrapEntryResult & { kind: 'session' };
 
 /** What the timer step needs: the pass's context, and the periodic check's for one entry. */
 export interface TimerStepContext {
@@ -188,11 +188,15 @@ export interface TimerStepContext {
   mayStillAddTo?: (sessionId: string) => boolean;
 }
 
-interface PassContext extends TimerStepContext {
+/** What deciding one entry's session needs. */
+export interface SessionStepContext extends TimerStepContext {
   deps: BootstrapSessionDeps;
+}
+
+interface PassContext extends SessionStepContext {
   repositories: Map<string, BootstrapRepositoryResult>;
   entries: BootstrapEntryResult[];
-  managed: ManagedSessionRecord[];
+  managed: PassRecord[];
 }
 
 interface EntryExtra {
@@ -289,7 +293,7 @@ async function writeBinding(
 }
 
 /** The mark is applied at creation only: an existing or adopted session that lacks it is left as it is, and said so. */
-function noteAbsentMark(ctx: PassContext, node: SessionNode, repositoryId: string | undefined, sessionId: string): void {
+function noteAbsentMark(ctx: SessionStepContext, node: SessionNode, repositoryId: string | undefined, sessionId: string): void {
   if (!node.orchestrator || repositoryId === undefined) return;
   const marked = (ctx.deps.repositories.getRepository(repositoryId)?.orchestratorSessionIds ?? []).includes(sessionId);
   if (!marked) {
@@ -422,9 +426,12 @@ async function relinkStep(
   }
 }
 
+/**
+ * One entry of the start-up pass: the entry's session is decided by {@link ensureEntrySession}; what only
+ * a server start does to a session that was already there (the link of a child, the restart prompt) follows.
+ */
 async function applySession(node: SessionNode, parent: SessionOutcome | undefined, ctx: PassContext): Promise<SessionOutcome> {
-  const { deps } = ctx;
-  const { key, entry } = node;
+  const { key } = node;
 
   const repositoryResult = ctx.repositories.get(node.repository);
   if (repositoryResult === undefined || isFailedOrSkipped(repositoryResult.decision)) {
@@ -434,19 +441,50 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     return sessionResult(key, 'skipped', { reason: `parent session "${parent.key}" failed` });
   }
 
+  const outcome = await ensureEntrySession(node, parent, repositoryResult.resourceId, ctx);
+  const sessionId = outcome.resourceId;
+  if (sessionId === undefined || (outcome.decision !== 'exists' && outcome.decision !== 'adopt')) return outcome;
+
+  // R2: a bound session that exists is left as it is, except for what follows.
+  if (outcome.decision === 'exists') noteAbsentMark(ctx, node, repositoryResult.resourceId, sessionId);
+  // The link first, so that the child is told before it gets its restart prompt.
+  const parentLinkFlags = await relinkStep(node, sessionId, parent, ctx);
+  const restartPrompt = outcome.decision === 'exists' && !ctx.dryRun ? await sendRestartPrompt(node, sessionId, ctx) : {};
+  return sessionResult(key, outcome.decision, { resourceId: sessionId, ...parentLinkFlags, ...restartPrompt });
+}
+
+/** What a caller of {@link ensureEntrySession} is asked and told around the one creation it may make. */
+export interface CreationHooks {
+  /** Asked right before a session is created; false refuses it and the entry is `deferred`. */
+  beforeCreate?(input: { reuseWorktreePath?: string }): boolean;
+  /** Called as soon as a session is made, before anything else is done for it. */
+  created?(sessionId: string): void;
+}
+
+/**
+ * The decision for one entry's session: a bound session that exists is `exists`, else a session on the
+ * branch is adopted, else one is created on the old worktree, the old branch or `baseBranch`, with its
+ * binding, its Orchestrator mark and its embedded agent. The start-up pass and the session keeper both
+ * call this; there is no second copy of the rule.
+ */
+export async function ensureEntrySession(
+  node: SessionNode,
+  parent: Pick<SessionOutcome, 'key' | 'resourceId'> | undefined,
+  repositoryId: string | undefined,
+  ctx: SessionStepContext,
+  hooks: CreationHooks = {},
+): Promise<SessionOutcome> {
+  const { deps } = ctx;
+  const { key, entry } = node;
+
   // R2: a bound session that exists in any state is left exactly as it is.
   const binding = await deps.bindings.find('session', key);
   if (binding !== null && (await deps.sessions.sessionExists(binding.resourceId))) {
-    noteAbsentMark(ctx, node, repositoryResult.resourceId, binding.resourceId);
-    // The link first, so that the child is told before it gets its restart prompt.
-    const parentLinkFlags = await relinkStep(node, binding.resourceId, parent, ctx);
-    const restartPrompt = ctx.dryRun ? {} : await sendRestartPrompt(node, binding.resourceId, ctx);
-    return sessionResult(key, 'exists', { resourceId: binding.resourceId, ...parentLinkFlags, ...restartPrompt });
+    return sessionResult(key, 'exists', { resourceId: binding.resourceId });
   }
   // R4: a binding whose session is gone is handled like no binding, except for the decision name.
   const stale = binding !== null;
 
-  const repositoryId = repositoryResult.resourceId;
   if (repositoryId === undefined) {
     // Only a dry run gets here with a usable repository: it would be created, so no session of it exists yet.
     return ctx.dryRun
@@ -469,14 +507,12 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
       return sessionResult(key, 'failed', { reason: `already bound to session "${holder.key}"` });
     }
     const decision = 'adopt';
-    if (ctx.dryRun) {
-      return sessionResult(key, decision, { resourceId: existingId, ...(await relinkStep(node, existingId, parent, ctx)) });
-    }
+    if (ctx.dryRun) return sessionResult(key, decision, { resourceId: existingId });
     if (!(await writeBinding(ctx, 'session', key, existingId, stale))) {
       return sessionResult(key, 'failed', { reason: 'binding could not be written' });
     }
     noteAbsentMark(ctx, node, repositoryId, existingId);
-    return sessionResult(key, decision, { resourceId: existingId, ...(await relinkStep(node, existingId, parent, ctx)) });
+    return sessionResult(key, decision, { resourceId: existingId });
   }
 
   const decision = stale ? 'recreate' : 'create';
@@ -522,6 +558,9 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
     parentLink === undefined
       ? onCreate
       : buildMessageCallbackPrompt(onCreate ?? '', parentLink.sessionId, parentLink.workerId);
+  if (hooks.beforeCreate?.(reuseWorktreePath === undefined ? {} : { reuseWorktreePath }) === false) {
+    return sessionResult(key, 'deferred', { reason: 'the creation was refused' });
+  }
   const created = await deps.createSession({
     repositoryId,
     repoPath: repository.path,
@@ -548,6 +587,8 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
             : 'worktree creation failed'),
     });
   }
+
+  hooks.created?.(created.sessionId);
 
   // The binding comes first, straight after the creation: nothing that can fail after this point (the
   // mark, the timers, the children) can leave a running session without it.
@@ -685,6 +726,18 @@ export async function applyTimer(
   return result('timer', key, decision, { resourceId: timerId });
 }
 
+/** Where a session's files are; undefined when it cannot be read. The keeper waits for a deletion of it. */
+export async function sessionFolder(
+  deps: Pick<BootstrapSessionDeps, 'sessions'>,
+  sessionId: string,
+): Promise<string | undefined> {
+  try {
+    return (await deps.sessions.findSession(sessionId))?.locationPath;
+  } catch {
+    return undefined;
+  }
+}
+
 /** One session, then its timers, then each child with the same treatment. */
 async function applyTree(
   node: SessionNode,
@@ -700,11 +753,16 @@ async function applyTree(
     outcome = { ...unexpected('session', node.key, error), kind: 'session' };
   }
   ctx.entries.push(outcome);
-  const sessionId = outcome.resourceId;
-  if (sessionId !== undefined && MANAGED_DECISIONS.has(outcome.decision)) {
-    const onRestart = node.entry.prompts?.onRestart;
-    ctx.managed.push({ key: node.key, sessionId, ...(onRestart !== undefined ? { onRestart } : {}) });
-  }
+  // Every entry gets a record; one the pass did not end with a session is completed by the keeper.
+  const sessionId = MANAGED_DECISIONS.has(outcome.decision) ? outcome.resourceId : undefined;
+  const onRestart = node.entry.prompts?.onRestart;
+  const folder = sessionId === undefined ? undefined : await sessionFolder(ctx.deps, sessionId);
+  ctx.managed.push({
+    key: node.key,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(onRestart !== undefined ? { onRestart } : {}),
+    ...(folder !== undefined ? { folder } : {}),
+  });
 
   for (const timer of timers) {
     try {
@@ -726,27 +784,34 @@ async function applyTree(
 }
 
 /** What the config says about one entry, for the repairs made while the server runs. */
-export interface BootstrapEntryPlan {
+export interface BootstrapEntryPlan extends SessionNode {
+  /** The key of the parent entry of a child. */
+  parentKey?: string;
+  /** The repository as the start-up pass resolved it; a session's creation reads the binding again. */
   repositoryId: string | undefined;
-  agent?: string;
-  model?: string;
-  timers: BootstrapTimerEntry[];
 }
 
 /** Every session and child entry by key, with its repository resolved as the pass resolves it. */
 export function bootstrapEntryPlans(handoff: BootstrapHandoff): Map<string, BootstrapEntryPlan> {
   const plans = new Map<string, BootstrapEntryPlan>();
-  const add = (entry: BootstrapSessionEntry | BootstrapChildSessionEntry, repository: string) => {
+  const add = (
+    entry: BootstrapSessionEntry | BootstrapChildSessionEntry,
+    repository: string,
+    orchestrator: boolean,
+    parentKey?: string,
+  ) => {
     plans.set(entry.key, {
+      key: entry.key,
+      repository,
+      entry,
+      orchestrator,
+      ...(parentKey !== undefined ? { parentKey } : {}),
       repositoryId: handoff.repositories.get(repository)?.resourceId,
-      ...(entry.agent !== undefined ? { agent: entry.agent } : {}),
-      ...(entry.model !== undefined ? { model: entry.model } : {}),
-      timers: entry.timers ?? [],
     });
   };
   for (const session of handoff.config.sessions) {
-    add(session, session.repository);
-    for (const child of session.children ?? []) add(child, child.repository ?? session.repository);
+    add(session, session.repository, session.orchestrator === true);
+    for (const child of session.children ?? []) add(child, child.repository ?? session.repository, false, session.key);
   }
   return plans;
 }
@@ -787,7 +852,7 @@ export interface RunBootstrapSessionsOptions {
  */
 export async function runBootstrapSessions(
   options: RunBootstrapSessionsOptions,
-): Promise<ManagedSessionRecord[] | null> {
+): Promise<PassRecord[] | null> {
   const { handoff } = options;
   if (handoff === null) return null;
   const logger = options.logger ?? defaultLogger;

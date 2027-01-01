@@ -206,7 +206,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
     const { manager, pty, sessionId, workerId, prepare, ready } = await setup();
     await prepare();
 
-    pty.simulateData('Do you want to proceed?');
+    pty.simulateData('❯ 1. Yes');
     advance(QUIET);
     expect(manager.getWorkerActivityState(sessionId, workerId)).toBe('asking');
     expect(ready()).toBe(false);
@@ -228,7 +228,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
   it('is not ready after only a short output following an answered question', async () => {
     const { manager, pty, sessionId, workerId, prepare, ready } = await setup();
     await prepare();
-    pty.simulateData('Do you want to proceed?');
+    pty.simulateData('❯ 1. Yes');
     advance(QUIET);
     manager.writeWorkerInput(sessionId, workerId, '\r');
 
@@ -243,7 +243,7 @@ describe('a terminal agent worker replying to the prepare message', () => {
   it('a reminder after a short answered question recovers once enough output has followed the question', async () => {
     const { manager, service, pty, sessionId, workerId, prepare, ready } = await setup();
     await prepare();
-    pty.simulateData('Do you want to proceed?');
+    pty.simulateData('❯ 1. Yes');
     advance(QUIET);
     manager.writeWorkerInput(sessionId, workerId, '\r');
     pty.simulateData('Ready for the conversion.');
