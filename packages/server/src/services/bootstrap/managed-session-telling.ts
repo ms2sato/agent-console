@@ -26,6 +26,8 @@ const TODO_TITLES: Record<TodoKindOfTrouble, string> = {
   'session-still-missing': 'A session of the bootstrap config is still missing',
   'child-link': 'A child session may not report to its parent',
   'session-not-resumed': 'A paused session of the bootstrap config is not resumed',
+  'folder-recreated': 'A lost folder of a session of the bootstrap config was created again',
+  'folder-not-recreated': 'A lost folder of a session of the bootstrap config is not created again',
 };
 
 type TroubleOf<K extends KeeperTrouble['kind']> = Extract<KeeperTrouble, { kind: K }>;
@@ -39,6 +41,21 @@ const WORKER_NOT_CREATED_ADVICE: Record<TroubleOf<'worker-not-created'>['reason'
   limit: 'see why a new agent does not last, then add the agent to the session by hand, or restart the server.',
   'agent-unresolved': 'restore the agent the config entry names, or change the entry, then restart the server.',
 };
+
+const FOLDER_ADVICE: Record<TroubleOf<'folder-not-recreated'>['reason'], string> = {
+  'paused-by-person': 'resume the session after restoring the folder, or leave it paused.',
+  'branch-gone': 'restore the branch; the server then creates the folder.',
+  'branch-in-use': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
+  'path-taken': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
+  'worktree-locked': 'free the branch or the path, or unlock the worktree; the server then creates the folder.',
+  'repeated-loss': 'find what removes the folder; the server tries again 24 hours after the last repair.',
+  'add-failed': 'see the server log; the server keeps trying.',
+};
+
+function folderRecreatedSentence(key: string, sessionId: string, setUpFailed: boolean): string {
+  const sentence = `The folder of config entry ${key} (session ${sessionId}) was lost and was created again from its branch. Changes that were not committed are lost.`;
+  return setUpFailed ? `${sentence} The repository's set-up failed.` : sentence;
+}
 
 function adviceOf(trouble: Exclude<KeeperTrouble, { kind: 'startup-question' }>): string {
   switch (trouble.kind) {
@@ -54,6 +71,10 @@ function adviceOf(trouble: Exclude<KeeperTrouble, { kind: 'startup-question' }>)
       return `tell the session to report to session ${trouble.parentSessionId}, or restart the server, which links it again if the session it still names no longer exists.`;
     case 'session-not-resumed':
       return 'see in the server log why the resume fails, then resume the session in the UI, or restart the server.';
+    case 'folder-recreated':
+      return "check the session's work: what was not committed is gone.";
+    case 'folder-not-recreated':
+      return FOLDER_ADVICE[trouble.reason];
     default: {
       const _exhaustive: never = trouble;
       throw new Error(`Unhandled trouble: ${JSON.stringify(_exhaustive)}`);
@@ -91,6 +112,8 @@ function affectedSessionId(trouble: KeeperTrouble): string | undefined {
     case 'child-link':
     case 'startup-question':
     case 'session-not-resumed':
+    case 'folder-recreated':
+    case 'folder-not-recreated':
       return trouble.sessionId;
     default: {
       const _exhaustive: never = trouble;
@@ -122,6 +145,12 @@ function sentenceOf(trouble: KeeperTrouble): string {
       return `The session of config entry ${key} (session ${trouble.sessionId}) could not be confirmed to report to session ${trouble.parentSessionId}; its reports may not arrive.`;
     case 'session-not-resumed':
       return `The session of config entry ${key} (session ${trouble.sessionId}) is paused by the server and could not be resumed after repeated attempts; the server does not try again.`;
+    case 'folder-recreated':
+      return folderRecreatedSentence(key, trouble.sessionId, trouble.setUpFailed);
+    case 'folder-not-recreated': {
+      const sentence = `The folder of config entry ${key} (session ${trouble.sessionId}) was lost and could not be created again (${trouble.reason}).`;
+      return trouble.pausedByServer ? `${sentence} The session is paused by the server and is tried again.` : sentence;
+    }
     case 'startup-question':
       return `The agent of config entry ${key} (session ${trouble.sessionId}, worker ${trouble.workerId}) has been waiting for more than a minute at a question it asks on start-up.`;
     default: {
@@ -248,5 +277,42 @@ export function createManagedSessionTelling(deps: ManagedSessionTellingDeps): (t
     const sentence = sentenceOf(trouble);
     await leaveTodo(trouble, sentence);
     await sendMessage(trouble, sentence);
+  };
+}
+
+export interface FolderNoticeDeps {
+  ports: Pick<BootstrapSessionDeps, 'sendSessionMessage'> & {
+    sessions: Pick<BootstrapSessionDeps['sessions'], 'findSession'>;
+  };
+  logger?: Pick<ReturnType<typeof createLogger>, 'warn'>;
+}
+
+/**
+ * The one message to the affected session's own agent after its folder was created again and it runs:
+ * the same sentence, the same sender, no reply asked. It never rejects.
+ */
+export function createFolderNotice(deps: FolderNoticeDeps) {
+  const logger = deps.logger ?? defaultLogger;
+  return async (key: string, sessionId: string, setUpFailed: boolean): Promise<void> => {
+    const failed = (why: { errorName: string } | { reason: string }) =>
+      logger.warn(
+        { event: 'managed_telling_failed', key, kind: 'folder-recreated', part: 'message', ...why },
+        'The agent of a managed session could not be told about its folder',
+      );
+    try {
+      const session = await deps.ports.sessions.findSession(sessionId);
+      const worker = session?.workers.find(canReceiveNotifications);
+      if (session === undefined || worker === undefined) return failed({ reason: 'the session has no agent' });
+      const delivery = await deps.ports.sendSessionMessage({
+        from: session,
+        toSessionId: sessionId,
+        toWorkerId: worker.id,
+        content: `Sent by the server: ${folderRecreatedSentence(key, sessionId, setUpFailed)}`,
+        noReply: true,
+      });
+      if (!toDeliveryStatus(delivery).ok) failed({ reason: 'the message was refused' });
+    } catch (error) {
+      failed({ errorName: errorNameOf(error) });
+    }
   };
 }

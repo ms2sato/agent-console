@@ -959,6 +959,27 @@ describe('SessionPauseResumeService', () => {
       expect(await resumeWithRecordingLogger(false)).toHaveLength(0);
     });
 
+    for (const asked of [false, true]) {
+      it(`a resume of a server pause runs the resume command only when asked (asked: ${asked})`, async () => {
+        const runSessionHookCommand = mock(async () => ({ success: true }));
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          serverPid: null,
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          pausedOrigin: 'server',
+        });
+        const base = buildResumeDeps({ runSessionHookCommand });
+        const service = new SessionPauseResumeService({
+          ...base,
+          sessionRepository: { ...base.sessionRepository, findById: mock(async () => persisted) },
+        });
+
+        expect(await service.resumeSessionPausedByServer('session-1', asked)).not.toBeNull();
+
+        expect(runSessionHookCommand).toHaveBeenCalledTimes(asked ? 1 : 0);
+      });
+    }
+
     it('still resumes when the resume command fails or throws', async () => {
       for (const runSessionHookCommand of [
         mock(async () => ({ success: false, error: 'compose down' })),

@@ -65,6 +65,14 @@
  *  28. the session a person paused stays paused;
  *  29. one `managed_session_resumed` line is logged.
  *
+ * Then worktree folders are lost (moved aside; the server takes a folder as lost after two looks 60 s apart,
+ * which is not shortened):
+ *  30. one declared session's folder is created again from its branch without the uncommitted file, and its
+ *      agent runs;
+ *  31. a file watch opened before the loss reports changes after the repair;
+ *  32. a person is told, and the session's own agent gets one message;
+ *  33. with every declared session's folder moved aside at once, nothing is created.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
@@ -95,6 +103,9 @@ const RECREATE_WAIT_MS = 1000;
 const STILL_MISSING_MS = 20_000;
 /** Longer than any shortened delay of the keeper: an agent still down after this stays down. */
 const STAYS_DOWN_MS = 6000;
+
+/** Longer than the two looks 60 s apart a lost folder needs, the repair included. */
+const LOST_FOLDER_MS = 150_000;
 
 class SetupError extends Error {}
 
@@ -172,6 +183,23 @@ async function attachWorker(baseUrl: string, sessionId: string, workerId: string
     exitCode: () => exitCode,
     close: () => socket.close(),
   };
+}
+
+/** A file-viewer worker's WebSocket: the paths of the changes it is sent. */
+async function attachFileViewer(baseUrl: string, sessionId: string, workerId: string) {
+  const url = `${baseUrl.replace(/^http/, 'ws')}/ws/session/${sessionId}/worker/${workerId}`;
+  const HeaderedWebSocket = WebSocket as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new HeaderedWebSocket(url, { headers: { Origin: baseUrl } });
+  const paths: string[] = [];
+  socket.onmessage = (event) => {
+    const message = JSON.parse(String(event.data)) as { type: string; paths?: string[] };
+    if (message.type === 'files-changed') paths.push(...(message.paths ?? []));
+  };
+  await new Promise<void>((resolve, reject) => {
+    socket.onopen = () => resolve();
+    socket.onerror = () => reject(new SetupError(`cannot open ${url}`));
+  });
+  return { paths: () => paths, close: () => socket.close() };
 }
 
 /** An MCP client session with the server now at `baseUrl`. */
@@ -922,6 +950,81 @@ ${extra}    repository: app
       '29: one managed_session_resumed line',
       resumedLines.map(({ key, attempt }) => ({ key, attempt })),
     );
+
+    console.log('==> the folder of one declared session is lost');
+    /** A file-viewer worker's socket: the changed paths it has been sent. */
+    const watchFiles = async (sessionId: string, workerId: string) => {
+      const socket = await attachFileViewer(baseUrl, sessionId, workerId);
+      return {
+        ...socket,
+        reports: async (name: string) => {
+          writeFileSync(path.join(folder, name), 'x');
+          return within(() => socket.paths().includes(name), 30_000);
+        },
+      };
+    };
+    const { worker: viewer } = (await json('POST', `/api/sessions/${watch.sessionId}/workers`, { type: 'file-viewer' })) as {
+      worker: { id: string };
+    };
+    const watchedBefore = await watchFiles(watch.sessionId, viewer.id);
+    check(await watchedBefore.reports('before-loss.txt'), 'control: the file watch reports a change before the loss');
+    const agentBefore = stubPid(watch.sessionId)!;
+    const lost = `${folder}.lost`;
+    renameSync(folder, lost);
+    const recreatedLines = () =>
+      logEntriesWithEvent(readFileSync(resumeLog, 'utf-8'), 'managed_session_folder_recreated');
+    const repaired = await within(
+      async () => existsSync(folder) && stubPid(watch.sessionId) !== agentBefore && (await activated(watch)) === true,
+      LOST_FOLDER_MS,
+    );
+    check(repaired, '30: the lost folder is created again and the agent runs', rowOf(watch));
+    check(
+      !existsSync(path.join(folder, 'before-loss.txt')) && existsSync(path.join(lost, 'before-loss.txt')),
+      '30: from its branch, without what was not committed',
+    );
+    check(
+      recreatedLines().length === 1 && recreatedLines()[0]!.sessionId === watch.sessionId && recreatedLines()[0]!.key === 'watch',
+      '30: one managed_session_folder_recreated line',
+      recreatedLines().map(({ key }) => ({ key })),
+    );
+    watchedBefore.close();
+    const watchedAfter = await watchFiles(watch.sessionId, viewer.id);
+    check(await watchedAfter.reports('after-repair.txt'), '31: the file watch opened before the loss works after the repair');
+    watchedAfter.close();
+    const folderTodos = toldTodos('watch').filter((todo) => todo.id.startsWith('managed-session:watch:folder-recreated:'));
+    check(folderTodos.length === 1, '32: one TODO says the folder was created again', folderTodos);
+    const ownMessages = () =>
+      [...new Bun.Glob(`**/messages/${watch.sessionId}/**/*.md`).scanSync({ cwd: acHome, absolute: true, dot: true })].filter(
+        (file) => readFileSync(file, 'utf-8').startsWith('Sent by the server: The folder of config entry watch '),
+      ).length;
+    await within(() => ownMessages() >= 1, 30_000);
+    check(ownMessages() === 1, "32: the session's own agent got one message about it", { files: ownMessages() });
+
+    console.log('==> the folders of all declared sessions are lost at once');
+    const declared = (() => {
+      const db = database();
+      try {
+        return db
+          .query<{ id: string; location_path: string }, []>(
+            "SELECT s.id AS id, s.location_path AS location_path FROM bootstrap_bindings b JOIN sessions s ON s.id = b.resource_id WHERE b.kind = 'session'",
+          )
+          .all();
+      } finally {
+        db.close();
+      }
+    })();
+    check(declared.length >= 2, 'control: two or more declared sessions exist', { count: declared.length });
+    const folders = [...new Set(declared.map((row) => row.location_path))];
+    for (const each of folders) renameSync(each, `${each}.all-away`);
+    await Bun.sleep(LOST_FOLDER_MS / 2);
+    check(
+      folders.every((each) => !existsSync(each)) && recreatedLines().length === 1,
+      '33: with every folder away at once, nothing is created',
+      { back: folders.filter((each) => existsSync(each)).length },
+    );
+    const allAway = logEntriesWithEvent(readFileSync(resumeLog, 'utf-8'), 'managed_session_folders_all_away');
+    check(allAway.length === 1, '33: and one warn line says so', { lines: allAway.length });
+    for (const each of folders) renameSync(`${each}.all-away`, each);
 
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;

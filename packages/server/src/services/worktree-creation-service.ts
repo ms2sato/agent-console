@@ -1,4 +1,5 @@
 import { promises as fsPromises } from 'fs';
+import * as path from 'path';
 import type { Worktree, HookCommandResult } from '@agent-console/shared';
 import type { Session } from '@agent-console/shared';
 import type { SessionManager } from './session-manager.js';
@@ -15,7 +16,8 @@ type CreateWorktreeServiceDeps = Pick<
   | 'removeWorktree'
   | 'executeHookCommand'
 >;
-import { fetchRemote, GitError } from '../lib/git.js';
+import { deriveRepositorySlug, fetchRemote, GitError } from '../lib/git.js';
+import { shouldElevateForUser } from './privilege-elevation.js';
 import { createLogger } from '../lib/logger.js';
 import { resolveRepoTemplateName } from '../lib/repository-hook-name.js';
 import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
@@ -97,6 +99,54 @@ export interface CreateWorktreeResult {
  *
  * On failure after worktree creation, rolls back by force-removing the created worktree.
  */
+/**
+ * The set-up a creation runs (copied files, then the set-up command), for a
+ * worktree added again at its path. The worktree's index comes from its record.
+ * False when any of it failed or there is no record. Never throws.
+ */
+export async function setUpRecreatedWorktree(
+  params: {
+    repoPath: string;
+    setupCommand?: string | null;
+    worktreePath: string;
+    branch: string;
+    requestUsername: string | null;
+  },
+  worktreeService: Pick<
+    WorktreeService,
+    'getWorktreeIndexNumber' | 'copyTemplates' | 'executeHookCommand'
+  >,
+): Promise<boolean> {
+  const { repoPath, setupCommand, worktreePath, branch, requestUsername } = params;
+  try {
+    const worktreeNum = await worktreeService.getWorktreeIndexNumber(worktreePath);
+    // 0: no record, which is what the main worktree has.
+    if (worktreeNum === 0) {
+      logger.warn({ worktreePath }, 'No worktree record: the set-up is not run');
+      return false;
+    }
+    const orgRepo = await deriveRepositorySlug(repoPath, path.basename(repoPath));
+    await worktreeService.copyTemplates(
+      repoPath,
+      orgRepo,
+      { worktreePath, branch, worktreeNum },
+      shouldElevateForUser(requestUsername) ? requestUsername : null,
+    );
+    if (!setupCommand) return true;
+    const result = await worktreeService.executeHookCommand(
+      setupCommand,
+      worktreePath,
+      { worktreeNum, branch, repo: resolveRepoTemplateName(repoPath) },
+      await hookCallerContextFromOriginSession(null, requestUsername, worktreePath),
+      requestUsername,
+    );
+    return result.success;
+  } catch (error) {
+    logger.warn({ worktreePath, err: error }, 'The set-up of a worktree added again failed');
+    return false;
+  }
+}
+
 export type CreateWorktreeWithSessionFn = typeof createWorktreeWithSession;
 
 export async function createWorktreeWithSession(

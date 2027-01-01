@@ -72,6 +72,13 @@ function harness(over: Partial<PersistedSession> = { pausedAt: PAUSED_AT, paused
         return world.resume(id);
       },
     },
+    // The lost-folder repair has its own tests; here it always lets the resume take its turn.
+    folder: {
+      survey: async () => ({ allAway: false }),
+      look: async () => 'resume',
+      running: async () => {},
+      runsResumeCommand: () => false,
+    },
     checkFolder: async () => world.folder,
     now: () => new Date(world.now),
     logger: { info: record('info'), warn: record('warn') },

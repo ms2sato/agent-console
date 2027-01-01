@@ -86,6 +86,15 @@ export type ManagedSessionState =
   /** The session is not in memory: paused, or gone. */
   | 'not-loaded';
 
+/** Whether the server may replace a session's folder, and whether the session is in memory. */
+export type ManagedFolderState = 'running' | 'stopped' | 'not-now';
+
+/** Why git cannot add a worktree at its path again. */
+export type WorktreeObstacle = 'branch-gone' | 'branch-in-use' | 'path-taken' | 'worktree-locked';
+
+/** Why a lost folder is not created again. */
+export type FolderRefusal = WorktreeObstacle | 'paused-by-person' | 'repeated-loss' | 'add-failed';
+
 export type GiveUpReason = 'limit' | 'cannot-run' | 'agent-unresolved';
 
 /** A state of an entry that a person is to be told about, reported once as it is entered. */
@@ -97,6 +106,8 @@ export type KeeperTrouble = { key: string } & (
   | { kind: 'child-link'; sessionId: string; parentSessionId: string }
   | { kind: 'session-not-resumed'; sessionId: string }
   | { kind: 'startup-question'; sessionId: string; workerId: string }
+  | { kind: 'folder-recreated'; sessionId: string; setUpFailed: boolean }
+  | { kind: 'folder-not-recreated'; sessionId: string; reason: FolderRefusal; pausedByServer: boolean }
 );
 
 type TroubleListener = (trouble: KeeperTrouble) => void | Promise<void>;

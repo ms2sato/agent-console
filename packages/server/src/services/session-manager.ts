@@ -44,7 +44,7 @@ import {
 } from './agents/current-conversation.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
 import type { UnexpectedAgentExit } from './bootstrap/agent-exit-relay.js';
-import type { ManagedStartState, ManagedSessionState } from './bootstrap/managed-session-keeper.js';
+import type { ManagedStartState, ManagedSessionState, ManagedFolderState } from './bootstrap/managed-session-keeper.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
@@ -3361,11 +3361,12 @@ export class SessionManager {
    * {@link resumeSession} for the server's own resume: only a session it paused
    * itself, and null without doing anything when it may not be touched.
    */
-  async resumeSessionPausedByServer(id: string): Promise<ResumeSessionOutcome | null> {
+  async resumeSessionPausedByServer(id: string, runResumeCommand = false): Promise<ResumeSessionOutcome | null> {
     if (!this.mayTouchStoppedSession(id)) return null;
     const persisted = await this.sessionRepository.findById(id);
     if (persisted) await this.primeUsernameCache(persisted.createdBy);
-    return this.guardResumeHold(id, () => this.sessionPauseResumeService.resumeSessionPausedByServer(id));
+    return this.guardResumeHold(id, () =>
+      this.sessionPauseResumeService.resumeSessionPausedByServer(id, runResumeCommand));
   }
 
   /** Write the server's pause on a stopped session whose row has neither a pause time nor an owner. */
@@ -3386,7 +3387,7 @@ export class SessionManager {
    */
   acquireSessionLifecycleLock(
     sessionId: string,
-    holder: 'conversion' | 'prepare' | 'parameters' = 'conversion',
+    holder: 'conversion' | 'prepare' | 'parameters' | 'folder-repair' = 'conversion',
   ): boolean {
     return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, holder);
   }
@@ -3880,6 +3881,31 @@ export class SessionManager {
       return 'not-now';
     }
     return worker.pty === null ? 'startable' : 'running';
+  }
+
+  /**
+   * Whether the server may replace a session's folder: `running` or `stopped` by whether it is in memory,
+   * `not-now` while it is being deleted, paused or resumed, is held by a conversion or a restart, or any
+   * other operation holds its lifecycle lock.
+   */
+  managedFolderState(sessionId: string): ManagedFolderState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return this.mayTouchStoppedSession(sessionId) ? 'stopped' : 'not-now';
+    if (!this.mayTouchSession(session)) return 'not-now';
+    for (const workerId of session.workers.keys()) {
+      if (
+        this.workerLifecycleManager.isRestartInFlight(sessionId, workerId) ||
+        (this.conversionHolds?.isHeld(sessionId, workerId) ?? false)
+      ) {
+        return 'not-now';
+      }
+    }
+    return 'running';
+  }
+
+  /** The OS user a session's processes run as. */
+  sessionSpawnUsername(createdBy: string | undefined): Promise<string> {
+    return resolveSpawnUsername(createdBy, this.userRepository);
   }
 
   /** @internal Exported for testing. {@link mayPollSave} for a worker named by id. */

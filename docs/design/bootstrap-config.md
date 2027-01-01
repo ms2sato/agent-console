@@ -217,7 +217,7 @@ The first pass runs before sessions are resumed or restored by anything else, an
 
 ## 8. Keeping managed sessions running
 
-A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does five repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again**, **a deleted session is created again** and **a session the server paused is resumed**. A deleted folder of a session that is still there is a later step of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does six repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again**, **a deleted session is created again**, **a session the server paused is resumed** and **a lost folder is created again**. An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
 
 ### What it holds, when it starts and stops
 
@@ -288,7 +288,7 @@ The server pauses a session on its own when a start finds its folder not visible
 At each periodic check, for each entry whose session is not in memory, in the keeper's queue:
 
 - **Only `paused_origin = server` is resumed.** `user`, `agent` and no value never are.
-- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks and its refusals, but without the repository's resume command: a server pause ran no pause command. `missing` or `unknown`: nothing is done and nothing is counted.
+- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks and its refusals, but without the repository's resume command: a server pause ran no pause command (the exception is the pause of a running session whose folder was lost, see "A lost folder"). `missing` or `unknown`: nothing is done and nothing is counted.
 - **"May touch" for a session that is not running:** the server is not shutting down, the session is not being deleted or paused, and no operation holds its lifecycle lock. Otherwise it is left for the next check.
 - **A session with no pause time and no owner.** An automatic resume at start that is refused before the session is restored leaves its row with neither. The keeper writes the pause time and `server` on such a row, under the same rule and holding the lifecycle lock, with the row read again under it. So it never marks a session that is being resumed, paused or deleted, and one held by an ownership conversion is looked at again at the next check. A failed write does nothing else and is tried again at the next check. An orphaned row is not marked. A session the config does not declare is not touched. The next check resumes a marked session.
 - **The limit.** At most 3 failed resumes in a row per entry, then `session-not-resumed` is told once and nothing more is tried. A resume refused because something else holds the session, a folder that is not `ok` and a server shutdown are not failures. The series ends when a check sees the session still running 10 minutes after it first saw it running, whoever resumed it. A server restart also clears it.
@@ -298,8 +298,6 @@ A person who wants a server-paused declared session to stay down pauses it after
 After a resume the resume digest applies as for any resume; the server sends nothing more, and `prompts.onRestart` is not sent for it.
 
 ### A lost folder
-
-Status: in development (Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571)).
 
 A declared session whose worktree folder was removed gets the folder back from its branch. The keeper does it at the periodic check, for sessions the config declares and no others. Every declared session is a worktree session with a branch.
 
@@ -327,16 +325,18 @@ Nothing is done while the session is being deleted, paused or resumed, is held b
 | `paused-by-person` | the session is paused, and not by the server. Its folder is not touched |
 | `branch-gone` | the session records no branch, or the branch does not exist |
 | `branch-in-use` | the branch is checked out in another worktree |
-| `path-taken` | something else is now at the path |
+| `path-taken` | something else is now at the path, or git's registration of the missing folder is on another branch (or detached) than the session records |
 | `worktree-locked` | git holds the registration of the missing worktree as locked |
 | `repeated-loss` | the folder was already created again for this entry within 24 hours |
 | `add-failed` | `git worktree add` failed (not checked before: it is the attempt itself) |
 
 An orphaned session is left alone.
 
-**Only this worktree's registration.** git keeps the removed folder registered. The server removes that one registration (`git worktree remove <path>`) and then adds. It never runs `git worktree prune`, which would also drop the registration of every other folder that is away at that moment.
+**Only this worktree's registration.** git keeps the removed folder registered. The server removes that one registration (`git worktree remove <path>`) and then adds. It never runs `git worktree prune`, which would also drop the registration of every other folder that is away at that moment, and it uses no force option. Right before the removal the path is looked at once more (nothing is at it, the parent and the repository's main folder are `ok`), because `git worktree remove` deletes a folder that is there, ignored files included. A failed add whose folder was checked out all the same (a failing checkout hook) counts as created.
 
 **Limits.** One repair per entry in 24 hours. A failed add leaves no registration behind; the session stays paused by the server and the add is tried again after 1, 5, 15 and then every 60 minutes, without giving up. A resume that fails after the add is counted by the limit of "A session the server paused". These counts are in memory and a server restart clears them.
+
+**While it works.** The add and the set-up run while holding the session's lifecycle lock, so a resume or a delete of that session is answered busy until they end.
 
 **What is not brought back.** No file is copied, restored or guessed: what was not committed is gone.
 
@@ -347,7 +347,7 @@ An orphaned session is left alone.
 | `folder-recreated` | each time a folder was created again | The folder of config entry <key> (session <sessionId>) was lost and was created again from its branch. Changes that were not committed are lost. |
 | `folder-not-recreated` | once per entry and reason, until the folder is visible again | The folder of config entry <key> (session <sessionId>) was lost and could not be created again (<reason>). |
 
-When the server paused the session, `folder-not-recreated` adds "The session is paused by the server and is tried again." The affected session's own agent also gets one message with the `folder-recreated` sentence after the resume, without reply instructions.
+When the server paused the session, `folder-not-recreated` adds "The session is paused by the server and is tried again." The affected session's own agent also gets one message with the `folder-recreated` sentence after the resume, without reply instructions. When the set-up failed, both messages and the TODO end the sentence with "The repository's set-up failed." The agent's message is sent when the session is seen running, also when a person resumed it.
 
 | Kind (reason) | Title | What you can do |
 |---|---|---|
@@ -455,6 +455,9 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_child_link_not_updated` | warn | `key` (the child's), `sessionId`, `parentSessionId` | a child that exists was not pointed at its parent's new session |
 | `managed_session_resumed` | info | `key`, `sessionId`, `attempt` | a session the server paused was resumed |
 | `managed_session_resume_gave_up` | warn | `key`, `sessionId`, `attempts` | once, when nothing more is tried |
+| `managed_session_folder_recreated` | info | `key`, `sessionId` | a lost folder was added again |
+| `managed_session_folder_not_recreated` | warn | `key`, `sessionId`, `reason` (as in "A lost folder") | once per entry and reason, until the folder is visible again |
+| `managed_session_folders_all_away` | warn | `count` | each time every declared session's folder starts to be out of sight |
 | `managed_telling_failed` | warn | `key`, `kind`, `part` (`todo` or `message`), `errorName` or `reason` | the TODO could not be written, or the message was refused |
 | `managed_telling_no_recipient` | debug | `key`, `kind` | there is no session to send the message to |
 
@@ -504,7 +507,7 @@ PR 2 decisions:
 
 ## 10. Known limits
 
-- **A lost folder (in development):** uncommitted and ignored files are not recoverable. Terminals of the session end and start again, and the repository's pause and resume commands run. After a server restart between the pause and the resume, the pause command has run and the resume command does not, and the set-up may not have run. A session made by hand in the same folder is not paused: its processes stay on the removed folder until it is restarted. Not measured: a real CLI finding its conversation in the folder created again, and multi-user mode.
+- **A lost folder:** uncommitted and ignored files are not recoverable. Terminals of the session end and start again, and the repository's pause and resume commands run. After a server restart between the pause and the resume, the pause command has run and the resume command does not, and the set-up may not have run. A session made by hand in the same folder is not paused: its processes stay on the removed folder until it is restarted. Not measured: a real CLI finding its conversation in the folder created again, and multi-user mode.
 - **Trust the repository for the agent before using `prompts.onRestart`.** Once per repository, as the OS user that runs the sessions: open the agent of one of its worktrees (for example the first managed session's) and answer its trust dialog. The trust is kept for the repository's location, not per worktree, so every later worktree of that repository starts without the dialog; rely on the restart prompt only after that. A terminal agent that is waiting at its folder-trust dialog is not recognised as such: after the readiness time cap the restart prompt is typed into the dialog, which can answer it and exit the agent. The prompt then counts as delivered and is not sent again. The same holds for every notification typed into a terminal; tracked in Issue [#2244](https://github.com/ms2sato/agent-console/issues/2244).
 - **Duplicate YAML mapping keys are not rejected.** `Bun.YAML` keeps the later value of a repeated key, so a populated `repositories:` followed by a second `repositories: []` applies nothing for that section. Detecting it needs a parser that exposes duplicates, and a new dependency is out of scope for this PR; a line scan of the non-indented `key:` lines would find repeated top-level sections (block-scalar content is always indented), and nested duplicates would need a real parser. Recorded for a later PR.
 - **A dry run in multi-user mode can report a repository owned by another OS user as failed.** A real run adds the repository to the server's `safe.directory` list before Git reads it; a dry run is read-only and cannot, so Git may refuse the read. The real run is the authority.

@@ -124,7 +124,7 @@ The column `sessions.paused_origin` says who paused a paused session. It is writ
 |---|---|
 | `user` | a person: the REST pause route, and an ownership change a person asked for |
 | `agent` | the `pause_session` MCP tool |
-| `server` | the server's own decision: a start that cannot resume the session, a failed automatic resume at start, and the [session keeper](bootstrap-config.md#a-session-the-server-paused) |
+| `server` | the server's own decision: a start that cannot resume the session, a failed automatic resume at start, and the session keeper ([a stopped session with no pause](bootstrap-config.md#a-session-the-server-paused), [a lost folder](bootstrap-config.md#a-lost-folder)) |
 | null | not paused, or paused before the column existed. An unknown stored value reads as null |
 
 A resume that fails keeps the value the row had. If the row was not paused (the automatic resume at start), it is written as `server`. A pause made while a resume was failing keeps its own time and value.
@@ -193,7 +193,7 @@ A repository can configure a `pause_command` and a `resume_command` (columns on 
 | configure resume command | do: textarea "Resume Command (optional)", placeholder `docker compose start` | do: "Resume Command" row | not here (same) | do: `resumeCommand` | not here | do | -- |
 | run pause command | -- | -- | -- | not here (`update_repository` only edits the command text; see the MCP Surface subsection below for the separate `pause_session` tool, which runs it) | -- | -- (`POST /:id/pause` runs it) | do: on `pauseCommandResult.success === false` the failure is recorded on the session's stop task in `SessionStopTasksContext` (root) and a non-blocking failure dialog renders at the root over the current page; the normal navigation is unchanged (it does not wait for the dialog); success shows nothing |
 | run resume command | -- | -- | -- | not here (see `resume_session` below) | -- | -- (`POST /:id/resume` runs it) | do: the same root-level dialog on `resumeCommandResult.success === false`; every resume caller (session page, dashboard banner, sidebar) reports into the same slot; success shows nothing |
-| run resume command on a resume the server makes by itself (at start, or of a session it paused) | -- | -- | -- | -- | -- | -- | not here: a server restart resumes workers only; the resume command runs only on a user resume, after its pause command (owner, 2026-10-18). A pause the server makes runs no pause command |
+| run resume command on a resume the server makes by itself (at start, or of a session it paused) | -- | -- | -- | -- | -- | -- | not here: a server restart resumes workers only; the resume command runs only on a user resume, after its pause command (owner, 2026-10-18). A pause the server makes at start runs no pause command. The one exception is a [lost folder](bootstrap-config.md#a-lost-folder): the server pauses a running declared session as any pause does, pause command included, so its own resume runs the resume command |
 | run on server shutdown / restart | -- | -- | -- | -- | -- | not here: no pause call exists on that path; becomes a row when graceful shutdown lands | -- |
 
 Owner confirmation of the user-facing cells: owner-confirmed 2026-10-18.
@@ -201,7 +201,7 @@ Owner confirmation of the user-facing cells: owner-confirmed 2026-10-18.
 Implementation notes for the two decisions above:
 
 - **Where the failure is held.** The `session-paused` WebSocket frame reaches the client before the pause response, and the session page, which issued the request, unmounts when that frame arrives. State kept in the page or its dialog is therefore lost before the response carrying `pauseCommandResult` lands, so the failure lives at the root, where the pause task already lives.
-- **Resumes the server makes by itself.** `initialize()` calls `resumeSession(id, false)`, and `resumeSessionPausedByServer` passes `false` too, so the resume command is skipped there while workers are still resumed; the REST resume passes the default `true`.
+- **Resumes the server makes by itself.** `initialize()` calls `resumeSession(id, false)`, and `resumeSessionPausedByServer` passes `false` unless the caller paused a running session itself ([a lost folder](bootstrap-config.md#a-lost-folder)), so the resume command is skipped there while workers are still resumed; the REST resume passes the default `true`.
 
 #### MCP Surface
 
