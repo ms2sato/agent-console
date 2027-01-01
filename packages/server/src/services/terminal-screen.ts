@@ -79,13 +79,23 @@ export class TerminalScreen {
   }
 }
 
+/**
+ * The last {@link SCREEN_TAIL_ROWS} rows as lines of text. Rows that the
+ * terminal wrapped are joined into one line, and only a line's end is trimmed.
+ */
 function tailOf(terminal: Terminal): string {
   const buffer = terminal.buffer.active;
-  const rows: string[] = [];
+  const rows: { text: string; continuesPrevious: boolean }[] = [];
   for (let y = 0; y < buffer.length; y++) {
-    rows.push(buffer.getLine(y)?.translateToString(true).trimEnd() ?? '');
+    const row = buffer.getLine(y);
+    rows.push({ text: row?.translateToString(false) ?? '', continuesPrevious: row?.isWrapped ?? false });
   }
   let end = rows.length;
-  while (end > 0 && rows[end - 1] === '') end--;
-  return rows.slice(Math.max(0, end - SCREEN_TAIL_ROWS), end).join('\n');
+  while (end > 0 && rows[end - 1]!.text.trim() === '') end--;
+  const lines: string[] = [];
+  for (const { text, continuesPrevious } of rows.slice(Math.max(0, end - SCREEN_TAIL_ROWS), end)) {
+    if (continuesPrevious && lines.length > 0) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  return lines.map((line) => line.trimEnd()).join('\n');
 }

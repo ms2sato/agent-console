@@ -1625,7 +1625,7 @@ export class WorkerManager {
         worker.pendingCommand = undefined;
         this.settleReadinessInputs(worker);
         // After the detach: leaving `asking` must not find a terminal to type into.
-        worker.activityDetector?.processEnded();
+        this.endActivityDetection(worker, sessionId);
         worker.activityDetector = null;
         // This callback is a synchronous PTY event listener and cannot be
         // awaited by its caller; the next activation of this id waits instead.
@@ -2200,6 +2200,19 @@ export class WorkerManager {
     await this.deleteSecretFile(worker.id, token, 'Failed to delete MCP token file');
   }
 
+  /**
+   * Tell the detector that the terminal's process ended. It reports a state
+   * change to listeners; a listener that throws must not stop the exit or kill
+   * that is cleaning up after the process.
+   */
+  private endActivityDetection(worker: InternalAgentWorker, sessionId: string): void {
+    try {
+      worker.activityDetector?.processEnded();
+    } catch (err) {
+      logger.error({ sessionId, workerId: worker.id, err }, 'Activity state callback failed as the agent process ended');
+    }
+  }
+
   /** Delete a prompt or token file. Never throws: a failure is logged. */
   private async deleteSecretFile(workerId: string, file: WorkerSecretFile, failureMessage: string): Promise<void> {
     try {
@@ -2387,7 +2400,7 @@ export class WorkerManager {
 
       // Dispose activity detector for agent workers; the process has ended.
       if (worker.type === 'agent' && worker.activityDetector) {
-        worker.activityDetector.processEnded();
+        this.endActivityDetection(worker, sessionId);
       }
 
       // MCP token cleanup runs LAST (and only for agent workers). Deliberately
