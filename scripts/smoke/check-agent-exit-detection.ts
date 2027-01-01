@@ -773,14 +773,22 @@ ${extra}    repository: app
       sessionGaveUp,
     );
 
-    const listed = async () => ((await json('GET', '/api/sessions')) as { sessions: { id: string }[] }).sessions.map((s) => s.id);
-    const before = (await listed()).filter((id) => id !== handMade.sessionId).sort();
+    // There is no route that lists sessions: read their ids from the database.
+    const stored = (): string[] => {
+      const db = database();
+      try {
+        return db.query<{ id: string }, []>('SELECT id FROM sessions ORDER BY id').all().map((row) => row.id);
+      } finally {
+        db.close();
+      }
+    };
+    const all = stored();
+    check(all.includes(handMade.sessionId), 'control: the hand-made session is there');
+    const before = all.filter((id) => id !== handMade.sessionId);
     await json('DELETE', `/api/sessions/${handMade.sessionId}`);
     await Bun.sleep(STAYS_DOWN_MS);
-    check(JSON.stringify((await listed()).sort()) === JSON.stringify(before), '21: a deleted hand-made session stays deleted', {
-      before,
-      after: await listed(),
-    });
+    const after = stored();
+    check(JSON.stringify(after) === JSON.stringify(before), '21: a deleted hand-made session stays deleted', { before, after });
 
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;
