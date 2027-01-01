@@ -242,7 +242,7 @@ describe('inbound webhook action: repository orchestrators', () => {
   it('a paused target: exactly one inbound-event row whose params carry both paths, files present before and after the resume', async () => {
     const handler = registerOnCapturingQueue();
     const { session } = await designatedSession();
-    await sessionManager.pauseSession(session.id);
+    await sessionManager.pauseSession(session.id, 'user');
     const deliveries = watchDeliveries();
     const payload = payloadOf();
 
@@ -268,7 +268,7 @@ describe('inbound webhook action: repository orchestrators', () => {
   it('an embedded target: the same files and fields, addressed to its embedded-agent worker', async () => {
     const handler = registerOnCapturingQueue();
     const { session, worker } = await designatedSession('embedded');
-    await sessionManager.pauseSession(session.id);
+    await sessionManager.pauseSession(session.id, 'user');
     const deliveries = watchDeliveries();
     const payload = payloadOf();
 
@@ -467,7 +467,7 @@ describe('inbound webhook action: repository orchestrators', () => {
       const handler = registerOnCapturingQueue({ attachmentFetch: stubFetch, attachmentLimits: limits });
       const live = await designatedSession();
       const paused = await designatedSession();
-      await sessionManager.pauseSession(paused.session.id);
+      await sessionManager.pauseSession(paused.session.id, 'user');
       const deliveries = watchDeliveries();
       const payload = payloadOf('wh-att-2', BODY);
 

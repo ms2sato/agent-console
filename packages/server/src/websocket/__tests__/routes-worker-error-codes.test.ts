@@ -315,7 +315,7 @@ describe('Worker WebSocket connection error codes', () => {
     });
     const diffWorker = session.workers.find((w) => w.type === 'git-diff');
     expect(diffWorker).toBeDefined();
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -359,7 +359,7 @@ describe('Worker WebSocket connection error codes', () => {
     });
     const viewer = await sessionManager.createWorker(session.id, { type: 'file-viewer' });
     expect(viewer).not.toBeNull();
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -538,7 +538,7 @@ describe('Worker WebSocket connection error codes', () => {
       agentId: 'claude-code',
     });
     const agentWorker = session.workers.find((w) => w.type === 'agent')!;
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -594,7 +594,7 @@ describe('Worker WebSocket connection error codes', () => {
     const activate = spyOn(sessionManager, 'activateEmbeddedAgentWorker');
     const restore = spyOn(sessionManager, 'restoreWorker');
 
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }

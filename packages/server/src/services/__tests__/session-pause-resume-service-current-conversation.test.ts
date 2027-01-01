@@ -43,7 +43,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
         await kill(target, id);
       });
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(h.asked).toHaveLength(1);
       expect(h.asked[0]).toMatchObject({
@@ -72,7 +72,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
         h.answer = async () => ({ kind: 'unknown', reason, detail: '/home/alice/private' });
         const info = spyOn(rootLogger, 'info');
         try {
-          await manager.pauseSession(sessionId);
+          await manager.pauseSession(sessionId, 'user');
 
           expect(h.asked).toHaveLength(1);
           expect(await savedId(sessionId, workerId)).toBe(storedId);
@@ -89,7 +89,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       const { manager, sessionId, workerId, worker } = await setup();
       worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(await savedId(sessionId, workerId)).toBe(FRESH_START_SDK_SESSION_ID);
       expect(worker.sdkSessionId).toBe(FRESH_START_SDK_SESSION_ID);
@@ -97,7 +97,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       await manager.resumeSession(sessionId);
       await settled(manager, sessionId);
       agentWorker(manager, sessionId, workerId).sdkSessionId = 'stored-again';
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
       expect(await savedId(sessionId, workerId)).toBe(LIVE_ID);
     });
 
@@ -109,7 +109,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
         return known(LIVE_ID);
       };
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(h.asked).toHaveLength(1);
       expect(worker.sdkSessionId).toBe(storedId);
@@ -125,7 +125,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
         return known(LIVE_ID);
       };
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(h.asked).toHaveLength(1);
       expect(await savedId(sessionId, workerId)).toBe(storedId);
@@ -140,7 +140,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       h.answer = () => held.promise;
       const kill = spyOn(manager['workerManager'], 'killWorker');
 
-      const pause = manager.pauseSession(sessionId);
+      const pause = manager.pauseSession(sessionId, 'user');
       await until(() => h.asked.length === 2);
       expect(kill).not.toHaveBeenCalled();
       held.resolve(known(LIVE_ID));
@@ -159,7 +159,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       await settled(manager, sessionId);
       h.asked = [];
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(h.asked).toHaveLength(1);
     });
@@ -178,7 +178,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       });
       const { manager, sessionId, workerId, storedId } = await setup(reader);
 
-      expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+      expect((await manager.pauseSession(sessionId, 'user')).paused).toBe(true);
 
       expect(h.asked).toHaveLength(1);
       expect(await savedId(sessionId, workerId)).toBe(storedId);
@@ -199,7 +199,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
       broadcastToApp: () => {},
     });
 
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
 
     expect(events).toEqual(['asked', 'told']);
   });
@@ -207,7 +207,7 @@ describe('SessionPauseResumeService: the current conversation', () => {
   it('asks nothing at start, resume or server shutdown', async () => {
     const { manager, sessionId } = await setup();
     expect(h.asked).toHaveLength(0);
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
     expect(h.asked).toHaveLength(1);
     await manager.resumeSession(sessionId);
     await settled(manager, sessionId);

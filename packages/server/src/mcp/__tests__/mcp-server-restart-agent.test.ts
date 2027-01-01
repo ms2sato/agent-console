@@ -224,7 +224,7 @@ describe('restart_agent', () => {
   it('refuses a paused target', async () => {
     const { parent, child } = await family();
     const call = await mcp();
-    await h.manager.pauseSession(child.id);
+    await h.manager.pauseSession(child.id, 'user');
 
     await expectRefused(call, child.id, { sessionId: child.id, fromSessionId: parent.id }, PAUSED);
   });

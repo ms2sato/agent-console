@@ -47,7 +47,7 @@ Current UI uses inconsistent terminology:
 
 **Out of scope (for now):** pausing Quick Sessions
 - Quick Sessions continue to use Stop = Delete behavior; no operation pauses one
-- The one exception is a server start that does not resume the session, because it cannot see the folder or the server that owned the session ended during the start (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)): the session is saved as paused, listed in the sidebar with the other paused sessions, and resumed from there
+- The one exception is a server start that does not resume the session, because it cannot see the folder or the server that owned the session ended during the start (see [Server start when the folder is not visible](#server-start-when-the-folder-is-not-visible)): the session is saved as paused, listed in the sidebar with the other paused sessions, and resumed from there. A session of the bootstrap config that the server paused is also [resumed by the server itself](bootstrap-config.md#a-session-the-server-paused)
 
 ### Session States (Worktree Sessions)
 
@@ -99,7 +99,7 @@ Current UI uses inconsistent terminology:
 
 ### Database Schema
 
-No schema changes to sessions are required. Use existing `serverPid` field (the pause and resume commands add two columns to `repositories`, see [Pause and resume commands](#pause-and-resume-commands)):
+Whether a session is paused is read from the `serverPid` field. The `sessions` table also records when it was paused (`paused_at`) and by whom (`paused_origin`, see [Who paused a session](#who-paused-a-session)) (the pause and resume commands add two columns to `repositories`, see [Pause and resume commands](#pause-and-resume-commands)):
 
 ```typescript
 interface PersistedSession {
@@ -109,10 +109,25 @@ interface PersistedSession {
   title?: string;
   createdAt: string;
   serverPid: number | null;  // null = Paused, number = Active
+  pausedAt?: string;
+  pausedOrigin?: 'user' | 'agent' | 'server';
   workers: PersistedWorker[];
   // ...
 }
 ```
+
+#### Who paused a session
+
+The column `sessions.paused_origin` says who paused a paused session. It is written and cleared with `paused_at`; no row holds an origin without a pause time. It is stored only: no wire schema carries it. The pause an ownership conversion makes is recorded as the person's who started the conversion.
+
+| Value | Written by |
+|---|---|
+| `user` | a person: the REST pause route, and an ownership change a person asked for |
+| `agent` | the `pause_session` MCP tool |
+| `server` | the server's own decision: a start that cannot resume the session, a failed automatic resume at start, and the [session keeper](bootstrap-config.md#a-session-the-server-paused) |
+| null | not paused, or paused before the column existed. An unknown stored value reads as null |
+
+A resume that fails keeps the value the row had. If the row was not paused (the automatic resume at start), it is written as `server`. A pause made while a resume was failing keeps its own time and value.
 
 ### API Changes
 
@@ -164,7 +179,7 @@ The text of an unknown error while starting the terminal or saving the resumed s
 
 A repository can configure a `pause_command` and a `resume_command` (columns on `repositories`, edited beside the setup and cleanup commands). They are shell commands run through the same `executeHookCommand` as the setup and cleanup commands, with the same template variables (`WORKTREE_NUM`, `BRANCH`, `REPO`, `WORKTREE_PATH`). The motivating case is a worktree that started Docker containers: `docker compose stop` on pause and `docker compose start` on resume.
 
-- **Triggers.** `POST /api/sessions/:id/pause` and the authorized MCP `pause_session` tool (see the MCP Surface subsection below) are the two pause paths (there is no auto-pause); both call `sessionManager.pauseSession`, so that is where the pause command runs regardless of which path reached it. Every resume goes through `resumeSessionInternal`, so the resume command lives there rather than in the route, behind a `runResumeCommand` flag: true for a user resume, false for the auto-resume at server start. Server-only restarts leave containers running and run no pause command, so running the resume command there would start things twice; the skip is logged at INFO per session. A server restart does not run the pause command: sessions become hibernated through `serverPid` handling and no pause call exists on that path (it becomes a row of the table below when graceful shutdown lands).
+- **Triggers.** `POST /api/sessions/:id/pause` and the authorized MCP `pause_session` tool (see the MCP Surface subsection below) are the two pause requests (there is no auto-pause of a running session); both call `sessionManager.pauseSession`, so that is where the pause command runs regardless of which path reached it. Where the server itself records a stopped session as paused, it runs no pause command. Every resume goes through `resumeSessionInternal`, so the resume command lives there rather than in the route, behind a `runResumeCommand` flag: true for a user resume, false for the resumes the server makes by itself (the auto-resume at server start, and the resume of a declared session the server paused). Server-only restarts leave containers running and run no pause command, so running the resume command there would start things twice; the skip is logged at INFO per session. A server restart does not run the pause command: sessions become hibernated through `serverPid` handling and no pause call exists on that path (it becomes a row of the table below when graceful shutdown lands).
 - **Failure.** Pause and resume always complete. The command's result (`success`, `output`, `error`) is returned in the response and the client shows a non-blocking failure dialog; success shows nothing.
 - **Time box.** Unlike setup and cleanup, these two run under a time box: `serverConfig.SESSION_HOOK_COMMAND_TIMEOUT_MS`, default 60 s, overridable through the `SESSION_HOOK_COMMAND_TIMEOUT_MS` environment variable (a positive integer in milliseconds; anything else falls back to the default). A hanging command therefore cannot hang the pause request, which returns at the deadline on both branches. On a timeout the direct (single-user) branch signals the command's whole process tree as observed at the deadline (SIGTERM, then SIGKILL after a short grace), so a grandchild such as `sleep` does not outlive it; a process that re-parents itself or changes process group before the deadline can still escape. The elevated (multi-user) branch also returns at the deadline (the helper's cleanup, which waits for the pipes to close, finishes in the background), but the helper's own timeout kills only the spawned shell and leaves the same grandchild residue: that gap is tracked in [Issue #2203](https://github.com/ms2sato/agent-console/issues/2203). The time box therefore bounds a user-initiated resume only; the auto-resume at server start runs no command and cannot be stalled by one. Setup and cleanup keep their current no-timeout behaviour.
 - **Identity.** In multi-user mode the command runs as the session owner via `resolveSpawnUsername(session.createdBy, userRepository)`, the resolver resume already uses for its worker spawns (shared sessions: the shared account). Single-user mode spawns directly.
@@ -178,7 +193,7 @@ A repository can configure a `pause_command` and a `resume_command` (columns on 
 | configure resume command | do: textarea "Resume Command (optional)", placeholder `docker compose start` | do: "Resume Command" row | not here (same) | do: `resumeCommand` | not here | do | -- |
 | run pause command | -- | -- | -- | not here (`update_repository` only edits the command text; see the MCP Surface subsection below for the separate `pause_session` tool, which runs it) | -- | -- (`POST /:id/pause` runs it) | do: on `pauseCommandResult.success === false` the failure is recorded on the session's stop task in `SessionStopTasksContext` (root) and a non-blocking failure dialog renders at the root over the current page; the normal navigation is unchanged (it does not wait for the dialog); success shows nothing |
 | run resume command | -- | -- | -- | not here (see `resume_session` below) | -- | -- (`POST /:id/resume` runs it) | do: the same root-level dialog on `resumeCommandResult.success === false`; every resume caller (session page, dashboard banner, sidebar) reports into the same slot; success shows nothing |
-| run resume command on auto-resume at server start | -- | -- | -- | -- | -- | -- | not here: a server restart resumes workers only; the resume command runs only on a user resume, after its pause command (owner, 2026-10-18) |
+| run resume command on a resume the server makes by itself (at start, or of a session it paused) | -- | -- | -- | -- | -- | -- | not here: a server restart resumes workers only; the resume command runs only on a user resume, after its pause command (owner, 2026-10-18). A pause the server makes runs no pause command |
 | run on server shutdown / restart | -- | -- | -- | -- | -- | not here: no pause call exists on that path; becomes a row when graceful shutdown lands | -- |
 
 Owner confirmation of the user-facing cells: owner-confirmed 2026-10-18.
@@ -186,7 +201,7 @@ Owner confirmation of the user-facing cells: owner-confirmed 2026-10-18.
 Implementation notes for the two decisions above:
 
 - **Where the failure is held.** The `session-paused` WebSocket frame reaches the client before the pause response, and the session page, which issued the request, unmounts when that frame arrives. State kept in the page or its dialog is therefore lost before the response carrying `pauseCommandResult` lands, so the failure lives at the root, where the pause task already lives.
-- **Auto-resume at server start.** `initialize()` calls `resumeSession(id, false)`, so the resume command is skipped there while workers are still resumed; the REST resume passes the default `true`.
+- **Resumes the server makes by itself.** `initialize()` calls `resumeSession(id, false)`, and `resumeSessionPausedByServer` passes `false` too, so the resume command is skipped there while workers are still resumed; the REST resume passes the default `true`.
 
 #### MCP Surface
 
@@ -215,6 +230,7 @@ Rule 3's Orchestrator fallback exists because `parentSessionId` is fixed at crea
 
 | Target state at call time | `pause_session` | `resume_session` |
 |---|---|---|
+| declared in the bootstrap config (a [managed session](bootstrap-config.md#refusals-for-declared-sessions)), running or paused; the rows below are for other sessions | refused with the managed-session refusal; nothing changes | refused with the same text; nothing is started |
 | live, worktree | pauses; `changed: true` | `changed: false`, no resume command run, nothing activated |
 | live, pause in flight (`sessionManager.isPausing(id)` is true) | joins it; `changed: true` | error (the session is being paused); nothing is resumed. Call `resume_session` again once the pause has completed |
 | paused | `changed: false`, `pausedAt` from the row, no pause command run | resumes; `changed: true` |
@@ -328,10 +344,10 @@ A server start never deletes a session because its folder is not visible: an unm
 | Folder check at start | Row and output files | Processes | State after start |
 |---|---|---|---|
 | `ok` | do: kept (unchanged) | do: swept (unchanged) | resumed automatically (unchanged) |
-| `missing` | do: kept | do: swept, same calls | paused; resume by hand |
-| `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; resume by hand; code in the warning |
+| `missing` | do: kept | do: swept, same calls | paused; by hand, or by the server for a declared session |
+| `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; by hand, or by the server for a declared session; code in the warning |
 | already paused / orphaned | unchanged | unchanged | unchanged |
-| other live server | unchanged; if that server ends during the start: kept | unchanged; if it ends during the start: stored worker processes signalled and swept | unchanged; if it ends during the start: paused; resume by hand |
+| other live server | unchanged; if that server ends during the start: kept | unchanged; if it ends during the start: stored worker processes signalled and swept | unchanged; if it ends during the start: paused; by hand, or by the server for a declared session |
 
 The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. A session whose owner server ended during the start is saved the same way, whatever its folder check would say; its warning carries `reason: 'owner_server_ended'` and the session id. The pause command does not run and no notification is sent.
 

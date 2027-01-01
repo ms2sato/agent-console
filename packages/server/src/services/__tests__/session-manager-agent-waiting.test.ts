@@ -95,7 +95,7 @@ describe('SessionManager: the agent-waiting log', () => {
     ['the terminal exits', ({ pty }) => pty.simulateExit(1)],
     ['the worker is deleted', ({ session, workerId }) => h.manager.deleteWorker(session.id, workerId)],
     ['the worker is restarted', ({ session, workerId }) => h.manager.restartAgentWorker(session.id, workerId, 'fresh')],
-    ['the session is paused', ({ session }) => h.manager.pauseSession(session.id)],
+    ['the session is paused', ({ session }) => h.manager.pauseSession(session.id, 'user')],
     ['the session is deleted', ({ session }) => h.manager.deleteSession(session.id)],
     ['the session is force deleted', ({ session }) => h.manager.forceDeleteSession(session.id)],
   ];

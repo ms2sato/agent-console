@@ -563,7 +563,7 @@ describe('adopt_todo', () => {
     it("refuses an item of a PERSISTED (paused) session owned by another user, and the item stays where it was", async () => {
       const { owner, caller } = await ownerAndCaller();
       await seedAgentItem(owner, 'theirs', 'global');
-      await sessionManager.pauseSession(owner.sessionId);
+      await sessionManager.pauseSession(owner.sessionId, 'user');
       expect(sessionManager.getSession(owner.sessionId)).toBeUndefined();
       const headers = await enforceAs(caller);
 
@@ -658,7 +658,7 @@ describe('adopt_todo', () => {
       );
       const successor = { sessionId: successorSession.id, workerId: successorSession.workers.find((w) => w.type === 'agent')!.id, userId: predecessor.userId };
       await seedAgentItem(predecessor, 'handoff', 'global');
-      await sessionManager.pauseSession(predecessor.sessionId);
+      await sessionManager.pauseSession(predecessor.sessionId, 'user');
       const headers = await enforceAs(successor);
 
       const response = await adoptViaTool({ id: 'handoff' }, headers);

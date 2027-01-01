@@ -292,7 +292,7 @@ describe('queueConversionMessage and the hold of the completion message', () => 
   it('stores a row that the resume recognises as the conversion message and holds', async () => {
     const session = await createSession();
     const workerId = workerOfType(session, 'agent').id;
-    await h.manager.pauseSession(session.id);
+    await h.manager.pauseSession(session.id, 'user');
     const messages = new InterSessionMessageService();
 
     await queueConversionMessage(

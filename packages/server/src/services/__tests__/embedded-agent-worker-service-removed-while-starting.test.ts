@@ -457,7 +457,7 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
         throw new Error('save failed');
       });
     }
-    const paused = await settled(h.manager.pauseSession(sessionId));
+    const paused = await settled(h.manager.pauseSession(sessionId, 'user'));
     held.release();
 
     expect(paused instanceof Error).toBe(fails);
@@ -712,7 +712,7 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
   // Reach: fails without the `unsentToken` record and without the token revoke in the stop.
   it('stays paused, without waiting, for a pause before init', async () => {
     const { sessionId, held, start } = await heldBeforeInit();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
 
     expect(alive.size).toBe(0);
     expect(validTokens()).toEqual([]);
@@ -760,7 +760,7 @@ describe('EmbeddedAgentWorkerService: a start whose worker is removed', () => {
 
   // Control: the session's own refusals keep their errors. Passes with and without the worker checks.
   it.each([
-    ['pause', (id: string) => h.manager.pauseSession(id), SessionPausingError],
+    ['pause', (id: string) => h.manager.pauseSession(id, 'user'), SessionPausingError],
     ['deletion', (id: string) => h.manager.deleteSession(id), SessionDeletingError],
   ] as const)('keeps the session %s answer for a held start', async (_name, end, expected) => {
     const { sessionId, workerId } = await embeddedWorker();

@@ -32,7 +32,7 @@ describe('SessionManager: the current conversation', () => {
       spyOn(manager, 'getWorkerRepositoryEnvVars').mockImplementation(never);
       const info = spyOn(rootLogger, 'info');
       try {
-        expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+        expect((await manager.pauseSession(sessionId, 'user')).paused).toBe(true);
 
         const lines = info.mock.calls.map((call) => call[0] as object).filter((fields): boolean => 'reason' in fields);
         expect(lines).toEqual([{ sessionId, workerId, reason: 'unreadable' }]);
@@ -82,7 +82,7 @@ describe('SessionManager: the current conversation', () => {
       await manager.restartAgentWorker(sessionId, workerId, 'continue');
       await settled(manager, sessionId);
       lookups.mockClear();
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       expect(lookups).not.toHaveBeenCalled();
       expect(h.asked).toHaveLength(0);
@@ -122,7 +122,7 @@ const { manager, sessionId } = await setup(undefined, 'user-prev');
           locationPath: '/test/path',
         }),
         isSessionLive: (id) => manager.getSession(id) !== undefined,
-        pauseSession: (id, options) => manager.pauseSession(id, undefined, options),
+        pauseSession: (id, options) => manager.pauseSession(id, 'user', undefined, options),
         resumeSession: (id) => manager.resumeSessionAsConversionContinuation(id),
         acquireLifecycleLock: (id) => manager.acquireSessionLifecycleLock(id),
         releaseLifecycleLock: (id) => manager.releaseSessionLifecycleLock(id),

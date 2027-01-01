@@ -349,7 +349,7 @@ describe('Sessions API - Pause/Resume', () => {
 
     it('resume omits the result key when no command ran', async () => {
       const session = await createWorktreeSession();
-      await sessionManager.pauseSession(session.id);
+      await sessionManager.pauseSession(session.id, 'user');
 
       const res = await app.request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
 
@@ -375,7 +375,7 @@ describe('Sessions API - Pause/Resume', () => {
         worktreeId: 'feature-branch',
         agentId,
       });
-      await sessionManager.pauseSession(session.id);
+      await sessionManager.pauseSession(session.id, 'user');
       return session.id;
     }
 
@@ -385,6 +385,25 @@ describe('Sessions API - Pause/Resume', () => {
     }
 
     const resume = (sessionId: string) => app.request(`/api/sessions/${sessionId}/resume`, { method: 'POST' });
+
+    it('the pause route stores the pause as a person\'s', async () => {
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      const spy = spyOn(sessionManager, 'pauseSession');
+      try {
+        const res = await app.request(`/api/sessions/${session.id}/pause`, { method: 'POST' });
+
+        expect(res.status).toBe(200);
+        expect(spy.mock.calls[0]).toEqual([session.id, 'user']);
+      } finally {
+        spy.mockRestore();
+      }
+    });
 
     it('answers a refused agent command with the status and body that creating a session gives', async () => {
       // The refused value is in the continue template only, so creation succeeds.
@@ -675,7 +694,7 @@ describe('Sessions API - Pause/Resume', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await heldManager.pauseSession(session.id);
+      await heldManager.pauseSession(session.id, 'user');
       const resuming = heldApp.request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
       for (let i = 0; i < 400 && executeHookCommand.mock.calls.length === 0; i++) {
         await new Promise((resolve) => setTimeout(resolve, 5));
@@ -720,7 +739,7 @@ describe('Sessions API - Pause/Resume', () => {
       });
       const sessionId = session.id;
 
-      await sessionManager.pauseSession(sessionId);
+      await sessionManager.pauseSession(sessionId, 'user');
 
       // Verify session is not in memory
       expect(sessionManager.getSession(sessionId)).toBeUndefined();
@@ -784,7 +803,7 @@ describe('Sessions API - Pause/Resume', () => {
           worktreeId: 'feature-branch',
           agentId: 'claude-code',
         });
-        await manager.pauseSession(session.id);
+        await manager.pauseSession(session.id, 'user');
         const before = await manager.getSessionRepository().findById(session.id);
         current = folder;
 

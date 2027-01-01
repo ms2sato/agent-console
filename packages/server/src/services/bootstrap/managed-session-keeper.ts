@@ -95,6 +95,7 @@ export type KeeperTrouble = { key: string } & (
   | { kind: 'session-not-created'; previousSessionId?: string }
   | { kind: 'session-still-missing'; previousSessionId?: string }
   | { kind: 'child-link'; sessionId: string; parentSessionId: string }
+  | { kind: 'session-not-resumed'; sessionId: string }
   | { kind: 'startup-question'; sessionId: string; workerId: string }
 );
 

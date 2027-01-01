@@ -550,7 +550,8 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
     await migrateToV43(db);
 
     const rowsAfter = await db.selectFrom('sessions').selectAll().orderBy('id').execute();
-    expect(rowsAfter).toEqual(rowsBefore);
+    // v43 has no later columns, so the rows are compared as they are.
+    expect<unknown>(rowsAfter).toEqual(rowsBefore);
 
     await db.destroy();
   });

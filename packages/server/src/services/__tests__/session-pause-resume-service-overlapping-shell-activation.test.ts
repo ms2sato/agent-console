@@ -20,7 +20,7 @@ import {
 async function pausedSessionWithShell() {
   const session = await createSession({ createdBy: h.ownerId });
   const workerId = await addStoppedShell(session.id);
-  await h.manager.pauseSession(session.id);
+  await h.manager.pauseSession(session.id, 'user');
   return { sessionId: session.id, workerId };
 }
 

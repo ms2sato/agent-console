@@ -147,6 +147,12 @@ describe('createManagedSessionTelling', () => {
       'The session of config entry watch (session s-watch) could not be confirmed to report to session p2; its reports may not arrive.',
       'tell the session to report to session p2, or restart the server, which links it again if the session it still names no longer exists.',
     ],
+    [
+      { kind: 'session-not-resumed', key: 'watch', sessionId: 's-watch' },
+      'A paused session of the bootstrap config is not resumed',
+      'The session of config entry watch (session s-watch) is paused by the server and could not be resumed after repeated attempts; the server does not try again.',
+      'see in the server log why the resume fails, then resume the session in the UI, or restart the server.',
+    ],
   ];
 
   it.each(TEXTS)('%o has its title, sentence and advice', async (trouble, title, sentence, advice) => {

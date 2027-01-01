@@ -260,6 +260,19 @@ describe('AppContext', () => {
       expect(state.recipient('session-1')).toBe('worker-1');
     });
 
+    it('has a conversion pause a session as a person does', async () => {
+      appContext = await createTestContext();
+      // Reads the wiring: the public conversion needs a shared account and a second OS user.
+      const { deps } = appContext.sessionOwnershipConversionService as unknown as {
+        deps: { pauseSession: (sessionId: string) => Promise<{ paused: boolean }> };
+      };
+      const pause = spyOn(appContext.sessionManager, 'pauseSession');
+
+      await deps.pauseSession('session-1');
+
+      expect(pause.mock.calls[0]?.slice(0, 2)).toEqual(['session-1', 'user']);
+    });
+
     it('should use in-memory database for isolation', async () => {
       appContext = await createTestContext();
 
@@ -313,6 +326,7 @@ describe('AppContext', () => {
         saveAll: async () => {},
         delete: async () => {},
         update: async () => false,
+        restorePause: async () => false,
         findSessionRefsByRepositoryId: async () => [],
       };
 
@@ -769,7 +783,7 @@ describe('AppContext', () => {
         onTrueMessage: 'done',
       });
 
-      await sessionManager.pauseSession('sched-session');
+      await sessionManager.pauseSession('sched-session', 'user');
 
       expect(timerManager.listTimers('sched-session')[0]?.suspendedAt).toBeDefined();
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('suspended');

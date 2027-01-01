@@ -87,6 +87,7 @@ describe('resume_session: the paused target does not come back', () => {
       sessionManager,
       repositoryManager: repositoryManager as McpDependencies['repositoryManager'],
       mcpAuthMode: 'off',
+      isManagedSession: () => false,
     } as Partial<McpDependencies> as McpDependencies);
     const mcpSessionId = await initializeMcp(app);
     return callTool(app, mcpSessionId, 'resume_session', { sessionId: childId, fromSessionId: parentId }, 2);
@@ -107,7 +108,7 @@ describe('resume_session: the paused target does not come back', () => {
     it(`answers an error result with the ${folder.outcome} sentence`, async () => {
       const parentId = await createSession('main');
       const childId = await createSession('feature', parentId);
-      await sessionManager.pauseSession(childId);
+      await sessionManager.pauseSession(childId, 'user');
       folderCheck = folder;
 
       const response = await resumeAsParent(parentId, childId);
@@ -127,7 +128,7 @@ describe('resume_session: the paused target does not come back', () => {
     });
     const parentId = await createSession('main');
     const childId = await createSession('feature', parentId, agent.id);
-    await sessionManager.pauseSession(childId);
+    await sessionManager.pauseSession(childId, 'user');
 
     const response = await resumeAsParent(parentId, childId);
 
@@ -141,7 +142,7 @@ describe('resume_session: the paused target does not come back', () => {
   it('answers an error result with the fixed text when the terminal cannot start', async () => {
     const parentId = await createSession('main');
     const childId = await createSession('feature', parentId);
-    await sessionManager.pauseSession(childId);
+    await sessionManager.pauseSession(childId, 'user');
     ptyFactory.spawn.mockImplementationOnce(() => {
       throw new Error('spawn failed at /secret/path');
     });

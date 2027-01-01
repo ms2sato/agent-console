@@ -47,6 +47,7 @@ describe('SqliteSessionRepository', () => {
       .addColumn('repository_id', 'text')
       .addColumn('worktree_id', 'text')
       .addColumn('paused_at', 'text')
+      .addColumn('paused_origin', 'text')
       .addColumn('parent_session_id', 'text')
       .addColumn('parent_worker_id', 'text')
       .addColumn('created_by', 'text')
@@ -1956,7 +1957,7 @@ describe('SqliteSessionRepository', () => {
       const pausedAt = '2025-06-15T12:00:00.000Z';
       const result = await repository.update('update-paused-test', {
         serverPid: null,
-        pausedAt,
+        pause: { pausedAt, origin: 'user' },
       });
 
       expect(result).toBe(true);
@@ -1966,6 +1967,55 @@ describe('SqliteSessionRepository', () => {
       // Mapper converts SQL null to undefined for serverPid
       expect(found?.serverPid).toBeUndefined();
       expect(found?.pausedAt).toBe(pausedAt);
+    });
+
+    for (const [name, stored, found, kept] of [
+      ['a row with no pause, none found', undefined, null, false],
+      ['a row with no pause, one found', undefined, '2025-01-01T00:00:00.000Z', false],
+      ['a row that still holds the pause found', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z', false],
+      ['a row paused anew, another found', '2025-02-02T00:00:00.000Z', '2025-01-01T00:00:00.000Z', true],
+      ['a row paused anew, none found', '2025-02-02T00:00:00.000Z', null, true],
+    ] as const) {
+      it(`restorePause on ${name} ${kept ? 'keeps that pause' : 'writes the pause'}`, async () => {
+        await repository.save(
+          buildPersistedQuickSession({
+            id: 'restored',
+            serverPid: 4242,
+            ...(stored && { pausedAt: stored, pausedOrigin: 'user' as const }),
+          }),
+        );
+        const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+        expect(await repository.restorePause('restored', found, pause)).toBe(true);
+
+        const row = await repository.findById('restored');
+        expect(row?.serverPid).toBeUndefined();
+        expect([row?.pausedAt, row?.pausedOrigin]).toEqual(
+          kept ? [stored, 'user'] : [pause.pausedAt, pause.origin],
+        );
+      });
+    }
+
+    it('restorePause answers false for a session that is not there', async () => {
+      const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+      expect(await repository.restorePause('non-existent', null, pause)).toBe(false);
+    });
+
+    it('stores no origin without a pause time, on save and on a cleared pause', async () => {
+      const originOf = async (id: string) =>
+        (await db.selectFrom('sessions').select(['paused_at', 'paused_origin']).where('id', '=', id).executeTakeFirstOrThrow());
+      await repository.save(buildPersistedQuickSession({ id: 'stray', pausedOrigin: 'server' }));
+      expect(await originOf('stray')).toEqual({ paused_at: null, paused_origin: null });
+
+      await repository.update('stray', { pause: { pausedAt: '2025-01-01T00:00:00.000Z', origin: 'user' } });
+      expect(await originOf('stray')).toEqual({ paused_at: '2025-01-01T00:00:00.000Z', paused_origin: 'user' });
+      await repository.save(buildPersistedQuickSession({ id: 'stray' }));
+      expect(await originOf('stray')).toEqual({ paused_at: null, paused_origin: null });
+
+      await repository.update('stray', { pause: { pausedAt: '2025-01-01T00:00:00.000Z', origin: 'server' } });
+      await repository.update('stray', { pause: null });
+      expect(await originOf('stray')).toEqual({ paused_at: null, paused_origin: null });
     });
 
     it('should clear pausedAt when set to null', async () => {
@@ -1984,7 +2034,7 @@ describe('SqliteSessionRepository', () => {
       // Clear pausedAt by setting to null
       const result = await repository.update('clear-paused-test', {
         serverPid: process.pid,
-        pausedAt: null,
+        pause: null,
       });
 
       expect(result).toBe(true);
@@ -1998,7 +2048,7 @@ describe('SqliteSessionRepository', () => {
     it('should return false if session not found', async () => {
       const result = await repository.update('non-existent', {
         serverPid: null,
-        pausedAt: '2025-06-15T12:00:00.000Z',
+        pause: { pausedAt: '2025-06-15T12:00:00.000Z', origin: 'user' },
       });
 
       expect(result).toBe(false);
@@ -2016,7 +2066,7 @@ describe('SqliteSessionRepository', () => {
         initialPrompt: 'Full Update Prompt',
         locationPath: '/full/update/path',
         worktreeId: 'full-update-worktree',
-        pausedAt: '2025-01-01T00:00:00.000Z',
+        pause: { pausedAt: '2025-01-01T00:00:00.000Z', origin: 'server' },
         recoveryState: 'orphaned',
         orphanedAt: 1700000000000,
         orphanedReason: 'full_update_test',
@@ -2036,9 +2086,12 @@ describe('SqliteSessionRepository', () => {
       // narrowing to that one concrete union member is a legitimate
       // single-step assertion (no `unknown` bridge needed).
       const reloadedWorktreeSession = reloaded as PersistedWorktreeSession;
-      for (const key of Object.keys(FULL_UPDATE) as Array<keyof typeof FULL_UPDATE>) {
-        expect(reloadedWorktreeSession[key]).toBe(FULL_UPDATE[key]);
+      const { pause, ...plain } = FULL_UPDATE;
+      for (const key of Object.keys(plain) as Array<keyof typeof plain>) {
+        expect(reloadedWorktreeSession[key]).toBe(plain[key]);
       }
+      expect(reloadedWorktreeSession.pausedAt).toBe(pause.pausedAt);
+      expect(reloadedWorktreeSession.pausedOrigin).toBe(pause.origin);
     });
   });
 

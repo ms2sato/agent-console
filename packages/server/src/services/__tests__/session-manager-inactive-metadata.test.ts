@@ -99,7 +99,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       agentId: 'claude-code',
       title: 'old title',
     });
-    expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
+    expect(await manager.pauseSession(session.id, 'user')).toEqual({ paused: true });
     return { manager, sessionId: session.id };
   }
 
@@ -229,7 +229,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
 
       expect(await manager.resumeSession(sessionId)).not.toBeNull();
       const save = holdReturnOfPauseSave();
-      const pausing = manager.pauseSession(sessionId);
+      const pausing = manager.pauseSession(sessionId, 'user');
       await save.committed;
       const pausedAt = (await sessionRow(sessionId))?.paused_at;
       expect(pausedAt).toBeString();

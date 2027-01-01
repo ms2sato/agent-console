@@ -234,7 +234,7 @@ export const workerOfType = (session: { workers: Worker[] }, type: Worker['type'
 export async function resumed(options: { createdBy?: string; emit?: boolean; before?: (pty: MockPty) => void } = {}) {
   const session = await createSession({ createdBy: options.createdBy });
   const workerId = workerOfType(session, 'agent').id;
-  await h.manager.pauseSession(session.id);
+  await h.manager.pauseSession(session.id, 'user');
   await h.manager.deliverWorkerNotification(session.id, workerId, conversionParams(), { sourceId: '/messages/conversion.md' });
   await h.manager.resumeSession(session.id);
   const pty = ptyOf(session.id, workerId);

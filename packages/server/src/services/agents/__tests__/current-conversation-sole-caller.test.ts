@@ -29,7 +29,7 @@ describe('readLiveConversation callers', () => {
     const files = await readServerSourceFiles(['app-context.ts']);
 
     expect(files.find((file) => file.path === 'app-context.ts')!.text).toContain(
-      'sessionManager.pauseSession(sessionId, undefined, options)',
+      "sessionManager.pauseSession(sessionId, 'user', undefined, options)",
     );
   });
 

@@ -7,7 +7,7 @@
 import { promises as fsPromises } from 'fs';
 import * as crypto from 'crypto';
 import type { Kysely } from 'kysely';
-import type { PersistedSession } from './persisted-types.js';
+import type { PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
 import { createLogger } from '../lib/logger.js';
@@ -54,6 +54,11 @@ async function safeRead<T>(filePath: string, defaultValue: T): Promise<T> {
   return defaultValue;
 }
 
+/** No stored session holds an origin without a pause time. */
+function withoutStrayOrigin(session: PersistedSession): PersistedSession {
+  return session.pausedAt ? session : { ...session, pausedOrigin: undefined };
+}
+
 /**
  * JSON file-based implementation of SessionRepository.
  * Stores sessions as a JSON array in a single file.
@@ -80,23 +85,42 @@ export class JsonSessionRepository implements SessionRepository {
     const sessions = await this.findAll();
     const index = sessions.findIndex((s) => s.id === session.id);
 
+    const stored = withoutStrayOrigin(session);
     if (index >= 0) {
-      sessions[index] = session;
+      sessions[index] = stored;
     } else {
-      sessions.push(session);
+      sessions.push(stored);
     }
 
     await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
   }
 
   async saveAll(sessions: PersistedSession[], _executor?: Kysely<Database>): Promise<void> {
-    await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
+    await atomicWrite(this.filePath, JSON.stringify(sessions.map(withoutStrayOrigin), null, 2));
   }
 
   async delete(id: string, _executor?: Kysely<Database>): Promise<void> {
     const sessions = await this.findAll();
     const filtered = sessions.filter((s) => s.id !== id);
     await atomicWrite(this.filePath, JSON.stringify(filtered, null, 2));
+  }
+
+  // A JSON file has no conditional write: the comparison and the write use one
+  // read of the file, as every write of this repository does.
+  async restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean> {
+    const sessions = await this.findAll();
+    const index = sessions.findIndex((s) => s.id === id);
+    if (index < 0) return false;
+
+    const row = sessions[index];
+    const restorable = !row.pausedAt || row.pausedAt === foundPausedAt;
+    sessions[index] = {
+      ...row,
+      serverPid: undefined,
+      ...(restorable && { pausedAt: pause.pausedAt, pausedOrigin: pause.origin ?? undefined }),
+    };
+    await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
+    return true;
   }
 
   async update(id: string, updates: SessionUpdateFields): Promise<boolean> {
@@ -127,8 +151,9 @@ export class JsonSessionRepository implements SessionRepository {
     if (updates.worktreeId !== undefined && existing.type === 'worktree') {
       (updated as typeof existing).worktreeId = updates.worktreeId;
     }
-    if (updates.pausedAt !== undefined) {
-      updated.pausedAt = updates.pausedAt ?? undefined;
+    if (updates.pause !== undefined) {
+      updated.pausedAt = updates.pause?.pausedAt;
+      updated.pausedOrigin = updates.pause?.origin ?? undefined;
     }
     if (updates.recoveryState !== undefined) {
       updated.recoveryState = updates.recoveryState;

@@ -25,6 +25,7 @@ const TODO_TITLES: Record<TodoKindOfTrouble, string> = {
   'session-not-created': 'A deleted session of the bootstrap config is not created again',
   'session-still-missing': 'A session of the bootstrap config is still missing',
   'child-link': 'A child session may not report to its parent',
+  'session-not-resumed': 'A paused session of the bootstrap config is not resumed',
 };
 
 type TroubleOf<K extends KeeperTrouble['kind']> = Extract<KeeperTrouble, { kind: K }>;
@@ -51,6 +52,8 @@ function adviceOf(trouble: Exclude<KeeperTrouble, { kind: 'startup-question' }>)
       return 'look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered.';
     case 'child-link':
       return `tell the session to report to session ${trouble.parentSessionId}, or restart the server, which links it again if the session it still names no longer exists.`;
+    case 'session-not-resumed':
+      return 'see in the server log why the resume fails, then resume the session in the UI, or restart the server.';
     default: {
       const _exhaustive: never = trouble;
       throw new Error(`Unhandled trouble: ${JSON.stringify(_exhaustive)}`);
@@ -87,6 +90,7 @@ function affectedSessionId(trouble: KeeperTrouble): string | undefined {
     case 'worker-not-created':
     case 'child-link':
     case 'startup-question':
+    case 'session-not-resumed':
       return trouble.sessionId;
     default: {
       const _exhaustive: never = trouble;
@@ -116,6 +120,8 @@ function sentenceOf(trouble: KeeperTrouble): string {
       return `The session of config entry ${key} has been missing for 20 minutes and could not be created yet; the server keeps trying.`;
     case 'child-link':
       return `The session of config entry ${key} (session ${trouble.sessionId}) could not be confirmed to report to session ${trouble.parentSessionId}; its reports may not arrive.`;
+    case 'session-not-resumed':
+      return `The session of config entry ${key} (session ${trouble.sessionId}) is paused by the server and could not be resumed after repeated attempts; the server does not try again.`;
     case 'startup-question':
       return `The agent of config entry ${key} (session ${trouble.sessionId}, worker ${trouble.workerId}) has been waiting for more than a minute at a question it asks on start-up.`;
     default: {

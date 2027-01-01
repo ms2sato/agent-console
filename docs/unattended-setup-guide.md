@@ -127,10 +127,12 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "managed_session_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered |
 | `event: "managed_child_message_failed"` | A child session was linked to its parent's new session but could not be told |
 | `event: "managed_child_link_not_updated"` | A child session still names another parent than its parent's new session; its reports may not arrive |
-| `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
+| `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible. The server resumes a session of the config itself once the folder is visible again (within about a minute) |
+| `event: "managed_session_resumed"` | The server resumed a session of the config that it had paused |
+| `event: "managed_session_resume_gave_up"` | It stays paused: three resumes in a row failed. Resume it in the UI, or restart the server |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
-`close_session`, `remove_worktree` and `pause_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as for about a minute after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file, restart the server (which reads the file only at start-up), **and then** delete or pause it in the UI.
+`close_session`, `remove_worktree`, `pause_session` and `resume_session` refuse a session that the config declares once the start-up session pass has returned, while the REST routes are unchanged and do not tell an agent from a person (where else the refusal does not hold, such as for about a minute after a failed read in that pass: [known limits](design/bootstrap-config.md#10-known-limits)). A person still can, in the UI. To stop one for good, remove it from the config file, restart the server (which reads the file only at start-up), **and then** delete or pause it in the UI.
 
 The log does not show an agent that runs without getting anywhere. For a job that repeats, let the agent send a sign to a place outside the server each time it has finished, and raise an alarm when the sign stays away.
 
@@ -150,7 +152,7 @@ The full list is in [the design](design/session-worker-design.md#restarting-one-
 - Stop the server normally whenever you can.
 - Take a copy of the data directory while the server is stopped and no other program has its database open, and copy all of it (`data.db` may have `-wal`, `-shm` or `-journal` files beside it). To put a copy back, the same applies, and side files left from before must go first: [restoring a backup](multi-user-setup-guide.md#restoring-a-backup).
 - While the server is stopped, do not open its database under another account, not even to read: that can leave files the server cannot write, and it then does not start ([other processes](multi-user-setup-guide.md#other-processes)).
-- Keep the worktrees and the data directory together. A session whose folder is not visible at start is paused, not deleted; attach the folder and resume it.
+- Keep the worktrees and the data directory together. A session whose folder is not visible at start is paused, not deleted; attach the folder and resume it. A session of the config is resumed by the server once the folder is visible; one that a person or an agent paused stays paused.
 - After starting from a copy in a new container or on a new machine, process ids stored in the copy are ignored.
 - When the server gives up on a session of the config, cannot create one for 20 minutes, or an agent waits at a start-up question, look in the TODO list; the parent session, or an Orchestrator session of the repository, gets one message too ([what is told](design/bootstrap-config.md#telling-a-person)). Nothing leaves the server.
 

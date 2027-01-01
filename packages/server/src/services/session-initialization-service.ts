@@ -61,9 +61,15 @@ function storedPidsAreStale(world: RunWorld): boolean {
   return world === 'different' || world === 'no-record';
 }
 
-/** `session` as saved by a start that does not resume it: paused, holding no process ids. */
+/** `session` as saved by a start that does not resume it: paused by the server, holding no process ids. */
 function asPausedAtStart(session: PersistedSession): PersistedSession {
-  return { ...session, serverPid: null, pausedAt: new Date().toISOString(), workers: session.workers.map(withoutPid) };
+  return {
+    ...session,
+    serverPid: null,
+    pausedAt: new Date().toISOString(),
+    pausedOrigin: 'server',
+    workers: session.workers.map(withoutPid),
+  };
 }
 
 interface SessionInitializationDeps {

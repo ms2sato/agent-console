@@ -57,12 +57,20 @@
  *  24. an entry whose repository is not registered is told by a TODO once it has
  *      been without a session for the (shortened) time.
  *
+ * Last, the server is stopped, one managed session's folder is moved aside and
+ * the server is started again:
+ *  25. a session a person paused before the stop is stored as paused by them;
+ *  26. the session without its folder is paused by the server and stays so;
+ *  27. its agent runs again once the folder is moved back;
+ *  28. the session a person paused stays paused;
+ *  29. one `managed_session_resumed` line is logged.
+ *
  * The scratch directory is left in place; its path is printed.
  *
  * Exit: 0 all passed, 1 a check failed, 2 the smoke could not run.
  */
 import './_env.js';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -860,6 +868,60 @@ ${extra}    repository: app
     await Bun.sleep(STAYS_DOWN_MS);
     const after = stored();
     check(JSON.stringify(after) === JSON.stringify(before), '21: a deleted hand-made session stays deleted', { before, after });
+
+    console.log('==> a server start finds a managed session with its folder away');
+    /** The stored row, whichever columns this server's schema has. */
+    const rowOf = ({ sessionId }: Target) => {
+      const db = database();
+      try {
+        return db
+          .query<{ location_path: string; paused_at: string | null; paused_origin?: string | null }, [string]>(
+            'SELECT * FROM sessions WHERE id = ?',
+          )
+          .get(sessionId)!;
+      } finally {
+        db.close();
+      }
+    };
+    const pausedAs = (target: Target, origin: string) => {
+      const row = rowOf(target);
+      return row.paused_at !== null && row.paused_origin === origin;
+    };
+    await json('POST', `/api/sessions/${typed.sessionId}/pause`);
+    check(pausedAs(typed, 'user'), "25: a person's pause is stored as theirs", rowOf(typed));
+    const folder = rowOf(watch).location_path;
+    server.kill('SIGTERM');
+    await server.exited;
+    server = undefined;
+    // Moved aside, not removed: it comes back below.
+    renameSync(folder, `${folder}.away`);
+    const resumeLog = path.join(root, 'server-resume.log');
+    server = Bun.spawn({
+      cmd: ['bun', fileURLToPath(import.meta.url), SERVE_FLAG],
+      cwd: REPO_ROOT,
+      env: { ...childEnv, LOG_LEVEL: 'info', AGENT_CONSOLE_BOOTSTRAP_FILE: configPath },
+      stdout: Bun.file(resumeLog),
+      stderr: Bun.file(path.join(root, 'server-resume.err.log')),
+    });
+    await waitFor('the server', () => fetch(`${baseUrl}/health`).then((r) => r.ok, () => false), 30_000);
+    await waitFor('the bootstrap session pass', () => readFileSync(resumeLog, 'utf-8').includes('Bootstrap: sessions report'), 60_000);
+    await Bun.sleep(STAYS_DOWN_MS);
+    check(pausedAs(watch, 'server'), "26: it is paused, by the server, and stays so while its folder is away", rowOf(watch));
+
+    renameSync(`${folder}.away`, folder);
+    const resumed = await within(
+      async () => rowOf(watch).paused_at === null && (await activated(watch)) === true,
+      30_000,
+    );
+    check(resumed, '27: its agent runs again once the folder is back', rowOf(watch));
+    await Bun.sleep(STAYS_DOWN_MS);
+    check(pausedAs(typed, 'user'), '28: the session a person paused stays paused', rowOf(typed));
+    const resumedLines = logEntriesWithEvent(readFileSync(resumeLog, 'utf-8'), 'managed_session_resumed');
+    check(
+      resumedLines.length === 1 && resumedLines[0]!.sessionId === watch.sessionId && resumedLines[0]!.key === 'watch',
+      '29: one managed_session_resumed line',
+      resumedLines.map(({ key, attempt }) => ({ key, attempt })),
+    );
 
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;

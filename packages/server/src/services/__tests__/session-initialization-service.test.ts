@@ -272,6 +272,7 @@ describe('SessionInitializationService', () => {
       const saved = await sessionRepository.findById('no-folder-session');
       expect(saved?.serverPid).toBeNull();
       expect(saved?.pausedAt).toBeDefined();
+      expect(saved?.pausedOrigin).toBe('server');
       expect(autoResume).toEqual([]);
     });
 
@@ -393,7 +394,7 @@ describe('SessionInitializationService', () => {
 
       it('handles ok, missing, already paused and orphaned rows together', async () => {
         const pausedAt = '2024-01-01T01:00:00.000Z';
-        const paused = { ...deadSession('paused'), serverPid: null, pausedAt };
+        const paused: PersistedSession = { ...deadSession('paused'), serverPid: null, pausedAt, pausedOrigin: 'user' };
         const orphaned: PersistedSession = { ...deadSession('orphaned'), recoveryState: 'orphaned' };
         const missing = { outcome: 'missing' as const };
         const result = await run(
@@ -405,6 +406,7 @@ describe('SessionInitializationService', () => {
         expect((await result.sessionRepository.findById('ok'))?.pausedAt).toBeUndefined();
         expect((await result.sessionRepository.findById('gone'))?.pausedAt).toBeDefined();
         expect((await result.sessionRepository.findById('paused'))?.pausedAt).toBe(pausedAt);
+        expect((await result.sessionRepository.findById('paused'))?.pausedOrigin).toBe('user');
         expect((await result.sessionRepository.findById('orphaned'))?.pausedAt).toBeUndefined();
         expect(result.deleteSpy).not.toHaveBeenCalled();
         expect(pausedWarnings()).toHaveLength(1);
@@ -1237,6 +1239,7 @@ describe('SessionInitializationService', () => {
         const saved = await sessionRepository.findById('owner-ended');
         expect(saved?.serverPid).toBeNull();
         expect(saved?.pausedAt).toBeDefined();
+        expect(saved?.pausedOrigin).toBe('server');
         expect(saved?.workers.map((w) => (w.type === 'agent' || w.type === 'terminal' ? w.pid : 'none'))).toEqual([
           null,
           null,

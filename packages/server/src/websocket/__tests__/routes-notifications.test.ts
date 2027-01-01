@@ -122,7 +122,7 @@ describe('WebSocket routes notifications', () => {
 
   it.each([
     ['exits', async (_sessionId: string) => { await ptyFactory.instances[0].simulateExit(1); }],
-    ['is paused', async (sessionId: string) => { await sessionManager.pauseSession(sessionId); }],
+    ['is paused', async (sessionId: string) => { await sessionManager.pauseSession(sessionId, 'user'); }],
     ['is deleted', async (sessionId: string) => { await sessionManager.deleteSession(sessionId); }],
   ])('sends no idle notification when the session of an asking agent %s', async (_name, end) => {
     const manager = new NotificationManager(

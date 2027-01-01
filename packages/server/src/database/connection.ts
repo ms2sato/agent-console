@@ -278,7 +278,7 @@ export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH):
  * migration function's own `PRAGMA user_version = N` and the dispatch guards
  * stay literal: they ARE the migrations.
  */
-export const LATEST_SCHEMA_VERSION = 60;
+export const LATEST_SCHEMA_VERSION = 61;
 
 /**
  * Run database migrations based on PRAGMA user_version.
@@ -535,6 +535,10 @@ async function runMigrations(database: Kysely<Database>, dbPath: string): Promis
 
   if (currentVersion < 60) {
     await migrateToV60(database);
+  }
+
+  if (currentVersion < 61) {
+    await migrateToV61(database);
   }
 }
 
@@ -4214,4 +4218,28 @@ export async function migrateToV60(database: Kysely<Database>): Promise<void> {
   });
 
   logger.info('Migration to v60 completed');
+}
+
+/**
+ * Migration v61: Add `sessions.paused_origin`, who paused a paused session.
+ * Nullable, no backfill: rows paused before it stay null.
+ *
+ * Rollback (manual):
+ * ```
+ * ALTER TABLE sessions DROP COLUMN paused_origin;
+ * PRAGMA user_version = 60;
+ * ```
+ *
+ * @internal Exported for testing.
+ */
+export async function migrateToV61(database: Kysely<Database>): Promise<void> {
+  logger.info('Running migration to v61: Adding paused_origin column to sessions');
+
+  // One transaction: a rerun after an interrupted run would fail on a duplicate column.
+  await database.transaction().execute(async (trx) => {
+    await sql`ALTER TABLE sessions ADD COLUMN paused_origin TEXT`.execute(trx);
+    await sql`PRAGMA user_version = 61`.execute(trx);
+  });
+
+  logger.info('Migration to v61 completed');
 }

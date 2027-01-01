@@ -369,7 +369,7 @@ const conversionNotices = (pty: MockPty) => pty.writtenData.filter((data) => dat
 const quiet = () => sleep(600);
 
 async function pauseAndResume(sessionId: string, workerId: string) {
-  await h.manager.pauseSession(sessionId);
+  await h.manager.pauseSession(sessionId, 'user');
   await h.manager.resumeSession(sessionId);
   return ptyOf(sessionId, workerId);
 }
@@ -442,7 +442,7 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
 
   it('types the digest and its Enter, then after the settle pause the reminder and its Enter, and nothing else', async () => {
     const { sessionId, workerId, sent } = await preparing();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     await h.manager.deliverWorkerNotification(sessionId, workerId, {
       kind: 'internal-message',
       tag: 'internal:message',
@@ -480,7 +480,7 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
 
   it('counts the settle pause from the digest\'s Enter, however late the terminal\'s output makes it', async () => {
     const { sessionId, workerId } = await preparing();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     await h.manager.deliverWorkerNotification(sessionId, workerId, {
       kind: 'internal-message',
       tag: 'internal:message',
@@ -512,7 +512,7 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
 
   it('types it in a conversion\'s resume while the conversion holds the lifecycle lock', async () => {
     const { sessionId, workerId } = await preparing();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     expect(h.manager.acquireSessionLifecycleLock(sessionId)).toBe(true);
     try {
       await h.manager.resumeSessionAsConversionContinuation(sessionId);
@@ -532,7 +532,7 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
     try {
       let paused: Promise<unknown> = Promise.resolve();
       control.beforeSend = () => {
-        paused = h.manager.pauseSession(sessionId);
+        paused = h.manager.pauseSession(sessionId, 'user');
       };
       const pty = await pauseAndResume(sessionId, workerId);
       ready(pty);
@@ -551,7 +551,7 @@ describe('SessionManager: the reminder to a prepared worker that came back', () 
 
   it('sends nothing to a worker that comes back held, and the user\'s reminder works once it is released', async () => {
     const { sessionId, workerId, state, service, reminders } = await preparing({ createdBy: h.sharedId });
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     await h.manager.deliverWorkerNotification(sessionId, workerId, conversionParams());
     const warn = spyOn(rootLogger, 'warn');
     warn.mockClear();

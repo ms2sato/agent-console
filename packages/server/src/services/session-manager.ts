@@ -23,6 +23,7 @@ import {
 } from '@agent-console/shared';
 import type { PausedSession } from '@agent-console/shared';
 import type {
+  PauseOrigin,
   PersistedSession,
 } from '../repositories/persisted-types.js';
 import type {
@@ -3254,7 +3255,12 @@ export class SessionManager {
    * Delegates to SessionPauseResumeService.
    * @throws SessionDeletingError while a deletion is in flight or holds the lifecycle lock
    */
-  async pauseSession(id: string, callerSessionId?: string, options?: PauseOptions): Promise<PauseSessionOutcome> {
+  async pauseSession(
+    id: string,
+    origin: PauseOrigin,
+    callerSessionId?: string,
+    options?: PauseOptions,
+  ): Promise<PauseSessionOutcome> {
     // A second pause joins the one in flight: same outcome, no second hook run.
     const inFlight = this.pausing.get(id);
     if (inFlight) return inFlight;
@@ -3278,7 +3284,7 @@ export class SessionManager {
     this.pausing.set(id, joinable);
 
     try {
-      const outcome = await this.sessionPauseResumeService.pauseSession(id, callerSessionId, options);
+      const outcome = await this.sessionPauseResumeService.pauseSession(id, origin, callerSessionId, options);
       resolveOutcome(outcome);
       return outcome;
     } catch (err) {
@@ -3335,6 +3341,42 @@ export class SessionManager {
     const persisted = await this.sessionRepository.findById(id);
     if (persisted) await this.primeUsernameCache(persisted.createdBy);
     return this.guardResumeHold(id, () => this.sessionPauseResumeService.resumeSession(id, true, callerSessionId));
+  }
+
+  /**
+   * Whether the server may act on its own on a session that is not running: not
+   * shutting down, not being paused or deleted, and held by no operation.
+   */
+  mayTouchStoppedSession(id: string): boolean {
+    return (
+      !this.disposed &&
+      !this.sessions.has(id) &&
+      !this.isDeleting(id) &&
+      !this.isPausing(id) &&
+      this.sessionPauseResumeService.peekLifecycleLockHolder(id) === undefined
+    );
+  }
+
+  /**
+   * {@link resumeSession} for the server's own resume: only a session it paused
+   * itself, and null without doing anything when it may not be touched.
+   */
+  async resumeSessionPausedByServer(id: string): Promise<ResumeSessionOutcome | null> {
+    if (!this.mayTouchStoppedSession(id)) return null;
+    const persisted = await this.sessionRepository.findById(id);
+    if (persisted) await this.primeUsernameCache(persisted.createdBy);
+    return this.guardResumeHold(id, () => this.sessionPauseResumeService.resumeSessionPausedByServer(id));
+  }
+
+  /** Write the server's pause on a stopped session whose row has neither a pause time nor an owner. */
+  async markSessionPausedByServer(id: string): Promise<boolean> {
+    if (!this.mayTouchStoppedSession(id)) return false;
+    return this.sessionPauseResumeService.markPausedByServer(id);
+  }
+
+  /** The folder check a resume applies. */
+  checkSessionFolder(path: string): ReturnType<FolderChecker> {
+    return this.checkFolder(path);
   }
 
   /**

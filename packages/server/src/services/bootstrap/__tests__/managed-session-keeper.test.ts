@@ -755,6 +755,13 @@ describe('ManagedSessionKeeper: reporting a trouble', () => {
     expect(h.keeper.record('helper')?.parentLinkNotUpdated).toBe(true);
   });
 
+  it('hands a resume that was given up to the listener', () => {
+    const h = listening();
+    h.keeper.report({ kind: 'session-not-resumed', key: 'watch', sessionId: 's1' });
+
+    expect(h.troubles).toEqual([{ kind: 'session-not-resumed', key: 'watch', sessionId: 's1' }]);
+  });
+
   it('reports nothing once stopped', () => {
     const h = listening();
     h.keeper.stop();

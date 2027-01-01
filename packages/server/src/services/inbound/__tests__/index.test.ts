@@ -221,7 +221,7 @@ describe('initializeInboundIntegration', () => {
     });
     await repositoryManager.addOrchestratorSession(TEST_REPO_ID, orchestratorSession.id);
     await repositoryManager.updateRepository(TEST_REPO_ID, { issueTriggerLabels: 'orchestrator-trigger' });
-    const paused = await sessionManager.pauseSession(orchestratorSession.id);
+    const paused = await sessionManager.pauseSession(orchestratorSession.id, 'user');
     expect(paused.paused).toBe(true);
     // Positive control: the session really left memory, so the only way it can
     // be resolved is the paused-session list the wiring passes to resolveTargets.

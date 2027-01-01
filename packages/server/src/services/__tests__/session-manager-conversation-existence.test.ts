@@ -172,7 +172,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
   it('(3) delivered, absent, no exit seen in this run: start template, no prompt, one warn line', async () => {
     const { manager, sessionId, workerId, first } = await setup();
     // A pause ends the terminal without an exit being noticed, as a server that ended first would.
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
     const warnSpy = spyOn(rootLogger, 'warn');
     const spawned = ptyFactory.instances.length;
     try {
@@ -298,7 +298,7 @@ describe('SessionManager: an agent that ended before its conversation began', ()
   it('asks nothing for a pause', async () => {
     const { manager, sessionId } = await setup();
 
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
 
     expect(asked).toBe(0);
   });

@@ -83,7 +83,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
 
   it('marks once when an attach comes while a resume starts the worker', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const { markers, activated } = observe();
     const spawnsBefore = spawnCount();
     const hold = holdNextSpawnCwdCheck();
@@ -103,7 +103,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
 
   it('marks once when an attach starts the worker before the resume gets to it', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const { markers, activated } = observe();
     const spawnsBefore = spawnCount();
     const manager = workerManager();
@@ -160,7 +160,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
 
   it('resumes when a restart replaces the worker it was waiting for', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const { markers } = observe();
     const manager = workerManager();
     const original = manager.activateAgentWorkerPty.bind(manager);
@@ -196,7 +196,7 @@ describe('SessionManager: overlapping activations of one agent worker', () => {
   /** A resume parked behind an attach of the worker it starts, and a restart held in its own activation. */
   async function resumeBehindAttachDuringRestart() {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const manager = workerManager();
     const original = manager.activateAgentWorkerPty.bind(manager);
     const reached = Promise.withResolvers<void>();
@@ -314,7 +314,7 @@ describe('SessionManager: a resume that is rolled back while something else star
   async function pausedWithTerminal() {
     const { sessionId, workerId } = await sessionWithAgent();
     const terminal = await h.manager.createWorker(sessionId, { type: 'terminal', name: 'shell' });
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     return { sessionId, workerId, terminalId: terminal!.id };
   }
 
@@ -346,7 +346,7 @@ describe('SessionManager: a resume that is rolled back while something else star
 
   it('leaves no terminal that an attach started while the resume was failing', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const lookup = holdNext(h.manager, 'getRepositoryEnvVars' as keyof typeof h.manager, fail('lookup failed'));
 
     const resume = h.manager.resumeSession(sessionId).catch((error: unknown) => error);
@@ -389,7 +389,7 @@ describe('SessionManager: a resume that is rolled back while something else star
 
   it('leaves no terminal that was added while saving the resumed state was failing', async () => {
     const { sessionId, workerId } = await sessionWithAgent();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const save = holdNext(h.manager.getSessionRepository(), 'save', fail('save failed'));
 
     const resume = h.manager.resumeSession(sessionId).catch((error: unknown) => error);
