@@ -524,7 +524,9 @@ ${extra}    repository: app
         (file) => readFileSync(file, 'utf-8').startsWith(`Sent by the server: The agent of config entry ${key} `),
       ).length;
     const typedInput = () => readFileSync(path.join(stubState, `${typed.sessionId}.input`), 'utf-8');
-    check(toldTodos('%').length === 0 && toldMessages('watch') === 0, 'control: nothing is told before a give-up');
+    // The entry that is never there may already be told as still missing.
+    const toldBeside = toldTodos('%').filter((todo) => !todo.id.startsWith('managed-session:broken:'));
+    check(toldBeside.length === 0 && toldMessages('watch') === 0, 'control: nothing is told before a give-up');
 
     console.log('==> the agent of a managed session is ended four times');
     for (let n = 1; n <= 3; n += 1) {

@@ -58,6 +58,8 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     /** The first branch look-up after each creation attempt rejects. */
     lookupFailsAfterCreate: false,
     onCreate: (_id: string) => {},
+    /** Runs in the follow-up work of a creation, after the new id was taken. */
+    onMark: (_id: string) => {},
     existsFails: false,
     messageFails: false,
     linkFails: false,
@@ -115,7 +117,7 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     repositories: {
       getRepository: (id) =>
         world.repository ? ({ id, path: '/srv/app', setupCommand: null, orchestratorSessionIds: [] } as never) : undefined,
-      addOrchestratorSession: async () => {},
+      addOrchestratorSession: async (_repositoryId, sessionId) => world.onMark(sessionId),
     },
     sessions: {
       sessionExists: async (id) => {
@@ -429,6 +431,33 @@ describe('the limit of creations', () => {
       { event: 'managed_session_recreate_failed', key: 'watch', errorName: 'CreationFailed' },
     ]);
   });
+
+  it.each(['fails', 'finds the session'] as const)(
+    'counts a creation once when its session is gone again before the attempt ends and the look-up %s',
+    async (lookup) => {
+      const h = harness([{ ...SINGLE[0]!, orchestrator: true }]);
+      h.world.lookupFailsAfterCreate = lookup === 'fails';
+      let made = '';
+      h.world.onMark = (sessionId) => {
+        h.world.onMark = () => {};
+        made = sessionId;
+        // The keeper is told in both; in the second the row is still there to be found.
+        if (lookup === 'fails') h.destroy(sessionId);
+        else h.keeper.forgetSession(sessionId);
+      };
+      h.destroy(h.id());
+      await h.pass(3 * MINUTE);
+      if (lookup === 'finds the session') {
+        expect(h.id()).toBe(made);
+        h.destroy(made);
+        await h.pass(3 * MINUTE);
+      }
+
+      // The second creation of the two is still allowed.
+      expect(h.prompts).toHaveLength(2);
+      expect(h.events('managed_session_recreate_gave_up')).toEqual([]);
+    },
+  );
 
   it('adopts a session left by a creation whose look-up failed, after the retry distance', async () => {
     const h = harness();

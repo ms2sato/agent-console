@@ -316,7 +316,7 @@ A repair that is given up is only a log line to someone who reads the log. The s
 
 No title, path, command or prompt text is in a sentence. Nothing is told for a session made by hand, in a dry run or without a keeper.
 
-**Once.** Each kind is told once per entry when the state is entered, not while it stands. It is told again after the state was left and entered again: the entry took a session, a series started over, a link was written, or the agent left the start-up question. Two workers of one entry in the same kind give one TODO and one message, and the TODO names the first. The same state set twice in one tick is one telling; two kinds of one entry are two.
+**Once.** Each kind is told once per entry when the state is entered, not while it stands (this is about the session message and the TODOs of the five kinds; a start-up question keeps its own TODO per worker). It is told again after the state was left and entered again: the entry took a session, a series started over, a link was written, or the agent left the start-up question. Two workers of one entry in the same kind give one TODO and one message, and the TODO names the first. The same state set twice in one tick is one telling; two kinds of one entry are two.
 
 **`session-still-missing`.** The 20 minutes (one constant) count from the moment the entry was marked "session gone", or from the keeper's start for an entry that never had a session. Nothing is told when the creation was given up (that has its own kind) or when the entry takes a session first. A child whose parent entry holds no session is not told; its 20 minutes start over.
 

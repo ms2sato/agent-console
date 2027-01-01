@@ -237,12 +237,13 @@ export class ManagedSessionRecreation {
       else this.failed(record, 'blocked', outcome?.reason ?? 'unknown');
       return;
     }
+    // A session that was made was counted when it was made.
     if (leftASession) {
-      this.countCreation(history);
+      if (madeSessionId === undefined) this.countCreation(history);
       return;
     }
     // A session may have been left: counting one too many keeps the limit.
-    if (leftUnknown) this.countCreation(history);
+    if (leftUnknown && madeSessionId === undefined) this.countCreation(history);
     this.failed(record, 'failed', thrown !== undefined ? errorNameOf(thrown) : CREATION_FAILED);
   }
 
