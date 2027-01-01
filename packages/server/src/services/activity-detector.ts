@@ -18,6 +18,8 @@ const logger = createLogger('activity-detector');
 // Matches: ESC followed by single char (@-Z, \, -, _) OR [ followed by params and terminator
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]{0,16}[ -/]{0,4}[@-~])/g;
 
+/** How long after Enter or Esc the screen is read again. */
+export const KEY_REREAD_DELAY_MS = 300;
 
 export interface ActivityDetectorOptions {
   terminalSize: TerminalSize; // The size of the terminal whose output is processed
@@ -149,18 +151,23 @@ export class ActivityDetector {
     // Only reset debounce timer if there's actual text content (not just ANSI sequences)
     // This prevents TUI updates (cursor blink, etc.) from blocking pattern detection
     if (cleanData.length > 0) {
-      if (this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-      }
-      this.debounceTimer = setTimeout(() => {
-        this.screen?.readTail((text) => this.analyzeScreen(text));
-      }, this.debounceMs);
+      this.scheduleScreenRead(this.debounceMs);
     }
 
     // Schedule idle check when in active state
     this.scheduleIdleCheck();
   }
 
+
+  /** Read the screen after `delayMs`, in place of a read that is already waiting. */
+  private scheduleScreenRead(delayMs: number): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.screen?.readTail((text) => this.analyzeScreen(text));
+    }, delayMs);
+  }
 
   /**
    * Schedule a check for idle transition (5 seconds after last output)
@@ -303,8 +310,8 @@ export class ActivityDetector {
    * Called when user presses Enter (submit) or ESC (cancel)
    * Clears userTyping flag immediately and moves to idle.
    *
-   * What is on the screen is not forgotten: a question still shown at the next
-   * analysis reads as 'asking' again.
+   * What is on the screen is not forgotten: the screen is read again shortly, even
+   * with no further output, and a question still shown reads as 'asking' again.
    * @param fromEsc - true if triggered by ESC key (cancel), false for Enter (submit)
    */
   clearUserTyping(fromEsc: boolean = false): void {
@@ -326,6 +333,11 @@ export class ActivityDetector {
     // For Enter (submit), transition to idle first, let processOutput() handle active transition
     if (this.currentState !== 'idle') {
       this.setState('idle');
+    }
+
+    // The key may have left the dialog up with nothing new to print.
+    if (this.screen) {
+      this.scheduleScreenRead(KEY_REREAD_DELAY_MS);
     }
   }
 

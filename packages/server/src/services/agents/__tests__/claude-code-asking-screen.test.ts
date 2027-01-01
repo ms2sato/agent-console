@@ -203,8 +203,8 @@ describe('Claude Code asking, read from the screen', () => {
       });
     }
 
-    it('stays idle with no output', async () => {
-      await answerThenFeed([], 'idle');
+    it('reads as asking again with no output, the question still shown', async () => {
+      await answerThenFeed([], 'asking');
     });
 
     // The answered question's footer is still on the screen.

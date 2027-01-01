@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { ActivityDetector } from '../activity-detector.js';
+import { ActivityDetector, KEY_REREAD_DELAY_MS } from '../activity-detector.js';
 import type { AgentActivityState, AgentActivityPatterns } from '@agent-console/shared';
 import { travel } from '../../test/time-travel.js';
 
@@ -460,6 +460,56 @@ describe('ActivityDetector', () => {
     });
   });
 
+  describe('after Enter or Esc', () => {
+    const keys = [
+      ['Enter', false],
+      ['Esc', true],
+    ] as const;
+
+    function askThenPress(tick: (ms: number) => void, fromEsc: boolean): void {
+      detector.processOutput('Do you want to proceed?');
+      tick(TEST_TIMEOUTS.debounceMs + 50);
+      expect(detector.getState()).toBe('asking');
+      detector.clearUserTyping(fromEsc);
+      expect(detector.getState()).toBe('idle');
+    }
+
+    it.each(keys)('%s with no output reads a dialog that is still shown as asking again', (_key, fromEsc) => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        askThenPress((ms) => c.tick(ms), fromEsc);
+
+        c.tick(KEY_REREAD_DELAY_MS - 1);
+        expect(detector.getState()).toBe('idle');
+        // The read waits for the screen on a timer of its own
+        c.tick(2);
+
+        expect(detector.getState()).toBe('asking');
+      });
+    });
+
+    it.each(keys)('%s stays idle when the dialog is erased', (_key, fromEsc) => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        askThenPress((ms) => c.tick(ms), fromEsc);
+
+        // No visible text, so only the read that the key scheduled sees it
+        detector.processOutput('\x1b[2J\x1b[H');
+        c.tick(KEY_REREAD_DELAY_MS + 50);
+
+        expect(detector.getState()).toBe('idle');
+        expect(stateChanges).toEqual(['asking', 'idle']);
+      });
+    });
+
+    it.each(keys)('%s schedules no read for an agent without asking patterns', (_key, fromEsc) => {
+      const plain = new ActivityDetector({ terminalSize: { cols: 80, rows: 24 }, ...TEST_TIMEOUTS });
+
+      plain.clearUserTyping(fromEsc);
+
+      expect(plain['debounceTimer']).toBeNull();
+      plain.dispose();
+    });
+  });
+
   describe('the end of the terminal', () => {
     it('leaves asking once the process has ended, and reads nothing afterwards', () => {
       travel(new Date('2025-01-01T00:00:00Z'), (c) => {
@@ -472,6 +522,24 @@ describe('ActivityDetector', () => {
 
         expect(stateChanges).toEqual(['asking', 'idle']);
         expect(detector['screen']).toBeNull();
+      });
+    });
+
+    it('leaves no timer once the process has ended', () => {
+      travel(new Date('2025-01-01T00:00:00Z'), (c) => {
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+        // A key leaves a read waiting, and typing its own timeout
+        detector.clearUserTyping(false);
+        detector.processOutput('Do you want to proceed?');
+        c.tick(TEST_TIMEOUTS.debounceMs + 50);
+        detector.setUserTyping();
+
+        detector.processEnded();
+        detector.clearUserTyping(false);
+
+        expect(detector.getState()).toBe('idle');
+        expect([detector['debounceTimer'], detector['idleCheckTimer'], detector['userTypingTimer']]).toEqual([null, null, null]);
       });
     });
 
