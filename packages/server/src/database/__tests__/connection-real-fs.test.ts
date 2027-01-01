@@ -87,7 +87,7 @@ describe('database/connection', () => {
 
       const result = await sql<{ journal_mode: string }>`PRAGMA journal_mode`.execute(db);
       expect(result.rows[0]?.journal_mode).toBe('wal');
-    }, 30_000);
+    }, MIGRATION_TIMEOUT_MS);
 
     // Closing any descriptor of data.db in this process releases its locks, and
     // another process could then remove -wal while the server keeps writing to it.
@@ -107,7 +107,7 @@ describe('database/connection', () => {
       } finally {
         await jobQueue.stop();
       }
-    }, 30_000);
+    }, MIGRATION_TIMEOUT_MS);
 
     test('creates sessions and workers tables', async () => {
       const db = await initializeDatabase();
