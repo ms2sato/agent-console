@@ -734,7 +734,7 @@ ${extra}    repository: app
     check(await within(async () => (await parentOf(helper.sessionId)) === next.sessionId, 10_000), '18: the child names the new parent');
     check(await within(() => count(helper.sessionId, 'input', NOTICE_TAG) > toldBefore, 90_000), '18: and is told so');
     const reportsBefore = count(next.sessionId, 'input', NOTICE_TAG);
-    await (await connectMcp(baseUrl))('send_session_message', {
+    await (await connectMcp(baseUrl)).callTool('send_session_message', {
       toSessionId: next.sessionId,
       toWorkerId: next.workerId,
       fromSessionId: helper.sessionId,
@@ -759,11 +759,11 @@ ${extra}    repository: app
       '19: two managed_session_recreated lines',
       madeSessions,
     );
-    const refused = sessionLines('managed_session_recreate_gave_up');
+    const sessionGaveUp = sessionLines('managed_session_recreate_gave_up');
     check(
-      refused.length === 1 && refused[0]!.previousSessionId === second2.sessionId && refused[0]!.count === 2,
+      sessionGaveUp.length === 1 && sessionGaveUp[0]!.previousSessionId === second2.sessionId && sessionGaveUp[0]!.count === 2,
       '19: one managed_session_recreate_gave_up line',
-      refused,
+      sessionGaveUp,
     );
 
     const listed = async () => ((await json('GET', '/api/sessions')) as { sessions: { id: string }[] }).sessions.map((s) => s.id);
