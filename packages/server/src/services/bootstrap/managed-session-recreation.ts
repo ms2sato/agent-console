@@ -22,14 +22,19 @@ const defaultLogger = createLogger('bootstrap-keeper');
 
 const MINUTE_MS = 60_000;
 
+/** How long an entry is without a session before a person is told. */
+export const SESSION_STILL_MISSING_MS = 20 * MINUTE_MS;
+
 export interface RecreationTiming {
   /** From a deletion to the first attempt, and between looks at a worktree deletion that is still running. */
   waitMs: number;
-  /** Creations that made a session, per entry, in any `windowMs`. */
+  /** Creations that made a session, or may have, per entry, in any `windowMs`. */
   maxCreations: number;
   windowMs: number;
   /** The wait after the first, second, ... failure in a row; the last one repeats. */
   retryDelaysMs: readonly number[];
+  /** From an entry being without a session to telling a person. */
+  stillMissingMs: number;
 }
 
 /** Read when a recreation is constructed. Only tests and the smoke change it. */
@@ -38,6 +43,7 @@ export const RECREATION_TIMING_DEFAULTS: RecreationTiming = {
   maxCreations: 2,
   windowMs: 24 * 60 * MINUTE_MS,
   retryDelaysMs: [MINUTE_MS, 5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS],
+  stillMissingMs: SESSION_STILL_MISSING_MS,
 };
 
 export interface ManagedSessionRecreationDeps {
@@ -60,7 +66,7 @@ export interface ManagedSessionRecreationDeps {
 interface EntryHistory {
   /** When the record was marked gone. */
   goneAt?: number;
-  /** When each creation that made a session was made. */
+  /** When each creation that made a session, or may have, was made. */
   creations: number[];
   /** Failures in a row, and the time before which nothing is tried again. */
   failures: number;
@@ -81,6 +87,8 @@ export class ManagedSessionRecreation {
   private readonly logger: NonNullable<ManagedSessionRecreationDeps['logger']>;
   private readonly history = new Map<string, EntryHistory>();
   private readonly waits = new Map<string, ReturnType<typeof setTimeout>>();
+  /** By entry key: running out means the entry may still be without a session. */
+  private readonly missing = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly deps: ManagedSessionRecreationDeps,
@@ -91,11 +99,16 @@ export class ManagedSessionRecreation {
     deps.keeper.onSessionGone((record) => {
       this.historyOf(record.key).goneAt = this.now();
       this.waitThenRun(record.key);
+      this.awaitStillMissing(record.key);
     });
     deps.keeper.onStop(() => {
-      for (const timer of this.waits.values()) clearTimeout(timer);
+      for (const timer of [...this.waits.values(), ...this.missing.values()]) clearTimeout(timer);
       this.waits.clear();
+      this.missing.clear();
     });
+    for (const record of deps.keeper.records()) {
+      if (record.gone) this.awaitStillMissing(record.key);
+    }
   }
 
   /** Look at every record that is gone, in the keeper's queue. */
@@ -161,6 +174,7 @@ export class ManagedSessionRecreation {
     let outcome: SessionOutcome | undefined;
     let thrown: unknown;
     let leftASession = false;
+    let leftUnknown = false;
     await keeper.holdingExits(async () => {
       try {
         outcome = await ensureEntrySession(
@@ -191,8 +205,11 @@ export class ManagedSessionRecreation {
       // A creation that failed can have left its session behind; the next look adopts it.
       if (tried && !holdsSession(record) && outcome?.decision !== 'deferred') {
         const leftIds = await this.sessionIdsOn(repositoryId, plan.entry.branch);
-        leftASession = leftIds.length > 0;
-        if (leftASession) keeper.leaveSessions(key, leftIds);
+        leftUnknown = leftIds === undefined;
+        if (leftIds !== undefined && leftIds.length > 0) {
+          leftASession = true;
+          keeper.leaveSessions(key, leftIds);
+        }
       }
     });
     if (keeper.isStopped) return;
@@ -220,10 +237,13 @@ export class ManagedSessionRecreation {
       else this.failed(record, 'blocked', outcome?.reason ?? 'unknown');
       return;
     }
+    // A session that was made was counted when it was made.
     if (leftASession) {
-      this.countCreation(history);
+      if (madeSessionId === undefined) this.countCreation(history);
       return;
     }
+    // A session may have been left: counting one too many keeps the limit.
+    if (leftUnknown && madeSessionId === undefined) this.countCreation(history);
     this.failed(record, 'failed', thrown !== undefined ? errorNameOf(thrown) : CREATION_FAILED);
   }
 
@@ -249,12 +269,12 @@ export class ManagedSessionRecreation {
     return parentSessionId !== undefined && this.deps.isSessionTouchable(parentSessionId);
   }
 
-  /** None when they cannot be read. */
-  private async sessionIdsOn(repositoryId: string, branch: string): Promise<readonly string[]> {
+  /** Undefined when they cannot be read: unknown, not none. */
+  private async sessionIdsOn(repositoryId: string, branch: string): Promise<readonly string[] | undefined> {
     try {
       return await this.deps.ports.sessions.findIdsByBranch(repositoryId, branch);
     } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -304,11 +324,13 @@ export class ManagedSessionRecreation {
     const { sessions, sendSessionMessage } = this.deps.ports;
     const { key, sessionId } = child;
     const notUpdated = (why: { reason?: string; errorName?: string }): void => {
+      const entered = !child.parentLinkNotUpdated;
       child.parentLinkNotUpdated = true;
       this.logger.warn(
         { event: 'managed_child_link_not_updated', key, sessionId, parentSessionId, ...why },
         'A child session was not pointed at its new parent session',
       );
+      if (entered) this.deps.keeper.report({ kind: 'child-link', key, sessionId, parentSessionId });
     };
     try {
       const childSession = await sessions.findSession(sessionId);
@@ -368,6 +390,23 @@ export class ManagedSessionRecreation {
       },
       'A deleted session is not created again: it was already created too often',
     );
+    this.deps.keeper.report({ kind: 'session-not-created', key: record.key, previousSessionId: record.sessionId });
+  }
+
+  private awaitStillMissing(key: string): void {
+    clearTimeout(this.missing.get(key));
+    this.missing.set(key, setTimeout(() => this.stillMissing(key), this.timing.stillMissingMs));
+  }
+
+  private stillMissing(key: string): void {
+    this.missing.delete(key);
+    const record = this.deps.keeper.record(key);
+    // A given-up creation has been told as such.
+    if (record === undefined || holdsSession(record) || record.sessionGaveUp) return;
+    const parentKey = this.deps.entries.get(key)?.parentKey;
+    // A child cannot be made without its parent: its time starts over.
+    if (parentKey !== undefined && this.parentSessionId(parentKey) === undefined) return this.awaitStillMissing(key);
+    this.deps.keeper.report({ kind: 'session-still-missing', key, previousSessionId: record.sessionId });
   }
 
   /** Nothing was made: the next attempt waits longer each time, and one reason is logged once. */

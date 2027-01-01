@@ -18,6 +18,7 @@ import {
   ManagedSessionKeeper,
   type ManagedSessionRecord,
   type ManagedSessionState,
+  type KeeperTrouble,
 } from '../managed-session-keeper.js';
 
 const SECOND = 1000;
@@ -776,5 +777,19 @@ describe('bootstrapEntryPlans', () => {
       ['parent', { repository: 'app', repositoryId: 'repo-1', entry: { agent: 'x', model: 'm', timers: [TICK] } }],
       ['child', { repository: 'app', repositoryId: 'repo-1', parentKey: 'parent', entry: { key: 'child', branch: 'b' } }],
     ]);
+  });
+});
+
+describe('telling a person about a worker that is not created again', () => {
+  it('reports the give-up once', async () => {
+    const h = harness();
+    const troubles: KeeperTrouble[] = [];
+    h.keeper.onTrouble((trouble) => void troubles.push(trouble));
+    h.world.resolves = false;
+    h.removeAll();
+    await h.cycle();
+    await h.cycle();
+
+    expect(troubles).toEqual([{ kind: 'worker-not-created', key: 'watch', sessionId: 's1', reason: 'agent-unresolved' }]);
   });
 });

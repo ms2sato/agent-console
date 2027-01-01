@@ -45,6 +45,14 @@ Declared sessions against delete, pause and resume (`owner-confirmed 2027-01-01`
 | Resume a managed session | not here: no field | not here: nothing is added; refusing `resume_session` is a later change of #2571 | do: existing, unchanged | do: existing route, unchanged |
 | See that a session is managed | not here: the file itself is the declaration | do: `managedByConfig` in `get_session_status` / `list_sessions` | not here: no badge; only the notice where a person deletes | do: `managedByConfig` on the session |
 
+Telling a person when a declared session cannot be kept complete (`owner-confirmed 2027-01-01`, Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571); the rules are in section 8):
+
+| Operation | Config file | MCP | UI | REST |
+|---|---|---|---|---|
+| Be told that a declared session could not be kept complete | not here: always on, no field | do: one `[internal:message]` to the parent (or an Orchestrator) session | do: one TODO in the existing list | do: the existing TODO routes |
+| Turn the telling off, or choose its channel | not here: no setting | not here | not here | not here |
+| Mark the problem as handled | not here | do: the existing TODO tools | do: close the TODO by hand; the server never closes it | do: existing routes |
+
 ## 4. Rules
 
 - **R1** Match by key, never by name or title.
@@ -249,7 +257,7 @@ The decision is the pass's timer step, called for one entry: a bound timer that 
 
 A session of an entry that was deleted, running or paused, is created again while the server runs. So is the session of an entry that the start-up pass ended without one (a read that failed, a deferred or failed entry), by the same decision, at the periodic check; where a bound session is there already, the record only takes its id, and nothing is created or counted. There are two triggers, both through the keeper's queue, a parent before its children: the signal that a session was deleted, and the periodic check, which looks at the records that are marked gone and at every record whose session row no longer exists. A read that fails is "unknown" and repairs nothing.
 
-**The wait.** Nothing is created before all of these hold: the deletion has been signalled or the row is seen gone, no worktree deletion is in progress for the folder of the old session, and 5 s have passed (a constructor option). So a worktree deletion that removes several sessions is over before the first of them is created again.
+**The wait.** Nothing is created before all of these hold: the deletion has been signalled or the row is seen gone, no worktree deletion is in progress for the folder of the old session, and 5 s have passed (a constructor option). So a worktree deletion that removes several sessions is over before the first of them is created again. The check keeps a creation back while a deletion is in progress; it does not hold back a deletion that starts during the creation (Issue [#2655](https://github.com/ms2sato/agent-console/issues/2655)).
 
 **The decision is the start-up pass's.** One function decides for one entry, and the pass and the keeper both call it: a session that uses the branch is adopted, else the old worktree is used, else the old branch, else `baseBranch` (R4); the binding is repointed; `prompts.onCreate` is the first prompt; an embedded agent is activated; the Orchestrator mark is applied. Its inputs are read at the time of the call: the repository is the one the entry's repository binding names then, and the parent is the session in the parent's record then. The new session gets `onCreate`, not `onRestart`; an adopted one gets neither. The old conversation is not continued.
 
@@ -257,7 +265,7 @@ Nothing of the old session carries over. Its timers, wakeups and waiting notices
 
 **Asked again at the last moment.** Right before a session is created, after every read the decision needs, nothing is made when the keeper has stopped, a deletion of the folder (the old session's, or the old worktree to be reused) is running, or the parent is gone, being paused or being deleted. This is not a failure and nothing is logged; a later run looks again.
 
-**The limit.** At most 2 creations per entry key in any 24 hours, counted in memory. The third is not made: the state is `gave-up` and one warn line is written. It is made once 24 hours have passed since the first of the two. Only a creation that made a session counts, also when the call failed after the session was there (the next look then adopts it, uncounted). A creation that made nothing, an adoption, a blocked result, a child that waits and a repository that is not registered do not count, and the creations of a server start do not count.
+**The limit.** At most 2 creations per entry key in any 24 hours, counted in memory. The third is not made: the state is `gave-up` and one warn line is written. It is made once 24 hours have passed since the first of the two. Only a creation that made a session counts, also when the call failed after the session was there (the next look then adopts it, uncounted). When the call failed and whether a session is there cannot be read, the attempt counts too, and is tried again as after a failure. A creation that made nothing, an adoption, a blocked result, a child that waits and a repository that is not registered do not count, and the creations of a server start do not count.
 
 **After a failure.** A creation that made nothing, and a blocked result, are tried again no sooner than 1, 5 and 15 minutes after the first, second and third in a row, then every 60 minutes, without giving up. The state stays `restoring`, one warn line is written per change of reason, and a success starts the distance over.
 
@@ -303,6 +311,39 @@ A restart requested through `restart_agent` ([session-worker-design.md](session-
 
 After a start that the keeper made, the entry's `prompts.onRestart` is sent through the same notice as after a server restart (same kind, same `sourceId`, a waiting one is replaced), with this fixed summary: "Operator instruction from the bootstrap config (prompts.onRestart), sent because the agent ended unexpectedly and was started again. Carry out the instruction in prompt." Nothing is sent when the text is empty, on give-up, when someone else had started the terminal, or when this activation attached the initial prompt (activation reports that). The same predicate makes the start-up pass report `restartPromptSkipped` when this server start attached the initial prompt. The notice is not a person's input.
 
+### Telling a person
+
+A repair that is given up is only a log line to someone who reads the log. The server therefore also leaves a TODO and sends one message. `ManagedSessionKeeper` reports each such state to one listener (`onTrouble`); the listener (`managed-session-telling.ts`) writes and sends, keeps no keeper state, and changes no state, count or repair, also when it fails.
+
+| Kind | Told when | Fixed sentence (`<...>` are ids and the entry's key) |
+|---|---|---|
+| `agent-down` | the server gives up on an ended terminal agent (`limit` or `cannot-run`) | The agent of config entry <key> (session <sessionId>, worker <workerId>) ended and the server does not start it again (<reason>). |
+| `worker-not-created` | it gives up creating a deleted agent worker (`limit` or `agent-unresolved`) | A deleted agent worker of config entry <key> (session <sessionId>) is not created again (<reason>). |
+| `session-not-created` | it gives up creating a deleted session (the limit of two in 24 hours) | The deleted session of config entry <key> (session <sessionId>) is not created again: the limit of two creations in 24 hours is reached. The session no longer exists. |
+| `session-still-missing` | an entry has had no session for 20 minutes | The session of config entry <key> has been missing for 20 minutes and could not be created yet; the server keeps trying. |
+| `child-link` | a child is not pointed at its parent's new session, while the server runs or in the start-up pass | The session of config entry <key> (session <sessionId>) could not be confirmed to report to session <parentSessionId>; its reports may not arrive. |
+| `startup-question` | an agent of a declared session has waited a minute at a question it asks on start-up | The agent of config entry <key> (session <sessionId>, worker <workerId>) has been waiting for more than a minute at a question it asks on start-up. |
+
+No title, path, command or prompt text is in a sentence. Nothing is told for a session made by hand, in a dry run or without a keeper.
+
+**Once.** Each kind is told once per entry when the state is entered, not while it stands (this is about the session message and the TODOs of the five kinds; a start-up question keeps its own TODO per worker). It is told again after the state was left and entered again: the entry took a session, a series started over, a link was written, or the agent left the start-up question. Two workers of one entry in the same kind give one TODO and one message, and the TODO names the first. The same state set twice in one tick is one telling; two kinds of one entry are two.
+
+**`session-still-missing`.** The 20 minutes (one constant) count from the moment the entry was marked "session gone", or from the keeper's start for an entry that never had a session. Nothing is told when the creation was given up (that has its own kind) or when the entry takes a session first. A child whose parent entry holds no session is not told; its 20 minutes start over.
+
+**The TODO.** Every kind but `startup-question`, which has its own TODO already. Id `managed-session:<key>:<kind>:<uuid>`; while one with that prefix is open, no second one is made, across server restarts too. It has a fixed title per kind (below), and the sentence, the time and one line, "What you can do: ...", chosen by kind and reason (below). Its scope is `global`, with the session id set when the session it is about still exists (`session-not-created` and `session-still-missing` have none, so such an item has to be adopted before an agent can resolve it), and it belongs to the server user: a session-scoped item would be withdrawn when a person deletes the broken session. The server never closes or edits it. By the TODO rules ([human-todo-list.md](./human-todo-list.md)) an agent can resolve it only from the session whose id the item carries; any session can list it with `list_todos({ global: true })`, and another one has to adopt it before it can resolve it. A failed write is one warn line, is not retried and does not stop the message.
+
+| Kind (reason) | Title | What you can do |
+|---|---|---|
+| `agent-down` (`limit`) | An agent of a session of the bootstrap config is not started again | see in the agent's terminal why it ends, then open the session to start it, or restart the server. |
+| `agent-down` (`cannot-run`) | the same | fix the command of the agent, then open the session to start it. |
+| `worker-not-created` (`limit`) | A deleted agent of a session of the bootstrap config is not created again | see why a new agent does not last, then add the agent to the session by hand, or restart the server. |
+| `worker-not-created` (`agent-unresolved`) | the same | restore the agent the config entry names, or change the entry, then restart the server. |
+| `session-not-created` | A deleted session of the bootstrap config is not created again | the server tries again once 24 hours have passed since the first of the two. To have it now, restart the server; to drop it, remove the entry from the config and restart. |
+| `session-still-missing` | A session of the bootstrap config is still missing | look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered. |
+| `child-link` | A child session may not report to its parent | tell the session to report to session <parentSessionId>, or restart the server, which links it again if the session it still names no longer exists. |
+
+**The message.** "Sent by the server: " + the sentence + " A person may need to act; see the TODO list." It goes the way `send_session_message` goes, from the affected session, and asks for no reply. When that session does not exist, the sender is built from its last id (or the entry's key) and the label `config entry <key>`. There is one recipient: for a child entry, the session of its parent entry; for a top-level entry, the first session in the stored order of the repository's Orchestrator marks that exists, is not the affected one and has an agent worker. With none, or when the recipient would be the affected session, only the TODO is made. A paused recipient gets it when it is resumed. A refused or failed message is one warn line and is not sent again by the keeper (a stored one is delivered by the outbox as usual). After a server restart, a state that is entered again sends the message once more; the open TODO is not doubled.
+
 ### Log lines (a contract)
 
 Ids and the entry's `key` only, never a title, path, command or prompt text.
@@ -327,6 +368,8 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_child_relinked` | info | `key` (the child's), `sessionId`, `previousParentSessionId`, `parentSessionId` | a child was pointed at its parent's new session |
 | `managed_child_message_failed` | warn | `key` (the child's), `sessionId`, `parentSessionId`, `reason` | the link was written but the child could not be told |
 | `managed_child_link_not_updated` | warn | `key` (the child's), `sessionId`, `parentSessionId` | a child that exists was not pointed at its parent's new session |
+| `managed_telling_failed` | warn | `key`, `kind`, `part` (`todo` or `message`), `errorName` or `reason` | the TODO could not be written, or the message was refused |
+| `managed_telling_no_recipient` | debug | `key`, `kind` | there is no session to send the message to |
 
 A session that was created again but whose later setup step failed (the binding, for one) gets one more warn line with `key`, `sessionId` and `reason`, without an `event` name.
 
@@ -383,6 +426,10 @@ PR 2 decisions:
 - **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
 - **A start or creation that never returns stops the repairs until the server is restarted**; the entry's state stays `restoring`.
 - **The keeper's counts and states are lost on a server restart.**
+- **A person is told only in the TODO list and by the message to one session.** Nothing leaves the server.
+- **An expired sign-in and a permission prompt are not detected,** and a creation that keeps failing or being blocked is told only as `session-still-missing`.
+- **An agent whose minute at a start-up question ends before the start-up pass has finished is not told to its parent;** the TODO for it is made. It is told once the agent has left the question and asks again.
+- **With two terminal agents in one entry, a second agent's give-up is not told while the other's still stands.**
 - **A deleted worker or timer is back after up to about 65 s** (the period plus the second look).
 - **The count of created sessions is lost on a server restart,** and the restart itself creates a missing session.
 - **A session that is created again does not continue the old conversation.**

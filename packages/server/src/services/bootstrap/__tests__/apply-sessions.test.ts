@@ -1618,6 +1618,17 @@ describe('runBootstrapSessions', () => {
       expect(await run([session()])).toEqual([{ key: 'watch', sessionId: 'old-watch' }]);
     });
 
+    it('the pass hands over a child link it could not write, with the parent it was to name', async () => {
+      const withChild = [session({ children: [{ key: 'helper', branch: 'ops/helper' }] })];
+      await bound();
+      await run(withChild);
+      const helper = (await bindingOf('session', 'helper'))!.resourceId;
+      world.sessions.get(helper)!.parentSessionId = 'gone-parent';
+      world.failLinkWrite = true;
+
+      expect(await run(withChild)).toContainEqual({ key: 'helper', sessionId: helper, unlinkedParentSessionId: 'old-watch' });
+    });
+
     it('the pass hands over nothing on a dry run or in multi-user mode, also with no sessions listed', async () => {
       await bound();
 

@@ -90,7 +90,7 @@ export function createSessionMessagePort(
   sessionManager: Pick<SessionManager, 'deliverWorkerNotification' | 'getPathResolverForSessionId' | 'resolvePausedMessageTarget'>,
   interSessionMessageService: Pick<InterSessionMessageService, 'sendMessage'>,
 ): BootstrapSessionDeps['sendSessionMessage'] {
-  return async ({ from, toSessionId, toWorkerId, content }) => {
+  return async ({ from, toSessionId, toWorkerId, content, noReply }) => {
     const resolver =
       sessionManager.getPathResolverForSessionId(toSessionId) ??
       (await sessionManager.resolvePausedMessageTarget(toSessionId))?.resolver;
@@ -99,7 +99,7 @@ export function createSessionMessagePort(
     }
     const sent = await sendSessionMessage(
       { sessionManager, interSessionMessageService },
-      { from, toSessionId, toWorkerId, content, resolver },
+      { from, toSessionId, toWorkerId, content, resolver, ...(noReply ? { noReply } : {}) },
     );
     return sent.delivery;
   };

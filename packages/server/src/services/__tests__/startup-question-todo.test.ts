@@ -256,3 +256,111 @@ describe('StartupQuestionTodo', () => {
     expect(broadcasts).toEqual([]);
   });
 });
+
+describe('StartupQuestionTodo: reporting an agent that still waits', () => {
+  let asking: Set<string>;
+  let found: string[];
+  let created: number;
+
+  function build(over: Partial<StartupQuestionTodoDeps> = {}) {
+    const todos = fakeTodos();
+    const subject = new StartupQuestionTodo({
+      todoRepository: {
+        ...todos.repository,
+        create: async (params: CreateTodoParams) => {
+          created += 1;
+          return todos.repository.create(params);
+        },
+        list: () => todos.repository.list({}),
+      } as unknown as TodoRepository,
+      getSession: () =>
+        ({
+          createdBy: 'u',
+          workers: new Map(
+            ['w1', 'w2'].map((id) => [
+              id,
+              { type: 'agent', name: id, pty: {}, activityDetector: { isStartupQuestion: () => asking.has(id) } },
+            ]),
+          ),
+        }) as unknown as InternalSession,
+      isPausing: () => false,
+      isDeleting: () => false,
+      isConversionHeld: () => false,
+      broadcast: () => {},
+      onStillWaiting: (sessionId, workerId) => void found.push(`${sessionId}/${workerId}`),
+      ...over,
+    });
+    const wait = async (workerId = 'w1') => {
+      subject.observe(SESSION, workerId, 'asking', true);
+      jest.advanceTimersByTime(STARTUP_QUESTION_TODO_DELAY_MS);
+      await flush();
+    };
+    const leave = (workerId = 'w1') => subject.observe(SESSION, workerId, 'idle', false);
+    return { wait, leave };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    asking = new Set(['w1', 'w2']);
+    found = [];
+    created = 0;
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it('reports three findings in a row once', async () => {
+    const h = build();
+    await h.wait();
+    await h.wait();
+    await h.wait();
+
+    expect(found).toEqual(['s1/w1']);
+  });
+
+  it('reports again after the question was left, while the old TODO is open', async () => {
+    const h = build();
+    await h.wait();
+    h.leave();
+    await h.wait();
+
+    expect(found).toEqual(['s1/w1', 's1/w1']);
+    expect(created).toBe(1);
+  });
+
+  it('reports two workers of one session once, until both have left', async () => {
+    const h = build();
+    await h.wait('w1');
+    await h.wait('w2');
+    h.leave('w1');
+    await h.wait('w1');
+    expect(found).toEqual(['s1/w1']);
+
+    h.leave('w1');
+    h.leave('w2');
+    await h.wait('w2');
+    expect(found).toEqual(['s1/w1', 's1/w2']);
+  });
+
+  it('reports without a TODO repository', async () => {
+    await build({ todoRepository: null }).wait();
+
+    expect(found).toEqual(['s1/w1']);
+  });
+
+  it('reports nothing once the question is gone from the screen', async () => {
+    asking.clear();
+    await build().wait();
+
+    expect(found).toEqual([]);
+  });
+
+  it('makes the TODO when the report throws', async () => {
+    const h = build({
+      onStillWaiting: () => {
+        throw new TypeError('no');
+      },
+    });
+    await h.wait();
+
+    expect(created).toBe(1);
+  });
+});

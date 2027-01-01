@@ -61,6 +61,7 @@ import { isDeletionInProgress } from './services/worktree-deletion-service.js';
 import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
+import { createManagedSessionTelling } from './services/bootstrap/managed-session-telling.js';
 import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
 import { createWorktreeWithSession } from './services/worktree-creation-service.js';
 import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
@@ -678,6 +679,8 @@ export async function createAppContext(
 
   const sessionManager = await SessionManagerClass.create({
     isManagedSession,
+    onStartupQuestionWaiting: (sessionId, workerId) =>
+      managedSessions?.getKeeper()?.reportStartupQuestion(sessionId, workerId),
     onUnexpectedAgentExit: managedSessions ? (exit) => managedSessions.relay.push(exit) : undefined,
     sandboxSettingsCheck,
     userMode,
@@ -1074,6 +1077,15 @@ export async function createAppContext(
               },
             });
             keeper.onStop(() => check.stop());
+            keeper.onTrouble(
+              createManagedSessionTelling({
+                keeper,
+                ...checkParts,
+                todos: todoRepository,
+                serverUserId: () => userMode.authenticate(() => undefined)?.id ?? null,
+                broadcast: options?.broadcastToApp ?? (() => {}),
+              }),
+            );
             recreation = new ManagedSessionRecreation({
               keeper,
               isSessionTouchable: (sessionId) => sessionManager.managedSessionState(sessionId) === 'touchable',

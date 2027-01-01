@@ -46,6 +46,8 @@ export interface PassRecord {
   onRestart?: string;
   /** Where the session's files are. Never logged. */
   folder?: string;
+  /** A child the pass could not point at this session of its parent. */
+  unlinkedParentSessionId?: string;
 }
 
 /** A record of an entry that has a session. */
@@ -85,6 +87,18 @@ export type ManagedSessionState =
   | 'not-loaded';
 
 export type GiveUpReason = 'limit' | 'cannot-run' | 'agent-unresolved';
+
+/** A state of an entry that a person is to be told about, reported once as it is entered. */
+export type KeeperTrouble = { key: string } & (
+  | { kind: 'agent-down'; sessionId: string; workerId: string; reason: Exclude<GiveUpReason, 'agent-unresolved'> }
+  | { kind: 'worker-not-created'; sessionId: string; reason: Exclude<GiveUpReason, 'cannot-run'> }
+  | { kind: 'session-not-created'; previousSessionId?: string }
+  | { kind: 'session-still-missing'; previousSessionId?: string }
+  | { kind: 'child-link'; sessionId: string; parentSessionId: string }
+  | { kind: 'startup-question'; sessionId: string; workerId: string }
+);
+
+type TroubleListener = (trouble: KeeperTrouble) => void | Promise<void>;
 
 /** The creations of deleted agent workers of one entry, apart from the series of ended terminals. */
 export interface WorkerRecreation {
@@ -161,6 +175,7 @@ export class ManagedSessionKeeper {
   /** Sessions whose repair is queued or running. */
   private readonly repairing = new Set<string>();
   private readonly stopListeners: Array<() => void> = [];
+  private troubleListener: TroubleListener | undefined;
 
   constructor(
     records: readonly PassRecord[],
@@ -171,7 +186,7 @@ export class ManagedSessionKeeper {
       this.entries.set(record.key, {
         ...record,
         gone: record.sessionId === undefined,
-        parentLinkNotUpdated: false,
+        parentLinkNotUpdated: record.unlinkedParentSessionId !== undefined,
         sessionGaveUp: false,
         workers: new Map(),
         recreation: { count: 0, gaveUp: null },
@@ -254,6 +269,37 @@ export class ManagedSessionKeeper {
     entry.gone = true;
     this.logger.debug({ key: entry.key, sessionId }, 'Managed session is gone');
     for (const listener of this.goneListeners) listener(entry);
+  }
+
+  /** Set the one listener, and report the child links the start-up pass could not write. */
+  onTrouble(listener: TroubleListener): void {
+    this.troubleListener = listener;
+    for (const record of this.records()) {
+      const parentSessionId = record.unlinkedParentSessionId;
+      if (parentSessionId === undefined || !holdsSession(record)) continue;
+      this.report({ kind: 'child-link', key: record.key, sessionId: record.sessionId, parentSessionId });
+    }
+  }
+
+  /** Hand a trouble to the listener. Whatever it does, nothing here changes. */
+  report(trouble: KeeperTrouble): void {
+    if (this.stopped) return;
+    const failed = (error: unknown): void =>
+      this.logger.warn(
+        { key: trouble.key, kind: trouble.kind, errorName: error instanceof Error ? error.name : 'unknown' },
+        'Telling about a managed session failed unexpectedly',
+      );
+    try {
+      void Promise.resolve(this.troubleListener?.(trouble)).catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  /** An agent has waited at a start-up question; nothing for a session no entry holds. */
+  reportStartupQuestion(sessionId: string, workerId: string): void {
+    const entry = this.bySession(sessionId);
+    if (entry !== undefined) this.report({ kind: 'startup-question', key: entry.key, sessionId, workerId });
   }
 
   /** Call `listener` for each record that is marked gone. */
@@ -472,12 +518,23 @@ export class ManagedSessionKeeper {
     this.schedule(target, exit);
   }
 
-  private giveUp(target: Target, reason: GiveUpReason, attempts: number, exit: AgentExit): void {
+  private giveUp(
+    target: Target,
+    reason: Exclude<GiveUpReason, 'agent-unresolved'>,
+    attempts: number,
+    exit: AgentExit,
+  ): void {
+    const { entry, workerId } = target;
+    // Told once per entry: another worker of it may be given up already.
+    const alreadyDown = [...entry.workers.values()].some((series) => series.gaveUp !== null);
     target.series.gaveUp = reason;
     this.logger.warn(
       { event: 'agent_worker_relaunch_gave_up', ...this.ids(target), attempts, exitCode: exit.exitCode, reason },
       'Agent worker is not started again: the server gave up',
     );
+    if (!alreadyDown && entry.sessionId !== undefined) {
+      this.report({ kind: 'agent-down', key: entry.key, sessionId: entry.sessionId, workerId, reason });
+    }
   }
 
   private schedule(target: Target, exit: AgentExit): void {

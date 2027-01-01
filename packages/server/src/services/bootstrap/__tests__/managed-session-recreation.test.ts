@@ -13,7 +13,7 @@ import type { BootstrapHandoff } from '../apply.js';
 import { bootstrapEntryPlans, type BootstrapSessionDeps } from '../apply-sessions.js';
 import type { BootstrapSessionEntry } from '../config.js';
 import { ManagedSessionCheck } from '../managed-session-check.js';
-import { ManagedSessionKeeper } from '../managed-session-keeper.js';
+import { ManagedSessionKeeper, type KeeperTrouble } from '../managed-session-keeper.js';
 import { ManagedSessionRecreation } from '../managed-session-recreation.js';
 
 const SECOND = 1000;
@@ -55,7 +55,11 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     deletingWorktree: false,
     /** What `createSession` does: make one, refuse, or fail after the session is there. */
     create: 'ok' as 'ok' | 'fails' | 'throws' | 'fails-after',
+    /** The first branch look-up after each creation attempt rejects. */
+    lookupFailsAfterCreate: false,
     onCreate: (_id: string) => {},
+    /** Runs in the follow-up work of a creation, after the new id was taken. */
+    onMark: (_id: string) => {},
     existsFails: false,
     messageFails: false,
     linkFails: false,
@@ -64,6 +68,7 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     /** Runs once, while an attempt is reading what it needs for a creation. */
     duringLookup: undefined as (() => void) | undefined,
   };
+  let lookupFails = false;
   const prompts: Array<string | undefined> = [];
   const broadcasts: Array<{ sessionId: string; recorded: string | undefined }> = [];
   const messages: string[] = [];
@@ -112,15 +117,20 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     repositories: {
       getRepository: (id) =>
         world.repository ? ({ id, path: '/srv/app', setupCommand: null, orchestratorSessionIds: [] } as never) : undefined,
-      addOrchestratorSession: async () => {},
+      addOrchestratorSession: async (_repositoryId, sessionId) => world.onMark(sessionId),
     },
     sessions: {
       sessionExists: async (id) => {
         if (world.existsFails) throw new TypeError('store unavailable');
         return sessions.has(id);
       },
-      findIdsByBranch: async (repositoryId, branch) =>
-        [...sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+      findIdsByBranch: async (repositoryId, branch) => {
+        if (lookupFails) {
+          lookupFails = false;
+          throw new TypeError('store unavailable');
+        }
+        return [...sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id);
+      },
       getLiveSession: (id) => {
         const session = sessions.get(id);
         return session?.live ? ({ id, workers: session.workers } as never) : undefined;
@@ -153,6 +163,7 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     resolveAgent: () => ({ ok: true, agentId: 'claude-code' }),
     createSession: async (input) => {
       prompts.push(input.initialPrompt);
+      lookupFails = world.lookupFailsAfterCreate;
       if (world.create === 'fails') return { ok: false };
       if (world.create === 'throws') throw new RangeError('no');
       const session = add({
@@ -405,6 +416,60 @@ describe('the limit of creations', () => {
     }
     expect(h.prompts).toHaveLength(2);
     expect(h.events('managed_session_recreate_gave_up')).toHaveLength(1);
+  });
+
+  it('counts a failed creation when what it left cannot be looked up, so the limit holds', async () => {
+    const h = harness();
+    h.world.create = 'fails';
+    h.world.lookupFailsAfterCreate = true;
+    h.destroy(h.id());
+    await h.pass(30 * MINUTE);
+
+    expect(h.prompts).toHaveLength(2);
+    expect(h.events('managed_session_recreate_gave_up')).toMatchObject([{ key: 'watch', count: 2 }]);
+    expect(h.events('managed_session_recreate_failed')).toEqual([
+      { event: 'managed_session_recreate_failed', key: 'watch', errorName: 'CreationFailed' },
+    ]);
+  });
+
+  it.each(['fails', 'finds the session'] as const)(
+    'counts a creation once when its session is gone again before the attempt ends and the look-up %s',
+    async (lookup) => {
+      const h = harness([{ ...SINGLE[0]!, orchestrator: true }]);
+      h.world.lookupFailsAfterCreate = lookup === 'fails';
+      let made = '';
+      h.world.onMark = (sessionId) => {
+        h.world.onMark = () => {};
+        made = sessionId;
+        // The keeper is told in both; in the second the row is still there to be found.
+        if (lookup === 'fails') h.destroy(sessionId);
+        else h.keeper.forgetSession(sessionId);
+      };
+      h.destroy(h.id());
+      await h.pass(3 * MINUTE);
+      if (lookup === 'finds the session') {
+        expect(h.id()).toBe(made);
+        h.destroy(made);
+        await h.pass(3 * MINUTE);
+      }
+
+      // The second creation of the two is still allowed.
+      expect(h.prompts).toHaveLength(2);
+      expect(h.events('managed_session_recreate_gave_up')).toEqual([]);
+    },
+  );
+
+  it('adopts a session left by a creation whose look-up failed, after the retry distance', async () => {
+    const h = harness();
+    h.world.create = 'fails-after';
+    h.world.lookupFailsAfterCreate = true;
+    h.destroy(h.id());
+    await h.pass(5 * SECOND);
+    expect(h.events('managed_session_recreate_failed')).toHaveLength(1);
+    await h.pass(2 * MINUTE);
+
+    expect(h.events('managed_session_recreated')).toMatchObject([{ decision: 'adopt' }]);
+    expect(h.prompts).toHaveLength(1);
   });
 
   it('does not count a failure that made nothing: two failures a minute apart, then success', async () => {
@@ -728,5 +793,119 @@ describe('what changed while an attempt was reading', () => {
     await h.pass(5 * SECOND);
     expect(h.prompts).toEqual([]);
     expect(h.noisy()).toEqual([]);
+  });
+});
+
+describe('telling a person about a managed session', () => {
+  function listening(...args: Parameters<typeof harness>) {
+    const h = harness(...args);
+    const troubles: KeeperTrouble[] = [];
+    h.keeper.onTrouble((trouble) => void troubles.push(trouble));
+    return { ...h, troubles };
+  }
+
+  /** Two creations, then a third deletion that the limit refuses. */
+  async function exhaust(h: ReturnType<typeof harness>) {
+    for (let n = 0; n < 3; n += 1) {
+      h.destroy(h.id());
+      await h.pass(10 * SECOND);
+    }
+  }
+
+  it('says the session is still missing at 20 minutes, not a second before, and once', async () => {
+    const h = listening();
+    h.world.create = 'fails';
+    h.destroy('old-watch');
+    await h.pass(20 * MINUTE - SECOND);
+    expect(h.troubles).toEqual([]);
+
+    await h.pass(SECOND);
+    expect(h.troubles).toEqual([{ kind: 'session-still-missing', key: 'watch', previousSessionId: 'old-watch' }]);
+    await h.pass(40 * MINUTE);
+    expect(h.troubles).toHaveLength(1);
+  });
+
+  it('counts from the start for an entry that never had a session', async () => {
+    const h = listening(SINGLE, ['watch']);
+    h.world.repository = false;
+    await h.pass(20 * MINUTE);
+
+    expect(h.troubles).toEqual([{ kind: 'session-still-missing', key: 'watch', previousSessionId: undefined }]);
+  });
+
+  it('says nothing when the entry takes a session first, and counts anew from the next deletion', async () => {
+    const h = listening();
+    h.destroy('old-watch');
+    await h.pass(30 * MINUTE);
+    expect(h.troubles).toEqual([]);
+
+    h.world.create = 'fails';
+    h.destroy(h.id());
+    await h.pass(20 * MINUTE - SECOND);
+    expect(h.troubles).toEqual([]);
+    await h.pass(SECOND);
+    expect(h.troubles.map((t) => t.kind)).toEqual(['session-still-missing']);
+  });
+
+  it('a creation given up within 20 minutes is told as that only', async () => {
+    const h = listening();
+    await exhaust(h);
+    await h.pass(30 * MINUTE);
+
+    expect(h.troubles).toEqual([{ kind: 'session-not-created', key: 'watch', previousSessionId: expect.any(String) }]);
+  });
+
+  it('a child whose parent has no session is not told, and its 20 minutes start over', async () => {
+    const h = listening(FAMILY);
+    h.world.create = 'fails';
+    h.destroy('old-watch');
+    h.destroy('old-helper');
+    await h.pass(20 * MINUTE);
+    expect(h.troubles.map((t) => t.key)).toEqual(['watch']);
+
+    h.world.create = 'ok';
+    h.add({ id: 'later', branch: 'ops/watch' });
+    // The parent is adopted at its next retry; the child cannot be made on a parent that is held.
+    h.world.untouchable.add('later');
+    await h.pass(20 * MINUTE - SECOND);
+    expect(h.id()).toBe('later');
+    expect(h.troubles).toHaveLength(1);
+    await h.pass(SECOND);
+    expect(h.troubles.map((t) => t.key)).toEqual(['watch', 'helper']);
+  });
+
+  it('says nothing after the keeper stopped', async () => {
+    const h = listening();
+    h.world.create = 'fails';
+    h.destroy('old-watch');
+    h.keeper.stop();
+    await h.pass(30 * MINUTE);
+
+    expect(h.troubles).toEqual([]);
+  });
+
+  it('a throwing listener leaves the give-up as it is', async () => {
+    const h = harness();
+    h.keeper.onTrouble(() => {
+      throw new TypeError('no');
+    });
+    await exhaust(h);
+
+    expect(h.keeper.record('watch')?.sessionGaveUp).toBe(true);
+    expect(h.events('managed_session_recreate_gave_up')).toHaveLength(1);
+    expect(h.prompts).toHaveLength(2);
+  });
+
+  it('reports a child link that could not be written once, until the entry takes a session', async () => {
+    const h = listening(FAMILY);
+    h.world.linkFails = true;
+    h.destroy('old-watch');
+    await h.pass(10 * SECOND);
+    const first = h.id();
+    h.destroy(first);
+    await h.pass(10 * SECOND);
+
+    expect(h.events('managed_child_link_not_updated')).toHaveLength(2);
+    expect(h.troubles).toEqual([{ kind: 'child-link', key: 'helper', sessionId: 'old-helper', parentSessionId: first }]);
   });
 });

@@ -135,6 +135,8 @@ export interface BootstrapSessionDeps {
     toSessionId: string;
     toWorkerId: string;
     content: string;
+    /** No reply instructions are given with the message. */
+    noReply?: true;
   }): Promise<WorkerNotificationResult>;
   /** The carrier of a restart prompt: a notice to the worker that holds the text itself. */
   notices: {
@@ -757,8 +759,10 @@ async function applyTree(
   const sessionId = MANAGED_DECISIONS.has(outcome.decision) ? outcome.resourceId : undefined;
   const onRestart = node.entry.prompts?.onRestart;
   const folder = sessionId === undefined ? undefined : await sessionFolder(ctx.deps, sessionId);
+  const unlinked = outcome.parentLinkFailed === true ? parent?.resourceId : undefined;
   ctx.managed.push({
     key: node.key,
+    ...(unlinked !== undefined ? { unlinkedParentSessionId: unlinked } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(onRestart !== undefined ? { onRestart } : {}),
     ...(folder !== undefined ? { folder } : {}),

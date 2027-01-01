@@ -40,7 +40,14 @@ export const CHECK_TIMING_DEFAULTS: CheckTiming = {
 export interface ManagedSessionCheckDeps {
   keeper: Pick<
     ManagedSessionKeeper,
-    'records' | 'limits' | 'recreationOf' | 'dropMissingWorkers' | 'enqueue' | 'sendRestartNotice' | 'forgetSession'
+    | 'records'
+    | 'limits'
+    | 'recreationOf'
+    | 'dropMissingWorkers'
+    | 'enqueue'
+    | 'sendRestartNotice'
+    | 'forgetSession'
+    | 'report'
   >;
   /** The config's entries by key. */
   entries: ReadonlyMap<string, BootstrapEntryPlan>;
@@ -322,6 +329,7 @@ export class ManagedSessionCheck {
     const message = 'A deleted agent worker is not created again: the server gave up';
     if (reason === 'agent-unresolved') this.logger.error(fields, message);
     else this.logger.warn(fields, message);
+    this.deps.keeper.report({ kind: 'worker-not-created', key, sessionId, reason });
   }
 
   /** The pass's timer step for one entry of a session that is running. */

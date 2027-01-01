@@ -2,7 +2,7 @@
  * How SessionManager wires the start-up question TODO: the real detector arms it, and every way a worker's
  * terminal ends cancels it.
  */
-import { describe, it, expect, jest, afterEach, spyOn } from 'bun:test';
+import { describe, it, expect, jest, afterEach, spyOn, mock } from 'bun:test';
 import {
   h,
   installConversionHoldHarness,
@@ -108,5 +108,31 @@ describe('SessionManager: the start-up question TODO', () => {
     expect(h.manager.resizeWorker(session.id, workerId, 90, 40)).toBe(true);
 
     expect(resize).toHaveBeenCalledWith(90, 40);
+  });
+});
+
+describe('SessionManager: reporting an agent that waits at a start-up question', () => {
+  const onStartupQuestionWaiting = mock((_sessionId: string, _workerId: string) => {});
+  installConversionHoldHarness({ onStartupQuestionWaiting });
+  afterEach(() => {
+    jest.useRealTimers();
+    onStartupQuestionWaiting.mockClear();
+  });
+
+  it('calls the option with the session and worker the real detector found still waiting', async () => {
+    const session = await createSession();
+    const workerId = workerOfType(session, 'agent').id;
+    const chunks = await fixture();
+
+    jest.useFakeTimers();
+    for (const chunk of chunks) ptyOf(session.id, workerId).simulateData(chunk);
+    jest.advanceTimersByTime(300);
+    jest.advanceTimersByTime(1);
+    expect(onStartupQuestionWaiting).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(STARTUP_QUESTION_TODO_DELAY_MS);
+    jest.useRealTimers();
+
+    await until(async () => (await openTodos(session.id)).length === 1);
+    expect(onStartupQuestionWaiting.mock.calls).toEqual([[session.id, workerId]]);
   });
 });
