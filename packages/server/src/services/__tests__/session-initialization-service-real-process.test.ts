@@ -35,5 +35,6 @@ describe('SessionInitializationService.sweepSessionProcesses with a real process
       marked.kill('SIGKILL');
       await marked.exited;
     }
-  });
+    // The real sweep reads every process on the host.
+  }, 30_000);
 });

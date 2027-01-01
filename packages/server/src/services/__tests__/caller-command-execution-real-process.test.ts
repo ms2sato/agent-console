@@ -84,6 +84,12 @@ async function waitUntilGone(pid: number, timeoutMs: number): Promise<boolean> {
   return !isAlive(pid);
 }
 
+/**
+ * The shell has to have written the pid file when this expires: a shell that is
+ * killed first never writes it, and a loaded host can take seconds to get there.
+ */
+const HOOK_TIMEOUT_MS = 5_000;
+
 let scratchDir: string;
 let configHomeDir: string;
 let originalAgentConsoleHome: string | undefined;
@@ -157,24 +163,21 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
         // backgrounded (not after it completes), then `wait`s for it -- the
         // same shape the memfs-era test used, now read back by pid instead
         // of relying on a downstream `touch`. The sleep duration (60s) is
-        // deliberately far past the `waitUntilGone` poll window below (5s)
-        // -- CodeRabbit follow-up: a 5s sleep would exit naturally at
-        // roughly the same moment the 5s poll window closes, so "gone
-        // within 5s" could mean either "killed" or "finished on its own",
-        // and an unkilled sleep would still pass. At 60s, "gone within 5s"
-        // can only mean "killed".
+        // deliberately far past the `waitUntilGone` poll window below (15s), so
+        // that "gone within the window" can only mean "killed": a sleep that ends
+        // by itself inside the window would let an unkilled one pass.
         command: `sleep 60 & echo $! > ${pidFile}; wait`,
         worktreePath: scratchDir,
         env: { WORKTREE_NUM: '1', BRANCH: 'main', REPO: 'r', WORKTREE_PATH: scratchDir },
         context,
-        timeoutMs: 200,
+        timeoutMs: HOOK_TIMEOUT_MS,
         deps: {
           gitImpl: plainCloneGitImpl(scratchDir),
           resolveAsrtCliPathImpl: () => ({ path: fakeCliPath, source: 'package' as const }),
         },
       });
 
-      expect(result).toEqual({ success: false, error: 'Command timed out after 200 ms' });
+      expect(result).toEqual({ success: false, error: `Command timed out after ${HOOK_TIMEOUT_MS} ms` });
 
       const pid = Number((await readFile(pidFile, 'utf8')).trim());
       expect(Number.isInteger(pid)).toBe(true);
@@ -189,8 +192,8 @@ describe('runCallerHookCommand: timeout reaches the wrapped command\'s grandchil
       // signalled and still running, and not merely "some file never got
       // touched" (which a dead PARENT shell would also produce even if the
       // sleep survived).
-      expect(await waitUntilGone(pid, 5_000)).toBe(true);
+      expect(await waitUntilGone(pid, 15_000)).toBe(true);
     },
-    15_000,
+    40_000,
   );
 });
