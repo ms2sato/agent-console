@@ -99,6 +99,13 @@ async function until(condition: () => boolean | Promise<boolean>, attempts = 400
 
 const settle = (ms = 20) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * The spied lines about one session. A spy on the root logger also receives what earlier tests left running,
+ * in this file or another; every line of the outbox carries its session id.
+ */
+const linesOf = (spy: { mock: { calls: unknown[][] } }, sessionId: string) =>
+  spy.mock.calls.filter((call) => (call[0] as { sessionId?: string } | undefined)?.sessionId === sessionId);
+
 function fakeLoops(options: { failSpawn: boolean }) {
   const children: Array<{ texts: string[]; push: (event: object) => void }> = [];
   let spawns = 0;
@@ -1264,7 +1271,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         for (const index of [0, 1]) {
           await c.take(index, 'exited');
           expect(c.outbox.owns(rowId)).toBe(true);
-          expect(errorSpy).not.toHaveBeenCalled();
+          expect(linesOf(errorSpy, 's')).toEqual([]);
           await c.trigger();
         }
 
@@ -1273,8 +1280,8 @@ describe('notification outbox: the live path of the delivery seam', () => {
         expect(c.outbox.owns(rowId)).toBe(false);
         expect(c.rows.map((r) => r.id)).toContain(rowId);
         expect(c.deleted).toEqual([]);
-        expect(errorSpy).toHaveBeenCalledTimes(1);
-        expect(errorSpy.mock.calls[0][0]).toEqual({ sessionId: 's', workerId: 'w', rowId, kind: 'internal-timer', count: 3 });
+        expect(linesOf(errorSpy, 's')).toHaveLength(1);
+        expect(linesOf(errorSpy, 's')[0][0]).toEqual({ sessionId: 's', workerId: 'w', rowId, kind: 'internal-timer', count: 3 });
         expect(c.outbox.pendingRetryCount()).toBe(1);
         await c.trigger();
         expect(c.writes).toHaveLength(4);
@@ -1323,7 +1330,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         expect(c.outbox.owns(c.writes[0].rowId)).toBe(true);
         expect(c.writes).toHaveLength(4);
         expect(c.fieldsOf(3).redelivered).toBe('true');
-        expect(errorSpy).not.toHaveBeenCalled();
+        expect(linesOf(errorSpy, 's')).toEqual([]);
       } finally {
         errorSpy.mockRestore();
         c.outbox.dispose();
@@ -1517,7 +1524,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
         expect(allWrites()).not.toContain('action=NEVER_TYPED');
         expect(await rowsOf(session.id)).toHaveLength(1);
-        const messages = warns.mock.calls.map((c) => String(c[1]));
+        const messages = linesOf(warns, session.id).map((c) => String(c[1]));
         expect(messages.length).toBeGreaterThan(0);
         expect(messages.filter((m) => !m.includes('was not ready'))).toEqual([]);
 
