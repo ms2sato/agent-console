@@ -87,7 +87,8 @@ type SessionBaseKeys =
   | 'initiatedBy'
   | 'isShared'
   | 'recoveryState'
-  | 'prepareForConversion';
+  | 'prepareForConversion'
+  | 'managedByConfig';
 export type _SessionBaseKeys = Assert<Equals<keyof SessionBase, SessionBaseKeys>>;
 export type _WorktreeSessionKeys = Assert<
   Equals<keyof WorktreeSession, SessionBaseKeys | 'type' | 'repositoryId' | 'repositoryName' | 'worktreeId' | 'isMainWorktree'>
@@ -384,6 +385,14 @@ describe('AppServerMessageSchema', () => {
       expectInvalid({
         type: 'session-created',
         session: { ...worktreeSession, createdByUsername: 123 },
+      });
+    });
+
+    it('should reject session with managedByConfig set to false', () => {
+      expectValid({ type: 'session-created', session: { ...worktreeSession, managedByConfig: true } });
+      expectInvalid({
+        type: 'session-created',
+        session: { ...worktreeSession, managedByConfig: false },
       });
     });
 

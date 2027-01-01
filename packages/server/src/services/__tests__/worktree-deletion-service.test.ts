@@ -89,6 +89,7 @@ const mockWorktreeService = {
 // Import after mocks are set up
 const {
   deleteWorktree,
+  findSessionsAtPath,
   _getDeletionsInProgress,
 } = await import('../worktree-deletion-service.js');
 
@@ -1544,5 +1545,19 @@ describe('deleteWorktree session deletion locks', () => {
 
     expect(deps.sessionManager.killSessionWorkers.mock.calls).toEqual([['sess-1']]);
     expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+  });
+});
+
+describe('findSessionsAtPath', () => {
+  it('returns the live and the paused sessions at the path, and no other', async () => {
+    const at = (id: string, locationPath: string) => ({ ...DEFAULT_WORKTREE_SESSION, id, locationPath });
+    const sessionManager = createMockSessionManager(
+      [at('live', WORKTREE_PATH), at('live-elsewhere', '/elsewhere')],
+      [at('paused', WORKTREE_PATH), at('paused-elsewhere', '/elsewhere')],
+    );
+
+    const found = await findSessionsAtPath(sessionManager, WORKTREE_PATH);
+
+    expect(found.map((session) => session.id)).toEqual(['live', 'paused']);
   });
 });

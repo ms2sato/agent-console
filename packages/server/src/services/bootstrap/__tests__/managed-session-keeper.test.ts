@@ -166,6 +166,21 @@ describe('ManagedSessionKeeper: what is started again', () => {
   });
 });
 
+describe('ManagedSessionKeeper: which sessions are managed', () => {
+  it('answers true for a recorded session, also while paused or after a stop, and false once it is deleted', () => {
+    const { keeper } = harness();
+    expect(keeper.isManagedSession('s1')).toBe(true);
+    expect(keeper.isManagedSession('unknown')).toBe(false);
+
+    keeper.pauseSession('s1');
+    keeper.stop();
+    expect(keeper.isManagedSession('s1')).toBe(true);
+
+    keeper.forgetSession('s1');
+    expect(keeper.isManagedSession('s1')).toBe(false);
+  });
+});
+
 describe('ManagedSessionKeeper: the limit', () => {
   async function threeStarts(h: ReturnType<typeof harness>) {
     for (const delay of [5 * SECOND, 30 * SECOND, 2 * MINUTE]) {

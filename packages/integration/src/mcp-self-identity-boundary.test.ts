@@ -210,6 +210,7 @@ describe(
       });
 
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager: await RepositoryManager.create({ jobQueue }),
         agentManager,

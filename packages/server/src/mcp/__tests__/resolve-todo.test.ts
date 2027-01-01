@@ -69,6 +69,7 @@ describe('resolve_todo', () => {
     broadcastToApp?: (msg: AppServerMessage) => void;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

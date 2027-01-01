@@ -98,6 +98,7 @@ describe('create_html_artifact', () => {
     broadcastToApp?: (msg: AppServerMessage) => void;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,
@@ -485,6 +486,7 @@ describe('create_html_artifact', () => {
         delete: artifactRepository.delete.bind(artifactRepository),
       };
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

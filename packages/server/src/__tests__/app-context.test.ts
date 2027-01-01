@@ -171,6 +171,12 @@ describe('AppContext', () => {
       expect(appContext.sharedAccountRepository).toBeDefined();
     });
 
+    it('counts no session as declared in the bootstrap config by default', async () => {
+      appContext = await createTestContext();
+
+      expect(appContext.isManagedSession('any-session')).toBe(false);
+    });
+
     it('gives the session manager the prepare service that reminds a worker that came back', async () => {
       const wired = spyOn(SessionManager.prototype, 'setPrepareReminder');
       try {

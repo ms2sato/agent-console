@@ -26,7 +26,10 @@
  *      and gets the entry's restart prompt once each time;
  *   9. the fourth end leaves it down; after it is started by hand, its next end
  *      leaves it down too;
- *  10. the server log has the four lines of the keeper with their fields.
+ *  10. the server log has the four lines of the keeper with their fields;
+ *  11. over MCP a declared session is reported as `managedByConfig` and a
+ *      hand-made one is not, and `pause_session`, `close_session` and
+ *      `remove_worktree` refuse a declared one, which stays as it was.
  *
  * The scratch directory is left in place; its path is printed.
  *
@@ -239,11 +242,17 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
     });
     const mcpSessionId = initialized.headers.get('mcp-session-id') ?? '';
     await mcp('notifications/initialized', {}, mcpSessionId);
-    const callTool = async (name: string, args: unknown): Promise<string> => {
-      const res = await mcp('tools/call', { name, arguments: args }, mcpSessionId);
+    /** A tool's answer, refusals included. `sessionId` is the MCP session of the server that is asked. */
+    const toolAnswer = async (name: string, args: unknown, sessionId = mcpSessionId) => {
+      const res = await mcp('tools/call', { name, arguments: args }, sessionId);
       const body = (await res.json()) as { result?: { isError?: boolean; content?: { text?: string }[] } };
-      if (!body.result || body.result.isError) throw new SetupError(`${name} failed: ${JSON.stringify(body)}`);
-      return body.result.content?.[0]?.text ?? '';
+      if (!body.result) throw new SetupError(`${name} failed: ${JSON.stringify(body)}`);
+      return { isError: body.result.isError === true, text: body.result.content?.[0]?.text ?? '' };
+    };
+    const callTool = async (name: string, args: unknown): Promise<string> => {
+      const { isError, text } = await toolAnswer(name, args);
+      if (isError) throw new SetupError(`${name} failed: ${text}`);
+      return text;
     };
 
     const activatedByRest = async () => {
@@ -351,8 +360,8 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
     const repo = await createScratchGitRepo({ parentDir: root, name: 'repo-' });
     await repo.git(['branch', '-M', 'main']);
     const configPath = path.join(root, 'bootstrap.yaml');
-    const entry = (key: string) => `  - key: ${key}
-    repository: app
+    const entry = (key: string, extra = '') => `  - key: ${key}
+${extra}    repository: app
     branch: ops/${key}
     agent: ${agent.id}
     prompts:
@@ -360,7 +369,7 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
 `;
     writeFileSync(
       configPath,
-      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed')}`,
+      `version: 1\nrepositories:\n  - key: app\n    path: ${repo.dir}\nsessions:\n${entry('watch')}${entry('typed', '    orchestrator: true\n')}`,
     );
     const keeperLog = path.join(root, 'server-keeper.log');
     server = Bun.spawn({
@@ -471,6 +480,33 @@ exec tee -a '${stubState}'/"$AGENT_CONSOLE_SESSION_ID".input
       '10: three agent_worker_restart_notice lines with outcome sent',
       noticeLines,
     );
+
+    console.log('==> an agent asks about, and tries to end, a declared session');
+    const again11 = await mcp('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'agent-exit-smoke', version: '1.0.0' },
+    });
+    const keeperMcpId = again11.headers.get('mcp-session-id') ?? '';
+    await mcp('notifications/initialized', {}, keeperMcpId);
+    const managedByConfig = async ({ sessionId }: Target) => {
+      const { text } = await toolAnswer('get_session_status', { sessionId }, keeperMcpId);
+      return (JSON.parse(text) as { managedByConfig?: boolean }).managedByConfig;
+    };
+    check((await managedByConfig(watch)) === true, '11: get_session_status says managedByConfig true');
+    check((await managedByConfig(handMade)) === undefined, '11: and nothing for a hand-made session');
+    const refused = async (name: string, args: unknown, target: Target) => {
+      const answer = await toolAnswer(name, args, keeperMcpId);
+      const { status } = await fetch(`${baseUrl}/api/sessions/${target.sessionId}`);
+      check(
+        answer.isError && answer.text.includes("declared in the server's bootstrap config") && status === 200,
+        `11: ${name} refuses a declared session`,
+        { answer: answer.text.slice(0, 120), status },
+      );
+    };
+    await refused('pause_session', { sessionId: watch.sessionId, fromSessionId: typed.sessionId }, watch);
+    await refused('close_session', { sessionId: watch.sessionId }, watch);
+    await refused('remove_worktree', { sessionId: typed.sessionId }, typed);
 
     console.log(`\n${failures === 0 ? 'OK' : `${failures} FAILED`}`);
     return failures === 0 ? 0 : 1;

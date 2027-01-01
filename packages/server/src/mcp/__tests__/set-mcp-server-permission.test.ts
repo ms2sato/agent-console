@@ -148,6 +148,7 @@ describe('set_mcp_server_permission', () => {
   async function mountMcpApp(mcpAuthMode: McpAuthMode = 'off'): Promise<void> {
     registry = new McpTokenRegistry();
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

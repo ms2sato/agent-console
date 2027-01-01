@@ -65,6 +65,7 @@ describe('set_orchestrator_session / clear_orchestrator_session', () => {
 
   async function mountMcpApp(): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

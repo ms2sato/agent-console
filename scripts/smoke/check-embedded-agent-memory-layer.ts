@@ -603,6 +603,7 @@ async function main(engine: EngineSelection, expectNoMemory: boolean): Promise<v
     app.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

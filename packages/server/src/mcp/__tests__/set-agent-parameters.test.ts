@@ -72,6 +72,7 @@ describe('set_agent_parameters', () => {
   async function mountMcpApp(mcpAuthMode: McpAuthMode = 'off'): Promise<void> {
     registry = new McpTokenRegistry();
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

@@ -204,6 +204,7 @@ describe('Client-Server Boundary: restore-info WorkerServerMessage (Transcript R
       });
       app.route('/api', api);
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,
@@ -468,6 +469,7 @@ describe('Client-Server Boundary: restore-info WorkerServerMessage (Transcript R
       });
       app.route('/api', api);
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,
@@ -762,6 +764,7 @@ describe('Client-Server Boundary: restore-info WorkerServerMessage (Transcript R
       });
       app.route('/api', api);
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

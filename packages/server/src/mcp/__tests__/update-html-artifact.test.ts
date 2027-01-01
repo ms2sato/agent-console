@@ -81,6 +81,7 @@ describe('update_html_artifact', () => {
     broadcastToApp?: (msg: AppServerMessage) => void;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

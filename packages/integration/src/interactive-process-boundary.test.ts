@@ -177,6 +177,7 @@ describe('Interactive Process MCP boundary: shared type contract', () => {
     );
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({ jobQueue: testJobQueue }),
       agentManager,
@@ -513,6 +514,7 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
     );
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({ jobQueue: testJobQueue }),
       agentManager,

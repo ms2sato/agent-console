@@ -121,6 +121,7 @@ describe('review annotations ownership (write_review_annotations / clear_review_
     mcpTokenRegistry?: McpTokenRegistry;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

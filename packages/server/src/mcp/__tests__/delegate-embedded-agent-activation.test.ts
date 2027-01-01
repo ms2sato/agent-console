@@ -265,6 +265,7 @@ describe('delegate_to_worktree: embedded-agent auto-activation (Issue #1260 PR-1
 
     const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: embeddedAgentManager });
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

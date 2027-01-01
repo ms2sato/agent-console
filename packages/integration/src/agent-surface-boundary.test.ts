@@ -169,6 +169,7 @@ describe('Agent surface boundary: list_agents wire-level shape (Issue #1160 PR-A
     });
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({
         jobQueue: testJobQueue,

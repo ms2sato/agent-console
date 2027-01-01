@@ -213,6 +213,7 @@ describe('E2E: interrupted-turn parent notification', () => {
       });
       app.route('/api', api);
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

@@ -110,6 +110,44 @@ describe('bootstrap config call site (createAppContext only)', () => {
     expect(order.slice(0, 2)).toEqual(['keeper', 'sessions']);
   }, BOOT_TIMEOUT_MS);
 
+  it('counts a session of the config as managed once the pass has run, and sends it to the clients again', async () => {
+    await writeFile(configPath, ['sessions:', '  - key: watch', '    repository: app', '    branch: ops/watch', ''].join('\n'), { flag: 'a' });
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+    const context = await createAppContext({ dbPath: ':memory:' });
+    appContext = context;
+    // A paused session already bound to the entry: the pass finds it and starts nothing.
+    const { id: repositoryId } = await context.db.selectFrom('repositories').select('id').executeTakeFirstOrThrow();
+    await context.sessionRepository.save(
+      buildPersistedWorktreeSession({
+        id: 'declared-session',
+        repositoryId,
+        worktreeId: 'ops/watch',
+        locationPath: scratch.dir,
+        serverPid: null,
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        workers: [buildPersistedAgentWorker({ id: 'w1' })],
+      }),
+    );
+    await context.db
+      .insertInto('bootstrap_bindings')
+      .values({ kind: 'session', key: 'watch', resource_id: 'declared-session', created_at: '2026-01-01T00:00:00.000Z' })
+      .execute();
+    const sent: Array<{ id: string; managedByConfig?: boolean }> = [];
+    context.sessionManager.setSessionLifecycleCallbacks({
+      onSessionPaused: ({ id, managedByConfig }) => void sent.push({ id, managedByConfig }),
+    });
+    expect(context.isManagedSession('declared-session')).toBe(false);
+
+    await context.startBootstrapSessions?.();
+
+    expect(context.isManagedSession('declared-session')).toBe(true);
+    expect(sent).toEqual([{ id: 'declared-session', managedByConfig: true }]);
+
+    await context.sessionManager.forceDeleteSession('declared-session');
+
+    expect(context.isManagedSession('declared-session')).toBe(false);
+  }, BOOT_TIMEOUT_MS);
+
   it.each([
     ['without a config file', { AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false }, undefined],
     ['on a dry run', { AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: true }, 'file'],

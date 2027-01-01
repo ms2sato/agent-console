@@ -67,6 +67,8 @@ export interface SessionConverterDeps {
   isServerStopping?: () => boolean;
   /** The session's `prepareForConversion`; absent in unit tests, meaning none. */
   getPrepareForConversion?: (sessionId: string) => PrepareForConversion | null;
+  /** Absent in unit tests, meaning no session is managed. */
+  isManagedSession?: IsManagedSession;
   /**
    * Definition lookup for embedded-agent wire conversions (#1556).
    * Optional, matching `WorkerManager`'s `getEmbeddedAgentFn` test-seam
@@ -74,6 +76,9 @@ export interface SessionConverterDeps {
    */
   getEmbeddedAgent?: (id: string) => EmbeddedAgentDefinition | undefined;
 }
+
+/** Whether the session is one the server's bootstrap config declares. */
+export type IsManagedSession = (sessionId: string) => boolean;
 
 /** Re-export so tests can reference the same type the service expects. */
 export type { RepositoryDisplayLookup as SessionConverterRepositoryLookup };
@@ -132,6 +137,11 @@ export class SessionConverterService {
   private deriveCreatedByUsername(createdBy: string | null | undefined): string | null {
     if (createdBy == null) return null;
     return this.deps.usernameLookup.getUsername(createdBy);
+  }
+
+  /** `managedByConfig` is only ever `true`; other sessions carry no such field. */
+  private deriveManagedByConfig(sessionId: string): { managedByConfig?: true } {
+    return this.deps.isManagedSession?.(sessionId) ? { managedByConfig: true } : {};
   }
 
   computeActivationState(session: InternalSession): SessionActivationState {
@@ -219,6 +229,7 @@ export class SessionConverterService {
       isShared: this.deriveIsShared(session.createdBy),
       recoveryState: session.recoveryState ?? 'healthy',
       prepareForConversion: this.derivePrepareForConversion(session.id, session.createdBy),
+      ...this.deriveManagedByConfig(session.id),
     };
 
     if (session.type === 'worktree') {
@@ -322,6 +333,7 @@ export class SessionConverterService {
       isShared: this.deriveIsShared(p.createdBy),
       recoveryState: p.recoveryState ?? 'healthy',
       prepareForConversion: this.derivePrepareForConversion(p.id, p.createdBy),
+      ...this.deriveManagedByConfig(p.id),
     };
 
     if (p.type === 'worktree') {

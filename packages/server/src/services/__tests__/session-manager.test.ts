@@ -634,6 +634,14 @@ describe('SessionManager', () => {
       expect(checkInBackground.mock.calls[0]![0]).toBe('other');
     });
 
+    it('marks the sessions isManagedSession names with managedByConfig', async () => {
+      const manager = await getSessionManager({ isManagedSession: () => true });
+
+      const session = await manager.createSession({ type: 'quick', locationPath: '/test/path' });
+
+      expect(session.managedByConfig).toBe(true);
+    });
+
     it('should create a new worktree session with correct properties', async () => {
       const manager = await getSessionManager();
 

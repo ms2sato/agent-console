@@ -164,6 +164,7 @@ const replyDeps = {
 };
 const mcpApp = createMcpApp({
   sessionManager: appContext.sessionManager,
+  isManagedSession: appContext.isManagedSession,
   repositoryManager: appContext.repositoryManager,
   agentManager: appContext.agentManager,
   agentDirectory: appContext.agentDirectory,

@@ -303,10 +303,10 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | Tool | Description |
 |------|-------------|
 | `list_sessions` | List all active sessions with worker activity states; pass `includePaused: true` to also list paused sessions with `pausedAt` |
-| `get_session_status` | Get a specific session's status, workers, and parent info; also answers for a paused session (`paused: true`, `pausedAt` set) |
-| `pause_session` | Pause a session you may operate (your own delegate, or a repository you are a designated Orchestrator of): kills its PTY workers and frees memory while keeping its data on disk |
+| `get_session_status` | Get a specific session's status, workers, and parent info; also answers for a paused session (`paused: true`, `pausedAt` set). It and `list_sessions` report `managedByConfig: true` for a session declared in the bootstrap config |
+| `pause_session` | Pause a session you may operate (your own delegate, or a repository you are a designated Orchestrator of): kills its PTY workers and frees memory while keeping its data on disk. Refused for a session declared in the bootstrap config |
 | `resume_session` | Resume a paused session you may operate: reloads it from disk, restores its workers, and continues its previous conversation |
-| `close_session` | Close a session and clean up its workers |
+| `close_session` | Close a session and clean up its workers. Refused for a session declared in the bootstrap config |
 | `restart_all_agents` | Restart all workers with a live process across the sessions you may operate (PTY agent workers and active embedded-agent workers) |
 
 #### Worktree Delegation
@@ -314,7 +314,7 @@ The server sends usage instructions to every MCP client at `initialize`, describ
 | Tool | Description |
 |------|-------------|
 | `delegate_to_worktree` | Create a worktree + session + agent and send a prompt — the primary orchestration tool |
-| `remove_worktree` | Remove a git worktree and its associated session |
+| `remove_worktree` | Remove a git worktree and its associated session. Refused when a session of the worktree is declared in the bootstrap config |
 
 #### Communication
 

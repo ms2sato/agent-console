@@ -236,6 +236,7 @@ describe('delegate_to_worktree: an embedded start that gave way', () => {
 
     const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: embeddedAgentManager });
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,
