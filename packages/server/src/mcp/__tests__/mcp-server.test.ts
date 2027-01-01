@@ -3208,7 +3208,7 @@ describe('MCP Server Tools', () => {
 
     it('a terminal agent showing a question: queued, nothing typed', async () => {
       const target = await createTarget();
-      target.pty.simulateData('\nDo you want to proceed?\n');
+      target.pty.simulateData('\n❯ 1. Yes\n');
       await waitFor(() => sessionManager.getWorkerActivityState(target.session.id, target.worker.id) === 'asking', 3000);
 
       const response = await send(target);

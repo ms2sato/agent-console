@@ -152,7 +152,7 @@ describe('WebSocket routes notifications', () => {
       agentId: 'claude-code',
     });
     const worker = session.workers.find((w: Worker) => w.type === 'agent')!;
-    ptyFactory.instances[0].simulateData('Do you want to proceed?');
+    ptyFactory.instances[0].simulateData('❯ 1. Yes');
     // The idle notification of the activation may go first.
     for (let i = 0; i < 300 && !sent.includes('agent:waiting'); i++) await Bun.sleep(5);
     expect(sent).toContain('agent:waiting');
