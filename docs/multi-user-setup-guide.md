@@ -1446,7 +1446,9 @@ file system. If the switch to WAL is refused, the server logs one warning
 3. Put the backup in place as `data.db`, owned by the service account. If the
    same backup set has a `data.db-wal` or `data.db-journal`, put that in place
    beside it too, with the same owner: it can hold rows, or undo a half-made
-   write. Never take one from another set.
+   write. Never take one from another set. It must be named `data.db-wal` (or
+   `data.db-journal`): if the backup was kept under another name, rename the side
+   file the same way as the database file.
 4. Start the server.
 
 Opening a backup made with `.backup` can create `-wal` and `-shm` files beside it.
