@@ -9,6 +9,7 @@ import {
   SessionLifecycleBusyError,
   SessionResumeInProgressError,
   SessionPausingError,
+  ServerStoppingError,
   SessionAlreadySharedError,
   SessionConversionConflictError,
   ConversionNotCompletedError,
@@ -110,6 +111,18 @@ describe('Error Classes', () => {
       expect(new NotFoundError('test')).toBeInstanceOf(Error);
       expect(new ConflictError('test')).toBeInstanceOf(Error);
       expect(new InternalError()).toBeInstanceOf(Error);
+    });
+  });
+
+  describe('ServerStoppingError', () => {
+    it('is a 503 ApiError with the server_stopping code', () => {
+      const error = new ServerStoppingError();
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.statusCode).toBe(503);
+      expect(error.code).toBe('server_stopping');
+      expect(error.name).toBe('ServerStoppingError');
+      expect(error.message).toBe('The server is shutting down');
     });
   });
 
