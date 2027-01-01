@@ -2917,6 +2917,43 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('the screen model of an agent terminal', () => {
+    async function activated() {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, detector: worker.activityDetector! };
+    }
+
+    it('is made at the size of the terminal and follows a resize', async () => {
+      const { worker, detector } = await activated();
+      expect(detector['terminalSize']).toEqual({ cols: 120, rows: 30 });
+      const resize = spyOn(detector, 'resize');
+
+      workerManager.resize(worker, 90, 40);
+
+      expect(resize).toHaveBeenCalledWith(90, 40);
+    });
+
+    it('is disposed when the terminal exits', async () => {
+      const { detector } = await activated();
+
+      ptyFactory.instances[0].simulateExit(0);
+
+      expect(detector['screen']).toBeNull();
+    });
+
+    it('is disposed when the worker is killed', async () => {
+      const { worker, detector } = await activated();
+      expect(detector['screen']).not.toBeNull();
+
+      const killed = workerManager.killWorker(worker, 'session-1');
+      ptyFactory.instances[0].simulateExit(0);
+      await killed;
+
+      expect(detector['screen']).toBeNull();
+    });
+  });
+
   // ========== PTY Exit Handling ==========
 
   describe('PTY exit handling', () => {
