@@ -457,6 +457,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
       save?: () => Promise<void>;
       delete?: () => Promise<void>;
       update?: () => Promise<void>;
+      restorePause?: () => Promise<void>;
     } = {};
     const sessionRepository = await createTestSessionRepository();
     const realSave = sessionRepository.save.bind(sessionRepository);
@@ -475,6 +476,11 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
     sessionRepository.update = async (...args) => {
       await hooks.update?.();
       return realUpdate(...args);
+    };
+    const realRestorePause = sessionRepository.restorePause.bind(sessionRepository);
+    sessionRepository.restorePause = async (...args) => {
+      await hooks.restorePause?.();
+      return realRestorePause(...args);
     };
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
@@ -656,7 +662,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
           harness.hooks.save = async () => { throw new Error('injected save failure'); };
         }
         let deletionRefusedDuringRollback: boolean | undefined;
-        harness.hooks.update = async () => {
+        harness.hooks.restorePause = async () => {
           deletionRefusedDuringRollback = !manager.acquireSessionDeletionLock(sessionId);
         };
 
