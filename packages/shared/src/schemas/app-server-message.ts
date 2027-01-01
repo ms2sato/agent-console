@@ -256,7 +256,7 @@ export const SessionBaseSchema = v.strictObject({
   /** Non-null while the session is being prepared for a conversion to a shared session. */
   prepareForConversion: v.nullable(PrepareForConversionSchema),
   /** `true` for a session the server's bootstrap config declares; absent otherwise. */
-  managedByConfig: v.optional(v.boolean()),
+  managedByConfig: v.optional(v.literal(true)),
 });
 
 export const WorktreeSessionSchema = v.strictObject({

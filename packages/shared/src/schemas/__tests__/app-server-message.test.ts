@@ -388,6 +388,14 @@ describe('AppServerMessageSchema', () => {
       });
     });
 
+    it('should reject session with managedByConfig set to false', () => {
+      expectValid({ type: 'session-created', session: { ...worktreeSession, managedByConfig: true } });
+      expectInvalid({
+        type: 'session-created',
+        session: { ...worktreeSession, managedByConfig: false },
+      });
+    });
+
     it('should accept session with initialPromptDelivered set to true', () => {
       const output = expectValid({
         type: 'session-created',
