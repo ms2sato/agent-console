@@ -105,6 +105,23 @@ describe('ManagedSessions', () => {
     }
   });
 
+  it('keeps a record of an entry that has no session, which manages no session', () => {
+    const managed = new ManagedSessions();
+    managed.start([{ key: 'watch' }], (records) => {
+      return new ManagedSessionKeeper(records, {
+        sessions: {
+          managedStartState: () => 'startable',
+          restoreWorker: async () => ({ success: false, errorCode: 'WORKER_NOT_FOUND', message: '' }),
+          sessionExists: async () => true,
+        },
+        notices: { deliverRestartNotice: async () => ({ ok: true }) },
+      });
+    });
+
+    expect(managed.getKeeper()!.record('watch')).toMatchObject({ key: 'watch', gone: true });
+    expect(managed.getKeeper()!.isManagedSession('s1')).toBe(false);
+  });
+
   it('stops the keeper', () => {
     const managed = new ManagedSessions();
     let stopped = false;

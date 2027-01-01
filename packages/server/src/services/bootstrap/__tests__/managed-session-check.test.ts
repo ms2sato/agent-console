@@ -291,6 +291,16 @@ describe('ManagedSessionCheck: when it looks', () => {
     expect(h.noisy()).toEqual([]);
   });
 
+  it('repairs nothing of a record that has no session', async () => {
+    const h = harness({ timers: [TICK] });
+    h.keeper.record('watch')!.sessionId = undefined;
+    h.removeAll();
+    await h.cycle();
+    await h.cycle();
+    expect(h.created).toEqual([]);
+    expect(h.noisy()).toEqual([]);
+  });
+
   it('creates no timer when its binding cannot be read', async () => {
     const h = harness({ timers: [TICK] });
     h.world.bindingsFail = true;
