@@ -36,7 +36,7 @@ Declared sessions against delete, pause and resume (`owner-confirmed 2027-01-01`
 
 | Operation | Config file | MCP | UI | REST |
 |---|---|---|---|---|
-| Delete a managed session | not here: remove the entry to stop it for good | not here: `close_session` and `remove_worktree` refuse | not here: unchanged; a paragraph in the delete dialogs is a later change of #2571 | do: existing routes, unchanged (a REST caller is not told apart from a person) |
+| Delete a managed session | not here: remove the entry so that it is not created again; the running session goes on until someone pauses or deletes it | not here: `close_session` and `remove_worktree` refuse | not here: unchanged; a paragraph in the delete dialogs is a later change of #2571 | do: existing routes, unchanged (a REST caller is not told apart from a person) |
 | Pause a managed session | not here: no field | not here: `pause_session` refuses | do: existing, unchanged | do: existing route, unchanged |
 | Resume a managed session | not here: no field | not here: nothing is added; refusing `resume_session` is a later change of #2571 | do: existing, unchanged | do: existing route, unchanged |
 | See that a session is managed | not here: the file itself is the declaration | do: `managedByConfig` in `get_session_status` / `list_sessions` | not here: no badge; the delete dialogs' paragraph is a later change of #2571 | do: `managedByConfig` on the session |
@@ -44,7 +44,7 @@ Declared sessions against delete, pause and resume (`owner-confirmed 2027-01-01`
 ## 4. Rules
 
 - **R1** Match by key, never by name or title.
-- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link"). While the server runs, an agent cannot close, remove or pause a declared session (see "Refusals for declared sessions").
+- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link"). While the server runs, once the start-up session pass has returned, the MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a declared session (see "Refusals for declared sessions").
 - **R3** Missing: created.
 - **R4** A binding exists but its resource is gone: created again and the binding repointed, one warn line. When that resource is a parent session, its existing children are linked to the new session and told (see "A child's parent link"). (When a session of the repository already uses the branch, it is adopted instead: reported `adopt`, binding repointed, info line.) A session whose old worktree is still there is recreated on it, else on its old branch if that is still there (see section 9).
 - **R5** In the database but no longer in the config: one info line, nothing deleted, the binding kept.
@@ -57,7 +57,7 @@ Keys match `^[a-z0-9][a-z0-9._-]{0,63}$` and are unique per kind. Empty lists an
 
 Behaviours (owner-approved):
 
-- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config. To stop it, remove it from the config. For a session, "someone" is a person: the MCP tools refuse an agent (see "Refusals for declared sessions"). A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
+- **B1** A managed session or timer that someone deleted is created again at the next start while it is still in the config. To stop that, remove it from the config. For a session, "someone" is a person: the MCP tools refuse an agent (see "Refusals for declared sessions"). A recreated session continues in its old worktree if that is still there, otherwise on its old branch if that is still there, from the old branch tip, not from `baseBranch`; it starts from `baseBranch` only when both are gone.
 - **B2** A broken config file does not stop the server: nothing is applied and one error line is logged (`Bootstrap: config rejected`), so an alarm can match it.
 - **B3** Until PR 4, a config with `sessions` is refused when `AUTH_MODE=multi-user` (repositories and endpoints still apply).
 
@@ -201,7 +201,7 @@ A managed session is a session of a `sessions[]` or `children[]` entry. While th
 
 ### What it holds, when it starts and stops
 
-- One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand has no record and is never touched.
+- One record per entry, in memory, filled by the session pass: the key, the session id, the `onRestart` text and a state, `ok` | `restoring` | `gave-up` with a fixed reason. The count of a series is kept per worker. A session made by hand that the pass did not adopt for an entry has no record and is never touched.
 - It is created only when the session pass ran for real, and it acts only after the pass has finished. No config, a rejected config, multi-user mode (B3) or a dry run create none, and nothing changes then.
 - The start-up is when an agent is most likely to end, and the pass can take minutes. So unexpected exits are remembered from before the automatic resume until the pass is done, at most the latest per worker with its facts. Then the keeper handles those of its records by the normal rules. When no keeper is created they are dropped, and nothing is remembered where none can be.
 - It stops first at shutdown: no pending delay fires and no start begins afterwards. No worker terminal is spawned once shutdown has begun, including for a start that was already under way.
@@ -310,3 +310,4 @@ PR 2 decisions:
 - **An agent that took the restart instruction and then ended gets it again**, at most once per start.
 - **Input sent through the REST message route or another websocket client counts as a person's input,** whoever sent it.
 - **Until the start-up session pass has returned, a declared session is not yet managed:** it is not refused and has no `managedByConfig`. A client that was already sent the session gets the field when the server sends it again after the pass.
+- **A failed read in the start-up session pass leaves that entry without a record for that run,** so neither the keeper's restart nor the refusal covers its session until the next start.
