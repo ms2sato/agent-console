@@ -42,13 +42,13 @@
  *  17. the server log has the check's lines.
  *
  * Then a managed session itself is deleted:
- *  17. it is back with a new id, on its old worktree, with `prompts.onCreate`
+ *  18. it is back with a new id, on its old worktree, with `prompts.onCreate`
  *      once, and its config timer fires once per period;
- *  18. its child session names the new parent, is told so, and its report
+ *  19. its child session names the new parent, is told so, and its report
  *      reaches the new parent;
- *  19. it is back after a second deletion and stays gone after the third, with
+ *  20. it is back after a second deletion and stays gone after the third, with
  *      the give-up line;
- *  20. a hand-made session that is deleted stays deleted.
+ *  21. a hand-made session that is deleted stays deleted.
  *
  * The scratch directory is left in place; its path is printed.
  *
@@ -711,6 +711,10 @@ ${extra}    repository: app
       }, 60_000);
       return back ? managed('lead') : undefined;
     };
+    const folderOf = async (sessionId: string): Promise<string> => {
+      const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as { session: { locationPath: string } };
+      return session.locationPath;
+    };
     const parentOf = async (sessionId: string): Promise<string | undefined> => {
       const { session } = (await json('GET', `/api/sessions/${sessionId}`)) as { session: { parentSessionId?: string } };
       return session.parentSessionId;
@@ -718,21 +722,24 @@ ${extra}    repository: app
     check((await parentOf(helper.sessionId)) === lead.sessionId, 'control: the child names the first parent');
     const toldBefore = count(helper.sessionId, 'input', NOTICE_TAG);
 
+    const folderBefore = await folderOf(lead.sessionId);
     const next = await deleteAndAwait(lead.sessionId);
-    check(next !== undefined && next.sessionId !== lead.sessionId, '17: the deleted session is back with a new id');
+    check(next !== undefined && next.sessionId !== lead.sessionId, '18: the deleted session is back with a new id');
     if (next === undefined) return 1;
+    const folderAfter = await folderOf(next.sessionId);
+    check(folderAfter === folderBefore && existsSync(folderAfter), '18: on its old worktree', { folderBefore, folderAfter });
     const fired = () => count(next.sessionId, 'input', '[internal:timer]');
-    check(count(next.sessionId, 'args', CREATE_MARKER) === 1, '17: it got prompts.onCreate once', {
+    check(count(next.sessionId, 'args', CREATE_MARKER) === 1, '18: it got prompts.onCreate once', {
       received: count(next.sessionId, 'args', CREATE_MARKER),
     });
     for (let period = 1; period <= 2; period += 1) {
       await within(() => fired() >= period, (TIMER_SECONDS + 30) * 1000);
       await Bun.sleep(5000);
-      check(fired() === period, `17: its config timer fired once in period ${period}`, { fired: fired() });
+      check(fired() === period, `18: its config timer fired once in period ${period}`, { fired: fired() });
     }
 
-    check(await within(async () => (await parentOf(helper.sessionId)) === next.sessionId, 10_000), '18: the child names the new parent');
-    check(await within(() => count(helper.sessionId, 'input', NOTICE_TAG) > toldBefore, 90_000), '18: and is told so');
+    check(await within(async () => (await parentOf(helper.sessionId)) === next.sessionId, 10_000), '19: the child names the new parent');
+    check(await within(() => count(helper.sessionId, 'input', NOTICE_TAG) > toldBefore, 90_000), '19: and is told so');
     const reportsBefore = count(next.sessionId, 'input', NOTICE_TAG);
     await (await connectMcp(baseUrl)).callTool('send_session_message', {
       toSessionId: next.sessionId,
@@ -742,27 +749,27 @@ ${extra}    repository: app
     });
     check(
       await within(() => count(next.sessionId, 'input', NOTICE_TAG) > reportsBefore, 90_000),
-      "18: the child's report reaches the new parent",
+      "19: the child's report reaches the new parent",
     );
 
     const second2 = await deleteAndAwait(next.sessionId);
-    check(second2 !== undefined, '19: back after a second deletion');
+    check(second2 !== undefined, '20: back after a second deletion');
     if (second2 === undefined) return 1;
     await json('DELETE', `/api/sessions/${second2.sessionId}`);
     await Bun.sleep(STAYS_DOWN_MS);
-    check(boundSession('lead') === undefined, '19: the third deletion leaves it gone');
+    check(boundSession('lead') === undefined, '20: the third deletion leaves it gone');
     const sessionLines = (event: string) =>
       logEntriesWithEvent(readFileSync(keeperLog, 'utf-8'), event).filter((fields) => fields.key === 'lead');
     const madeSessions = sessionLines('managed_session_recreated');
     check(
       madeSessions.length === 2 && madeSessions.every((line) => line.decision === 'recreate'),
-      '19: two managed_session_recreated lines',
+      '20: two managed_session_recreated lines',
       madeSessions,
     );
     const sessionGaveUp = sessionLines('managed_session_recreate_gave_up');
     check(
       sessionGaveUp.length === 1 && sessionGaveUp[0]!.previousSessionId === second2.sessionId && sessionGaveUp[0]!.count === 2,
-      '19: one managed_session_recreate_gave_up line',
+      '20: one managed_session_recreate_gave_up line',
       sessionGaveUp,
     );
 
@@ -770,7 +777,7 @@ ${extra}    repository: app
     const before = (await listed()).filter((id) => id !== handMade.sessionId).sort();
     await json('DELETE', `/api/sessions/${handMade.sessionId}`);
     await Bun.sleep(STAYS_DOWN_MS);
-    check(JSON.stringify((await listed()).sort()) === JSON.stringify(before), '20: a deleted hand-made session stays deleted', {
+    check(JSON.stringify((await listed()).sort()) === JSON.stringify(before), '21: a deleted hand-made session stays deleted', {
       before,
       after: await listed(),
     });

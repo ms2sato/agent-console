@@ -582,7 +582,7 @@ describe('ManagedSessionKeeper: what holds a session', () => {
 });
 
 describe('ManagedSessionKeeper: a queued repair', () => {
-  it('is not queued twice for a session, and is no longer current once the record is dropped', async () => {
+  it('is not queued twice for a session, and is no longer current once the session is gone', async () => {
     const h = harness();
     const gate = Promise.withResolvers<void>();
     let merged = 0;
