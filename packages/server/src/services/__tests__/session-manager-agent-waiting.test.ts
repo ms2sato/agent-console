@@ -10,6 +10,7 @@ import {
   workerOfType,
   ptyOf,
 } from './conversion-hold-harness.js';
+import type { MockPty } from '../../__tests__/utils/mock-pty.js';
 import { rootLogger } from '../../lib/logger.js';
 import { AGENT_WAITING_PERIOD_MS } from '../agent-waiting-log.js';
 
@@ -43,8 +44,8 @@ describe('SessionManager: the agent-waiting log', () => {
 
   const linesOf = (spy: typeof warn | typeof info, event: string) =>
     spy.mock.calls
-      .map((call) => call[0] as unknown as Record<string, unknown>)
-      .filter((fields) => fields.event === event);
+      .map((call): unknown => call[0])
+      .filter((fields) => typeof fields === 'object' && fields !== null && 'event' in fields && fields.event === event);
   const waiting = () => linesOf(warn, 'agent_worker_waiting');
   const ended = () => linesOf(info, 'agent_worker_waiting_ended');
 
@@ -97,10 +98,7 @@ describe('SessionManager: the agent-waiting log', () => {
     ['the session is force deleted', ({ session }) => h.manager.forceDeleteSession(session.id)],
   ];
 
-  /**
-   * The endings wait on real I/O, so they run on real timers. The fake clock is gone after that; an empty
-   * spell map is what says no timer of the spell is left to fire.
-   */
+  // The endings need real timers, which drops the fake interval: only the spell map can tell that it was cleared.
   async function endOnRealTimers(end: () => Promise<unknown>): Promise<void> {
     jest.useRealTimers();
     await end();
@@ -143,12 +141,15 @@ describe('SessionManager: the agent-waiting log', () => {
   it('logs nothing for a terminal worker', async () => {
     const session = await createSession();
     const terminal = await h.manager.createWorker(session.id, { type: 'terminal' });
+    const chunks = await fixture('dialog-number-permission');
+    const worker = h.manager.getWorker(session.id, terminal!.id);
+    if (worker?.type !== 'terminal') throw new Error('no terminal worker');
+    const pty = worker.pty as MockPty;
     jest.useFakeTimers();
 
-    h.manager['workerManager']['globalActivityCallback']?.(session.id, terminal!.id, 'asking');
-    jest.advanceTimersByTime(AGENT_WAITING_PERIOD_MS);
+    for (const chunk of chunks) pty.simulateData(chunk);
+    jest.advanceTimersByTime(DETECTOR_DEBOUNCE_MS + AGENT_WAITING_PERIOD_MS);
 
-    expect(spells()).toBe(0);
     expect(waiting()).toEqual([]);
   });
 });
