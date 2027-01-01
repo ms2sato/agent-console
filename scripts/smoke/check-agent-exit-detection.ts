@@ -69,7 +69,8 @@
  * which is not shortened):
  *  30. one declared session's folder is created again from its branch without the uncommitted file, and its
  *      agent runs;
- *  31. a file watch opened before the loss reports changes after the repair;
+ *  31. a file watch opened before the loss is released by the repair (the server closes its socket), and the
+ *      same file viewer reports changes again;
  *  32. a person is told, and the session's own agent gets one message;
  *  33. with every declared session's folder moved aside at once, nothing is created.
  *
@@ -191,6 +192,10 @@ async function attachFileViewer(baseUrl: string, sessionId: string, workerId: st
   const HeaderedWebSocket = WebSocket as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
   const socket = new HeaderedWebSocket(url, { headers: { Origin: baseUrl } });
   const paths: string[] = [];
+  let ended = false;
+  socket.onclose = () => {
+    ended = true;
+  };
   socket.onmessage = (event) => {
     const message = JSON.parse(String(event.data)) as { type: string; paths?: string[] };
     if (message.type === 'files-changed') paths.push(...(message.paths ?? []));
@@ -199,7 +204,7 @@ async function attachFileViewer(baseUrl: string, sessionId: string, workerId: st
     socket.onopen = () => resolve();
     socket.onerror = () => reject(new SetupError(`cannot open ${url}`));
   });
-  return { paths: () => paths, close: () => socket.close() };
+  return { paths: () => paths, ended: () => ended, close: () => socket.close() };
 }
 
 /** An MCP client session with the server now at `baseUrl`. */
@@ -989,9 +994,14 @@ ${extra}    repository: app
       '30: one managed_session_folder_recreated line',
       recreatedLines().map(({ key }) => ({ key })),
     );
-    watchedBefore.close();
+    // Not closed here: watches are shared by path, so a subscription the repair left behind would hand the
+    // next one the watcher of the removed folder.
+    check(
+      await within(() => watchedBefore.ended(), 30_000),
+      '31: the repair releases the file watch opened before the loss',
+    );
     const watchedAfter = await watchFiles(watch.sessionId, viewer.id);
-    check(await watchedAfter.reports('after-repair.txt'), '31: the file watch opened before the loss works after the repair');
+    check(await watchedAfter.reports('after-repair.txt'), '31: and the same file viewer reports changes again');
     watchedAfter.close();
     const folderTodos = toldTodos('watch').filter((todo) => todo.id.startsWith('managed-session:watch:folder-recreated:'));
     check(folderTodos.length === 1, '32: one TODO says the folder was created again', folderTodos);
