@@ -10,7 +10,7 @@ import type { NotificationManager } from '../notifications/notification-manager.
 import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
-import { SessionFolderUnavailableError, SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
+import { SessionFolderUnavailableError, SessionOrphanedError, SessionPausingError, ServerStoppingError } from '../../lib/errors.js';
 import { TemplateExpansionError } from '../../lib/template.js';
 import type { FolderCheck } from '../../lib/folder-check.js';
 import { rootLogger } from '../../lib/logger.js';
@@ -2381,6 +2381,38 @@ describe('SessionPauseResumeService', () => {
 
         expect(result).not.toBeNull();
         expect(activateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
+      });
+
+      it('refuses the whole resume when the shutdown refuses the auto-activation', async () => {
+        const embeddedWorker = buildInternalEmbeddedAgentWorker({
+          id: 'w-emb',
+          deliverInitialPromptOnActivation: true,
+        });
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          serverPid: null,
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          initialPrompt: 'Please summarize the repo',
+          initialPromptDelivered: false,
+        });
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+            update: mock(async () => true),
+          },
+          workerManager: {
+            ...createMockDeps().workerManager,
+            restoreWorkersFromPersistence: mock(() => new Map([['w-emb', embeddedWorker]])),
+          },
+          activateEmbeddedAgentWorker: mock(async () => {
+            throw new ServerStoppingError();
+          }),
+        });
+        const service = new SessionPauseResumeService(deps);
+
+        await expect(service.resumeSession('session-1')).rejects.toBeInstanceOf(ServerStoppingError);
+        expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       });
 
       it('does NOT auto-activate a revived embedded-agent worker whose prompt was already delivered', async () => {
