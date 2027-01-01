@@ -257,8 +257,8 @@ async function initializeDatabase() {
 
   if (pending.length > 0) {
     // Auto backup before migration
-    const backupPath = `${dbPath}.backup-${Date.now()}`
-    db.run(`VACUUM INTO '${backupPath}'`)  // never a file copy: see Journal Mode: WAL
+    // VACUUM INTO, never a file copy: see Journal Mode: WAL
+    const backupPath = await backupDatabaseFile(db, dbPath, fromVersion, toVersion)
     logger.info(`Database backed up to ${backupPath}`)
 
     // Apply migrations
