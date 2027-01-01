@@ -1076,6 +1076,7 @@ export async function createAppContext(
             keeper.onStop(() => check.stop());
             recreation = new ManagedSessionRecreation({
               keeper,
+              isSessionTouchable: (sessionId) => sessionManager.managedSessionState(sessionId) === 'touchable',
               ...checkParts,
               timers: check,
               isWorktreeDeletionInProgress: isDeletionInProgress,
@@ -1087,6 +1088,7 @@ export async function createAppContext(
           if (!managedSessions?.getKeeper()) return;
           // Clients may hold these sessions as they were before there was a keeper: send each again.
           for (const { sessionId } of records ?? []) {
+            if (sessionId === undefined) continue;
             await sessionManager.broadcastSession(sessionId).catch((error: unknown) => {
               const errorName = error instanceof Error ? error.name : 'unknown';
               logger.warn({ sessionId, errorName }, 'Failed to send a managed session to the clients');

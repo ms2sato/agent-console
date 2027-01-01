@@ -90,7 +90,7 @@ So a child with no parent link, or linked to a session that is still there, is n
 A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that from the records of the session keeper (section "Keeping managed sessions running"); `createAppContext` makes it and hands it to its two users, the MCP tools and the session converter. It answers `false` for every id while there is no keeper: until the start-up session pass has returned, when the keeper could not be started, on a dry run, in multi-user mode, without a config file and with a rejected one. A deleted session's record is dropped, so it answers `false` for it too. Once the keeper is made, the server sends each recorded session to the connected clients once (`session-updated` for a running one, `session-paused` for a paused one), so they get `managedByConfig`.
 
 - The MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
-- The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it, or remove it from the config file."
+- The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file and then delete it in the UI."
 - The check is in the MCP handlers, not in `SessionManager` or the worktree deletion service, which the REST routes share. A REST caller is treated as a person.
 - Not refused: the REST routes, the conversion's own pause, server shutdown, `restart_all_agents`.
 - No clean-up deletes or pauses a session without a person today: start-up only marks sessions orphaned and kills stray processes, data clean-up removes directories that belong to no session, unregistering a repository is refused while it has sessions, and idle eviction only stops a worker. A future clean-up that deletes or pauses a session on its own must ask `isManagedSession` first.
@@ -239,7 +239,7 @@ The decision is the pass's timer step, called for one entry: a bound timer that 
 
 ### A deleted session
 
-A session of an entry that was deleted, running or paused, is created again while the server runs. There are two triggers, both through the keeper's queue, a parent before its children: the signal that a session was deleted, and the periodic check, which looks at the records that are marked gone and at every record whose session row no longer exists. A read that fails is "unknown" and repairs nothing.
+A session of an entry that was deleted, running or paused, is created again while the server runs. So is the session of an entry that the start-up pass ended without one (a read that failed, a deferred or failed entry), by the same decision, at the periodic check; where a bound session is there already, the record only takes its id, and nothing is created or counted. There are two triggers, both through the keeper's queue, a parent before its children: the signal that a session was deleted, and the periodic check, which looks at the records that are marked gone and at every record whose session row no longer exists. A read that fails is "unknown" and repairs nothing.
 
 **The wait.** Nothing is created before all of these hold: the deletion has been signalled or the row is seen gone, no worktree deletion is in progress for the folder of the old session, and 5 s have passed (a constructor option). So a worktree deletion that removes several sessions is over before the first of them is created again.
 
@@ -247,11 +247,17 @@ A session of an entry that was deleted, running or paused, is created again whil
 
 Nothing of the old session carries over. Its timers, wakeups and waiting notices end with its deletion, and no new session receives them; each config timer of the entry is created once for the new session's agent worker, in the same queue run. The old session's worker series and re-creation count are dropped. The record has the new id before anything else reads it, and the new session is sent to the clients after that.
 
-**The limit.** At most 2 creations per entry key in any 24 hours, counted in memory. The third is not made: the state is `gave-up` and one warn line is written. It is made once 24 hours have passed since the first of the two. A creation that was tried counts, also when it did not succeed. An adoption, a blocked result, a child that waits and a repository that is not registered do not count, and the creations of a server start do not count.
+**Asked again at the last moment.** Right before a session is created, after every read the decision needs, nothing is made when the keeper has stopped, a deletion of the folder (the old session's, or the old worktree to be reused) is running, or the parent is gone, being paused or being deleted. This is not a failure and nothing is logged; a later run looks again.
 
-**What is left alone.** When the old work cannot be reused, or the entry fails for another reason, nothing is made, one warn line is written per change of reason, and the next periodic check looks again. While the entry's repository is not registered nothing is made, and that is logged once.
+**The limit.** At most 2 creations per entry key in any 24 hours, counted in memory. The third is not made: the state is `gave-up` and one warn line is written. It is made once 24 hours have passed since the first of the two. Only a creation that made a session counts, also when the call failed after the session was there (the next look then adopts it, uncounted). A creation that made nothing, an adoption, a blocked result, a child that waits and a repository that is not registered do not count, and the creations of a server start do not count.
 
-**Children.** After a parent is created again, or another session is adopted in its place, every child session that still exists goes through the rule of "A child's parent link" (`relinkChild`). A link that was written is logged with its ids; a message that could not be sent is a warn line. A child that is left with a parent link other than the parent's new session is not counted as done: a warn line is written and the record keeps it. A deleted child is created with its parent's current session and agent worker. A child whose parent is gone waits for the parent in the same queue run, and a child whose parent is not running waits until it is.
+**After a failure.** A creation that made nothing, and a blocked result, are tried again no sooner than 1, 5 and 15 minutes after the first, second and third in a row, then every 60 minutes, without giving up. The state stays `restoring`, one warn line is written per change of reason, and a success starts the distance over.
+
+**An exit during the creation.** An unexpected exit of the new session's agent that arrives before the record has its id is kept, and judged by the normal rules once the record has it, with the values read when it ended. It is dropped when no session was made.
+
+**What is left alone.** When the old work cannot be reused, or the entry fails for another reason, nothing is made and nothing is removed. While the entry's repository is not registered nothing is made, and that is logged once.
+
+**Children.** After a parent is created again, or another session is adopted in its place, every child session that still exists goes through the rule of "A child's parent link" (`relinkChild`). A link that was written is logged with its ids; a message that could not be sent is a warn line. A child that is left with a parent link other than the parent's new session is not counted as done: a warn line is written and the record keeps it. A deleted child is created with its parent's current session and agent worker. A child whose parent is gone waits for the parent in the same queue run, and a child whose parent is not running waits until it is; while it stays paused, nothing is logged. A child's bound session that is there already is taken also while the parent has none.
 
 ### The trigger and what is not started again
 
@@ -303,13 +309,16 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_worker_recreate_skipped` | warn | `key`, `sessionId`, `reason` (`repository-not-registered`) | once, until a worker exists again or the repository is registered |
 | `managed_timer_recreated` | info | `key` (the timer's), `sessionId`, `timerId` | a deleted config timer was created again |
 | `managed_timer_recreate_failed` | warn | `key` (the timer's), `sessionId`, `reason` | once per change of reason |
-| `managed_session_recreated` | info | `key`, `previousSessionId`, `sessionId`, `decision` (`recreate`, `adopt`) | a deleted session was created again, or another session was adopted in its place |
+| `managed_session_recreated` | info | `key`, `previousSessionId`, `sessionId`, `decision` (`recreate`, `create`, `adopt`) | a deleted session was created again, or another session was adopted in its place. For an entry that had no session, `previousSessionId` is absent and a first creation says `create` |
 | `managed_session_recreate_gave_up` | warn | `key`, `previousSessionId`, `count` | once, when the limit refuses a creation |
+| `managed_session_recreate_failed` | warn | `key`, `errorName` | a creation made nothing: once per change of reason |
 | `managed_session_recreate_blocked` | warn | `key`, `reason` | nothing could be made: once per change of reason |
 | `managed_session_recreate_skipped` | warn | `key`, `previousSessionId`, `reason` (`repository-not-registered`) | once, until the repository is registered |
 | `managed_child_relinked` | info | `key` (the child's), `sessionId`, `previousParentSessionId`, `parentSessionId` | a child was pointed at its parent's new session |
 | `managed_child_message_failed` | warn | `key` (the child's), `sessionId`, `parentSessionId`, `reason` | the link was written but the child could not be told |
 | `managed_child_link_not_updated` | warn | `key` (the child's), `sessionId`, `parentSessionId` | a child that exists was not pointed at its parent's new session |
+
+A session that was created again but whose later setup step failed (the binding, for one) gets one more warn line with `key`, `sessionId` and `reason`, without an `event` name.
 
 The second line comes from the notification's submitted callback, which lives in memory: a server restart in between loses the line, and a notice that waits for a paused session's resume digest has none.
 
@@ -368,8 +377,9 @@ PR 2 decisions:
 - **The count of created sessions is lost on a server restart,** and the restart itself creates a missing session.
 - **A session that is created again does not continue the old conversation.**
 - **Until the keeper exists nothing is created:** before the start-up session pass has returned, on a dry run, in multi-user mode and without a config.
-- **An entry that the start-up pass did not end with a session is not created while the server runs;** the next start tries it.
-- **A worktree deletion that starts while a session is being created on the same folder is not held back.** Creating a session takes no lock against it, for a person's creation too. The new session can be left without its folder.
+- **A session is created in the repository that the entry's repository binding names at that moment,** which can differ from the one the start-up pass resolved.
+- **While a session is being created it is not yet a managed one:** until the record has its id, the MCP refusals do not hold for it.
+- **A worktree deletion that starts while a session is being created on the same folder is not held back.** Creating a session takes no lock against it, for a person's creation too. The new session can be left without its folder; tracked in Issue [#2655](https://github.com/ms2sato/agent-console/issues/2655).
 - **A worker created again starts a new conversation** and gets `onRestart`, not `onCreate`.
 - **Deleting a managed session's worker in the UI gives no warning yet.**
 - **An agent waiting at a dialog has not exited and is not repaired.**

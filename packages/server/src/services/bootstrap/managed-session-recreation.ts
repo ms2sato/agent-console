@@ -1,7 +1,7 @@
 /**
- * The session keeper's fourth repair: a deleted session of the config is created again. A record that is
- * marked gone is looked at a moment after its deletion, and at the end of each periodic look; the pass's
- * own function decides what is made. The records and the queue are the keeper's.
+ * The session keeper's fourth repair: an entry without a session gets one. A deleted session is looked at
+ * a moment after its deletion and at the end of each periodic look; an entry the start-up pass ended
+ * without a session only at the latter. The pass's own function decides what is made. The records and the queue are the keeper's.
  * Spec: docs/design/bootstrap-config.md, "A deleted session".
  *
  * Its log lines are a contract (ids and entry keys only, never a path).
@@ -15,7 +15,7 @@ import {
   type SessionOutcome,
 } from './apply-sessions.js';
 import { relinkChild } from './relink-child.js';
-import type { KeptRecord, ManagedSessionKeeper } from './managed-session-keeper.js';
+import { holdsSession, type HeldRecord, type KeptRecord, type ManagedSessionKeeper } from './managed-session-keeper.js';
 import type { ManagedSessionCheck } from './managed-session-check.js';
 
 const defaultLogger = createLogger('bootstrap-keeper');
@@ -49,6 +49,8 @@ export interface ManagedSessionRecreationDeps {
   timers: Pick<ManagedSessionCheck, 'repairTimers'>;
   /** Whether a deletion of the worktree at this path is running. */
   isWorktreeDeletionInProgress(path: string): boolean;
+  /** Whether the keeper may still add to the session: it is running and nothing is ending it. */
+  isSessionTouchable(sessionId: string): boolean;
   /** Sends a session to the connected clients. */
   broadcastSession(sessionId: string): Promise<void>;
   logger?: Pick<ReturnType<typeof createLogger>, 'info' | 'warn' | 'error' | 'debug'>;
@@ -120,7 +122,11 @@ export class ManagedSessionRecreation {
     const { key } = record;
     const history = this.historyOf(key);
     const now = this.now();
-    if (history.goneAt === undefined || now - history.goneAt < this.timing.waitMs) return;
+    const previousSessionId = record.sessionId;
+    // A deletion is waited out; an entry that never had a session has none to wait for.
+    if (previousSessionId !== undefined) {
+      if (history.goneAt === undefined || now - history.goneAt < this.timing.waitMs) return;
+    }
     // The folder goes first and its sessions after: until that is over, something is still being removed.
     if (record.folder !== undefined && this.deps.isWorktreeDeletionInProgress(record.folder)) {
       this.waitThenRun(key);
@@ -128,14 +134,10 @@ export class ManagedSessionRecreation {
     }
     if (now < history.retryAt) return;
 
-    let parent: Pick<SessionOutcome, 'key' | 'resourceId'> | undefined;
-    if (plan.parentKey !== undefined) {
-      const parentRecord = keeper.record(plan.parentKey);
-      if (parentRecord === undefined || parentRecord.gone) return;
-      parent = { key: parentRecord.key, resourceId: parentRecord.sessionId };
-    }
-
-    const previousSessionId = record.sessionId;
+    // Without a parent session nothing is created (see `mayAdd`), but a session that is there is still taken.
+    const parentKey = plan.parentKey;
+    const parent =
+      parentKey === undefined ? undefined : { key: parentKey, resourceId: this.parentSessionId(parentKey) };
     const repositoryId = (await ports.bindings.find('repository', plan.repository))?.resourceId;
     if (repositoryId === undefined || ports.repositories.getRepository(repositoryId) === undefined) {
       this.once(history, 'skipped', () =>
@@ -160,7 +162,8 @@ export class ManagedSessionRecreation {
           repositoryId,
           { deps: ports, dryRun: false, logger: this.logger },
           {
-            beforeCreate: () => {
+            beforeCreate: ({ reuseWorktreePath }) => {
+              if (!this.mayAdd(record, parentKey, reuseWorktreePath)) return false;
               refused = this.creationsInWindow(history) >= this.timing.maxCreations;
               tried = !refused;
               return !refused;
@@ -185,7 +188,7 @@ export class ManagedSessionRecreation {
       this.giveUp(record, history);
       return;
     }
-    if (!record.gone) {
+    if (holdsSession(record)) {
       if (madeSessionId !== undefined && outcome?.decision === 'failed') {
         // The session is there; a step after its creation was not done.
         this.logger.warn(
@@ -193,7 +196,8 @@ export class ManagedSessionRecreation {
           'A session created again was not set up completely',
         );
       }
-      await this.afterTaken(record, history, previousSessionId, madeSessionId !== undefined ? 'recreate' : outcome?.decision);
+      const made = outcome?.decision === 'create' ? 'create' : 'recreate';
+      await this.afterTaken(record, history, previousSessionId, madeSessionId !== undefined ? made : outcome?.decision);
       return;
     }
     if (outcome?.decision === 'deferred') return;
@@ -211,6 +215,28 @@ export class ManagedSessionRecreation {
     this.failed(record, 'failed', thrown !== undefined ? errorNameOf(thrown) : CREATION_FAILED);
   }
 
+  private parentSessionId(parentKey: string): string | undefined {
+    const parent = this.deps.keeper.record(parentKey);
+    return parent !== undefined && holdsSession(parent) ? parent.sessionId : undefined;
+  }
+
+  /**
+   * Asked right before a creation, after every read it needed: what was true when the attempt began may
+   * not be any more. A refusal here is not a failure; a later run looks again.
+   */
+  private mayAdd(record: KeptRecord, parentKey: string | undefined, reuseWorktreePath: string | undefined): boolean {
+    if (this.deps.keeper.isStopped) return false;
+    for (const folder of [record.folder, reuseWorktreePath]) {
+      if (folder !== undefined && this.deps.isWorktreeDeletionInProgress(folder)) {
+        this.waitThenRun(record.key);
+        return false;
+      }
+    }
+    if (parentKey === undefined) return true;
+    const parentSessionId = this.parentSessionId(parentKey);
+    return parentSessionId !== undefined && this.deps.isSessionTouchable(parentSessionId);
+  }
+
   private async leftASession(repositoryId: string, branch: string): Promise<boolean> {
     try {
       return (await this.deps.ports.sessions.findIdsByBranch(repositoryId, branch)).length > 0;
@@ -221,9 +247,9 @@ export class ManagedSessionRecreation {
 
   /** The entry has a session again: say so, send it, and bring what hangs on it up to date. */
   private async afterTaken(
-    record: KeptRecord,
+    record: HeldRecord,
     history: EntryHistory,
-    previousSessionId: string,
+    previousSessionId: string | undefined,
     decision: SessionOutcome['decision'] | undefined,
   ): Promise<void> {
     const { keeper, ports } = this.deps;
@@ -247,13 +273,13 @@ export class ManagedSessionRecreation {
       this.logger.warn({ key, sessionId, errorName: errorNameOf(error) }, 'Failed to send a managed session to the clients');
     }
     for (const child of keeper.records()) {
-      if (child.gone || this.deps.entries.get(child.key)?.parentKey !== key) continue;
+      if (!holdsSession(child) || this.deps.entries.get(child.key)?.parentKey !== key) continue;
       await this.relink(child, sessionId);
     }
-    await this.deps.timers.repairTimers(record, undefined, () => !keeper.isStopped && !record.gone);
+    await this.deps.timers.repairTimers(record, undefined, () => !keeper.isStopped && holdsSession(record));
   }
 
-  private async relink(child: KeptRecord, parentSessionId: string): Promise<void> {
+  private async relink(child: HeldRecord, parentSessionId: string): Promise<void> {
     const { sessions, sendSessionMessage } = this.deps.ports;
     const { key, sessionId } = child;
     const notUpdated = (why: { reason?: string; errorName?: string }): void => {

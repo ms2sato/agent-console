@@ -39,7 +39,8 @@ const TICK = { key: 'tick', intervalSeconds: 3600, action: 'ACTION TEXT' };
 const SINGLE = [{ key: 'watch', repository: 'app', branch: 'ops/watch', timers: [TICK], prompts: { onCreate: 'CREATE TEXT' } }];
 const FAMILY = [{ ...SINGLE[0], children: [{ key: 'helper', branch: 'ops/helper' }] }];
 
-function harness(entries: unknown[] = SINGLE) {
+/** `unapplied`: entries the start-up pass ended without a session for. */
+function harness(entries: unknown[] = SINGLE, unapplied: readonly string[] = []) {
   const lines: Line[] = [];
   const record = (level: Line['level']) => (fields: unknown) => void lines.push({ level, fields: fields as Line['fields'] });
   const logger = { info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') };
@@ -56,6 +57,10 @@ function harness(entries: unknown[] = SINGLE) {
     existsFails: false,
     messageFails: false,
     linkFails: false,
+    /** Sessions the keeper may not add to. */
+    untouchable: new Set<string>(),
+    /** Runs once, while an attempt is reading what it needs for a creation. */
+    duringLookup: undefined as (() => void) | undefined,
   };
   const prompts: Array<string | undefined> = [];
   const broadcasts: Array<{ sessionId: string; recorded: string | undefined }> = [];
@@ -136,7 +141,12 @@ function harness(entries: unknown[] = SINGLE) {
     },
     notices: { deliverRestartNotice: async () => ({ ok: true }) },
     branchExists: async () => false,
-    locateOldWork: async () => ({ kind: 'none' }),
+    locateOldWork: async () => {
+      const step = world.duringLookup;
+      world.duringLookup = undefined;
+      step?.();
+      return { kind: 'none' };
+    },
     resolveAgent: () => ({ ok: true, agentId: 'claude-code' }),
     createSession: async (input) => {
       prompts.push(input.initialPrompt);
@@ -164,6 +174,7 @@ function harness(entries: unknown[] = SINGLE) {
   // What a server start leaves: each entry's session, bound, and the keeper's records.
   bind('repository', 'app', 'repo-1');
   const records = [...plans.values()].map((plan) => {
+    if (unapplied.includes(plan.key)) return { key: plan.key };
     const session = add({
       id: `old-${plan.key}`,
       branch: plan.entry.branch,
@@ -206,6 +217,7 @@ function harness(entries: unknown[] = SINGLE) {
     entries: plans,
     ports,
     timers: check,
+    isSessionTouchable: (sessionId) => !world.untouchable.has(sessionId),
     isWorktreeDeletionInProgress: () => world.deletingWorktree,
     broadcastSession: async (sessionId) => {
       broadcasts.push({ sessionId, recorded: keeper.records().find((r) => r.sessionId === sessionId)?.key });
@@ -232,7 +244,7 @@ function harness(entries: unknown[] = SINGLE) {
     timers.deleteTimersBySession(sessionId);
     if (told) keeper.forgetSession(sessionId);
   };
-  const id = (key = 'watch') => keeper.record(key)!.sessionId;
+  const id = (key = 'watch') => keeper.record(key)!.sessionId!;
   const events = (name: string) => lines.filter((line) => line.fields.event === name).map((line) => line.fields);
   const noisy = () => lines.filter((line) => line.level === 'warn' || line.level === 'error');
   return {
@@ -537,5 +549,90 @@ describe('children', () => {
     h.sessions.get('old-watch')!.live = true;
     await h.pass(2 * MINUTE);
     expect(h.prompts).toHaveLength(1);
+  });
+});
+
+describe('an entry the start-up pass ended without a session', () => {
+  it('takes the bound session at the next look: nothing created, counted or logged', async () => {
+    const h = harness(SINGLE, ['watch']);
+    h.add({ id: 'kept', branch: 'ops/watch' });
+    h.bindings.set('session:watch', { kind: 'session', key: 'watch', resourceId: 'kept', createdAt: '' });
+    expect(h.keeper.isManagedSession('kept')).toBe(false);
+    await h.pass(MINUTE);
+    expect(h.keeper.isManagedSession('kept')).toBe(true);
+    expect(h.prompts).toEqual([]);
+    expect(h.events('managed_session_recreated')).toEqual([]);
+    expect(h.broadcasts).toEqual([{ sessionId: 'kept', recorded: 'watch' }]);
+    for (let i = 0; i < 2; i += 1) {
+      h.destroy(h.id());
+      await h.pass(5 * SECOND);
+    }
+    expect(h.prompts).toHaveLength(2);
+  });
+
+  it('creates the session at the next look when there is none', async () => {
+    const h = harness(SINGLE, ['watch']);
+    await h.pass(MINUTE);
+    expect(h.prompts).toEqual(['CREATE TEXT']);
+    expect(h.events('managed_session_recreated')).toMatchObject([{ key: 'watch', decision: 'create' }]);
+    expect(h.keeper.isManagedSession(h.id())).toBe(true);
+  });
+
+  it('takes the bound session of a child also while its parent has none', async () => {
+    const h = harness(FAMILY, ['watch', 'helper']);
+    h.world.repository = true;
+    h.world.create = 'fails';
+    h.add({ id: 'child', branch: 'ops/helper' });
+    h.bindings.set('session:helper', { kind: 'session', key: 'helper', resourceId: 'child', createdAt: '' });
+    await h.pass(MINUTE);
+    expect(h.keeper.isManagedSession('child')).toBe(true);
+  });
+});
+
+describe('a deleted session and the clients', () => {
+  it('is not managed under its old id, and is under the new one before the clients get it', async () => {
+    const h = harness();
+    h.destroy('old-watch');
+    expect(h.keeper.isManagedSession('old-watch')).toBe(false);
+    await h.pass(5 * SECOND);
+    expect(h.keeper.isManagedSession('old-watch')).toBe(false);
+    expect(h.keeper.isManagedSession(h.id())).toBe(true);
+    expect(h.broadcasts).toEqual([{ sessionId: h.id(), recorded: 'watch' }]);
+  });
+});
+
+describe('what changed while an attempt was reading', () => {
+  it('creates nothing after the keeper stopped', async () => {
+    const h = harness();
+    h.world.duringLookup = () => h.keeper.stop();
+    h.destroy(h.id());
+    await h.pass(2 * MINUTE);
+    expect(h.prompts).toEqual([]);
+  });
+
+  it('waits for a worktree deletion that began meanwhile', async () => {
+    const h = harness();
+    h.world.duringLookup = () => {
+      h.world.deletingWorktree = true;
+    };
+    h.destroy(h.id());
+    await h.pass(2 * MINUTE);
+    expect(h.prompts).toEqual([]);
+    expect(h.noisy()).toEqual([]);
+    h.world.deletingWorktree = false;
+    await h.pass(5 * SECOND);
+    expect(h.prompts).toHaveLength(1);
+  });
+
+  it.each([
+    ['paused', (h: ReturnType<typeof harness>) => void h.world.untouchable.add('old-watch')],
+    ['deleted', (h: ReturnType<typeof harness>) => h.keeper.forgetSession('old-watch')],
+  ])('creates no child under a parent that was %s meanwhile, and logs nothing', async (_name, change) => {
+    const h = harness(FAMILY);
+    h.world.duringLookup = () => change(h);
+    h.destroy('old-helper');
+    await h.pass(5 * SECOND);
+    expect(h.prompts).toEqual([]);
+    expect(h.noisy()).toEqual([]);
   });
 });

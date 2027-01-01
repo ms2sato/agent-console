@@ -38,18 +38,24 @@ export const KEEPER_TIMING_DEFAULTS: KeeperTiming = {
   maxStarts: 3,
 };
 
-/** One entry of the config whose session the pass found or made. */
-export interface ManagedSessionRecord {
+/** One session or child entry of the config, as the pass left it. */
+export interface PassRecord {
   key: string;
-  sessionId: string;
+  /** Absent when the pass ended without a session for the entry (a failed read, a deferred or failed entry). */
+  sessionId?: string;
   onRestart?: string;
   /** Where the session's files are. Never logged. */
   folder?: string;
 }
 
+/** A record of an entry that has a session. */
+export interface ManagedSessionRecord extends PassRecord {
+  sessionId: string;
+}
+
 /** A record as the keeper holds it: it outlives its session. */
-export interface KeptRecord extends ManagedSessionRecord {
-  /** The session was deleted and none has taken its place yet. */
+export interface KeptRecord extends PassRecord {
+  /** The entry has no session: it was deleted, or the pass ended without one. */
   gone: boolean;
   /** A child whose parent link could not be pointed at the parent's new session. */
   parentLinkNotUpdated: boolean;
@@ -132,6 +138,13 @@ interface Target {
   series: Series;
 }
 
+/** A record whose entry has a session now. */
+export type HeldRecord = KeptRecord & { sessionId: string };
+
+export function holdsSession(record: KeptRecord): record is HeldRecord {
+  return !record.gone && record.sessionId !== undefined;
+}
+
 export class ManagedSessionKeeper {
   /** By entry key, in the pass's order: a parent before its children. */
   private readonly entries = new Map<string, Entry>();
@@ -148,14 +161,14 @@ export class ManagedSessionKeeper {
   private readonly stopListeners: Array<() => void> = [];
 
   constructor(
-    records: readonly ManagedSessionRecord[],
+    records: readonly PassRecord[],
     private readonly deps: ManagedSessionKeeperDeps,
     timing: Partial<KeeperTiming> = {},
   ) {
     for (const record of records) {
       this.entries.set(record.key, {
         ...record,
-        gone: false,
+        gone: record.sessionId === undefined,
         parentLinkNotUpdated: false,
         sessionGaveUp: false,
         workers: new Map(),
@@ -363,9 +376,9 @@ export class ManagedSessionKeeper {
     }
   }
 
-  /** Whether the config declares the session. False for a deleted one: its record is dropped. */
+  /** Whether an entry of the config holds the session. False for a deleted one. */
   isManagedSession(sessionId: string): boolean {
-    return this.entries.has(sessionId);
+    return this.bySession(sessionId) !== undefined;
   }
 
   getEntryState(sessionId: string): ManagedEntryState | undefined {
@@ -485,14 +498,16 @@ export class ManagedSessionKeeper {
   /** Start the worker if it may be. True when it has to be tried again. */
   private async start(target: Target, exit: AgentExit, current: () => boolean): Promise<boolean> {
     const { entry, workerId, series } = target;
-    const state = this.deps.sessions.managedStartState(entry.sessionId, workerId);
+    const { sessionId } = entry;
+    if (sessionId === undefined) return false;
+    const state = this.deps.sessions.managedStartState(sessionId, workerId);
     switch (state) {
       case 'not-now':
         return true;
       case 'session-not-loaded': {
         // Not retried while the row is there: whatever loads the session again starts its workers itself.
-        const exists = await this.deps.sessions.sessionExists(entry.sessionId);
-        if (!exists && current()) this.forgetSession(entry.sessionId);
+        const exists = await this.deps.sessions.sessionExists(sessionId);
+        if (!exists && current()) this.forgetSession(sessionId);
         return false;
       }
       case 'running':
@@ -509,7 +524,7 @@ export class ManagedSessionKeeper {
 
     let result: RestoreWorkerResult;
     try {
-      result = await this.deps.sessions.restoreWorker(entry.sessionId, workerId);
+      result = await this.deps.sessions.restoreWorker(sessionId, workerId);
     } catch (error) {
       // Taken by a pause, a deletion or the server's shutdown since the check: not an attempt.
       if (
@@ -544,7 +559,7 @@ export class ManagedSessionKeeper {
       { event: 'agent_worker_relaunched', ...this.ids(target), attempt: series.count, exitCode: exit.exitCode },
       'Agent worker started again',
     );
-    await this.sendRestartNotice(entry.sessionId, workerId, 'agent-relaunch', result.initialPromptAttached);
+    await this.sendRestartNotice(sessionId, workerId, 'agent-relaunch', result.initialPromptAttached);
     return false;
   }
 
@@ -579,7 +594,7 @@ export class ManagedSessionKeeper {
     let typed = false;
     try {
       const delivered = await this.deps.notices.deliverRestartNotice(
-        entry.sessionId,
+        sessionId,
         workerId,
         entry.key,
         prompt,
@@ -600,7 +615,7 @@ export class ManagedSessionKeeper {
     }
   }
 
-  private ids({ entry, workerId }: Target): { key: string; sessionId: string; workerId: string } {
+  private ids({ entry, workerId }: Target): { key: string; sessionId: string | undefined; workerId: string } {
     return { key: entry.key, sessionId: entry.sessionId, workerId };
   }
 }

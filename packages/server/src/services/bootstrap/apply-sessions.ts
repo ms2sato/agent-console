@@ -32,7 +32,7 @@ import type {
   BootstrapSessionEntry,
   BootstrapTimerEntry,
 } from './config.js';
-import type { ManagedSessionRecord } from './managed-session-keeper.js';
+import type { PassRecord } from './managed-session-keeper.js';
 import { PARENT_WITHOUT_WORKER_REASON, findDeadParentLink, relinkChild } from './relink-child.js';
 import {
   SESSIONS_REPORT_MESSAGE,
@@ -196,7 +196,7 @@ export interface SessionStepContext extends TimerStepContext {
 interface PassContext extends SessionStepContext {
   repositories: Map<string, BootstrapRepositoryResult>;
   entries: BootstrapEntryResult[];
-  managed: ManagedSessionRecord[];
+  managed: PassRecord[];
 }
 
 interface EntryExtra {
@@ -456,7 +456,7 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
 /** What a caller of {@link ensureEntrySession} is asked and told around the one creation it may make. */
 export interface CreationHooks {
   /** Asked right before a session is created; false refuses it and the entry is `deferred`. */
-  beforeCreate?(): boolean;
+  beforeCreate?(input: { reuseWorktreePath?: string }): boolean;
   /** Called as soon as a session is made, before anything else is done for it. */
   created?(sessionId: string): void;
 }
@@ -558,7 +558,7 @@ export async function ensureEntrySession(
     parentLink === undefined
       ? onCreate
       : buildMessageCallbackPrompt(onCreate ?? '', parentLink.sessionId, parentLink.workerId);
-  if (hooks.beforeCreate?.() === false) {
+  if (hooks.beforeCreate?.(reuseWorktreePath === undefined ? {} : { reuseWorktreePath }) === false) {
     return sessionResult(key, 'deferred', { reason: 'the creation was refused' });
   }
   const created = await deps.createSession({
@@ -753,17 +753,16 @@ async function applyTree(
     outcome = { ...unexpected('session', node.key, error), kind: 'session' };
   }
   ctx.entries.push(outcome);
-  const sessionId = outcome.resourceId;
-  if (sessionId !== undefined && MANAGED_DECISIONS.has(outcome.decision)) {
-    const onRestart = node.entry.prompts?.onRestart;
-    const folder = await sessionFolder(ctx.deps, sessionId);
-    ctx.managed.push({
-      key: node.key,
-      sessionId,
-      ...(onRestart !== undefined ? { onRestart } : {}),
-      ...(folder !== undefined ? { folder } : {}),
-    });
-  }
+  // Every entry gets a record; one the pass did not end with a session is completed by the keeper.
+  const sessionId = MANAGED_DECISIONS.has(outcome.decision) ? outcome.resourceId : undefined;
+  const onRestart = node.entry.prompts?.onRestart;
+  const folder = sessionId === undefined ? undefined : await sessionFolder(ctx.deps, sessionId);
+  ctx.managed.push({
+    key: node.key,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(onRestart !== undefined ? { onRestart } : {}),
+    ...(folder !== undefined ? { folder } : {}),
+  });
 
   for (const timer of timers) {
     try {
@@ -853,7 +852,7 @@ export interface RunBootstrapSessionsOptions {
  */
 export async function runBootstrapSessions(
   options: RunBootstrapSessionsOptions,
-): Promise<ManagedSessionRecord[] | null> {
+): Promise<PassRecord[] | null> {
   const { handoff } = options;
   if (handoff === null) return null;
   const logger = options.logger ?? defaultLogger;

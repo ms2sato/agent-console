@@ -20,12 +20,7 @@ import {
   type TimerStepContext,
 } from './apply-sessions.js';
 import type { BootstrapTimerEntry } from './config.js';
-import type {
-  ManagedSessionKeeper,
-  ManagedSessionRecord,
-  ManagedSessionState,
-  WorkerRecreation,
-} from './managed-session-keeper.js';
+import { holdsSession, type ManagedSessionKeeper, type HeldRecord, type ManagedSessionState, type WorkerRecreation } from './managed-session-keeper.js';
 
 const defaultLogger = createLogger('bootstrap-keeper');
 
@@ -140,7 +135,7 @@ export class ManagedSessionCheck {
   private async lookAtRecords(): Promise<void> {
     for (const record of this.deps.keeper.records()) {
       if (this.stopped) return;
-      if (record.gone) continue;
+      if (!holdsSession(record)) continue;
       try {
         if (await this.rowIsGone(record)) {
           this.deps.keeper.forgetSession(record.sessionId);
@@ -156,13 +151,13 @@ export class ManagedSessionCheck {
   }
 
   /** A deletion the keeper was not told of. Asked only of a session that is not running. */
-  private async rowIsGone({ sessionId }: ManagedSessionRecord): Promise<boolean> {
+  private async rowIsGone({ sessionId }: HeldRecord): Promise<boolean> {
     const { sessions } = this.deps.ports;
     return sessions.getLiveSession(sessionId) === undefined && !(await sessions.sessionExists(sessionId));
   }
 
   /** What one session lacks; null when nothing, or when it may not be touched. */
-  private async lookAt(record: ManagedSessionRecord): Promise<Missing | null> {
+  private async lookAt(record: HeldRecord): Promise<Missing | null> {
     const live = this.touchable(record.sessionId);
     const plan = this.deps.entries.get(record.key);
     if (live === undefined || plan === undefined) return null;
@@ -200,7 +195,7 @@ export class ManagedSessionCheck {
     }
   }
 
-  private confirmLater(record: ManagedSessionRecord, missing: Missing): void {
+  private confirmLater(record: HeldRecord, missing: Missing): void {
     const { sessionId } = record;
     if (this.stopped || this.confirming.has(sessionId)) return;
     this.confirming.set(
@@ -213,7 +208,7 @@ export class ManagedSessionCheck {
   }
 
   /** The second look and the repair, as one turn of the queue: the worker first, then its timers. */
-  private async repair(record: ManagedSessionRecord, missing: Missing, current: () => boolean): Promise<void> {
+  private async repair(record: HeldRecord, missing: Missing, current: () => boolean): Promise<void> {
     const plan = this.deps.entries.get(record.key);
     if (plan === undefined) return;
     const live = this.touchable(record.sessionId);
@@ -226,7 +221,7 @@ export class ManagedSessionCheck {
 
   /** Make the config timers of `keys` (all of the entry's without it) for a session that is running. */
   async repairTimers(
-    record: ManagedSessionRecord,
+    record: HeldRecord,
     keys: ReadonlySet<string> | undefined,
     current: () => boolean,
   ): Promise<void> {
@@ -244,7 +239,7 @@ export class ManagedSessionCheck {
   }
 
   private async recreateWorker(
-    record: ManagedSessionRecord,
+    record: HeldRecord,
     plan: BootstrapEntryPlan,
     current: () => boolean,
   ): Promise<void> {
@@ -318,7 +313,7 @@ export class ManagedSessionCheck {
   }
 
   private giveUp(
-    { key, sessionId }: ManagedSessionRecord,
+    { key, sessionId }: HeldRecord,
     recreation: WorkerRecreation,
     reason: NonNullable<WorkerRecreation['gaveUp']>,
   ): void {
@@ -330,7 +325,7 @@ export class ManagedSessionCheck {
   }
 
   /** The pass's timer step for one entry of a session that is running. */
-  private timerStep(record: ManagedSessionRecord, timer: BootstrapTimerEntry, dryRun: boolean) {
+  private timerStep(record: HeldRecord, timer: BootstrapTimerEntry, dryRun: boolean) {
     const ctx: TimerStepContext = {
       deps: this.deps.ports,
       dryRun,
@@ -342,7 +337,7 @@ export class ManagedSessionCheck {
 
   /** Read only. */
   private async lookAtTimer(
-    record: ManagedSessionRecord,
+    record: HeldRecord,
     live: BootstrapLiveSession,
     timer: BootstrapTimerEntry,
   ): Promise<TimerLook> {
@@ -367,7 +362,7 @@ export class ManagedSessionCheck {
   }
 
   private async recreateTimer(
-    record: ManagedSessionRecord,
+    record: HeldRecord,
     live: BootstrapLiveSession,
     timer: BootstrapTimerEntry,
   ): Promise<void> {
@@ -408,7 +403,7 @@ export class ManagedSessionCheck {
   }
 
   /** A read that failed says nothing: nothing is repaired and nothing counted. */
-  private unknown({ key, sessionId }: ManagedSessionRecord, error: unknown): void {
+  private unknown({ key, sessionId }: HeldRecord, error: unknown): void {
     this.logger.debug(
       { key, sessionId, errorName: error instanceof Error ? error.name : 'unknown' },
       'A managed session could not be looked at',

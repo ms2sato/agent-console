@@ -4,7 +4,7 @@
  * Created only where a keeper can be (a config file, single-user mode, no dry run).
  */
 import { AgentExitRelay } from './agent-exit-relay.js';
-import type { ManagedSessionKeeper, ManagedSessionRecord } from './managed-session-keeper.js';
+import type { ManagedSessionKeeper, PassRecord } from './managed-session-keeper.js';
 
 export class ManagedSessions {
   readonly relay = new AgentExitRelay();
@@ -13,8 +13,8 @@ export class ManagedSessions {
 
   /** `records` is null when the pass applied no sessions: then there is no keeper. */
   start(
-    records: readonly ManagedSessionRecord[] | null,
-    create: (records: readonly ManagedSessionRecord[]) => ManagedSessionKeeper,
+    records: readonly PassRecord[] | null,
+    create: (records: readonly PassRecord[]) => ManagedSessionKeeper,
   ): void {
     if (this.stopped) return;
     if (records === null) {
