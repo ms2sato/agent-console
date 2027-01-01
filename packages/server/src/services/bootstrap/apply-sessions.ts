@@ -100,8 +100,8 @@ export type BootstrapResolvedAgent =
   | { ok: true; agentId?: string; embeddedAgentId?: string }
   | { ok: false };
 
-/** What makes the restart prompt be sent: the server started again, or the keeper started an agent again. */
-export type RestartNoticeCause = 'server-restart' | 'agent-relaunch';
+/** What makes the restart prompt be sent: the server started again, or the keeper started or re-created an agent. */
+export type RestartNoticeCause = 'server-restart' | 'agent-relaunch' | 'agent-recreate';
 
 /** A running session as the pass needs to see it. */
 export type BootstrapLiveSession = Pick<Session, 'id' | 'workers'>;
@@ -177,11 +177,18 @@ interface SessionNode {
 
 type SessionOutcome = BootstrapEntryResult & { kind: 'session' };
 
-interface PassContext {
-  deps: BootstrapSessionDeps;
-  repositories: Map<string, BootstrapRepositoryResult>;
+/** What the timer step needs: the pass's context, and the periodic check's for one entry. */
+export interface TimerStepContext {
+  deps: Pick<BootstrapSessionDeps, 'bindings' | 'timers' | 'now'> & {
+    sessions: Pick<BootstrapSessionDeps['sessions'], 'getLiveSession'>;
+  };
   dryRun: boolean;
   logger: BootstrapLogger;
+}
+
+interface PassContext extends TimerStepContext {
+  deps: BootstrapSessionDeps;
+  repositories: Map<string, BootstrapRepositoryResult>;
   entries: BootstrapEntryResult[];
   managed: ManagedSessionRecord[];
 }
@@ -261,7 +268,7 @@ function unexpected(kind: 'session' | 'timer', key: string, error: unknown): Boo
  * logged by error name only (R9) and reported as `false`.
  */
 async function writeBinding(
-  ctx: PassContext,
+  ctx: TimerStepContext,
   kind: 'session' | 'timer',
   key: string,
   resourceId: string,
@@ -587,11 +594,15 @@ async function applySession(node: SessionNode, parent: SessionOutcome | undefine
   });
 }
 
-async function applyTimer(
-  session: SessionNode,
-  sessionOutcome: SessionOutcome,
+/**
+ * Make one config timer exist for its session, or say why not. Under `dryRun` it only reads, which is how
+ * the keeper's periodic check looks at a timer.
+ */
+export async function applyTimer(
+  session: Pick<SessionNode, 'key'>,
+  sessionOutcome: Pick<SessionOutcome, 'decision' | 'resourceId'>,
   timer: BootstrapTimerEntry,
-  ctx: PassContext,
+  ctx: TimerStepContext,
 ): Promise<BootstrapEntryResult> {
   const { deps } = ctx;
   const key = `${session.key}/${timer.key}`;
@@ -705,6 +716,32 @@ async function applyTree(
     };
     await applyTree(childNode, outcome, child.timers ?? [], [], ctx);
   }
+}
+
+/** What the config says about one entry, for the repairs made while the server runs. */
+export interface BootstrapEntryPlan {
+  repositoryId: string | undefined;
+  agent?: string;
+  model?: string;
+  timers: BootstrapTimerEntry[];
+}
+
+/** Every session and child entry by key, with its repository resolved as the pass resolves it. */
+export function bootstrapEntryPlans(handoff: BootstrapHandoff): Map<string, BootstrapEntryPlan> {
+  const plans = new Map<string, BootstrapEntryPlan>();
+  const add = (entry: BootstrapSessionEntry | BootstrapChildSessionEntry, repository: string) => {
+    plans.set(entry.key, {
+      repositoryId: handoff.repositories.get(repository)?.resourceId,
+      ...(entry.agent !== undefined ? { agent: entry.agent } : {}),
+      ...(entry.model !== undefined ? { model: entry.model } : {}),
+      timers: entry.timers ?? [],
+    });
+  };
+  for (const session of handoff.config.sessions) {
+    add(session, session.repository);
+    for (const child of session.children ?? []) add(child, child.repository ?? session.repository);
+  }
+  return plans;
 }
 
 function listConfiguredKeys(sessions: BootstrapSessionEntry[]): { sessions: Set<string>; timers: Set<string> } {

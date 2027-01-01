@@ -157,7 +157,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
    * repository (default over `db`), so the foreign keys are the production ones.
    * The pause command hook stays pending until `resolveHook` when `holdPause`.
    */
-  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; ensureMemoryDirFn?: EnsureMemoryDirFn } = {}) {
+  async function setup(opts: { holdPause?: boolean; deferredRepository?: DeferredWorkerNotificationRepository; readiness?: Partial<WorkerReadinessConfig>; ensureMemoryDirFn?: EnsureMemoryDirFn; spawnAsUserFn?: SpawnAsUserFn } = {}) {
     let resolveHook: (result: HookResult) => void = () => {};
     const executeHookCommand = mock<ExecuteHookCommand>(
       () => (opts.holdPause ? new Promise<HookResult>((resolve) => { resolveHook = resolve; }) : Promise.resolve({ success: true })),
@@ -183,6 +183,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       executeHookCommand,
       readiness: { ...TEST_READINESS, ...opts.readiness },
       ensureMemoryDirFn: opts.ensureMemoryDirFn,
+      spawnAsUserFn: opts.spawnAsUserFn,
     });
     return { manager, executeHookCommand, resolveHook: (r: HookResult = { success: true }) => resolveHook(r) };
   }
@@ -1454,6 +1455,39 @@ describe('SessionManager: notifications deferred while a session is paused or pa
         finishStart();
         resolveHook();
       }
+    });
+
+    it('an embedded start still under way when the server shuts down spawns no process and logs no error', async () => {
+      const asked = Promise.withResolvers<void>();
+      const memory = Promise.withResolvers<undefined>();
+      const spawn = mock<SpawnAsUserFn>(() => {
+        throw new Error('a process was spawned');
+      });
+      const { manager } = await setup({
+        spawnAsUserFn: spawn,
+        ensureMemoryDirFn: () => {
+          asked.resolve();
+          return memory.promise;
+        },
+      });
+      const owner = await new SqliteUserRepository(getDatabase()).upsertByOsUid(9602, 'stopping-owner', '/home/stopping-owner');
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'stopping', embeddedAgentId: EMBEDDED_DEF.id },
+        { createdBy: owner.id },
+      );
+      const embedded = workerOfType(session, 'embedded-agent');
+      const errorSpy = spyOn(rootLogger, 'error');
+
+      const start = manager.activateEmbeddedAgentWorker(session.id, embedded.id);
+      start.catch(() => {});
+      await asked.promise;
+      manager.dispose();
+      memory.resolve(undefined);
+
+      await expect(start).rejects.toThrow('The server is shutting down');
+      expect(spawn).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
     });
 
     it('answers deferral-failed when the record during a pause fails', async () => {
