@@ -30,6 +30,9 @@ import {
 import { getDbPath } from '../../lib/config.js';
 import { assertRealFs } from '../../__tests__/utils/memfs-detection.js';
 
+// Above the 5 s default: these run the whole migration chain on a real file, whose time follows the disk.
+const MIGRATION_TIMEOUT_MS = 30_000;
+
 /** Real-disk existence of the database file (Bun's native API bypasses fs mocks). */
 const databaseFileExists = (): Promise<boolean> => Bun.file(getDbPath()).exists();
 
@@ -56,13 +59,13 @@ describe('database/connection', () => {
     testDir = createTempDir();
     originalEnv = process.env.AGENT_CONSOLE_HOME;
     process.env.AGENT_CONSOLE_HOME = testDir;
-  });
+  }, MIGRATION_TIMEOUT_MS);
 
   afterEach(async () => {
     await closeDatabase();
     process.env.AGENT_CONSOLE_HOME = originalEnv;
     removeTempDir(testDir);
-  });
+  }, MIGRATION_TIMEOUT_MS);
 
   describe('initializeDatabase', () => {
     test('creates database file and runs migrations', async () => {
@@ -75,7 +78,7 @@ describe('database/connection', () => {
       // A freshly created file ends at the latest schema version.
       const result = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
       expect(result.rows[0]?.user_version).toBe(LATEST_SCHEMA_VERSION);
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('creates sessions and workers tables', async () => {
       const db = await initializeDatabase();
@@ -108,7 +111,7 @@ describe('database/connection', () => {
       expect(workerColumnNames).toContain('pid');
       expect(workerColumnNames).toContain('agent_id');
       expect(workerColumnNames).toContain('base_commit');
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('creates index on workers.session_id', async () => {
       const db = await initializeDatabase();
@@ -118,14 +121,14 @@ describe('database/connection', () => {
       `.execute(db);
       const indexNames = indexes.rows.map((r) => r.name);
       expect(indexNames).toContain('idx_workers_session_id');
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('is idempotent (can be called multiple times)', async () => {
       const db1 = await initializeDatabase();
       const db2 = await initializeDatabase();
 
       expect(db1).toBe(db2);
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('handles concurrent calls safely (mutex)', async () => {
       // Close any existing database first
@@ -145,7 +148,7 @@ describe('database/connection', () => {
       // Verify database is functional
       const result = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db1);
       expect(result.rows[0]?.user_version).toBeGreaterThanOrEqual(0);
-    });
+    }, MIGRATION_TIMEOUT_MS);
   });
 
   describe('getDatabase', () => {
@@ -159,7 +162,7 @@ describe('database/connection', () => {
       await initializeDatabase();
       const db = getDatabase();
       expect(db).toBeDefined();
-    });
+    }, MIGRATION_TIMEOUT_MS);
   });
 
   describe('closeDatabase', () => {
@@ -171,7 +174,7 @@ describe('database/connection', () => {
       expect(() => getDatabase()).toThrow(
         'Database not initialized. Call initializeDatabase() first.'
       );
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('is idempotent (can be called when not initialized)', async () => {
       // Should not throw
@@ -210,7 +213,7 @@ describe('database/connection', () => {
       expect(session?.type).toBe('quick');
       expect(session?.location_path).toBe('/tmp/test');
       expect(session?.title).toBe('Test Session');
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('can insert and query workers with foreign key', async () => {
       const db = await initializeDatabase();
@@ -258,7 +261,7 @@ describe('database/connection', () => {
       expect(worker?.session_id).toBe(sessionId);
       expect(worker?.type).toBe('agent');
       expect(worker?.agent_id).toBe('claude-code-builtin');
-    });
+    }, MIGRATION_TIMEOUT_MS);
 
     test('cascade deletes workers when session is deleted', async () => {
       const db = await initializeDatabase();
@@ -306,6 +309,6 @@ describe('database/connection', () => {
         .executeTakeFirst();
 
       expect(worker).toBeUndefined();
-    });
+    }, MIGRATION_TIMEOUT_MS);
   });
 });
