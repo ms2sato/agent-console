@@ -55,6 +55,8 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     deletingWorktree: false,
     /** What `createSession` does: make one, refuse, or fail after the session is there. */
     create: 'ok' as 'ok' | 'fails' | 'throws' | 'fails-after',
+    /** The first branch look-up after each creation attempt rejects. */
+    lookupFailsAfterCreate: false,
     onCreate: (_id: string) => {},
     existsFails: false,
     messageFails: false,
@@ -64,6 +66,7 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     /** Runs once, while an attempt is reading what it needs for a creation. */
     duringLookup: undefined as (() => void) | undefined,
   };
+  let lookupFails = false;
   const prompts: Array<string | undefined> = [];
   const broadcasts: Array<{ sessionId: string; recorded: string | undefined }> = [];
   const messages: string[] = [];
@@ -119,8 +122,13 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
         if (world.existsFails) throw new TypeError('store unavailable');
         return sessions.has(id);
       },
-      findIdsByBranch: async (repositoryId, branch) =>
-        [...sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+      findIdsByBranch: async (repositoryId, branch) => {
+        if (lookupFails) {
+          lookupFails = false;
+          throw new TypeError('store unavailable');
+        }
+        return [...sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id);
+      },
       getLiveSession: (id) => {
         const session = sessions.get(id);
         return session?.live ? ({ id, workers: session.workers } as never) : undefined;
@@ -153,6 +161,7 @@ function harness(entries: BootstrapSessionEntry[] = SINGLE, unapplied: readonly 
     resolveAgent: () => ({ ok: true, agentId: 'claude-code' }),
     createSession: async (input) => {
       prompts.push(input.initialPrompt);
+      lookupFails = world.lookupFailsAfterCreate;
       if (world.create === 'fails') return { ok: false };
       if (world.create === 'throws') throw new RangeError('no');
       const session = add({
@@ -405,6 +414,33 @@ describe('the limit of creations', () => {
     }
     expect(h.prompts).toHaveLength(2);
     expect(h.events('managed_session_recreate_gave_up')).toHaveLength(1);
+  });
+
+  it('counts a failed creation when what it left cannot be looked up, so the limit holds', async () => {
+    const h = harness();
+    h.world.create = 'fails';
+    h.world.lookupFailsAfterCreate = true;
+    h.destroy(h.id());
+    await h.pass(30 * MINUTE);
+
+    expect(h.prompts).toHaveLength(2);
+    expect(h.events('managed_session_recreate_gave_up')).toMatchObject([{ key: 'watch', count: 2 }]);
+    expect(h.events('managed_session_recreate_failed')).toEqual([
+      { event: 'managed_session_recreate_failed', key: 'watch', errorName: 'CreationFailed' },
+    ]);
+  });
+
+  it('adopts a session left by a creation whose look-up failed, after the retry distance', async () => {
+    const h = harness();
+    h.world.create = 'fails-after';
+    h.world.lookupFailsAfterCreate = true;
+    h.destroy(h.id());
+    await h.pass(5 * SECOND);
+    expect(h.events('managed_session_recreate_failed')).toHaveLength(1);
+    await h.pass(2 * MINUTE);
+
+    expect(h.events('managed_session_recreated')).toMatchObject([{ decision: 'adopt' }]);
+    expect(h.prompts).toHaveLength(1);
   });
 
   it('does not count a failure that made nothing: two failures a minute apart, then success', async () => {

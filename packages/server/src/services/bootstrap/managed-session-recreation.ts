@@ -28,7 +28,7 @@ export const SESSION_STILL_MISSING_MS = 20 * MINUTE_MS;
 export interface RecreationTiming {
   /** From a deletion to the first attempt, and between looks at a worktree deletion that is still running. */
   waitMs: number;
-  /** Creations that made a session, per entry, in any `windowMs`. */
+  /** Creations that made a session, or may have, per entry, in any `windowMs`. */
   maxCreations: number;
   windowMs: number;
   /** The wait after the first, second, ... failure in a row; the last one repeats. */
@@ -66,7 +66,7 @@ export interface ManagedSessionRecreationDeps {
 interface EntryHistory {
   /** When the record was marked gone. */
   goneAt?: number;
-  /** When each creation that made a session was made. */
+  /** When each creation that made a session, or may have, was made. */
   creations: number[];
   /** Failures in a row, and the time before which nothing is tried again. */
   failures: number;
@@ -174,6 +174,7 @@ export class ManagedSessionRecreation {
     let outcome: SessionOutcome | undefined;
     let thrown: unknown;
     let leftASession = false;
+    let leftUnknown = false;
     await keeper.holdingExits(async () => {
       try {
         outcome = await ensureEntrySession(
@@ -204,8 +205,11 @@ export class ManagedSessionRecreation {
       // A creation that failed can have left its session behind; the next look adopts it.
       if (tried && !holdsSession(record) && outcome?.decision !== 'deferred') {
         const leftIds = await this.sessionIdsOn(repositoryId, plan.entry.branch);
-        leftASession = leftIds.length > 0;
-        if (leftASession) keeper.leaveSessions(key, leftIds);
+        leftUnknown = leftIds === undefined;
+        if (leftIds !== undefined && leftIds.length > 0) {
+          leftASession = true;
+          keeper.leaveSessions(key, leftIds);
+        }
       }
     });
     if (keeper.isStopped) return;
@@ -237,6 +241,8 @@ export class ManagedSessionRecreation {
       this.countCreation(history);
       return;
     }
+    // A session may have been left: counting one too many keeps the limit.
+    if (leftUnknown) this.countCreation(history);
     this.failed(record, 'failed', thrown !== undefined ? errorNameOf(thrown) : CREATION_FAILED);
   }
 
@@ -262,12 +268,12 @@ export class ManagedSessionRecreation {
     return parentSessionId !== undefined && this.deps.isSessionTouchable(parentSessionId);
   }
 
-  /** None when they cannot be read. */
-  private async sessionIdsOn(repositoryId: string, branch: string): Promise<readonly string[]> {
+  /** Undefined when they cannot be read: unknown, not none. */
+  private async sessionIdsOn(repositoryId: string, branch: string): Promise<readonly string[] | undefined> {
     try {
       return await this.deps.ports.sessions.findIdsByBranch(repositoryId, branch);
     } catch {
-      return [];
+      return undefined;
     }
   }
 
