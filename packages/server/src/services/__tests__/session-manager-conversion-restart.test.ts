@@ -672,7 +672,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     expect(await rowsOf(session.id)).toHaveLength(1);
     expect(notify).not.toHaveBeenCalled();
 
-    await h.manager.pauseSession(session.id);
+    await h.manager.pauseSession(session.id, 'user');
     await h.manager.resumeSession(session.id);
 
     await until(async () => (await rowsOf(session.id)).length === 0);

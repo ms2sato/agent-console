@@ -328,7 +328,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(allWrites()).not.toContain('OLD_TERMINAL_ROW');
       expect(await rowsOf(session.id)).toHaveLength(1);
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await manager.resumeSession(session.id);
       await until(async () => (await rowsOf(session.id)).length === 0);
       await settle(SHORT_RETRY.ptyMs * 4);
@@ -900,7 +900,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
 
     it('pausing the session clears its retry state and keeps the row for the resume digest', async () => {
       const { manager, session } = await refusedWorker();
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(pending(manager)).toBe(0);
       expect(await rowsOf(session.id)).toHaveLength(1);
     });
@@ -1683,7 +1683,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       control.lose();
       expect(await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue())).toEqual({ ok: true, queued: true });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(await rowsOf(session.id)).toHaveLength(1);
       await manager.resumeSession(session.id);
       await until(async () => allWrites().includes('[internal:paused-digest]'));
@@ -1703,7 +1703,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       const original = manager.flushDeferredNotifications.bind(manager);
       let digestWrittenWhenFlushSettled = null as boolean | null;
       manager.flushDeferredNotifications = async (...args: Parameters<typeof original>) => {
@@ -1723,7 +1723,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await settle(250);
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       await manager.resumeSession(session.id);
       const result = await manager.deliverWorkerNotification(session.id, agent.id, timerParams('DURING_FLUSH'));
@@ -1761,7 +1761,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await settle(250);
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       let hookResult: unknown = null;
       duringFlush = async () => {
         hookResult = await manager.deliverWorkerNotification(session.id, other.id, timerParams('OTHER_AFTER_LISTING'));
@@ -1783,7 +1783,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       expect(await manager.deliverWorkerNotification(session.id, agent.id, timerParams('PAUSE_FAILED'))).toEqual({ ok: true, queued: true });
       const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
       try {
-        await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
+        await expect(manager.pauseSession(session.id, 'user')).rejects.toThrow('disk full');
       } finally {
         save.mockRestore();
       }
@@ -1804,7 +1804,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('PAUSE_RETRY'));
       const save = spyOn(SqliteSessionRepository.prototype, 'save').mockRejectedValueOnce(new Error('disk full'));
       try {
-        await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
+        await expect(manager.pauseSession(session.id, 'user')).rejects.toThrow('disk full');
       } finally {
         save.mockRestore();
       }
@@ -1821,7 +1821,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
       const { session, agent } = await sessionWithPtyAgent(manager);
       await settle(250);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await manager.setBranchWatcherCallbacks({
         startWatching: async () => { throw new Error('watcher failed'); },
         stopWatching: () => undefined,
@@ -1840,7 +1840,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { manager } = await setup({ wrapPty: agentStartsOnSpawn });
       const { session, agent } = await sessionWithPtyAgent(manager);
       await settle(250);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       let release: () => void = () => {};
       const gate = new Promise<void>((resolve) => { release = resolve; });
       await manager.setBranchWatcherCallbacks({ startWatching: async () => { await gate; }, stopWatching: () => undefined });
@@ -1897,7 +1897,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
         control.lose();
         await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/stuck.md'));
-        await manager.pauseSession(session.id);
+        await manager.pauseSession(session.id, 'user');
         failing = new Set((await rowsOf(session.id)).map((r) => r.id));
         const original = manager.flushDeferredNotifications.bind(manager);
         let settled = false;
@@ -1925,7 +1925,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
         secondControl.lose();
         await manager.deliverWorkerNotification(session.id, first.id, messageParams('/messages/first.md'));
         await manager.deliverWorkerNotification(session.id, second.id, messageParams('/messages/second.md'));
-        await manager.pauseSession(session.id);
+        await manager.pauseSession(session.id, 'user');
         failing = new Set((await rowsOf(session.id)).filter((r) => r.workerId === first.id).map((r) => r.id));
 
         await manager.resumeSession(session.id);
@@ -1963,7 +1963,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { session, agent, terminalControl: control } = await sessionWithPtyAgent(manager);
       control.lose();
       await manager.deliverWorkerNotification(session.id, agent.id, messageToQueue());
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       insertedKinds.length = 0;
 
       await manager.resumeSession(session.id);
@@ -2782,7 +2782,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('A'));
       await manager.deliverWorkerNotification(session.id, agent.id, timerParams('B'));
       let paused: Promise<unknown> | undefined;
-      afterText('action=A', () => { paused = Promise.resolve().then(() => manager.pauseSession(session.id)); });
+      afterText('action=A', () => { paused = Promise.resolve().then(() => manager.pauseSession(session.id, 'user')); });
       await control.attach();
 
       await until(() => paused !== undefined);
@@ -2905,7 +2905,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
           if (end === 'dispose') t.manager.dispose();
           else if (end === 'worker') await t.manager.deleteWorker(t.session.id, t.agent.id);
           else if (end === 'session') await t.manager.deleteSession(t.session.id);
-          else if (end === 'pause') await t.manager.pauseSession(t.session.id);
+          else if (end === 'pause') await t.manager.pauseSession(t.session.id, 'user');
           else t.pty.simulateExit(1);
           await until(() => t.worker.postInjectionOutputWaiters.size === 0);
 
@@ -2927,7 +2927,7 @@ describe('notification outbox: the live path of the delivery seam', () => {
       const { session, agent } = await sessionWithPtyAgent(manager);
       await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/paused.md'));
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(await rowsOf(session.id)).toHaveLength(1);
       const writesBeforeResume = writeLog.length;
       await manager.resumeSession(session.id);

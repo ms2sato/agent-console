@@ -127,7 +127,7 @@ describe('SessionManager: a resume whose worker is restarted while its start is 
     'leaves the one terminal of the restart, and writes nothing after it (held at %s)',
     async (wait) => {
       const { sessionId, agentId, terminalId } = await sessionWithBoth();
-      await h.manager.pauseSession(sessionId);
+      await h.manager.pauseSession(sessionId, 'user');
       const spawnsBefore = spawnCount();
       const held = hold(seams(), wait);
 
@@ -162,7 +162,7 @@ describe('SessionManager: a worker deleted while a resume starts it', () => {
   ] as const)('starts no terminal for the deleted %s worker, and resumes the other one', async (type, nth) => {
     const { sessionId, agentId, terminalId } = await sessionWithBoth();
     const [deleted, other] = type === 'agent' ? [agentId, terminalId] : [terminalId, agentId];
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const spawnsBefore = spawnCount();
     const held = hold(seams(), 'assertSpawnCwdFn', nth);
 
@@ -182,7 +182,7 @@ describe('SessionManager: a worker deleted while a resume starts it', () => {
   it.each(['agent', 'terminal'] as const)('leaves no output file for a %s worker deleted while its output is loaded', async (type) => {
     const { sessionId, agentId, terminalId } = await sessionWithBoth();
     const deleted = type === 'agent' ? agentId : terminalId;
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const outputs = lifecycleDeps().workerOutputFileManager;
     const load = outputs.getEpoch.bind(outputs);
     const reached = Promise.withResolvers<void>();
@@ -209,7 +209,7 @@ describe('SessionManager: a worker deleted while a resume starts it', () => {
   async function resumeRefusedDuringDeletion(type: 'agent' | 'terminal') {
     const { sessionId, agentId, terminalId } = await sessionWithBoth();
     const deleted = type === 'agent' ? agentId : terminalId;
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const [log] = outputFilesOf(deleted).filter((path) => path.endsWith('.log'));
     appendFileSync(log, 'history of the worker');
     const history = readFileSync(log, 'utf-8');
@@ -505,7 +505,7 @@ describe('SessionManager: rolling back a resume when one terminal cannot be stop
   // Catches: a rollback that stops at the first failed stop.
   it('stops the others, writes the row as paused and gives the fixed text', async () => {
     const { sessionId, terminalId } = await sessionWithBoth();
-    await h.manager.pauseSession(sessionId);
+    await h.manager.pauseSession(sessionId, 'user');
     const manager = workerManager();
     let terminalPty: MockPty | undefined;
     spyOn(h.manager.getSessionRepository(), 'save').mockImplementationOnce(async () => {

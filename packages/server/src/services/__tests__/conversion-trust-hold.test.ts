@@ -220,7 +220,7 @@ describe('holding the completion message of a converted session', () => {
         await readAgain(pty);
         expect(counts()).toEqual([2, 2]);
 
-        await h.manager.pauseSession(session.id);
+        await h.manager.pauseSession(session.id, 'user');
         const before = readLive.mock.calls.length;
         await h.manager.resumeSession(session.id);
         ready(ptyOf(session.id, workerId));
@@ -433,7 +433,7 @@ describe('holding the completion message of a converted session', () => {
       const embedded = workerOfType(session, 'embedded-agent');
       const agent = (await h.manager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID, name: 'Claude' }))!;
       spyOn(h.manager, 'sendEmbeddedAgentSystemNotification').mockResolvedValue({ ok: true } as never);
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, embedded.id, conversionParams());
       await h.manager.resumeSession(session.id);
       const pty = ptyOf(session.id, agent.id);

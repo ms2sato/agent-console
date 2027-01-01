@@ -210,7 +210,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
   }
 
   async function holdPausing(manager: SessionManager, hook: { mock: { calls: unknown[] } }, sessionId: string) {
-    const pause = manager.pauseSession(sessionId);
+    const pause = manager.pauseSession(sessionId, 'user');
     await until(() => hook.mock.calls.length > 0);
     expect(manager.isPausing(sessionId)).toBe(true);
     // Wrapped: returning the promise itself would make the caller await the whole pause.
@@ -284,7 +284,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const target = await createSession(manager);
       const sender = await createSession(manager);
       const agent = workerOfType(target, 'agent');
-      await manager.pauseSession(target.id);
+      await manager.pauseSession(target.id, 'user');
       const writesBefore = ptyFactory.instances.reduce((n, p) => n + p.writtenData.length, 0);
 
       const params = messageParams('/messages/m1.md');
@@ -313,7 +313,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const target = await createSession(manager);
       const other = await createSession(manager);
       for (const session of [target, other]) {
-        await manager.pauseSession(session.id);
+        await manager.pauseSession(session.id, 'user');
         for (const path of ['/messages/drop.md', '/messages/keep.md']) {
           await manager.deliverWorkerNotification(session.id, workerOfType(session, 'agent').id, messageParams(path), {
             sourceId: path,
@@ -337,7 +337,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup({ deferredRepository: failing });
       const target = await createSession(manager);
       const agent = workerOfType(target, 'agent');
-      await manager.pauseSession(target.id);
+      await manager.pauseSession(target.id, 'user');
       const errorSpy = spyOn(rootLogger, 'error');
       errorSpy.mockClear();
       try {
@@ -354,7 +354,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup();
       const parent = await createSession(manager);
       const agent = workerOfType(parent, 'agent');
-      await manager.pauseSession(parent.id);
+      await manager.pauseSession(parent.id, 'user');
 
       const result = await manager.deliverWorkerNotification(parent.id, agent.id, INTERRUPTED_PARAMS);
 
@@ -367,7 +367,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const session = await createSession(manager, 'embedded');
       const agent = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
       const embedded = workerOfType(session, 'embedded-agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams())).toEqual({ ok: true, deferred: 'paused' });
       expect(await manager.deliverWorkerNotification(session.id, embedded.id, messageParams())).toEqual({ ok: true, deferred: 'paused' });
@@ -378,7 +378,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup();
       const session = await createSession(manager);
       const terminal = (await manager.createWorker(session.id, { type: 'terminal', name: 'Terminal' }))!;
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       expect(await manager.deliverWorkerNotification(session.id, terminal.id, messageParams())).toMatchObject({
         ok: false,
@@ -391,7 +391,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup();
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       const warnSpy = spyOn(rootLogger, 'warn');
       warnSpy.mockClear();
 
@@ -411,7 +411,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup();
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       const result = await manager.deliverWorkerNotification(session.id, agent.id, REVIEW_COMMENT_PARAMS);
 
@@ -422,7 +422,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
     it('an unknown (e.g. deleted) session, an unknown worker and a git-diff worker all fail not-found with no row', async () => {
       const { manager } = await setup();
       const session = await createSession(manager);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       // A paused session that also holds a git-diff worker.
       const withDiff = buildPersistedWorktreeSession({
         id: 'with-diff',
@@ -516,7 +516,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup();
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       for (let i = 0; i < 101; i++) {
         setSystemTime(new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)));
@@ -811,7 +811,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(await rowsOf(session.id)).toHaveLength(0);
       let finishWaiting: () => void = () => {};
       const waiting = new Promise<void>((resolve) => { finishWaiting = resolve; });
@@ -859,7 +859,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
       const second = (await manager.createWorker(session.id, { type: 'agent', agentId: 'claude-code', name: 'Second' }))!;
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       const held = await resumeHeld(manager, session.id);
       try {
         for (const [workerId, file] of [[agent.id, '/messages/one.md'], [agent.id, '/messages/two.md'], [second.id, '/messages/three.md']]) {
@@ -886,7 +886,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const { manager } = await setup({ readiness: { minOutputBytes: 0, settleMs: 0 } });
       const session = await createSession(manager);
       const agent = workerOfType(session, 'agent');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(await manager.deliverWorkerNotification(session.id, agent.id, messageParams('/messages/paused.md')))
         .toEqual({ ok: true, deferred: 'paused' });
       const held = await resumeHeld(manager, session.id);
@@ -1180,7 +1180,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       const staleFlush = manager.flushDeferredNotifications(session.id);
       await until(() => gates.length === 1);
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await manager.resumeSession(session.id);
       await until(() => gates.length === 2);
       // Positive control: the cycle really replaced the in-memory session object.
@@ -1230,7 +1230,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
       await store(session.id, agent.id, '2026-01-01T00:00:03.000Z');
       let pause: Promise<unknown> | undefined;
       onDelete = async () => {
-        pause = manager.pauseSession(session.id);
+        pause = manager.pauseSession(session.id, 'user');
         await until(() => executeHookCommand.mock.calls.length > 0);
       };
 
@@ -1255,7 +1255,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
         suspend: () => {},
         resume: (id) => { setTimeout(() => { void manager.deliverWorkerNotification(id, agent.id, TIMER_PARAMS); }, 0); },
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await manager.deliverWorkerNotification(session.id, agent.id, messageParams());
       const sequence: string[] = [];
       const seam = manager.deliverWorkerNotification.bind(manager);
@@ -1512,7 +1512,7 @@ describe('SessionManager: notifications deferred while a session is paused or pa
         { type: 'worktree', locationPath: '/test/path', repositoryId: 'repo-1', worktreeId: 'resumed', embeddedAgentId: EMBEDDED_DEF.id, initialPrompt: 'begin' },
         { createdBy: owner.id },
       );
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       const resume = manager.resumeSession(session.id);
       resume.catch(() => {});
@@ -1939,7 +1939,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       messageParams('/messages/q2.md'),
     ]);
 
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
 
     const rows = await rowsOf(sessionId);
     expect(rows.map((r) => [r.workerId, r.sourceId])).toEqual([[workerId, 'source-0'], [workerId, 'source-1']]);
@@ -1978,7 +1978,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       failingOnce,
     );
 
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
 
     expect((await rowsOf(sessionId)).map((r) => r.sourceId)).toEqual(['source-1']);
     expect(service.getHeldNotificationCount(workerId)).toBe(1);
@@ -2006,7 +2006,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   it('a kind the pause disposition drops is dropped at the hand-over too', async () => {
     const { manager, loops, sessionId } = await busyWorker([TIMER_PARAMS, messageParams('/messages/q1.md')]);
 
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
 
     expect((await rowsOf(sessionId)).map((r) => r.kind)).toEqual(['internal-message']);
 
@@ -2036,7 +2036,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     const context = await busyWorker([messageParams('/messages/queued.md')], repository);
     const { manager, loops, sessionId, workerId } = context;
     loops.stop.holdExit = true;
-    const pausing = manager.pauseSession(sessionId);
+    const pausing = manager.pauseSession(sessionId, 'user');
     await until(() => loops.stop.release !== undefined);
     setSystemTime(new Date('2026-01-01T10:01:00.000Z'));
     await beforeExit?.(sessionId, workerId);
@@ -2119,7 +2119,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
     loops.children[0].push({ v: 1, type: 'state', state: 'idle' });
     await settle();
     loops.stop.holdExit = true;
-    const pausing = manager.pauseSession(sessionId);
+    const pausing = manager.pauseSession(sessionId, 'user');
     await until(() => loops.stop.release !== undefined);
 
     const result = await manager.sendEmbeddedAgentSystemNotification(sessionId, workerId, messageParams('/messages/late.md'), {
@@ -2165,7 +2165,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
 
   it('force-deleting a paused session discards what was held before the pause', async () => {
     const { manager, service, sessionId, workerId } = await heldWorker();
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
     expect(service.getHeldNotificationCount(workerId)).toBe(1);
 
     expect(await manager.forceDeleteSession(sessionId)).toBe(true);
@@ -2176,7 +2176,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
   // Failed on 66fdf1f1 only because `getHeldNotificationCount` did not exist there.
   it('what was held before a pause is delivered once, on the worker activation after the resume', async () => {
     const { manager, loops, service, sessionId, workerId } = await heldWorker();
-    await manager.pauseSession(sessionId);
+    await manager.pauseSession(sessionId, 'user');
     expect(service.getHeldNotificationCount(workerId)).toBe(1);
 
     await manager.resumeSession(sessionId);
@@ -2288,7 +2288,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
       const c = await busyWorker([]);
       await send(c, '/messages/paused.md');
 
-      await c.manager.pauseSession(c.sessionId);
+      await c.manager.pauseSession(c.sessionId, 'user');
       expect(await rowsOf(c.sessionId)).toHaveLength(1);
       expect(c.service.getHeldNotificationCount(c.workerId)).toBe(0);
 
@@ -2521,7 +2521,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         await settle();
         expect(c.loops.children[3].texts).toHaveLength(0);
 
-        await c.manager.pauseSession(c.sessionId);
+        await c.manager.pauseSession(c.sessionId, 'user');
         await c.manager.resumeSession(c.sessionId);
         await until(() => (c.loops.children[4]?.texts.length ?? 0) > 0);
         takeAll(c.loops.children[4]);
@@ -2567,7 +2567,7 @@ describe('SessionManager: a queued notification of an embedded worker across a s
         const c = await freeWorker();
         await send(c, '/messages/paused-written.md');
 
-        await c.manager.pauseSession(c.sessionId);
+        await c.manager.pauseSession(c.sessionId, 'user');
         expect(await rowsOf(c.sessionId)).toHaveLength(1);
         expect(pendingRetries(c)).toBe(0);
 

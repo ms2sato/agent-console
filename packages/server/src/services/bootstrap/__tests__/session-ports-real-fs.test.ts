@@ -190,7 +190,7 @@ describe('bootstrap session pass against the real services', () => {
 
   it('a session that was paused since is left alone: no resume, no new PTY, no prompt', async () => {
     const { h, sessionId } = await firstRun();
-    await ctx.sessionManager.pauseSession(sessionId);
+    await ctx.sessionManager.pauseSession(sessionId, 'user');
     expect(ctx.sessionManager.getSession(sessionId)).toBeUndefined();
     const spawned = ptyFactory.instances.length;
 
@@ -399,7 +399,7 @@ describe('bootstrap session pass against the real services', () => {
 
   it('a paused child: its row is re-linked and the message is stored for its resume', async () => {
     const { h, parentId, childId } = await familyFirstRun();
-    await ctx.sessionManager.pauseSession(childId);
+    await ctx.sessionManager.pauseSession(childId, 'user');
     await ctx.sessionManager.forceDeleteSession(parentId);
 
     await runPass(h);
@@ -423,7 +423,7 @@ describe('bootstrap session pass against the real services', () => {
     );
     const link = { parentSessionId: other.id, parentWorkerId: other.workers.find((w) => w.type === 'agent')!.id };
     await ctx.sessionManager.setParentLink(childId, link);
-    await ctx.sessionManager.pauseSession(other.id);
+    await ctx.sessionManager.pauseSession(other.id, 'user');
     expect(ctx.sessionManager.getSession(other.id)).toBeUndefined();
 
     await runPass(h);

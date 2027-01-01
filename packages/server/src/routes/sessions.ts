@@ -223,7 +223,7 @@ const sessions = new Hono<AppBindings>()
       throw new ValidationError('Quick sessions cannot be paused. Use delete instead.');
     }
 
-    const { paused, pauseCommandResult } = await sessionManager.pauseSession(sessionId);
+    const { paused, pauseCommandResult } = await sessionManager.pauseSession(sessionId, 'user');
     if (!paused) {
       throw new NotFoundError('Session');
     }

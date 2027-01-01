@@ -61,6 +61,7 @@ import { isDeletionInProgress } from './services/worktree-deletion-service.js';
 import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
+import { ManagedSessionResume } from './services/bootstrap/managed-session-resume.js';
 import { createManagedSessionTelling } from './services/bootstrap/managed-session-telling.js';
 import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
 import { createWorktreeWithSession } from './services/worktree-creation-service.js';
@@ -437,7 +438,7 @@ function buildSessionConversion(deps: {
     findSession: async (sessionId) =>
       sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)),
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
-    pauseSession: (sessionId, options) => sessionManager.pauseSession(sessionId, undefined, options),
+    pauseSession: (sessionId, options) => sessionManager.pauseSession(sessionId, 'user', undefined, options),
     resumeSession: (sessionId) => sessionManager.resumeSessionAsConversionContinuation(sessionId),
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
@@ -1067,9 +1068,24 @@ export async function createAppContext(
             });
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
             let recreation: ManagedSessionRecreation | undefined;
+            const resume = new ManagedSessionResume({
+              keeper,
+              sessions: {
+                isLoaded: (sessionId) => sessionManager.managedSessionState(sessionId) !== 'not-loaded',
+                mayTouch: (sessionId) => sessionManager.mayTouchStoppedSession(sessionId),
+                findRow: (sessionId) => sessionRepository.findById(sessionId),
+                markPausedByServer: (sessionId) => sessionManager.markSessionPausedByServer(sessionId),
+                resume: (sessionId) => sessionManager.resumeSessionPausedByServer(sessionId),
+              },
+              checkFolder: (path) => sessionManager.checkSessionFolder(path),
+              now: () => checkParts.ports.now(),
+            });
             const check = new ManagedSessionCheck({
               keeper,
-              looked: () => recreation?.requestRun(),
+              looked: () => {
+                resume.requestRun();
+                recreation?.requestRun();
+              },
               ...checkParts,
               sessions: {
                 managedSessionState: (sessionId) => sessionManager.managedSessionState(sessionId),

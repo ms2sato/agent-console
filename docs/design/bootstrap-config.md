@@ -56,7 +56,7 @@ Telling a person when a declared session cannot be kept complete (`owner-confirm
 ## 4. Rules
 
 - **R1** Match by key, never by name or title.
-- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link"). While the server runs, once the start-up session pass has returned, the MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a declared session (see "Refusals for declared sessions").
+- **R2** Exists: not touched (no field is updated, a paused session is not resumed). One exception (`owner-confirmed 2027-01-01`): the parent link of a managed child follows its parent's binding (see "A child's parent link"). While the server runs, once the start-up session pass has returned, the MCP tools `close_session`, `remove_worktree`, `pause_session` and `resume_session` refuse a declared session (see "Refusals for declared sessions").
 - **R3** Missing: created.
 - **R4** A binding exists but its resource is gone: created again and the binding repointed, one warn line. When that resource is a parent session, its existing children are linked to the new session and told (see "A child's parent link"). (When a session of the repository already uses the branch, it is adopted instead: reported `adopt`, binding repointed, info line.) A session whose old worktree is still there is recreated on it, else on its old branch if that is still there (see section 9).
 - **R5** In the database but no longer in the config: one info line, nothing deleted, the binding kept.
@@ -97,8 +97,8 @@ So a child with no parent link, or linked to a session that is still there, is n
 
 A **managed session** is a session, parent or child, that the config declares. One function, `isManagedSession(sessionId)`, answers that from the records of the session keeper (section "Keeping managed sessions running"); `createAppContext` makes it and hands it to its two users, the MCP tools and the session converter. It answers `false` for every id while there is no keeper: until the start-up session pass has returned, when the keeper could not be started, on a dry run, in multi-user mode, without a config file and with a rejected one. It answers `false` for a deleted session too: the record is kept, marked gone, and holds no session until another one takes its place. Once the keeper is made, the server sends each recorded session to the connected clients once (`session-updated` for a running one, `session-paused` for a paused one), so they get `managedByConfig`.
 
-- The MCP tools `close_session`, `remove_worktree` and `pause_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
-- The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI."
+- The MCP tools `close_session`, `remove_worktree`, `pause_session` and `resume_session` refuse a managed session after the authorization check and before any side effect, whoever the caller is, the session itself included. `pause_session` and `close_session` refuse an already paused one too, and `resume_session` refuses a running one too; nothing is started. `remove_worktree` deletes every session at the worktree path, live or paused, so it refuses when any of them is managed, not only the target.
+- The refusal text is fixed: "This session is declared in the server's bootstrap config and is kept running by the server. An agent cannot close, remove, pause or resume it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI."
 - The check is in the MCP handlers, not in `SessionManager` or the worktree deletion service, which the REST routes share. A REST caller is treated as a person.
 - Not refused: the REST routes, the conversion's own pause, server shutdown, `restart_all_agents`.
 - No clean-up deletes or pauses a session without a person today: start-up only marks sessions orphaned and kills stray processes, data clean-up removes directories that belong to no session, unregistering a repository is refused while it has sessions, and idle eviction only stops a worker. A future clean-up that deletes or pauses a session on its own must ask `isManagedSession` first.
@@ -217,7 +217,7 @@ The first pass runs before sessions are resumed or restored by anything else, an
 
 ## 8. Keeping managed sessions running
 
-A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does four repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again** and **a deleted session is created again**. A deleted folder of a session that is still there is a later step of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
+A managed session is a session of a `sessions[]` or `children[]` entry. While the server runs, it is kept complete, not only created at start. This is one service, `ManagedSessionKeeper` (`packages/server/src/services/bootstrap/managed-session-keeper.ts`). It does five repairs: **a terminal agent that ended unexpectedly is started again**, **a deleted agent worker is created again**, **a deleted config timer is created again**, **a deleted session is created again** and **a session the server paused is resumed**. A deleted folder of a session that is still there is a later step of Issue [#2571](https://github.com/ms2sato/agent-console/issues/2571). An embedded agent that ended is not covered: it stays down until something starts it, such as opening it or a message delivered to it.
 
 ### What it holds, when it starts and stops
 
@@ -275,6 +275,26 @@ Nothing of the old session carries over. Its timers, wakeups and waiting notices
 
 **Children.** After a parent is created again, or another session is adopted in its place, every child session that still exists goes through the rule of "A child's parent link" (`relinkChild`). A link that was written is logged with its ids; a message that could not be sent is a warn line. A child that is left with a parent link other than the parent's new session is not counted as done: a warn line is written and the record keeps it. A deleted child is created with its parent's current session and agent worker. A child whose parent is gone waits for the parent in the same queue run, and a child whose parent is not running waits until it is; while it stays paused, nothing is logged. A child's bound session that is there already is taken also while the parent has none.
 
+### A session the server paused
+
+The server pauses a session on its own when a start finds its folder not visible, when the server that owned it ended during a start, and when an automatic resume at start fails after the session was already being restored. The row says who paused it (`paused_origin`, [session-pause-resume.md](session-pause-resume.md#who-paused-a-session)). The keeper resumes a declared session the server paused, once the cause is gone.
+
+| Operation | Config file | MCP | UI | REST |
+|---|---|---|---|---|
+| Resume a declared session that the server paused, once its cause is gone | do: every entry, no field | not here: `resume_session` refuses a declared session (owner-confirmed 2027-01-01) | do: existing resume, unchanged | do: existing route, unchanged |
+| Resume a declared session that a person or an agent paused | not here: never automatic | not here: `resume_session` refuses a declared session (owner-confirmed 2027-01-01) | do: existing resume, unchanged | do: existing route, unchanged |
+| Resume a session the config does not declare | not here: the config has no entry for it | do: `resume_session`, unchanged | do: existing resume, unchanged | do: existing route, unchanged |
+
+At each periodic check, for each entry whose session is not in memory, in the keeper's queue:
+
+- **Only `paused_origin = server` is resumed.** `user`, `agent` and no value never are.
+- **The folder is looked at first.** `ok`: the session is resumed through the resume a person uses, with its locks, its refusals and the repository's resume command. `missing` or `unknown`: nothing is done and nothing is counted.
+- **"May touch" for a session that is not running:** the server is not shutting down, the session is not being deleted or paused, and no operation holds its lifecycle lock. Otherwise it is left for the next check.
+- **A session with no pause time and no owner.** An automatic resume at start that is refused before the session is restored leaves its row with neither. The keeper writes the pause time and `server` on such a row, under the same rule and holding the lifecycle lock, with the row read again under it. So it never marks a session that is being resumed, paused or deleted, and one held by an ownership conversion is looked at again at the next check. A failed write does nothing else and is tried again at the next check. An orphaned row is not marked. A session the config does not declare is not touched. The next check resumes a marked session.
+- **The limit.** At most 3 failed resumes in a row per entry, then `session-not-resumed` is told once and nothing more is tried. A resume refused because something else holds the session, a folder that is not `ok` and a server shutdown are not failures. The series ends when a check sees the session still running 10 minutes after it first saw it running, whoever resumed it. A server restart also clears it.
+
+After a resume the resume digest applies as for any resume; the server sends nothing more, and `prompts.onRestart` is not sent for it.
+
 ### The trigger and what is not started again
 
 The only trigger of a start of an ended agent is the unexpected-exit signal of a terminal agent worker (not a pause, delete, restart or eviction, and not a server shutdown). It carries the exit code, the time of the last person's input and how long the ended terminal had been up, all read at the moment the terminal ends.
@@ -322,11 +342,12 @@ A repair that is given up is only a log line to someone who reads the log. The s
 | `session-not-created` | it gives up creating a deleted session (the limit of two in 24 hours) | The deleted session of config entry <key> (session <sessionId>) is not created again: the limit of two creations in 24 hours is reached. The session no longer exists. |
 | `session-still-missing` | an entry has had no session for 20 minutes | The session of config entry <key> has been missing for 20 minutes and could not be created yet; the server keeps trying. |
 | `child-link` | a child is not pointed at its parent's new session, while the server runs or in the start-up pass | The session of config entry <key> (session <sessionId>) could not be confirmed to report to session <parentSessionId>; its reports may not arrive. |
+| `session-not-resumed` | it gives up resuming a session the server paused (3 failed resumes in a row) | The session of config entry <key> (session <sessionId>) is paused by the server and could not be resumed after 3 attempts; the server does not try again. |
 | `startup-question` | an agent of a declared session has waited a minute at a question it asks on start-up | The agent of config entry <key> (session <sessionId>, worker <workerId>) has been waiting for more than a minute at a question it asks on start-up. |
 
 No title, path, command or prompt text is in a sentence. Nothing is told for a session made by hand, in a dry run or without a keeper.
 
-**Once.** Each kind is told once per entry when the state is entered, not while it stands (this is about the session message and the TODOs of the five kinds; a start-up question keeps its own TODO per worker). It is told again after the state was left and entered again: the entry took a session, a series started over, a link was written, or the agent left the start-up question. Two workers of one entry in the same kind give one TODO and one message, and the TODO names the first. The same state set twice in one tick is one telling; two kinds of one entry are two.
+**Once.** Each kind is told once per entry when the state is entered, not while it stands (this is about the session message and the TODOs of the six kinds; a start-up question keeps its own TODO per worker). It is told again after the state was left and entered again: the entry took a session, a series started over, a link was written, or the agent left the start-up question. Two workers of one entry in the same kind give one TODO and one message, and the TODO names the first. The same state set twice in one tick is one telling; two kinds of one entry are two.
 
 **`session-still-missing`.** The 20 minutes (one constant) count from the moment the entry was marked "session gone", or from the keeper's start for an entry that never had a session. Nothing is told when the creation was given up (that has its own kind) or when the entry takes a session first. A child whose parent entry holds no session is not told; its 20 minutes start over.
 
@@ -340,6 +361,7 @@ No title, path, command or prompt text is in a sentence. Nothing is told for a s
 | `worker-not-created` (`agent-unresolved`) | the same | restore the agent the config entry names, or change the entry, then restart the server. |
 | `session-not-created` | A deleted session of the bootstrap config is not created again | the server tries again once 24 hours have passed since the first of the two. To have it now, restart the server; to drop it, remove the entry from the config and restart. |
 | `session-still-missing` | A session of the bootstrap config is still missing | look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered. |
+| `session-not-resumed` | A paused session of the bootstrap config is not resumed | see in the server log why the resume fails, then resume the session in the UI, or restart the server. |
 | `child-link` | A child session may not report to its parent | tell the session to report to session <parentSessionId>, or restart the server, which links it again if the session it still names no longer exists. |
 
 **The message.** "Sent by the server: " + the sentence + " A person may need to act; see the TODO list." It goes the way `send_session_message` goes, from the affected session, and asks for no reply. When that session does not exist, the sender is built from its last id (or the entry's key) and the label `config entry <key>`. There is one recipient: for a child entry, the session of its parent entry; for a top-level entry, the first session in the stored order of the repository's Orchestrator marks that exists, is not the affected one and has an agent worker. With none, or when the recipient would be the affected session, only the TODO is made. A paused recipient gets it when it is resumed. A refused or failed message is one warn line and is not sent again by the keeper (a stored one is delivered by the outbox as usual). After a server restart, a state that is entered again sends the message once more; the open TODO is not doubled.
@@ -368,6 +390,8 @@ Ids and the entry's `key` only, never a title, path, command or prompt text.
 | `managed_child_relinked` | info | `key` (the child's), `sessionId`, `previousParentSessionId`, `parentSessionId` | a child was pointed at its parent's new session |
 | `managed_child_message_failed` | warn | `key` (the child's), `sessionId`, `parentSessionId`, `reason` | the link was written but the child could not be told |
 | `managed_child_link_not_updated` | warn | `key` (the child's), `sessionId`, `parentSessionId` | a child that exists was not pointed at its parent's new session |
+| `managed_session_resumed` | info | `key`, `sessionId`, `attempt` | a session the server paused was resumed |
+| `managed_session_resume_gave_up` | warn | `key`, `sessionId`, `attempts` | once, when nothing more is tried |
 | `managed_telling_failed` | warn | `key`, `kind`, `part` (`todo` or `message`), `errorName` or `reason` | the TODO could not be written, or the message was refused |
 | `managed_telling_no_recipient` | debug | `key`, `kind` | there is no session to send the message to |
 
@@ -426,6 +450,8 @@ PR 2 decisions:
 - **A pause that fails after it stopped the workers leaves them stopped;** the caller gets the error and nothing starts them again.
 - **A start or creation that never returns stops the repairs until the server is restarted**; the entry's state stays `restoring`.
 - **The keeper's counts and states are lost on a server restart.**
+- **A session paused before the server recorded who paused it is not resumed;** a person resumes it once.
+- **An older server version started on the same database does not maintain `paused_origin`:** it keeps a stored value when it resumes or pauses a session, so after going back and forth a pause made by a person under the older version can read as the server's and be resumed.
 - **A person is told only in the TODO list and by the message to one session.** Nothing leaves the server.
 - **An expired sign-in and a permission prompt are not detected,** and a creation that keeps failing or being blocked is told only as `session-still-missing`.
 - **An agent whose minute at a start-up question ends before the start-up pass has finished is not told to its parent;** the TODO for it is made. It is told once the agent has left the question and asks again.

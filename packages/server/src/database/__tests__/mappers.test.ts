@@ -113,6 +113,20 @@ describe('mappers', () => {
       expect(row.paused_at).toBe('2025-06-15T12:00:00.000Z');
     });
 
+    for (const origin of ['user', 'agent', 'server'] as const) {
+      it(`writes the origin ${origin} with a pause time`, () => {
+        const row = toSessionRow(
+          buildPersistedQuickSession({ pausedAt: '2025-06-15T12:00:00.000Z', pausedOrigin: origin }),
+        );
+
+        expect(row.paused_origin).toBe(origin);
+      });
+    }
+
+    it('writes no origin without a pause time', () => {
+      expect(toSessionRow(buildPersistedQuickSession({ pausedOrigin: 'server' })).paused_origin).toBeNull();
+    });
+
     it('should map undefined pausedAt to null paused_at', () => {
       const session = buildPersistedQuickSession({
         id: 'session-1',
@@ -464,6 +478,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1071,6 +1086,7 @@ describe('mappers', () => {
         repository_id: null, // Missing required field
         worktree_id: 'branch',
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1100,6 +1116,7 @@ describe('mappers', () => {
         repository_id: 'repo-1',
         worktree_id: null, // Missing required field
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1129,6 +1146,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1159,6 +1177,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1189,6 +1208,7 @@ describe('mappers', () => {
         repository_id: 'repo-1',
         worktree_id: 'feature-branch',
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1221,6 +1241,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1262,6 +1283,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: null,
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,
@@ -1281,6 +1303,23 @@ describe('mappers', () => {
       expect(session.pausedAt).toBeUndefined();
     });
 
+    for (const [stored, pausedAt, read] of [
+      ['user', '2025-06-15T12:00:00.000Z', 'user'],
+      ['agent', '2025-06-15T12:00:00.000Z', 'agent'],
+      ['server', '2025-06-15T12:00:00.000Z', 'server'],
+      ['someone-else', '2025-06-15T12:00:00.000Z', undefined],
+      [null, '2025-06-15T12:00:00.000Z', undefined],
+      ['server', null, undefined],
+    ] as const) {
+      it(`reads the stored origin ${stored} with pause time ${pausedAt} as ${read}`, () => {
+        const row = toSessionRow(buildPersistedQuickSession());
+
+        const session = toPersistedSession({ ...row, paused_at: pausedAt, paused_origin: stored }, []);
+
+        expect(session.pausedOrigin).toBe(read);
+      });
+    }
+
     it('should map paused_at timestamp to pausedAt', () => {
       const dbSession: Session = {
         id: 'session-1',
@@ -1295,6 +1334,7 @@ describe('mappers', () => {
         repository_id: null,
         worktree_id: null,
         paused_at: '2025-06-15T12:00:00.000Z',
+        paused_origin: null,
         parent_session_id: null,
         parent_worker_id: null,
         created_by: null,

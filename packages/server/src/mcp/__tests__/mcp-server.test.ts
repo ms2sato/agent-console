@@ -541,7 +541,7 @@ describe('MCP Server Tools', () => {
 
   const MANAGED_REFUSAL =
     "This session is declared in the server's bootstrap config and is kept running by the server. " +
-    'An agent cannot close, remove or pause it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
+    'An agent cannot close, remove, pause or resume it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
   /** The SessionManager under test; `beforeEach` builds it, and a test may rebuild it with overrides. */
   function createSessionManager(
@@ -1408,8 +1408,8 @@ describe('MCP Server Tools', () => {
       const byHand = await create('by-hand-live');
       const byHandPaused = await create('by-hand-paused');
       managed.add(live).add(paused);
-      await sessionManager.pauseSession(paused);
-      await sessionManager.pauseSession(byHandPaused);
+      await sessionManager.pauseSession(paused, 'user');
+      await sessionManager.pauseSession(byHandPaused, 'user');
 
       const list = parseToolResult(
         await callTool(app, mcpSessionId, 'list_sessions', { includePaused: true }, nextId++),
@@ -3040,7 +3040,7 @@ describe('MCP Server Tools', () => {
         agentId: 'claude-code',
       });
       const worker = target.workers.find((w) => w.type === (kind === 'embedded' ? 'embedded-agent' : 'agent'))!;
-      await sessionManager.pauseSession(target.id);
+      await sessionManager.pauseSession(target.id, 'user');
       return { target, sender, worker };
     }
 
@@ -3249,7 +3249,7 @@ describe('MCP Server Tools', () => {
       const pty = ptyFactory.instances[ptyIndex];
       // The pause stays in flight until this terminal reports its exit.
       pty.kill = () => {};
-      const pause = sessionManager.pauseSession(session.id);
+      const pause = sessionManager.pauseSession(session.id, 'user');
       expect(sessionManager.isPausing(session.id)).toBe(true);
 
       const response = await send({ session, sender, pty, worker: session.workers.find((w) => w.type === 'agent')! });
@@ -5321,7 +5321,7 @@ describe('MCP Server Tools', () => {
       for (const state of ['live', 'paused'] as const) {
         it(`is refused when ${state}, with nothing killed, written or queued`, async () => {
           const sessionId = await worktreeSession();
-          if (state === 'paused') await sessionManager.pauseSession(sessionId);
+          if (state === 'paused') await sessionManager.pauseSession(sessionId, 'user');
           await remountMcpApp({ isManagedSession: (id) => id === sessionId });
           const rowBefore = await sessionRepositoryForManager.findById(sessionId);
           const jobsBefore = await testJobQueue.countJobs();
@@ -5412,7 +5412,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(session.id);
+        await sessionManager.pauseSession(session.id, 'user');
         return { sessionId: session.id };
       }
 
@@ -5483,7 +5483,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(mainSession.id);
+        await sessionManager.pauseSession(mainSession.id, 'user');
 
         const response = await callTool(app, mcpSessionId, 'close_session', {
           sessionId: mainSession.id,
@@ -5609,7 +5609,7 @@ describe('MCP Server Tools', () => {
           await setupForDeletion();
           const target = await sessionAtWorktree('feature-branch');
           const other = await sessionAtWorktree('feature-branch-2');
-          if (state === 'paused') await sessionManager.pauseSession(other);
+          if (state === 'paused') await sessionManager.pauseSession(other, 'user');
           await remountMcpApp({ isManagedSession: (id) => id === other });
 
           await expectRefused(target, [target, other]);
@@ -6124,7 +6124,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(session.id);
+        await sessionManager.pauseSession(session.id, 'user');
         return { sessionId: session.id };
       }
 
@@ -6189,7 +6189,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(mainSession.id);
+        await sessionManager.pauseSession(mainSession.id, 'user');
 
         const response = await callTool(app, mcpSessionId, 'remove_worktree', {
           sessionId: mainSession.id,
@@ -6235,7 +6235,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(pausedSession.id);
+        await sessionManager.pauseSession(pausedSession.id, 'user');
 
         mockGit.removeWorktree.mockImplementation(async () => {});
 

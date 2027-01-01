@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import type { PersistedSession } from './persisted-types.js';
+import type { PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 
 /**
@@ -11,7 +11,7 @@ import type { Database } from '../database/schema.js';
  * - initialPrompt: Update initial prompt
  * - locationPath: Update session location path
  * - worktreeId: Update worktree ID (only valid for worktree sessions)
- * - pausedAt: Update paused timestamp
+ * - pause: Write the pause time and who paused together, or null to clear both
  * - recoveryState: Update session recovery state
  * - orphanedAt: Update orphaned timestamp
  * - orphanedReason: Update orphaned reason code
@@ -30,7 +30,7 @@ export interface SessionUpdateFields {
   initialPrompt?: string | null;
   locationPath?: string;
   worktreeId?: string;
-  pausedAt?: string | null;
+  pause?: SessionPause | null;
   /** Session recovery state. See docs/design/session-data-path.md. */
   recoveryState?: 'healthy' | 'orphaned';
   /** Unix epoch ms when marked orphaned. Null to clear. */
@@ -104,7 +104,7 @@ export interface SessionRepository {
    * Update specific fields of a session without replacing the entire session.
    * Only supports fields defined in SessionUpdateFields:
    * - serverPid, title, initialPrompt, locationPath, worktreeId,
-   *   pausedAt, recoveryState, orphanedAt, orphanedReason, parentSessionId,
+   *   pause, recoveryState, orphanedAt, orphanedReason, parentSessionId,
    *   parentWorkerId
    * @param id - The session ID to update
    * @param updates - Fields to update (must be from SessionUpdateFields)

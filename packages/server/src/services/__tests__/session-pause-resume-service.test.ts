@@ -5,6 +5,7 @@ import { ActivationSupersededError } from '../worker-manager.js';
 import type { InternalSession } from '../internal-types.js';
 import type { InternalWorker, InternalAgentWorker, InternalTerminalWorker } from '../worker-types.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
+import type { SessionUpdateFields } from '../../repositories/session-repository.js';
 import type { Session, AgentWorker, EmbeddedAgentWorker } from '@agent-console/shared';
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { MessageService } from '../message-service.js';
@@ -200,7 +201,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps();
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('non-existent');
+      const result = await service.pauseSession('non-existent', 'user');
 
       expect(result).toEqual({ paused: false });
     });
@@ -212,7 +213,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-2');
+      const result = await service.pauseSession('session-2', 'user');
 
       expect(result).toEqual({ paused: false });
       expect(deps.runSessionHookCommand).not.toHaveBeenCalled();
@@ -239,7 +240,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true });
       // WebSocket notification before killing
@@ -281,7 +282,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      expect((await service.pauseSession('session-1')).paused).toBe(true);
+      expect((await service.pauseSession('session-1', 'user')).paused).toBe(true);
 
       expect(stopWorkerWatching).toHaveBeenCalledTimes(1);
       expect(stopWorkerWatching).toHaveBeenCalledWith('session-1', 'w-fv');
@@ -308,7 +309,7 @@ describe('SessionPauseResumeService', () => {
         }),
       });
 
-      await new SessionPauseResumeService(deps).pauseSession('session-1');
+      await new SessionPauseResumeService(deps).pauseSession('session-1', 'user');
 
       expect(stopWorkerWatching.mock.calls).toEqual([
         ['session-1', 'w2'],
@@ -329,7 +330,7 @@ describe('SessionPauseResumeService', () => {
         }),
       });
 
-      await new SessionPauseResumeService(deps).pauseSession('session-1');
+      await new SessionPauseResumeService(deps).pauseSession('session-1', 'user');
 
       expect(stopWorkerWatching).not.toHaveBeenCalled();
     });
@@ -344,7 +345,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(2);
     });
@@ -360,7 +361,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       // Without this branch the subprocess leaks (killWorker no-ops on it).
       expect(deactivateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
@@ -391,7 +392,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(calls.slice(0, 2)).toEqual(['suspend:timer:session-1', 'suspend:conditional-wakeup:session-1']);
       const lastSuspend = calls.indexOf('suspend:conditional-wakeup:session-1');
@@ -406,7 +407,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps({ getSession: () => session, getPauseParticipants: recordingParticipants(calls) });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(calls.filter((c) => c.startsWith('resume:'))).toEqual([]);
     });
@@ -420,7 +421,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).resolves.toEqual({ paused: true });
+      await expect(service.pauseSession('session-1', 'user')).resolves.toEqual({ paused: true });
 
       expect(calls).toEqual(['suspend:timer:session-1', 'suspend:conditional-wakeup:session-1']);
       expect(deps.workerManager.killWorker).toHaveBeenCalled();
@@ -440,7 +441,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(service.pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       expect(calls).toEqual([
         'suspend:timer:session-1',
@@ -465,7 +466,7 @@ describe('SessionPauseResumeService', () => {
         },
       });
 
-      await expect(new SessionPauseResumeService(deps).pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       const save = mock(async () => {});
       await saveGate.track(session, save);
@@ -479,7 +480,7 @@ describe('SessionPauseResumeService', () => {
       const saveGate = new SessionSaveGate();
       const deps = createMockDeps({ getSession: () => session, saveGate });
 
-      expect(await new SessionPauseResumeService(deps).pauseSession('session-1')).toEqual({ paused: true });
+      expect(await new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).toEqual({ paused: true });
 
       await expect(saveGate.track(session, async () => {})).rejects.toBeInstanceOf(SessionPausingError);
     });
@@ -497,7 +498,7 @@ describe('SessionPauseResumeService', () => {
         },
       });
 
-      await expect(new SessionPauseResumeService(deps).pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       expect(calls.slice(-2)).toEqual(['resume:timer:session-1', 'resume:conditional-wakeup:session-1']);
     });
@@ -516,7 +517,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).rejects.toThrow('callback failed');
+      await expect(service.pauseSession('session-1', 'user')).rejects.toThrow('callback failed');
 
       expect(calls.filter((c) => c.startsWith('resume:'))).toEqual([]);
     });
@@ -525,9 +526,9 @@ describe('SessionPauseResumeService', () => {
       const quick = buildInternalQuickSession();
       const calls: string[] = [];
       const quickDeps = createMockDeps({ getSession: () => quick, getPauseParticipants: recordingParticipants(calls) });
-      await new SessionPauseResumeService(quickDeps).pauseSession('session-2');
+      await new SessionPauseResumeService(quickDeps).pauseSession('session-2', 'user');
       const missingDeps = createMockDeps({ getPauseParticipants: recordingParticipants(calls) });
-      await new SessionPauseResumeService(missingDeps).pauseSession('nope');
+      await new SessionPauseResumeService(missingDeps).pauseSession('nope', 'user');
 
       expect(calls).toEqual([]);
     });
@@ -611,7 +612,7 @@ describe('SessionPauseResumeService', () => {
         expect(deps.getSession('session-1')).toBeUndefined();
         expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
           serverPid: null,
-          pausedAt: '2026-01-01T00:00:00.000Z',
+          pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
         });
       }
 
@@ -761,7 +762,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: true, output: 'stopped' } });
       expect(runSessionHookCommand).toHaveBeenCalledTimes(1);
@@ -783,7 +784,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1', 'caller-session-9');
+      await service.pauseSession('session-1', 'user', 'caller-session-9');
 
       expect(runSessionHookCommand).toHaveBeenCalledWith(
         'pause',
@@ -801,7 +802,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: false, error: 'exit 3' } });
       expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
@@ -818,7 +819,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: false, error: 'spawn exploded' } });
       expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
@@ -829,7 +830,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps({ getSession: () => session });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true });
       expect('pauseCommandResult' in result).toBe(false);
@@ -1687,7 +1688,7 @@ describe('SessionPauseResumeService', () => {
       // Paused state restored in DB
       expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
         serverPid: null,
-        pausedAt: '2026-01-01T00:00:00.000Z',
+        pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
       });
     });
 
@@ -1730,7 +1731,7 @@ describe('SessionPauseResumeService', () => {
       // Paused state restored via the rollback's own sessionRepository.update call
       expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
         serverPid: null,
-        pausedAt: '2026-01-01T00:00:00.000Z',
+        pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
       });
     });
 
@@ -2706,5 +2707,164 @@ describe('SessionPauseResumeService', () => {
       expect(await service.resumeSession('session-1')).not.toBeNull();
       expect(activateAgentWorkerPty).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('who paused a session', () => {
+  const EARLIER = '2024-01-01T01:00:00.000Z';
+
+  function pausedRow(over: Partial<PersistedSession> = {}): PersistedSession {
+    return { ...buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, workers: [] }), ...over } as PersistedSession;
+  }
+
+  /** A service over one stored row that `save` and `update` change. */
+  function setup(initial: PersistedSession | null, over: Partial<SessionPauseResumeDeps> = {}) {
+    let row = initial;
+    const updates: SessionUpdateFields[] = [];
+    const base = createMockDeps(over);
+    const deps: SessionPauseResumeDeps = {
+      ...base,
+      sessionRepository: {
+        ...base.sessionRepository,
+        findById: mock(async () => row),
+        update: mock(async (_id: string, fields: SessionUpdateFields) => {
+          updates.push(fields);
+          return true;
+        }),
+      },
+    };
+    return {
+      service: new SessionPauseResumeService(deps),
+      deps,
+      updates,
+      setRow: (next: PersistedSession) => { row = next; },
+    };
+  }
+
+  const failingActivation: SessionPauseResumeDeps['workerManager'] = {
+    killWorker: mock(async () => {}),
+    restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalTerminalWorker({ id: 'w1' })]])),
+    activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+    activateTerminalWorkerPty: mock(async () => { throw new Error('cannot start'); }),
+  };
+
+  for (const origin of ['user', 'agent', 'server'] as const) {
+    it(`pauseSession stores the origin ${origin} with the pause time`, async () => {
+      const session = buildInternalWorktreeSession();
+      const deps = createMockDeps({ getSession: () => session });
+
+      await new SessionPauseResumeService(deps).pauseSession(session.id, origin);
+
+      const [saved] = (deps.sessionRepository.save as ReturnType<typeof mock>).mock.calls[0] as [PersistedSession];
+      expect(saved.pausedAt).toBeDefined();
+      expect(saved.pausedOrigin).toBe(origin);
+    });
+  }
+
+  for (const origin of ['user', 'agent', 'server', undefined] as const) {
+    it(`a resume that fails keeps the pause it found (origin ${origin ?? 'unknown'})`, async () => {
+      const { service, updates } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: origin }), {
+        workerManager: failingActivation,
+      });
+
+      await expect(service.resumeSession('session-1')).rejects.toThrow();
+
+      expect(updates).toEqual([{ serverPid: null, pause: { pausedAt: EARLIER, origin: origin ?? null } }]);
+    });
+  }
+
+  it('a resume that fails on a row that was not paused stores the pause as the server\'s', async () => {
+    const { service, updates } = setup(pausedRow(), { workerManager: failingActivation });
+
+    await expect(service.resumeSession('session-1', false)).rejects.toThrow();
+
+    expect(updates[0]!.pause).toEqual({ pausedAt: expect.any(String), origin: 'server' });
+  });
+
+  it('a resume that fails does not overwrite a pause made while it was failing', async () => {
+    const pausedMeanwhile = pausedRow({ pausedAt: '2024-02-02T00:00:00.000Z', pausedOrigin: 'user' });
+    const harness = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }), {
+      workerManager: {
+        ...failingActivation,
+        activateTerminalWorkerPty: mock(async () => {
+          harness.setRow(pausedMeanwhile);
+          throw new Error('cannot start');
+        }),
+      },
+    });
+
+    await expect(harness.service.resumeSession('session-1')).rejects.toThrow();
+
+    expect(harness.updates).toEqual([{ serverPid: null }]);
+  });
+
+  it('the server resume resumes a session the server paused', async () => {
+    const { service, deps } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }));
+
+    expect(await service.resumeSessionPausedByServer('session-1')).not.toBeNull();
+    expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
+  });
+
+  for (const [name, row] of [
+    ['a person', { pausedAt: EARLIER, pausedOrigin: 'user' }],
+    ['an agent', { pausedAt: EARLIER, pausedOrigin: 'agent' }],
+    ['nobody known', { pausedAt: EARLIER }],
+    ['no one, not being paused', {}],
+  ] as const) {
+    it(`the server resume leaves a session paused by ${name}`, async () => {
+      const { service, deps } = setup(pausedRow(row));
+
+      expect(await service.resumeSessionPausedByServer('session-1')).toBeNull();
+      expect(deps.sessionRepository.save).not.toHaveBeenCalled();
+      expect(deps.setSession).not.toHaveBeenCalled();
+    });
+  }
+
+  it('the server resume does nothing while another operation holds the session', async () => {
+    const { service, deps } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }));
+    service.acquireLifecycleLock('session-1', 'conversion');
+
+    expect(await service.resumeSessionPausedByServer('session-1')).toBeNull();
+    expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
+  });
+
+  it('marks a row with no pause time and no owner as paused by the server, and releases the lock', async () => {
+    const { service, updates } = setup(pausedRow());
+
+    expect(await service.markPausedByServer('session-1')).toBe(true);
+    expect(updates).toEqual([{ pause: { pausedAt: expect.any(String), origin: 'server' } }]);
+    expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+  });
+
+  for (const [name, row] of [
+    ['already paused', pausedRow({ pausedAt: EARLIER, pausedOrigin: 'user' })],
+    ['owned by a server', pausedRow({ serverPid: 4242 })],
+    ['orphaned', pausedRow({ recoveryState: 'orphaned' })],
+    ['gone', null],
+  ] as const) {
+    it(`does not mark a row that is ${name}`, async () => {
+      const { service, updates } = setup(row);
+
+      expect(await service.markPausedByServer('session-1')).toBe(false);
+      expect(updates).toEqual([]);
+    });
+  }
+
+  it('does not mark while a conversion holds the session, and does after', async () => {
+    const { service, updates } = setup(pausedRow());
+    service.acquireLifecycleLock('session-1', 'conversion');
+
+    expect(await service.markPausedByServer('session-1')).toBe(false);
+    expect(updates).toEqual([]);
+
+    service.releaseLifecycleLock('session-1');
+    expect(await service.markPausedByServer('session-1')).toBe(true);
+  });
+
+  it('does not mark a session that is in memory', async () => {
+    const { service, updates } = setup(pausedRow(), { getSession: () => buildInternalWorktreeSession() });
+
+    expect(await service.markPausedByServer('session-1')).toBe(false);
+    expect(updates).toEqual([]);
   });
 });

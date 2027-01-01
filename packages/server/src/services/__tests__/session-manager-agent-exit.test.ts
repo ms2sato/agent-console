@@ -315,7 +315,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       worktreeId: 'feature',
       agentId: 'claude-code',
     });
-    expect(await manager.pauseSession(session.id)).toBeTruthy();
+    expect(await manager.pauseSession(session.id, 'user')).toBeTruthy();
     const spawned = ptyFactory.instances.length;
     const errorSpy = spyOn(rootLogger, 'error');
     try {
@@ -393,7 +393,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
       expect(manager.managedSessionState(session.id)).toBe('not-now');
       manager.releaseSessionLifecycleLock(session.id);
 
-      expect(await manager.pauseSession(session.id)).toBeTruthy();
+      expect(await manager.pauseSession(session.id, 'user')).toBeTruthy();
       expect(manager.managedSessionState(session.id)).toBe('not-loaded');
     });
   });
@@ -462,7 +462,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     const { manager, session } = await setup();
     const warnSpy = spyOn(rootLogger, 'warn');
     try {
-      expect((await manager.pauseSession(session.id)).paused).toBe(true);
+      expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
 
       expect(warnSpy.mock.calls.filter((call) => call[1] === 'Agent worker exited')).toHaveLength(0);
     } finally {
@@ -490,7 +490,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
     const held = holdSave(exitSave);
 
     await pty.simulateExit(1);
-    const pausing = manager.pauseSession(session.id);
+    const pausing = manager.pauseSession(session.id, 'user');
     await Bun.sleep(20);
     held.release();
     expect((await pausing).paused).toBe(true);
@@ -510,7 +510,7 @@ describe('SessionManager: unexpected exit of an agent worker', () => {
   ])('a resume rolled back after $failingStep leaves the row paused despite a slow exit save', async ({ failingStep }) => {
     const { manager, session } = await setup();
     await manager.createWorker(session.id, { type: 'terminal', name: 'shell' });
-    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
     const held = holdSave(exitSave);
     const spawnedBefore = ptyFactory.instances.length;
     const agentExits = () => ptyFactory.instances[spawnedBefore]!.simulateExit(1);

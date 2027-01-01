@@ -260,7 +260,7 @@ describe('Client-Server Boundary: prepare for conversion', () => {
   it('a paused session is refused with 400, and a remind with no prepare with 409', async () => {
     const before = deliverToClient().messages.length;
     expect(await call('POST', '/remind')).toMatchObject({ status: 409, body: { code: 'conversion_prepare_failed' } });
-    await ctx.sessionManager.pauseSession(sessionId);
+    await ctx.sessionManager.pauseSession(sessionId, 'user');
 
     expect((await call('POST')).status).toBe(400);
     await Bun.sleep(50);

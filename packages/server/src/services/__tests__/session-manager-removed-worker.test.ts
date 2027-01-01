@@ -133,7 +133,7 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
   it('is false while the session is paused, under a conversion lock too, and after its resume', async () => {
     const { manager, session, removed } = await setup();
     expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     expect(manager.getSession(session.id)).toBeUndefined();
     expect(removed()).toBe(false);
 
@@ -152,7 +152,7 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
   // Mutation caught: a resume publishing the session before all its workers are in it.
   it('is false for every worker while a resume is midway', async () => {
     const { manager, gate, session, removed, terminalRemoved } = await setup();
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     gate.arm();
     const resuming = manager.resumeSession(session.id);
     await gate.atGate;
@@ -173,7 +173,7 @@ describe('SessionManager.isWorkerRemovedFromLiveSession', () => {
     const { manager, session, terminal, terminalRemoved } = await setup();
     await manager.deleteWorker(session.id, terminal.id);
 
-    const pausing = manager.pauseSession(session.id);
+    const pausing = manager.pauseSession(session.id, 'user');
     try {
       expect(manager.getSession(session.id)).toBeDefined();
       expect(terminalRemoved()).toBe(false);

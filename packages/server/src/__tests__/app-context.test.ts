@@ -260,6 +260,19 @@ describe('AppContext', () => {
       expect(state.recipient('session-1')).toBe('worker-1');
     });
 
+    it('has a conversion pause a session as a person does', async () => {
+      appContext = await createTestContext();
+      // The wiring itself, for the reason the test above gives.
+      const { deps } = appContext.sessionOwnershipConversionService as unknown as {
+        deps: { pauseSession: (sessionId: string) => Promise<{ paused: boolean }> };
+      };
+      const pause = spyOn(appContext.sessionManager, 'pauseSession');
+
+      await deps.pauseSession('session-1');
+
+      expect(pause.mock.calls[0]?.slice(0, 2)).toEqual(['session-1', 'user']);
+    });
+
     it('should use in-memory database for isolation', async () => {
       appContext = await createTestContext();
 
@@ -769,7 +782,7 @@ describe('AppContext', () => {
         onTrueMessage: 'done',
       });
 
-      await sessionManager.pauseSession('sched-session');
+      await sessionManager.pauseSession('sched-session', 'user');
 
       expect(timerManager.listTimers('sched-session')[0]?.suspendedAt).toBeDefined();
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('suspended');

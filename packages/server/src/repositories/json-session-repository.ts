@@ -54,6 +54,11 @@ async function safeRead<T>(filePath: string, defaultValue: T): Promise<T> {
   return defaultValue;
 }
 
+/** No stored session holds an origin without a pause time. */
+function withoutStrayOrigin(session: PersistedSession): PersistedSession {
+  return session.pausedAt ? session : { ...session, pausedOrigin: undefined };
+}
+
 /**
  * JSON file-based implementation of SessionRepository.
  * Stores sessions as a JSON array in a single file.
@@ -80,17 +85,18 @@ export class JsonSessionRepository implements SessionRepository {
     const sessions = await this.findAll();
     const index = sessions.findIndex((s) => s.id === session.id);
 
+    const stored = withoutStrayOrigin(session);
     if (index >= 0) {
-      sessions[index] = session;
+      sessions[index] = stored;
     } else {
-      sessions.push(session);
+      sessions.push(stored);
     }
 
     await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
   }
 
   async saveAll(sessions: PersistedSession[], _executor?: Kysely<Database>): Promise<void> {
-    await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
+    await atomicWrite(this.filePath, JSON.stringify(sessions.map(withoutStrayOrigin), null, 2));
   }
 
   async delete(id: string, _executor?: Kysely<Database>): Promise<void> {
@@ -127,8 +133,9 @@ export class JsonSessionRepository implements SessionRepository {
     if (updates.worktreeId !== undefined && existing.type === 'worktree') {
       (updated as typeof existing).worktreeId = updates.worktreeId;
     }
-    if (updates.pausedAt !== undefined) {
-      updated.pausedAt = updates.pausedAt ?? undefined;
+    if (updates.pause !== undefined) {
+      updated.pausedAt = updates.pause?.pausedAt;
+      updated.pausedOrigin = updates.pause?.origin ?? undefined;
     }
     if (updates.recoveryState !== undefined) {
       updated.recoveryState = updates.recoveryState;

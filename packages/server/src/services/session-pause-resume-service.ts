@@ -15,7 +15,7 @@ import type {
   WorkerActivityInfo,
   HookCommandResult,
 } from '@agent-console/shared';
-import type { PersistedSession } from '../repositories/persisted-types.js';
+import type { PauseOrigin, PersistedSession } from '../repositories/persisted-types.js';
 import type { InternalSession } from './internal-types.js';
 import type { InternalAgentWorker, InternalPtyWorker } from './worker-types.js';
 import type { SessionRepository } from '../repositories/index.js';
@@ -163,7 +163,7 @@ export interface SessionPauseResumeDeps {
  * the manager's own in-flight deletion map, not by this lock.
  */
 type LifecycleLock =
-  | { holder: 'resume' | 'conversion' | 'prepare' | 'parameters' }
+  | { holder: 'resume' | 'conversion' | 'prepare' | 'parameters' | 'server-pause' }
   | { holder: 'deletion'; count: number };
 
 export class SessionPauseResumeService {
@@ -182,13 +182,16 @@ export class SessionPauseResumeService {
   constructor(private readonly deps: SessionPauseResumeDeps) {}
 
   /** Acquire the shared session-lifecycle exclusion. False when another holder already has it. */
-  acquireLifecycleLock(id: string, holder: 'resume' | 'conversion' | 'prepare' | 'parameters'): boolean {
+  acquireLifecycleLock(
+    id: string,
+    holder: 'resume' | 'conversion' | 'prepare' | 'parameters' | 'server-pause',
+  ): boolean {
     if (this.lifecycleLocks.has(id)) return false;
     this.lifecycleLocks.set(id, { holder });
     return true;
   }
 
-  /** Release the lock a resume, conversion, conversion prepare or parameter write acquired. */
+  /** Release the lock a holder other than a deletion acquired. */
   releaseLifecycleLock(id: string): void {
     this.lifecycleLocks.delete(id);
   }
@@ -227,10 +230,16 @@ export class SessionPauseResumeService {
    * Only available for worktree sessions. Quick sessions should use deleteSession instead.
    *
    * @param id - Session ID to pause
+   * @param origin - Who asked for the pause, stored with the pause time
    * @returns `paused: true` if the session was paused (with the pause command's
    *   result when one ran), `paused: false` if not found or is a quick session
    */
-  async pauseSession(id: string, callerSessionId?: string, options: PauseOptions = {}): Promise<PauseSessionOutcome> {
+  async pauseSession(
+    id: string,
+    origin: PauseOrigin,
+    callerSessionId?: string,
+    options: PauseOptions = {},
+  ): Promise<PauseSessionOutcome> {
     const session = this.deps.getSession(id);
     if (!session) {
       logger.warn({ sessionId: id }, 'Cannot pause session: not found in memory');
@@ -300,6 +309,7 @@ export class SessionPauseResumeService {
       const persistedSession = await this.deps.saveGate.sealWhenIdle(session, () => {
         const snapshot = this.deps.toPersistedSessionWithServerPid(session, null);
         snapshot.pausedAt = new Date().toISOString();
+        snapshot.pausedOrigin = origin;
         return snapshot;
       }, 'pause');
       try {
@@ -406,6 +416,40 @@ export class SessionPauseResumeService {
   }
 
   /**
+   * Resume a session only if its row says the server paused it, read under the
+   * resume's lock. Null, and nothing done, when it is running, another operation
+   * holds it, or the row says otherwise. Fails as {@link resumeSession} does.
+   */
+  async resumeSessionPausedByServer(id: string): Promise<ResumeSessionOutcome | null> {
+    if (this.deps.getSession(id) || !this.acquireLifecycleLock(id, 'resume')) return null;
+    try {
+      return await this.resumeSessionInternal(id, true, undefined, 'server');
+    } finally {
+      this.releaseLifecycleLock(id);
+    }
+  }
+
+  /**
+   * Write a server pause on a row that has neither a pause time nor an owner,
+   * which a start leaves behind when it refuses a resume before the session is
+   * restored. The row is read under the lifecycle lock.
+   *
+   * @returns True when the row was written
+   */
+  async markPausedByServer(id: string): Promise<boolean> {
+    if (this.deps.getSession(id) || !this.acquireLifecycleLock(id, 'server-pause')) return false;
+    try {
+      const row = await this.deps.sessionRepository.findById(id);
+      if (!row || row.pausedAt || row.serverPid || row.recoveryState === 'orphaned') return false;
+      return await this.deps.sessionRepository.update(id, {
+        pause: { pausedAt: new Date().toISOString(), origin: 'server' },
+      });
+    } finally {
+      this.releaseLifecycleLock(id);
+    }
+  }
+
+  /**
    * Resume used only by `SessionOwnershipConversionService`'s own
    * continuation (its step 6): the conversion already holds the shared
    * lifecycle lock for this session for its entire run (see
@@ -441,6 +485,7 @@ export class SessionPauseResumeService {
     id: string,
     runResumeCommand: boolean,
     callerSessionId?: string,
+    requiredOrigin?: PauseOrigin,
   ): Promise<ResumeSessionOutcome | null> {
     // Load from database
     const persisted = await this.deps.sessionRepository.findById(id);
@@ -448,6 +493,7 @@ export class SessionPauseResumeService {
       logger.warn({ sessionId: id }, 'Cannot resume session: not found in database');
       return null;
     }
+    if (requiredOrigin && (!persisted.pausedAt || persisted.pausedOrigin !== requiredOrigin)) return null;
 
     // Orphaned sessions must never be resumed — they are surfaced in the UI
     // for manual deletion. See docs/design/session-data-path.md §3.
@@ -604,7 +650,7 @@ export class SessionPauseResumeService {
 
       await this.rollBackResume(
         internalSession,
-        persisted.pausedAt,
+        persisted,
         'Failed to restore paused state after resume failure',
       );
 
@@ -625,7 +671,7 @@ export class SessionPauseResumeService {
 
       await this.rollBackResume(
         internalSession,
-        persisted.pausedAt,
+        persisted,
         'Failed to persist rollback after resume persistence failure',
       );
 
@@ -686,7 +732,7 @@ export class SessionPauseResumeService {
    */
   private async rollBackResume(
     session: InternalSession,
-    pausedAt: string | null | undefined,
+    found: PersistedSession,
     failureMessage: string,
   ): Promise<void> {
     // Marked as a completed pause marks it: from here the spawn guard refuses every
@@ -716,25 +762,33 @@ export class SessionPauseResumeService {
       }
     }
 
-    await this.restorePausedState(session, pausedAt, failureMessage);
+    await this.restorePausedState(session, found, failureMessage);
   }
 
   /**
    * Write the row of a session whose resume is being rolled back as paused
-   * again, so it can be resumed later. Never throws.
+   * again, so it can be resumed later. It keeps the pause the resume found, or
+   * the one made while the resume was failing; a row that was not paused is
+   * the server's pause. Never throws.
    */
   private async restorePausedState(
     session: InternalSession,
-    pausedAt: string | null | undefined,
+    found: PersistedSession,
     failureMessage: string,
   ): Promise<void> {
     // An agent that exited during the resume may still be saving the live shape.
     // Wait for it and refuse later saves, so none lands over the paused state.
     await this.deps.saveGate.sealWhenIdle(session, () => undefined, 'pause');
     try {
+      const current = await this.deps.sessionRepository.findById(session.id);
+      const pausedMeanwhile = !!current?.pausedAt && current.pausedAt !== found.pausedAt;
       await this.deps.sessionRepository.update(session.id, {
         serverPid: null,
-        pausedAt: pausedAt ?? new Date().toISOString(),
+        ...(!pausedMeanwhile && {
+          pause: found.pausedAt
+            ? { pausedAt: found.pausedAt, origin: found.pausedOrigin ?? null }
+            : { pausedAt: new Date().toISOString(), origin: 'server' as const },
+        }),
       });
     } catch (err) {
       logger.error({ sessionId: session.id, err }, failureMessage);

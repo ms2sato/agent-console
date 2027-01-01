@@ -59,7 +59,7 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
       return NO_RECORD;
     };
 
-    expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+    expect((await manager.pauseSession(sessionId, 'user')).paused).toBe(true);
 
     expect(idWhilePausing as string | null).toBe(storedId);
     expect(await savedId(sessionId, workerId)).toBe(storedId);
@@ -236,7 +236,7 @@ describe('CurrentConversationPoll: what it writes and logs', () => {
       return NO_RECORD;
     };
 
-    expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+    expect((await manager.pauseSession(sessionId, 'user')).paused).toBe(true);
 
     expect(h.asked).toHaveLength(1);
   });

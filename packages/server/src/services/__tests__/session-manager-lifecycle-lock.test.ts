@@ -28,6 +28,7 @@ import { createTestSessionRepository } from '../../__tests__/utils/test-session-
 import { UsernameLookupService, type UsernameLookup } from '../username-lookup.js';
 import type { UserRepository } from '../../repositories/user-repository.js';
 import type { AuthUser } from '@agent-console/shared';
+import type { SessionRepository } from '../../repositories/session-repository.js';
 import type { sweepOrphanProcesses } from '../orphan-process-sweeper.js';
 import * as fs from 'node:fs';
 import { SessionLifecycleBusyError } from '../../lib/errors.js';
@@ -80,10 +81,10 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
 
   const mockPathExists = async (_path: string): Promise<boolean> => true;
 
-  async function getSessionManager() {
+  async function getSessionManager(sessionRepository?: SessionRepository) {
     const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
     return module.SessionManager.create({
-      sessionRepository: await createTestSessionRepository(),
+      sessionRepository: sessionRepository ?? (await createTestSessionRepository()),
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: mockPathExists,
       jobQueue: testJobQueue,
@@ -148,7 +149,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(manager.getSession(session.id)).toBeUndefined();
 
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
@@ -191,7 +192,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       worktreeId: 'feature-branch',
       agentId: 'claude-code',
     });
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
     manager.releaseSessionLifecycleLock(session.id);
@@ -220,7 +221,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(manager.getSession(session.id)).toBeUndefined();
 
       // Simulate the ownership-conversion service's own step 6: it already
@@ -265,7 +266,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
         },
         { createdBy: 'user-alice-uuid' },
       );
-      await managerA.pauseSession(session.id);
+      await managerA.pauseSession(session.id, 'user');
 
       // managerB is a FRESH SessionManager instance (as if this were a new
       // server process) with a real UsernameLookupService whose cache has
@@ -303,7 +304,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect((await manager.resumeSession(session.id))?.session.id).toBe(session.id);
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(false);
       await expect(manager.deleteSession(session.id)).rejects.toBeInstanceOf(SessionLifecycleBusyError);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await expect(manager.resumeSession(session.id)).rejects.toMatchObject({ code: 'session_busy' });
     });
 
@@ -313,7 +314,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       manager.setConversionPrepare({ read: (id) => (id === session.id ? PREPARE : null), forget: () => {}, recipient: () => null, workerEnded: () => {} });
 
       expect(manager.getSession(session.id)?.prepareForConversion).toEqual(PREPARE);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect((await manager.getPersistedSession(session.id))?.prepareForConversion).toEqual(PREPARE);
     });
 
@@ -327,7 +328,7 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
 
       await manager.broadcastSession(session.id);
       expect(broadcasts).toEqual([`updated:${session.id}`]);
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       broadcasts.length = 0;
       await manager.broadcastSession(session.id);
       expect(broadcasts).toEqual([`paused:${session.id}`]);
@@ -344,6 +345,68 @@ describe('SessionManager lifecycle-lock delegation (Issue #2390)', () => {
       expect(forgotten).toEqual([session.id]);
     });
   });
+  /** A paused session and the repository its row is in. */
+  async function pausedSession() {
+    const sessionRepository = await createTestSessionRepository();
+    const manager = await getSessionManager(sessionRepository);
+    const session = await manager.createSession({
+      type: 'worktree',
+      locationPath: '/test/path',
+      repositoryId: 'repo-1',
+      worktreeId: 'feature-branch',
+      agentId: 'claude-code',
+    });
+    await manager.pauseSession(session.id, 'user');
+    const row = async () => (await sessionRepository.findById(session.id))!;
+    return { manager, sessionRepository, sessionId: session.id, row };
+  }
+
+  it('resumes by itself only a session whose stored pause is the server\'s, and a later pause is a person\'s', async () => {
+    const { manager, sessionRepository, sessionId, row } = await pausedSession();
+    expect((await row()).pausedOrigin).toBe('user');
+    expect(await manager.resumeSessionPausedByServer(sessionId)).toBeNull();
+    expect(manager.getSession(sessionId)).toBeUndefined();
+
+    await sessionRepository.update(sessionId, { pause: { pausedAt: (await row()).pausedAt!, origin: 'server' } });
+    expect(await manager.resumeSessionPausedByServer(sessionId)).not.toBeNull();
+    expect(manager.getSession(sessionId)).toBeDefined();
+    expect((await row()).pausedAt).toBeUndefined();
+    expect((await row()).pausedOrigin).toBeUndefined();
+
+    await manager.pauseSession(sessionId, 'user');
+    expect((await row()).pausedOrigin).toBe('user');
+  });
+
+  it('acts on a stopped session only while no operation holds it', async () => {
+    const { manager, sessionRepository, sessionId, row } = await pausedSession();
+    await sessionRepository.update(sessionId, { pause: null, serverPid: null });
+    const ptyCount = ptyFactory.instances.length;
+
+    manager.acquireSessionLifecycleLock(sessionId, 'conversion');
+    expect(manager.mayTouchStoppedSession(sessionId)).toBe(false);
+    expect(await manager.markSessionPausedByServer(sessionId)).toBe(false);
+    expect((await row()).pausedAt).toBeUndefined();
+
+    manager.releaseSessionLifecycleLock(sessionId);
+    expect(manager.mayTouchStoppedSession(sessionId)).toBe(true);
+    expect(await manager.markSessionPausedByServer(sessionId)).toBe(true);
+    expect((await row()).pausedOrigin).toBe('server');
+
+    manager.acquireSessionLifecycleLock(sessionId, 'conversion');
+    expect(await manager.resumeSessionPausedByServer(sessionId)).toBeNull();
+    expect(ptyFactory.instances.length).toBe(ptyCount);
+  });
+
+  it('may not touch a running session, nor any once the manager is disposed', async () => {
+    const { manager, sessionId } = await pausedSession();
+    await manager.resumeSession(sessionId);
+    expect(manager.mayTouchStoppedSession(sessionId)).toBe(false);
+
+    await manager.pauseSession(sessionId, 'user');
+    manager.dispose();
+    expect(manager.mayTouchStoppedSession(sessionId)).toBe(false);
+  });
+
 });
 
 describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
@@ -446,7 +509,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
 
   async function createPausedSession(harness: Harness, locationPath?: string): Promise<string> {
     const id = await createSession(harness, locationPath);
-    await harness.manager.pauseSession(id);
+    await harness.manager.pauseSession(id, 'user');
     return id;
   }
 
@@ -619,7 +682,7 @@ describe('SessionManager deletion and the lifecycle lock (Issue #2421)', () => {
     const sessionId = await createSession(harness);
     expect(manager.acquireSessionLifecycleLock(sessionId)).toBe(true);
 
-    expect((await manager.pauseSession(sessionId)).paused).toBe(true);
+    expect((await manager.pauseSession(sessionId, 'user')).paused).toBe(true);
     expect(manager.getSession(sessionId)).toBeUndefined();
     expect((await sessionRepository.findById(sessionId))?.pausedAt).toBeTruthy();
 

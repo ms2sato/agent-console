@@ -230,8 +230,9 @@ export class SqliteSessionRepository implements SessionRepository {
     if (updates.worktreeId !== undefined) {
       updateValues.worktree_id = updates.worktreeId;
     }
-    if (updates.pausedAt !== undefined) {
-      updateValues.paused_at = updates.pausedAt ?? null;
+    if (updates.pause !== undefined) {
+      updateValues.paused_at = updates.pause?.pausedAt ?? null;
+      updateValues.paused_origin = updates.pause?.origin ?? null;
     }
     if (updates.recoveryState !== undefined) {
       updateValues.recovery_state = updates.recoveryState;

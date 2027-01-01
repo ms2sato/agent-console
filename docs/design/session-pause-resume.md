@@ -114,6 +114,19 @@ interface PersistedSession {
 }
 ```
 
+#### Who paused a session
+
+The column `sessions.paused_origin` says who paused a paused session. It is written and cleared with `paused_at`; no row holds an origin without a pause time. It is stored only: no wire schema carries it.
+
+| Value | Written by |
+|---|---|
+| `user` | a person: the REST pause route, and an ownership change a person asked for |
+| `agent` | the `pause_session` MCP tool |
+| `server` | the server's own decision: a start that cannot resume the session, a failed automatic resume at start, and the [session keeper](bootstrap-config.md#a-session-the-server-paused) |
+| null | not paused, or paused before the column existed. An unknown stored value reads as null |
+
+A resume that fails keeps the value the row had. If the row was not paused (the automatic resume at start), it is written as `server`. A pause made while a resume was failing keeps its own time and value.
+
 ### API Changes
 
 #### New Endpoint: Pause Session
@@ -328,10 +341,10 @@ A server start never deletes a session because its folder is not visible: an unm
 | Folder check at start | Row and output files | Processes | State after start |
 |---|---|---|---|
 | `ok` | do: kept (unchanged) | do: swept (unchanged) | resumed automatically (unchanged) |
-| `missing` | do: kept | do: swept, same calls | paused; resume by hand |
-| `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; resume by hand; code in the warning |
+| `missing` | do: kept | do: swept, same calls | paused; by hand, or by the server for a declared session |
+| `unknown` (permission, I/O) | do: kept | do: swept, same calls | paused; by hand, or by the server for a declared session; code in the warning |
 | already paused / orphaned | unchanged | unchanged | unchanged |
-| other live server | unchanged; if that server ends during the start: kept | unchanged; if it ends during the start: stored worker processes signalled and swept | unchanged; if it ends during the start: paused; resume by hand |
+| other live server | unchanged; if that server ends during the start: kept | unchanged; if it ends during the start: stored worker processes signalled and swept | unchanged; if it ends during the start: paused; by hand, or by the server for a declared session |
 
 The session is saved with `serverPid: null`, `pausedAt` set and no worker pids. One warning per session (`session_paused_at_start`, with the session id, outcome and code, no path) and one summary line with the count are logged. A session whose owner server ended during the start is saved the same way, whatever its folder check would say; its warning carries `reason: 'owner_server_ended'` and the session id. The pause command does not run and no notification is sent.
 

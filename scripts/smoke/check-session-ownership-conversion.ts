@@ -1324,7 +1324,7 @@ async function main(): Promise<number> {
     {
       const s = await createPersonalSession('e2', 1);
       const artifact = await createArtifact(s, 'e2');
-      const paused = await context.sessionManager.pauseSession(s.sessionId);
+      const paused = await context.sessionManager.pauseSession(s.sessionId, 'user');
       check(paused.paused === true, 'the session is paused first, so both racers skip the pause and reach the compare-and-set', paused.paused);
       // Two gates make the loser's conflict provably the zero-row compare-and-set:
       //  1. A barrier on `bootstrapSafeDirectory` (called after the snapshot,
