@@ -7,7 +7,7 @@
 import { promises as fsPromises } from 'fs';
 import * as crypto from 'crypto';
 import type { Kysely } from 'kysely';
-import type { PersistedSession } from './persisted-types.js';
+import type { PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
 import { createLogger } from '../lib/logger.js';
@@ -103,6 +103,24 @@ export class JsonSessionRepository implements SessionRepository {
     const sessions = await this.findAll();
     const filtered = sessions.filter((s) => s.id !== id);
     await atomicWrite(this.filePath, JSON.stringify(filtered, null, 2));
+  }
+
+  // A JSON file has no conditional write: the comparison and the write use one
+  // read of the file, as every write of this repository does.
+  async restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean> {
+    const sessions = await this.findAll();
+    const index = sessions.findIndex((s) => s.id === id);
+    if (index < 0) return false;
+
+    const row = sessions[index];
+    const restorable = !row.pausedAt || row.pausedAt === foundPausedAt;
+    sessions[index] = {
+      ...row,
+      serverPid: undefined,
+      ...(restorable && { pausedAt: pause.pausedAt, pausedOrigin: pause.origin ?? undefined }),
+    };
+    await atomicWrite(this.filePath, JSON.stringify(sessions, null, 2));
+    return true;
   }
 
   async update(id: string, updates: SessionUpdateFields): Promise<boolean> {

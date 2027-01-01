@@ -424,6 +424,39 @@ describe('JsonSessionRepository', () => {
       }
     });
 
+    for (const [name, stored, found, kept] of [
+      ['a row with no pause, none found', undefined, null, false],
+      ['a row with no pause, one found', undefined, '2025-01-01T00:00:00.000Z', false],
+      ['a row that still holds the pause found', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z', false],
+      ['a row paused anew, another found', '2025-02-02T00:00:00.000Z', '2025-01-01T00:00:00.000Z', true],
+      ['a row paused anew, none found', '2025-02-02T00:00:00.000Z', null, true],
+    ] as const) {
+      it(`restorePause on ${name} ${kept ? 'keeps that pause' : 'writes the pause'}`, async () => {
+        await repository.save(
+          buildPersistedQuickSession({
+            id: 'restored',
+            serverPid: 4242,
+            ...(stored && { pausedAt: stored, pausedOrigin: 'user' as const }),
+          }),
+        );
+        const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+        expect(await repository.restorePause('restored', found, pause)).toBe(true);
+
+        const row = await repository.findById('restored');
+        expect(row?.serverPid).toBeUndefined();
+        expect([row?.pausedAt, row?.pausedOrigin]).toEqual(
+          kept ? [stored, 'user'] : [pause.pausedAt, pause.origin],
+        );
+      });
+    }
+
+    it('restorePause answers false for a session that is not there', async () => {
+      const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+      expect(await repository.restorePause('non-existent', null, pause)).toBe(false);
+    });
+
     it('stores no origin without a pause time, and clears both together', async () => {
       await repository.save(buildPersistedQuickSession({ id: 'stray', pausedOrigin: 'server' }));
       expect((await repository.findById('stray'))?.pausedOrigin).toBeUndefined();

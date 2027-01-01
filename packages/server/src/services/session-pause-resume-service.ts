@@ -783,16 +783,15 @@ export class SessionPauseResumeService {
     // Wait for it and refuse later saves, so none lands over the paused state.
     await this.deps.saveGate.sealWhenIdle(session, () => undefined, 'pause');
     try {
-      const current = await this.deps.sessionRepository.findById(session.id);
-      const pausedMeanwhile = !!current?.pausedAt && current.pausedAt !== found.pausedAt;
-      await this.deps.sessionRepository.update(session.id, {
-        serverPid: null,
-        ...(!pausedMeanwhile && {
-          pause: found.pausedAt
-            ? { pausedAt: found.pausedAt, origin: found.pausedOrigin ?? null }
-            : { pausedAt: new Date().toISOString(), origin: 'server' as const },
-        }),
-      });
+      // The repository keeps a pause other than the one found, in the same
+      // write, so one a person makes at any moment is never overwritten.
+      await this.deps.sessionRepository.restorePause(
+        session.id,
+        found.pausedAt ?? null,
+        found.pausedAt
+          ? { pausedAt: found.pausedAt, origin: found.pausedOrigin ?? null }
+          : { pausedAt: new Date().toISOString(), origin: 'server' },
+      );
     } catch (err) {
       logger.error({ sessionId: session.id, err }, failureMessage);
     }

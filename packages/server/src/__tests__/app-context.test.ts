@@ -326,6 +326,7 @@ describe('AppContext', () => {
         saveAll: async () => {},
         delete: async () => {},
         update: async () => false,
+        restorePause: async () => false,
         findSessionRefsByRepositoryId: async () => [],
       };
 

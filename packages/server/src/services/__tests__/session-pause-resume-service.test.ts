@@ -5,7 +5,9 @@ import { ActivationSupersededError } from '../worker-manager.js';
 import type { InternalSession } from '../internal-types.js';
 import type { InternalWorker, InternalAgentWorker, InternalTerminalWorker } from '../worker-types.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
-import type { SessionUpdateFields } from '../../repositories/session-repository.js';
+import type { SessionRepository, SessionUpdateFields } from '../../repositories/session-repository.js';
+import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { initializeDatabase } from '../../database/connection.js';
 import type { Session, AgentWorker, EmbeddedAgentWorker } from '@agent-console/shared';
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { MessageService } from '../message-service.js';
@@ -121,6 +123,7 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
       delete: mock(async () => {}),
       findPaused: mock(async () => []),
       findAllSessionRefs: mock(async () => []),
+      restorePause: mock(async () => true),
       findSessionRefsByRepositoryId: mock(async () => []),
     },
     workerManager: {
@@ -610,9 +613,9 @@ describe('SessionPauseResumeService', () => {
 
       function expectRolledBack(deps: SessionPauseResumeDeps) {
         expect(deps.getSession('session-1')).toBeUndefined();
-        expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
-          serverPid: null,
-          pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
+        expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          origin: null,
         });
       }
 
@@ -1063,6 +1066,7 @@ describe('SessionPauseResumeService', () => {
       expect(deps.workerManager.restoreWorkersFromPersistence).not.toHaveBeenCalled();
       expect(deps.setSession).not.toHaveBeenCalled();
       expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+      expect(deps.sessionRepository.restorePause).not.toHaveBeenCalled();
       expect(deps.sessionRepository.save).not.toHaveBeenCalled();
     });
 
@@ -1109,6 +1113,7 @@ describe('SessionPauseResumeService', () => {
           expect(deps.setSession).not.toHaveBeenCalled();
           expect(deps.sessionRepository.save).not.toHaveBeenCalled();
           expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.restorePause).not.toHaveBeenCalled();
           expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
         });
       }
@@ -1686,9 +1691,9 @@ describe('SessionPauseResumeService', () => {
       // Session removed from memory
       expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       // Paused state restored in DB
-      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
-        serverPid: null,
-        pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
+      expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        origin: null,
       });
     });
 
@@ -1729,9 +1734,9 @@ describe('SessionPauseResumeService', () => {
       // Session removed from memory
       expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       // Paused state restored via the rollback's own sessionRepository.update call
-      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
-        serverPid: null,
-        pause: { pausedAt: '2026-01-01T00:00:00.000Z', origin: null },
+      expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        origin: null,
       });
     });
 
@@ -1791,7 +1796,7 @@ describe('SessionPauseResumeService', () => {
             save: mock(async () => {
               if (failingStep === 'the resumed-state save') throw new Error('DB write failed');
             }),
-            update: mock(async () => {
+            restorePause: mock(async () => {
               writes.push('paused state');
               return true;
             }),
@@ -2712,6 +2717,7 @@ describe('SessionPauseResumeService', () => {
 
 describe('who paused a session', () => {
   const EARLIER = '2024-01-01T01:00:00.000Z';
+  const LATER = '2024-02-02T00:00:00.000Z';
 
   function pausedRow(over: Partial<PersistedSession> = {}): PersistedSession {
     return { ...buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, workers: [] }), ...over } as PersistedSession;
@@ -2719,16 +2725,20 @@ describe('who paused a session', () => {
 
   /** A service over one stored row that `save` and `update` change. */
   function setup(initial: PersistedSession | null, over: Partial<SessionPauseResumeDeps> = {}) {
-    let row = initial;
     const updates: SessionUpdateFields[] = [];
+    const restores: Parameters<SessionRepository['restorePause']>[] = [];
     const base = createMockDeps(over);
     const deps: SessionPauseResumeDeps = {
       ...base,
       sessionRepository: {
         ...base.sessionRepository,
-        findById: mock(async () => row),
+        findById: mock(async () => initial),
         update: mock(async (_id: string, fields: SessionUpdateFields) => {
           updates.push(fields);
+          return true;
+        }),
+        restorePause: mock(async (...args: Parameters<SessionRepository['restorePause']>) => {
+          restores.push(args);
           return true;
         }),
       },
@@ -2737,7 +2747,7 @@ describe('who paused a session', () => {
       service: new SessionPauseResumeService(deps),
       deps,
       updates,
-      setRow: (next: PersistedSession) => { row = next; },
+      restores,
     };
   }
 
@@ -2763,39 +2773,80 @@ describe('who paused a session', () => {
 
   for (const origin of ['user', 'agent', 'server', undefined] as const) {
     it(`a resume that fails keeps the pause it found (origin ${origin ?? 'unknown'})`, async () => {
-      const { service, updates } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: origin }), {
+      const { service, restores } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: origin }), {
         workerManager: failingActivation,
       });
 
       await expect(service.resumeSession('session-1')).rejects.toThrow();
 
-      expect(updates).toEqual([{ serverPid: null, pause: { pausedAt: EARLIER, origin: origin ?? null } }]);
+      expect(restores).toEqual([['session-1', EARLIER, { pausedAt: EARLIER, origin: origin ?? null }]]);
     });
   }
 
   it('a resume that fails on a row that was not paused stores the pause as the server\'s', async () => {
-    const { service, updates } = setup(pausedRow(), { workerManager: failingActivation });
+    const { service, restores } = setup(pausedRow(), { workerManager: failingActivation });
 
     await expect(service.resumeSession('session-1', false)).rejects.toThrow();
 
-    expect(updates[0]!.pause).toEqual({ pausedAt: expect.any(String), origin: 'server' });
+    expect(restores).toEqual([['session-1', null, { pausedAt: expect.any(String), origin: 'server' }]]);
   });
 
+  /** A server-paused session in a real SQLite repository, and a person's pause to land on it. */
+  async function overSqlite(
+    run: (repository: SqliteSessionRepository, personPauses: () => Promise<unknown>) => Promise<void>,
+  ) {
+    const db = await initializeDatabase(':memory:');
+    try {
+      const repository = new SqliteSessionRepository(db);
+      await repository.save(
+        buildPersistedQuickSession({ id: 'session-1', serverPid: undefined, pausedAt: EARLIER, pausedOrigin: 'server' }),
+      );
+      // Bound before any test spies on it.
+      const write = repository.update.bind(repository);
+      await run(repository, () => write('session-1', { pause: { pausedAt: LATER, origin: 'user' } }));
+      const row = await repository.findById('session-1');
+      expect(row).toMatchObject({ pausedAt: LATER, pausedOrigin: 'user' });
+      expect(row?.serverPid).toBeUndefined();
+    } finally {
+      await db.destroy();
+    }
+  }
+
   it('a resume that fails does not overwrite a pause made while it was failing', async () => {
-    const pausedMeanwhile = pausedRow({ pausedAt: '2024-02-02T00:00:00.000Z', pausedOrigin: 'user' });
-    const harness = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }), {
-      workerManager: {
-        ...failingActivation,
-        activateTerminalWorkerPty: mock(async () => {
-          harness.setRow(pausedMeanwhile);
-          throw new Error('cannot start');
+    await overSqlite(async (repository, personPauses) => {
+      const deps = {
+        ...createMockDeps({
+          workerManager: failingActivation,
+          getRepositoryEnvVars: mock(async () => {
+            await personPauses();
+            return {};
+          }),
         }),
-      },
+        sessionRepository: repository,
+      };
+
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toThrow();
     });
+  });
 
-    await expect(harness.service.resumeSession('session-1')).rejects.toThrow();
+  it('a pause that lands just before the rollback writes is not overwritten', async () => {
+    await overSqlite(async (repository, personPauses) => {
+      // The person's pause is written after everything the rollback read, as its write starts,
+      // whichever of the two writing methods it uses.
+      const update = repository.update.bind(repository);
+      spyOn(repository, 'update').mockImplementation(async (...args) => {
+        await personPauses();
+        return update(...args);
+      });
+      const restorePause = repository.restorePause.bind(repository);
+      spyOn(repository, 'restorePause').mockImplementation(async (...args) => {
+        await personPauses();
+        return restorePause(...args);
+      });
+      const deps = { ...createMockDeps({ workerManager: failingActivation }), sessionRepository: repository };
 
-    expect(harness.updates).toEqual([{ serverPid: null }]);
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toThrow();
+    });
   });
 
   it('the server resume resumes a session the server paused', async () => {

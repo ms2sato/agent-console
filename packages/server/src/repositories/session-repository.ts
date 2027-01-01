@@ -113,6 +113,17 @@ export interface SessionRepository {
   update(id: string, updates: SessionUpdateFields): Promise<boolean>;
 
   /**
+   * For a resume that is rolled back: leave the row without an owner
+   * (`serverPid` null) and write `pause`, unless the row holds a pause other
+   * than the one with `foundPausedAt`. That one was made meanwhile and keeps
+   * its time and origin. The comparison and the write are one operation.
+   *
+   * @param foundPausedAt - The pause time the resume found, null if it found none
+   * @returns False if there is no such session
+   */
+  restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean>;
+
+  /**
    * Find all paused sessions (those with serverPid = null).
    * Paused sessions are not actively managed by any server instance.
    *

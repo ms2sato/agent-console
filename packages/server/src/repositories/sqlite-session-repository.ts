@@ -1,6 +1,6 @@
-import type { Kysely, Transaction } from 'kysely';
+import { type Kysely, type Transaction, sql } from 'kysely';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
-import type { PersistedSession } from './persisted-types.js';
+import type { PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database, Session } from '../database/schema.js';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -203,6 +203,26 @@ export class SqliteSessionRepository implements SessionRepository {
     const db = executor ?? this.db;
     await db.deleteFrom('sessions').where('id', '=', id).execute();
     logger.debug({ sessionId: id }, 'Session deleted');
+  }
+
+  async restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean> {
+    // One statement: a pause written between a read and a write would be lost.
+    // Both CASE expressions see the row as it was before this update.
+    const restorable =
+      foundPausedAt === null
+        ? sql<boolean>`paused_at IS NULL`
+        : sql<boolean>`paused_at IS NULL OR paused_at = ${foundPausedAt}`;
+    const result = await this.db
+      .updateTable('sessions')
+      .set({
+        updated_at: new Date().toISOString(),
+        server_pid: null,
+        paused_at: sql<string>`CASE WHEN ${restorable} THEN ${pause.pausedAt} ELSE paused_at END`,
+        paused_origin: sql<string | null>`CASE WHEN ${restorable} THEN ${pause.origin} ELSE paused_origin END`,
+      })
+      .where('id', '=', id)
+      .executeTakeFirst();
+    return result.numUpdatedRows > 0n;
   }
 
   async update(id: string, updates: SessionUpdateFields): Promise<boolean> {
