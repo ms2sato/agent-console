@@ -551,7 +551,7 @@ export interface McpDependencies {
 /** What `close_session`, `remove_worktree`, `pause_session` and `resume_session` answer for a managed session. */
 const MANAGED_SESSION_REFUSAL =
   "This session is declared in the server's bootstrap config and is kept running by the server. " +
-  'An agent cannot close, remove, pause or resume it. Ask a person: pause it in the UI to stop it. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
+  'An agent cannot close, remove, pause or resume it. Ask a person to pause it (to stop it) or resume it in the UI; the server itself resumes one that it paused. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
 
 /** Fixed refusals of `restart_agent`. */
 const RESTART_PAUSED_REFUSAL = 'The session is paused: it has no process; resume it.';
@@ -1155,7 +1155,7 @@ export function createMcpApp(deps: McpDependencies): Hono {
         'fromSessionId is optional for embedded agents (your bearer token identifies you); terminal agents ' +
         'pass their session id (AGENT_CONSOLE_SESSION_ID in your environment). ' +
         'A paused target session is accepted: the message is kept and delivered in the resume digest once ' +
-        'someone calls resume_session on it. ' +
+        'the session is resumed. ' +
         'The answer says what happened in `delivery`: `delivered` means the target worker took it (for a ' +
         'terminal agent the text is typed and the Enter follows); `queued` means it is stored and AgentConsole ' +
         'delivers it when the worker can take it; `paused` means it is stored until someone resumes the session. ' +

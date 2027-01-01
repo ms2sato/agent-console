@@ -1314,7 +1314,10 @@ describe('mappers', () => {
       it(`reads the stored origin ${stored} with pause time ${pausedAt} as ${read}`, () => {
         const row = toSessionRow(buildPersistedQuickSession());
 
-        const session = toPersistedSession({ ...row, paused_at: pausedAt, paused_origin: stored }, []);
+        // The stored column can hold a value its type does not name.
+        const storedOrigin = stored as Session['paused_origin'];
+
+        const session = toPersistedSession({ ...row, paused_at: pausedAt, paused_origin: storedOrigin }, []);
 
         expect(session.pausedOrigin).toBe(read);
       });

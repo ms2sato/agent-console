@@ -1,6 +1,6 @@
 import { type Kysely, type Transaction, sql } from 'kysely';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
-import type { PersistedSession, SessionPause } from './persisted-types.js';
+import type { PauseOrigin, PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database, Session } from '../database/schema.js';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -218,7 +218,7 @@ export class SqliteSessionRepository implements SessionRepository {
         updated_at: new Date().toISOString(),
         server_pid: null,
         paused_at: sql<string>`CASE WHEN ${restorable} THEN ${pause.pausedAt} ELSE paused_at END`,
-        paused_origin: sql<string | null>`CASE WHEN ${restorable} THEN ${pause.origin} ELSE paused_origin END`,
+        paused_origin: sql<PauseOrigin | null>`CASE WHEN ${restorable} THEN ${pause.origin} ELSE paused_origin END`,
       })
       .where('id', '=', id)
       .executeTakeFirst();

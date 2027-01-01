@@ -1,5 +1,6 @@
 import type { Generated, Insertable, Selectable, Updateable } from 'kysely';
 import type { JobStatus, JobType } from '@agent-console/shared';
+import type { PauseOrigin } from '../repositories/persisted-types.js';
 
 /**
  * Database table definitions for Kysely.
@@ -70,7 +71,7 @@ export interface SessionsTable {
   /** ISO 8601 timestamp when session was paused (null = not paused) */
   paused_at: string | null;
   /** Who paused the session: 'user' | 'agent' | 'server'; null when not paused or not known. */
-  paused_origin: string | null;
+  paused_origin: PauseOrigin | null;
   /** Parent session ID that delegated this session (null for non-delegated sessions) */
   parent_session_id: string | null;
   /** Parent worker ID that delegated this session (null for non-delegated sessions) */

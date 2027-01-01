@@ -262,7 +262,7 @@ describe('AppContext', () => {
 
     it('has a conversion pause a session as a person does', async () => {
       appContext = await createTestContext();
-      // The wiring itself, for the reason the test above gives.
+      // Reads the wiring: the public conversion needs a shared account and a second OS user.
       const { deps } = appContext.sessionOwnershipConversionService as unknown as {
         deps: { pauseSession: (sessionId: string) => Promise<{ paused: boolean }> };
       };
