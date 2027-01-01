@@ -120,6 +120,12 @@ Write the server's log to a place where a pattern can raise an alarm.
 | `event: "managed_worker_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered (`reason: "repository-not-registered"`). Logged once until that changes |
 | `event: "managed_timer_recreated"` | A deleted timer of the config was created again. To stop a timer, remove it from the config and restart |
 | `event: "managed_timer_recreate_failed"` | A timer of the config could not be created; `reason` says why. Logged once per change of reason |
+| `event: "managed_session_recreated"` | Someone had deleted a session of the config, and the server created it again (`decision: "recreate"`, a new conversation with `prompts.onCreate`) or took over another session on its branch (`decision: "adopt"`). To keep one stopped, pause it; to remove it, remove it from the config |
+| `event: "managed_session_recreate_gave_up"` | It stays deleted: it had already been created twice in 24 hours. The server tries again once 24 hours have passed since the first of the two |
+| `event: "managed_session_recreate_blocked"` | It stays deleted for now: something is in the way, and `reason` says what. The server looks again about every minute |
+| `event: "managed_session_recreate_skipped"` | It stays deleted for now: the entry's repository is not registered |
+| `event: "managed_child_message_failed"` | A child session was linked to its parent's new session but could not be told |
+| `event: "managed_child_link_not_updated"` | A child session still names another parent than its parent's new session; its reports may not arrive |
 | `event: "session_paused_at_start"` | A session was not resumed at start, usually because its folder is not visible |
 | `event: "agent_started_fresh_without_prompt"` | An agent started without its old conversation and without its first prompt |
 
