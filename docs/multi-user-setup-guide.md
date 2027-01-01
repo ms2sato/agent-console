@@ -1420,14 +1420,32 @@ file system. If the switch to WAL is refused, the server logs one warning
 ### Taking a backup
 
 - **While the server runs,** never copy `data.db` with a file tool: the copy can
-  miss rows. Use the `sqlite3` CLI's `.backup` (or `VACUUM INTO`):
+  miss rows. Take the backup as the service account, with the same bun the
+  server runs (`ExecStart` of the unit; `/usr/local/bin/bun` below):
+
+  ```bash
+  sudo -u agentconsole /usr/local/bin/bun -e '
+    import { Database } from "bun:sqlite";
+    const db = new Database("/var/lib/agent-console/data.db", { readwrite: true });
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run("VACUUM INTO ?", ["/path/to/backup.db"]);
+    db.close();
+    console.log("backup written");
+  '
+  ```
+
+  Use a new file name in a folder the service account can write. Success prints
+  `backup written`. If a file with data is already there, it is not touched and
+  the command fails with `output file already exists`. An empty file is written
+  over.
+
+  With `sqlite3` 3.51.3 or newer (`sqlite3 --version`), `.backup` works too:
 
   ```bash
   sqlite3 /var/lib/agent-console/data.db ".backup '/path/to/backup.db'"
   ```
 
-  Use `sqlite3` 3.51.3 or newer on the live files (`sqlite3 --version`). With an
-  older one, stop the server and copy the files instead.
+  With an older `sqlite3`, do not point it at the live files.
 - **Before copying the files of a stopped server,** make sure no other program
   has the database open (an SQL tool you left running, for example). If one may,
   use `.backup` or `VACUUM INTO` instead.
@@ -1468,9 +1486,11 @@ Opening a backup made with `.backup` can create `-wal` and `-shm` files beside i
 - A statement that took 200 ms or more is logged as `Slow database statement`,
   with its duration and first keyword.
 - **While the server is stopped,** open the database only as the service account,
-  or work on a copy. A tool run by another account can leave `data.db-wal` or
-  `data.db-shm` owned by that account, and the server then cannot write. Do not
-  delete these files: they can hold data. Give them back to the service account.
+  or work on a copy. Even a tool that only **reads** the database, run by another
+  account (a member of the shared group, for example), leaves `data.db-wal` and
+  `data.db-shm` of its own behind, and the server then does not start
+  (`The server cannot write to the database`). Give the two files back to the
+  service account and start again. Do not delete them: they can hold data.
 
 If another process still holds the database when the server starts, and the wait
 runs out, the server can exit and say so. Close that process and start the server
