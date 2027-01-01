@@ -184,6 +184,8 @@ export interface TimerStepContext {
   };
   dryRun: boolean;
   logger: BootstrapLogger;
+  /** May the session still be added to? Asked right before a creation; absent means yes. */
+  mayStillAddTo?: (sessionId: string) => boolean;
 }
 
 interface PassContext extends TimerStepContext {
@@ -647,6 +649,11 @@ export async function applyTimer(
   }
 
   if (ctx.dryRun) return result('timer', key, decision);
+  // No await between this question and the creation: a pause suspends only the timers that exist when
+  // it begins, so one created after that would stay armed.
+  if (ctx.mayStillAddTo?.(sessionId) === false) {
+    return result('timer', key, 'deferred', { reason: 'session may not be added to now' });
+  }
 
   let created: { timer: { id: string }; saved: Promise<TimerSaveOutcome> };
   try {

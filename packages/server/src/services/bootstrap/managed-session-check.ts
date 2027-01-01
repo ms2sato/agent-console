@@ -308,7 +308,12 @@ export class ManagedSessionCheck {
 
   /** The pass's timer step for one entry of a session that is running. */
   private timerStep(record: ManagedSessionRecord, timer: BootstrapTimerEntry, dryRun: boolean) {
-    const ctx: TimerStepContext = { deps: this.deps.ports, dryRun, logger: this.logger };
+    const ctx: TimerStepContext = {
+      deps: this.deps.ports,
+      dryRun,
+      logger: this.logger,
+      mayStillAddTo: (sessionId) => this.deps.sessions.managedSessionState(sessionId) === 'touchable',
+    };
     return applyTimer({ key: record.key }, { decision: 'exists', resourceId: record.sessionId }, timer, ctx);
   }
 
@@ -348,6 +353,8 @@ export class ManagedSessionCheck {
     if (look.orphanedTimerId !== undefined) {
       // Kept while there is no worker to create it for.
       if (!live.workers.some(canReceiveNotifications)) return;
+      // A pause or a delete may have begun during the look above.
+      if (this.touchable(record.sessionId) === undefined) return;
       this.deps.ports.timers.deleteTimer(look.orphanedTimerId);
     }
 
