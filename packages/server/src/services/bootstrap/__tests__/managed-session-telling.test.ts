@@ -132,8 +132,8 @@ describe('createManagedSessionTelling', () => {
     [
       { kind: 'session-not-created', key: 'watch', previousSessionId: 'old' },
       'A deleted session of the bootstrap config is not created again',
-      'The deleted session of config entry watch (session old) is not created again: it was already created twice in 24 hours. The session no longer exists.',
-      'the server tries again 24 hours after the first of the two creations. To have it now, restart the server; to drop it, remove the entry from the config and restart.',
+      'The deleted session of config entry watch (session old) is not created again: the limit of two creations in 24 hours is reached. The session no longer exists.',
+      'the server tries again once 24 hours have passed since the first of the two. To have it now, restart the server; to drop it, remove the entry from the config and restart.',
     ],
     [
       { kind: 'session-still-missing', key: 'watch' },
@@ -215,7 +215,19 @@ describe('createManagedSessionTelling', () => {
     expect(await open()).toHaveLength(3);
   });
 
-  it('a TODO without a session has none', async () => {
+  it.each(['session-not-created', 'session-still-missing'] as const)(
+    'a %s TODO names no session, also when the entry had one; the sentence and the sender do',
+    async (kind) => {
+      await telling()({ kind, key: 'watch', previousSessionId: 'old' });
+
+      const [todo] = await open();
+      expect(todo!.sessionId).toBeNull();
+      expect(broadcasts).toEqual([{ type: 'todos-updated', sessionId: null }]);
+      expect(sent[0]!.from.id).toBe('old');
+    },
+  );
+
+  it('a TODO of an entry that never had a session has none', async () => {
     await telling()({ kind: 'session-still-missing', key: 'watch' });
 
     expect((await open())[0]!.sessionId).toBeNull();

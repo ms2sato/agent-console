@@ -46,7 +46,7 @@ function adviceOf(trouble: Exclude<KeeperTrouble, { kind: 'startup-question' }>)
     case 'worker-not-created':
       return WORKER_NOT_CREATED_ADVICE[trouble.reason];
     case 'session-not-created':
-      return 'the server tries again 24 hours after the first of the two creations. To have it now, restart the server; to drop it, remove the entry from the config and restart.';
+      return 'the server tries again once 24 hours have passed since the first of the two. To have it now, restart the server; to drop it, remove the entry from the config and restart.';
     case 'session-still-missing':
       return 'look in the server log for managed_session_recreate_failed, _blocked or _skipped, or "Bootstrap: entry failed", with this key, and check that the repository is registered.';
     case 'child-link':
@@ -95,6 +95,12 @@ function affectedSessionId(trouble: KeeperTrouble): string | undefined {
   }
 }
 
+/** The session a TODO names: none when it no longer exists. */
+function todoSessionId(trouble: KeeperTrouble): string | null {
+  if (trouble.kind === 'session-not-created' || trouble.kind === 'session-still-missing') return null;
+  return trouble.sessionId;
+}
+
 function sentenceOf(trouble: KeeperTrouble): string {
   const { key } = trouble;
   switch (trouble.kind) {
@@ -104,7 +110,7 @@ function sentenceOf(trouble: KeeperTrouble): string {
       return `A deleted agent worker of config entry ${key} (session ${trouble.sessionId}) is not created again (${trouble.reason}).`;
     case 'session-not-created': {
       const session = trouble.previousSessionId === undefined ? '' : ` (session ${trouble.previousSessionId})`;
-      return `The deleted session of config entry ${key}${session} is not created again: it was already created twice in 24 hours. The session no longer exists.`;
+      return `The deleted session of config entry ${key}${session} is not created again: the limit of two creations in 24 hours is reached. The session no longer exists.`;
     }
     case 'session-still-missing':
       return `The session of config entry ${key} has been missing for 20 minutes and could not be created yet; the server keeps trying.`;
@@ -166,7 +172,7 @@ export function createManagedSessionTelling(deps: ManagedSessionTellingDeps): (t
       if ((await todos.list({ status: 'open' })).some((todo) => todo.id.startsWith(prefix))) return;
       const userId = deps.serverUserId();
       if (userId === null) return failed(trouble, 'todo', { reason: 'the server user could not be resolved' });
-      const sessionId = affectedSessionId(trouble) ?? null;
+      const sessionId = todoSessionId(trouble);
       await todos.create({
         id: `${prefix}${randomUUID()}`,
         kind: 'action',
